@@ -1,0 +1,92 @@
+module {
+  export record DocumentStyle {
+    root: text;
+    paragraph: text;
+    heading: text;
+    list: text;
+    table: text;
+    cell: text;
+    code: text;
+    image: text;
+    reference: text;
+    selection: text;
+  }
+  export record DocumentImage {
+    key: text;
+    image: asset<image>;
+  }
+  export record DocumentReference {
+    key: text;
+    label: text;
+    enabled: bool;
+  }
+  export record Heading {
+    node: text;
+    level: number;
+    text: text;
+  }
+  export record DocumentPosition {
+    node: text;
+    offset: number;
+  }
+  export record DocumentRange {
+    revision: text;
+    start: DocumentPosition;
+    end: DocumentPosition;
+  }
+  export record Decoration {
+    key: text;
+    range: DocumentRange;
+    class: text;
+  }
+  export record DocumentScroll {
+    revision: text;
+    node: text;
+    request: text;
+  }
+  export record DocumentSelection {
+    range: DocumentRange;
+    text: option<text>;
+  }
+  export record SelectionProblem {
+    revision: text;
+    reason: text;
+  }
+  export record DocumentRevision {
+    revision: text;
+  }
+  export record DecorationKey {
+    key: text;
+    range: DocumentRange;
+  }
+  export record ReaderInput {
+    revision: text;
+    decorations: list<Decoration>;
+    scroll: option<DocumentScroll>;
+    document: document;
+    images: list<DocumentImage>;
+    references: list<DocumentReference>;
+    style: DocumentStyle;
+    interactive: bool;
+  }
+  export record ReaderReady {
+    revision: text;
+    nodes: number;
+  }
+  export record ReferenceKey {
+    key: text;
+  }
+  export record LinkHref {
+    href: text;
+  }
+  export union ReaderEvent {
+    SelectionChanged(DocumentSelection);
+    SelectionCleared(DocumentRevision);
+    SelectionRejected(SelectionProblem);
+    DecorationActivated(DecorationKey);
+    Ready(ReaderReady);
+    ReferenceActivated(ReferenceKey);
+    LinkActivated(LinkHref);
+    MediaFailed(ReferenceKey);
+  }
+}

@@ -1,0 +1,231 @@
+app "Document value integration" {
+  layout workspace;
+  type Format = enum {
+    values: ["markdown", "plain"];
+  };
+  type U32 = integer {
+    bits: 32;
+    signed: false;
+  };
+  type WarningCode = enum {
+    values: ["unsupported_syntax", "raw_html", "link_rejected", "image_rejected", "reference_invalid", "table_irregular", "depth_flattened"];
+  };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum {
+    values: ["never", "explicit", "reconcile"];
+  };
+  type Message = text {
+    max_utf8_bytes: 512;
+  };
+  record LoadInput {
+    large: bool;
+  }
+  record Loaded {
+    document: document;
+    source: doc_text;
+  }
+  record Problem {
+    code: ErrorCode;
+    retry: Retry;
+    message: Message;
+  }
+  record Warning {
+    code: WarningCode;
+    line: number;
+    column: number;
+  }
+  record ParseInput {
+    source: doc_text;
+    format: Format;
+  }
+  record Parsed {
+    document: document;
+    warnings: list<Warning>;
+    omitted_warnings: U32;
+  }
+  record ExportInput {
+    document: document;
+    format: Format;
+  }
+  record Exported {
+    text: doc_text;
+  }
+  union ParseReply {
+    Ok(Parsed);
+    Error(Problem);
+  }
+  union ExportReply {
+    Ok(Exported);
+    Error(Problem);
+  }
+  capability load query(LoadInput) -> Loaded;
+  capability parse query(ParseInput) -> ParseReply;
+  capability export_doc query(ExportInput) -> ExportReply;
+  component Snapshot {
+    prop value: option<document>;
+    event chosen: document;
+    state retained: option<document> = null;
+    action capture() {
+      match (value) {
+        Some(v) => {
+          set retained = v;
+          emit chosen(v);
+        }
+        None => {}
+      }
+    }
+    action forward() {
+      match (retained) {
+        Some(v) => {
+          emit chosen(v);
+        }
+        None => {}
+      }
+    }
+    view {
+      <div class="snapshot">
+        <button class="capture" disabled={!has_value(value)} on:click={capture()}>Retain snapshot</button>
+        <button class="forward" disabled={!has_value(retained)} on:click={forward()}>Restore retained snapshot</button>
+      </div>
+    }
+  }
+  actor main {
+    uses load,
+    parse,
+    export_doc;
+    state format: Format = "markdown";
+    state large: bool = false;
+    state loading: bool = true;
+    state source: option<doc_text> = null;
+    state current: option<document> = null;
+    state copied: option<document> = null;
+    state exported: option<doc_text> = null;
+    state message: text = "Loading";
+    state show: bool = true;
+    derive characters: number = match (source) {
+      Some(v) => length(v);
+      None => 0;
+    };
+    derive same: bool = match (current) {
+      Some(v) => match (copied) {
+        Some(c) => v == c;
+        None => false;
+      };
+      None => false;
+    };
+    resource initial: Loaded = load(LoadInput {
+      large: large
+    }) when loading ready loaded;
+    action loaded(value: Loaded) {
+      set source = value.source;
+      set current = value.document;
+      set message = "Loaded";
+    }
+    action load_large() {
+      set large = true;
+    }
+    action choose(value: document) {
+      set copied = value;
+      set message = "Copied";
+    }
+    action clear() {
+      set loading = false;
+      set current = null;
+      set copied = null;
+      set source = null;
+      set exported = null;
+    }
+    action remove_snapshot() {
+      set show = false;
+    }
+    action parse_source() {
+      match (source) {
+        Some(value) => {
+          await settled result = parse(ParseInput {
+            source: value,
+            format: format
+          });
+          match (result) {
+            Returned(reply) => {
+              match (reply) {
+                Ok(parsed) => {
+                  set current = parsed.document;
+                  set message = "Parsed";
+                }
+                Error(problem) => {
+                  set message = text(problem.message);
+                }
+              }
+            }
+            Failed(problem) => {
+              set message = "Parse failed";
+            }
+            Unknown(receipt) => {
+              set message = "Parse uncertain";
+            }
+            Cancelled => {
+              set message = "Parse cancelled";
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    action export_source() {
+      match (current) {
+        Some(value) => {
+          await settled result = export_doc(ExportInput {
+            document: value,
+            format: format
+          });
+          match (result) {
+            Returned(reply) => {
+              match (reply) {
+                Ok(exported_value) => {
+                  set exported = exported_value.text;
+                  set message = "Exported";
+                }
+                Error(problem) => {
+                  set message = text(problem.message);
+                }
+              }
+            }
+            Failed(problem) => {
+              set message = "Export failed";
+            }
+            Unknown(receipt) => {
+              set message = "Export uncertain";
+            }
+            Cancelled => {
+              set message = "Export cancelled";
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    view {
+      <section class="documents">
+        <h1>Document value integration</h1>
+        <p>This developer fixture exercises storage and typed bindings. The visual editor is a separate component.</p>
+        <label>Source storage<textarea class="source" bind:value={source}></textarea>
+        </label>
+        <p class="characters">{characters}</p>
+        <button class="parse" on:click={parse_source()}>Parse stored source</button>
+        <button class="export" on:click={export_source()}>Export snapshot</button>
+        <button class="large" on:click={load_large()}>Load large fixture</button>
+        <button class="clear" on:click={clear()}>Clear actor values</button>
+        <button class="remove" on:click={remove_snapshot()}>Remove snapshot component</button>
+        {#if show}
+          <Snapshot value={current} on:chosen={choose(event)}></Snapshot>
+        {/if}
+        <p class="same">{same}</p>
+        <p class="message">{message}</p>
+        <label>Exported storage<textarea class="exported" readonly="true" bind:value={exported}></textarea>
+        </label>
+      </section>
+    }
+  }
+}

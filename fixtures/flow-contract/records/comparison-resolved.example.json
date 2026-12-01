@@ -1,0 +1,32 @@
+{
+  "baseline": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+  "candidate": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+  "changes": [
+    {
+      "class": "changes",
+      "code": "resolved_actors_changed",
+      "subject": {
+        "node": "customer_notes"
+      }
+    },
+    {
+      "class": "changes",
+      "code": "resolved_provider_rebound",
+      "subject": {
+        "node": "external_prompt"
+      }
+    },
+    {
+      "class": "changes",
+      "code": "resolved_schema_changed",
+      "subject": {
+        "node": "external_prompt"
+      }
+    }
+  ],
+  "compiler_version": "0.0.0-example",
+  "kind": "resolved_contract",
+  "outcome": "compared",
+  "schema_version": 1,
+  "statement": "No changes means every rule and node resolved to the same declarations with the same status. Field paths are compared by the authored contract comparison and declared actor authority by the actor inventory comparison. It does not mean the program's flows are the same: a flow the contract does not prohibit can appear or disappear without changing either artifact."
+}

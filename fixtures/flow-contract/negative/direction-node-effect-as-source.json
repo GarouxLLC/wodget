@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "source",
+      "endpoint": {
+        "kind": "host_effect",
+        "effect": "clipboard_write",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

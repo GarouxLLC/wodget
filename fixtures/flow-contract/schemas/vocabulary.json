@@ -1,0 +1,297 @@
+{
+  "contract_statuses": [
+    "not_requested",
+    "checked"
+  ],
+  "dependency_kinds": [
+    "value",
+    "control"
+  ],
+  "diagnostic_codes": [
+    "FLOW_CONTRACT_INVALID",
+    "FLOW_CONTRACT_VERSION",
+    "FLOW_CONTRACT_EFFECT_PORT",
+    "FLOW_CONTRACT_UNRESOLVED",
+    "FLOW_CONTRACT_VIOLATION",
+    "FLOW_CONTRACT_UNSUPPORTED",
+    "FLOW_CONTRACT_INCOMPLETE",
+    "INPUT_SITE",
+    "LABEL_REMOVED"
+  ],
+  "edge_labels": [
+    "forbid"
+  ],
+  "effect_families": [
+    "transport",
+    "clock",
+    "identity",
+    "session",
+    "completion"
+  ],
+  "effect_port_ids": [
+    "pn.identity",
+    "pn.completion",
+    "pn.clock",
+    "pn.session"
+  ],
+  "endpoint_kinds": [
+    "user_input",
+    "capability_result",
+    "capability_argument",
+    "host_effect"
+  ],
+  "host_adapters": {
+    "canvas_points": {
+      "position": "no_outward_effect"
+    },
+    "clipboard_write": {
+      "effect": "clipboard_write",
+      "position": "selectable"
+    },
+    "document_editor": {
+      "position": "no_outward_effect"
+    },
+    "document_export": {
+      "position": "no_outward_effect"
+    },
+    "document_parse": {
+      "position": "no_outward_effect"
+    },
+    "document_reader": {
+      "position": "no_outward_effect"
+    },
+    "document_reader_v2": {
+      "position": "no_outward_effect"
+    },
+    "editor_command": {
+      "position": "no_outward_effect"
+    },
+    "editor_state": {
+      "position": "no_outward_effect"
+    },
+    "external_open": {
+      "effect": "external_open",
+      "position": "selectable"
+    },
+    "focus": {
+      "position": "no_outward_effect"
+    },
+    "history_push": {
+      "effect": "route_publish",
+      "position": "selectable"
+    },
+    "history_replace": {
+      "effect": "route_publish",
+      "position": "selectable"
+    },
+    "history_watch": {
+      "position": "no_outward_effect"
+    },
+    "navigation_guard": {
+      "independent_check": "browser-owned prompt without application text: argument schema, actor grant",
+      "position": "outside_contract"
+    },
+    "preference_read": {
+      "position": "no_outward_effect"
+    },
+    "preference_write": {
+      "effect": "preference_store",
+      "position": "selectable"
+    },
+    "print_page": {
+      "independent_check": "rendered document only: user activation, empty argument schema, shared-document profile denial",
+      "position": "outside_contract"
+    },
+    "relative_clock": {
+      "position": "no_outward_effect"
+    },
+    "scroll_to": {
+      "position": "no_outward_effect"
+    },
+    "session_end": {
+      "independent_check": "no application value leaves: empty argument schema, actor grant",
+      "position": "outside_contract"
+    },
+    "session_info": {
+      "position": "no_outward_effect"
+    },
+    "shortcut": {
+      "position": "no_outward_effect"
+    },
+    "timer_countdown": {
+      "position": "no_outward_effect"
+    },
+    "timer_once": {
+      "position": "no_outward_effect"
+    },
+    "visibility": {
+      "position": "no_outward_effect"
+    }
+  },
+  "host_effects": [
+    "external_open",
+    "route_publish",
+    "clipboard_write",
+    "preference_store",
+    "asset_request"
+  ],
+  "invalid_reasons": [
+    "not_json",
+    "duplicate_key",
+    "null",
+    "shape",
+    "unknown_field",
+    "missing_field",
+    "budget",
+    "identifier",
+    "unknown_kind",
+    "edge_label",
+    "label_text",
+    "duplicate_id",
+    "unknown_node",
+    "direction",
+    "field_path",
+    "port_not_selectable",
+    "unknown_port",
+    "unknown_effect"
+  ],
+  "lifecycle_ports": {
+    "mutation": {
+      "cleanup": {
+        "role": "not_selectable"
+      },
+      "error": {
+        "fields": false,
+        "role": "source"
+      },
+      "item": {
+        "role": "absent"
+      },
+      "request": {
+        "fields": true,
+        "role": "sink"
+      },
+      "result": {
+        "fields": true,
+        "role": "source"
+      },
+      "terminal": {
+        "role": "absent"
+      }
+    },
+    "query": {
+      "cleanup": {
+        "role": "not_selectable"
+      },
+      "error": {
+        "fields": false,
+        "role": "source"
+      },
+      "item": {
+        "role": "absent"
+      },
+      "request": {
+        "fields": true,
+        "role": "sink"
+      },
+      "result": {
+        "fields": true,
+        "role": "source"
+      },
+      "terminal": {
+        "role": "absent"
+      }
+    },
+    "store_write": {
+      "cleanup": {
+        "role": "absent"
+      },
+      "error": {
+        "role": "absent"
+      },
+      "item": {
+        "role": "absent"
+      },
+      "request": {
+        "fields": true,
+        "role": "sink"
+      },
+      "result": {
+        "role": "absent"
+      },
+      "terminal": {
+        "role": "absent"
+      }
+    },
+    "stream": {
+      "cleanup": {
+        "role": "not_selectable"
+      },
+      "error": {
+        "fields": false,
+        "role": "source"
+      },
+      "item": {
+        "fields": true,
+        "role": "source"
+      },
+      "request": {
+        "fields": true,
+        "role": "sink"
+      },
+      "result": {
+        "role": "absent"
+      },
+      "terminal": {
+        "fields": false,
+        "role": "source"
+      }
+    },
+    "view": {
+      "cleanup": {
+        "role": "absent"
+      },
+      "error": {
+        "role": "absent"
+      },
+      "item": {
+        "role": "absent"
+      },
+      "request": {
+        "fields": true,
+        "role": "sink"
+      },
+      "result": {
+        "role": "absent"
+      },
+      "terminal": {
+        "role": "absent"
+      }
+    }
+  },
+  "node_kinds": [
+    "source",
+    "sink"
+  ],
+  "result_ports": [
+    "error",
+    "item",
+    "terminal"
+  ],
+  "rule_statuses": [
+    "passed",
+    "violated",
+    "unsupported",
+    "unresolved"
+  ],
+  "schema_version": 1,
+  "unresolved_reasons": [
+    "unknown_input",
+    "unknown_capability",
+    "port_not_on_operation_kind",
+    "unknown_field",
+    "not_a_list",
+    "unknown_variant",
+    "path_not_traversable"
+  ]
+}

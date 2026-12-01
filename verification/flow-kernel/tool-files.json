@@ -1,0 +1,26 @@
+{
+  "windows": {
+    "cargo-verus.exe": "1022fe2f3e7374a0e6ace553dfd3de404a5159e55afd14d2c9ab2ef7567d2791",
+    "libverus_builtin.rlib": "8d50ee7cfe2b53f8705811e9878a94f370cb1adae6d3047826aadafac0af1819",
+    "libvstd.rlib": "70322e6b62d3606a6d3d77aae1ab7550336241247e9523dc51a9ab57d68fb51e",
+    "rust_verify.exe": "dadd6031bce647c67a724ba0e686c4d9dc1f72e24ac697f505bbefbd0d160ade",
+    "version.json": "a72f45685ad12bcab7a5749762c239210f29b1062be8da4a0da7701837f12deb",
+    "verus_builtin_macros.dll": "1a0102ac91aab3cfe29551eb9606d040a3c3c1459e33f5da981db30c98886f61",
+    "verus_state_machines_macros.dll": "0f87ce758c496553334f5cc1a7d86436d2411319a7bea2a188db61ff9043963d",
+    "verus.exe": "bc646b6b8fc2780ce305f44dae27ff10f6c8b595343966d525c1d7e080ae2916",
+    "vstd.vir": "56d7dc241dc98342455c4f2c4081d3db24971c79f39f6668bc8756817fa227bc",
+    "z3.exe": "469de2006052e73177412986ae947e82e102984d467ef5430aca8c84e1adb23e"
+  },
+  "linux": {
+    "cargo-verus": "c2a647bc0376f9de2d1598c387ab75ffc26c9862e0d19ba295a3954fce47d5dd",
+    "libverus_builtin_macros.so": "d56f6390294f8fc8555b9925e987901ab97640df099f8acbd1f3827eb7e87ab5",
+    "libverus_builtin.rlib": "ee983b2ec154ab2f3f6647d338a30b883666e84e51eabc8cb70289344e0b6eea",
+    "libverus_state_machines_macros.so": "bc4564c0d3e0bbfce61b32e4da55abbefd2087317ebb54701d05da16744189e2",
+    "libvstd.rlib": "944ce074363c908c78065c2d30071c07199de5201433e3e08735d7de18f677de",
+    "rust_verify": "30d4325219c3d84b8d7512087a9068939687f740409d2bcf25cdc3174adb19c6",
+    "version.json": "bb4c4ccde2d4e8f3828f9a64ad0834908c0416e3fe54292faff2f8bbf7669705",
+    "verus": "1208c995c8e5244577693eba311d34bc2050c4acf984e10c4c7baf2003abff14",
+    "vstd.vir": "d1cb177bedae2c0b7a4f1a296682fce0d159390e276fcfb0fb8b96235760cb9b",
+    "z3": "e583c4186a45e72411fa2cb2048401eed03f0f8e5f24694676a8f6271a50b765"
+  }
+}

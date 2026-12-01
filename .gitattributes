@@ -1,0 +1,19 @@
+# Normalize text files to LF across platforms so byte-pinned fixtures and tests
+# produce identical results on Windows and Linux checkouts.
+* text=auto eol=lf
+
+# Pinned byte snapshots and generated digests must survive checkout unchanged.
+LICENSE -text -whitespace
+fixtures/formatting/tables.json -text
+fixtures/uix-assets/RobotoMono-LICENSE.txt -text
+fixtures/uix-assets/*.woff2 -text
+fixtures/uix-assets/*.jpg -text
+fixtures/uix-assets/*.webp -text
+fixtures/uix-assets/OFL.txt -text -whitespace
+examples/uix-presentation/assets/* -text
+# These upstream text snapshots retain their original whitespace in pinned digests.
+examples/uix-presentation/assets/OFL.txt -whitespace
+examples/components/assets/* -text
+examples/components/assets/OFL.txt -whitespace
+# Flow contract fixtures are compared byte for byte; canonical forms have no trailing newline.
+fixtures/flow-contract/** -text

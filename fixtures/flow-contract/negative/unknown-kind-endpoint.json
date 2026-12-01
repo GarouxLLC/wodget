@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "store",
+        "store": "session",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

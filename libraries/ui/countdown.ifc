@@ -1,0 +1,10 @@
+module {
+  export record Countdown {
+    milliseconds: number;
+    token: text;
+    paused: bool;
+  }
+  export record CountdownTick {
+    token: text;
+  }
+}

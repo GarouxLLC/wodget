@@ -1,0 +1,1485 @@
+app "Wodget" {
+  import {
+    Empty,
+    Route,
+    Location,
+    Program,
+    Problem,
+    Compiled,
+    ComponentName,
+    PlaygroundQuery,
+    PlaygroundExample,
+    RuleResult,
+    ContractRequest,
+    ContractView,
+    ContractRule,
+    route_key,
+    component_name,
+    example_name,
+    chosen_example,
+    playground,
+    error_page,
+    contract_text,
+    unread_contract,
+    unavailable_contract,
+    flow_sentence
+  } from "./types.wodget";
+  import {
+    flow_checks,
+    has_repository,
+    hello_source_url,
+    browser_compiler_url,
+    component_docs,
+    playground_examples,
+    default_example,
+    error_codes
+  } from "./content.wodget";
+  import {
+    FlowExplorer
+  } from "./flow.wodget";
+  import {
+    ContractEditor
+  } from "./contract.wodget";
+  import {
+    Tabs,
+    TabsActivation
+  } from "./libraries/ui/tabs.ifc";
+  import {
+    SelectionItem
+  } from "./libraries/ui/selection.ifc";
+  import {
+    DisclosureDemo
+  } from "./examples/components/disclosure.wodget";
+  import {
+    FormFieldDemo
+  } from "./examples/components/form-field.wodget";
+  import {
+    TabsDemo
+  } from "./examples/components/tabs.wodget";
+  import {
+    ListboxDemo
+  } from "./examples/components/listbox.wodget";
+  import {
+    MenuDemo
+  } from "./examples/components/menu-button.wodget";
+  import {
+    ComboboxDemo
+  } from "./examples/components/combobox.wodget";
+  import {
+    NoticesDemo
+  } from "./examples/components/notices.wodget";
+  import {
+    SelectionToolbarDemo
+  } from "./examples/components/selection-toolbar.wodget";
+  import {
+    DocumentOutlineDemo
+  } from "./examples/components/document-outline.wodget";
+  import {
+    SplitPaneDemo
+  } from "./examples/components/split-pane.wodget";
+  import {
+    CommentComposerDemo
+  } from "./examples/components/comment-composer.wodget";
+  import {
+    AnchoredPopoverDemo
+  } from "./examples/components/anchored-popover.wodget";
+  import {
+    Disclosure
+  } from "./libraries/ui/disclosure.ifc";
+  import {
+    FocusInput,
+    FocusReply
+  } from "./libraries/ui/focus.ifc";
+  import {
+    Outfit,
+    OutfitMedium
+  } from "./examples/components/fonts.wodget";
+  asset outfit_semibold: font from "./examples/components/assets/Outfit-SemiBold.ttf" licenses ["./examples/components/assets/OFL.txt"];
+  font OutfitSemibold {
+    regular: outfit_semibold;
+    weight: 600;
+    style: normal;
+    display: swap;
+  }
+  layout workspace;
+  capability location stream(Empty) -> Location;
+  capability navigate mutation(Route) -> Location;
+  capability compile_program mutation(Program) -> Compiled;
+  capability run_program mutation(Program) -> Compiled;
+  capability describe_contract mutation(ContractRequest) -> ContractView;
+  capability open_repository mutation(text) -> Empty;
+  capability focus_input mutation(FocusInput) -> FocusReply;
+  style {
+    :root {
+      color-scheme: light;
+      --ink: #262b26;
+      --ink-2: #5e6b57;
+      --ink-3: #8f9e85;
+      --surface: #ffffff;
+      --surface-2: #fafbfa;
+      --line: #dde3dc;
+      --line-2: #c8d1c6;
+      --link: #0f5f54;
+      --link-hover: #12786a;
+      --teal: #66decc;
+      --source: #5a2fd0;
+      --source-bg: #f6f3fe;
+      --source-line: #dfd6fa;
+      --policy: #7a5a17;
+      --policy-rule: #9a7325;
+      --policy-bg: #fbf7eb;
+      --policy-line: #ece0be;
+      --admit: #12786a;
+      --admit-bg: #eef8f6;
+      --admit-line: #c7e6df;
+      --ok: #3f7a55;
+      --info-bg: #dff2ee;
+      --crit: #a8443a;
+      --crit-bg: #f6e5e2;
+      --primary-bg: #262b26;
+      --primary-fg: #ffffff;
+      --primary-hover: #333a32;
+      --cta-card-bg: #262b26;
+      --cta-card-fg: #edf0ed;
+      --cta-card-muted: #c2ccc0;
+      --cta-accent-bg: #66decc;
+      --cta-accent-fg: #1a1e1a;
+      --cta-accent-hover: #83e6d7;
+      --cta-ghost-bg: #333a32;
+      --cta-ghost-fg: #ffffff;
+      --cta-ghost-hover: #40493e;
+      --shadow: 0 1px 2px #262b260f, 0 1px 8px #262b260a;
+      --code-bg: #262b26;
+      --code-ink: #edf0ed;
+      --font: Outfit, system-ui, sans-serif;
+      --font-medium: OutfitMedium, system-ui, sans-serif;
+      --font-strong: OutfitSemibold, system-ui, sans-serif;
+      --mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --ink: #e8ede7;
+        --ink-2: #a8b4a4;
+        --ink-3: #7b8878;
+        --surface: #1f241e;
+        --surface-2: #242a23;
+        --line: #333a32;
+        --line-2: #414a3f;
+        --link: #7fe3d3;
+        --link-hover: #a6eee2;
+        --source: #a98cf5;
+        --source-bg: #262137;
+        --source-line: #3c3457;
+        --policy: #d3ae63;
+        --policy-rule: #d3ae63;
+        --policy-bg: #2d271a;
+        --policy-line: #493f28;
+        --admit: #66decc;
+        --admit-bg: #172b28;
+        --admit-line: #274a44;
+        --ok: #7fbf95;
+        --info-bg: #12302c;
+        --crit: #e08a7e;
+        --crit-bg: #361f1c;
+        --primary-bg: #e8ede7;
+        --primary-fg: #1b201b;
+        --primary-hover: #ffffff;
+        --cta-card-bg: #1a1f1a;
+        --cta-card-fg: #edf0ed;
+        --cta-card-muted: #b5c2b0;
+        --cta-accent-bg: #66decc;
+        --cta-accent-fg: #1a1e1a;
+        --cta-accent-hover: #83e6d7;
+        --cta-ghost-bg: #2c332b;
+        --cta-ghost-fg: #edf0ed;
+        --cta-ghost-hover: #394238;
+        --shadow: 0 1px 2px #0000004d, 0 2px 12px #00000033;
+        --code-bg: #1b201b;
+      }
+    }
+    .workspace {
+      max-width: 1248px;
+      margin: 0 auto;
+      padding: 0 24px 48px;
+      color: var(--ink);
+      font-family: var(--font);
+      font-size: 16px;
+      line-height: 1.6;
+    }
+    .workspace a {
+      color: var(--link);
+    }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 36px;
+      align-items: center;
+      margin-top: 44px;
+    }
+    .hero-eyebrow {
+      display: inline-block;
+      margin: 0;
+      padding: 4px 11px;
+      border-radius: 999px;
+      background: var(--info-bg);
+      color: var(--link);
+      font-family: var(--font-strong);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .hero-title {
+      margin: 16px 0 0;
+      font-family: var(--font-strong);
+      font-size: 46px;
+      font-weight: 600;
+      line-height: 1.08;
+      letter-spacing: -1.2px;
+    }
+    .line {
+      display: block;
+    }
+    .lede {
+      max-width: 56ch;
+      margin: 18px 0 0;
+      font-size: 17.5px;
+      line-height: 1.62;
+      color: var(--ink-2);
+    }
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      margin-top: 24px;
+    }
+    .workspace .cta-link {
+      padding: 8px 6px;
+      color: var(--link);
+      font-family: var(--font-strong);
+      font-size: 15px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .workspace .cta-link:hover {
+      color: var(--link-hover);
+      text-decoration: underline;
+    }
+    .stack-card {
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .stack-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .stack-kicker {
+      font-family: var(--font-strong);
+      font-size: 12.5px;
+      font-weight: 600;
+      letter-spacing: 0.4px;
+      color: var(--ink-2);
+    }
+    .stack-badge {
+      padding: 3px 9px;
+      border-radius: 6px;
+      background: var(--info-bg);
+      color: var(--admit);
+      font-family: var(--font-strong);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .stack-layer {
+      padding: 12px 14px;
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--line-2);
+      border-radius: 8px;
+      background: var(--surface-2);
+    }
+    .stack-source {
+      background: var(--source-bg);
+      border-color: var(--source-line);
+      border-left-color: var(--source);
+    }
+    .stack-policy {
+      background: var(--policy-bg);
+      border-color: var(--policy-line);
+      border-left-color: var(--policy-rule);
+    }
+    .stack-admit {
+      background: var(--admit-bg);
+      border-color: var(--admit-line);
+      border-left-color: var(--admit);
+    }
+    .stack-layer-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .stack-file {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .stack-role {
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .stack-desc {
+      margin: 5px 0 0;
+      font-size: 13.5px;
+      line-height: 1.5;
+      color: var(--ink-2);
+    }
+    .feature-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 16px;
+      margin-top: 36px;
+    }
+    .feature-card {
+      padding: 20px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .feature-bar {
+      display: block;
+      width: 32px;
+      height: 4px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    .bar-source {
+      background: var(--source);
+    }
+    .bar-admit {
+      background: var(--admit);
+    }
+    .bar-policy {
+      background: var(--policy-rule);
+    }
+    .feature-title {
+      margin: 0;
+      font-family: var(--font-strong);
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--ink);
+    }
+    .feature-body {
+      margin: 8px 0 0;
+      font-size: 14.5px;
+      line-height: 1.58;
+      color: var(--ink-2);
+    }
+    .start-card {
+      margin-top: 56px;
+      padding: 28px 32px;
+      border-radius: 12px;
+      background: var(--cta-card-bg);
+      color: var(--cta-card-fg);
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px 32px;
+    }
+    .start-copy {
+      max-width: 58ch;
+    }
+    .start-title {
+      margin: 0;
+      font-family: var(--font-strong);
+      font-size: 22px;
+      font-weight: 600;
+      color: var(--cta-card-fg);
+    }
+    .start-body {
+      margin: 8px 0 0;
+      font-size: 15px;
+      line-height: 1.55;
+      color: var(--cta-card-muted);
+    }
+    .start-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+    }
+    .workspace .cta-accent {
+      display: inline-block;
+      padding: 9px 15px;
+      border-radius: 6px;
+      background: var(--cta-accent-bg);
+      color: var(--cta-accent-fg);
+      font-family: var(--font-strong);
+      font-size: 14px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+    .workspace .cta-accent:hover {
+      background: var(--cta-accent-hover);
+      color: var(--cta-accent-fg);
+    }
+    .workspace .cta-ghost {
+      display: inline-block;
+      padding: 9px 15px;
+      border-radius: 6px;
+      background: var(--cta-ghost-bg);
+      color: var(--cta-ghost-fg);
+      font-family: var(--font-medium);
+      font-size: 14px;
+      font-weight: 500;
+      text-decoration: none;
+    }
+    .workspace .cta-ghost:hover {
+      background: var(--cta-ghost-hover);
+      color: var(--cta-ghost-fg);
+    }
+    .workspace .cta-dark-link {
+      display: inline-block;
+      margin-top: 4px;
+      font-size: 13.5px;
+      color: var(--cta-accent-bg);
+      text-decoration: none;
+    }
+    .workspace .cta-dark-link:hover {
+      color: var(--cta-accent-hover);
+      text-decoration: underline;
+    }
+    .workspace .cta-secondary {
+      padding: 9px 15px;
+      border: 1px solid var(--line-2);
+      border-radius: 6px;
+      color: var(--ink);
+      font-family: var(--font-medium);
+      font-size: 15px;
+      font-weight: 500;
+      text-decoration: none;
+    }
+    .workspace .cta-secondary:hover {
+      border-color: var(--ink-3);
+      color: var(--ink);
+    }
+    .examples {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 20px;
+      font-size: 14px;
+    }
+    .examples-label {
+      color: var(--ink-2);
+    }
+    .workspace .example-link {
+      padding: 5px 12px;
+      border: 1px solid var(--line-2);
+      border-radius: 999px;
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .workspace .example-link:hover {
+      border-color: var(--ink-3);
+      color: var(--ink);
+    }
+    .workspace .example-current {
+      border-color: var(--admit);
+      background: var(--info-bg);
+    }
+    .example-summary {
+      max-width: 80ch;
+      margin: 8px 0 0;
+      color: var(--ink-2);
+      font-size: 14px;
+    }
+    .pane-contract {
+      grid-column: 1 / -1;
+      border-top-color: var(--policy-rule);
+    }
+    .contract-modes {
+      padding: 10px 14px 0;
+    }
+    .editor-contract {
+      min-height: 240px;
+      margin-top: 10px;
+      border-radius: 6px;
+    }
+    .rule-results {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 10px 0 0;
+      padding: 0;
+      list-style: none;
+    }
+    .rule-result {
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      font-family: var(--mono);
+      font-size: 12.5px;
+    }
+    .rule-passed {
+      color: var(--admit);
+      background: var(--info-bg);
+      border-color: var(--info-bg);
+    }
+    .rule-violated {
+      color: var(--crit);
+      background: var(--crit-bg);
+      border-color: var(--crit-bg);
+    }
+    .workspace .problem-link {
+      color: var(--crit);
+    }
+    .problem-file {
+      font-family: var(--mono);
+    }
+    .workspace .cta {
+      display: inline-block;
+      padding: 10px 16px;
+      border-radius: 6px;
+      background: var(--primary-bg);
+      color: var(--primary-fg);
+      font-family: var(--font-medium);
+      font-size: 15px;
+      font-weight: 500;
+      text-decoration: none;
+    }
+    .workspace .cta:hover {
+      background: var(--primary-hover);
+      color: var(--primary-fg);
+    }
+    .pair {
+      display: grid;
+      grid-template-columns: 1.2fr 1fr;
+      gap: 14px;
+      margin-top: 36px;
+      align-items: start;
+    }
+    .pair .pane-source .code {
+      max-height: 980px;
+    }
+    .pair-side {
+      display: grid;
+      gap: 14px;
+      align-content: start;
+    }
+    .section-lede {
+      max-width: 68ch;
+      margin: 12px 0 0;
+      color: var(--ink-2);
+    }
+    .flow-stage {
+      margin-top: 24px;
+      padding: 18px 20px 20px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .pane {
+      border: 1px solid var(--line);
+      border-top: 3px solid var(--line-2);
+      border-radius: 10px;
+      overflow: hidden;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .pane-source {
+      border-top-color: var(--source);
+    }
+    .pane-policy {
+      border-top-color: var(--policy-rule);
+    }
+    .pane-admit {
+      border-top-color: var(--admit);
+    }
+    .pane-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 11px 15px;
+      border-bottom: 1px solid var(--line);
+      font-size: 13.5px;
+    }
+    .pane-file {
+      font-family: var(--font-strong);
+      font-weight: 600;
+    }
+    .owner-source {
+      color: var(--source);
+    }
+    .owner-policy {
+      color: var(--policy);
+    }
+    .owner-admit {
+      color: var(--admit);
+    }
+    .code {
+      margin: 0;
+      padding: 14px 16px;
+      overflow: auto;
+      max-height: 560px;
+      color: var(--code-ink);
+      background: var(--code-bg);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      white-space: pre;
+    }
+    .verdict {
+      white-space: pre-wrap;
+    }
+    .section-title {
+      margin: 80px 0 0;
+      font-family: var(--font-strong);
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.4px;
+    }
+    .owners {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 32px;
+      margin-top: 28px;
+    }
+    .pillars {
+      max-width: 980px;
+      margin: 24px 0 0;
+    }
+    .pillar {
+      display: grid;
+      grid-template-columns: minmax(0, 300px) minmax(0, 1fr);
+      gap: 24px;
+      padding: 18px 0;
+      border-top: 1px solid var(--line);
+    }
+    .pillar:last-child {
+      border-bottom: 1px solid var(--line);
+    }
+    .pillar dt {
+      font-family: var(--font-strong);
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.35;
+    }
+    .pillar dd {
+      margin: 0;
+      color: var(--ink-2);
+    }
+    .owner {
+      padding-top: 14px;
+      border-top: 3px solid var(--line-2);
+    }
+    .owner-title {
+      margin: 0 0 8px;
+      font-family: var(--font-strong);
+      font-size: 17px;
+      font-weight: 600;
+    }
+    .owner p {
+      margin: 0;
+      color: var(--ink-2);
+    }
+    .border-source {
+      border-top-color: var(--source);
+    }
+    .border-policy {
+      border-top-color: var(--policy-rule);
+    }
+    .border-admit {
+      border-top-color: var(--admit);
+    }
+    .limits {
+      margin: 12px 0 0;
+      padding-left: 20px;
+      color: var(--ink-2);
+      font-size: 14.5px;
+      line-height: 1.6;
+    }
+    .limits li {
+      margin-top: 8px;
+    }
+    .playground-title {
+      margin: 36px 0 0;
+      font-family: var(--font-strong);
+      font-size: 30px;
+      font-weight: 600;
+      letter-spacing: -0.6px;
+    }
+    .editors {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 14px;
+      margin-top: 24px;
+    }
+    .editor {
+      display: block;
+      width: 100%;
+      min-height: 460px;
+      padding: 14px 16px;
+      border: 0;
+      resize: vertical;
+      color: var(--code-ink);
+      background: var(--code-bg);
+      caret-color: var(--teal);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+    }
+    .editor-policy {
+      min-height: 220px;
+    }
+    .editors .pane {
+      display: flex;
+      flex-direction: column;
+    }
+    .editors .editor {
+      flex: 1;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 18px;
+    }
+    .button {
+      padding: 7px 13px;
+      border: 1px solid var(--line-2);
+      border-radius: 6px;
+      background: var(--surface);
+      color: var(--ink);
+      font-family: var(--font-medium);
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .button:hover {
+      border-color: var(--ink-3);
+    }
+    .button-primary {
+      border-color: var(--primary-bg);
+      background: var(--primary-bg);
+      color: var(--primary-fg);
+    }
+    .button-primary:hover {
+      border-color: var(--primary-hover);
+      background: var(--primary-hover);
+    }
+    .status {
+      margin: 14px 0 0;
+      font-size: 14px;
+    }
+    .status-ok {
+      color: var(--ok);
+    }
+    .status-error {
+      color: var(--crit);
+    }
+    .problems {
+      margin: 10px 0 0;
+      padding: 0;
+      list-style: none;
+      font-size: 13px;
+    }
+    .problem {
+      margin-top: 6px;
+      padding: 11px 13px;
+      border-radius: 6px;
+      background: var(--crit-bg);
+      color: var(--crit);
+    }
+    .problem-code {
+      font-family: var(--mono);
+      font-weight: 600;
+    }
+    .outputs {
+      margin: 10px 0 0;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .page:focus {
+      outline: none;
+    }
+    .component-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 14px;
+      margin-top: 24px;
+    }
+    .workspace .component-card {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 15px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+      color: var(--ink);
+      text-decoration: none;
+    }
+    .workspace .component-card:hover {
+      border-color: var(--ink-3);
+      color: var(--ink);
+    }
+    .component-card-name {
+      font-family: var(--font-strong);
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .component-card-summary {
+      font-size: 14px;
+      color: var(--ink-2);
+    }
+    .workspace .back-link {
+      display: inline-block;
+      margin-top: 24px;
+      font-size: 14px;
+    }
+    .component-summary {
+      max-width: 72ch;
+      margin: 10px 0 0;
+      font-size: 17px;
+      color: var(--ink-2);
+    }
+    .component-stage {
+      margin-top: 24px;
+      padding: 24px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--surface);
+      box-shadow: var(--shadow);
+    }
+    .component-details {
+      display: grid;
+      grid-template-columns: 1.4fr 1fr;
+      gap: 14px;
+      margin-top: 14px;
+      align-items: start;
+    }
+    .component-reference {
+      font-size: 14px;
+    }
+    .api-generics {
+      margin: 12px 0 8px;
+      font-size: 13px;
+      color: var(--ink-2);
+    }
+    .api-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .api-member {
+      display: flex;
+      gap: 12px;
+      padding: 7px 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .api-kind {
+      flex: 0 0 48px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+    }
+    .api-signature {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--ink);
+    }
+    .api-links {
+      display: flex;
+      gap: 16px;
+      margin: 16px 0 0;
+      font-size: 13.5px;
+    }
+    .announcer {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      margin: -1px;
+      padding: 0;
+      overflow: hidden;
+      white-space: nowrap;
+      border: 0;
+    }
+    .hint {
+      max-width: 72ch;
+      color: var(--ink-2);
+      font-size: 14px;
+    }
+    @media (max-width: 860px) {
+      .hero-grid {
+        grid-template-columns: 1fr;
+        gap: 24px;
+        margin-top: 28px;
+      }
+      .feature-grid {
+        grid-template-columns: 1fr;
+      }
+      .start-card {
+        padding: 22px 20px;
+      }
+      .pair {
+        grid-template-columns: 1fr;
+      }
+      .owners {
+        grid-template-columns: 1fr;
+      }
+      .pillar {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 6px;
+      }
+      .editors {
+        grid-template-columns: 1fr;
+      }
+      .component-details {
+        grid-template-columns: 1fr;
+      }
+      .component-grid {
+        grid-template-columns: 1fr;
+      }
+      .hero-title {
+        font-size: 34px;
+      }
+    }
+  }
+  actor site {
+    uses location,
+    navigate,
+    compile_program,
+    run_program,
+    describe_contract,
+    open_repository,
+    focus_input;
+    state active_route: Route = {
+      tag: "Home",
+      value: null
+    };
+    state api_open: bool = false;
+    state example_key: text = "hello-world";
+    derive example: PlaygroundExample = value_or(find(playground_examples(), candidate => candidate.key == example_key), default_example());
+    state source_draft: text = "";
+    state source_edited: bool = false;
+    state policy_draft: text = "";
+    state policy_edited: bool = false;
+    state contract_draft: text = "";
+    state contract_edited: bool = false;
+    derive source: text = if source_edited then source_draft else example.source;
+    derive policy: text = if policy_edited then policy_draft else example.policy;
+    derive contract: text = if contract_edited then contract_draft else example.contract;
+    state contract_modes: list<SelectionItem<text>> = [ {
+      key: "text",
+      label: "Text",
+      disabled: false
+    }, {
+      key: "visual",
+      label: "Visual",
+      disabled: false
+    }];
+    state contract_mode: option<text> = "text";
+    state contract_view: ContractView = {
+      ok: false,
+      problems: [],
+      sources: [],
+      sinks: [],
+      rules: []
+    };
+    state contract_rules: list<ContractRule> = [];
+    state contract_busy: bool = false;
+    state status: text = "Check or run the program. It compiles in this browser tab; nothing is uploaded.";
+    state failed: bool = false;
+    state problems: list<Problem> = [];
+    state outputs: list<text> = [];
+    state flow_status: text = "";
+    state rule_results: list<RuleResult> = [];
+    resource place: Location = location(Empty {}) ready arrived;
+    action arrived(value: Location) {
+      set active_route = value_or(value.route, Route::Home());
+      if (chosen_example(value.route, example_key) != example_key && any(playground_examples(), candidate => candidate.key == chosen_example(value.route, example_key))) {
+        set example_key = chosen_example(value.route, example_key);
+        set source_edited = false;
+        set policy_edited = false;
+        set contract_edited = false;
+        set contract_view = unread_contract();
+        set contract_rules = [];
+        set contract_mode = "text";
+        set problems = [];
+        set outputs = [];
+        set rule_results = [];
+        set flow_status = "";
+        set failed = false;
+        set status = "Check or run the program. It compiles in this browser tab; nothing is uploaded.";
+      }
+    }
+    action check() {
+      set status = "Checking…";
+      await settled result = compile_program(Program {
+        source: source,
+        policy: policy,
+        contract: contract,
+        modules: example.modules
+      });
+      match (result) {
+        Returned(compiled) => {
+          set problems = compiled.problems;
+          set outputs = compiled.outputs;
+          set rule_results = compiled.rules;
+          set flow_status = compiled.flow_status;
+          set failed = !compiled.ok;
+          set status = (if compiled.ok then "Admitted. The program type-checks against its policy. " else "The compiler rejected the program. ") + flow_sentence(compiled.flow_status, length(compiled.rules));
+        }
+        Failed(problem) => {
+          set failed = true;
+          set status = "The browser compiler could not run: " + text(problem.code);
+        }
+        Cancelled => {
+          set status = "Check cancelled.";
+        }
+        Unknown(receipt) => {
+          set status = "The check did not finish. Try again.";
+        }
+      }
+    }
+    action run() {
+      set status = "Compiling…";
+      await settled result = run_program(Program {
+        source: source,
+        policy: policy,
+        contract: contract,
+        modules: example.modules
+      });
+      match (result) {
+        Returned(compiled) => {
+          set problems = compiled.problems;
+          set outputs = compiled.outputs;
+          set rule_results = compiled.rules;
+          set flow_status = compiled.flow_status;
+          set failed = !compiled.ok;
+          set status = (if compiled.ok then "Admitted and running in the preview frame. " else "The compiler rejected the program. ") + flow_sentence(compiled.flow_status, length(compiled.rules));
+        }
+        Failed(problem) => {
+          set failed = true;
+          set status = "The browser compiler could not run: " + text(problem.code);
+        }
+        Cancelled => {
+          set status = "Run cancelled.";
+        }
+        Unknown(receipt) => {
+          set status = "The run did not finish. Try again.";
+        }
+      }
+    }
+    action load_contract() concurrency latest {
+      set contract_busy = true;
+      await settled result = describe_contract(ContractRequest {
+        source: source,
+        contract: contract,
+        modules: example.modules
+      });
+      set contract_busy = false;
+      match (result) {
+        Returned(view) => {
+          set contract_view = view;
+          set contract_rules = view.rules;
+        }
+        Failed(problem) => {
+          set contract_view = unavailable_contract(text(problem.code));
+        }
+        Cancelled => {}
+        Unknown(receipt) => {}
+      }
+    }
+    action choose_contract_mode(value: option<text>) concurrency latest {
+      set contract_mode = value;
+      if (value_or(value, "") == "visual") {
+        set contract_busy = true;
+        await settled result = describe_contract(ContractRequest {
+          source: source,
+          contract: contract,
+          modules: example.modules
+        });
+        set contract_busy = false;
+        match (result) {
+          Returned(view) => {
+            set contract_view = view;
+            set contract_rules = view.rules;
+          }
+          Failed(problem) => {
+            set contract_view = unavailable_contract(text(problem.code));
+          }
+          Cancelled => {}
+          Unknown(receipt) => {}
+        }
+      }
+    }
+    action edit_rules(rules: list<ContractRule>) {
+      set contract_rules = rules;
+      set contract_draft = contract_text(contract_view, rules);
+      set contract_edited = true;
+    }
+    action focus(target: element_ref<focusable>) concurrency latest lifetime actor {
+      let reply = await focus_input(FocusInput {
+        target: target,
+        prevent_scroll: true
+      });
+    }
+    action toggle_api(next: bool) {
+      set api_open = next;
+    }
+    action edit_source(value: text) {
+      set source_draft = value;
+      set source_edited = true;
+    }
+    action edit_policy(value: text) {
+      set policy_draft = value;
+      set policy_edited = true;
+    }
+    action edit_contract(value: text) {
+      set contract_draft = value;
+      set contract_edited = true;
+    }
+    action reset() {
+      set source_edited = false;
+      set policy_edited = false;
+      set contract_edited = false;
+      set contract_view = unread_contract();
+      set contract_rules = [];
+      set contract_mode = "text";
+      set problems = [];
+      set outputs = [];
+      set rule_results = [];
+      set flow_status = "";
+      set failed = false;
+      set status = "Restored " + example.name + ".";
+    }
+    view {
+      <p class="announcer" role="status">{status}</p>
+      {#outlet active_route as page key route_key(page)}
+        <section class="page" focus-on-mount="true" scroll-key="page">
+          {#if route_key(page) == "home"}
+            <div class="hero-grid">
+              <div class="hero-copy">
+                <p class="hero-eyebrow">Capability-based UI language &amp; compiler</p>
+                <h1 class="hero-title">
+                  <span class="line">Let agents build the UI.</span>
+                  <span class="line">Focus your review on the code that counts.</span>
+                </h1>
+                <p class="lede">Wodget lets your agents build user interfaces with verifiable security properties. Security-sensitive effects like API connections and loading third-party assets are separated from presentation and display logic, so your agent can develop the visual design freely while you focus your review on the capability code.</p>
+                <div class="cta-row">
+                  <a class="cta" route:navigate={playground("benefits-intake")}>Try the Playground</a>
+                  <a class="cta-secondary" route:navigate={Route::Guide()}>Read the Guide</a>
+                  <a class="cta-link" route:navigate={Route::Why()}>Why Wodget</a>
+                </div>
+              </div>
+              <aside class="stack-card" aria-label="Separated ownership layers">
+                <div class="stack-head">
+                  <span class="stack-kicker">Separated by design</span>
+                  <span class="stack-badge">Verified at compile time</span>
+                </div>
+                <div class="stack-layer stack-source">
+                  <div class="stack-layer-top">
+                    <span class="stack-file owner-source">app.wodget</span>
+                    <span class="stack-role">Agent-authored</span>
+                  </div>
+                  <p class="stack-desc">Layout, state, styling, animation, and display logic. Cannot call arbitrary APIs or load unlisted third-party assets.</p>
+                </div>
+                <div class="stack-layer stack-policy">
+                  <div class="stack-layer-top">
+                    <span class="stack-file owner-policy">policy.json</span>
+                    <span class="stack-role">Owner-reviewed</span>
+                  </div>
+                  <p class="stack-desc">Declares approved API capabilities, endpoints, and third-party asset grants in one auditable file.</p>
+                </div>
+                <div class="stack-layer stack-admit">
+                  <div class="stack-layer-top">
+                    <span class="stack-file owner-admit">flow.contract.json</span>
+                    <span class="stack-role">Compiler-checked</span>
+                  </div>
+                  <p class="stack-desc">PII and PHI allowed on screen, rejected before build if routed to an unapproved external API integration.</p>
+                </div>
+              </aside>
+            </div>
+            <div class="feature-grid">
+              <article class="feature-card">
+                <span class="feature-bar bar-source"></span>
+                <h2 class="feature-title">Capability-based separation</h2>
+                <p class="feature-body">Security-sensitive effects like API connections and loading third-party assets live behind explicit capabilities, separate from presentation, animation, and display logic.</p>
+              </article>
+              <article class="feature-card">
+                <span class="feature-bar bar-admit"></span>
+                <h2 class="feature-title">Compiler-verified flow contracts</h2>
+                <p class="feature-body">Control the flow of information through your application with a contract verified by the Wodget compiler. Allow sensitive data like PII or PHI on screen while blocking it from unapproved APIs; violations fail to compile.</p>
+              </article>
+              <article class="feature-card">
+                <span class="feature-bar bar-policy"></span>
+                <h2 class="feature-title">Review the code that counts</h2>
+                <p class="feature-body">By isolating the security-sensitive parts of frontend development, developers focus their review on the capability boundary while benefiting from the speed of agentic coding for display and visuals.</p>
+              </article>
+            </div>
+            <h2 class="section-title">See a flow contract stop a leak at compile time</h2>
+            <p class="section-lede">An applicant enters an SSN into an intake form. The policy lets the intake actor file it with the system of record and post a status to a public lobby screen. The owner's flow contract adds one rule: nothing that depends on the SSN may reach <code>post_status</code>. The compiler checked each edit below when this site was built.</p>
+            <div class="flow-stage">
+              <FlowExplorer checks={flow_checks()} on:focus_requested={focus(event)}></FlowExplorer>
+            </div>
+            <section class="start-card" aria-label="Start building with Wodget">
+              <div class="start-copy">
+                <h2 class="start-title">Start building with Wodget</h2>
+                <p class="start-body">Edit and compile programs directly in your browser in the Playground, walk through Hello World in the Guide, or explore the headless component library.</p>
+                {#if has_repository()}
+                  <a class="cta-dark-link" external:open_repository={hello_source_url()}>View Hello World in the repository</a>
+                {/if}
+              </div>
+              <div class="start-actions">
+                <a class="cta-accent" route:navigate={playground("hello-world")}>Open Playground</a>
+                <a class="cta-ghost" route:navigate={Route::GetStarted()}>Get started</a>
+                <a class="cta-ghost" route:navigate={Route::Components()}>Components</a>
+              </div>
+            </section>
+          {:else}
+            {#if route_key(page) == "playground"}
+              <h1 class="playground-title">Playground</h1>
+              <p class="hint">Edit the source, the policy or the flow contract, then check or run the program. The compiler runs as WebAssembly inside this page through capabilities that this page's own policy grants. Nothing is uploaded, and the preview runs in a sandboxed frame with no network access.</p>
+              {#if has_repository()}
+                <p class="hint">
+                  <a external:open_repository={browser_compiler_url()}>Read the browser compiler's source</a>
+                </p>
+              {/if}
+              <nav class="examples" aria-label="Examples">
+                <span class="examples-label">Examples</span>
+                {#each playground_examples() as choice key choice.key}
+                  <a
+                    class={if choice.key == example.key then "example-link example-current" else "example-link"}
+                    route:navigate={playground(choice.key)}
+                  >{choice.name}</a>
+                {/each}
+              </nav>
+              <p class="example-summary">{example.summary}{if length(example.modules) > 0 then " It also compiles " + join(map(example.modules, file => file.path), ", ") + ", which the playground does not edit." else ""}</p>
+              <div class="editors">
+                <section class="pane pane-source">
+                  <div class="pane-head">
+                    <label class="pane-file" for="source">app.wodget</label>
+                    <span class="owner-source">Source</span>
+                  </div>
+                  <textarea
+                    id="source"
+                    class="editor"
+                    spellcheck="false"
+                    value={source}
+                    on:input={edit_source(event.value)}
+                  ></textarea>
+                </section>
+                <section class="pane pane-policy">
+                  <div class="pane-head">
+                    <label class="pane-file" for="policy">policy.json</label>
+                    <span class="owner-policy">Policy</span>
+                  </div>
+                  <textarea
+                    id="policy"
+                    class="editor editor-policy"
+                    spellcheck="false"
+                    value={policy}
+                    on:input={edit_policy(event.value)}
+                  ></textarea>
+                </section>
+                <section class="pane pane-contract">
+                  <div class="pane-head">
+                    <span class="pane-file">flow.contract.json</span>
+                    <span class="owner-policy">Flow contract. Leave it empty to check no flow rule.</span>
+                  </div>
+                  <div class="demo contract-modes">
+                    <Tabs
+                      types={text}
+                      items={contract_modes}
+                      selected={contract_mode}
+                      label="Contract editor"
+                      activation={TabsActivation::literal("automatic")}
+                      on:changed={choose_contract_mode(event)}
+                      on:focus_requested={focus(event)}
+                    >
+                      <fill name="panel" let:value="tab" let:active="active">
+                        {#if tab.key == "visual"}
+                          <ContractEditor
+                            view={contract_view}
+                            rules={contract_rules}
+                            busy={contract_busy}
+                            on:changed={edit_rules(event)}
+                            on:refresh={load_contract()}
+                          ></ContractEditor>
+                        {:else}
+                          <textarea
+                            aria-label="flow.contract.json"
+                            class="editor editor-contract"
+                            spellcheck="false"
+                            value={contract}
+                            on:input={edit_contract(event.value)}
+                          ></textarea>
+                        {/if}
+                      </fill>
+                    </Tabs>
+                  </div>
+                </section>
+              </div>
+              <div class="toolbar">
+                <button
+                  class="button button-primary"
+                  on:click={run()}
+                  disabled={run.pending || check.pending}
+                >Run</button>
+                <button class="button" on:click={check()} disabled={run.pending || check.pending}>Check</button>
+                <button class="button" on:click={reset()}>Restore {example.name}</button>
+              </div>
+              <p class={if failed then "status status-error" else "status status-ok"}>{status}</p>
+              {#if length(rule_results) > 0}
+                <ul class="rule-results" aria-label="Flow contract rules">
+                  {#each rule_results as rule key rule.id}
+                    <li
+                      class={if rule.status == "passed" then "rule-result rule-passed" else if rule.status == "violated" then "rule-result rule-violated" else "rule-result"}
+                    >{rule.id}: {rule.status}</li>
+                  {/each}
+                </ul>
+              {/if}
+              <ul class="problems">
+                {#each problems as problem key problem.id}
+                  <li class="problem">
+                    {#if any(error_codes(), code => code == problem.code)}
+                      <a
+                        class="problem-code problem-link"
+                        route:navigate={error_page(problem.code)}
+                      >{problem.code}</a>
+                    {:else}
+                      <span class="problem-code">{problem.code}</span>
+                    {/if}
+                    {#if problem.file != "app.wodget" && problem.file != ""}
+                      in <span class="problem-file">{problem.file}</span>
+                    {/if}
+                    {#if problem.line > 0}
+                      at line {text(problem.line)}, column {text(problem.column)}{/if}: {problem.message}</li>
+                {/each}
+              </ul>
+              {#if length(outputs) > 0}
+                <p class="outputs">Emitted: {join(outputs, ", ")}</p>
+              {/if}
+            {:else}
+              {#if route_key(page) == "components"}
+                <h1 class="playground-title">Component library</h1>
+                <p class="hint">Reusable, headless components from libraries/ui. Each one is controlled: you pass its value in, it reports what the user did as a typed event, and it owns no capabilities. Open one to try it and read the code that drives it.</p>
+                <div class="component-grid">
+                  {#each component_docs() as doc key doc.key}
+                    <a
+                      class="component-card"
+                      route:navigate={Route::Component(ComponentName { name: doc.key })}
+                    >
+                      <span class="component-card-name">{doc.name}</span>
+                      <span class="component-card-summary">{doc.summary}</span>
+                    </a>
+                  {/each}
+                </div>
+              {:else}
+                {#if component_name(page) != ""}
+                  <a class="back-link" route:navigate={Route::Components()}>All components</a>
+                  {#each filter(component_docs(), doc => doc.key == component_name(page)) as doc key doc.key}
+                    <h1 class="playground-title">{doc.name}</h1>
+                    <p class="component-summary">{doc.summary}</p>
+                    <section class="component-stage" aria-label="Live demo">
+                      {#if doc.key == "disclosure"}
+                        <DisclosureDemo></DisclosureDemo>
+                      {/if}
+                      {#if doc.key == "form-field"}
+                        <FormFieldDemo></FormFieldDemo>
+                      {/if}
+                      {#if doc.key == "tabs"}
+                        <TabsDemo on:focus_requested={focus(event)}></TabsDemo>
+                      {/if}
+                      {#if doc.key == "listbox"}
+                        <ListboxDemo></ListboxDemo>
+                      {/if}
+                      {#if doc.key == "menu-button"}
+                        <MenuDemo on:focus_requested={focus(event)}></MenuDemo>
+                      {/if}
+                      {#if doc.key == "combobox"}
+                        <ComboboxDemo></ComboboxDemo>
+                      {/if}
+                      {#if doc.key == "notices"}
+                        <NoticesDemo></NoticesDemo>
+                      {/if}
+                      {#if doc.key == "selection-toolbar"}
+                        <SelectionToolbarDemo></SelectionToolbarDemo>
+                      {/if}
+                      {#if doc.key == "document-outline"}
+                        <DocumentOutlineDemo></DocumentOutlineDemo>
+                      {/if}
+                      {#if doc.key == "split-pane"}
+                        <SplitPaneDemo></SplitPaneDemo>
+                      {/if}
+                      {#if doc.key == "comment-composer"}
+                        <CommentComposerDemo></CommentComposerDemo>
+                      {/if}
+                      {#if doc.key == "anchored-popover"}
+                        <AnchoredPopoverDemo></AnchoredPopoverDemo>
+                      {/if}
+                    </section>
+                    <div class="component-details">
+                      <section class="pane pane-source">
+                        <div class="pane-head">
+                          <span class="pane-file">{doc.demo_file}</span>
+                          <span class="owner-source">The code running above</span>
+                        </div>
+                        <pre class="code">{doc.usage}</pre>
+                      </section>
+                      <div class="component-reference">
+                        <Disclosure
+                          open={api_open}
+                          label={"API of " + doc.name}
+                          on:changed={toggle_api(event)}
+                        >
+                          <fill name="content">
+                            <p class="api-generics">Declared in {doc.module}{if length(doc.generics) > 0 then "; type parameters " + doc.generics else ""}</p>
+                            <ul class="api-list">
+                              {#each doc.members as member key member.key}
+                                <li class="api-member">
+                                  <span class="api-kind">{member.kind}</span>
+                                  <code class="api-signature">{member.signature}</code>
+                                </li>
+                              {/each}
+                            </ul>
+                          </fill>
+                        </Disclosure>
+                        {#if has_repository()}
+                          <p class="api-links">
+                            <a external:open_repository={doc.usage_url}>Demo source</a>
+                            <a external:open_repository={doc.source_url}>Library source</a>
+                          </p>
+                        {/if}
+                      </div>
+                    </div>
+                  {/each}
+                  {#if length(filter(component_docs(), doc => doc.key == component_name(page))) == 0}
+                    <p class="hint">There is no component called {component_name(page)}.</p>
+                  {/if}
+                {:else}
+                  <p class="hint">Opening the page…</p>
+                {/if}
+              {/if}
+            {/if}
+          {/if}
+        </section>
+      {/outlet}
+    }
+  }
+}

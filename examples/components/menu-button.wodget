@@ -1,0 +1,63 @@
+module {
+  import "./theme.wodget";
+  import {
+    MenuButton,
+    MenuItem
+  } from "../../libraries/ui/menu-button.ifc";
+  export component MenuDemo {
+    event focus_requested: element_ref<focusable>;
+    state items: list<MenuItem<text>> = [ {
+      key: "archive",
+      label: "Archive",
+      disabled: false,
+      checked: null
+    }, {
+      key: "compact",
+      label: "Compact view",
+      disabled: false,
+      checked: false
+    }, {
+      key: "delete",
+      label: "Delete",
+      disabled: true,
+      checked: null
+    }];
+    state open: bool = false;
+    state archived: number = 0;
+    state compact: bool = false;
+    action opened(value: bool) {
+      set open = value;
+    }
+    action choose(key: text) {
+      if (key == "archive") {
+        set archived = archived + 1;
+      }
+      if (key == "compact") {
+        set compact = !compact;
+      }
+      set items = map(items, item => MenuItem<text> {
+        key: item.key,
+        label: item.label,
+        disabled: item.disabled,
+        checked: if item.key == key && has_value(item.checked) then !value_or(item.checked, false) else item.checked
+      });
+    }
+    action forward(target: element_ref<focusable>) {
+      emit focus_requested(target);
+    }
+    view {
+      <div class="demo">
+        <MenuButton
+          types={text}
+          items={items}
+          open={open}
+          label="Actions"
+          on:changed={opened(event)}
+          on:chosen={choose(event)}
+          on:focus_requested={forward(event)}
+        ></MenuButton>
+        <p class="demo-state">archived {text(archived)} {if archived == 1 then "time" else "times"}; compact view is {if compact then "on" else "off"}</p>
+      </div>
+    }
+  }
+}

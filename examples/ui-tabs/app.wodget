@@ -1,0 +1,226 @@
+app "Headless tabs" {
+  import {
+    Tabs,
+    TabsOrientation,
+    TabsActivation
+  } from "../../libraries/ui/tabs.ifc";
+  import {
+    SelectionItem
+  } from "../../libraries/ui/selection.ifc";
+  import {
+    FocusInput,
+    FocusReply
+  } from "../../libraries/ui/focus.ifc";
+  layout workspace;
+  capability focus_input mutation(FocusInput) -> FocusReply;
+  component Panel {
+    prop title: text;
+    state count: number = 0;
+    action increment() {
+      set count = count + 1;
+    }
+    view {
+      <p>{title}</p>
+      <button class="increment" on:click={increment()}>Increment</button>
+      <output class="count">{count}</output>
+    }
+  }
+  style {
+    body {
+      font-family: system-ui,sans-serif;
+      line-height: 1.5;
+    }
+    .workspace {
+      max-width: 900px;
+      margin: auto;
+      padding: 24px;
+    }
+    .paper {
+      padding: 20px;
+      background: #fff8ee;
+      border: 2px solid #65543e;
+    }
+    .compact {
+      padding: 12px;
+      background: #edf4ff;
+      border: 1px solid #244c80;
+    }
+    .paper .ui-tabs-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .compact .ui-tabs-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px;
+    }
+    .paper .ui-tabs-tab {
+      padding: 12px;
+      border: 2px solid #65543e;
+    }
+    .compact .ui-tabs-tab {
+      padding: 6px;
+      border: 1px solid #244c80;
+    }
+    .ui-tabs-vertical {
+      flex-direction: column;
+    }
+    .ui-tabs-selected {
+      font-weight: 700;
+      text-decoration: underline;
+    }
+    .ui-tabs-disabled {
+      opacity: 0.5;
+    }
+    .ui-tabs-tab:focus-visible {
+      outline: 3px solid currentColor;
+      outline-offset: 2px;
+    }
+  }
+  actor main {
+    uses focus_input;
+    state items: list<SelectionItem<text>> = [ {
+      key: "a",
+      label: "Overview",
+      disabled: false
+    }, {
+      key: "b",
+      label: "Disabled",
+      disabled: true
+    }, {
+      key: "c",
+      label: "Activity",
+      disabled: false
+    }, {
+      key: "d",
+      label: "History",
+      disabled: false
+    }];
+    state selected: option<text> = "a";
+    state other: option<text> = "a";
+    state plain: option<text> = "a";
+    state disabled: bool = false;
+    state mounted: bool = true;
+    state keep: bool = false;
+    state orientation: TabsOrientation = "horizontal";
+    state activation: TabsActivation = "manual";
+    state rtl: bool = false;
+    state result: text = "";
+    action choose(value: option<text>) {
+      set selected = value;
+      set result = value_or(value, "empty");
+    }
+    action choose_other(value: option<text>) {
+      set other = value;
+    }
+    action choose_plain(value: option<text>) {
+      set plain = value;
+    }
+    action focus(target: element_ref<focusable>) concurrency latest lifetime actor {
+      let reply = await focus_input(FocusInput {
+        target: target,
+        prevent_scroll: true
+      });
+    }
+    action remove() {
+      set items = filter(items, item => !any([value_or(selected, "")], key => key == item.key));
+    }
+    action reorder() {
+      set items = reverse(items);
+    }
+    action empty() {
+      set items = [];
+    }
+    action duplicate() {
+      set items = append(items, SelectionItem<text> {
+        key: "a",
+        label: "Duplicate",
+        disabled: false
+      });
+    }
+    action disable() {
+      set disabled = !disabled;
+    }
+    action mount() {
+      set mounted = !mounted;
+    }
+    action retain() {
+      set keep = !keep;
+    }
+    action vertical() {
+      set orientation = if compare(orientation, TabsOrientation::literal("horizontal")) == 0 then TabsOrientation::literal("vertical") else TabsOrientation::literal("horizontal");
+    }
+    action automatic() {
+      set activation = if compare(activation, TabsActivation::literal("manual")) == 0 then TabsActivation::literal("automatic") else TabsActivation::literal("manual");
+    }
+    action direction() {
+      set rtl = !rtl;
+    }
+    action external() {
+      set selected = "d";
+    }
+    view {
+      <h1>Reusable tabs</h1>
+      <section class="unstyled">
+        <Tabs
+          types={text}
+          items={items}
+          selected={plain}
+          label="Unstyled tabs"
+          on:changed={choose_plain(event)}
+          on:focus_requested={focus(event)}
+        ></Tabs>
+      </section>
+      {#if mounted}
+        <section class="paper">
+          <Tabs
+            types={text}
+            items={items}
+            selected={selected}
+            label="Document tabs"
+            disabled={disabled}
+            orientation={orientation}
+            activation={activation}
+            rtl={rtl}
+            keep_mounted={keep}
+            on:changed={choose(event)}
+            on:focus_requested={focus(event)}
+          >
+            <fill name="tab" let:value="tab" let:selected="chosen" let:active="active">
+              <span>{tab.label}</span>
+              <small> synthetic</small>
+            </fill>
+            <fill name="panel" let:value="tab" let:active="active">
+              <Panel title={tab.label}></Panel>
+              <p class="panel-active">{active}</p>
+            </fill>
+          </Tabs>
+        </section>
+      {/if}
+      <section class="compact">
+        <Tabs
+          types={text}
+          items={items}
+          selected={other}
+          label="Other tabs"
+          keep_mounted={true}
+          on:changed={choose_other(event)}
+          on:focus_requested={focus(event)}
+        ></Tabs>
+      </section>
+      <p class="result">{result}</p>
+      <button class="remove" on:click={remove()}>Remove selected</button>
+      <button class="reverse" on:click={reorder()}>Reverse</button>
+      <button class="empty" on:click={empty()}>Empty</button>
+      <button class="duplicate" on:click={duplicate()}>Duplicate</button>
+      <button class="disable" on:click={disable()}>Disable</button>
+      <button class="mount" on:click={mount()}>Mount</button>
+      <button class="retain" on:click={retain()}>Keep panels</button>
+      <button class="vertical" on:click={vertical()}>Orientation</button>
+      <button class="automatic" on:click={automatic()}>Activation</button>
+      <button class="direction" on:click={direction()}>RTL</button>
+      <button class="external" on:click={external()}>Select history</button>
+    }
+  }
+}

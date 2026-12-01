@@ -1,0 +1,27 @@
+module {
+  export type FocusStatus = enum {
+    values: ["focused", "not_mounted", "not_focusable", "blocked_by_modal"];
+  };
+  export type FocusError = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  export type FocusRetry = enum {
+    values: ["never", "explicit", "reconcile"];
+  };
+  export type FocusMessage = text {
+    max_utf8_bytes: 512;
+  };
+  export record FocusProblem {
+    code: FocusError;
+    retry: FocusRetry;
+    message: FocusMessage;
+  }
+  export record FocusInput {
+    target: element_ref<focusable>;
+    prevent_scroll: bool;
+  }
+  export union FocusReply {
+    Ok(FocusStatus);
+    Error(FocusProblem);
+  }
+}

@@ -1,0 +1,1 @@
+app "Rejected anchor" {layout workspace;actor main {state value:anchor=null;view{<p>No</p>}}}

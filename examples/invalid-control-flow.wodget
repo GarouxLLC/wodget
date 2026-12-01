@@ -1,0 +1,18 @@
+// Compiles with no flow contract. Checked with
+// --flow-contract=examples/invalid-control-flow.contract.json it is rejected:
+// the literals sent to post_message still tell which branch the checkbox chose.
+app "Rejected control dependency" {
+  layout shell;
+  data board { message: text = "Synthetic board value"; }
+  capability post_message writes board.message;
+  actor notebook_editor {
+    uses post_message;
+    state flag: bool = true;
+    derive answer: text = if flag then "yes" else "no";
+    action publish { invoke post_message(answer); }
+    view {
+      <input type="checkbox" input="flag" bind:checked={flag}>
+      <button type="button" on:click={publish}>Publish</button>
+    }
+  }
+}

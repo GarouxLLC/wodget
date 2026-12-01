@@ -1,0 +1,48 @@
+app "Explicit effects" {
+  import {
+    Panel
+  } from "./ui/panel.wodget";
+  layout workspace;
+  data notebook {
+    note: text = "A synthetic private note.";
+  }
+  data board {
+    message: text = "A public announcement.";
+  }
+  capability save_note writes notebook.note;
+  capability post_message writes board.message;
+  actor editor {
+    reads notebook;
+    uses save_note,
+    post_message;
+    state draft: text = "An idea that stays private.";
+    state announcement: text = "The next release is ready.";
+    derive remaining: number = 120 - length(announcement);
+    action save() {
+      invoke save_note(draft);
+    }
+    action publish() {
+      invoke post_message(announcement);
+    }
+    view {
+      <Panel title="Editor">
+        <label for="draft">Private note</label>
+        <textarea id="draft" input="draft" bind:value={draft}></textarea>
+        <button class="save" on:click={save()}>Save private note</button>
+        <p class="saved">{notebook.note}</p>
+        <label for="announcement">Public announcement</label>
+        <input id="announcement" bind:value={announcement}>
+        <p>{remaining} characters remaining</p>
+        <button class="publish" disabled={remaining < 0} on:click={publish()}>Publish announcement</button>
+      </Panel>
+    }
+  }
+  actor reader {
+    reads board;
+    view {
+      <Panel title="Public board">
+        <p class="message">{board.message}</p>
+      </Panel>
+    }
+  }
+}

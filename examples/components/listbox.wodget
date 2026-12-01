@@ -1,0 +1,90 @@
+module {
+  import "./theme.wodget";
+  import {
+    Listbox,
+    RangeRequest
+  } from "../../libraries/ui/listbox.ifc";
+  import {
+    SelectionItem,
+    has_key,
+    enabled_keys,
+    selection_range
+  } from "../../libraries/ui/selection.ifc";
+  export component ListboxDemo {
+    state rows: list<SelectionItem<text>> = [ {
+      key: "apple",
+      label: "Apple",
+      disabled: false
+    }, {
+      key: "banana",
+      label: "Banana",
+      disabled: true
+    }, {
+      key: "cherry",
+      label: "Cherry",
+      disabled: false
+    }, {
+      key: "date",
+      label: "Date",
+      disabled: false
+    }, {
+      key: "elderberry",
+      label: "Elderberry",
+      disabled: false
+    }];
+    state selected: list<text> = ["cherry"];
+    state multiple: bool = false;
+    state anchor: option<text> = null;
+    state revision: number = 0;
+    action choose(key: text) {
+      set selected = [key];
+      set anchor = key;
+    }
+    action toggle(key: text) {
+      if (has_key::<text>(selected, key)) {
+        set selected = filter(selected, item => item != key);
+      } else {
+        set selected = append(selected, key);
+      }
+      set anchor = key;
+    }
+    action extend(request: RangeRequest<text>) {
+      if (request.revision == revision) {
+        set selected = selection_range::<text>(enabled_keys::<text>(rows), request.anchor, request.key);
+        set anchor = request.anchor;
+      }
+    }
+    action all(value: bool) {
+      set selected = enabled_keys::<text>(rows);
+      set anchor = null;
+    }
+    action set_multiple(value: bool) {
+      set multiple = value;
+      set selected = [];
+      set anchor = null;
+      set revision = revision + 1;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={multiple} on:change={set_multiple(event.checked)}>Multiple selection</label>
+        </div>
+        <Listbox
+          types={text}
+          items={rows}
+          selected={selected}
+          multiple={multiple}
+          revision={revision}
+          range_anchor={anchor}
+          label="Fruit"
+          on:chosen={choose(event)}
+          on:toggled={toggle(event)}
+          on:extended={extend(event)}
+          on:all_requested={all(event)}
+        ></Listbox>
+        <p class="demo-state">selected is [{join(selected, ", ")}]</p>
+      </div>
+    }
+  }
+}

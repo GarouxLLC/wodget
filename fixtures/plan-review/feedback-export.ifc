@@ -1,0 +1,75 @@
+app "Feedback export" {
+  layout workspace;
+  type ClipboardText = text {
+    max_utf8_bytes: 400000;
+  };
+  type CopyStatus = enum {
+    values: ["copied"];
+  };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum {
+    values: ["never", "explicit", "reconcile"];
+  };
+  type Message = text {
+    max_utf8_bytes: 512;
+  };
+  record Problem {
+    code: ErrorCode;
+    retry: Retry;
+    message: Message;
+  }
+  record CopyInput {
+    text: ClipboardText;
+  }
+  record Annotation {
+    line: number;
+    comment: text;
+  }
+  union CopyReply {
+    Ok(CopyStatus);
+    Error(Problem);
+  }
+  capability copy mutation(CopyInput) -> CopyReply;
+  fn feedback_line(annotation: Annotation) -> ClipboardText = join::<ClipboardText>([text(annotation.line), ": ", annotation.comment], "");
+  actor main {
+    uses copy;
+    state annotations: list<Annotation> = [ {
+      line: 1,
+      comment: "First"
+    }, {
+      line: 2,
+      comment: "😀 last"
+    }];
+    derive content: ClipboardText = join::<ClipboardText>(map(annotations, annotation => feedback_line(annotation)), "\n");
+    state status: text = "Ready";
+    action copied(result: outcome<CopyReply>) {
+      match (result) {
+        Returned(reply) => {
+          match (reply) {
+            Ok(value) => {
+              set status = text(value);
+            }
+            Error(error) => {
+              set status = text(error.code);
+            }
+          }
+        }
+        _ => {
+          set status = "Copy did not complete";
+        }
+      }
+    }
+    view {
+      <h1>Export feedback</h1>
+      <pre>{content}</pre>
+      <button
+        class="copy"
+        activate:click={copy(CopyInput { text: content })}
+        on:activation={copied(event)}
+      >Copy feedback</button>
+      <p role="status">{status}</p>
+    }
+  }
+}

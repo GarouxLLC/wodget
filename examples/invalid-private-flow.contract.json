@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {"id": "draft", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:notebook_editor/draft", "field_path": []}},
+    {"id": "board_message", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "post_message", "field_path": []}}
+  ],
+  "edges": [
+    {"id": "draft_stays_off_the_board", "from": "draft", "to": "board_message", "label": "forbid"}
+  ]
+}

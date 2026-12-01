@@ -1,0 +1,106 @@
+app "CRM · Query resources" {
+ layout grid;
+ record Query {search:text;stage:text;sort:text;cursor:option<text>;limit:number;}
+ record Row {id:text;label:text;stage:text;}
+ record Page {items:list<Row>;next:option<text>;more:bool;}
+ record Key {id:text;}
+ querydef PageQuery(input:Query)->Page {requires read:query(Query)->Page;request read(input);}
+ querydef CompanyQuery(input:Key)->Row {requires read:query(Key)->Row;request read(input);}
+ capability companies_page query(Query)->Page;
+ capability people_page query(Query)->Page;
+ capability stage_page query(Query)->Page;
+ capability notes_page query(Query)->Page;
+ capability tasks_page query(Query)->Page;
+ capability company_read query(Key)->Row;
+ capability person_read query(Key)->Row;
+ fn page_rows(page:option<Page>)->list<Row> = value_or(page,Page {items:[],next:null,more:false}).items;
+ fn summary(value:snapshot<Page>)->text=match(value){Pending=>"Loading";Ready(page)=>"Ready";Failed(problem)=>"Unavailable — other sources remain visible";Cancelled=>"Cancelled";};
+ component RowList {prop rows:list<Row>;view {<ul>{#each rows as row key row.id}<li><strong>{row.label}</strong><small>{row.id}</small></li>{/each}</ul>}}
+ style {
+  body {margin:0;background:#f7f7f7;color:#333;font-family:Arial,sans-serif;}
+  .workspace {display:flex;flex-direction:column;gap:20px;max-width:1240px;margin:0 auto;padding:28px;}
+  .eyebrow {font-size:12px;color:#777;text-transform:uppercase;letter-spacing:1px;}
+  h1 {font-size:28px;margin:8px 0;}
+  h2 {font-size:18px;margin:0 0 14px;}
+  p {line-height:1.5;}
+  .panels {display:grid;grid-template-columns:1fr 1fr;gap:20px;}
+  .panel {background:white;border:1px solid #ebebeb;border-radius:10px;padding:20px;}
+  .toolbar {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
+  input,select {padding:9px;border:1px solid #ddd;border-radius:6px;background:white;}
+  button {padding:9px 13px;border:1px solid #d9e4ff;border-radius:6px;background:#edf3ff;color:#1961ed;cursor:pointer;}
+  button:disabled {opacity:0.5;cursor:default;}
+  ul {padding:0;margin:15px 0;}
+  li {padding:12px 0;border-bottom:1px solid #eee;display:flex;justify-content:space-between;gap:12px;}
+  small,.muted {color:#777;}
+  .board {display:grid;grid-template-columns:repeat(6,1fr);gap:12px;overflow:auto;}
+  .column {min-width:150px;border:1px solid #eee;border-radius:8px;padding:12px;background:#fafafa;}
+  .error {color:#a23c30;}
+  @media (max-width:800px) {.panels {grid-template-columns:1fr;} .workspace {padding:16px;}}
+ }
+ actor crm {
+  uses companies_page,people_page,stage_page,notes_page,tasks_page,company_read,person_read;
+  state search:text="";
+  state picker_search:text="";
+  state selected:text="c1";
+  state person_id:text="p3";
+  state sorting:text="asc";
+  state refresh_key:number=0;
+  state stages:list<text>=["new","qualified","proposal","negotiation","won","lost"];
+  derive filters:Query=Query {search:search,stage:"",sort:sorting,cursor:null,limit:2};
+  resource companies:Page=use PageQuery(filters){
+   bind read=companies_page;
+   cache {entries:4;max_bytes:131072;stale_ms:15000;}
+   cursor {input:cursor;items:items;key:id;next:next;more:more;max_pages:3;max_items:6;max_bytes:65536;}
+  } watch refresh_key;
+  resource picker:Page=use PageQuery(Query {search:picker_search,stage:"",sort:"asc",cursor:null,limit:2}){
+   bind read=people_page;
+   cache {entries:4;max_bytes:131072;stale_ms:15000;}
+   cursor {input:cursor;items:items;key:id;next:next;more:more;max_pages:4;max_items:8;max_bytes:65536;}
+  };
+  resource company:Row=use CompanyQuery(Key {id:selected}){bind read=company_read;};
+  resource person:Row=use CompanyQuery(Key {id:person_id}){bind read=person_read;};
+  resource family board:Page=use PageQuery(map(stages,stage=>Query {search:"",stage:stage,sort:"asc",cursor:null,limit:2})){
+   bind read=stage_page;
+   family {key:stage;max_instances:6;}
+   cache {entries:8;max_bytes:131072;stale_ms:15000;}
+   cursor {input:cursor;items:items;key:id;next:next;more:more;max_pages:4;max_items:8;max_bytes:65536;}
+  };
+  resource notes:Page=use PageQuery(Query {search:selected,stage:"",sort:"asc",cursor:null,limit:2}){bind read=notes_page;} when has_value(company.data);
+  resource tasks:Page=use PageQuery(Query {search:selected,stage:"",sort:"asc",cursor:null,limit:2}){bind read=tasks_page;} when has_value(company.data);
+  derive note_status:text=summary(notes.settled);
+  derive task_status:text=summary(tasks.settled);
+  action more_companies(){append companies;}
+  action reload(){refresh companies;}
+  action more_people(){append picker;}
+  action more_stage(stage:text){append board(stage);}
+  action choose(id:text){set selected=id;}
+  action choose_person(id:text){set person_id=id;}
+  action reconcile(){invalidate PageQuery where (input,result)=>input.search==search && input.stage=="";}
+  view {
+   <main class="workspace">
+    <header><span class="eyebrow">CRM / Companies</span><h1>Companies &amp; relationships</h1><p class="muted">Browse companies, find people, and review opportunities and activity.</p></header>
+    <div class="panels">
+     <section class="panel"><h2>Companies</h2><div class="toolbar"><input class="search" aria-label="Search companies" placeholder="Search companies" bind:value={search}><select aria-label="Sort companies" bind:value={sorting}><option value="asc">Name A–Z</option><option value="desc">Name Z–A</option></select><button class="refresh" on:click={reload()}>Refresh</button></div>
+      <RowList rows={page_rows(companies.data)}></RowList>
+      {#if has_value(companies.error)}<p class="error">{value_or(companies.error,"")}</p>{/if}
+      <button class="more" disabled={companies.pending || companies.complete || companies.capped} on:click={more_companies()}>Load more companies</button>
+      {#if companies.capped}<p class="muted">Display limit reached. Narrow the search to continue.</p>{/if}
+      {#if companies.complete}<p class="muted">All matching companies loaded.</p>{/if}
+      {#if companies.initial_loading}<p>Loading companies…</p>{/if}
+      {#if companies.refreshing}<p>Refreshing…</p>{/if}
+      <button class="invalidate" on:click={reconcile()}>Refresh matching lists</button>
+     </section>
+     <section class="panel"><h2>Relationship picker</h2><input class="picker-search" aria-label="Find a person" placeholder="Find a person" bind:value={picker_search}>
+      <ul>{#each page_rows(picker.data) as choice key choice.id}<li><span>{choice.label}</span><button class="person-choice" on:click={choose_person(choice.id)}>Select</button></li>{/each}</ul><button disabled={picker.pending || picker.complete || picker.capped} on:click={more_people()}>More people</button>
+      <p>Selected person: {#if has_value(person.data)}{value_or(person.data,Row {id:person_id,label:"Unknown person",stage:""}).label}{:else}Unknown person ({person_id}){/if}</p>
+      <button class="person-missing" on:click={choose_person("missing")}>Missing person example</button>
+      <p>Selected company: {#if has_value(company.data)}{value_or(company.data,Row {id:selected,label:"Unknown company",stage:""}).label}{:else}Unknown company ({selected}){/if}</p>
+      <div class="toolbar"><button on:click={choose("c1")}>Aster Labs</button><button class="choose-beacon" on:click={choose("c2")}>Beacon Works</button><button class="choose-missing" on:click={choose("missing")}>Missing label example</button></div>
+     </section>
+    </div>
+    <section class="panel"><h2>Opportunities by stage</h2><div class="board">{#each board.entries as entry key entry.key}<section class="column"><h3>{entry.key}</h3><RowList rows={page_rows(entry.data)}></RowList>{#if has_value(entry.error)}<p class="error">Unavailable</p>{/if}<button disabled={entry.pending || entry.complete || entry.capped} on:click={more_stage(entry.key)}>Load more</button></section>{/each}</div></section>
+    <section class="panel"><h2>Company timeline</h2><div class="panels"><div><h3>Notes</h3><p>{note_status}</p><RowList rows={page_rows(notes.data)}></RowList></div><div><h3>Tasks</h3><p>{task_status}</p><RowList rows={page_rows(tasks.data)}></RowList></div></div></section>
+   </main>
+  }
+ }
+}

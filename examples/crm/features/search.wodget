@@ -1,0 +1,10 @@
+module {
+  import {
+    Id
+  } from "../model/primitives.wodget";
+  export record Hit {
+    kind: text;
+    id: Id;
+    title: text;
+  }
+}

@@ -1,0 +1,271 @@
+{
+  "actors": [
+    {
+      "behaviors": [],
+      "components": [
+        "NoteField"
+      ],
+      "host_effects": [
+        "external_open"
+      ],
+      "input_sites": [
+        "actor:Editor/customer_picker",
+        "component:NoteField/note_body"
+      ],
+      "name": "Editor",
+      "reads": [
+        "session"
+      ],
+      "unnamed_input_sites": [
+        {
+          "count": 1,
+          "owner": "actor:Editor"
+        }
+      ],
+      "uses": [
+        {
+          "actions": [
+            "show_help"
+          ],
+          "capability": "open_help",
+          "resources": [],
+          "view": false
+        },
+        {
+          "actions": [],
+          "capability": "read_customer",
+          "resources": [
+            "customer"
+          ],
+          "view": false
+        },
+        {
+          "actions": [
+            "keep_draft"
+          ],
+          "capability": "save_draft",
+          "resources": [],
+          "view": false
+        }
+      ]
+    },
+    {
+      "behaviors": [
+        "Shortener"
+      ],
+      "components": [],
+      "host_effects": [],
+      "input_sites": [],
+      "name": "Summary",
+      "reads": [
+        "session"
+      ],
+      "unnamed_input_sites": [],
+      "uses": [
+        {
+          "actions": [
+            "shortener.run"
+          ],
+          "capability": "summarize",
+          "resources": [],
+          "view": false
+        }
+      ]
+    }
+  ],
+  "capabilities": [
+    {
+      "effect_ports": [
+        {
+          "direction": "ingress",
+          "family": "completion",
+          "id": "pn.completion",
+          "schema": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d"
+        },
+        {
+          "direction": "ingress",
+          "family": "identity",
+          "id": "pn.identity",
+          "schema": "1717171717171717171717171717171717171717171717171717171717171717"
+        }
+      ],
+      "kind": "mutation",
+      "name": "archive_note",
+      "ports": [
+        {
+          "port": "cleanup"
+        },
+        {
+          "port": "error"
+        },
+        {
+          "port": "request",
+          "schema": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+        },
+        {
+          "port": "result",
+          "schema": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+        }
+      ],
+      "provider": {
+        "binding": "crm_directory",
+        "binding_digest": "2121212121212121212121212121212121212121212121212121212121212121",
+        "contract_digest": "3131313131313131313131313131313131313131313131313131313131313131",
+        "export": "directory",
+        "kind": "neutral",
+        "operation": "archive"
+      }
+    },
+    {
+      "effect_ports": [],
+      "kind": "mutation",
+      "name": "open_help",
+      "ports": [
+        {
+          "port": "cleanup"
+        },
+        {
+          "port": "error"
+        },
+        {
+          "port": "request",
+          "schema": "1515151515151515151515151515151515151515151515151515151515151515"
+        },
+        {
+          "port": "result",
+          "schema": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+        }
+      ],
+      "provider": {
+        "adapter": "external_open",
+        "binding_digest": "2323232323232323232323232323232323232323232323232323232323232323",
+        "kind": "host"
+      }
+    },
+    {
+      "effect_ports": [
+        {
+          "direction": "egress",
+          "family": "transport",
+          "id": "crm.request",
+          "schema": "1818181818181818181818181818181818181818181818181818181818181818"
+        },
+        {
+          "direction": "ingress",
+          "family": "transport",
+          "id": "crm.response",
+          "schema": "1919191919191919191919191919191919191919191919191919191919191919"
+        },
+        {
+          "direction": "ingress",
+          "family": "completion",
+          "id": "pn.completion",
+          "schema": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d"
+        },
+        {
+          "direction": "ingress",
+          "family": "identity",
+          "id": "pn.identity",
+          "schema": "1717171717171717171717171717171717171717171717171717171717171717"
+        }
+      ],
+      "kind": "query",
+      "name": "read_customer",
+      "ports": [
+        {
+          "port": "cleanup"
+        },
+        {
+          "port": "error"
+        },
+        {
+          "port": "request",
+          "schema": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "port": "result",
+          "schema": "1212121212121212121212121212121212121212121212121212121212121212"
+        }
+      ],
+      "provider": {
+        "binding": "crm_directory",
+        "binding_digest": "2121212121212121212121212121212121212121212121212121212121212121",
+        "contract_digest": "3131313131313131313131313131313131313131313131313131313131313131",
+        "export": "directory",
+        "kind": "neutral",
+        "operation": "read"
+      }
+    },
+    {
+      "effect_ports": [],
+      "kind": "store_write",
+      "name": "save_draft",
+      "ports": [
+        {
+          "port": "request",
+          "schema": "1616161616161616161616161616161616161616161616161616161616161616"
+        }
+      ],
+      "provider": {
+        "kind": "none"
+      },
+      "writes": {
+        "field": "draft",
+        "store": "session"
+      }
+    },
+    {
+      "effect_ports": [
+        {
+          "direction": "ingress",
+          "family": "completion",
+          "id": "pn.completion",
+          "schema": "1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d"
+        },
+        {
+          "direction": "ingress",
+          "family": "identity",
+          "id": "pn.identity",
+          "schema": "1717171717171717171717171717171717171717171717171717171717171717"
+        }
+      ],
+      "kind": "mutation",
+      "name": "summarize",
+      "ports": [
+        {
+          "port": "cleanup"
+        },
+        {
+          "port": "error"
+        },
+        {
+          "port": "request",
+          "schema": "1313131313131313131313131313131313131313131313131313131313131313"
+        },
+        {
+          "port": "result",
+          "schema": "1414141414141414141414141414141414141414141414141414141414141414"
+        }
+      ],
+      "provider": {
+        "binding": "text_tools",
+        "binding_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "contract_digest": "3232323232323232323232323232323232323232323232323232323232323232",
+        "export": "summaries",
+        "kind": "neutral",
+        "operation": "summarize"
+      }
+    }
+  ],
+  "compiler_version": "0.0.0-example",
+  "schema_version": 1,
+  "stores": [
+    {
+      "fields": [
+        "draft",
+        "selected_customer"
+      ],
+      "name": "session"
+    }
+  ]
+}

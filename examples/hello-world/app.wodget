@@ -1,0 +1,86 @@
+app "Hello, Wodget" {
+  layout workspace;
+  style {
+    .hello {
+      max-width: 560px;
+      margin: 48px auto;
+      padding: 24px;
+      font-family: system-ui, sans-serif;
+      color: #173048;
+      background: #f4f7fa;
+      border-radius: 12px;
+    }
+    .name-label {
+      display: block;
+      margin-bottom: 8px;
+    }
+    .name-input {
+      padding: 8px;
+      margin-bottom: 16px;
+    }
+    .buttons {
+      display: flex;
+      gap: 8px;
+    }
+    .button {
+      padding: 8px 16px;
+    }
+    .board {
+      max-width: 560px;
+      margin: 0 auto 48px;
+      padding: 16px 24px;
+      font-family: system-ui, sans-serif;
+      color: #173048;
+      border: 1px solid #c9d6e3;
+      border-radius: 12px;
+    }
+  }
+  data board {
+    message: text = "Nobody has posted yet.";
+  }
+  capability post writes board.message;
+  actor greeter {
+    uses post;
+    state name: text = "World";
+    state count: number = 0;
+    derive greeting: text = "Hello, " + name + "!";
+    action increment() {
+      set count = count + 1;
+    }
+    action reset() {
+      set name = "World";
+      set count = 0;
+    }
+    action share() {
+      invoke post("Someone clicked Add one " + text(count) + " times.");
+    }
+    view {
+      <section class="hello">
+        <h1 class="greeting">{greeting}</h1>
+        <label class="name-label" for="name">Your name</label>
+        <input class="name-input" id="name" input="name" bind:value={name}>
+        <div class="buttons">
+          <button class="button increment" on:click={increment()}>Add one</button>
+          <button class="button reset" on:click={reset()}>Reset</button>
+          <button class="button share" on:click={share()}>Post the count</button>
+        </div>
+        <p>Count: <span class="count">{count}</span>
+        </p>
+        {#if count == 0}
+          <p class="hint">Click Add one to change local state.</p>
+        {:else}
+          <p class="hint">The view follows your state.</p>
+        {/if}
+      </section>
+    }
+  }
+  actor reader {
+    reads board;
+    view {
+      <section class="board">
+        <h2>Board</h2>
+        <p class="board-message">{board.message}</p>
+      </section>
+    }
+  }
+}

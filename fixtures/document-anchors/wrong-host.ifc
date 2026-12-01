@@ -1,0 +1,1 @@
+app "Rejected anchor" {layout workspace;actor main{ref at:element_ref<focusable>;view{<button ref={at}>No</button><aside anchor={key_anchor(at,"x")} popover={true}></aside>}}}

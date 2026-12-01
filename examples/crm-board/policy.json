@@ -1,0 +1,272 @@
+{
+  "scalars": {
+    "Day": {
+      "kind": "date"
+    },
+    "Id": {
+      "kind": "uuid"
+    },
+    "Int": {
+      "kind": "integer",
+      "bits": 32,
+      "signed": true
+    },
+    "Moment": {
+      "kind": "instant"
+    },
+    "Money": {
+      "kind": "decimal",
+      "precision": 18,
+      "scale": 2
+    },
+    "NoteBody": {
+      "kind": "text",
+      "max_utf8_bytes": 400000,
+      "max_utf16_units": 100000
+    },
+    "SmallText": {
+      "kind": "text",
+      "max_utf8_bytes": 8000,
+      "max_utf16_units": 2000
+    },
+    "Stage": {
+      "kind": "enum",
+      "values": [
+        "new",
+        "screening",
+        "meeting",
+        "proposal",
+        "customer",
+        "lost"
+      ]
+    },
+    "Status": {
+      "kind": "enum",
+      "values": [
+        "todo",
+        "in_progress",
+        "done"
+      ]
+    }
+  },
+  "unions": {
+    "Result": {
+      "Conflict": null,
+      "Denied": null,
+      "Invalid": null,
+      "Missing": null,
+      "Saved": {
+        "record": "Receipt"
+      }
+    }
+  },
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "board": {
+      "reads": [],
+      "uses": [
+        "page",
+        "move",
+        "label"
+      ]
+    }
+  },
+  "operations": {
+    "label": {
+      "invalidates": [],
+      "kind": "query",
+      "input": {
+        "record": "Key"
+      },
+      "output": {
+        "record": "Company"
+      },
+      "binding": "label"
+    },
+    "move": {
+      "invalidates": [],
+      "kind": "mutation",
+      "input": {
+        "record": "Move"
+      },
+      "output": {
+        "record": "Result"
+      },
+      "binding": "move"
+    },
+    "page": {
+      "invalidates": [],
+      "kind": "query",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "binding": "page"
+    }
+  },
+  "records": {
+    "Card": {
+      "amount": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "close_date": {
+        "option": {
+          "record": "Day"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "id": {
+        "record": "Id"
+      },
+      "name": {
+        "record": "SmallText"
+      },
+      "owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "point_of_contact_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "stage": {
+        "record": "Stage"
+      }
+    },
+    "Company": {
+      "account_owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "address": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "annual_recurring_revenue": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "domain_name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "employees": {
+        "option": {
+          "record": "Int"
+        }
+      },
+      "id": {
+        "record": "Id"
+      },
+      "ideal_customer_profile": "bool",
+      "linkedin_url": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "name": {
+        "record": "SmallText"
+      }
+    },
+    "Key": {
+      "id": "text"
+    },
+    "Move": {
+      "changes": {
+        "patch": {
+          "record": "StageEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "Page": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "Card"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "Pending": {
+      "card": {
+        "record": "Card"
+      },
+      "status": "text",
+      "to": {
+        "record": "Stage"
+      }
+    },
+    "Query": {
+      "cursor": {
+        "option": "text"
+      },
+      "name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "page_size": "number",
+      "sort": "text",
+      "stage": "text"
+    },
+    "Receipt": {
+      "id": {
+        "record": "Id"
+      }
+    },
+    "ReceiptStatus": {
+      "id": {
+        "record": "Id"
+      },
+      "status": "text"
+    },
+    "StageEdit": {
+      "stage": {
+        "record": "Stage"
+      }
+    }
+  },
+  "providers": {
+    "label": {
+      "path": "/demo-api/p8_label",
+      "transport": "json"
+    },
+    "move": {
+      "path": "/demo-api/p8_move",
+      "transport": "json"
+    },
+    "page": {
+      "path": "/demo-api/p8_page",
+      "transport": "json"
+    }
+  }
+}

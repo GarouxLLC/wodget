@@ -1,0 +1,78 @@
+app "P1 values and wire boundary" {
+ layout workspace;
+ type Money = decimal { precision: 18; scale: 2; };
+ type Count = integer { bits: 64; signed: true; };
+ type Int32 = integer { bits: 32; signed: true; };
+ type NoteBody = text { max_utf8_bytes: 400000; max_utf16_units: 100000; };
+ type Cursor = text { max_utf8_bytes: 32768; max_utf16_units: 8192; };
+ type Day = date;
+ type Moment = instant;
+ type Id = uuid;
+ type Stage = enum { values: ["new", "screening", "meeting", "proposal", "customer", "lost"]; };
+ record Empty {}
+ record PageInput { page_size: Int32; }
+ record Company {
+  id:Id; name:text; domain_name:option<text>; employees:option<Int32>;
+  annual_recurring_revenue:option<Money>; address:option<text>; linkedin_url:option<text>;
+  ideal_customer_profile:bool; account_owner_id:option<Id>; created_by:text; created_at:Moment;
+ }
+ record CompanyPage { items:list<Company>; has_more:bool; next_cursor:option<Cursor>; }
+ record Group { stage:Stage; count:Count; amount:option<Money>; }
+ record Pipeline { items:list<Group>; has_more:bool; next_cursor:option<Cursor>; }
+ record Message { id:text; body:text; }
+ record Feature { id:text; rank:number; }
+ capability companies query(PageInput) -> CompanyPage;
+ capability pipeline query(Empty) -> Pipeline;
+ component Amount { prop value:Money; view { <strong class="amount">{value}</strong> } }
+ fn increment(a:Money,b:Money)->option<Money> = checked_add(a,b);
+ style {
+  body { background:#f7f7f7; color:#333333; font-family:system-ui; }
+  .workspace { display:grid; grid-template-columns: minmax(0, 1fr); gap:16px; padding:24px; }
+  section { background:#ffffff; border:1px solid #ebebeb; border-radius:8px; padding:20px; }
+  textarea { width:100%; min-height:100px; }
+  input { border:1px solid #d6d6d6; padding:8px; }
+ }
+ actor main {
+  uses companies,pipeline;
+  state page_size:Int32="50";
+  state zero:Money="0.00";
+  state penny:Money="0.01";
+  state raw:text="1250.00";
+  state note:NoteBody="";
+  state saved_note:NoteBody="";
+  state edits:number=0;
+  state epoch:Moment="2026-01-02T03:04:05.000Z";
+  state messages:list<Message>=[{id:"a",body:"first"},{id:"b",body:"second"},{id:"a",body:"duplicate"}];
+  state features:list<Feature>=[{id:"north",rank:2},{id:"west",rank:1},{id:"east",rank:1}];
+  resource rows:CompanyPage=companies(PageInput {page_size:page_size});
+  resource totals:Pipeline=pipeline(Empty {});
+  derive amount:option<Money>=Money(raw);
+  derive companies_view:list<Company>=value_or(rows.data,CompanyPage {items:[],has_more:false,next_cursor:null}).items;
+  derive groups:list<Group>=value_or(totals.data,Pipeline {items:[],has_more:false,next_cursor:null}).items;
+  derive history:list<Message>=distinct_by(messages,m=>m.id);
+  derive map_order:list<Feature>=sort_by(features,f=>f.rank);
+  derive normalized:Moment=value_or(Moment("2026-01-02T05:04:05+02:00"),epoch);
+  action add_cent(){set raw=text(value_or(increment(value_or(amount,zero),penny),zero));}
+  action touched(){set edits=edits+1;}
+  action remember(value:NoteBody){set saved_note=value;}
+  view {
+   <h1>Exact values, bounded inputs, ordinary wire reads</h1>
+   <section><h2>CRM values</h2>
+    <label>Decimal amount <input bind:value={raw}></label>
+    <p class="valid">Valid: {has_value(amount)}</p><Amount value={value_or(amount,zero)}></Amount>
+    <button class="add" on:click={add_cent()}>Add one cent</button>
+    {#each companies_view as company key company.id}<p class="company">{company.name}: {value_or(company.annual_recurring_revenue,zero)}</p>{/each}
+    {#each groups as group key text(group.stage)}<p class="group">{group.stage}: {group.count} / {value_or(group.amount,zero)}</p>{/each}
+    <p class="timestamp">{normalized}</p>
+    <label>Bounded note <textarea bind:value={note} on:input={touched()} on:blur={remember(note)}></textarea></label><p class="note-count">{length(note)}</p>
+    <p>Edits: <span class="edits">{edits}</span>; saved characters: <span class="saved-count">{length(saved_note)}</span></p>
+   </section>
+   <section><h2>Chat history: first occurrence retained</h2>
+    {#each history as message key message.id}<p class="message">{message.body}</p>{/each}
+   </section>
+   <section><h2>Map features: stable priority order</h2>
+    {#each map_order as feature key feature.id}<p class="feature">{feature.id}</p>{/each}
+   </section>
+  }
+ }
+}

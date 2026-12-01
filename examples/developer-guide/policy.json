@@ -1,0 +1,15 @@
+{
+  "schema_version": 3,
+  "data": {
+    "notebook": {"fields": {"note": "text"}},
+    "board": {"fields": {"message": "text"}}
+  },
+  "capabilities": {
+    "save_note": {"store": "notebook", "field": "note"},
+    "post_message": {"store": "board", "field": "message"}
+  },
+  "actors": {
+    "editor": {"reads": ["notebook"], "uses": ["save_note", "post_message"]},
+    "reader": {"reads": ["board"], "uses": []}
+  }
+}

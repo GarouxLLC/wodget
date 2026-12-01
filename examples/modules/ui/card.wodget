@@ -1,0 +1,16 @@
+module {
+  import { Item } from "./models.wodget";
+  fn caption(item:Item)->text = item.label;
+  export component Card {
+    prop item:Item;
+    event choose:Item;
+    slot children;
+    view {
+      <article class="ui-card">
+        <h2>{caption(item)}</h2>
+        <slot></slot>
+        <button class="choose" on:click={choose(item)}>Choose card</button>
+      </article>
+    }
+  }
+}

@@ -1,0 +1,223 @@
+module {
+  import {
+    Countdown
+  } from "./countdown.ifc";
+  export type NoticeKind = enum {
+    values: ["info", "success", "warning", "error"];
+  };
+  export record NoticeIdentity<K: Key> {
+    key: K;
+    token: text;
+  }
+  export record NoticeAction<T: Wire> {
+    label: text;
+    intent: T;
+  }
+  export record Notice<K: Key,
+  T: Wire> {
+    identity: NoticeIdentity<K>;
+    kind: NoticeKind;
+    message: text;
+    action: option<NoticeAction<T>>;
+    timeout: option<number>;
+  }
+  export record NoticeIntent<K: Key,
+  T: Wire> {
+    identity: NoticeIdentity<K>;
+    value: T;
+  }
+  export fn same_notice<K: Key>(a: NoticeIdentity<K>, b: NoticeIdentity<K>) -> bool = compare(a.key, b.key) == 0 && a.token == b.token;
+  fn error(kind: NoticeKind) -> bool = compare(kind, NoticeKind::literal("error")) == 0;
+  fn positive(value: number) -> number = if value > 0 then value else 0;
+  fn bound(maximum: number) -> number = if maximum >= 1 && maximum <= 4 && round(maximum) == maximum then maximum else 4;
+  export fn notice<K: Key,
+  T: Wire>(identity: NoticeIdentity<K>, kind: NoticeKind, message: text, action: option<NoticeAction<T>>) -> Notice<K,
+  T> = Notice<K,
+  T> {
+    identity: identity,
+    kind: kind,
+    message: message,
+    action: action,
+    timeout: if error(kind) then null else 5000
+  };
+  export fn visible_notices<K: Key,
+  T: Wire>(items: list<Notice<K, T>>, maximum: number) -> list<Notice<K,
+  T>> = flatten([take(filter(items, item => error(item.kind)), bound(maximum)), reverse(take(reverse(filter(items, item => !error(item.kind))), positive(bound(maximum) - length(filter(items, item => error(item.kind))))))]);
+  export fn dropped_notices<K: Key,
+  T: Wire>(items: list<Notice<K, T>>, maximum: number) -> list<NoticeIdentity<K>> = map(take(filter(items, item => !error(item.kind)), positive(length(items) - bound(maximum))), item => item.identity);
+  export fn pending_errors<K: Key,
+  T: Wire>(items: list<Notice<K, T>>, maximum: number) -> number = positive(length(filter(items, item => error(item.kind))) - bound(maximum));
+  fn timed(value: option<number>) -> bool = has_value(value) && value_or(value, 0) >= 0 && value_or(value, 0) <= 86400000 && round(value_or(value, 0)) == value_or(value, 0);
+  style {
+    .ui-notices-announcer {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+  component NoticeCard<K: Key,
+  T: Wire> {
+    prop value: Notice<K,
+    T>;
+    prop completion: option<NoticeIdentity<K>>;
+    prop disabled: bool;
+    prop paused: bool;
+    state hovered: bool = false;
+    state focused: bool = false;
+    event dismissed: NoticeIdentity<K>;
+    event expired: NoticeIdentity<K>;
+    event action_requested: NoticeIntent<K,
+    T>;
+    slot content(value: Notice<K, T>);
+    slot timer(identity: NoticeIdentity<K>, deadline: Countdown) required;
+    action hover(inside: bool) {
+      set hovered = inside;
+    }
+    action focus(inside: bool) {
+      set focused = inside;
+    }
+    action dismiss() {
+      if ( !disabled) {
+        emit dismissed(value.identity);
+      }
+    }
+    action choose() {
+      if ( !disabled) {
+        match (value.action) {
+          Some(choice) => {
+            emit action_requested(NoticeIntent<K, T> {
+              identity: value.identity,
+              value: choice.intent
+            });
+          }
+          None => {}
+        }
+      }
+    }
+    action complete(receipt: option<NoticeIdentity<K>>) {
+      match (receipt) {
+        Some(identity) => {
+          if (same_notice::<K>(identity, value.identity) && timed(value.timeout)) {
+            emit expired(identity);
+          }
+        }
+        None => {}
+      }
+    }
+    view {
+      <section
+        class={"ui-notice ui-notice-" + text(value.kind)}
+        on:pointerenter={hover(true)}
+        on:pointerleave={hover(false)}
+        on:pointercancel={hover(false)}
+        on:focuswithin={focus(event.within)}
+        on:observe={complete(completion)}
+      >
+        <div class="ui-notice-content">
+          <slot name="content" value={value}>
+            <p class="ui-notice-message">{value.message}</p>
+          </slot>
+        </div>
+        {#if has_value(value.action)}
+          <button class="ui-notice-action" disabled={disabled} on:click={choose()}>{match (value.action) { Some(choice) => choice.label; None => ""; }}</button>
+        {/if}
+        <button
+          class="ui-notice-dismiss"
+          disabled={disabled}
+          aria-label="Dismiss notice"
+          on:click={dismiss()}
+        >Dismiss</button>
+        {#if timed(value.timeout)}
+          <slot
+            name="timer"
+            identity={value.identity}
+            deadline={Countdown { milliseconds: value_or(value.timeout, 0), token: value.identity.token, paused: paused || hovered || focused }}
+          ></slot>
+        {/if}
+        {#if has_value(value.timeout) && !timed(value.timeout)}
+          <p class="ui-notice-config-error">Invalid timeout; notice will stay until dismissed.</p>
+        {/if}
+      </section>
+    }
+  }
+  export component Notices<K: Key,
+  T: Wire> {
+    prop items: list<Notice<K,
+    T>>;
+    prop completion: option<NoticeIdentity<K>> = null;
+    prop max_visible: number = 4;
+    prop label: text;
+    prop disabled: bool = false;
+    prop paused: bool = false;
+    event dismissed: NoticeIdentity<K>;
+    event expired: NoticeIdentity<K>;
+    event action_requested: NoticeIntent<K,
+    T>;
+    event dropped: list<NoticeIdentity<K>>;
+    slot content(value: Notice<K, T>);
+    slot timer(identity: NoticeIdentity<K>, deadline: Countdown) required;
+    action dismiss(identity: NoticeIdentity<K>) {
+      emit dismissed(identity);
+    }
+    action expire(identity: NoticeIdentity<K>) {
+      emit expired(identity);
+    }
+    action activate(intent: NoticeIntent<K, T>) {
+      emit action_requested(intent);
+    }
+    action overflow(values: list<Notice<K, T>>, maximum: number) {
+      if (length(dropped_notices::<K, T>(values, maximum)) > 0) {
+        emit dropped(dropped_notices::<K, T>(values, maximum));
+      }
+    }
+    view {
+      <section
+        class="ui-notices"
+        role="region"
+        aria-label={label}
+        on:observe={overflow(items, max_visible)}
+      >
+        {#each items as entry key entry.identity.key}{/each}
+        <div class="ui-notices-announcer ui-notices-polite" role="status" aria-atomic="true">
+          {#each filter(visible_notices::<K, T>(items, max_visible), entry => !error(entry.kind)) as entry key entry.identity.key}
+            <span>{entry.message}</span>
+          {/each}
+        </div>
+        <div class="ui-notices-announcer ui-notices-errors" role="alert" aria-atomic="true">
+          {#each filter(visible_notices::<K, T>(items, max_visible), entry => error(entry.kind)) as entry key entry.identity.key}
+            <span>{entry.message}</span>
+          {/each}
+        </div>
+        <div class="ui-notices-items">
+          {#each visible_notices::<K, T>(items, max_visible) as entry key entry.identity.key}
+            <NoticeCard
+              types={K, T}
+              value={entry}
+              completion={completion}
+              disabled={disabled}
+              paused={paused}
+              on:dismissed={dismiss(event)}
+              on:expired={expire(event)}
+              on:action_requested={activate(event)}
+            >
+              <fill name="content" let:value="current">
+                <slot name="content" value={current}>
+                  <p class="ui-notice-message">{current.message}</p>
+                </slot>
+              </fill>
+              <fill name="timer" let:identity="identity" let:deadline="deadline">
+                <slot name="timer" identity={identity} deadline={deadline}></slot>
+              </fill>
+            </NoticeCard>
+          {/each}
+        </div>
+        {#if pending_errors::<K, T>(items, max_visible) > 0}
+          <p class="ui-notices-pending">{pending_errors::<K, T>(items, max_visible)} more error notices are waiting.</p>
+        {/if}
+      </section>
+    }
+  }
+}

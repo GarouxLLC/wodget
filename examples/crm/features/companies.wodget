@@ -1,0 +1,107 @@
+module {
+  import { money_input } from "../ui/format.wodget";
+  import {
+    Key
+  } from "../model/common.wodget";
+  import {
+    Id,
+    Int,
+    Moment,
+    Money,
+    SmallText
+  } from "../model/primitives.wodget";
+  export record companyRow {
+    id: Id;
+    name: SmallText;
+    domain_name: option<SmallText>;
+    employees: option<Int>;
+    address: option<SmallText>;
+    linkedin_url: option<SmallText>;
+    annual_recurring_revenue: option<Money>;
+    ideal_customer_profile: bool;
+    account_owner_id: option<Id>;
+    created_by: text;
+    created_at: Moment;
+  }
+  export record companyEdit {
+    name: SmallText;
+    domain_name: option<SmallText>;
+    employees: option<Int>;
+    address: option<SmallText>;
+    linkedin_url: option<SmallText>;
+    annual_recurring_revenue: option<Money>;
+    ideal_customer_profile: bool;
+    account_owner_id: option<Id>;
+  }
+  export record companyDraft {
+    name: SmallText;
+    domain_name: SmallText;
+    employees: text;
+    address: SmallText;
+    linkedin_url: SmallText;
+    annual_recurring_revenue: text;
+    ideal_customer_profile: bool;
+    account_owner_id: text;
+  }
+  export record companySave {
+    id: Id;
+    changes: patch<companyEdit>;
+  }
+  export record companyFilters {
+    id_in: text;
+    name: text;
+    account_owner_id: text;
+    ideal_customer_profile: text;
+    employees_gte: text;
+    employees_lte: text;
+    arr_gte: text;
+    arr_lte: text;
+  }
+  export record companyQuery {
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+    id_in: option<list<Id>>;
+    name: option<SmallText>;
+    account_owner_id: option<Id>;
+    ideal_customer_profile: option<bool>;
+    employees_gte: option<Int>;
+    employees_lte: option<Int>;
+    arr_gte: option<Money>;
+    arr_lte: option<Money>;
+  }
+  export record companyPage {
+    items: list<companyRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export querydef companyPages(input: companyQuery) -> companyPage {
+    requires read: query(companyQuery) -> companyPage;
+    request read(input);
+  }
+  export fn company_draft(row: companyRow) -> companyDraft = companyDraft {
+    name: row.name,
+    domain_name: value_or(row.domain_name, SmallText::literal("")),
+    employees: if has_value(row.employees) then text(value_or(row.employees, Int::literal("0"))) else "",
+    address: value_or(row.address, SmallText::literal("")),
+    linkedin_url: value_or(row.linkedin_url, SmallText::literal("")),
+    annual_recurring_revenue: if has_value(row.annual_recurring_revenue) then text(value_or(row.annual_recurring_revenue, Money::literal("0.00"))) else "",
+    ideal_customer_profile: row.ideal_customer_profile,
+    account_owner_id: if has_value(row.account_owner_id) then text(value_or(row.account_owner_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else ""
+  };
+  export fn company_edit(d: companyDraft) -> companyEdit = companyEdit {
+    name: d.name,
+    domain_name: if length(d.domain_name) == 0 then null else d.domain_name,
+    employees: Int(d.employees),
+    address: if length(d.address) == 0 then null else d.address,
+    linkedin_url: if length(d.linkedin_url) == 0 then null else d.linkedin_url,
+    annual_recurring_revenue: Money(money_input(d.annual_recurring_revenue)),
+    ideal_customer_profile: d.ideal_customer_profile,
+    account_owner_id: Id(d.account_owner_id)
+  };
+  export fn company_validate(d: companyDraft) -> list<issue<companyDraft>> = flatten([if d.employees != "" && !has_value(Int(d.employees)) then[field_issue(d, "employees", "invalid", "Invalid employees")] else[], if d.annual_recurring_revenue != "" && !has_value(Money(money_input(d.annual_recurring_revenue))) then[field_issue(d, "annual_recurring_revenue", "invalid", "Invalid annual recurring revenue")] else[], if d.account_owner_id != "" && !has_value(Id(d.account_owner_id)) then[field_issue(d, "account_owner_id", "invalid", "Invalid account owner")] else[]]);
+  export querydef companyOne(input: Key) -> companyRow {
+    requires read: query(Key) -> companyRow;
+    request read(input);
+  }
+}

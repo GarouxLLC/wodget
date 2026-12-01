@@ -1,0 +1,39 @@
+{
+  "baseline": "90d16ade0e21be813fbb955e839da98cf093dfa5acd9531276ba03906e2e2b23",
+  "candidate": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+  "changes": [
+    {
+      "class": "changes",
+      "code": "contract_node_added",
+      "subject": {
+        "node": "typed_note"
+      }
+    },
+    {
+      "class": "descriptive",
+      "code": "contract_node_label_changed",
+      "subject": {
+        "node": "customer_notes"
+      }
+    },
+    {
+      "class": "loosens",
+      "code": "contract_node_path_narrowed",
+      "subject": {
+        "node": "customer_notes"
+      }
+    },
+    {
+      "class": "tightens",
+      "code": "contract_rule_added",
+      "subject": {
+        "rule": "no_typed_note_to_ai"
+      }
+    }
+  ],
+  "compiler_version": "0.0.0-example",
+  "kind": "authored_contract",
+  "outcome": "compared",
+  "schema_version": 1,
+  "statement": "No changes means the two contracts declare the same prohibitions. It says nothing about declared actor authority or about what a rule resolves to in a program. It does not mean the program's flows are the same: a flow the contract does not prohibit can appear or disappear without changing either artifact."
+}

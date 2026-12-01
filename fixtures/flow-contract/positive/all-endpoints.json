@@ -1,0 +1,247 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "z_note_input",
+      "kind": "source",
+      "label": "Free-text note typed by the user",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "actor:Editor/note_body",
+        "field_path": []
+      }
+    },
+    {
+      "id": "component_input",
+      "kind": "source",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "component:M$lib/widgets.ifc::NoteField/body",
+        "field_path": []
+      }
+    },
+    {
+      "id": "customer_email",
+      "kind": "source",
+      "label": "Kundennotizen – privé \"quoted\" \\ slash/",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "read_customers",
+        "field_path": [
+          "rows",
+          {
+            "each": true
+          },
+          "contact",
+          {
+            "variant": "some"
+          },
+          "email"
+        ]
+      }
+    },
+    {
+      "id": "whole_customers",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "read_customers",
+        "field_path": []
+      }
+    },
+    {
+      "id": "feed_item",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "ticket-feed",
+        "port": "item",
+        "field_path": [
+          "body"
+        ]
+      }
+    },
+    {
+      "id": "feed_error",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "ticket-feed",
+        "port": "error",
+        "field_path": []
+      }
+    },
+    {
+      "id": "feed_done",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "ticket-feed",
+        "port": "terminal",
+        "field_path": []
+      }
+    },
+    {
+      "id": "lookup_error",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "_lookup",
+        "port": "error",
+        "field_path": []
+      }
+    },
+    {
+      "id": "prompt_text",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "summarize",
+        "field_path": [
+          "text"
+        ]
+      }
+    },
+    {
+      "id": "prompt_all",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "summarize",
+        "field_path": []
+      }
+    },
+    {
+      "id": "draft_store",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "save_draft",
+        "field_path": [
+          "lines",
+          {
+            "each": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "open_url",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "host_effect",
+        "effect": "external_open",
+        "field_path": []
+      }
+    },
+    {
+      "id": "route",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "host_effect",
+        "effect": "route_publish",
+        "field_path": []
+      }
+    },
+    {
+      "id": "clipboard",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "host_effect",
+        "effect": "clipboard_write",
+        "field_path": []
+      }
+    },
+    {
+      "id": "prefs",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "host_effect",
+        "effect": "preference_store",
+        "field_path": []
+      }
+    },
+    {
+      "id": "asset",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "host_effect",
+        "effect": "asset_request",
+        "field_path": []
+      }
+    },
+    {
+      "id": "Unused.Sink-1",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "archive",
+        "field_path": [
+          "reason"
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "r9.note_to_url",
+      "from": "z_note_input",
+      "to": "open_url",
+      "label": "forbid"
+    },
+    {
+      "id": "r1.email_to_prompt",
+      "from": "customer_email",
+      "to": "prompt_text",
+      "label": "forbid"
+    },
+    {
+      "id": "r1.email_to_prompt.duplicate",
+      "from": "customer_email",
+      "to": "prompt_text",
+      "label": "forbid"
+    },
+    {
+      "id": "r2.customers_to_prompt",
+      "from": "whole_customers",
+      "to": "prompt_all",
+      "label": "forbid"
+    },
+    {
+      "id": "r3.feed_to_clipboard",
+      "from": "feed_item",
+      "to": "clipboard",
+      "label": "forbid"
+    },
+    {
+      "id": "r4.feed_error_to_route",
+      "from": "feed_error",
+      "to": "route",
+      "label": "forbid"
+    },
+    {
+      "id": "r5.feed_done_to_prefs",
+      "from": "feed_done",
+      "to": "prefs",
+      "label": "forbid"
+    },
+    {
+      "id": "r6.component_to_asset",
+      "from": "component_input",
+      "to": "asset",
+      "label": "forbid"
+    },
+    {
+      "id": "r7.lookup_error_to_draft",
+      "from": "lookup_error",
+      "to": "draft_store",
+      "label": "forbid"
+    },
+    {
+      "id": "R8-note-to-draft",
+      "from": "z_note_input",
+      "to": "draft_store",
+      "label": "forbid"
+    }
+  ]
+}

@@ -1,0 +1,122 @@
+app "Owned references and focus" {
+  layout workspace;
+  import {
+    Field
+  } from "./field.wodget";
+  type FocusStatus = enum {
+    values: ["focused", "not_mounted", "not_focusable", "blocked_by_modal"];
+  };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum {
+    values: ["never", "explicit", "reconcile"];
+  };
+  type Message = text {
+    max_utf8_bytes: 512;
+  };
+  record Problem {
+    code: ErrorCode;
+    retry: Retry;
+    message: Message;
+  }
+  record FocusInput {
+    target: element_ref<focusable>;
+    prevent_scroll: bool;
+  }
+  union FocusReply {
+    Ok(FocusStatus);
+    Error(Problem);
+  }
+  capability focus_input mutation(FocusInput) -> FocusReply;
+  actor main {
+    uses focus_input;
+    ref field: element_ref<text_input>;
+    ref fallback: element_ref<focusable>;
+    ref choices: element_ref<popup>;
+    refs options: element_ref<option> keyed text;
+    state mounted: bool = true;
+    state items: list<text> = ["Alpha", "Beta", "😀"];
+    state selected: option<element_ref<option>> = null;
+    state saved: option<element_ref<text_input>> = null;
+    state status: text = "Ready";
+    action remember(target: element_ref<text_input>) {
+      set saved = target;
+      set status = "Remembered";
+    }
+    action choose(key: text) {
+      set selected = options[key];
+    }
+    action reverse_items() {
+      set items = reverse(items);
+    }
+    action clear_items() {
+      set items = [];
+    }
+    action toggle() {
+      set mounted = !mounted;
+    }
+    action focus(target: element_ref<focusable>) concurrency latest lifetime actor {
+      let result = await focus_input(FocusInput {
+        target: target,
+        prevent_scroll: true
+      });
+      match (result) {
+        Ok(value) => {
+          set status = text(value);
+        }
+        Error(problem) => {
+          set status = text(problem.code);
+        }
+      }
+    }
+    view {
+      <h1>Owned references and focus</h1>
+      <p>References stay inside this actor. The registered focus capability performs the browser effect.</p>
+      <section focus-fallback={fallback}>
+        <button class="toggle" ref={fallback} on:click={toggle()}>Toggle field</button>
+        <button class="focus-field" on:click={focus(field)}>Focus exported field</button>
+        <button class="focus-saved" on:click={focus(value_or(saved, field))}>Focus remembered instance</button>
+        {#if mounted}
+          <Field caption="Synthetic entry" ref:entry={field} on:selected={remember(event)}>
+            <fill name="tools" let:target="input">
+              <button class="slot-focus" on:click={focus(input)}>Focus through scoped slot</button>
+            </fill>
+          </Field>
+        {/if}
+      </section>
+      <p class="status" role="status">{status}</p>
+      <button class="reverse" on:click={reverse_items()}>Reverse options</button>
+      <button class="clear" on:click={clear_items()}>Clear options</button>
+      <div
+        class="choices"
+        ref={choices}
+        role="listbox"
+        tabindex="0"
+        aria-label="Synthetic options"
+        aria-activedescendant={selected}
+      >
+        {#each items as item key item}
+          <div class="option" ref={options[item]} role="option" on:click={choose(item)}>{item}</div>
+        {/each}
+      </div>
+    }
+  }
+  style {
+    .workspace {
+      max-width: 48rem;
+      margin: 2rem auto;
+      padding: 1rem;
+      font-family: sans-serif;
+    }
+    .field {
+      display: grid;
+      gap: 0.5rem;
+      padding: 1rem;
+    }
+    .option {
+      padding: 0.5rem;
+      border: 1px solid #ccc;
+    }
+  }
+}

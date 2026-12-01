@@ -1,0 +1,29 @@
+app "Positional line comparison" {
+  layout workspace;
+  record LineChange {
+    line: number;
+    before: option<text>;
+    after: option<text>;
+  }
+  fn empty_changes() -> list<LineChange> = [];
+  fn changed_lines(before: list<text>, after: list<text>) -> list<LineChange> = fold(map_indexed(if length(before) >= length(after) then before else after, (line, index) => LineChange {
+    line: index,
+    before: item_at(before, index),
+    after: item_at(after, index)
+  }), empty_changes(), (changes, row) => if has_value(row.before) == has_value(row.after) && value_or(row.before, "") == value_or(row.after, "") then changes else append(changes, row));
+  actor comparison {
+    state before: list<text> = ["Retain", "Original", "Retain"];
+    state after: list<text> = ["Retain", "Updated", "Retain"];
+    derive changes: list<LineChange> = changed_lines(before, after);
+    view {
+      <h1>Changed lines</h1>
+      {#each changes as change key change.line}
+        <section>
+          <h2>{text(change.line + 1)}</h2>
+          <p>Before: {value_or(change.before, "(absent)")}</p>
+          <p>After: {value_or(change.after, "(absent)")}</p>
+        </section>
+      {/each}
+    }
+  }
+}

@@ -1,0 +1,33 @@
+module {
+  export component AnchoredPopover {
+    prop at: anchor;
+    prop open: bool;
+    prop label: text = "Related controls";
+    event closed: text;
+    slot content required;
+    view {
+      <aside
+        class="ui-anchored-popover"
+        role="group"
+        aria-label={label}
+        anchor={at}
+        popover={open}
+        on:cancel={closed(event.reason)}
+        on:anchorlost={closed(event.reason)}
+      >
+        <slot name="content"></slot>
+      </aside>
+    }
+  }
+  style {
+    .ui-anchored-popover {
+      padding: 8px 12px;
+      border: 1px solid #dce1e8;
+      border-radius: 8px;
+      background: #ffffff;
+      color: #243047;
+      box-shadow: 0 4px 16px #00000022;
+      max-width: 90vw;
+    }
+  }
+}

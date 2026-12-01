@@ -1,0 +1,644 @@
+{
+  "direction-edge-reversed.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/from",
+    "reason": "direction"
+  },
+  "direction-edge-source-to-source.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/to",
+    "reason": "direction"
+  },
+  "direction-node-argument-as-source.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/kind",
+    "reason": "direction"
+  },
+  "direction-node-effect-as-source.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/kind",
+    "reason": "direction"
+  },
+  "direction-node-input-as-sink.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/kind",
+    "reason": "direction"
+  },
+  "direction-node-result-as-sink.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/kind",
+    "reason": "direction"
+  },
+  "duplicate-id-edge.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/1/id",
+    "reason": "duplicate_id"
+  },
+  "duplicate-id-node.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/1/id",
+    "reason": "duplicate_id"
+  },
+  "duplicate-key-endpoint.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "duplicate_key"
+  },
+  "duplicate-key-escaped.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "duplicate_key"
+  },
+  "duplicate-key-root.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "duplicate_key"
+  },
+  "edge-label-allow.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/label",
+    "reason": "edge_label"
+  },
+  "edge-label-case.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/label",
+    "reason": "edge_label"
+  },
+  "effect-port-as-host-effect.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/effect"
+  },
+  "effect-port-family-as-host-effect.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/effect"
+  },
+  "effect-port-family-transport.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/port"
+  },
+  "effect-port-identity.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/port"
+  },
+  "effect-port-on-argument.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/port"
+  },
+  "effect-port-on-host-effect.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/port"
+  },
+  "effect-port-provider-chosen.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/port"
+  },
+  "effect-port-session.json": {
+    "code": "FLOW_CONTRACT_EFFECT_PORT",
+    "pointer": "/nodes/0/endpoint/port"
+  },
+  "field-path-dotted-name.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path/0",
+    "reason": "field_path"
+  },
+  "field-path-each-false.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path/0",
+    "reason": "field_path"
+  },
+  "field-path-empty-name.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path/0",
+    "reason": "field_path"
+  },
+  "field-path-error-port.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path",
+    "reason": "field_path"
+  },
+  "field-path-glob.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path/1",
+    "reason": "field_path"
+  },
+  "field-path-host-effect.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path",
+    "reason": "field_path"
+  },
+  "field-path-index.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path/1",
+    "reason": "field_path"
+  },
+  "field-path-null-segment.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path/0",
+    "reason": "field_path"
+  },
+  "field-path-terminal-port.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path",
+    "reason": "field_path"
+  },
+  "field-path-two-keys.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path/0",
+    "reason": "field_path"
+  },
+  "field-path-user-input.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path",
+    "reason": "field_path"
+  },
+  "identifier-capability-glob.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/capability",
+    "reason": "identifier"
+  },
+  "identifier-capability-qualified.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/capability",
+    "reason": "identifier"
+  },
+  "identifier-edge-from.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/from",
+    "reason": "identifier"
+  },
+  "identifier-edge-id.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/id",
+    "reason": "identifier"
+  },
+  "identifier-input-absolute-path.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-actor-module-identity.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-dom-id.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-drive-path.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-drive-relative.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-empty-segment.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-file-url.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-https-url.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-module-bare-prefix.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-module-dot-segment.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-module-empty-segment.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-module-no-component.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-module-parent-segment.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-module-without-extension.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-no-owner.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-generic.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-kind-case.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-kind-double-colon.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-kind-empty.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-kind-no-identity.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-kind-plural.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-kind-space.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-kind-twice.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-owner-space.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-relative-path.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-unknown-owner-kind.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-unqualified-actor.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-unqualified-module.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-input-uppercase-name.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/input",
+    "reason": "identifier"
+  },
+  "identifier-node-id-digit.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/id",
+    "reason": "identifier"
+  },
+  "identifier-node-id-empty.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/id",
+    "reason": "identifier"
+  },
+  "identifier-node-id-space.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/id",
+    "reason": "identifier"
+  },
+  "label-text-annotation-anchor.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-bidi-override.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-byte-order-mark.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-control.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-deprecated-format.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-empty.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-line-separator.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-newline.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-tag-character.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "label-text-zero-width-space.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "label_text"
+  },
+  "missing-field-edge-label.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/label",
+    "reason": "missing_field"
+  },
+  "missing-field-edges.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges",
+    "reason": "missing_field"
+  },
+  "missing-field-endpoint-kind.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/kind",
+    "reason": "missing_field"
+  },
+  "missing-field-endpoint.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint",
+    "reason": "missing_field"
+  },
+  "missing-field-field-path.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path",
+    "reason": "missing_field"
+  },
+  "missing-field-nodes.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes",
+    "reason": "missing_field"
+  },
+  "missing-field-root-empty.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/schema_version",
+    "reason": "missing_field"
+  },
+  "missing-field-version.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/schema_version",
+    "reason": "missing_field"
+  },
+  "not-json-comment.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "not_json"
+  },
+  "not-json-empty.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "not_json"
+  },
+  "not-json-lone-surrogate.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "not_json"
+  },
+  "not-json-trailing.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "not_json"
+  },
+  "not-json-truncated.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "not_json"
+  },
+  "not-json-version-leading-zero.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "not_json"
+  },
+  "not-json-version-plus.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "not_json"
+  },
+  "null-edge.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0",
+    "reason": "null"
+  },
+  "null-edges.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges",
+    "reason": "null"
+  },
+  "null-endpoint.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint",
+    "reason": "null"
+  },
+  "null-label.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/label",
+    "reason": "null"
+  },
+  "null-nodes.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes",
+    "reason": "null"
+  },
+  "null-root.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "null"
+  },
+  "null-version.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/schema_version",
+    "reason": "null"
+  },
+  "port-not-selectable-cleanup.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/port",
+    "reason": "port_not_selectable"
+  },
+  "port-not-selectable-request.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/port",
+    "reason": "port_not_selectable"
+  },
+  "port-not-selectable-result.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/port",
+    "reason": "port_not_selectable"
+  },
+  "shape-field-path-string.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/field_path",
+    "reason": "shape"
+  },
+  "shape-node-string.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0",
+    "reason": "shape"
+  },
+  "shape-nodes-object.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes",
+    "reason": "shape"
+  },
+  "shape-root-array.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "shape"
+  },
+  "shape-root-string.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "",
+    "reason": "shape"
+  },
+  "shape-version-string.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/schema_version",
+    "reason": "shape"
+  },
+  "unknown-effect-adapter-name.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/effect",
+    "reason": "unknown_effect"
+  },
+  "unknown-effect-print.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/effect",
+    "reason": "unknown_effect"
+  },
+  "unknown-effect-render.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/effect",
+    "reason": "unknown_effect"
+  },
+  "unknown-field-edge.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/sanitizer",
+    "reason": "unknown_field"
+  },
+  "unknown-field-endpoint.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/actor",
+    "reason": "unknown_field"
+  },
+  "unknown-field-escaped-pointer.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/a~1b~0c",
+    "reason": "unknown_field"
+  },
+  "unknown-field-least-of-two.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/alpha",
+    "reason": "unknown_field"
+  },
+  "unknown-field-node.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/classification",
+    "reason": "unknown_field"
+  },
+  "unknown-field-port-on-argument.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/port",
+    "reason": "unknown_field"
+  },
+  "unknown-field-root.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/flow_enforcement",
+    "reason": "unknown_field"
+  },
+  "unknown-kind-endpoint-render.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/kind",
+    "reason": "unknown_kind"
+  },
+  "unknown-kind-endpoint.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/kind",
+    "reason": "unknown_kind"
+  },
+  "unknown-kind-node.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/kind",
+    "reason": "unknown_kind"
+  },
+  "unknown-node-from.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/from",
+    "reason": "unknown_node"
+  },
+  "unknown-node-to.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/edges/0/to",
+    "reason": "unknown_node"
+  },
+  "unknown-port-all.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/port",
+    "reason": "unknown_port"
+  },
+  "unknown-port.json": {
+    "code": "FLOW_CONTRACT_INVALID",
+    "pointer": "/nodes/0/endpoint/port",
+    "reason": "unknown_port"
+  },
+  "version-0.json": {
+    "code": "FLOW_CONTRACT_VERSION",
+    "pointer": "/schema_version"
+  },
+  "version-2-new-members.json": {
+    "code": "FLOW_CONTRACT_VERSION",
+    "pointer": "/schema_version"
+  },
+  "version-exponent.json": {
+    "code": "FLOW_CONTRACT_VERSION",
+    "pointer": "/schema_version"
+  },
+  "version-float.json": {
+    "code": "FLOW_CONTRACT_VERSION",
+    "pointer": "/schema_version"
+  },
+  "version-negative.json": {
+    "code": "FLOW_CONTRACT_VERSION",
+    "pointer": "/schema_version"
+  }
+}

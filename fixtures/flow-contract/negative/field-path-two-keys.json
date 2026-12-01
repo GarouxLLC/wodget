@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "summarize",
+        "field_path": [
+          {
+            "each": true,
+            "variant": "some"
+          }
+        ]
+      }
+    }
+  ],
+  "edges": []
+}

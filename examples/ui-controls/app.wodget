@@ -1,0 +1,202 @@
+app "Headless control library" {
+  import {
+    Disclosure
+  } from "../../libraries/ui/disclosure.ifc";
+  import {
+    FormField
+  } from "../../libraries/ui/form-field.ifc";
+  layout workspace;
+  style {
+    .gallery {
+      max-width: 70rem;
+      margin: 0 auto;
+      padding: 1rem;
+    }
+    .gallery-section {
+      margin-bottom: 2rem;
+    }
+    .theme-paper {
+      font-family: Georgia, serif;
+      background: #fffaf0;
+      color: #30251c;
+      padding: 1rem;
+      border: 1px solid #77634f;
+    }
+    .theme-paper .ui-disclosure-trigger {
+      background: #30251c;
+      color: #fffaf0;
+      padding: 0.5rem 1rem;
+      border: 2px solid #30251c;
+    }
+    .theme-paper .ui-field-input {
+      font: inherit;
+      border: 1px solid #77634f;
+      padding: 0.5rem;
+      max-width: 100%;
+      box-sizing: border-box;
+    }
+    .theme-paper .ui-field-label {
+      display: block;
+      margin-top: 1rem;
+    }
+    .theme-paper .ui-field-error {
+      color: #a00;
+    }
+    .theme-compact {
+      font-family: Arial, sans-serif;
+      background: #162238;
+      color: #f4f7ff;
+      padding: 0.75rem;
+      border-radius: 0.5rem;
+    }
+    .theme-compact .ui-disclosure-trigger {
+      background: #e2edff;
+      color: #162238;
+      border: 2px solid #e2edff;
+      padding: 0.25rem 0.5rem;
+    }
+    .theme-compact .ui-field-input {
+      background: #fff;
+      color: #162238;
+      border: 2px solid #6487ba;
+      max-width: 100%;
+      box-sizing: border-box;
+    }
+    .theme-compact .ui-field-label {
+      display: block;
+      margin-top: 0.5rem;
+    }
+    .theme-compact .ui-field-error {
+      color: #ffb6b6;
+    }
+    .theme-paper button:focus-visible, .theme-compact button:focus-visible {
+      outline: 3px solid #b85b00;
+      outline-offset: 3px;
+    }
+    .theme-paper input:focus-visible, .theme-compact input:focus-visible {
+      outline: 3px solid #b85b00;
+      outline-offset: 3px;
+    }
+  }
+  actor main {
+    state first_open: bool = true;
+    state second_open: bool = false;
+    state first_value: text = "Alpha";
+    state second_value: text = "Beta";
+    state disabled: bool = false;
+    state readonly: bool = false;
+    state invalid: bool = false;
+    state mounted: bool = true;
+    state edits: number = 0;
+    state touches: number = 0;
+    action open_first(next: bool) {
+      set first_open = next;
+    }
+    action open_second(next: bool) {
+      set second_open = next;
+    }
+    action edit_first(next: text) {
+      set first_value = next;
+      set edits = edits + 1;
+    }
+    action edit_second(next: text) {
+      set second_value = next;
+      set edits = edits + 1;
+    }
+    action touch(value: bool) {
+      set touches = touches + 1;
+    }
+    action toggle_disabled() {
+      set disabled = !disabled;
+    }
+    action toggle_readonly() {
+      set readonly = !readonly;
+    }
+    action toggle_invalid() {
+      set invalid = !invalid;
+    }
+    action toggle_mounted() {
+      set mounted = !mounted;
+    }
+    view {
+      <main class="gallery">
+        <h1>Reusable controls</h1>
+        <p>Controlled values and native keyboard behavior; library code owns no capabilities.</p>
+        <button class="toggle-disabled" on:click={toggle_disabled()}>Toggle disabled</button>
+        <button class="toggle-readonly" on:click={toggle_readonly()}>Toggle readonly</button>
+        <button class="toggle-invalid" on:click={toggle_invalid()}>Toggle validation</button>
+        <button class="toggle-mounted" on:click={toggle_mounted()}>Toggle first instance</button>
+        <p class="counts">Edits: {edits}; touches: {touches}</p>
+        <section class="gallery-section unstyled">
+          <h2>Unstyled</h2>
+          <Disclosure
+            open={first_open}
+            label="Unstyled details"
+            disabled={disabled}
+            on:changed={open_first(event)}
+          >
+            <fill name="content">
+              <p>Native focus indicators remain available without a theme.</p>
+            </fill>
+          </Disclosure>
+          <FormField
+            value={first_value}
+            label="Unstyled name"
+            help="Native text input"
+            disabled={disabled}
+            readonly={readonly}
+            on:changed={edit_first(event)}
+          ></FormField>
+        </section>
+        <section class="gallery-section theme-paper">
+          <h2>Paper</h2>
+          {#if mounted}
+            <Disclosure
+              open={first_open}
+              label="First details"
+              disabled={disabled}
+              on:changed={open_first(event)}
+            >
+              <fill name="content">
+                <FormField
+                  value={first_value}
+                  label="First name"
+                  help="A synthetic record"
+                  error={if invalid then "A name is required" else null}
+                  disabled={disabled}
+                  readonly={readonly}
+                  required={true}
+                  on:changed={edit_first(event)}
+                  on:touched={touch(event)}
+                >
+                  <fill name="after">
+                    <p class="caller-slot">Caller-owned explanation</p>
+                  </fill>
+                </FormField>
+              </fill>
+            </Disclosure>
+          {/if}
+        </section>
+        <section class="gallery-section theme-compact">
+          <h2>Compact</h2>
+          <Disclosure
+            open={second_open}
+            label="Second details"
+            disabled={disabled}
+            on:changed={open_second(event)}
+          >
+            <fill name="content">
+              <FormField
+                value={second_value}
+                label="Second name"
+                disabled={disabled}
+                readonly={readonly}
+                on:changed={edit_second(event)}
+              ></FormField>
+            </fill>
+          </Disclosure>
+        </section>
+      </main>
+    }
+  }
+}

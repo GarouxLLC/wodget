@@ -1,0 +1,40 @@
+module {
+  import "./theme.wodget";
+  import {
+    SplitPane
+  } from "../../libraries/ui/split-pane.ifc";
+  export component SplitPaneDemo {
+    state width: number = 240;
+    state locked: bool = false;
+    action resized(next: number) {
+      set width = next;
+    }
+    action lock(value: bool) {
+      set locked = value;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={locked} on:change={lock(event.checked)}>Disabled</label>
+          <button class="demo-button" on:click={resized(240)}>Reset width</button>
+        </div>
+        <div class="demo-split">
+          <SplitPane
+            width={width}
+            label="Resize the outline"
+            disabled={locked}
+            on:resized={resized(event)}
+          >
+            <fill name="first">
+              <p>Outline, {text(width)} pixels wide.</p>
+            </fill>
+            <fill name="second">
+              <p>Drag the divider, or focus it and use the arrow keys.</p>
+            </fill>
+          </SplitPane>
+        </div>
+      </div>
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": ["focus_input"] } },
+  "scalars": {
+    "M$libraries/ui/focus.ifc::FocusStatus": { "kind": "enum", "values": ["focused", "not_mounted", "not_focusable", "blocked_by_modal"] },
+    "M$libraries/ui/focus.ifc::FocusError": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+    "M$libraries/ui/focus.ifc::FocusRetry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+    "M$libraries/ui/focus.ifc::FocusMessage": { "kind": "text", "max_utf8_bytes": 512 }
+  },
+  "records": {
+    "M$libraries/ui/focus.ifc::FocusProblem": { "code": { "record": "M$libraries/ui/focus.ifc::FocusError" }, "retry": { "record": "M$libraries/ui/focus.ifc::FocusRetry" }, "message": { "record": "M$libraries/ui/focus.ifc::FocusMessage" } },
+    "M$libraries/ui/focus.ifc::FocusInput": { "target": { "elementref": "focusable" }, "prevent_scroll": "bool" }
+  },
+  "unions": { "M$libraries/ui/focus.ifc::FocusReply": { "Ok": { "record": "M$libraries/ui/focus.ifc::FocusStatus" }, "Error": { "record": "M$libraries/ui/focus.ifc::FocusProblem" } } },
+  "operations": {
+    "focus_input": { "kind": "mutation", "input": { "record": "M$libraries/ui/focus.ifc::FocusInput" }, "output": { "record": "M$libraries/ui/focus.ifc::FocusReply" }, "binding": "focus" }
+  },
+  "providers": { "focus": { "transport": "host", "adapter": "focus", "path": "" } }
+}

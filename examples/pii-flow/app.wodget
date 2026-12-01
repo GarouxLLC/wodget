@@ -1,0 +1,43 @@
+app "Benefits intake" {
+  layout workspace;
+  data records {
+    ssn: text = "";
+  }
+  data board {
+    status: text = "No cases yet.";
+  }
+  capability store_ssn writes records.ssn;
+  capability post_status writes board.status;
+  actor intake {
+    uses store_ssn,
+    post_status;
+    state ssn: text = "";
+    state status: text = "A new case was received.";
+    action file() {
+      invoke store_ssn(ssn);
+    }
+    action announce() {
+      invoke post_status(status);
+    }
+    view {
+      <section class="intake">
+        <h2>Intake</h2>
+        <label for="ssn">Applicant SSN</label>
+        <input id="ssn" input="ssn" bind:value={ssn}>
+        <button on:click={file()}>File with the system of record</button>
+        <label for="status">Lobby status</label>
+        <input id="status" bind:value={status}>
+        <button on:click={announce()}>Post to the lobby screen</button>
+      </section>
+    }
+  }
+  actor lobby {
+    reads board;
+    view {
+      <section class="lobby">
+        <h2>Lobby screen</h2>
+        <p>{board.status}</p>
+      </section>
+    }
+  }
+}

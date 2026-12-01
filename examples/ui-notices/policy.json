@@ -1,0 +1,7 @@
+{
+ "schema_version":3,"data":{},"capabilities":{},
+ "records":{"M$libraries/ui/countdown.ifc::Countdown":{"milliseconds":"number","token":"text","paused":"bool"},"M$libraries/ui/countdown.ifc::CountdownTick":{"token":"text"}},
+ "actors":{"main":{"reads":[],"uses":["alarm"]}},
+ "operations":{"alarm":{"kind":"view","input":{"record":"M$libraries/ui/countdown.ifc::Countdown"},"output":{"record":"M$libraries/ui/countdown.ifc::CountdownTick"},"binding":"alarm"}},
+ "providers":{"alarm":{"transport":"host","adapter":"timer_countdown"}}
+}

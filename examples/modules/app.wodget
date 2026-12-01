@@ -1,0 +1,39 @@
+app "Reusable component library" {
+  import { ItemCard, Counter as ClickCounter, Item, Tone, make_item } from "./ui/index.wodget";
+  // The direct import and the barrel refer to one nominal Item type.
+  import { Item as SharedItem } from "./ui/models.wodget";
+  layout workspace;
+  style {
+    body {font-family:Arial,sans-serif;background:#f5f7fb;color:#182236;max-width:960px;margin:32px auto;padding:0 24px;}
+    .intro {color:#526078;line-height:1.5;margin-bottom:24px;}
+    .toggle-counter {padding:8px 12px;border:1px solid #b8c4d8;border-radius:6px;margin-bottom:12px;cursor:pointer;}
+    .selection {color:#216449;}
+  }
+  actor first {
+    state show_counter:bool=true;
+    state selected:text="Nothing selected";
+    state chosen_count:number=0;
+    derive item:SharedItem=make_item("first","Reusable card");
+    action choose(value:Item) {set selected=value.label;}
+    action use_count(value:number) {set chosen_count=value;}
+    action toggle() {set show_counter=!show_counter;}
+    view {
+      <h1>Components from a shared library</h1>
+      <p class="intro">The card and counters are imported through one library entry point. Each counter has its own state; Use value sends a typed event to its actor.</p>
+      <ItemCard item={item} on:choose={choose(event)}>
+        <p>Caller-owned content composes through a library slot.</p>
+      </ItemCard>
+      <button class="toggle-counter" on:click={toggle()}>Toggle first counter</button>
+      {#if show_counter}<ClickCounter title={"First actor"} tone={Tone::Positive()} on:change={use_count(event)}></ClickCounter>{/if}
+      <p>Selected card: <span class="selection">{selected}</span></p><p>First actor received: <span class="chosen-count">{chosen_count}</span></p>
+    }
+  }
+  actor second {
+    state chosen_count:number=0;
+    action use_count(value:number) {set chosen_count=value;}
+    view {
+      <ClickCounter title={"Second actor: independent state"} tone={Tone::Neutral()} on:change={use_count(event)}></ClickCounter>
+      <p>Second actor received: <span class="chosen-count">{chosen_count}</span></p>
+    }
+  }
+}

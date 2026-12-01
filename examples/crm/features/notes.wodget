@@ -1,0 +1,75 @@
+module {
+  import {
+    Id,
+    Moment,
+    NoteBody,
+    SmallText
+  } from "../model/primitives.wodget";
+  export record noteRow {
+    id: Id;
+    title: SmallText;
+    body: NoteBody;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+    created_by: text;
+    created_at: Moment;
+  }
+  export record noteEdit {
+    title: SmallText;
+    body: NoteBody;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+  }
+  export record noteDraft {
+    title: SmallText;
+    body: NoteBody;
+    company_id: text;
+    person_id: text;
+    opportunity_id: text;
+  }
+  export record noteSave {
+    id: Id;
+    changes: patch<noteEdit>;
+  }
+  export record noteFilters {
+    id_in: text;
+    company_id: text;
+    person_id: text;
+    opportunity_id: text;
+  }
+  export record noteQuery {
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+    id_in: option<list<Id>>;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+  }
+  export record notePage {
+    items: list<noteRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export querydef notePages(input: noteQuery) -> notePage {
+    requires read: query(noteQuery) -> notePage;
+    request read(input);
+  }
+  export fn note_draft(row: noteRow) -> noteDraft = noteDraft {
+    title: row.title,
+    body: row.body,
+    company_id: if has_value(row.company_id) then text(value_or(row.company_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    person_id: if has_value(row.person_id) then text(value_or(row.person_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    opportunity_id: if has_value(row.opportunity_id) then text(value_or(row.opportunity_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else ""
+  };
+  export fn note_edit(d: noteDraft) -> noteEdit = noteEdit {
+    title: d.title,
+    body: d.body,
+    company_id: Id(d.company_id),
+    person_id: Id(d.person_id),
+    opportunity_id: Id(d.opportunity_id)
+  };
+  export fn note_validate(d: noteDraft) -> list<issue<noteDraft>> = flatten([if d.company_id != "" && !has_value(Id(d.company_id)) then[field_issue(d, "company_id", "invalid", "Invalid company")] else[], if d.person_id != "" && !has_value(Id(d.person_id)) then[field_issue(d, "person_id", "invalid", "Invalid person")] else[], if d.opportunity_id != "" && !has_value(Id(d.opportunity_id)) then[field_issue(d, "opportunity_id", "invalid", "Invalid opportunity")] else[]]);
+}

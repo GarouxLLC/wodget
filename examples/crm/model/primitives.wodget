@@ -1,0 +1,31 @@
+module {
+  export type SmallText = text {
+    max_utf8_bytes: 8000;
+    max_utf16_units: 2000;
+  };
+  export type Id = uuid;
+  export type Int = integer {
+    bits: 32;
+    signed: true;
+  };
+  export type Money = decimal {
+    precision: 18;
+    scale: 2;
+  };
+  export type Day = date;
+  export type Moment = instant;
+  export type NoteBody = text {
+    max_utf8_bytes: 400000;
+    max_utf16_units: 100000;
+  };
+  export type Stage = enum {
+    values: ["new", "screening", "meeting", "proposal", "customer", "lost"];
+  };
+  export type Status = enum {
+    values: ["todo", "in_progress", "done"];
+  };
+  export type Count = integer {
+    bits: 64;
+    signed: true;
+  };
+}

@@ -1,0 +1,8 @@
+module {
+  export component Notice {
+    prop text: text;
+    view {
+      <p class="notice" role="status">{text}</p>
+    }
+  }
+}

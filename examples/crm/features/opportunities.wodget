@@ -1,0 +1,107 @@
+module {
+  import { money_input } from "../ui/format.wodget";
+  import {
+    Key
+  } from "../model/common.wodget";
+  import {
+    Day,
+    Id,
+    Moment,
+    Money,
+    SmallText,
+    Stage
+  } from "../model/primitives.wodget";
+  export record opportunityRow {
+    id: Id;
+    name: SmallText;
+    amount: option<Money>;
+    close_date: option<Day>;
+    stage: Stage;
+    company_id: option<Id>;
+    point_of_contact_id: option<Id>;
+    owner_id: option<Id>;
+    created_by: text;
+    created_at: Moment;
+  }
+  export record opportunityEdit {
+    name: SmallText;
+    amount: option<Money>;
+    close_date: option<Day>;
+    stage: Stage;
+    company_id: option<Id>;
+    point_of_contact_id: option<Id>;
+    owner_id: option<Id>;
+  }
+  export record opportunityDraft {
+    name: SmallText;
+    amount: text;
+    close_date: text;
+    stage: text;
+    company_id: text;
+    point_of_contact_id: text;
+    owner_id: text;
+  }
+  export record opportunitySave {
+    id: Id;
+    changes: patch<opportunityEdit>;
+  }
+  export record opportunityFilters {
+    id_in: text;
+    name: text;
+    stage: text;
+    company_id: text;
+    point_of_contact_id: text;
+    owner_id: text;
+    amount_gte: text;
+    amount_lte: text;
+    close_date_gte: text;
+    close_date_lte: text;
+  }
+  export record opportunityQuery {
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+    id_in: option<list<Id>>;
+    name: option<SmallText>;
+    stage: option<SmallText>;
+    company_id: option<Id>;
+    point_of_contact_id: option<Id>;
+    owner_id: option<Id>;
+    amount_gte: option<Money>;
+    amount_lte: option<Money>;
+    close_date_gte: option<Day>;
+    close_date_lte: option<Day>;
+  }
+  export record opportunityPage {
+    items: list<opportunityRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export querydef opportunityPages(input: opportunityQuery) -> opportunityPage {
+    requires read: query(opportunityQuery) -> opportunityPage;
+    request read(input);
+  }
+  export fn opportunity_draft(row: opportunityRow) -> opportunityDraft = opportunityDraft {
+    name: row.name,
+    amount: if has_value(row.amount) then text(value_or(row.amount, Money::literal("0.00"))) else "",
+    close_date: if has_value(row.close_date) then text(value_or(row.close_date, Day::literal("2026-10-28"))) else "",
+    stage: text(row.stage),
+    company_id: if has_value(row.company_id) then text(value_or(row.company_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    point_of_contact_id: if has_value(row.point_of_contact_id) then text(value_or(row.point_of_contact_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    owner_id: if has_value(row.owner_id) then text(value_or(row.owner_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else ""
+  };
+  export fn opportunity_edit(d: opportunityDraft) -> opportunityEdit = opportunityEdit {
+    name: d.name,
+    amount: Money(money_input(d.amount)),
+    close_date: Day(d.close_date),
+    stage: value_or(Stage(d.stage), Stage::literal("new")),
+    company_id: Id(d.company_id),
+    point_of_contact_id: Id(d.point_of_contact_id),
+    owner_id: Id(d.owner_id)
+  };
+  export fn opportunity_validate(d: opportunityDraft) -> list<issue<opportunityDraft>> = flatten([if d.amount != "" && !has_value(Money(money_input(d.amount))) then[field_issue(d, "amount", "invalid", "Invalid amount")] else[], if d.close_date != "" && !has_value(Day(d.close_date)) then[field_issue(d, "close_date", "invalid", "Invalid close date")] else[], if !has_value(Stage(d.stage)) then[field_issue(d, "stage", "invalid", "Invalid stage")] else[], if d.company_id != "" && !has_value(Id(d.company_id)) then[field_issue(d, "company_id", "invalid", "Invalid company")] else[], if d.point_of_contact_id != "" && !has_value(Id(d.point_of_contact_id)) then[field_issue(d, "point_of_contact_id", "invalid", "Invalid point of contact")] else[], if d.owner_id != "" && !has_value(Id(d.owner_id)) then[field_issue(d, "owner_id", "invalid", "Invalid owner")] else[]]);
+  export querydef opportunityOne(input: Key) -> opportunityRow {
+    requires read: query(Key) -> opportunityRow;
+    request read(input);
+  }
+}

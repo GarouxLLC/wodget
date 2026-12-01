@@ -1,0 +1,34 @@
+module {
+  export record SelectionAction {
+    key: text;
+    label: text;
+    disabled: bool;
+  }
+  export component SelectionToolbar {
+    prop actions: list<SelectionAction>;
+    prop label: text = "Selection actions";
+    event chosen ? : text;
+    action preserve_selection() {}
+    view {
+      <div class="ui-selection-toolbar" role="group" aria-label={label}>
+        {#each actions as action key action.key}
+          <button
+            type="button"
+            disabled={action.disabled}
+            event:pointerdown={prevent: !action.disabled, stop: false}
+            on:pointerdown={preserve_selection()}
+            on:click={chosen(action.key)}
+          >{action.label}</button>
+        {/each}
+      </div>
+    }
+  }
+  style {
+    .ui-selection-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 0;
+    }
+  }
+}

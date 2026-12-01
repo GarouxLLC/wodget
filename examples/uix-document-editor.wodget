@@ -1,0 +1,811 @@
+app "Visual document editor" {
+  layout workspace;
+  style {
+    body {
+      font-family: system-ui,sans-serif;
+      background: #f4f6fa;
+      color: #26344b;
+    }
+    .editor-page {
+      max-width: 960px;
+      margin: 32px auto;
+      padding: 24px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 8px;
+      background: #e8edf5;
+      border-radius: 12px;
+    }
+    .tool {
+      padding: 4px 8px;
+      min-height: 30px;
+      font-size: 12px;
+      line-height: 20px;
+      border: 1px solid #b9c8dc;
+      border-radius: 6px;
+      background: white;
+      color: #203655;
+    }
+    .tool[aria-pressed="true"] {
+      background: #cfdfef;
+      border-color: #396995;
+    }
+    .icon-tool {
+      min-width: 30px;
+      padding: 4px;
+      font-size: 16px;
+    }
+    .bold {
+      font-weight: 700;
+    }
+    .italic {
+      font-family: Georgia,serif;
+      font-style: italic;
+    }
+    .strike {
+      text-decoration: line-through;
+    }
+    .toolbar label {
+      font-size: 12px;
+    }
+    .link-address {
+      padding: 4px 8px;
+      font-size: 12px;
+      border: 1px solid #b9c8dc;
+      border-radius: 6px;
+    }
+    .document-actions {
+      display: flex;
+      gap: 8px;
+    }
+    .editor-surface {
+      margin-top: 16px;
+      min-height: 340px;
+      border: 1px solid #b9c8dc;
+      border-radius: 12px;
+      background: white;
+    }
+    .doc-root {
+      padding: 32px;
+      line-height: 1.6;
+    }
+    .doc-paragraph {
+      margin: 12px 0;
+      white-space: pre-wrap;
+    }
+    .doc-heading {
+      color: #163d68;
+      line-height: 1.25;
+    }
+    ul.doc-list, ol.doc-list {
+      padding-left: 24px;
+    }
+    .doc-list .doc-paragraph {
+      margin: 4px 0;
+    }
+    blockquote.doc-list {
+      margin: 16px 0;
+      padding: 8px 16px;
+      border-left: 3px solid #8197b4;
+      background: #edf1f7;
+    }
+    .doc-list[aria-label="Tasks"] {
+      list-style-type: none;
+      padding-left: 0;
+    }
+    .doc-list[aria-label="Tasks"] > .doc-list {
+      position: relative;
+      padding-left: 28px;
+      margin: 8px 0;
+    }
+    .doc-list[aria-label="Tasks"] > .doc-list > [role="checkbox"] {
+      position: absolute;
+      left: 0;
+      top: 0;
+      padding: 0;
+      width: 24px;
+      height: 26px;
+      border: 0;
+      background: transparent;
+      color: #396995;
+      font-size: 18px;
+    }
+    .doc-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .doc-cell {
+      border: 1px solid #b9c8dc;
+      padding: 8px;
+      min-width: 64px;
+    }
+    .doc-code {
+      font-family: monospace;
+      background: #edf1f7;
+      white-space: pre-wrap;
+    }
+    .doc-image {
+      max-width: 100%;
+    }
+    .doc-reference {
+      color: #255e9c;
+    }
+    .doc-root [role="link"] {
+      color: #255e9c;
+      text-decoration: underline;
+    }
+    .status {
+      padding: 8px 0;
+      color: #385675;
+    }
+  }
+  type Pressed = enum {
+    values: ["true", "false"];
+  };
+  type Id = text {
+    max_utf8_bytes: 128;
+  };
+  type U64 = integer {
+    bits: 64;
+    signed: false;
+  };
+  type Index = integer {
+    bits: 32;
+    signed: false;
+  };
+  type WarningCode = enum {
+    values: ["unsupported_syntax", "raw_html", "link_rejected", "image_rejected", "reference_invalid", "table_irregular", "depth_flattened"];
+  };
+  record Warning {
+    code: WarningCode;
+    line: number;
+    column: number;
+  }
+  record ParseInput {
+    source: doc_text;
+    format: Format;
+  }
+  record Parsed {
+    document: document;
+    warnings: list<Warning>;
+    omitted_warnings: Index;
+  }
+  union ParseReply {
+    Ok(Parsed);
+    Error(Problem);
+  }
+  capability parse query(ParseInput) -> ParseReply;
+  type Mark = enum {
+    values: ["strong", "emphasis", "strike", "code"];
+  };
+  type NodeKind = enum {
+    values: ["document", "paragraph", "heading", "blockquote", "bullet_list", "ordered_list", "task_list", "list_item", "task_item", "table", "table_row", "table_cell", "text", "hard_break", "horizontal_rule", "code_block", "image", "reference"];
+  };
+  type Rejection = enum {
+    values: ["schema", "limit", "stale_command", "unsupported_context", "paste_rejected", "readonly"];
+  };
+  type AckReason = enum {
+    values: ["invalid_ack", "ack_expired"];
+  };
+  type ResetReason = enum {
+    values: ["initial", "explicit_reset", "session_changed"];
+  };
+  type HistoryReason = enum {
+    values: ["history_budget"];
+  };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum {
+    values: ["never", "explicit", "reconcile"];
+  };
+  type Message = text {
+    max_utf8_bytes: 512;
+  };
+  type Format = enum {
+    values: ["markdown", "plain"];
+  };
+  record Problem {
+    code: ErrorCode;
+    retry: Retry;
+    message: Message;
+  }
+  record DocumentStyle {
+    root: text;
+    paragraph: text;
+    heading: text;
+    list: text;
+    table: text;
+    cell: text;
+    code: text;
+    image: text;
+    reference: text;
+    selection: text;
+  }
+  record DocumentImage {
+    key: text;
+    image: asset<image>;
+  }
+  record DocumentReference {
+    key: text;
+    label: text;
+    enabled: bool;
+  }
+  record EditorInput {
+    session_id: Id;
+    revision: U64;
+    ack_sequence: option<U64>;
+    ack_incarnation: option<Id>;
+    document: document_value;
+    editable: bool;
+    reset_epoch: U64;
+    images: list<DocumentImage>;
+    references: list<DocumentReference>;
+    style: DocumentStyle;
+  }
+  record ToolbarState {
+    marks: list<Mark>;
+    link_active: bool;
+    block_kind: NodeKind;
+    in_table: bool;
+    can_undo: bool;
+    can_redo: bool;
+    sequence: U64;
+    dedup_epoch: U64;
+  }
+  record Changed {
+    session_id: Id;
+    base_revision: U64;
+    sequence: U64;
+    document: document_value;
+  }
+  record ReferenceKey {
+    key: text;
+  }
+  record Rejected {
+    reason: Rejection;
+  }
+  record Conflict {
+    incoming_revision: U64;
+    local_sequence: U64;
+  }
+  record HistoryReset {
+    reason: HistoryReason;
+  }
+  record AckRejected {
+    reason: AckReason;
+    latest_sequence: U64;
+  }
+  record Reset {
+    reset_epoch: U64;
+    sequence: U64;
+    reason: ResetReason;
+  }
+  union EditorEvent {
+    changed(Changed);
+    selection(ToolbarState);
+    reference_activated(ReferenceKey);
+    rejected(Rejected);
+    conflict(Conflict);
+    history_reset(HistoryReset);
+    ack_rejected(AckRejected);
+    reset(Reset);
+  }
+  record EditorOutput {
+    session_id: Id;
+    attachment_generation: U64;
+    incarnation: Id;
+    event: EditorEvent;
+  }
+  record Heading {
+    level: Index;
+  }
+  record TableSize {
+    rows: Index;
+    columns: Index;
+  }
+  record ExternalLink {
+    href: text;
+  }
+  record RouteParameter {
+    name: text;
+    value: text;
+  }
+  record RouteLink {
+    name: text;
+    parameters: list<RouteParameter>;
+  }
+  union LinkTarget {
+    External(ExternalLink);
+    Route(RouteLink);
+  }
+  record ImageNode {
+    resource_key: text;
+    alt: text;
+    caption: option<text>;
+  }
+  record ReferenceNode {
+    reference_key: text;
+    label: text;
+  }
+  union EditorCommand {
+    undo;
+    redo;
+    toggle_strong;
+    toggle_emphasis;
+    toggle_strike;
+    toggle_code;
+    paragraph;
+    bullet_list;
+    ordered_list;
+    task_list;
+    blockquote;
+    remove_link;
+    add_row_after;
+    add_column_after;
+    delete_row;
+    delete_column;
+    delete_table;
+    heading(Heading);
+    set_link(LinkTarget);
+    insert_table(TableSize);
+    insert_image(ImageNode);
+    insert_reference(ReferenceNode);
+  }
+  record CommandInput {
+    target: element_ref<editor>;
+    session_id: Id;
+    incarnation: Id;
+    request_id: Id;
+    expected_sequence: U64;
+    dedup_epoch: U64;
+    command: EditorCommand;
+  }
+  record CommandResult {
+    sequence: U64;
+    changed: bool;
+    dedup_epoch: U64;
+  }
+  union CommandReply {
+    Ok(CommandResult);
+    Error(Problem);
+  }
+  record StateInput {
+    target: element_ref<editor>;
+    session_id: Id;
+  }
+  record EditorState {
+    incarnation: Id;
+    reset_epoch: U64;
+    state: ToolbarState;
+  }
+  union StateReply {
+    Ok(EditorState);
+    Error(Problem);
+  }
+  record LoadInput {
+    large: bool;
+  }
+  record Loaded {
+    document: document;
+    source: doc_text;
+  }
+  record ExportInput {
+    document: document;
+    format: Format;
+  }
+  record Exported {
+    text: doc_text;
+  }
+  record Opened {}
+  union ExportReply {
+    Ok(Exported);
+    Error(Problem);
+  }
+  capability load query(LoadInput) -> Loaded;
+  capability editor view(EditorInput) -> EditorOutput;
+  capability command mutation(CommandInput) -> CommandReply;
+  capability editor_state query(StateInput) -> StateReply;
+  capability export_doc query(ExportInput) -> ExportReply;
+  capability open_link mutation(text) -> Opened;
+  component Toolbar {
+    prop formatting: ToolbarState;
+    event chosen: EditorCommand;
+    prop link_address: text;
+    event link_changed: text;
+    action choose(value: EditorCommand) {
+      emit chosen(value);
+    }
+    view {
+      <div class="toolbar" role="group" aria-label="Document formatting">
+        <button
+          class="tool icon-tool bold"
+          aria-label="Bold"
+          title="Bold"
+          aria-pressed={if any(formatting.marks, mark => text(mark) == "strong") then Pressed::literal("true") else Pressed::literal("false")}
+          on:click={choose(EditorCommand::toggle_strong())}
+        >B</button>
+        <button
+          class="tool icon-tool italic"
+          aria-label="Italic"
+          title="Italic"
+          aria-pressed={if any(formatting.marks, mark => text(mark) == "emphasis") then Pressed::literal("true") else Pressed::literal("false")}
+          on:click={choose(EditorCommand::toggle_emphasis())}
+        >I</button>
+        <button
+          class="tool icon-tool strike"
+          aria-label="Strike"
+          title="Strike"
+          aria-pressed={if any(formatting.marks, mark => text(mark) == "strike") then Pressed::literal("true") else Pressed::literal("false")}
+          on:click={choose(EditorCommand::toggle_strike())}
+        >S</button>
+        <button
+          class="tool icon-tool code"
+          aria-label="Code"
+          title="Code"
+          aria-pressed={if any(formatting.marks, mark => text(mark) == "code") then Pressed::literal("true") else Pressed::literal("false")}
+          on:click={choose(EditorCommand::toggle_code())}
+        >‹/›</button>
+        <button
+          class="tool icon-tool heading"
+          aria-label="Heading"
+          title="Heading"
+          on:click={choose(EditorCommand::heading(Heading { level: Index::literal("2") }))}
+        >H₂</button>
+        <button
+          class="tool icon-tool paragraph"
+          aria-label="Paragraph"
+          title="Paragraph"
+          on:click={choose(EditorCommand::paragraph())}
+        >¶</button>
+        <button
+          class="tool icon-tool bullets"
+          aria-label="Bullets"
+          title="Bullets"
+          on:click={choose(EditorCommand::bullet_list())}
+        >≡</button>
+        <button
+          class="tool icon-tool numbered"
+          aria-label="Numbered"
+          title="Numbered"
+          on:click={choose(EditorCommand::ordered_list())}
+        >1.</button>
+        <button
+          class="tool icon-tool tasks"
+          aria-label="Tasks"
+          title="Tasks"
+          on:click={choose(EditorCommand::task_list())}
+        >☑</button>
+        <button
+          class="tool icon-tool quote"
+          aria-label="Quote"
+          title="Quote"
+          on:click={choose(EditorCommand::blockquote())}
+        >❝</button>
+        <button
+          class="tool table"
+          on:click={choose(EditorCommand::insert_table(TableSize { rows: Index::literal("2"), columns: Index::literal("3") }))}
+        >Table</button>
+        <button class="tool row" on:click={choose(EditorCommand::add_row_after())}>Add row</button>
+        <button class="tool column" on:click={choose(EditorCommand::add_column_after())}>Add column</button>
+        <button class="tool delete-row" on:click={choose(EditorCommand::delete_row())}>Delete row</button>
+        <button class="tool delete-column" on:click={choose(EditorCommand::delete_column())}>Delete column</button>
+        <button class="tool delete-table" on:click={choose(EditorCommand::delete_table())}>Delete table</button>
+        <button
+          class="tool icon-tool undo"
+          aria-label="Undo"
+          title="Undo"
+          disabled={!formatting.can_undo}
+          on:click={choose(EditorCommand::undo())}
+        >↶</button>
+        <button
+          class="tool icon-tool redo"
+          aria-label="Redo"
+          title="Redo"
+          disabled={!formatting.can_redo}
+          on:click={choose(EditorCommand::redo())}
+        >↷</button>
+        <label>Link address <input class="link-address" value={link_address} on:input={link_changed(event.value)}>
+        </label>
+        <button
+          class="tool set-link"
+          on:click={choose(EditorCommand::set_link(LinkTarget::External(ExternalLink { href: link_address })))}
+        >Set link</button>
+        <button class="tool remove-link" on:click={choose(EditorCommand::remove_link())}>Remove link</button>
+        <button
+          class="tool insert-image"
+          on:click={choose(EditorCommand::insert_image(ImageNode { resource_key: "project-image", alt: "Project image", caption: null }))}
+        >Insert image placeholder</button>
+        <button
+          class="tool insert-reference"
+          on:click={choose(EditorCommand::insert_reference(ReferenceNode { reference_key: "opportunity:demo", label: "Demo opportunity" }))}
+        >Insert reference</button>
+      </div>
+    }
+  }
+  actor main {
+    uses load,
+    editor,
+    command,
+    editor_state,
+    export_doc,
+    parse,
+    open_link;
+    ref edit: element_ref<editor>;
+    state bubble_open: bool = false;
+    state bubble_link: bool = false;
+    action show_bubble() {
+      set bubble_open = true;
+    }
+    action close_bubble() {
+      set bubble_open = false;
+      set bubble_link = false;
+    }
+    action show_link() {
+      set bubble_link = true;
+    }
+    state formatting: ToolbarState = {
+      marks: [],
+      link_active: false,
+      block_kind: "paragraph",
+      in_table: false,
+      can_undo: false,
+      can_redo: false,
+      sequence: "0",
+      dedup_epoch: "0"
+    };
+    state link_address: text = "https://example.test/notes";
+    action change_link_address(value: text) {
+      set link_address = value;
+    }
+    state current: option<document_value> = null;
+    state empty: list<document_value> = [];
+    state revision: U64 = "0";
+    state reset_epoch: U64 = "0";
+    state ack_sequence: option<U64> = null;
+    state ack_incarnation: option<Id> = null;
+    state request: U64 = "0";
+    state message: text = "Loading document";
+    state saved: option<doc_text> = null;
+    state loading: bool = true;
+    derive snapshots: list<document_value> = match (current) {
+      Some(v) => [v];
+      None => empty;
+    };
+    resource initial: Loaded = load(LoadInput {
+      large: false
+    }) when loading ready loaded;
+    action loaded(v: Loaded) {
+      set current = document_value(v.document);
+      set message = "Ready to edit";
+    }
+    action changed(output: EditorOutput) lifetime actor {
+      match (output.event) {
+        changed(v) => {
+          set current = v.document;
+          set ack_sequence = v.sequence;
+          set ack_incarnation = output.incarnation;
+          set revision = value_or(checked_add(revision, U64::literal("1")), revision);
+          set message = "Draft updated";
+        }
+        selection(v) => {
+          set formatting = v;
+        }
+        reference_activated(v) => {
+          set message = v.key;
+        }
+        rejected(v) => {
+          set message = text(v.reason);
+        }
+        conflict(v) => {
+          set message = "An external update needs your decision";
+        }
+        history_reset(v) => {
+          set message = "Undo history reset for this large edit";
+        }
+        ack_rejected(v) => {
+          set message = text(v.reason);
+        }
+        reset(v) => {
+          set message = "Ready to edit";
+        }
+      }
+    }
+    action format(value: EditorCommand) concurrency queue lifetime actor {
+      await settled outcome = editor_state(StateInput {
+        target: edit,
+        session_id: Id::literal("local-draft")
+      });
+      match (outcome) {
+        Returned(state) => {
+          match (state) {
+            Ok(s) => {
+              set request = value_or(checked_add(request, U64::literal("1")), request);
+              let reply = await command(CommandInput {
+                target: edit,
+                session_id: Id::literal("local-draft"),
+                incarnation: s.incarnation,
+                request_id: value_or(Id(text(request)), Id::literal("request")),
+                expected_sequence: s.state.sequence,
+                dedup_epoch: s.state.dedup_epoch,
+                command: value
+              });
+              match (reply) {
+                Ok(v) => {}
+                Error(e) => {
+                  set message = text(e.message);
+                }
+              }
+            }
+            Error(e) => {
+              set message = text(e.message);
+            }
+          }
+        }
+        Failed(e) => {
+          set message = "Cannot inspect the editor";
+        }
+        Unknown(e) => {
+          set message = "Editor state is uncertain";
+        }
+        Cancelled => {}
+      }
+    }
+    action save() concurrency latest lifetime actor {
+      await settled outcome = editor_state(StateInput {
+        target: edit,
+        session_id: Id::literal("local-draft")
+      });
+      match (outcome) {
+        Returned(ready) => {
+          match (ready) {
+            Ok(s) => {
+              match (current) {
+                Some(v) => {
+                  await settled exported = export_doc(ExportInput {
+                    document: document_snapshot(v),
+                    format: Format::literal("markdown")
+                  });
+                  match (exported) {
+                    Returned(reply) => {
+                      match (reply) {
+                        Ok(result) => {
+                          set saved = result.text;
+                          set message = "Saved as Markdown";
+                        }
+                        Error(e) => {
+                          set message = text(e.message);
+                        }
+                      }
+                    }
+                    Failed(e) => {
+                      set message = "Export failed";
+                    }
+                    Unknown(e) => {
+                      set message = "Export uncertain";
+                    }
+                    Cancelled => {}
+                  }
+                }
+                None => {}
+              }
+            }
+            Error(e) => {
+              set message = text(e.message);
+            }
+          }
+        }
+        Failed(e) => {
+          set message = "Cannot inspect the editor";
+        }
+        Unknown(e) => {
+          set message = "Editor state is uncertain";
+        }
+        Cancelled => {}
+      }
+    }
+    action reload() concurrency latest lifetime actor {
+      match (saved) {
+        Some(source) => {
+          await settled outcome = parse(ParseInput {
+            source: source,
+            format: Format::literal("markdown")
+          });
+          match (outcome) {
+            Returned(result) => {
+              match (result) {
+                Ok(v) => {
+                  set current = document_value(v.document);
+                  set ack_sequence = null;
+                  set ack_incarnation = null;
+                  set reset_epoch = value_or(checked_add(reset_epoch, U64::literal("1")), reset_epoch);
+                  set revision = value_or(checked_add(revision, U64::literal("1")), revision);
+                  set message = "Reloaded saved document";
+                }
+                Error(e) => {
+                  set message = text(e.message);
+                }
+              }
+            }
+            Failed(e) => {
+              set message = "Reload failed";
+            }
+            Unknown(e) => {
+              set message = "Reload uncertain";
+            }
+            Cancelled => {}
+          }
+        }
+        None => {
+          set message = "Save a document before reloading";
+        }
+      }
+    }
+    view {
+      <section class="editor-page">
+        <h1>Project notebook</h1>
+        <p>Use Show selection tools to open the toolbar. With focus in the editor, press F6 to enter it; Shift+F6 returns to the editor.</p>
+        <p>Edit the formatted document. Saving produces Markdown behind the scenes.</p>
+        <Toolbar
+          formatting={formatting}
+          link_address={link_address}
+          on:link_changed={change_link_address(event)}
+          on:chosen={format(event)}
+        ></Toolbar>
+        <button class="selection-tools tool" on:click={show_bubble()}>Show selection tools</button>
+        <aside
+          class="editor-bubble toolbar"
+          anchor={selection_anchor(edit)}
+          popover={bubble_open}
+          aria-label="Selection formatting"
+          on:cancel={close_bubble()}
+          on:anchorlost={close_bubble()}
+        >
+          <button
+            class="bubble-strong tool"
+            aria-label="Bold"
+            on:click={format(EditorCommand::toggle_strong())}
+          >B</button>
+          <button
+            class="bubble-emphasis tool"
+            aria-label="Italic"
+            on:click={format(EditorCommand::toggle_emphasis())}
+          >I</button>
+          <button class="bubble-code tool" on:click={format(EditorCommand::toggle_code())}>Code</button>
+          <button class="bubble-link tool" on:click={show_link()}>Link</button>
+          {#if bubble_link}
+            <label>Link address <input
+                class="bubble-address"
+                value={link_address}
+                on:input={change_link_address(event.value)}
+              >
+            </label>
+            <button
+              class="bubble-apply tool"
+              on:click={format(EditorCommand::set_link(LinkTarget::External(ExternalLink { href: link_address })))}
+            >Apply link</button>
+          {/if}
+          <button class="bubble-close tool" on:click={close_bubble()}>Close</button>
+        </aside>
+        {#each snapshots as snapshot key "draft"}
+          <host
+            capability="editor"
+            ref={edit}
+            class="editor-surface"
+            aria-label="Project notebook"
+            value={EditorInput { session_id: Id::literal("local-draft"), revision: revision, ack_sequence: ack_sequence, ack_incarnation: ack_incarnation, document: snapshot, editable: true, reset_epoch: reset_epoch, images: [], references: [DocumentReference { key: "opportunity:demo", label: "Demo opportunity", enabled: true }], style: DocumentStyle { root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading", list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code", image: "doc-image", reference: "doc-reference", selection: "" } }}
+            on:event={changed(event)}
+          ></host>
+        {/each}
+        <p class="status" role="status">{message}</p>
+        <div class="document-actions">
+          <button class="tool save" on:click={save()}>Save document</button>
+          <button class="tool reload" on:click={reload()}>Reload saved document</button>
+        </div>
+      </section>
+    }
+  }
+}

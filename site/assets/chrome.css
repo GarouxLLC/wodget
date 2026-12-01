@@ -1,0 +1,352 @@
+/* Wodget site chrome: the skip link, the header and the footer. Every
+   page loads this file, the static pages after site.css and the app's host
+   page after host.css, so the header cannot differ between the guide and the
+   app. Both stylesheets define the tokens it uses: the rail colours, --teal,
+   --ink, --ink-2, --line, --r, --sans, --page-width and --header-height. */
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: absolute;
+  left: 16px;
+  top: -48px;
+  z-index: 10;
+  padding: 8px 14px;
+  background: var(--ink);
+  color: var(--ground);
+  font-family: var(--sans);
+  border-radius: 6px;
+}
+
+.skip-link:focus {
+  top: 10px;
+}
+
+/* Header */
+
+/* Top navigation bar: dark band, teal accents, hover fills, and an active
+   teal indicator bar for the current page. */
+.site-header {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  background: var(--rail);
+  border-bottom: 1px solid var(--rail-line);
+  color: #ffffff;
+  font-family: var(--sans);
+}
+
+.site-header :focus-visible {
+  outline-color: var(--teal);
+}
+
+.header-inner {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  max-width: calc(var(--page-width) + 48px);
+  height: var(--header-height);
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  color: #ffffff;
+  font-weight: 500;
+  font-size: 1.0625rem;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+}
+
+.brand:hover {
+  color: #ffffff;
+}
+
+.mark {
+  width: 24px;
+  height: 24px;
+}
+
+.mark-frame {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3;
+  stroke-linecap: round;
+}
+
+.mark-grant {
+  fill: var(--teal);
+}
+
+.site-nav {
+  display: flex;
+  gap: 4px;
+  margin-right: auto;
+}
+
+.site-nav a {
+  padding: 6px 10px;
+  border-radius: var(--r);
+  color: var(--rail-fg);
+  font-size: 0.875rem;
+  text-decoration: none;
+}
+
+.site-nav a:hover {
+  background: var(--rail-2);
+  color: #ffffff;
+}
+
+.site-nav a.current {
+  background: var(--rail-2);
+  color: #ffffff;
+  font-weight: 500;
+  box-shadow: inset 0 -2px 0 var(--teal);
+}
+
+/* Footer */
+
+.site-footer {
+  margin-top: 96px;
+  border-top: 1px solid var(--line);
+  font-family: var(--sans);
+  font-size: 0.875rem;
+  color: var(--ink-2);
+}
+
+.footer-inner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px 32px;
+  max-width: calc(var(--page-width) + 48px);
+  margin: 0 auto;
+  padding: 28px 24px 40px;
+}
+
+.footer-inner p {
+  margin: 0;
+}
+
+.footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 20px;
+}
+
+.footer-links a {
+  color: var(--ink-2);
+}
+
+.footer-links a:hover {
+  color: var(--ink);
+}
+
+/* The brand and five links do not fit a phone's width: the links scroll
+   sideways inside the rail instead of the page, the version moves out of
+   the way and the search button keeps only its icon. */
+@media (max-width: 760px) {
+  .version,
+  .search-button kbd,
+  .search-label {
+    display: none;
+  }
+}
+
+@media (max-width: 560px) {
+  .header-inner {
+    gap: 12px;
+    padding: 0 16px;
+  }
+
+  .site-nav {
+    gap: 2px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .site-nav a {
+    flex: none;
+    padding: 6px 8px;
+  }
+
+  .footer-inner {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+}
+
+/* The compiler version beside the brand: quiet, on the rail. */
+.version {
+  margin-left: -14px;
+  padding: 1px 7px;
+  color: var(--rail-fg);
+  border: 1px solid var(--rail-line);
+  border-radius: 999px;
+  font-family: var(--sans);
+  font-size: 0.75rem;
+  white-space: nowrap;
+}
+
+/* Search: a rail button, and a dialog over the page. search.js builds the
+   dialog and reveals the button. */
+.search-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  height: 34px;
+  padding: 0 8px 0 10px;
+  color: var(--rail-fg);
+  background: var(--rail-2);
+  border: 1px solid var(--rail-line);
+  border-radius: var(--r);
+  font-family: var(--sans);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.search-button[hidden] {
+  display: none;
+}
+
+.search-button:hover {
+  color: #ffffff;
+  border-color: var(--teal);
+}
+
+.search-button svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+.search-button kbd {
+  padding: 0 5px;
+  border: 1px solid var(--rail-line);
+  border-radius: 4px;
+  font-family: var(--sans);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+.search-dialog {
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(640px, calc(100vh - 96px));
+  margin: 72px auto auto;
+  padding: 0;
+  overflow: hidden;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.28);
+  font-family: var(--sans);
+}
+
+.search-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.search-dialog::backdrop {
+  background: rgba(27, 32, 27, 0.45);
+}
+
+.search-field {
+  display: flex;
+  gap: 8px;
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 8px 10px;
+  color: var(--ink);
+  background: var(--ground);
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  font: inherit;
+  font-size: 1rem;
+}
+
+.search-input:focus-visible {
+  outline: 2px solid var(--teal-deep);
+  outline-offset: 1px;
+}
+
+.search-close {
+  padding: 0 12px;
+  color: var(--ink-2);
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  font: inherit;
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+
+.search-status {
+  margin: 0;
+  padding: 10px 14px 6px;
+  color: var(--ink-2);
+  font-size: 0.8125rem;
+}
+
+.search-results {
+  margin: 0;
+  padding: 0 8px 10px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.search-result {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  color: var(--ink);
+  border-radius: var(--r);
+  text-decoration: none;
+}
+
+.search-result:hover,
+.search-result:focus-visible {
+  background: var(--ground);
+  outline: none;
+  box-shadow: inset 3px 0 0 var(--teal-deep);
+}
+
+.search-result-title {
+  color: var(--link);
+  font-weight: 500;
+  font-size: 0.9375rem;
+}
+
+.search-result-text {
+  color: var(--ink-2);
+  font-size: 0.8125rem;
+  line-height: 1.45;
+}
+
+.search-result mark {
+  color: inherit;
+  background: rgba(102, 222, 204, 0.35);
+  border-radius: 2px;
+}

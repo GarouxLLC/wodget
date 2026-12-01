@@ -1,0 +1,13 @@
+{
+  "schema_version": 3,
+  "data": {
+    "board": {"fields": {"message": "text"}}
+  },
+  "capabilities": {
+    "post": {"store": "board", "field": "message"}
+  },
+  "actors": {
+    "greeter": {"reads": [], "uses": ["post"]},
+    "reader": {"reads": ["board"], "uses": []}
+  }
+}

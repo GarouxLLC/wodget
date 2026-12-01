@@ -1,0 +1,15 @@
+app "Structured text tokens" {
+  layout workspace;
+  type SourceText = text {
+    max_utf8_bytes: 400000;
+  };
+  actor document {
+    state source: SourceText = "First paragraph\nSecond paragraph";
+    derive lines: list<SourceText> = split(source, "\n");
+    derive words: list<list<SourceText>> = map(lines, line => split(line, " "));
+    derive word_count: number = fold(words, 0, (count, row) => count + length(row));
+    view {
+      <p>{text(length(lines))} lines; {text(word_count)} words.</p>
+    }
+  }
+}

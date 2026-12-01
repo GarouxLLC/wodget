@@ -1,0 +1,100 @@
+module {
+  import {
+    Key
+  } from "../model/common.wodget";
+  import {
+    Id,
+    Moment,
+    SmallText
+  } from "../model/primitives.wodget";
+  export record personRow {
+    id: Id;
+    first_name: SmallText;
+    last_name: SmallText;
+    email: option<SmallText>;
+    phone: option<SmallText>;
+    job_title: option<SmallText>;
+    city: option<SmallText>;
+    linkedin_url: option<SmallText>;
+    company_id: option<Id>;
+    created_by: text;
+    created_at: Moment;
+  }
+  export record personEdit {
+    first_name: SmallText;
+    last_name: SmallText;
+    email: option<SmallText>;
+    phone: option<SmallText>;
+    job_title: option<SmallText>;
+    city: option<SmallText>;
+    linkedin_url: option<SmallText>;
+    company_id: option<Id>;
+  }
+  export record personDraft {
+    first_name: SmallText;
+    last_name: SmallText;
+    email: SmallText;
+    phone: SmallText;
+    job_title: SmallText;
+    city: SmallText;
+    linkedin_url: SmallText;
+    company_id: text;
+  }
+  export record personSave {
+    id: Id;
+    changes: patch<personEdit>;
+  }
+  export record personFilters {
+    id_in: text;
+    first_name: text;
+    last_name: text;
+    email: text;
+    city: text;
+    company_id: text;
+  }
+  export record personQuery {
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+    id_in: option<list<Id>>;
+    first_name: option<SmallText>;
+    last_name: option<SmallText>;
+    email: option<SmallText>;
+    city: option<SmallText>;
+    company_id: option<Id>;
+  }
+  export record personPage {
+    items: list<personRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export querydef personPages(input: personQuery) -> personPage {
+    requires read: query(personQuery) -> personPage;
+    request read(input);
+  }
+  export fn person_draft(row: personRow) -> personDraft = personDraft {
+    first_name: row.first_name,
+    last_name: row.last_name,
+    email: value_or(row.email, SmallText::literal("")),
+    phone: value_or(row.phone, SmallText::literal("")),
+    job_title: value_or(row.job_title, SmallText::literal("")),
+    city: value_or(row.city, SmallText::literal("")),
+    linkedin_url: value_or(row.linkedin_url, SmallText::literal("")),
+    company_id: if has_value(row.company_id) then text(value_or(row.company_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else ""
+  };
+  export fn person_edit(d: personDraft) -> personEdit = personEdit {
+    first_name: d.first_name,
+    last_name: d.last_name,
+    email: if length(d.email) == 0 then null else d.email,
+    phone: if length(d.phone) == 0 then null else d.phone,
+    job_title: if length(d.job_title) == 0 then null else d.job_title,
+    city: if length(d.city) == 0 then null else d.city,
+    linkedin_url: if length(d.linkedin_url) == 0 then null else d.linkedin_url,
+    company_id: Id(d.company_id)
+  };
+  export fn person_validate(d: personDraft) -> list<issue<personDraft>> = flatten([if d.company_id != "" && !has_value(Id(d.company_id)) then[field_issue(d, "company_id", "invalid", "Invalid company")] else[]]);
+  export querydef personOne(input: Key) -> personRow {
+    requires read: query(Key) -> personRow;
+    request read(input);
+  }
+}

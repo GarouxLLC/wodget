@@ -1,0 +1,327 @@
+{
+  "operations": {
+    "navigate": {
+      "binding": "navigate",
+      "input": {
+        "record": "Route"
+      },
+      "kind": "mutation",
+      "output": {
+        "record": "RouteState"
+      }
+    },
+    "website": {
+      "binding": "website",
+      "input": "text",
+      "kind": "mutation",
+      "output": {
+        "record": "Empty"
+      }
+    },
+    "shortcut": {
+      "binding": "shortcut",
+      "input": {
+        "record": "Enabled"
+      },
+      "kind": "view",
+      "output": {
+        "record": "Empty"
+      }
+    },
+    "write_preference": {
+      "binding": "write_preference",
+      "input": "text",
+      "kind": "mutation",
+      "output": {
+        "record": "Preference"
+      }
+    },
+    "visible": {
+      "binding": "visible",
+      "input": {
+        "record": "Sentinel"
+      },
+      "kind": "view",
+      "output": {
+        "record": "Visible"
+      }
+    },
+    "people": {
+      "binding": "people",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "kind": "query"
+    },
+    "create": {
+      "input": {
+        "record": "NewCompany"
+      },
+      "kind": "mutation",
+      "output": {
+        "record": "CreatedCompany"
+      },
+      "binding": "create"
+    },
+    "read_preference": {
+      "binding": "read_preference",
+      "input": {
+        "record": "Empty"
+      },
+      "kind": "query",
+      "output": {
+        "record": "Preference"
+      }
+    },
+    "companies": {
+      "binding": "companies",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "kind": "query"
+    },
+    "clock": {
+      "binding": "clock",
+      "input": {
+        "record": "Clock"
+      },
+      "kind": "view",
+      "output": {
+        "record": "Tick"
+      }
+    },
+    "guard": {
+      "binding": "guard",
+      "input": {
+        "record": "Guard"
+      },
+      "kind": "view",
+      "output": {
+        "record": "Prompt"
+      }
+    },
+    "location": {
+      "binding": "location",
+      "input": {
+        "record": "Empty"
+      },
+      "kind": "stream",
+      "output": {
+        "record": "RouteState"
+      }
+    }
+  },
+  "records": {
+    "RouteState": {
+      "route": {
+        "option": {
+          "record": "Route"
+        }
+      }
+    },
+    "NewCompany": {
+      "icp": "bool",
+      "name": "text",
+      "domain": "text",
+      "employees": "number",
+      "city": "text"
+    },
+    "Guard": {
+      "allow": "bool",
+      "dirty": "bool",
+      "answer": "number"
+    },
+    "Clock": {
+      "interval_ms": "number"
+    },
+    "CreatedCompany": {
+      "version": "number",
+      "name": "text",
+      "id": "text",
+      "icp": "bool",
+      "owner": {
+        "option": "text"
+      },
+      "domain": "text",
+      "city": "text",
+      "employees": "number"
+    },
+    "Enabled": {
+      "enabled": "bool"
+    },
+    "Page": {
+      "more": "bool",
+      "next": {
+        "option": "text"
+      },
+      "items": {
+        "list": {
+          "record": "Row"
+        }
+      }
+    },
+    "Tick": {
+      "now": "number"
+    },
+    "Preference": {
+      "value": {
+        "option": "text"
+      }
+    },
+    "Empty": {},
+    "Query": {
+      "stage": "text",
+      "cursor": {
+        "option": "text"
+      },
+      "sort": "text",
+      "search": "text",
+      "limit": "number"
+    },
+    "Visible": {
+      "visible": "bool"
+    },
+    "Prompt": {
+      "id": "number"
+    },
+    "Draft": {
+      "name": "text"
+    },
+    "Sentinel": {
+      "threshold": "number",
+      "enabled": "bool"
+    },
+    "Row": {
+      "stage": "text",
+      "id": "text",
+      "label": "text"
+    }
+  },
+  "schema_version": 3,
+  "capabilities": {},
+  "providers": {
+    "navigate": {
+      "adapter": "history_push",
+      "configuration": {
+        "routes": {
+          "Companies": {
+            "path": "/companies"
+          },
+          "People": {
+            "path": "/people"
+          }
+        }
+      },
+      "transport": "host"
+    },
+    "website": {
+      "adapter": "external_open",
+      "configuration": {
+        "hosts": [
+          "example.com"
+        ]
+      },
+      "transport": "host"
+    },
+    "shortcut": {
+      "adapter": "shortcut",
+      "configuration": {
+        "ctrl": true,
+        "key": "k"
+      },
+      "transport": "host"
+    },
+    "write_preference": {
+      "adapter": "preference_write",
+      "configuration": {
+        "key": "density",
+        "max_bytes": 256,
+        "version": 1,
+        "namespace": "crm-demo",
+        "session": "synthetic"
+      },
+      "transport": "host"
+    },
+    "visible": {
+      "adapter": "visibility",
+      "transport": "host"
+    },
+    "people": {
+      "path": "/demo-api/p5_people",
+      "transport": "json"
+    },
+    "create": {
+      "transport": "json",
+      "path": "/demo-api/create_company"
+    },
+    "read_preference": {
+      "adapter": "preference_read",
+      "configuration": {
+        "key": "density",
+        "max_bytes": 256,
+        "version": 1,
+        "namespace": "crm-demo",
+        "session": "synthetic"
+      },
+      "transport": "host"
+    },
+    "companies": {
+      "path": "/demo-api/p5_companies",
+      "transport": "json"
+    },
+    "clock": {
+      "adapter": "relative_clock",
+      "transport": "host"
+    },
+    "guard": {
+      "adapter": "navigation_guard",
+      "transport": "host"
+    },
+    "location": {
+      "adapter": "history_watch",
+      "configuration": {
+        "routes": {
+          "Companies": {
+            "path": "/companies"
+          },
+          "People": {
+            "path": "/people"
+          }
+        }
+      },
+      "transport": "host"
+    }
+  },
+  "actors": {
+    "crm": {
+      "reads": [],
+      "uses": [
+        "navigate",
+        "website",
+        "shortcut",
+        "write_preference",
+        "visible",
+        "people",
+        "create",
+        "read_preference",
+        "companies",
+        "clock",
+        "guard",
+        "location"
+      ]
+    }
+  },
+  "unions": {
+    "Route": {
+      "Companies": null,
+      "People": null
+    }
+  },
+  "data": {}
+}

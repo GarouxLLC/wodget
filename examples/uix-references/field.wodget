@@ -1,0 +1,24 @@
+module {
+  export component Field {
+    prop caption: text = "Entry";
+    ref entry: element_ref<text_input>;
+    export ref entry;
+    event selected ? : element_ref<text_input>;
+    slot tools(target: element_ref<text_input>);
+    state value: text = "";
+    action edit(next: text) {
+      set value = next;
+    }
+    action remember() {
+      emit selected(entry);
+    }
+    view {
+      <section class="field">
+        <label for={entry}>{caption}</label>
+        <input class="entry" ref={entry} value={value} on:input={edit(event.value)}>
+        <button class="remember" on:click={remember()}>Remember this instance</button>
+        <slot name="tools" target={entry}></slot>
+      </section>
+    }
+  }
+}

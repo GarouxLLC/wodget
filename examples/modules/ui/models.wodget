@@ -1,0 +1,8 @@
+module {
+  export record Item { id: text; label: text; }
+  export union Tone { Neutral; Positive; }
+  fn clean_label(value:text)->text = "Library: " + value;
+  export fn make_item(id:text, label:text)->Item = Item { id:id, label:clean_label(label) };
+  fn tone_name(tone:Tone)->text = match(tone) { Neutral=>"neutral"; Positive=>"positive"; };
+  export {tone_name};
+}

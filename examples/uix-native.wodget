@@ -1,0 +1,62 @@
+app "Native controls" {
+  layout workspace;
+  style {
+    .workspace { max-width: 760px; margin: 32px auto; padding: 24px; font-family: system-ui; color: #24344b; background: #f5f7fb; }
+    .panel { padding: 24px; border: 1px solid #dce2ec; border-radius: 12px; background: white; }
+    .field { display: grid; gap: 8px; margin: 16px 0; }
+    fieldset { margin: 20px 0; padding: 16px; border: 1px solid #dce2ec; border-radius: 8px; }
+    input, select { padding: 8px; border: 1px solid #b8c5d6; border-radius: 6px; }
+    button { padding: 10px 18px; color: white; background: #2864dc; border: 0; border-radius: 6px; }
+    progress, meter { width: 100%; }
+    summary { cursor: pointer; padding: 12px 0; }
+    .status { min-height: 24px; color: #405b79; }
+  }
+  actor main {
+    state name:text="";
+    state delivery:option<text>=null;
+    state interests:list<text>=[];
+    state completion:number=0.5;
+    state expanded:bool=false;
+    state message:text="Choose your settings.";
+    action toggle(open:bool) { set expanded=open; }
+    action submit() { set message="Accepted settings for " + name; }
+    action invalid(issues:list<FormValidationIssue>) {
+      set message="Please complete " + text(length(issues)) + " required controls.";
+    }
+    view {
+      <section class="panel">
+        <h1>Native controls</h1>
+        <p>Typed values with familiar browser editing, selection and validation.</p>
+        <form on:submit={submit()} on:invalid={invalid(event.issues)}>
+          <div class="field">
+            <label for="name">Display name</label>
+            <input id="name" type="text" autocomplete="nickname" minlength="2" maxlength="40" required="true" bind:value={name}>
+          </div>
+          <fieldset>
+            <legend>Delivery</legend>
+            <label><input type="radio" group="delivery" option={"mail"} required="true" bind:selected={delivery}> Mail</label>
+            <label><input type="radio" group="delivery" option={"pickup"} required="true" bind:selected={delivery}> Pickup</label>
+          </fieldset>
+          <div class="field">
+            <label for="interests">Interests</label>
+            <select id="interests" multiple="true" bind:value={interests}>
+              <optgroup label="Topics"><option value="design">Design</option><option value="research">Research</option><option value="engineering">Engineering</option></optgroup>
+            </select>
+            <output>{text(length(interests))} selected</output>
+          </div>
+          <details open={expanded} on:toggle={toggle(event.open)}>
+            <summary>Progress settings</summary>
+            <div class="field">
+              <label for="completion">Completion</label>
+              <input id="completion" type="range" min="0" max="1" step="0.1" bind:value={completion}>
+              <progress value={completion} max="1" aria-label="Completion"></progress>
+              <meter value={completion} min="0" max="1" low="0.2" high="0.8" optimum="0.5" aria-label="Completion range"></meter>
+            </div>
+          </details>
+          <button type="submit">Accept settings</button>
+        </form>
+        <p class="status" role="status">{message}</p>
+      </section>
+    }
+  }
+}

@@ -1,0 +1,131 @@
+app "Fieldnotes · Linked map and chart" {
+ layout workspace;
+ style {
+  body { background: #f0f2ec; color: #21352e; font-family: system-ui, sans-serif; line-height: 1.5; }
+  .workspace { display: grid; grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); gap: 24px; padding: 36px; }
+  .panel { background: #ffffff; padding: 28px; border: 1px solid #d4ddd3; border-radius: 16px; }
+  h1 { font-size: 30px; margin: 8px 0; } h2 { font-size: 22px; margin: 8px 0; }
+  .eyebrow { color: #50715a; font-size: 12px; font-weight: 700; letter-spacing: 2px; }
+  .muted { color: #65776a; } .toolbar { display: flex; gap: 8px; margin: 20px 0; }
+  button { background: #315f48; color: #ffffff; padding: 10px 14px; border: none; border-radius: 7px; cursor: pointer; }
+  .map { width: 100%; height: 360px; background: #e6efe8; border-radius: 12px; }
+  .chart { width: 100%; height: 320px; background: #f2f5ef; border-radius: 12px; }
+  .marker { cursor: pointer; opacity: 0.65; } .selected { opacity: 1; }
+  .bar { cursor: pointer; opacity: 0.55; } .chosen { opacity: 1; }
+  .selection { padding: 16px; background: #edf4e5; border-radius: 8px; }
+ }
+ record CanvasPoint { id: text; label: text; x: number; y: number; }
+ record CanvasScene { points: list<CanvasPoint>; selected: text; }
+ record CanvasPick { id: text; }
+ capability plot view(CanvasScene) -> CanvasPick;
+ fn canvas_scene(points: list<Point>, selected: text) -> CanvasScene = CanvasScene { points: map(points, point => CanvasPoint {id: point.id, label: point.name, x: point.x / 6, y: point.y / 3.6}), selected: selected };
+ record Point { id: text; name: text; x: number; y: number; value: number; rank: number; }
+ data dataset {
+  points: list<Point> = [
+   {id: "north", name: "North", x: 100, y: 95, value: 55, rank: 1},
+   {id: "central", name: "Central", x: 290, y: 160, value: 88, rank: 2},
+   {id: "east", name: "East", x: 470, y: 105, value: 72, rank: 4},
+   {id: "south", name: "South", x: 380, y: 275, value: 41, rank: 3}
+  ];
+ }
+ data focus { id: text = "central"; }
+ capability select_point writes focus.id;
+ component Panel {
+  prop title: text;
+  slot children;
+  view { <section class="panel"><p class="eyebrow">FIELDNOTES / LOCAL DATA</p><h2>{title}</h2><slot></slot></section> }
+ }
+ component Marker {
+  prop point: Point;
+  prop selected: bool;
+  event pick: text;
+  view {
+   <g class={if selected then "marker selected" else "marker"} role="button" tabindex="0" aria-label={point.name} on:click={pick(point.id)} on:keydown={pick(if event.key == "Enter" then point.id else "")}>
+    <circle cx={point.x} cy={point.y} r={if selected then 14 else 10} fill="#285a43" stroke="#ffffff" stroke-width="3"></circle>
+    <text x={point.x + 18} y={point.y + 5} fill="#21352e">{point.name}</text>
+   </g>
+  }
+ }
+ component MapSurface {
+  prop points: list<Point>;
+  prop selected: text;
+  prop viewport: text;
+  event pick: text;
+  event navigate: KeyEvent;
+  event pointer: PointerEvent;
+  view {
+   <svg class="map" viewBox={viewport} tabindex="0" role="img" aria-label="Synthetic regional map" on:keydown={navigate(event)} on:pointerdown={pointer(event)} on:pointermove={pointer(event)}>
+    <path d="M 40 70 L 210 30 L 340 85 L 540 40 L 570 270 L 440 330 L 280 290 L 130 340 L 30 230 Z" fill="#d2e2ce" stroke="#9bb998" stroke-width="2"></path>
+    <path d="M 40 220 C 160 120 250 240 350 150 S 490 120 560 200" fill="none" stroke="#b0cbd2" stroke-width="8"></path>
+    {#each points as point key point.id}<Marker point={point} selected={selected == point.id} on:pick={pick(event)}></Marker>{/each}
+   </svg>
+  }
+ }
+ component Bar {
+  prop point: Point;
+  prop selected: bool;
+  event pick: text;
+  view {
+   <g class={if selected then "bar chosen" else "bar"} role="button" tabindex="0" aria-label={point.name} on:click={pick(point.id)} on:keydown={pick(if event.key == "Enter" then point.id else "")}>
+    <rect x={point.rank * 70 - 50} y={240 - point.value * 2} width="42" height={point.value * 2} fill="#477f5a"></rect>
+    <text text-anchor="middle" x={point.rank * 70 - 29} y="270" fill="#21352e">{point.name}</text>
+    <text text-anchor="middle" x={point.rank * 70 - 29} y={230 - point.value * 2} fill="#21352e">{point.value}</text>
+   </g>
+  }
+ }
+ actor map {
+  reads dataset, focus;
+  uses select_point;
+  state left: number = 0;
+  state top: number = 0;
+  state width: number = 600;
+  state cursor_x: number = 0;
+  state cursor_y: number = 0;
+  state visible: bool = true;
+  state reversed: bool = false;
+  derive points: list<Point> = if reversed then reverse(dataset.points) else dataset.points;
+  derive viewport: text = text(left) + " " + text(top) + " " + text(width) + " " + text(width * 0.6);
+  action choose(id: text) { if (id != "") { invoke select_point(id); } }
+  action pointer(p: PointerEvent) { set cursor_x = round(p.x); set cursor_y = round(p.y); }
+  action navigate(k: KeyEvent) {
+   if (k.key == "ArrowRight") { set left = left + 30; }
+   if (k.key == "ArrowLeft") { set left = left - 30; }
+   if (k.key == "ArrowDown") { set top = top + 30; }
+   if (k.key == "ArrowUp") { set top = top - 30; }
+  }
+  action zoom_in() { if (width > 240) { set width = width - 120; } }
+  action zoom_out() { if (width < 1200) { set width = width + 120; } }
+  action reorder() { set reversed = !reversed; }
+  action toggle() { set visible = !visible; }
+  view {
+   <Panel title="Explore a region">
+    <p class="muted">Select a point or bar. Use arrow keys to pan the map.</p>
+    <div class="toolbar"><button type="button" on:click={zoom_in()}>Zoom in</button><button type="button" on:click={zoom_out()}>Zoom out</button><button type="button" on:click={reorder()}>Reverse order</button><button type="button" on:click={toggle()}>Toggle map</button></div>
+    {#if visible}<MapSurface points={points} selected={focus.id} viewport={viewport} on:pick={choose(event)} on:navigate={navigate(event)} on:pointer={pointer(event)}></MapSurface>{/if}
+    <p class="selection">Selected: {focus.id}</p><p class="coordinates">Pointer: {cursor_x}, {cursor_y}</p>
+    <p class="muted">Synthetic geometry and values. No external tiles or network access.</p>
+   </Panel>
+  }
+ }
+ actor chart {
+  reads dataset, focus;
+  uses select_point, plot;
+  state plot_visible: bool = true;
+  action toggle_plot() { set plot_visible = !plot_visible; }
+  action choose(id: text) { if (id != "") { invoke select_point(id); } }
+  view {
+   <Panel title="Regional activity">
+    <p class="muted">Choosing a region highlights it in both views.</p>
+    <svg class="chart" viewBox="0 0 320 300" role="img" aria-label="Regional activity chart">
+     {#each dataset.points as point key point.id}<Bar point={point} selected={focus.id == point.id} on:pick={choose(event)}></Bar>{/each}
+    </svg>
+    <p class="selection">Selected: {focus.id}</p>
+    <h2>Canvas adapter</h2><p class="muted">The same values cross a typed view capability. Click a point or use left/right arrows.</p>
+    <button class="secondary" on:click={toggle_plot()}>Toggle canvas</button>
+    {#if plot_visible}<host capability="plot" value={canvas_scene(dataset.points, focus.id)} on:event={choose(event.id)} aria-label="Linked canvas point plot"></host>{/if}
+   </Panel>
+  }
+ }
+}
+
+

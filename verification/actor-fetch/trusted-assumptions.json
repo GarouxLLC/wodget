@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "status": "explicit_unproved_premises_not_acceptance",
+  "scope": "pn2.embed.ses.confined.fetch.v1",
+  "premises": {
+    "F-A1": {
+      "statement": "The pinned SES runtime and lockdown/endowment configuration confine actor and adapter authority, including globals, prototypes, constructors and evaluators.",
+      "implementation": ["vendor/ses-2.3.0.umd.min.js", "src/runtime/provider.rs", "src/backends/web/embed.rs"],
+      "identity": "The complete compiler source inventory includes SES bytes and license; the emitted profile binds ses.js and app.mjs.",
+      "limitation": "SES and JavaScript authority semantics are not re-proved. Escape tests are evidence, not a proof of every escape path."
+    },
+    "F-A2": {
+      "statement": "Source-to-effect-plan conversion, generated actor/adapter code and helpers implement every admitted effect without introducing ambient authority or omitting effects.",
+      "implementation": ["src/providers/neutral/admission.rs", "src/providers/neutral/fetch_effects.rs", "src/backends/web/embed.rs", "src/runtime/provider.rs"],
+      "identity": "Both checked crates and every production Rust source are compiled-input pins. The production call to effect_plan::check_plan is unconditional.",
+      "limitation": "The verified validator checks the effects supplied to it. Collection, conversion, printing and completeness remain C1."
+    },
+    "F-A3": {
+      "statement": "The emitted broker and installed host transport refine the reference machine's physical caller, grant, binding, plan, invocation, lifetime and data-only boundary semantics.",
+      "implementation": ["src/runtime/provider.rs", "src/runtime/provider_transport.rs", "src/providers/neutral/codec.rs"],
+      "identity": "The compiled profile binds the original broker bundle; correspondence records distinguish original and instrumented modules and actual native requests.",
+      "host_transport_condition": "The supplied hook must preserve approved request authority and the dispatch linearization point. Merely returning a conforming response is insufficient. A hook that delays native fetch until after retirement without rechecking lifetime does not satisfy this premise.",
+      "limitation": "Reference dispatch/authority/trace functions are ordinary Rust model code, not browser-executed Rust or a verified JavaScript refinement."
+    },
+    "F-A4": {
+      "statement": "The host authenticates the admitted complete bundle and configuration, controls independent approval, installs conforming providers/transport and does not inject hostile scripts or replace compartment globals.",
+      "implementation": ["src/providers/neutral/fetch_profile.rs", "src/runtime/provider.rs"],
+      "identity": "Approval, provider binding/source/implementation, compiler source and bundle fingerprints are explicit; the host must authenticate their provenance.",
+      "host_callback_condition": "Session read/subscribe/cleanup and navigation or other host callbacks must not perform actor-triggered native fetch outside an approved broker invocation. Actor-caused work cannot be relabeled as autonomous host activity.",
+      "limitation": "Fingerprints and structural evidence parsing detect mismatch; neither authenticates a malicious compiler or host."
+    },
+    "F-A5": {
+      "statement": "The browser Fetch API, native execution, Verus, rustc, pinned macro/vstd packages and SMT solver satisfy their specified behavior.",
+      "implementation": ["verification/flow-kernel/toolchain.json", "verification/flow-kernel/tool-files.json", "Cargo.lock", "crates/fetch-boundary-checked/Cargo.lock"],
+      "identity": "The audited gate checks supported-target tool files, Rust identity, complete verifier function inventory, dependency/feature selection and release artifacts.",
+      "limitation": "These implementations are trusted. Verus success is not independent proof-kernel replay or a proof of machine-code compilation."
+    },
+    "F-A6": {
+      "statement": "Every actor-attributable native Fetch API path in the selected execution is mapped to the admitted dispatch boundary, including indirect calls through captured aliases, callbacks, closures, session and helper activity.",
+      "implementation": ["verification/actor-fetch/runtime-mapping.md", "src/providers/neutral/fetch_profile.rs", "src/providers/neutral/fetch_profile/sources.rs"],
+      "identity": "The closed profile classification and source inventory reject unknown or changed candidate inputs. Static/trusted/mixed modes are outside the claim.",
+      "limitation": "Source inventory and browser observations do not prove semantic completeness. CSS/image/font loads, navigation, WebSocket, beacon and other non-Fetch networking are outside this theorem; native fetch caused by their host implementations is not automatically exempt."
+    }
+  }
+}

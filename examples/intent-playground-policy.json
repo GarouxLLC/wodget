@@ -1,0 +1,38 @@
+{
+  "scalars": {
+    "M$libraries/intents.ifc::Revision": {
+      "kind": "integer",
+      "bits": 64,
+      "signed": false
+    }
+  },
+  "unions": {},
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "chat": {
+      "reads": [],
+      "uses": []
+    },
+    "map": {
+      "reads": [],
+      "uses": []
+    }
+  },
+  "operations": {},
+  "records": {
+    "M$libraries/intents.ifc::Intent": {
+      "base": {
+        "record": "M$libraries/intents.ifc::Revision"
+      },
+      "key": "text",
+      "receipt": {
+        "record": "M$libraries/intents.ifc::Revision"
+      },
+      "sequence": "number",
+      "status": "text"
+    }
+  },
+  "providers": {}
+}

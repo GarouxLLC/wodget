@@ -1,0 +1,176 @@
+module {
+  import {
+    SelectionItem,
+    enabled_keys,
+    key_is,
+    has_key,
+    first_key,
+    last_key,
+    next_key,
+    previous_key
+  } from "./selection.ifc";
+  export type Orientation = enum {
+    values: ["vertical", "horizontal"];
+  };
+  export record RangeRequest<K: Key> {
+    anchor: K;
+    key: K;
+    revision: number;
+  }
+  fn active_key<K: Key>(items: list<SelectionItem<K>>, active: option<K>, selected: list<K>) -> option<K> = if any(enabled_keys::<K>(items), key => key_is::<K>(key, active)) then active else if has_value(find(enabled_keys::<K>(items), key => has_key::<K>(selected, key))) then find(enabled_keys::<K>(items), key => has_key::<K>(selected, key)) else first_key::<K>(enabled_keys::<K>(items));
+  fn navigation(key: text, orientation: Orientation) -> bool = key == "Home" || key == "End" || (compare(orientation, Orientation::literal("vertical")) == 0 && (key == "ArrowDown" || key == "ArrowUp")) || (compare(orientation, Orientation::literal("horizontal")) == 0 && (key == "ArrowRight" || key == "ArrowLeft"));
+  fn navigate<K: Key>(keys: list<K>, active: option<K>, key: text) -> option<K> = if key == "Home" then first_key::<K>(keys) else if key == "End" then last_key::<K>(keys) else if key == "ArrowUp" || key == "ArrowLeft" then previous_key::<K>(keys, active, false) else next_key::<K>(keys, active, false);
+  fn printable(key: KeyEvent) -> bool = length(key.key) == 1 && key.key != " " && !key.ctrl && !key.meta && !key.alt;
+  fn query(previous: text, previous_time: number, key: KeyEvent) -> text = if key.time_stamp < previous_time || key.time_stamp - previous_time >= 700 || length(previous) >= 64 then lower_ascii(key.key) else previous + lower_ascii(key.key);
+  fn prefix(label: text, term: text) -> bool = length(label) >= length(term) && substring(lower_ascii(label), 0, length(term)) == term;
+  fn matching<K: Key>(items: list<SelectionItem<K>>, term: text) -> option<K> = find(map(filter(items, item => !item.disabled && prefix(item.label, term)), item => item.key), key => true);
+  fn handles(key: KeyEvent, orientation: Orientation, multiple: bool) -> bool = !key.composing && ((navigation(key.key, orientation) && !key.ctrl && !key.meta && !key.alt) || ((key.key == " " || key.key == "Enter") && !key.ctrl && !key.meta && !key.alt) || (multiple && (key.ctrl || key.meta) && !key.alt && lower_ascii(key.key) == "a") || printable(key));
+  export component Listbox<K: Key> {
+    prop items: list<SelectionItem<K>>;
+    prop selected: list<K>;
+    prop label: text;
+    prop disabled: bool = false;
+    prop multiple: bool = false;
+    prop follows_focus: bool = false;
+    prop orientation: Orientation = Orientation::literal("vertical");
+    prop revision: number = 0;
+    prop range_anchor: option<K>;
+    ref root: element_ref<focusable>;
+    refs options: element_ref<option> keyed K;
+    export ref root;
+    state active: option<K> = null;
+    state buffer: text = "";
+    state last_key_time: number = 0;
+    event chosen: K;
+    event toggled: K;
+    event extended: RangeRequest<K>;
+    event all_requested: bool;
+    event active_changed ? : option<K>;
+    slot item(value: SelectionItem<K>, selected: bool, active: bool);
+    slot empty;
+    action pick(key: K) {
+      if ( !disabled && has_key::<K>(enabled_keys::<K>(items), key)) {
+        set active = key;
+        set buffer = "";
+        if (multiple) {
+          emit toggled(key);
+        } else {
+          emit chosen(key);
+        }
+        emit active_changed(active);
+      }
+    }
+    action focus_changed(within: bool) {
+      if ( !within) {
+        set buffer = "";
+      }
+    }
+    action keyboard(key: KeyEvent) {
+      if ( !disabled && handles(key, orientation, multiple)) {
+        if (navigation(key.key, orientation) && !key.ctrl && !key.meta && !key.alt) {
+          match (active_key::<K>(items, active, selected)) {
+            Some(origin) => {
+              set active = navigate::<K>(enabled_keys::<K>(items), active_key::<K>(items, active, selected), key.key);
+              set buffer = "";
+              match (active) {
+                Some(target) => {
+                  if (multiple && key.shift) {
+                    emit extended(RangeRequest<K> {
+                      anchor: value_or(find(enabled_keys::<K>(items), candidate => key_is::<K>(candidate, range_anchor)), origin),
+                      key: target,
+                      revision: revision
+                    });
+                  } else {
+                    if ( !multiple && follows_focus) {
+                      emit chosen(target);
+                    }
+                  }
+                }
+                None => {}
+              }
+            }
+            None => {
+              set active = null;
+            }
+          }
+          emit active_changed(active);
+        } else {
+          if (key.key == " " || key.key == "Enter") {
+            set buffer = "";
+            match (active_key::<K>(items, active, selected)) {
+              Some(target) => {
+                set active = target;
+                if (multiple) {
+                  emit toggled(target);
+                } else {
+                  emit chosen(target);
+                }
+              }
+              None => {}
+            }
+          } else {
+            if ((key.ctrl || key.meta) && lower_ascii(key.key) == "a") {
+              set buffer = "";
+              emit all_requested(true);
+            } else {
+              match (matching::<K>(items, query(buffer, last_key_time, key))) {
+                Some(target) => {
+                  set active = target;
+                  if ( !multiple && follows_focus) {
+                    emit chosen(target);
+                  }
+                }
+                None => {}
+              }
+              set buffer = query(buffer, last_key_time, key);
+              set last_key_time = key.time_stamp;
+              emit active_changed(active);
+            }
+          }
+        }
+      }
+    }
+    view {
+      {#each [active_key::<K>(items, active, selected)] as effective_active key 0}
+        <div
+          class="ui-listbox"
+          ref={root}
+          role="listbox"
+          tabindex={if disabled then -1 else 0}
+          aria-label={label}
+          aria-disabled={disabled}
+          aria-multiselectable={multiple}
+          aria-orientation={orientation}
+          aria-activedescendant={find(map(filter(items, item => key_is::<K>(item.key, effective_active) && !item.disabled), item => options[item.key]), reference => true)}
+          on:keydown={keyboard(event)}
+          on:focuswithin={focus_changed(event.within)}
+          event:keydown={prevent: !disabled && handles(event, orientation, multiple), stop: false}
+        >
+          {#each items as item key item.key}
+            <div
+              class={"ui-listbox-item" + (if key_is::<K>(item.key, effective_active) then " ui-listbox-active" else "") + (if has_key::<K>(selected, item.key) then " ui-listbox-selected" else "") + (if disabled || item.disabled then " ui-listbox-disabled" else "")}
+              ref={options[item.key]}
+              role="option"
+              aria-label={item.label}
+              aria-selected={has_key::<K>(selected, item.key)}
+              aria-disabled={disabled || item.disabled}
+              on:click={pick(item.key)}
+            >
+              <slot
+                name="item"
+                value={item}
+                selected={has_key::<K>(selected, item.key)}
+                active={key_is::<K>(item.key, effective_active)}
+              >{item.label}</slot>
+            </div>
+          {/each}
+          {#if length(items) == 0}
+            <slot name="empty">
+              <p class="ui-listbox-empty">No options</p>
+            </slot>
+          {/if}
+        </div>
+      {/each}
+    }
+  }
+}

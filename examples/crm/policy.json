@@ -1,0 +1,2848 @@
+{
+  "actors": {
+    "board": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "read_view",
+        "write_view",
+        "location",
+        "pipeline_summary",
+        "set_busy",
+        "set_uncertain",
+        "set_pipeline",
+        "navigate",
+        "board_page",
+        "board_move",
+        "board_label"
+      ]
+    },
+    "company": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "guard",
+        "location",
+        "set_uncertain",
+        "set_busy",
+        "navigate",
+        "list_favorites",
+        "create_favorite",
+        "delete_favorite",
+        "list_members",
+        "list_notes",
+        "list_tasks",
+        "list_companies",
+        "get_company",
+        "create_company",
+        "update_company",
+        "delete_company",
+        "restore_company"
+      ]
+    },
+    "favorite": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "guard",
+        "location",
+        "set_uncertain",
+        "set_busy",
+        "navigate",
+        "list_opportunities",
+        "list_people",
+        "list_companies",
+        "list_members",
+        "list_favorites",
+        "get_favorite",
+        "create_favorite",
+        "delete_favorite",
+        "restore_favorite"
+      ]
+    },
+    "note": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "guard",
+        "location",
+        "set_uncertain",
+        "set_busy",
+        "navigate",
+        "list_opportunities",
+        "list_people",
+        "list_companies",
+        "list_notes",
+        "get_note",
+        "create_note",
+        "update_note",
+        "delete_note",
+        "restore_note"
+      ]
+    },
+    "opportunity": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "read_view",
+        "write_view",
+        "guard",
+        "location",
+        "set_pipeline",
+        "set_uncertain",
+        "set_busy",
+        "navigate",
+        "list_favorites",
+        "create_favorite",
+        "delete_favorite",
+        "list_members",
+        "list_people",
+        "list_companies",
+        "list_notes",
+        "list_tasks",
+        "list_opportunities",
+        "get_opportunity",
+        "create_opportunity",
+        "update_opportunity",
+        "delete_opportunity",
+        "restore_opportunity"
+      ]
+    },
+    "person": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "guard",
+        "location",
+        "set_uncertain",
+        "set_busy",
+        "navigate",
+        "list_favorites",
+        "create_favorite",
+        "delete_favorite",
+        "list_companies",
+        "list_notes",
+        "list_tasks",
+        "list_people",
+        "get_person",
+        "create_person",
+        "update_person",
+        "delete_person",
+        "restore_person"
+      ]
+    },
+    "saved": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "location",
+        "set_uncertain",
+        "list_favorites",
+        "get_company",
+        "get_person",
+        "get_opportunity",
+        "navigate"
+      ]
+    },
+    "search": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "guard",
+        "location",
+        "set_uncertain",
+        "navigate",
+        "timer",
+        "search_shortcut",
+        "list_companies",
+        "list_people",
+        "list_opportunities"
+      ]
+    },
+    "shell": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "timer",
+        "set_theme",
+        "read_theme",
+        "session_info",
+        "session_end",
+        "location",
+        "set_pipeline",
+        "set_uncertain",
+        "navigate"
+      ]
+    },
+    "task": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "guard",
+        "location",
+        "set_uncertain",
+        "set_busy",
+        "navigate",
+        "list_opportunities",
+        "list_people",
+        "list_companies",
+        "list_members",
+        "list_tasks",
+        "get_task",
+        "create_task",
+        "update_task",
+        "delete_task",
+        "restore_task"
+      ]
+    },
+    "workspace_member": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "session_info",
+        "location",
+        "set_uncertain",
+        "set_busy",
+        "navigate",
+        "timer",
+        "set_member",
+        "list_members",
+        "register_member",
+        "update_member",
+        "guard",
+        "set_theme",
+        "write_theme",
+        "set_profile_name"
+      ]
+    }
+  },
+  "capabilities": {
+    "select_route": {
+      "field": "route",
+      "store": "workspace"
+    },
+    "set_busy": {
+      "field": "busy",
+      "store": "workspace"
+    },
+    "set_member": {
+      "field": "member",
+      "store": "workspace"
+    },
+    "set_pipeline": {
+      "field": "pipeline",
+      "store": "workspace"
+    },
+    "set_theme": {
+      "field": "theme",
+      "store": "workspace"
+    },
+    "set_uncertain": {
+      "field": "uncertain",
+      "store": "workspace"
+    },
+    "set_profile_name": {
+      "field": "profile_name",
+      "store": "workspace"
+    }
+  },
+  "data": {
+    "workspace": {
+      "fields": {
+        "busy": "bool",
+        "member": {
+          "option": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        },
+        "pipeline": {
+          "option": "bool"
+        },
+        "principal": "text",
+        "route": {
+          "record": "M$navigation/routes.wodget::Route"
+        },
+        "theme": {
+          "option": "text"
+        },
+        "uncertain": "bool",
+        "profile_name": {
+          "option": {
+            "record": "M$model/primitives.wodget::SmallText"
+          }
+        }
+      }
+    }
+  },
+  "operations": {
+    "board_label": {
+      "binding": "board_label",
+      "input": {
+        "record": "M$features/pipeline.wodget::BoardKey"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/companies.wodget::companyRow"
+      }
+    },
+    "board_move": {
+      "binding": "board_move",
+      "input": {
+        "record": "M$features/pipeline.wodget::BoardMove"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "get_opportunity",
+            "board_page"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "board_page": {
+      "binding": "board_page",
+      "input": {
+        "record": "M$features/pipeline.wodget::BoardQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/pipeline.wodget::BoardPage"
+      }
+    },
+    "create_company": {
+      "binding": "create_company",
+      "input": {
+        "record": "M$features/companies.wodget::companyEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "create_favorite": {
+      "binding": "create_favorite",
+      "input": {
+        "record": "M$features/favorites.wodget::favoriteEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_favorites"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "create_note": {
+      "binding": "create_note",
+      "input": {
+        "record": "M$features/notes.wodget::noteEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "create_opportunity": {
+      "binding": "create_opportunity",
+      "input": {
+        "record": "M$features/opportunities.wodget::opportunityEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "create_person": {
+      "binding": "create_person",
+      "input": {
+        "record": "M$features/people.wodget::personEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "create_task": {
+      "binding": "create_task",
+      "input": {
+        "record": "M$features/tasks.wodget::taskEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "delete_company": {
+      "binding": "delete_company",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company"
+          ],
+          "when": "Deleted"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::DeleteResult"
+      }
+    },
+    "delete_favorite": {
+      "binding": "delete_favorite",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_favorites",
+            "get_favorite"
+          ],
+          "when": "Deleted"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::DeleteResult"
+      }
+    },
+    "delete_note": {
+      "binding": "delete_note",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes",
+            "get_note"
+          ],
+          "when": "Deleted"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::DeleteResult"
+      }
+    },
+    "delete_opportunity": {
+      "binding": "delete_opportunity",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "get_opportunity"
+          ],
+          "when": "Deleted"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::DeleteResult"
+      }
+    },
+    "delete_person": {
+      "binding": "delete_person",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person"
+          ],
+          "when": "Deleted"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::DeleteResult"
+      }
+    },
+    "delete_task": {
+      "binding": "delete_task",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks",
+            "get_task"
+          ],
+          "when": "Deleted"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::DeleteResult"
+      }
+    },
+    "get_company": {
+      "binding": "get_company",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/companies.wodget::companyRow"
+      }
+    },
+    "get_favorite": {
+      "binding": "get_favorite",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/favorites.wodget::favoriteRow"
+      }
+    },
+    "get_note": {
+      "binding": "get_note",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/notes.wodget::noteRow"
+      }
+    },
+    "get_opportunity": {
+      "binding": "get_opportunity",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/opportunities.wodget::opportunityRow"
+      }
+    },
+    "get_person": {
+      "binding": "get_person",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/people.wodget::personRow"
+      }
+    },
+    "get_task": {
+      "binding": "get_task",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/tasks.wodget::taskRow"
+      }
+    },
+    "guard": {
+      "binding": "guard",
+      "input": {
+        "record": "M$model/host.wodget::Guard"
+      },
+      "invalidates": [],
+      "kind": "view",
+      "output": {
+        "record": "M$model/host.wodget::Prompt"
+      }
+    },
+    "list_companies": {
+      "binding": "list_companies",
+      "input": {
+        "record": "M$features/companies.wodget::companyQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/companies.wodget::companyPage"
+      }
+    },
+    "list_favorites": {
+      "binding": "list_favorites",
+      "input": {
+        "record": "M$features/favorites.wodget::favoriteQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/favorites.wodget::favoritePage"
+      }
+    },
+    "list_members": {
+      "binding": "list_members",
+      "input": {
+        "record": "M$features/members.wodget::workspace_memberQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/members.wodget::workspace_memberPage"
+      }
+    },
+    "list_notes": {
+      "binding": "list_notes",
+      "input": {
+        "record": "M$features/notes.wodget::noteQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/notes.wodget::notePage"
+      }
+    },
+    "list_opportunities": {
+      "binding": "list_opportunities",
+      "input": {
+        "record": "M$features/opportunities.wodget::opportunityQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/opportunities.wodget::opportunityPage"
+      }
+    },
+    "list_people": {
+      "binding": "list_people",
+      "input": {
+        "record": "M$features/people.wodget::personQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/people.wodget::personPage"
+      }
+    },
+    "list_tasks": {
+      "binding": "list_tasks",
+      "input": {
+        "record": "M$features/tasks.wodget::taskQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/tasks.wodget::taskPage"
+      }
+    },
+    "location": {
+      "binding": "location",
+      "input": {
+        "record": "M$model/common.wodget::Empty"
+      },
+      "invalidates": [],
+      "kind": "stream",
+      "output": {
+        "record": "M$navigation/routes.wodget::RouteState"
+      }
+    },
+    "navigate": {
+      "binding": "navigate",
+      "input": {
+        "record": "M$navigation/routes.wodget::Route"
+      },
+      "invalidates": [],
+      "kind": "mutation",
+      "output": {
+        "record": "M$navigation/routes.wodget::RouteState"
+      }
+    },
+    "pipeline_summary": {
+      "binding": "pipeline_summary",
+      "input": {
+        "record": "M$features/pipeline.wodget::SummaryQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$features/pipeline.wodget::SummaryPage"
+      }
+    },
+    "read_theme": {
+      "binding": "read_theme",
+      "input": {
+        "record": "M$model/common.wodget::Empty"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$model/host.wodget::ThemePreference"
+      }
+    },
+    "read_view": {
+      "binding": "read_view",
+      "input": {
+        "record": "M$model/common.wodget::Empty"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$model/host.wodget::ViewPreference"
+      }
+    },
+    "register_member": {
+      "binding": "register_member",
+      "input": {
+        "record": "M$features/members.wodget::workspace_memberEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_members"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "replace_location": {
+      "binding": "replace_location",
+      "input": {
+        "record": "M$navigation/routes.wodget::Route"
+      },
+      "invalidates": [],
+      "kind": "mutation",
+      "output": {
+        "record": "M$navigation/routes.wodget::RouteState"
+      }
+    },
+    "restore_company": {
+      "binding": "restore_company",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "restore_favorite": {
+      "binding": "restore_favorite",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_favorites",
+            "get_favorite"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "restore_note": {
+      "binding": "restore_note",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes",
+            "get_note"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "restore_opportunity": {
+      "binding": "restore_opportunity",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "get_opportunity",
+            "board_page"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "restore_person": {
+      "binding": "restore_person",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "restore_task": {
+      "binding": "restore_task",
+      "input": {
+        "record": "M$model/common.wodget::Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks",
+            "get_task"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "search_shortcut": {
+      "binding": "search_shortcut",
+      "input": {
+        "record": "M$model/host.wodget::Enabled"
+      },
+      "invalidates": [],
+      "kind": "view",
+      "output": {
+        "record": "M$model/common.wodget::Empty"
+      }
+    },
+    "session_end": {
+      "binding": "session_end",
+      "input": {
+        "record": "M$model/common.wodget::Empty"
+      },
+      "invalidates": [],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Empty"
+      }
+    },
+    "session_info": {
+      "binding": "session_info",
+      "input": {
+        "record": "M$model/common.wodget::Empty"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "M$model/host.wodget::Session"
+      }
+    },
+    "timer": {
+      "binding": "timer",
+      "input": {
+        "record": "M$model/host.wodget::Timer"
+      },
+      "invalidates": [],
+      "kind": "view",
+      "output": {
+        "record": "M$model/common.wodget::Empty"
+      }
+    },
+    "update_company": {
+      "binding": "update_company",
+      "input": {
+        "record": "M$features/companies.wodget::companySave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "update_note": {
+      "binding": "update_note",
+      "input": {
+        "record": "M$features/notes.wodget::noteSave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes",
+            "get_note"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "update_opportunity": {
+      "binding": "update_opportunity",
+      "input": {
+        "record": "M$features/opportunities.wodget::opportunitySave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "get_opportunity",
+            "board_page"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "update_person": {
+      "binding": "update_person",
+      "input": {
+        "record": "M$features/people.wodget::personSave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "update_task": {
+      "binding": "update_task",
+      "input": {
+        "record": "M$features/tasks.wodget::taskSave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks",
+            "get_task"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    },
+    "write_theme": {
+      "binding": "write_theme",
+      "input": "text",
+      "invalidates": [
+        {
+          "queries": [
+            "read_theme"
+          ],
+          "when": null
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/host.wodget::ThemePreference"
+      }
+    },
+    "write_view": {
+      "binding": "write_view",
+      "input": "bool",
+      "invalidates": [
+        {
+          "queries": [
+            "read_view"
+          ],
+          "when": null
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/host.wodget::ViewPreference"
+      }
+    },
+    "update_member": {
+      "binding": "update_member",
+      "input": {
+        "record": "M$features/members.wodget::workspace_memberSave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_members"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "M$model/common.wodget::Result"
+      }
+    }
+  },
+  "providers": {
+    "board_label": {
+      "path": "/demo-api/p7_get_company",
+      "transport": "json"
+    },
+    "board_move": {
+      "path": "/demo-api/p7_update_opportunity",
+      "transport": "json"
+    },
+    "board_page": {
+      "path": "/demo-api/p7_list_opportunities",
+      "transport": "json"
+    },
+    "create_company": {
+      "path": "/demo-api/p7_create_company",
+      "transport": "json"
+    },
+    "create_favorite": {
+      "path": "/demo-api/p7_create_favorite",
+      "transport": "json"
+    },
+    "create_note": {
+      "path": "/demo-api/p7_create_note",
+      "transport": "json"
+    },
+    "create_opportunity": {
+      "path": "/demo-api/p7_create_opportunity",
+      "transport": "json"
+    },
+    "create_person": {
+      "path": "/demo-api/p7_create_person",
+      "transport": "json"
+    },
+    "create_task": {
+      "path": "/demo-api/p7_create_task",
+      "transport": "json"
+    },
+    "delete_company": {
+      "path": "/demo-api/p9_delete_company",
+      "transport": "json"
+    },
+    "delete_favorite": {
+      "path": "/demo-api/p9_delete_favorite",
+      "transport": "json"
+    },
+    "delete_note": {
+      "path": "/demo-api/p9_delete_note",
+      "transport": "json"
+    },
+    "delete_opportunity": {
+      "path": "/demo-api/p9_delete_opportunity",
+      "transport": "json"
+    },
+    "delete_person": {
+      "path": "/demo-api/p9_delete_person",
+      "transport": "json"
+    },
+    "delete_task": {
+      "path": "/demo-api/p9_delete_task",
+      "transport": "json"
+    },
+    "get_company": {
+      "path": "/demo-api/p7_get_company",
+      "transport": "json"
+    },
+    "get_favorite": {
+      "path": "/demo-api/p7_get_favorite",
+      "transport": "json"
+    },
+    "get_note": {
+      "path": "/demo-api/p7_get_note",
+      "transport": "json"
+    },
+    "get_opportunity": {
+      "path": "/demo-api/p7_get_opportunity",
+      "transport": "json"
+    },
+    "get_person": {
+      "path": "/demo-api/p7_get_person",
+      "transport": "json"
+    },
+    "get_task": {
+      "path": "/demo-api/p7_get_task",
+      "transport": "json"
+    },
+    "guard": {
+      "adapter": "navigation_guard",
+      "transport": "host"
+    },
+    "list_companies": {
+      "path": "/demo-api/p7_list_companies",
+      "transport": "json"
+    },
+    "list_favorites": {
+      "path": "/demo-api/p7_list_favorites",
+      "transport": "json"
+    },
+    "list_members": {
+      "path": "/demo-api/p7_list_members",
+      "transport": "json"
+    },
+    "list_notes": {
+      "path": "/demo-api/p7_list_notes",
+      "transport": "json"
+    },
+    "list_opportunities": {
+      "path": "/demo-api/p7_list_opportunities",
+      "transport": "json"
+    },
+    "list_people": {
+      "path": "/demo-api/p7_list_people",
+      "transport": "json"
+    },
+    "list_tasks": {
+      "path": "/demo-api/p7_list_tasks",
+      "transport": "json"
+    },
+    "location": {
+      "adapter": "history_watch",
+      "configuration": {
+        "fallback": "Companies",
+        "routes": {
+          "AllTasks": {
+            "path": "/all-tasks"
+          },
+          "Companies": {
+            "path": "/companies"
+          },
+          "CompaniesNew": {
+            "path": "/companies/new"
+          },
+          "CompaniesRecord": {
+            "path": "/companies/:id"
+          },
+          "Favorites": {
+            "path": "/favorites"
+          },
+          "FavoritesNew": {
+            "path": "/favorites/new"
+          },
+          "FavoritesRecord": {
+            "path": "/favorites/:id"
+          },
+          "Home": {
+            "path": "/home"
+          },
+          "Members": {
+            "path": "/members"
+          },
+          "MembersRecord": {
+            "path": "/members/:id"
+          },
+          "Notes": {
+            "path": "/notes"
+          },
+          "NotesNew": {
+            "path": "/notes/new"
+          },
+          "NotesRecord": {
+            "path": "/notes/:id"
+          },
+          "Opportunities": {
+            "path": "/opportunities"
+          },
+          "OpportunitiesNew": {
+            "path": "/opportunities/new"
+          },
+          "OpportunitiesRecord": {
+            "path": "/opportunities/:id"
+          },
+          "People": {
+            "path": "/people"
+          },
+          "PeopleNew": {
+            "path": "/people/new"
+          },
+          "PeopleRecord": {
+            "path": "/people/:id"
+          },
+          "Tasks": {
+            "path": "/tasks"
+          },
+          "TasksNew": {
+            "path": "/tasks/new"
+          },
+          "TasksRecord": {
+            "path": "/tasks/:id"
+          },
+          "Personalization": {
+            "path": "/personalization"
+          }
+        }
+      },
+      "transport": "host"
+    },
+    "navigate": {
+      "adapter": "history_push",
+      "configuration": {
+        "fallback": "Companies",
+        "routes": {
+          "AllTasks": {
+            "path": "/all-tasks"
+          },
+          "Companies": {
+            "path": "/companies"
+          },
+          "CompaniesNew": {
+            "path": "/companies/new"
+          },
+          "CompaniesRecord": {
+            "path": "/companies/:id"
+          },
+          "Favorites": {
+            "path": "/favorites"
+          },
+          "FavoritesNew": {
+            "path": "/favorites/new"
+          },
+          "FavoritesRecord": {
+            "path": "/favorites/:id"
+          },
+          "Home": {
+            "path": "/home"
+          },
+          "Members": {
+            "path": "/members"
+          },
+          "MembersRecord": {
+            "path": "/members/:id"
+          },
+          "Notes": {
+            "path": "/notes"
+          },
+          "NotesNew": {
+            "path": "/notes/new"
+          },
+          "NotesRecord": {
+            "path": "/notes/:id"
+          },
+          "Opportunities": {
+            "path": "/opportunities"
+          },
+          "OpportunitiesNew": {
+            "path": "/opportunities/new"
+          },
+          "OpportunitiesRecord": {
+            "path": "/opportunities/:id"
+          },
+          "People": {
+            "path": "/people"
+          },
+          "PeopleNew": {
+            "path": "/people/new"
+          },
+          "PeopleRecord": {
+            "path": "/people/:id"
+          },
+          "Tasks": {
+            "path": "/tasks"
+          },
+          "TasksNew": {
+            "path": "/tasks/new"
+          },
+          "TasksRecord": {
+            "path": "/tasks/:id"
+          },
+          "Personalization": {
+            "path": "/personalization"
+          }
+        }
+      },
+      "transport": "host"
+    },
+    "pipeline_summary": {
+      "path": "/demo-api/p7_pipeline_summary",
+      "transport": "json"
+    },
+    "read_theme": {
+      "adapter": "preference_read",
+      "configuration": {
+        "key": "theme",
+        "max_bytes": 64,
+        "namespace": "synthetic-crm",
+        "scope": "application",
+        "session": "local",
+        "version": 1
+      },
+      "transport": "host"
+    },
+    "read_view": {
+      "adapter": "preference_read",
+      "configuration": {
+        "key": "pipeline",
+        "max_bytes": 64,
+        "namespace": "synthetic-crm",
+        "scope": "application",
+        "session": "local",
+        "version": 1
+      },
+      "transport": "host"
+    },
+    "register_member": {
+      "path": "/demo-api/p7_register_member",
+      "transport": "json"
+    },
+    "replace_location": {
+      "adapter": "history_replace",
+      "configuration": {
+        "fallback": "Companies",
+        "routes": {
+          "AllTasks": {
+            "path": "/all-tasks"
+          },
+          "Companies": {
+            "path": "/companies"
+          },
+          "CompaniesNew": {
+            "path": "/companies/new"
+          },
+          "CompaniesRecord": {
+            "path": "/companies/:id"
+          },
+          "Favorites": {
+            "path": "/favorites"
+          },
+          "FavoritesNew": {
+            "path": "/favorites/new"
+          },
+          "FavoritesRecord": {
+            "path": "/favorites/:id"
+          },
+          "Home": {
+            "path": "/home"
+          },
+          "Members": {
+            "path": "/members"
+          },
+          "MembersRecord": {
+            "path": "/members/:id"
+          },
+          "Notes": {
+            "path": "/notes"
+          },
+          "NotesNew": {
+            "path": "/notes/new"
+          },
+          "NotesRecord": {
+            "path": "/notes/:id"
+          },
+          "Opportunities": {
+            "path": "/opportunities"
+          },
+          "OpportunitiesNew": {
+            "path": "/opportunities/new"
+          },
+          "OpportunitiesRecord": {
+            "path": "/opportunities/:id"
+          },
+          "People": {
+            "path": "/people"
+          },
+          "PeopleNew": {
+            "path": "/people/new"
+          },
+          "PeopleRecord": {
+            "path": "/people/:id"
+          },
+          "Tasks": {
+            "path": "/tasks"
+          },
+          "TasksNew": {
+            "path": "/tasks/new"
+          },
+          "TasksRecord": {
+            "path": "/tasks/:id"
+          },
+          "Personalization": {
+            "path": "/personalization"
+          }
+        }
+      },
+      "transport": "host"
+    },
+    "restore_company": {
+      "path": "/demo-api/p7_restore_company",
+      "transport": "json"
+    },
+    "restore_favorite": {
+      "path": "/demo-api/p7_restore_favorite",
+      "transport": "json"
+    },
+    "restore_note": {
+      "path": "/demo-api/p7_restore_note",
+      "transport": "json"
+    },
+    "restore_opportunity": {
+      "path": "/demo-api/p7_restore_opportunity",
+      "transport": "json"
+    },
+    "restore_person": {
+      "path": "/demo-api/p7_restore_person",
+      "transport": "json"
+    },
+    "restore_task": {
+      "path": "/demo-api/p7_restore_task",
+      "transport": "json"
+    },
+    "search_shortcut": {
+      "adapter": "shortcut",
+      "configuration": {
+        "ctrl": true,
+        "key": "k"
+      },
+      "transport": "host"
+    },
+    "session_end": {
+      "adapter": "session_end",
+      "configuration": {
+        "mode": "synthetic"
+      },
+      "transport": "host"
+    },
+    "session_info": {
+      "adapter": "session_info",
+      "configuration": {
+        "mode": "synthetic"
+      },
+      "transport": "host"
+    },
+    "timer": {
+      "adapter": "timer_once",
+      "transport": "host"
+    },
+    "update_company": {
+      "path": "/demo-api/p7_update_company",
+      "transport": "json"
+    },
+    "update_note": {
+      "path": "/demo-api/p7_update_note",
+      "transport": "json"
+    },
+    "update_opportunity": {
+      "path": "/demo-api/p7_update_opportunity",
+      "transport": "json"
+    },
+    "update_person": {
+      "path": "/demo-api/p7_update_person",
+      "transport": "json"
+    },
+    "update_task": {
+      "path": "/demo-api/p7_update_task",
+      "transport": "json"
+    },
+    "write_theme": {
+      "adapter": "preference_write",
+      "configuration": {
+        "key": "theme",
+        "max_bytes": 64,
+        "namespace": "synthetic-crm",
+        "scope": "application",
+        "session": "local",
+        "version": 1
+      },
+      "transport": "host"
+    },
+    "write_view": {
+      "adapter": "preference_write",
+      "configuration": {
+        "key": "pipeline",
+        "max_bytes": 64,
+        "namespace": "synthetic-crm",
+        "scope": "application",
+        "session": "local",
+        "version": 1
+      },
+      "transport": "host"
+    },
+    "update_member": {
+      "transport": "json",
+      "path": "/demo-api/p9_update_member"
+    }
+  },
+  "records": {
+    "M$features/companies.wodget::companyDraft": {
+      "account_owner_id": "text",
+      "address": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "annual_recurring_revenue": "text",
+      "domain_name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "employees": "text",
+      "ideal_customer_profile": "bool",
+      "linkedin_url": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/companies.wodget::companyEdit": {
+      "account_owner_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "address": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "annual_recurring_revenue": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "domain_name": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "employees": {
+        "option": {
+          "record": "M$model/primitives.wodget::Int"
+        }
+      },
+      "ideal_customer_profile": "bool",
+      "linkedin_url": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/companies.wodget::companyFilters": {
+      "account_owner_id": "text",
+      "arr_gte": "text",
+      "arr_lte": "text",
+      "employees_gte": "text",
+      "employees_lte": "text",
+      "id_in": "text",
+      "ideal_customer_profile": "text",
+      "name": "text"
+    },
+    "M$features/companies.wodget::companyPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/companies.wodget::companyRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/companies.wodget::companyQuery": {
+      "account_owner_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "arr_gte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "arr_lte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "employees_gte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Int"
+        }
+      },
+      "employees_lte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Int"
+        }
+      },
+      "id_in": {
+        "option": {
+          "list": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        }
+      },
+      "ideal_customer_profile": {
+        "option": "bool"
+      },
+      "name": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "page_size": "number",
+      "sort": "text"
+    },
+    "M$features/companies.wodget::companyRow": {
+      "account_owner_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "address": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "annual_recurring_revenue": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "created_at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "created_by": "text",
+      "domain_name": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "employees": {
+        "option": {
+          "record": "M$model/primitives.wodget::Int"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "ideal_customer_profile": "bool",
+      "linkedin_url": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/companies.wodget::companySave": {
+      "changes": {
+        "patch": {
+          "record": "M$features/companies.wodget::companyEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/favorites.wodget::favoriteDraft": {
+      "company_id": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "position": "text",
+      "workspace_member_id": "text"
+    },
+    "M$features/favorites.wodget::favoriteEdit": {
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "position": {
+        "record": "M$model/primitives.wodget::Int"
+      },
+      "workspace_member_id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/favorites.wodget::favoriteFilters": {
+      "id_in": "text",
+      "workspace_member_id": "text"
+    },
+    "M$features/favorites.wodget::favoritePage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/favorites.wodget::favoriteRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/favorites.wodget::favoriteQuery": {
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": {
+          "list": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        }
+      },
+      "page_size": "number",
+      "sort": "text",
+      "workspace_member_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      }
+    },
+    "M$features/favorites.wodget::favoriteRow": {
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "created_at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "created_by": "text",
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "position": {
+        "record": "M$model/primitives.wodget::Int"
+      },
+      "workspace_member_id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/favorites.wodget::favoriteSave": {
+      "changes": {
+        "patch": {
+          "record": "M$features/favorites.wodget::favoriteEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/members.wodget::workspace_memberDraft": {
+      "email": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/members.wodget::workspace_memberEdit": {
+      "email": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/members.wodget::workspace_memberFilters": {
+      "id_in": "text"
+    },
+    "M$features/members.wodget::workspace_memberPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/members.wodget::workspace_memberRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/members.wodget::workspace_memberQuery": {
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": {
+          "list": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        }
+      },
+      "page_size": "number",
+      "sort": "text"
+    },
+    "M$features/members.wodget::workspace_memberRow": {
+      "created_at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "email": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "principal": "text"
+    },
+    "M$features/members.wodget::workspace_memberSave": {
+      "changes": {
+        "patch": {
+          "record": "M$features/members.wodget::workspace_memberEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/notes.wodget::noteDraft": {
+      "body": {
+        "record": "M$model/primitives.wodget::NoteBody"
+      },
+      "company_id": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "title": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/notes.wodget::noteEdit": {
+      "body": {
+        "record": "M$model/primitives.wodget::NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "title": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/notes.wodget::noteFilters": {
+      "company_id": "text",
+      "id_in": "text",
+      "opportunity_id": "text",
+      "person_id": "text"
+    },
+    "M$features/notes.wodget::notePage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/notes.wodget::noteRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/notes.wodget::noteQuery": {
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": {
+          "list": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "page_size": "number",
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "sort": "text"
+    },
+    "M$features/notes.wodget::noteRow": {
+      "body": {
+        "record": "M$model/primitives.wodget::NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "created_at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "created_by": "text",
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "title": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/notes.wodget::noteSave": {
+      "changes": {
+        "patch": {
+          "record": "M$features/notes.wodget::noteEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/opportunities.wodget::opportunityDraft": {
+      "amount": "text",
+      "close_date": "text",
+      "company_id": "text",
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "owner_id": "text",
+      "point_of_contact_id": "text",
+      "stage": "text"
+    },
+    "M$features/opportunities.wodget::opportunityEdit": {
+      "amount": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "close_date": {
+        "option": {
+          "record": "M$model/primitives.wodget::Day"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "owner_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "point_of_contact_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "stage": {
+        "record": "M$model/primitives.wodget::Stage"
+      }
+    },
+    "M$features/opportunities.wodget::opportunityFilters": {
+      "amount_gte": "text",
+      "amount_lte": "text",
+      "close_date_gte": "text",
+      "close_date_lte": "text",
+      "company_id": "text",
+      "id_in": "text",
+      "name": "text",
+      "owner_id": "text",
+      "point_of_contact_id": "text",
+      "stage": "text"
+    },
+    "M$features/opportunities.wodget::opportunityPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/opportunities.wodget::opportunityRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/opportunities.wodget::opportunityQuery": {
+      "amount_gte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "amount_lte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "close_date_gte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Day"
+        }
+      },
+      "close_date_lte": {
+        "option": {
+          "record": "M$model/primitives.wodget::Day"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": {
+          "list": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        }
+      },
+      "name": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "owner_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "page_size": "number",
+      "point_of_contact_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "sort": "text",
+      "stage": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      }
+    },
+    "M$features/opportunities.wodget::opportunityRow": {
+      "amount": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "close_date": {
+        "option": {
+          "record": "M$model/primitives.wodget::Day"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "created_at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "created_by": "text",
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "owner_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "point_of_contact_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "stage": {
+        "record": "M$model/primitives.wodget::Stage"
+      }
+    },
+    "M$features/opportunities.wodget::opportunitySave": {
+      "changes": {
+        "patch": {
+          "record": "M$features/opportunities.wodget::opportunityEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/people.wodget::personDraft": {
+      "city": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "company_id": "text",
+      "email": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "first_name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "job_title": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "last_name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "linkedin_url": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "phone": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/people.wodget::personEdit": {
+      "city": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "email": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "first_name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "job_title": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "last_name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "linkedin_url": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "phone": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      }
+    },
+    "M$features/people.wodget::personFilters": {
+      "city": "text",
+      "company_id": "text",
+      "email": "text",
+      "first_name": "text",
+      "id_in": "text",
+      "last_name": "text"
+    },
+    "M$features/people.wodget::personPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/people.wodget::personRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/people.wodget::personQuery": {
+      "city": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "email": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "first_name": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "id_in": {
+        "option": {
+          "list": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        }
+      },
+      "last_name": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "page_size": "number",
+      "sort": "text"
+    },
+    "M$features/people.wodget::personRow": {
+      "city": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "created_at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "created_by": "text",
+      "email": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "first_name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "job_title": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "last_name": {
+        "record": "M$model/primitives.wodget::SmallText"
+      },
+      "linkedin_url": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "phone": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      }
+    },
+    "M$features/people.wodget::personSave": {
+      "changes": {
+        "patch": {
+          "record": "M$features/people.wodget::personEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/pipeline.wodget::BoardKey": {
+      "id": "text"
+    },
+    "M$features/pipeline.wodget::BoardMove": {
+      "changes": {
+        "patch": {
+          "record": "M$features/pipeline.wodget::BoardStageEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$features/pipeline.wodget::BoardPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/opportunities.wodget::opportunityRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/pipeline.wodget::BoardPending": {
+      "card": {
+        "record": "M$features/opportunities.wodget::opportunityRow"
+      },
+      "status": "text",
+      "to": {
+        "record": "M$model/primitives.wodget::Stage"
+      }
+    },
+    "M$features/pipeline.wodget::BoardQuery": {
+      "cursor": {
+        "option": "text"
+      },
+      "name": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      },
+      "page_size": "number",
+      "sort": "text",
+      "stage": "text"
+    },
+    "M$features/pipeline.wodget::BoardReceiptStatus": {
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "status": "text"
+    },
+    "M$features/pipeline.wodget::BoardStageEdit": {
+      "stage": {
+        "record": "M$model/primitives.wodget::Stage"
+      }
+    },
+    "M$features/pipeline.wodget::StageTotal": {
+      "amount": {
+        "option": {
+          "record": "M$model/primitives.wodget::Money"
+        }
+      },
+      "count": {
+        "record": "M$model/primitives.wodget::Count"
+      },
+      "stage": {
+        "record": "M$model/primitives.wodget::Stage"
+      }
+    },
+    "M$features/pipeline.wodget::SummaryPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/pipeline.wodget::StageTotal"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/pipeline.wodget::SummaryQuery": {
+      "cursor": {
+        "option": "text"
+      },
+      "owner_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "page_size": "number"
+    },
+    "M$features/search.wodget::Hit": {
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "kind": "text",
+      "title": "text"
+    },
+    "M$features/tasks.wodget::taskDraft": {
+      "assignee_id": "text",
+      "body": {
+        "record": "M$model/primitives.wodget::NoteBody"
+      },
+      "company_id": "text",
+      "due_at": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "status": "text",
+      "title": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/tasks.wodget::taskEdit": {
+      "assignee_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "body": {
+        "record": "M$model/primitives.wodget::NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "due_at": {
+        "option": {
+          "record": "M$model/primitives.wodget::Moment"
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "status": {
+        "record": "M$model/primitives.wodget::Status"
+      },
+      "title": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/tasks.wodget::taskFilters": {
+      "assignee_id": "text",
+      "company_id": "text",
+      "id_in": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "status": "text"
+    },
+    "M$features/tasks.wodget::taskPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "M$features/tasks.wodget::taskRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "M$features/tasks.wodget::taskQuery": {
+      "assignee_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": {
+          "list": {
+            "record": "M$model/primitives.wodget::Id"
+          }
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "page_size": "number",
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "sort": "text",
+      "status": {
+        "option": {
+          "record": "M$model/primitives.wodget::SmallText"
+        }
+      }
+    },
+    "M$features/tasks.wodget::taskRow": {
+      "assignee_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "body": {
+        "record": "M$model/primitives.wodget::NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "created_at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "created_by": "text",
+      "due_at": {
+        "option": {
+          "record": "M$model/primitives.wodget::Moment"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "M$model/primitives.wodget::Id"
+        }
+      },
+      "status": {
+        "record": "M$model/primitives.wodget::Status"
+      },
+      "title": {
+        "record": "M$model/primitives.wodget::SmallText"
+      }
+    },
+    "M$features/tasks.wodget::taskSave": {
+      "changes": {
+        "patch": {
+          "record": "M$features/tasks.wodget::taskEdit"
+        }
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$model/common.wodget::Empty": {},
+    "M$model/common.wodget::Key": {
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$model/common.wodget::Receipt": {
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$model/common.wodget::TimelineItem": {
+      "at": {
+        "record": "M$model/primitives.wodget::Moment"
+      },
+      "id": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "kind": "text",
+      "title": "text"
+    },
+    "M$model/host.wodget::Enabled": {
+      "enabled": "bool"
+    },
+    "M$model/host.wodget::Guard": {
+      "allow": "bool",
+      "answer": "number",
+      "dirty": "bool"
+    },
+    "M$model/host.wodget::Prompt": {
+      "id": "number"
+    },
+    "M$model/host.wodget::Session": {
+      "available": "bool",
+      "name": "text",
+      "principal": "text"
+    },
+    "M$model/host.wodget::ThemePreference": {
+      "value": {
+        "option": "text"
+      }
+    },
+    "M$model/host.wodget::Timer": {
+      "milliseconds": "number",
+      "token": "text"
+    },
+    "M$model/host.wodget::ViewPreference": {
+      "value": {
+        "option": "bool"
+      }
+    },
+    "M$navigation/routes.wodget::RouteKey": {
+      "id": "text"
+    },
+    "M$navigation/routes.wodget::RouteState": {
+      "route": {
+        "option": {
+          "record": "M$navigation/routes.wodget::Route"
+        }
+      }
+    }
+  },
+  "scalars": {
+    "M$model/primitives.wodget::Count": {
+      "bits": 64,
+      "kind": "integer",
+      "signed": true
+    },
+    "M$model/primitives.wodget::Day": {
+      "kind": "date"
+    },
+    "M$model/primitives.wodget::Id": {
+      "kind": "uuid"
+    },
+    "M$model/primitives.wodget::Int": {
+      "bits": 32,
+      "kind": "integer",
+      "signed": true
+    },
+    "M$model/primitives.wodget::Moment": {
+      "kind": "instant"
+    },
+    "M$model/primitives.wodget::Money": {
+      "kind": "decimal",
+      "precision": 18,
+      "scale": 2
+    },
+    "M$model/primitives.wodget::NoteBody": {
+      "kind": "text",
+      "max_utf16_units": 100000,
+      "max_utf8_bytes": 400000
+    },
+    "M$model/primitives.wodget::SmallText": {
+      "kind": "text",
+      "max_utf16_units": 2000,
+      "max_utf8_bytes": 8000
+    },
+    "M$model/primitives.wodget::Stage": {
+      "kind": "enum",
+      "values": [
+        "new",
+        "screening",
+        "meeting",
+        "proposal",
+        "customer",
+        "lost"
+      ]
+    },
+    "M$model/primitives.wodget::Status": {
+      "kind": "enum",
+      "values": [
+        "todo",
+        "in_progress",
+        "done"
+      ]
+    }
+  },
+  "schema_version": 3,
+  "unions": {
+    "M$model/common.wodget::BulkItem": {
+      "Done": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "NotStarted": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "Refused": {
+        "record": "M$model/primitives.wodget::Id"
+      },
+      "Unconfirmed": {
+        "record": "M$model/primitives.wodget::Id"
+      }
+    },
+    "M$model/common.wodget::DeleteResult": {
+      "Conflict": null,
+      "Deleted": null,
+      "Denied": null,
+      "Invalid": null,
+      "Missing": null
+    },
+    "M$model/common.wodget::Result": {
+      "Conflict": null,
+      "Denied": null,
+      "Invalid": null,
+      "Missing": null,
+      "Saved": {
+        "record": "M$model/common.wodget::Receipt"
+      }
+    },
+    "M$navigation/routes.wodget::Route": {
+      "AllTasks": null,
+      "Companies": null,
+      "CompaniesNew": null,
+      "CompaniesRecord": {
+        "record": "M$navigation/routes.wodget::RouteKey"
+      },
+      "Favorites": null,
+      "FavoritesNew": null,
+      "FavoritesRecord": {
+        "record": "M$navigation/routes.wodget::RouteKey"
+      },
+      "Home": null,
+      "Members": null,
+      "MembersRecord": {
+        "record": "M$navigation/routes.wodget::RouteKey"
+      },
+      "Notes": null,
+      "NotesNew": null,
+      "NotesRecord": {
+        "record": "M$navigation/routes.wodget::RouteKey"
+      },
+      "Opportunities": null,
+      "OpportunitiesNew": null,
+      "OpportunitiesRecord": {
+        "record": "M$navigation/routes.wodget::RouteKey"
+      },
+      "People": null,
+      "PeopleNew": null,
+      "PeopleRecord": {
+        "record": "M$navigation/routes.wodget::RouteKey"
+      },
+      "Tasks": null,
+      "TasksNew": null,
+      "TasksRecord": {
+        "record": "M$navigation/routes.wodget::RouteKey"
+      },
+      "Personalization": null
+    }
+  }
+}

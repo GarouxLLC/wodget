@@ -1,0 +1,8 @@
+{
+  "candidate": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+  "compiler_version": "0.0.0-example",
+  "kind": "resolved_contract",
+  "outcome": "baseline_unavailable",
+  "schema_version": 1,
+  "statement": "Baseline unavailable: a side of this comparison has no retained input. This is not a report of no changes and not a report that everything was added."
+}

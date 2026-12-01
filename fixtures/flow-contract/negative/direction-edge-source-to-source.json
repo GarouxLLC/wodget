@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "read_customer",
+        "field_path": [
+          "notes"
+        ]
+      }
+    },
+    {
+      "id": "c",
+      "kind": "source",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "actor:Editor/note",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "r",
+      "from": "a",
+      "to": "c",
+      "label": "forbid"
+    }
+  ]
+}

@@ -1,0 +1,169 @@
+module {
+  export record Empty {}
+  export record ComponentName {
+    name: text;
+  }
+  export record PlaygroundQuery {
+    example: option<text>;
+  }
+  export record ErrorName {
+    code: text;
+  }
+  export union Route {
+    Home;
+    Playground(PlaygroundQuery);
+    Components;
+    Component(ComponentName);
+    Guide;
+    GetStarted;
+    Why;
+    Errors;
+    ErrorCode(ErrorName);
+  }
+  export record Location {
+    route: option<Route>;
+  }
+  export record SourceFile {
+    path: text;
+    text: text;
+  }
+  export record Program {
+    source: text;
+    policy: text;
+    contract: text;
+    modules: list<SourceFile>;
+  }
+  export record Problem {
+    id: number;
+    code: text;
+    message: text;
+    file: text;
+    line: number;
+    column: number;
+  }
+  export record RuleResult {
+    id: text;
+    status: text;
+  }
+  export record Compiled {
+    ok: bool;
+    problems: list<Problem>;
+    outputs: list<text>;
+    flow_status: text;
+    rules: list<RuleResult>;
+  }
+  export record ContractRequest {
+    source: text;
+    contract: text;
+    modules: list<SourceFile>;
+  }
+  export record ContractEndpoint {
+    id: text;
+    role: text;
+    kind: text;
+    name: text;
+    detail: text;
+    json: text;
+    known: bool;
+  }
+  export record ContractRule {
+    key: text;
+    id: text;
+    source: text;
+    sink: text;
+  }
+  export record ContractView {
+    ok: bool;
+    problems: list<Problem>;
+    sources: list<ContractEndpoint>;
+    sinks: list<ContractEndpoint>;
+    rules: list<ContractRule>;
+  }
+  export record PlaygroundExample {
+    key: text;
+    name: text;
+    summary: text;
+    source: text;
+    policy: text;
+    contract: text;
+    modules: list<SourceFile>;
+  }
+  export record FlowChecks {
+    written: text;
+    value: text;
+    control: text;
+  }
+  export record ComponentMember {
+    key: text;
+    kind: text;
+    signature: text;
+  }
+  export record ComponentDoc {
+    key: text;
+    name: text;
+    generics: text;
+    module: text;
+    summary: text;
+    source_url: text;
+    demo_file: text;
+    usage: text;
+    usage_url: text;
+    members: list<ComponentMember>;
+  }
+  export fn route_key(route: Route) -> text = match (route) {
+    Home => "home";
+    Playground(query) => "playground";
+    Components => "components";
+    Component(target) => "component:" + target.name;
+    Guide => "guide";
+    GetStarted => "get-started";
+    Why => "why";
+    Errors => "errors";
+    ErrorCode(target) => "error:" + target.code;
+  };
+  export fn component_name(route: Route) -> text = match (route) {
+    Component(target) => target.name;
+    _ => "";
+  };
+  export fn example_name(route: Route) -> text = match (route) {
+    Playground(query) => value_or(query.example, "");
+    _ => "";
+  };
+  export fn chosen_example(route: option<Route>, current: text) -> text = match (route) {
+    Some(target) => if example_name(target) == "" then current else example_name(target);
+    None => current;
+  };
+  export fn playground(example: text) -> Route = Route::Playground(PlaygroundQuery {
+    example: example
+  });
+  export fn error_page(code: text) -> Route = Route::ErrorCode(ErrorName {
+    code: code
+  });
+  export fn unread_contract() -> ContractView = ContractView {
+    ok: false,
+    problems: [],
+    sources: [],
+    sinks: [],
+    rules: []
+  };
+  export fn unavailable_contract(code: text) -> ContractView = ContractView {
+    ok: false,
+    problems: [Problem {
+      id: 0,
+      code: code,
+      message: "The browser compiler could not read the program.",
+      file: "",
+      line: 0,
+      column: 0
+    }],
+    sources: [],
+    sinks: [],
+    rules: []
+  };
+  export fn flow_sentence(status: text, count: number) -> text = if status == "checked" then "The flow contract was checked: " + text(count) + (if count == 1 then " rule passed." else " rules passed.") else if status == "failed" then "A flow contract rule did not pass." else if status == "not_requested" then "No flow contract was given, so no flow rule was checked." else "";
+  fn json_quote(value: text) -> text = "\"" + join(split(join(split(value, "\\"), "\\\\"), "\""), "\\\"") + "\"";
+  fn endpoint_node(endpoint: ContractEndpoint) -> text = "    {\"id\": " + json_quote(endpoint.id) + ", \"kind\": " + json_quote(endpoint.role) + ", \"endpoint\": " + endpoint.json + "}";
+  fn rule_edge(rule: ContractRule) -> text = "    {\"id\": " + json_quote(rule.id) + ", \"from\": " + json_quote(rule.source) + ", \"to\": " + json_quote(rule.sink) + ", \"label\": \"forbid\"}";
+  fn section(items: list<text>) -> text = if length(items) == 0 then "[]" else "[\n" + join(items, ",\n") + "\n  ]";
+  export fn contract_text(view: ContractView, rules: list<ContractRule>) -> text = "{\n  \"schema_version\": 1,\n  \"nodes\": " + section(flatten([map(filter(view.sources, endpoint => any(rules, rule => rule.source == endpoint.id)), endpoint => endpoint_node(endpoint)), map(filter(view.sinks, endpoint => any(rules, rule => rule.sink == endpoint.id)), endpoint => endpoint_node(endpoint))])) + ",\n  \"edges\": " + section(map(rules, rule => rule_edge(rule))) + "\n}\n";
+}

@@ -1,0 +1,28 @@
+module {
+  export record Timer {
+    milliseconds: number;
+    token: text;
+  }
+  export record Enabled {
+    enabled: bool;
+  }
+  export record Guard {
+    dirty: bool;
+    answer: number;
+    allow: bool;
+  }
+  export record Prompt {
+    id: number;
+  }
+  export record ViewPreference {
+    value: option<bool>;
+  }
+  export record Session {
+    available: bool;
+    principal: text;
+    name: text;
+  }
+  export record ThemePreference {
+    value: option<text>;
+  }
+}

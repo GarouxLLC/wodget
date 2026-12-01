@@ -1,0 +1,514 @@
+# Language and UI model
+
+[Guide index](README.md) · [Security model](security.md) · [Build workflow](building.md)
+
+For a first introduction, start with [Hello World](hello-world.md) and the
+[language tour](language-tour.md). This chapter explains the detailed abstractions.
+Snippets are fragments in the
+stated context, not separate runnable applications with omitted policies. The
+[tutorial](tutorial.md) supplies a complete source/module/policy combination.
+
+## 1. Files, declarations and lexical scope
+
+An entry file has one `app "Title" { ... }` declaration. Library files have one
+`module { ... }`. Declarations use semicolons and explicit braces. Line comments
+use `//`; view blocks are strict template syntax, not arbitrary HTML documents.
+
+Apps can declare schemas, functions, components, behaviors, queries, styles,
+shared data, capabilities and actors. Libraries export reusable definitions but
+cannot declare actors, shared stores, capability grants or app layouts. Imports
+resolve statically before ordinary type/effect checking.
+
+Identifiers are lexical and may contain hyphens. Write `remaining - 1` with
+spaces: `remaining-1` can be a single identifier. Use `fmt` rather than inventing
+project-specific spacing rules. A string uses JSON escapes; a static HTML
+attribute uses HTML entities such as `&quot;`.
+
+## 2. Strong types and bounded values
+
+Types describe closed values. There is no author-visible `any`, arbitrary object
+property access, unchecked cast, implicit text-to-number conversion or dynamic
+function/capability lookup. The compiler resolves expressions to typed IR, and the
+host validates values arriving across browser/provider boundaries.
+
+| Type | Meaning |
+| --- | --- |
+| `text` | Well-formed bounded Unicode text; ordinary text has a 4096 UTF-8-byte limit. |
+| `number` | Finite binary floating-point number; use exact named types for money and wide integers. |
+| `bool` | Boolean. |
+| `list<T>` | Homogeneous bounded collection. |
+| `option<T>` | Optional value; `null` means absence. It does not mean an omitted record field. |
+| Named record | Nominal closed set of required fields. |
+| Tagged union | Nominal closed alternatives, with exhaustive matching. |
+| Named scalar | UUID, exact integer/decimal, bounded text, date, instant or enum with declared constraints. |
+| `patch<T>` | Presence-aware field updates for an admitted record. |
+| `form<T>`, `submission<T>`, `issue<T>` | Local form coordination and validation values. |
+| `outcome<T>`, `snapshot<T>`, `query_entry<T>` | Closed operation/resource lifecycle values. |
+
+Context can supply the type of an empty list or literal record. A `T` can be
+assigned where `option<T>` is expected; the declared optional type is retained.
+This is a defined assignability rule, not general coercion. Provider-neutral
+contracts reject adjacent nested options, which cannot preserve distinct absence
+layers in the current actor-value representation; use a tagged union when those
+states need to be distinguished.
+Records with identical fields but different declarations are different types.
+
+Within an app or library:
+
+```ifc
+type Id = uuid;
+type Money = decimal { precision: 18; scale: 2; };
+record Company { id: Id; name: text; revenue: option<Money>; }
+union Selection { Empty; CompanySelected(Company); }
+fn company_title(company: Company) -> text = company.name;
+```
+
+In an actor, literal initializers are contextual:
+
+```ifc
+state selected: option<Company> = null;
+state choice: Selection = {tag: "Empty", value: null};
+state amount: Money = "12.50";
+```
+
+Expressions use named constructors such as
+`Company { id: id, name: name, revenue: null }` and
+`Selection::CompanySelected(company)`. `Selection::Empty()` constructs a unit
+variant. `match (choice)` handles each variant with a named arm or a default arm.
+Payload bindings exist only within their arm. Record fields cannot be omitted or
+spread from arbitrary objects.
+
+```ifc
+fn display(selection: Selection) -> text = match (selection) {
+  CompanySelected(company) => company.name;
+  _ => "Nothing selected";
+};
+```
+
+These rules apply equally to expression and statement matches, including options
+(`Some`/`None`), tagged unions, resource snapshots, settled outcomes and provider
+result unions:
+
+- `_` is reserved for a default arm and cannot be declared as a union variant,
+  including in provider contracts. At least one named arm is required.
+- There may be one default arm, and it must be last. Named variants must exist,
+  cannot repeat, and require a binding exactly when that variant has a payload.
+- Without a default, every variant must occur exactly once. A bare `_` handles
+  all remaining variants and binds nothing, whether or not they carry payloads.
+- `_(e)` binds the payload only if every remaining variant has a payload of one
+  identical type. Assignability or structurally similar records is insufficient.
+  A default covering no variants cannot infer a binding type; use bare `_` there.
+- A bare default after complete named coverage compiles with the
+  `MATCH_UNREACHABLE` warning. It is retained, and its body is still checked.
+- Expression arms, including the default, must return the same type. This does
+  not add contextual typing for `[]` or `null`.
+
+For a provider result whose error variants all carry `Problem`,
+`match (reply) { Status200(page) => page.total; _(e) => e.status; }`
+can replace many identical error arms. The default remains one AST/IR arm and one
+JavaScript `default:` case; it is not expanded per status. Flow checking
+conservatively treats a default-bound payload as depending on the whole
+scrutinee, losing payload field/variant precision while retaining tag control
+dependencies.
+
+Named scalars retain exact domains. `Money(raw_text)` returns `option<Money>`;
+`Money::literal("12.50")` checks a literal. `checked_add(a, b)` reports overflow
+through an optional result, and `compare(a, b)` compares exact values without
+converting them to floating point.
+
+`length(text)` and `substring` use Unicode scalar values, not grapheme clusters.
+An empty separator in `split("😀", "")` produces one emoji value. Combining marks
+and joined emoji can still contain several scalars. No locale collation or
+grapheme editing abstraction is implied.
+
+## 3. Actors, local state and derived values
+
+An actor is the authority owner. It requests approved shared reads and capabilities
+and holds local state, resources, actions and a view. Actor names are stable
+application identities; they are not user authentication claims.
+
+Inside an actor:
+
+```ifc
+state query: text = "";
+derive normalized: text = lower_ascii(trim(query));
+derive can_search: bool = length(normalized) >= 2;
+action change(value: text) { set query = value; }
+```
+
+`derive` is read-only and its type is declared. Computations may refer forward to other derives, but cycles
+and excessive dependency expansion reject. Binding an input to a derive rejects.
+Evaluation is pure; a derive cannot fetch data or mutate state.
+
+`set path = expression;` replaces admitted local state. A fresh update explicitly
+reads the value at the time that statement executes:
+
+```ifc
+update messages using current => append(current, accepted_message);
+```
+
+Use this for an accepted async completion that should transform the latest local
+collection. Ordinary reads elsewhere in the action still capture freshness
+dependencies. One update is not a transaction across statements, actors or servers.
+See [the tutorial](tutorial.md) for shared stores and updates.
+
+## 4. Pure logic and collections
+
+Functions have explicit typed parameters, a result type and an expression body:
+
+```ifc
+fn display_name(first: text, last: text) -> text = first + " " + last;
+fn twice(value: number) -> number = value * 2;
+```
+
+They cannot implicitly capture actor state, resources or capability authority.
+Pass values explicitly. Calls may be lowered/inlined, so observable function
+identity or a precise evaluation count is not a source-language guarantee.
+Recursive call cycles reject; unused definitions are checked too.
+
+Collections compose with pure operations such as `map`, `filter`, `find`, `any`,
+`all`, `append`, `reverse`, `take`, `drop`, `item_at`, `map_indexed`, `zip_with`,
+`take_while`, `drop_while`, `chunk`, `flatten`, `sort_by`, `distinct_by`, `fold` and `join`:
+
+```ifc
+derive visible: list<Company> = filter(companies, company => contains(company.name, query));
+derive titles: list<text> = map(visible, company => company_title(company));
+derive summary: text = join(titles, "\n");
+derive title_characters: number = fold(titles, 0, (total, title) => total + length(title));
+```
+
+`fold(items, initial, (acc, item) => body)` visits the list left to right. Its
+result type is the initial value's type, and every step must return an assignable
+value within that type's limits. Empty input returns the initial value. Give an
+empty-list initial value a type through a parameter, state or typed function
+result. The two distinct callback names cannot shadow lexical values and are
+visible only in the body; this two-binding syntax is specific to fold.
+`join(items, separator)` combines plain or named text elements with a plain text
+separator and preserves the element type. Empty input returns `""`.
+Both reject inputs longer than 1,000; fold permits 100,000 body evaluations
+including nested folds under one outermost invocation. Overflow rejects with
+`VALUE_REJECTED`, never truncates. These limits are not a latency guarantee.
+
+
+Callback bindings are lexical. Filtering, sorting and selecting values retain
+their source/control dependencies. Bounds reject excess work rather than silently
+dropping arbitrary data; `take` is an explicit application decision to select a
+prefix. An action's bounded `for ... in ... limit ...` provides effectful iteration
+over a captured list; it is not an unrestricted loop construct.
+
+## 5. HTML-style views and CSS
+
+Use familiar native elements with typed dynamic expressions:
+
+```ifc
+view {
+  <section class="results">
+    <label for="query">Search</label>
+    <input id="query" bind:value={query}>
+    {#if can_search}
+      {#each visible as company key company.id}
+        <button on:click={choose(company)}>{company.name}</button>
+      {/each}
+    {:else}
+      <p>Enter at least two characters.</p>
+    {/if}
+  </section>
+}
+```
+
+Templates are parsed by the language, not by the browser's HTML error recovery.
+Close non-void elements explicitly; `input`, `br` and `hr` use `>`, not `/>`.
+Interpolate scalar values as `{expression}`. Text becomes text nodes and is not
+interpreted as markup. Entity spelling and meaningful whitespace matter.
+
+`bind:value`/`bind:checked` target admitted actor-local state paths. Controlled
+`value={...}`/`checked={...}` plus typed handlers are useful for reusable components
+and derived presentation. Events expose closed payloads (`event.value`,
+`event.number`, modifiers, coordinates, etc.), not browser Events or nodes.
+For long bound text, pass the checked state to actions rather than reading the
+ordinary-text-limited `event.value`.
+
+CSS belongs in `style { ... }` blocks with ordinary selectors and declarations.
+The checker admits a bounded subset, retaining cascade order. CSS has no effect
+authority and does not isolate actors' visual surfaces. Attribute/element support
+depends on the selected profile; do not assume that every browser HTML attribute,
+resource URL, CSS function or third-party widget is admitted.
+
+Local graphics include linear-gradient backgrounds, scaleX/scaleY transforms,
+transform-origin/transform-box and SVG fill/stroke/stroke-width. Touch policy
+admits auto or manipulation; browser-state selectors cannot switch it, while
+author-controlled classes can. New paint values cannot reference URLs or fragment
+paint servers. Use a visible focus replacement if you set outline: none.
+Geometry effects of CSS transforms and animations remain outside flow-contract analysis.
+
+IDs and references are scoped during lowering to prevent collisions between
+owners. Keyed rows use stable typed keys; position in a list is not a substitute
+for domain identity. Duplicate keys reject instead of defining ambiguous reuse.
+
+## 6. Components compose within actors
+
+A component can have typed read-only props, instance-local state, local actions,
+typed output events and slots. It does not create an actor or obtain capabilities.
+
+```ifc
+component Counter {
+  prop title: text;
+  event choose: number;
+  state count: number = 0;
+  action increment() { set count = count + 1; }
+  view {
+    <section>
+      <h3>{title}</h3>
+      <button on:click={increment()}>Add</button>
+      <button on:click={choose(count)}>Choose</button>
+    </section>
+  }
+}
+```
+
+An owning actor connects `on:choose={select(event)}` to its typed action. Local
+component actions update local cells; the actor decides which authorized effect,
+if any, follows an output. This makes presentation reusable across actors with
+different permissions.
+
+Instances have distinct state. Prop changes retain an instance; a stable keyed
+reorder retains its cells and DOM identity. Removing a keyed/conditional instance
+disposes owned work; remounting initializes fresh state. A component library
+does not introduce module singletons or shared actor state.
+
+Ordinary slot content uses the caller's lexical scope. Named fills select outlets.
+The experimental `web-uix-1` profile additionally supports reactive prop defaults,
+optional prop omission, typed slot parameters, required fills and fallback content:
+
+```ifc
+slot item(row: Row) required;
+```
+
+The outlet supplies `row={...}`; a caller binds it with
+`<fill name="item" let:row="record">...</fill>`. Bound values are read-only.
+An explicitly empty fill suppresses fallback. Receiver visibility and slot
+arguments retain conservative control dependencies.
+
+The `web-uix-1` output subprofile supports optional listeners (`event changed?:T`)
+and `emit changed(value);` inside component-local actions. Emissions deliver FIFO
+after a successful segment and view flush, retaining origin lifetime. Failure
+discards undelivered outputs but does not roll back
+local writes. Limits are 64 emissions per segment and 256 pending per actor;
+Explicit generic records, unions, functions, components and behaviors are implemented under `web-uix-1`.
+
+## 7. Actions make effects explicit
+
+Shared local-host writes use `invoke capability(value);`. Query/mutation calls can
+be awaited in actions:
+
+```ifc
+action save(request: Edit) concurrency drop lifetime actor {
+  await settled outcome = update_record(request);
+  match (outcome) {
+    Returned(result) => { set message = "A validated reply arrived."; }
+    Failed(problem) => { set message = "The operation failed without an ambiguous write."; }
+    Unknown(receipt) => { set message = "The write may have applied; reconcile before retrying."; }
+    Cancelled => { set message = "Cancelled before an ambiguous mutation dispatch."; }
+  }
+}
+```
+
+This illustrates host outcome handling; a real `Returned(result)` often contains
+a second domain union such as Saved/Denied/Missing/Conflict and must be matched
+before claiming success. The provider's closed contract distinguishes these cases.
+`Unknown` is not an ordinary failure to retry automatically.
+
+When the application deliberately treats all non-returned outcomes alike, the
+same statement can use `Returned(result) => { ... } _ => { ... }`. `_` is reserved,
+must be the single last default, and requires at least one named arm. `_(e)` is
+allowed only when all remaining variants have one identical payload type;
+`Failed`, `Unknown` and payloadless `Cancelled` do **not** meet that rule, so use
+bare `_` in this example. An unreachable bare default warns with
+`MATCH_UNREACHABLE` and still compiles. A default with a binding but no remaining
+variant has no inferable payload type and is rejected. No implicit retry or
+success interpretation is introduced.
+
+| Action option | Semantics |
+| --- | --- |
+| `concurrency drop` | Ignore another dispatch while this action is active; default. |
+| `concurrency latest` | Retire previous executions and start the latest. |
+| `concurrency queue` | Start bounded queued invocations in arrival order. |
+| `concurrency parallel` | Allow bounded overlap while retaining freshness checks. |
+| `lifetime scope` | Dispose work with its initiating mounted scope; default. |
+| `lifetime actor` | Continue across that view's removal until the actor ends. |
+
+Local read/write and shared-read versions guard async continuations. Cancellation
+and disposal prevent stale publication but do not promise server rollback.
+Statements are sequential, not atomic as a group. Use `await settled` outcomes when effect ambiguity matters.
+
+## 8. Resources model asynchronous observations
+
+Inside an actor with an approved `list_companies` query:
+
+```ifc
+resource results: Page = list_companies(Search { query: query })
+  when length(query) >= 2;
+derive rows: list<Company> = value_or(results.data, Page { items: [] }).items;
+action reload() { refresh results; }
+```
+
+The request's input expressions are watched. The `when` clause gates activation;
+an optional `watch` expression adds explicit invalidation. The resource exposes
+typed data and lifecycle state rather than a raw promise. A changed input retires
+the old generation, and late responses cannot overwrite the current result.
+
+`data` is optional; `pending`, `error`, `status` and typed `settled` snapshots let
+the view represent loading, partial results and failure explicitly. Reading an
+upstream resource's `.data` creates a readiness dependency even behind a fallback
+expression. The scheduler requires an acyclic dependency graph.
+
+Reusable `querydef` declarations specify exact query requirements without grants.
+An actor binds a requirement to a capability it already has. Optional bounded
+cache, cursor and keyed-family clauses support paginated and multi-key views.
+Caches belong to resource declarations within actors; imports do not produce a
+global cache or cross-actor deduplication.
+
+Mutation invalidation is declared and policy-approved. Accepted domain results
+can invalidate admitted readers; invalidation grants no new reads and is not a
+transactional server snapshot. 
+
+## 9. Forms, navigation and browser facilities
+
+`form editor: Draft = {...};` gives an owned draft, baseline, dirty/touched
+state and generation tracking. Validation is pure logic returning typed issues.
+`form_capture` snapshots an intended submission; it neither validates nor submits.
+`form_accept` can advance the baseline while preserving edits made after capture.
+Reset and remount retire old submissions.
+
+Native navigation, managed dialogs, timers, preferences, shortcuts, anchored
+popovers and drag interactions enter through checked constructs and host service
+contracts. Host effects run at defined lifecycle boundaries, not during arbitrary
+render evaluation. Navigation and preference storage are capabilities and need
+their policy grants like any other.
+
+
+An app may declare, once and only in its entry file,
+`browser host contract trusted_document_observers;`. The declaration says that
+the program requires a host that declares itself the trusted-document host of
+that name: the emitted program records the profile `trusted-document-v1` and
+requires the feature `UIX-02.trusted-document-host`, and the runtime refuses to
+start when the host and the program do not name the same profile. It says
+nothing about what the document displays, marks no value private, does not
+authenticate the host and does not establish that the screen is physically
+isolated; the host remains a trusted boundary. Only neutral admission under
+`web-uix-1` (`providers-check`, `providers-compile --experimental`) admits a
+source that carries it. `check` and `compile` reject it with `UIX_PROFILE` at
+the declaration, so no flow contract can be checked for such a program
+(see [the build chapter](building.md#host-contract-declaration)).
+
+Reusable `behavior` definitions package local state/resources/actions behind
+typed value inputs, operation requirements and exposed outputs/actions. They are
+statically specialized inside an actor. A requirement must bind to an existing
+approved capability; behaviors cannot capture arbitrary caller/shared state.
+
+## 10. Modules, identity and large applications
+
+Use named exports/imports, aliases and explicit re-exports:
+
+```ifc
+// In a library:
+export record Item { id: text; title: text; }
+export fn item_title(item: Item) -> text = item.title;
+
+// In a consumer:
+import { Item, item_title as title } from "./model.wodget";
+```
+
+Relative `.wodget` paths resolve within the selected project root. Cycles, private
+exports, path escapes and dependency symlinks/reparse points reject. Each file is
+included once. Definitions retain their own file's lexical scope rather than
+capturing similarly named helpers in the importer.
+
+An imported declaration's identity is `M$path/to/file.wodget::Name`. Aliases preserve
+identity; moving the defining file changes it. Independent policies must name the
+canonical schemas when those types cross operation/shared-data contracts.
+
+Organize a large app around domain schemas and pure helpers, reusable query
+requirements, presentation components, and explicit actor/effect wiring. The
+current module grammar deliberately keeps actors/data/capability declarations
+in the app. A module refactor alone does not split that authority boundary.
+
+See `examples/modules/` and `examples/crm/` for larger multi-module examples.
+For profile-specific admission, select `web-uix-1` explicitly; `web-legacy` remains
+the default. File/media handles, assets, generic composition, richer rendering
+and other UIX families still have pending work. A design spec is not evidence that
+its full API is implemented.
+
+## Reusable collection and document helpers
+
+Use `join::<ExportText>(lines, "\n")` to join ordinary text into a declared larger
+text type. Named-text `split` preserves its element type, with the same 1,000-piece
+limit. `item_at(items, index)` returns an option (integer index 0..999); `drop`
+bounds its count to 0..1000. `map_indexed(items, (item, index) => body)` and
+`zip_with(left, right, (a, b) => body)` use distinct non-shadowing lexical bindings;
+paired lists must have equal lengths. Neither operation expands the fold meter.
+
+`document_outline(document)` infers its result from a contextual `list<Heading>` and reads an owned immutable document; the
+result record has exactly `node:text`, `level:number`, `text:text`. The versioned
+`document_reader_v2` capability supplies revision-bound selections and controlled
+decorations. Application actors retain capability authority; reusable components
+accept props and emit typed events. Numeric CSS values use declared `@parameter`
+properties and `style:--name={number}`, never arbitrary style text.
+
+
+Controlled input and textarea components can use on:valuerejected to receive a typed
+FormValidationEvent when an edit exceeds its admitted value limits. Keep a local
+validation state and disable submission until corrected; an explicit discard may
+remount the keyed component to clear a rejected native buffer even when the model
+is already empty. See CommentComposer for this pattern. Invalid text is never
+forwarded in the refusal payload.
+
+`document_range_valid(document, revision, range)` checks a nonempty renderable
+range against an actor-owned document. Range is
+`{revision:text,start:Position,end:Position}` and Position is
+`{node:text,offset:number}`; record names are author chosen. Stale/invalid positions
+and structural-only gaps return false. Use this query before rendering stored
+annotations; handle duplicate keys separately. Reader previews use semantic
+document text, independently of CSS and host-generated display labels.
+
+Named-text `split` validates the resulting list, including every scalar's
+refinements. A split Zone identifier cannot silently become two invalid Zones.
+The reusable CommentComposer exposes `reset={generation}`: increment it to
+discard even a rejected buffer whose accepted text was already empty. It reports
+validity recovery; ordinary model changes retain the control.
+
+For an outline without a result-type context, use
+document_outline::<Heading>(document). CSS numeric parameters use initial-value,
+for example @parameter --size { unit:px; min:0; max:800; initial-value:100; }.
+Keyframes accept literal color properties, opacity and checked transforms.
+Hover/focus-triggered animations are supported. Geometry and occlusion effects
+of animations, transforms, opacity and transitions are excluded from flow analysis
+(limit 11); passed rules do not establish absence of those indirect flows.
+## Local anchored popovers
+
+In web-uix-1, `anchor` is a view relationship. Declare a reader reference with
+`ref reader: element_ref<reader>;`, attach it to the registered reader-v2 host,
+and use `<aside anchor={range_anchor(reader, selected)} popover={open}
+on:cancel={close()} on:anchorlost={close()}>...</aside>`. The range has the exact
+reader range shape (an option is allowed); `key_anchor(reader, key)` accepts text
+or option<text>. `anchor={button_ref}` attaches to an author element instead.
+
+Components may accept `prop at: anchor;` and scoped slots may forward it. Anchor
+values cannot enter state, derives, records, collections, actions, pure functions,
+capabilities or shared data, or be compared/converted to text. Coordinates and DOM
+nodes are never language values. Conditional anchor expressions preserve ownership.
+
+`on:anchorlost` receives DialogEvent `{reason:"anchor_lost"}`. Loss hides and
+latches that opening cycle until open becomes false then true. Clipping hides and
+resumes silently. Document revision changes, unmounts, hidden/inert owners, modal
+exclusion and removed/reused keys retire a binding. F6 within the owning host
+enters related controls; Shift+F6 returns. Range/key popovers do not steal focus
+when opened. `libraries/ui/anchored-popover.ifc` packages these rules. IR 50/51 and
+UIX-02.refs.anchors are required. selection_anchor(editor_ref) follows the editor retained selection; UIX-07.editor.anchors is additionally required.
+
+Editor selection anchors use the retained committed model selection and same-actor
+editor reference. F6 enters controls without discarding that selection; Shift+F6
+restores it after editor focus returns. Async input updates suspend positioning,
+reset/replacement retires the opening, and IME transient DOM is not interpreted as
+model data. This internal bridge is negotiated by UIX-07.editor.anchors (IR 50/51);
+it exposes no rectangles, DOM nodes or native Selection to source code.

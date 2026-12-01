@@ -1,0 +1,9 @@
+module {
+  export record Note {
+    id: text;
+    body: text;
+  }
+  export record SaveInput {
+    body: text;
+  }
+}

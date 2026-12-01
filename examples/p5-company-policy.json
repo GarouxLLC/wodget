@@ -1,0 +1,151 @@
+{
+  "actors": {
+    "crm": {
+      "uses": [
+        "company_read",
+        "companies_page",
+        "stage_page",
+        "people_page",
+        "tasks_page",
+        "notes_page",
+        "person_read"
+      ],
+      "reads": []
+    }
+  },
+  "capabilities": {},
+  "data": {},
+  "schema_version": 3,
+  "records": {
+    "Query": {
+      "stage": "text",
+      "cursor": {
+        "option": "text"
+      },
+      "sort": "text",
+      "search": "text",
+      "limit": "number"
+    },
+    "Row": {
+      "stage": "text",
+      "id": "text",
+      "label": "text"
+    },
+    "Key": {
+      "id": "text"
+    },
+    "Page": {
+      "more": "bool",
+      "next": {
+        "option": "text"
+      },
+      "items": {
+        "list": {
+          "record": "Row"
+        }
+      }
+    }
+  },
+  "providers": {
+    "notes_page": {
+      "path": "/demo-api/p5_notes",
+      "transport": "json"
+    },
+    "company_read": {
+      "path": "/demo-api/p5_company",
+      "transport": "json"
+    },
+    "tasks_page": {
+      "path": "/demo-api/p5_tasks",
+      "transport": "json"
+    },
+    "stage_page": {
+      "path": "/demo-api/p5_stages",
+      "transport": "json"
+    },
+    "companies_page": {
+      "path": "/demo-api/p5_companies",
+      "transport": "json"
+    },
+    "people_page": {
+      "path": "/demo-api/p5_people",
+      "transport": "json"
+    },
+    "person_read": {
+      "transport": "json",
+      "path": "/demo-api/p5_person"
+    }
+  },
+  "operations": {
+    "notes_page": {
+      "binding": "notes_page",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "kind": "query"
+    },
+    "company_read": {
+      "binding": "company_read",
+      "input": {
+        "record": "Key"
+      },
+      "output": {
+        "record": "Row"
+      },
+      "kind": "query"
+    },
+    "tasks_page": {
+      "binding": "tasks_page",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "kind": "query"
+    },
+    "stage_page": {
+      "binding": "stage_page",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "kind": "query"
+    },
+    "companies_page": {
+      "binding": "companies_page",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "kind": "query"
+    },
+    "people_page": {
+      "binding": "people_page",
+      "input": {
+        "record": "Query"
+      },
+      "output": {
+        "record": "Page"
+      },
+      "kind": "query"
+    },
+    "person_read": {
+      "kind": "query",
+      "input": {
+        "record": "Key"
+      },
+      "output": {
+        "record": "Row"
+      },
+      "binding": "person_read"
+    }
+  }
+}

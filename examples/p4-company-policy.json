@@ -1,0 +1,242 @@
+{
+  "scalars": {
+    "Id": {
+      "kind": "uuid"
+    },
+    "Money": {
+      "kind": "decimal",
+      "precision": 18,
+      "scale": 2
+    },
+    "Moment": {
+      "kind": "instant"
+    },
+    "Int32": {
+      "kind": "integer",
+      "bits": 32,
+      "signed": true
+    }
+  },
+  "unions": {
+    "SaveResult": {
+      "Missing": null,
+      "Invalid": null,
+      "Rejected": null,
+      "Saved": {
+        "record": "SavedId"
+      }
+    }
+  },
+  "actors": {
+    "editor": {
+      "reads": [],
+      "uses": [
+        "read_company",
+        "update_company",
+        "create_company"
+      ]
+    }
+  },
+  "providers": {
+    "read_company": {
+      "path": "/api/companies/{id}",
+      "transport": "wire",
+      "configuration": {
+        "parameters": [
+          {
+            "location": "path",
+            "field": "id",
+            "name": "id"
+          }
+        ],
+        "schema_version": 1,
+        "request_bytes": 8192,
+        "response_bytes": 65536,
+        "operation_id": "crm.get_company",
+        "method": "GET"
+      }
+    },
+    "update_company": {
+      "path": "/api/companies/{id}",
+      "transport": "wire",
+      "configuration": {
+        "method": "PATCH",
+        "operation_id": "crm.update_company",
+        "responses": [
+          {
+            "effect": "applied",
+            "body": "json",
+            "variant": "Saved",
+            "status": 200
+          },
+          {
+            "effect": "not_applied",
+            "body": "empty",
+            "variant": "Missing",
+            "status": 404
+          },
+          {
+            "effect": "not_applied",
+            "body": "empty",
+            "variant": "Rejected",
+            "status": 403
+          },
+          {
+            "effect": "not_applied",
+            "body": "empty",
+            "variant": "Invalid",
+            "status": 400
+          }
+        ],
+        "parameters": [
+          {
+            "location": "path",
+            "field": "id",
+            "name": "id"
+          }
+        ],
+        "response_bytes": 4096,
+        "body": {
+          "nonempty": true,
+          "field": "changes"
+        },
+        "schema_version": 2,
+        "request_bytes": 65536
+      }
+    },
+    "create_company": {
+      "transport": "json",
+      "path": "/demo-api/create_company"
+    }
+  },
+  "schema_version": 3,
+  "records": {
+    "Company": {
+      "id": {
+        "record": "Id"
+      },
+      "name": "text",
+      "domain_name": {
+        "option": "text"
+      },
+      "employees": {
+        "option": {
+          "record": "Int32"
+        }
+      },
+      "annual_recurring_revenue": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "address": {
+        "option": "text"
+      },
+      "linkedin_url": {
+        "option": "text"
+      },
+      "ideal_customer_profile": "bool",
+      "account_owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "created_by": "text",
+      "created_at": {
+        "record": "Moment"
+      }
+    },
+    "SaveCompany": {
+      "changes": {
+        "patch": {
+          "record": "CompanyEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "CompanyEdit": {
+      "domain_name": {
+        "option": "text"
+      },
+      "name": "text",
+      "annual_recurring_revenue": {
+        "option": {
+          "record": "Money"
+        }
+      }
+    },
+    "SavedId": {
+      "id": {
+        "record": "Id"
+      }
+    },
+    "CompanyKey": {
+      "id": {
+        "record": "Id"
+      }
+    },
+    "NewCompany": {
+      "icp": "bool",
+      "name": "text",
+      "domain": "text",
+      "employees": "number",
+      "city": "text"
+    },
+    "CreatedCompany": {
+      "version": "number",
+      "name": "text",
+      "id": "text",
+      "icp": "bool",
+      "owner": {
+        "option": "text"
+      },
+      "domain": "text",
+      "city": "text",
+      "employees": "number"
+    }
+  },
+  "capabilities": {},
+  "operations": {
+    "read_company": {
+      "binding": "read_company",
+      "kind": "query",
+      "input": {
+        "record": "CompanyKey"
+      },
+      "output": {
+        "record": "Company"
+      }
+    },
+    "update_company": {
+      "binding": "update_company",
+      "kind": "mutation",
+      "input": {
+        "record": "SaveCompany"
+      },
+      "invalidates": [
+        {
+          "when": "Saved",
+          "queries": [
+            "read_company"
+          ]
+        }
+      ],
+      "output": {
+        "record": "SaveResult"
+      }
+    },
+    "create_company": {
+      "input": {
+        "record": "NewCompany"
+      },
+      "kind": "mutation",
+      "output": {
+        "record": "CreatedCompany"
+      },
+      "binding": "create_company"
+    }
+  },
+  "data": {}
+}

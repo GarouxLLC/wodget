@@ -1,0 +1,247 @@
+app "Headless listboxes" {
+  import {
+    Listbox,
+    RangeRequest,
+    Orientation
+  } from "../../libraries/ui/listbox.ifc";
+  import {
+    SelectionItem,
+    enabled_keys,
+    has_key,
+    selection_range,
+    hidden_selection_count
+  } from "../../libraries/ui/selection.ifc";
+  layout workspace;
+  style {
+    .gallery {
+      max-width: 60rem;
+      margin: 0 auto;
+      padding: 1rem;
+    }
+    .section {
+      margin: 1rem 0;
+      padding: 1rem;
+    }
+    .paper {
+      background: #fffaf0;
+      color: #30251c;
+      font-family: Georgia,serif;
+    }
+    .paper .ui-listbox {
+      border: 1px solid #77634f;
+      padding: 0.5rem;
+    }
+    .paper .ui-listbox-item {
+      padding: 0.5rem;
+      border: 2px solid transparent;
+    }
+    .paper .ui-listbox-selected {
+      background: #e6d4af;
+      font-weight: bold;
+    }
+    .paper .ui-listbox-active {
+      border-color: #725b32;
+    }
+    .compact {
+      background: #162238;
+      color: #f4f7ff;
+      font-family: Arial,sans-serif;
+    }
+    .compact .ui-listbox {
+      border: 1px solid #a6c5ef;
+      padding: 0.25rem;
+    }
+    .compact .ui-listbox-item {
+      padding: 0.25rem;
+      border: 2px solid transparent;
+    }
+    .compact .ui-listbox-selected {
+      background: #304f7a;
+      font-weight: bold;
+    }
+    .compact .ui-listbox-active {
+      border-color: #b8d5ff;
+    }
+    .ui-listbox-disabled {
+      opacity: 0.5;
+    }
+    .paper .ui-listbox:focus-visible, .compact .ui-listbox:focus-visible {
+      outline: 3px solid #b85b00;
+      outline-offset: 3px;
+    }
+  }
+  actor main {
+    state rows: list<SelectionItem<text>> = [ {
+      key: "a",
+      label: "Apple",
+      disabled: false
+    }, {
+      key: "b",
+      label: "Banana",
+      disabled: true
+    }, {
+      key: "c",
+      label: "Cherry",
+      disabled: false
+    }, {
+      key: "d",
+      label: "Date",
+      disabled: false
+    }, {
+      key: "e",
+      label: "Elderberry",
+      disabled: false
+    }];
+    state first: list<text> = ["c"];
+    state second: list<text> = [];
+    state anchor: option<text> = null;
+    state revision: number = 0;
+    state disabled: bool = false;
+    state follows: bool = false;
+    state horizontal: bool = false;
+    state mounted: bool = true;
+    state changes: number = 0;
+    action choose(key: text) {
+      set first = [key];
+      set changes = changes + 1;
+    }
+    action toggle(key: text) {
+      if (has_key::<text>(second, key)) {
+        set second = filter(second, selected => selected != key);
+      } else {
+        set second = append(second, key);
+      }
+      set anchor = key;
+      set changes = changes + 1;
+    }
+    action extend(request: RangeRequest<text>) {
+      if (request.revision == revision) {
+        set second = selection_range::<text>(enabled_keys::<text>(rows), request.anchor, request.key);
+        set anchor = request.anchor;
+        set changes = changes + 1;
+      }
+    }
+    action all(value: bool) {
+      set second = enabled_keys::<text>(rows);
+      set anchor = null;
+      set changes = changes + 1;
+    }
+    action ignore_key(key: text) {}
+    action ignore_range(request: RangeRequest<text>) {}
+    action ignore_all(value: bool) {}
+    action disable() {
+      set disabled = !disabled;
+    }
+    action follow() {
+      set follows = !follows;
+    }
+    action orient() {
+      set horizontal = !horizontal;
+    }
+    action reorder() {
+      set rows = reverse(rows);
+      set revision = revision + 1;
+    }
+    action remove() {
+      set rows = filter(rows, row => row.key != "c");
+      set revision = revision + 1;
+    }
+    action empty() {
+      set rows = [];
+      set revision = revision + 1;
+    }
+    action duplicate() {
+      set rows = append(rows, SelectionItem<text> {
+        key: "a",
+        label: "Duplicate",
+        disabled: false
+      });
+      set revision = revision + 1;
+    }
+    action mount() {
+      set mounted = !mounted;
+    }
+    action clear() {
+      set second = [];
+      set anchor = null;
+    }
+    view {
+      <main class="gallery">
+        <h1>Listbox library</h1>
+        <p>Arrow keys move focus; Space or Enter commits. The multiple list supports Shift+arrow ranges and Ctrl/Cmd+A for loaded enabled items. Type a prefix within 700 ms.</p>
+        <button class="disable" on:click={disable()}>Toggle disabled</button>
+        <button class="follow" on:click={follow()}>Toggle selection follows focus</button>
+        <button class="orient" on:click={orient()}>Toggle orientation</button>
+        <button class="reorder" on:click={reorder()}>Reverse options</button>
+        <button class="remove" on:click={remove()}>Remove Cherry</button>
+        <button class="empty" on:click={empty()}>Empty options</button>
+        <button class="duplicate" on:click={duplicate()}>Reject duplicate options</button>
+        <button class="mount" on:click={mount()}>Toggle first list</button>
+        <button class="clear" on:click={clear()}>Clear multiple selection</button>
+        <p class="changes">{changes}</p>
+        <section class="section unstyled">
+          <h2>Unstyled, single selection</h2>
+          <Listbox
+            types={text}
+            items={rows}
+            selected={first}
+            range_anchor={null}
+            label="Unstyled fruit"
+            disabled={disabled}
+            follows_focus={follows}
+            on:chosen={choose(event)}
+            on:toggled={ignore_key(event)}
+            on:extended={ignore_range(event)}
+            on:all_requested={ignore_all(event)}
+          ></Listbox>
+        </section>
+        <section class="section paper">
+          <h2>Paper, single selection</h2>
+          {#if mounted}
+            <Listbox
+              types={text}
+              items={rows}
+              selected={first}
+              range_anchor={null}
+              label="Single fruit"
+              disabled={disabled}
+              follows_focus={follows}
+              orientation={if horizontal then Orientation::literal("horizontal") else Orientation::literal("vertical")}
+              on:chosen={choose(event)}
+              on:toggled={ignore_key(event)}
+              on:extended={ignore_range(event)}
+              on:all_requested={ignore_all(event)}
+            >
+              <fill name="item" let:value="row">
+                <span class="item-label">{row.label}</span>
+                <small> synthetic</small>
+              </fill>
+            </Listbox>
+          {/if}
+        </section>
+        <section class="section compact">
+          <h2>Compact, multiple selection</h2>
+          <Listbox
+            types={text}
+            items={rows}
+            selected={second}
+            range_anchor={anchor}
+            revision={revision}
+            label="Multiple fruit"
+            multiple={true}
+            disabled={disabled}
+            on:chosen={ignore_key(event)}
+            on:toggled={toggle(event)}
+            on:extended={extend(event)}
+            on:all_requested={all(event)}
+          >
+            <fill name="empty">
+              <p>No loaded fruit</p>
+            </fill>
+          </Listbox>
+          <p class="hidden-count">Selected but not loaded: {hidden_selection_count::<text>(second, rows)}</p>
+        </section>
+      </main>
+    }
+  }
+}

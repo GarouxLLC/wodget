@@ -1,0 +1,189 @@
+app "Headless combobox" {
+  import {
+    Combobox,
+    prefix_options
+  } from "../../libraries/ui/combobox.ifc";
+  import {
+    SelectionItem
+  } from "../../libraries/ui/selection.ifc";
+  layout workspace;
+  style {
+    body {
+      font-family: system-ui,sans-serif;
+      line-height: 1.5;
+    }
+    .workspace {
+      max-width: 900px;
+      margin: auto;
+      padding: 24px;
+    }
+    .paper {
+      padding: 20px;
+      background: #fff8ee;
+      border: 2px solid #65543e;
+    }
+    .compact {
+      padding: 12px;
+      background: #edf4ff;
+      border: 1px solid #244c80;
+    }
+    .ui-combobox-input {
+      max-width: 100%;
+      box-sizing: border-box;
+    }
+    .paper .ui-combobox-input {
+      padding: 12px;
+      border: 2px solid #65543e;
+    }
+    .compact .ui-combobox-input {
+      padding: 6px;
+      border: 1px solid #244c80;
+    }
+    .ui-combobox-label {
+      display: block;
+    }
+    .ui-combobox-item {
+      padding: 6px;
+      cursor: pointer;
+    }
+    .ui-combobox-active {
+      outline: 2px solid currentColor;
+      outline-offset: -2px;
+    }
+    .ui-combobox-selected {
+      font-weight: 700;
+    }
+    .ui-combobox-disabled {
+      opacity: 0.5;
+    }
+    .ui-combobox-input:focus-visible {
+      outline: 3px solid currentColor;
+      outline-offset: 2px;
+    }
+  }
+  actor main {
+    state items: list<SelectionItem<text>> = [ {
+      key: "a",
+      label: "Apple",
+      disabled: false
+    }, {
+      key: "b",
+      label: "Banana",
+      disabled: true
+    }, {
+      key: "c",
+      label: "Cherry",
+      disabled: false
+    }];
+    state query: text = "";
+    state other_query: text = "";
+    state selected: option<text> = null;
+    state other: option<text> = null;
+    state disabled: bool = false;
+    state loading: bool = false;
+    state error: option<text> = null;
+    state result: text = "";
+    state mounted: bool = true;
+    action edit(value: text) {
+      set query = value;
+    }
+    action edit_other(value: text) {
+      set other_query = value;
+    }
+    action choose(key: text) {
+      set selected = key;
+      set result = "chosen:" + key;
+    }
+    action choose_other(key: text) {
+      set other = key;
+    }
+    action free(value: text) {
+      set result = "free:" + value;
+    }
+    action clear() {
+      set selected = null;
+    }
+    action disable() {
+      set disabled = !disabled;
+    }
+    action busy() {
+      set loading = !loading;
+    }
+    action fail() {
+      set error = "Search failed";
+    }
+    action remove() {
+      set items = filter(items, item => item.key != "c");
+    }
+    action reorder() {
+      set items = reverse(items);
+    }
+    action duplicate() {
+      set items = append(items, SelectionItem<text> {
+        key: "a",
+        label: "Duplicate Apple",
+        disabled: false
+      });
+    }
+    action mount() {
+      set mounted = !mounted;
+    }
+    view {
+      <h1>Reusable combobox</h1>
+      <section class="unstyled">
+        <Combobox
+          types={text}
+          items={items}
+          selected={other}
+          query={other_query}
+          label="Unstyled fruit"
+          on:query_changed={edit_other(event)}
+          on:chosen={choose_other(event)}
+        ></Combobox>
+      </section>
+      {#if mounted}
+        <section class="paper">
+          <Combobox
+            types={text}
+            items={prefix_options::<text>(items, query)}
+            selected={selected}
+            query={query}
+            label="Fruit"
+            disabled={disabled}
+            loading={loading}
+            error={error}
+            on:query_changed={edit(event)}
+            on:chosen={choose(event)}
+            on:cleared={clear()}
+          >
+            <fill name="item" let:value="item" let:selected="chosen" let:active="active">
+              <span>{item.label}</span>
+              <small> synthetic</small>
+            </fill>
+          </Combobox>
+        </section>
+      {/if}
+      <section class="compact">
+        <Combobox
+          types={text}
+          items={prefix_options::<text>(items, other_query)}
+          selected={other}
+          query={other_query}
+          label="Free text fruit"
+          allow_free_text={true}
+          on:query_changed={edit_other(event)}
+          on:chosen={choose_other(event)}
+          on:free_text_committed={free(event)}
+        ></Combobox>
+      </section>
+      <p class="result">{result}</p>
+      <button class="disable" on:click={disable()}>Disable</button>
+      <button class="busy" on:click={busy()}>Loading</button>
+      <button class="fail" on:click={fail()}>Error</button>
+      <button class="remove" on:click={remove()}>Remove Cherry</button>
+      <button class="reverse" on:click={reorder()}>Reverse</button>
+      <button class="duplicate" on:click={duplicate()}>Duplicate</button>
+      <button class="mount" on:click={mount()}>Mount</button>
+    }
+  }
+}

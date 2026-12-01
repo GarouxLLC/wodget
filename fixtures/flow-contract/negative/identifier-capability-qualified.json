@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "crm.summarize",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "9lives",
+      "kind": "source",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "actor:Editor/note",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

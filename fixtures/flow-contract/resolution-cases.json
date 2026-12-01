@@ -1,0 +1,193 @@
+{
+  "schema_version": 1,
+  "status": "Frozen program-dependent expectations for IFC-FLOW2 and IFC-FLOW3. Since IFC-FLOW2 the resolve.* and status.* cases are executed by tests/flow_contract_analysis.rs against a program that differs from the one described here as that test file states. Since IFC-FLOW3 the flow.*, locality.*, footprint.*, and exhaustion.* cases are executed by the same file (frozen_flow_cases_hold), likewise against variations of its own program; footprint.relevant_opaque_operation and footprint.unrelated_opaque_operation run on a program whose opaque operation is not the one their descriptions give, as docs/flow-contract-analysis.md section 9.1 records. The expectations are test evidence for the programs that test file builds and for nothing else.",
+  "program": "A synthetic notes application. Actors Editor and Reviewer. Capabilities: read_customer (query, output record {name: text, notes: text, contact: option<record {email: text}>, tags: list<text>}), summarize (mutation, input record {text: text, style: text}), ticket_feed (stream, output record {body: text}), open_help (bound to host adapter external_open), copy_text (bound to host adapter clipboard_write), save_draft (writes store drafts.body), note_editor (host view document_editor), archive (mutation, used by no actor). Input sites: actor:Editor/note_body (named), one unnamed text input in Reviewer.",
+  "cases": [
+    {
+      "id": "resolve.unknown_input",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects user_input actor:Editor/title; no such site exists.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "unknown_input", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.unnamed_input_not_selectable",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects user_input actor:Reviewer/comment; the Reviewer text input carries no input attribute.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "unknown_input", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.unknown_capability",
+      "stage": "IFC-FLOW2",
+      "given": "A sink node selects capability_argument summarise (misspelled). No alias or nearest-name match is applied.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "unknown_capability", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.renamed_capability",
+      "stage": "IFC-FLOW2",
+      "given": "The contract is unchanged and the source renames read_customer to load_customer.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "unknown_capability", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.result_on_stream",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects capability_result ticket_feed without port. A stream has no result port and item is not substituted.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "port_not_on_operation_kind", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.item_on_query",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects capability_result read_customer with port item.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "port_not_on_operation_kind", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.result_on_store_write",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects capability_result save_draft. A store write has only a request port.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "port_not_on_operation_kind", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.error_on_view",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects capability_result note_editor with port error. A host view has only a request port; what the user types in it is selected through an input site.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "port_not_on_operation_kind", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.unknown_field",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects read_customer field_path [\"phone\"]; the output record has no such field.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "unknown_field", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.not_a_list",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects read_customer field_path [\"notes\", {\"each\": true}]; notes is text.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "not_a_list", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.unknown_variant",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects read_customer field_path [\"contact\", {\"variant\": \"none\"}]; the one admitted option variant is some.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "unknown_variant", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.path_not_traversable",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects read_customer field_path [\"name\", \"first\"]; name is text and ends the path.",
+      "expect": {"code": "FLOW_CONTRACT_UNRESOLVED", "reason": "path_not_traversable", "rule_status": "unresolved"}
+    },
+    {
+      "id": "resolve.each_over_list",
+      "stage": "IFC-FLOW2",
+      "given": "A source node selects read_customer field_path [\"tags\", {\"each\": true}] and a rule joins it to a sink no value reaches.",
+      "expect": {"rule_status": "passed", "contract_status": "checked"}
+    },
+    {
+      "id": "resolve.unused_capability",
+      "stage": "IFC-FLOW2",
+      "given": "A sink node selects capability_argument archive field_path [\"reason\"]; archive is declared and no actor uses it.",
+      "expect": {"rule_status": "passed", "used": false, "contract_status": "checked"}
+    },
+    {
+      "id": "resolve.unused_host_effect",
+      "stage": "IFC-FLOW2",
+      "given": "A sink node selects host_effect route_publish; the program has no route link and no history capability.",
+      "expect": {"rule_status": "passed", "used": false, "contract_status": "checked"}
+    },
+    {
+      "id": "status.nodes_without_edges",
+      "stage": "IFC-FLOW2",
+      "given": "The contract declares nodes and no edge, including a node naming a capability that does not exist.",
+      "expect": {"contract_status": "not_requested"}
+    },
+    {
+      "id": "status.omitted_contract",
+      "stage": "IFC-FLOW2",
+      "given": "No contract is supplied at the compiler boundary.",
+      "expect": {"contract_status": "not_requested"}
+    },
+    {
+      "id": "flow.value_violation",
+      "stage": "IFC-FLOW3",
+      "given": "Editor passes read_customer.notes as summarize.text; a rule forbids read_customer [\"notes\"] to summarize [\"text\"].",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "value"}
+    },
+    {
+      "id": "flow.whole_value_includes_descendants",
+      "stage": "IFC-FLOW3",
+      "given": "The same program; the rule forbids read_customer [] to summarize [].",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "value"}
+    },
+    {
+      "id": "flow.sibling_field_passes",
+      "stage": "IFC-FLOW3",
+      "given": "Editor passes read_customer.name as summarize.text; the rule forbids read_customer [\"notes\"] to summarize [\"text\"] and no other path exists.",
+      "expect": {"rule_status": "passed", "contract_status": "checked"}
+    },
+    {
+      "id": "flow.control_violation",
+      "stage": "IFC-FLOW3",
+      "given": "Editor calls summarize with a constant text only when read_customer.notes is not empty; the rule forbids read_customer [\"notes\"] to summarize [\"text\"].",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "control"}
+    },
+    {
+      "id": "flow.store_relay_is_followed",
+      "stage": "IFC-FLOW3",
+      "given": "Editor writes actor:Editor/note_body through save_draft; Reviewer reads drafts.body and passes it to copy_text; the rule forbids user_input actor:Editor/note_body to host_effect clipboard_write.",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "value"}
+    },
+    {
+      "id": "flow.request_reaches_arrivals",
+      "stage": "IFC-FLOW3",
+      "given": "Editor passes actor:Editor/note_body as summarize.text and passes the summarize result to open_help; the rule forbids user_input actor:Editor/note_body to host_effect external_open.",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "value"}
+    },
+    {
+      "id": "flow.cancellation_is_control",
+      "stage": "IFC-FLOW3",
+      "given": "Editor cancels a ticket_feed call when actor:Editor/note_body is empty and writes save_draft from the feed's terminal handler; the rule forbids user_input actor:Editor/note_body to capability_argument save_draft [].",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "control"}
+    },
+    {
+      "id": "flow.rendering_is_not_a_sink",
+      "stage": "IFC-FLOW3",
+      "given": "Reviewer renders read_customer.notes as text and no value reaches a selected sink; the rule forbids read_customer [\"notes\"] to host_effect clipboard_write.",
+      "expect": {"rule_status": "passed", "contract_status": "checked"}
+    },
+    {
+      "id": "locality.unrelated_rule_does_not_change_outcome",
+      "stage": "IFC-FLOW3",
+      "given": "flow.value_violation with a second, passing rule added between two other endpoints. The first rule's status and diagnostic are byte-identical with and without the second rule.",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "value"}
+    },
+    {
+      "id": "locality.duplicate_rules_report_separately",
+      "stage": "IFC-FLOW3",
+      "given": "Two rules with different IDs join the same two nodes in flow.value_violation. Each is reported under its own rule ID; neither is merged or deduplicated.",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "value"}
+    },
+    {
+      "id": "footprint.relevant_opaque_operation",
+      "stage": "IFC-FLOW3",
+      "given": "A rule's only candidate path runs through an opaque operation whose summary the analysis cannot use.",
+      "expect": {"code": "FLOW_CONTRACT_UNSUPPORTED", "rule_status": "unsupported"}
+    },
+    {
+      "id": "footprint.unrelated_opaque_operation",
+      "stage": "IFC-FLOW3",
+      "given": "The same opaque operation is present and, read as any output may depend on any input, lies between no rule's endpoints.",
+      "expect": {"rule_status": "passed", "contract_status": "checked"}
+    },
+    {
+      "id": "footprint.opaque_default_is_conservative",
+      "stage": "IFC-FLOW3",
+      "given": "Editor passes read_customer.notes to summarize.style and summarize's result to copy_text; the rule forbids read_customer [\"notes\"] to host_effect clipboard_write. Without a narrower provider summary every arrival depends on the whole request.",
+      "expect": {"code": "FLOW_CONTRACT_VIOLATION", "rule_status": "violated", "dependency": "value"}
+    },
+    {
+      "id": "exhaustion.is_incomplete",
+      "stage": "IFC-FLOW3",
+      "given": "The worker runs out of an operational resource during analysis.",
+      "expect": {"code": "FLOW_CONTRACT_INCOMPLETE"}
+    }
+  ]
+}

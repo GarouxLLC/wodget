@@ -1,0 +1,104 @@
+app "Signal · Streaming chat" {
+ layout workspace;
+ style {
+  body { background: #edf2f5; color: #182d3d; font-family: system-ui, sans-serif; line-height: 1.5; }
+  .workspace { max-width: 900px; margin: 40px auto; padding: 24px; }
+  .shell { background: #ffffff; border: 1px solid #d3dfe5; border-radius: 20px; padding: 32px; }
+  .eyebrow { color: #28786d; font-size: 12px; font-weight: 700; letter-spacing: 2px; }
+  h1 { font-size: 32px; margin: 8px 0; } h2 { font-size: 16px; margin: 0; }
+  .muted { color: #607180; } .toolbar { display: flex; gap: 12px; margin: 20px 0; }
+  .messages { display: flex; flex-direction: column; gap: 16px; margin: 24px 0; }
+  .bubble { padding: 18px; border-radius: 12px; background: #edf5f3; }
+  .user { background: #edf1fa; margin-left: 60px; } .assistant { margin-right: 60px; }
+  .composer { display: flex; flex-direction: column; gap: 12px; margin-top: 24px; }
+  input { padding: 14px; border: 1px solid #b8cbd6; border-radius: 8px; font-size: 16px; }
+  button { padding: 10px 18px; border: none; border-radius: 8px; background: #206c63; color: #ffffff; cursor: pointer; }
+  .secondary { background: #e5edf1; color: #284354; } .error { color: #a32c42; }
+ }
+ record Chunk { text: text; }
+ union Role { User; Assistant; }
+ fn role_class(role: Role) -> text = match(role) { User => "bubble user"; Assistant => "bubble assistant"; };
+ fn role_title(role: Role) -> text = match(role) { User => "You"; Assistant => "Local assistant"; };
+ record Message { id: number; role: Role; body: text; }
+ capability respond stream(text) -> Chunk;
+ component Shell {
+  prop title: text;
+  slot children;
+  slot footer;
+  view {
+   <section class="shell">
+    <p class="eyebrow">LOCAL / CONVERSATIONS</p><h1>{title}</h1>
+    <slot></slot><footer><slot name="footer"></slot></footer>
+   </section>
+  }
+ }
+ component MessageBubble {
+  prop message: Message;
+  state expanded: bool = true;
+  action toggle() { set expanded = !expanded; }
+  view {
+   <article class={role_class(message.role)}>
+    <h2>{role_title(message.role)}</h2><button class="secondary" aria-expanded={text(expanded)} on:click={toggle()}>{if expanded then "Collapse" else "Expand"}</button>{#if expanded}<p>{message.body}</p>{/if}
+   </article>
+  }
+ }
+ component Composer {
+  prop value: text;
+  event change: text;
+  event send: bool;
+  event key: KeyEvent;
+  view {
+   <form class="composer" on:submit={send(true)}>
+    <label for="prompt">Your message</label>
+    <input id="prompt" type="text" value={value} on:input={change(event.value)} on:keydown={key(event)} placeholder="Ask the local fixture anything">
+    <button type="submit" disabled={length(value) == 0}>Send message</button>
+   </form>
+  }
+ }
+ actor conversation {
+  uses respond;
+  state draft: text = "";
+  state request: text = "";
+  state answer: text = "";
+  state sequence: number = 1;
+  state composer_visible: bool = true;
+  state history: list<Message> = [{id: 0, role: {tag: "Assistant", value: null}, body: "This conversation runs entirely against a synthetic local stream. Try typing a second message while the first answer arrives."}];
+  resource reply: Chunk = respond(request) when length(request) > 0 watch sequence ready receive;
+  action receive(chunk: Chunk) { set answer = answer + chunk.text; }
+  action change(value: text) { set draft = value; }
+  action keyboard(key: KeyEvent) { if (key.key == "Escape") { cancel reply; } }
+  action send() concurrency latest lifetime actor {
+   if (length(draft) > 0) {
+    if (length(answer) > 0) { set history = append(history, Message {id: sequence * 2 - 1, role: Role::Assistant(), body: answer}); }
+    set history = append(history, Message {id: sequence * 2, role: Role::User(), body: draft});
+    set sequence = sequence + 1;
+    set request = draft;
+    set answer = "";
+    set draft = "";
+    refresh reply;
+   }
+  }
+  action stop() { cancel reply; }
+  action retry() { set answer = ""; refresh reply; }
+  action toggle_composer() { set composer_visible = !composer_visible; }
+  view {
+   <Shell title="A conversation, as it arrives">
+    <p class="muted">Keep writing while the reply arrives.</p>
+    <div class="toolbar">
+     <button class="secondary" type="button" on:click={toggle_composer()}>Toggle composer</button>
+     <button class="secondary" type="button" disabled={!reply.pending} on:click={stop()}>Stop response</button>
+    </div>
+    <div class="messages" role="log" aria-live="polite">
+     {#each history as message key message.id}<MessageBubble message={message}></MessageBubble>{/each}
+     {#if length(answer) > 0}<MessageBubble message={Message {id: -1, role: Role::Assistant(), body: answer}}></MessageBubble>{/if}
+    </div>
+    <p class="stream-state">Stream: {reply.status}</p>
+    {#if has_value(reply.error)}<p class="error">{value_or(reply.error, "")}</p><button type="button" on:click={retry()}>Retry response</button>{/if}
+    {#if composer_visible}<Composer value={draft} on:change={change(event)} on:send={send()} on:key={keyboard(event)}></Composer>{/if}
+    <fill name="footer"><p class="muted">Synthetic local data. Escape stops the response. Hiding the composer keeps the reply running.</p></fill>
+   </Shell>
+  }
+ }
+}
+
+

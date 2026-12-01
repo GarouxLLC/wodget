@@ -1,0 +1,787 @@
+//! Deterministic source-module linking. No filesystem or runtime loader.
+pub const MAX_DEPTH: usize = crate::limits::DEFAULT.module_depth;
+pub const MAX_FILE_BYTES: usize = crate::limits::DEFAULT.source_file_bytes;
+pub const MAX_BYTES: usize = crate::limits::DEFAULT.source_total_bytes;
+pub const MAX_FILES: usize = crate::limits::DEFAULT.module_files;
+mod asset_names;
+mod font_names;
+mod rename;
+use crate::{
+    Diagnostic,
+    ast::Program,
+    check::{Checked, Policy},
+    parser,
+};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) struct Import {
+    pub span: crate::ast::Span,
+    pub path: String,
+    pub names: Vec<(String, String, crate::ast::Span)>,
+    pub reexport: bool,
+}
+pub(crate) struct Unit {
+    pub program: Program,
+    pub library: bool,
+    pub imports: Vec<Import>,
+    pub exports: Vec<(String, String, crate::ast::Span)>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Kind {
+    Asset,
+    Font,
+    Behavior,
+    Query,
+    Component,
+    Function,
+    Type,
+}
+#[derive(Clone, Serialize)]
+struct Symbol {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    origins: Vec<super::source::Origin>,
+    #[serde(skip)]
+    origin_paths: Vec<String>,
+    kind: Kind,
+    identity: String,
+}
+type Bindings = BTreeMap<String, Symbol>;
+#[derive(Serialize)]
+pub struct Manifest {
+    pub schema_version: u32,
+    pub entry: String,
+    pub files: Vec<ModuleInfo>,
+}
+#[derive(Serialize)]
+pub struct ModuleInfo {
+    pub id: usize,
+    pub path: String,
+    pub source: super::source::SourceFile,
+    pub line_count: usize,
+    imports: Vec<String>,
+    bindings: Bindings,
+    exports: Bindings,
+}
+pub struct LinkedProgram {
+    pub program: Program,
+    pub manifest: Manifest,
+}
+impl LinkedProgram {
+    /// Attach already acquired bytes. The deterministic boundary validates only
+    /// declared, reachable assets and retains a deduplicated immutable snapshot.
+    pub fn with_asset_snapshots(
+        mut self,
+        snapshots: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, Diagnostic> {
+        let inputs = crate::assets::source::inputs(&self.program)?;
+        crate::assets::bundle::build(&inputs, snapshots)?;
+        let mut captured = BTreeMap::new();
+        let mut distinct: BTreeMap<String, std::sync::Arc<[u8]>> = BTreeMap::new();
+        for path in inputs
+            .iter()
+            .flat_map(|input| std::iter::once(&input.path).chain(&input.licenses))
+        {
+            let bytes = &snapshots[path];
+            let value = distinct
+                .entry(crate::artifacts::digest(bytes))
+                .or_insert_with(|| std::sync::Arc::from(bytes.as_slice()));
+            captured.insert(path.clone(), value.clone());
+        }
+        self.program.asset_snapshots = std::sync::Arc::new(captured);
+        Ok(self)
+    }
+    /// Inspect pure packaging without invoking a renderer or opening any paths.
+    pub fn asset_bundle(&self) -> Result<crate::assets::bundle::AssetBundle, Diagnostic> {
+        crate::assets::source::package(&self.program)
+    }
+    pub fn check<'a>(&'a self, policy: &'a Policy) -> Result<Checked<'a>, Diagnostic> {
+        self.check_profile(policy, crate::web::profile::Profile::Legacy)
+    }
+    pub fn check_profile<'a>(
+        &'a self,
+        policy: &'a Policy,
+        profile: crate::web::profile::Profile,
+    ) -> Result<Checked<'a>, Diagnostic> {
+        crate::check::check_profile(&self.program, policy, profile)
+            .map_err(|e| locate(e, &self.manifest.files))
+    }
+    /// Check the linked program and a flow contract against it.
+    pub fn check_profile_with_contract<'a>(
+        &'a self,
+        policy: &'a Policy,
+        profile: crate::web::profile::Profile,
+        contract: crate::check::ContractOptions<'_>,
+    ) -> Result<Checked<'a>, crate::check::ContractFailure> {
+        crate::check::check_profile_with_contract(&self.program, policy, profile, contract).map_err(
+            |mut failure| {
+                failure.diagnostic = locate(failure.diagnostic, &self.manifest.files);
+                if let Some(report) = &mut failure.report {
+                    report.diagnostics = std::mem::take(&mut report.diagnostics)
+                        .into_iter()
+                        .map(|diagnostic| locate(diagnostic, &self.manifest.files))
+                        .collect();
+                }
+                failure
+            },
+        )
+    }
+    pub fn compile(
+        &self,
+        policy: &Policy,
+        demo: bool,
+    ) -> Result<crate::artifacts::Artifacts, Diagnostic> {
+        self.compile_profile(policy, demo, crate::web::profile::Profile::Legacy)
+    }
+    pub fn compile_profile(
+        &self,
+        policy: &Policy,
+        demo: bool,
+        profile: crate::web::profile::Profile,
+    ) -> Result<crate::artifacts::Artifacts, Diagnostic> {
+        self.compile_profile_at(
+            policy,
+            demo,
+            profile,
+            &crate::web::ApplicationBase::default(),
+        )
+    }
+    pub fn compile_profile_at(
+        &self,
+        policy: &Policy,
+        demo: bool,
+        profile: crate::web::profile::Profile,
+        base: &crate::web::ApplicationBase,
+    ) -> Result<crate::artifacts::Artifacts, Diagnostic> {
+        let checked = self.check_profile(policy, profile)?;
+        let mut out = if demo {
+            crate::demo::emit_at(&checked, base)
+        } else {
+            crate::web::emit_at(&checked, base)
+        };
+        out.files.insert(
+            "modules.json".into(),
+            serde_json::to_string_pretty(&self.manifest).expect("module manifest"),
+        );
+        Ok(out)
+    }
+}
+fn error(code: &str, message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(code, message, 1, 1)
+}
+fn at(mut e: Diagnostic, path: &str) -> Diagnostic {
+    if e.source.is_none() || e.source.as_deref() == Some("input.ifc") {
+        e.source = Some(path.into());
+    }
+    e
+}
+
+fn locate(mut e: Diagnostic, files: &[ModuleInfo]) -> Diagnostic {
+    for related in &mut e.related {
+        if let Some(file) = files.iter().find(|file| Some(file.id) == related.file) {
+            related.source = Some(file.path.clone());
+            if let Some(range) = related.range
+                && let Some((line, column)) = file.source.position(range.start)
+            {
+                related.line = line;
+                related.column = column;
+            }
+        }
+    }
+    let file = files.iter().find(|f| Some(f.id) == e.file);
+    if let Some(file) = file {
+        e.source = Some(file.path.clone());
+        if let Some(range) = e.range
+            && let Some((line, column)) = file.source.position(range.start)
+        {
+            e.line = line;
+            e.column = column;
+        }
+        e.file = Some(file.id);
+    }
+    e
+}
+
+/// Resolve a relative, extension-explicit specifier within a virtual project root.
+pub fn resolve_path(importer: &str, specifier: &str) -> Result<String, Diagnostic> {
+    if !super::source::is_source_path(specifier) {
+        return Err(error("MODULE_PATH", "imports must end in .wodget or .ifc"));
+    }
+    resolve_relative_path(importer, specifier)
+}
+/// Resolve an asset/license path using the same portable root rules as modules.
+pub fn resolve_asset_path(importer: &str, specifier: &str) -> Result<String, Diagnostic> {
+    let path = resolve_relative_path(importer, specifier)?;
+    if !crate::artifacts::portable_path(&path) {
+        return Err(error("ASSET_PATH", "unsupported asset path"));
+    }
+    Ok(path)
+}
+fn resolve_relative_path(importer: &str, specifier: &str) -> Result<String, Diagnostic> {
+    if !(specifier.starts_with("./") || specifier.starts_with("../"))
+        || specifier.len() > crate::limits::module_specifier_bytes()
+        || !specifier
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+    {
+        return Err(error(
+            "MODULE_PATH",
+            "references require a relative ./ or ../ portable path",
+        ));
+    }
+    let mut parts: Vec<&str> = importer
+        .rsplit_once('/')
+        .map_or(vec![], |(dir, _)| dir.split('/').collect());
+    for part in specifier.split('/') {
+        match part {
+            "." => (),
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(error("MODULE_PATH", "import escapes project root"));
+                }
+            }
+            "" => return Err(error("MODULE_PATH", "empty path segment")),
+            _ => parts.push(part),
+        }
+    }
+    if parts.len() > crate::limits::module_path_segments()
+        || parts.iter().any(|p| {
+            p.ends_with('.')
+                || p.split('.').next().is_some_and(|n| {
+                    let n = n.to_ascii_uppercase();
+                    [
+                        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+                        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+                        "LPT7", "LPT8", "LPT9",
+                    ]
+                    .contains(&n.as_str())
+                })
+        })
+    {
+        return Err(error("MODULE_PATH", "unsupported path segment"));
+    }
+    Ok(parts.join("/"))
+}
+/// Parse dependency specifiers for the separately owned filesystem loader.
+pub fn dependencies(source: &str) -> Result<Vec<String>, Diagnostic> {
+    Ok(parser::parse_unit(source)?
+        .imports
+        .into_iter()
+        .map(|i| i.path)
+        .collect())
+}
+
+/// Link supplied UTF-8 sources. Unreachable files are not read, parsed or emitted.
+pub fn link(entry: &str, sources: &BTreeMap<String, String>) -> Result<LinkedProgram, Diagnostic> {
+    let entry = resolve_path("", &format!("./{entry}"))?;
+    let source = sources
+        .get(&entry)
+        .ok_or_else(|| at(error("MODULE_NOT_FOUND", "missing entry source"), &entry))?;
+    if source.len() > crate::limits::source_file_bytes() {
+        return Err(at(
+            error("MODULE_LIMIT", "module source byte budget exceeded"),
+            &entry,
+        ));
+    }
+    let mut unit = parser::parse_unit(source).map_err(|e| at(e, &entry))?;
+    unit.program
+        .sources
+        .insert(0, super::source::SourceFile::new(entry.clone(), source));
+    // Preserve the established namespaces and exact lowering of standalone apps.
+    if !unit.library
+        && unit.imports.is_empty()
+        && unit.program.assets.is_empty()
+        && unit.program.fonts.is_empty()
+    {
+        let schema_version = if unit.program.assets.is_empty() && unit.program.fonts.is_empty() {
+            2
+        } else {
+            3
+        };
+        return Ok(LinkedProgram {
+            program: super::behaviors::lower(unit.program)?,
+            manifest: Manifest {
+                schema_version,
+                entry: entry.clone(),
+                files: vec![ModuleInfo {
+                    id: 0,
+                    source: super::source::SourceFile::new(entry.clone(), source),
+                    path: entry,
+                    line_count: source.lines().count().max(1) + 1,
+                    imports: vec![],
+                    bindings: Bindings::new(),
+                    exports: Bindings::new(),
+                }],
+            },
+        });
+    }
+    let mut linker = Linker {
+        entry: entry.clone(),
+        sources,
+        units: BTreeMap::new(),
+        exports: BTreeMap::new(),
+        bindings: BTreeMap::new(),
+        order: vec![],
+        active: vec![],
+        bytes: 0,
+        origin_work: 0,
+        attempted: BTreeSet::new(),
+    };
+    linker.visit(&entry).map_err(|mut error| {
+        // Until linking succeeds, locations are qualified by path. Give the
+        // acquired failure snapshot its own deterministic, nonaliasing IDs.
+        let ids: BTreeMap<_, _> = std::iter::once(&entry)
+            .chain(linker.attempted.iter().filter(|path| *path != &entry))
+            .enumerate()
+            .map(|(id, path)| (path.as_str(), id))
+            .collect();
+        error.file = error
+            .source
+            .as_deref()
+            .and_then(|path| ids.get(path).copied());
+        for related in &mut error.related {
+            related.file = related
+                .source
+                .as_deref()
+                .and_then(|path| ids.get(path).copied());
+        }
+        error
+    })?;
+    let mut bases = BTreeMap::new();
+    for (id, path) in std::iter::once(&entry)
+        .chain(linker.units.keys().filter(|p| *p != &entry))
+        .enumerate()
+    {
+        let count = sources[path].lines().count().max(1) + 1;
+        bases.insert(path.clone(), (id, count));
+    }
+    for table in linker
+        .bindings
+        .values_mut()
+        .chain(linker.exports.values_mut())
+    {
+        for symbol in table.values_mut() {
+            for (origin, path) in symbol.origins.iter_mut().zip(&symbol.origin_paths) {
+                let (id, _) = bases[path];
+                origin.span.file = Some(id);
+            }
+        }
+    }
+    let mut entry_program = linker.units.remove(&entry).unwrap().program;
+    rename::program(
+        &mut entry_program,
+        &linker.bindings[&entry],
+        rename::SourceContext { file: 0 },
+        false,
+    )
+    .map_err(|e| at(e, &entry))?;
+    let mut files = vec![];
+    let mut styles = vec![];
+    for path in &linker.order {
+        let (id, line_count) = bases[path];
+        let imports = dependencies(&sources[path])?
+            .iter()
+            .map(|s| resolve_path(path, s))
+            .collect::<Result<Vec<_>, _>>()?;
+        files.push(ModuleInfo {
+            id,
+            path: path.clone(),
+            source: super::source::SourceFile::new(path.clone(), &sources[path]),
+            line_count,
+            imports,
+            bindings: linker.bindings[path].clone(),
+            exports: linker.exports[path].clone(),
+        });
+        if path == &entry {
+            continue;
+        }
+        let mut unit = linker.units.remove(path).unwrap();
+        rename::program(
+            &mut unit.program,
+            &linker.bindings[path],
+            rename::SourceContext { file: id },
+            true,
+        )
+        .map_err(|e| locate(at(e, path), &files))?;
+        styles.append(&mut unit.program.styles);
+        entry_program
+            .components
+            .append(&mut unit.program.components);
+        entry_program.functions.append(&mut unit.program.functions);
+        entry_program.queries.append(&mut unit.program.queries);
+        entry_program.behaviors.append(&mut unit.program.behaviors);
+        entry_program.records.append(&mut unit.program.records);
+        entry_program.scalars.append(&mut unit.program.scalars);
+        entry_program
+            .scalar_spans
+            .append(&mut unit.program.scalar_spans);
+        entry_program.unions.append(&mut unit.program.unions);
+        entry_program.assets.append(&mut unit.program.assets);
+        entry_program.fonts.append(&mut unit.program.fonts);
+    }
+    styles.append(&mut entry_program.styles);
+    entry_program.styles = styles;
+    entry_program.sources = files
+        .iter()
+        .map(|file| (file.id, file.source.clone()))
+        .collect();
+    let program = super::behaviors::lower(entry_program).map_err(|e| locate(e, &files))?;
+    let schema_version = if program.assets.is_empty() && program.fonts.is_empty() {
+        2
+    } else {
+        3
+    };
+    Ok(LinkedProgram {
+        program,
+        manifest: Manifest {
+            schema_version,
+            entry,
+            files,
+        },
+    })
+}
+struct Linker<'a> {
+    entry: String,
+    sources: &'a BTreeMap<String, String>,
+    units: BTreeMap<String, Unit>,
+    exports: BTreeMap<String, Bindings>,
+    bindings: BTreeMap<String, Bindings>,
+    order: Vec<String>,
+    active: Vec<String>,
+    bytes: usize,
+    origin_work: usize,
+    attempted: BTreeSet<String>,
+}
+impl Linker<'_> {
+    fn visit(&mut self, path: &str) -> Result<(), Diagnostic> {
+        if self.exports.contains_key(path) {
+            return Ok(());
+        }
+        if self.active.iter().any(|p| p == path) {
+            return Err(at(
+                error(
+                    "MODULE_CYCLE",
+                    format!("import cycle: {} -> {path}", self.active.join(" -> ")),
+                ),
+                path,
+            ));
+        }
+        if self.active.len() >= crate::limits::module_depth()
+            || self.units.len() + self.active.len() >= crate::limits::module_files()
+        {
+            return Err(at(
+                error("MODULE_LIMIT", "module graph exceeds file/depth limit"),
+                path,
+            ));
+        }
+        let source = self.sources.get(path).ok_or_else(|| {
+            at(
+                error("MODULE_NOT_FOUND", format!("missing source {path}")),
+                path,
+            )
+        })?;
+        self.bytes += source.len();
+        if self.bytes > crate::limits::source_total_bytes()
+            || source.len() > crate::limits::source_file_bytes()
+        {
+            return Err(at(
+                error("MODULE_LIMIT", "module source byte budget exceeded"),
+                path,
+            ));
+        }
+        self.attempted.insert(path.into());
+        let unit = parser::parse_unit(source).map_err(|e| at(e, path))?;
+        if unit.imports.len() > crate::limits::module_imports()
+            || unit.exports.len() > crate::limits::module_exports()
+            || unit
+                .imports
+                .iter()
+                .any(|i| i.names.len() > crate::limits::module_import_names())
+        {
+            return Err(at(
+                error("MODULE_LIMIT", "module declaration/import budget exceeded"),
+                path,
+            ));
+        }
+        if unit.library == (path == self.entry) {
+            return Err(at(
+                error(
+                    "MODULE_KIND",
+                    "entry must be an app; dependencies must be modules",
+                ),
+                path,
+            ));
+        }
+        let mut bindings = Bindings::new();
+        for (name, kind, span) in unit
+            .program
+            .components
+            .iter()
+            .map(|v| (&v.name, Kind::Component, v.span))
+            .chain(
+                unit.program
+                    .assets
+                    .iter()
+                    .map(|v| (&v.name, Kind::Asset, v.span)),
+            )
+            .chain(
+                unit.program
+                    .fonts
+                    .iter()
+                    .map(|v| (&v.name, Kind::Font, v.span)),
+            )
+            .chain(
+                unit.program
+                    .functions
+                    .iter()
+                    .map(|v| (&v.name, Kind::Function, v.span)),
+            )
+            .chain(
+                unit.program
+                    .queries
+                    .iter()
+                    .map(|v| (&v.name, Kind::Query, v.span)),
+            )
+            .chain(
+                unit.program
+                    .behaviors
+                    .iter()
+                    .map(|v| (&v.name, Kind::Behavior, v.span)),
+            )
+            .chain(
+                unit.program
+                    .records
+                    .iter()
+                    .map(|v| (&v.name, Kind::Type, v.span)),
+            )
+            .chain(
+                unit.program
+                    .unions
+                    .iter()
+                    .map(|v| (&v.name, Kind::Type, v.span)),
+            )
+            .chain(
+                unit.program
+                    .scalars
+                    .keys()
+                    .map(|n| (n, Kind::Type, unit.program.scalar_spans[n])),
+            )
+        {
+            valid_name(name, kind).map_err(|e| at(e.at_span(span), path))?;
+            let symbol = Symbol {
+                origins: vec![],
+                origin_paths: vec![],
+                kind,
+                identity: if unit.library || matches!(kind, Kind::Asset | Kind::Font) {
+                    format!("M${path}::{name}")
+                } else {
+                    name.clone()
+                },
+            };
+            if bindings.insert(name.clone(), symbol).is_some() {
+                return Err(at(
+                    error("MODULE_BINDING", format!("duplicate declaration {name}")).at_span(span),
+                    path,
+                ));
+            }
+        }
+        self.active.push(path.into());
+        let mut exports = Bindings::new();
+        for import in &unit.imports {
+            let dependency =
+                resolve_path(path, &import.path).map_err(|e| at(e.at_span(import.span), path))?;
+            self.visit(&dependency).map_err(|mut error| {
+                if error.range.is_none() {
+                    error = error.at_span(import.span);
+                    error.source = Some(path.into());
+                } else {
+                    error =
+                        error.related_source_span("imported from here", import.span, Some(path));
+                }
+                error
+            })?;
+            for (original, alias, span) in &import.names {
+                let mut symbol = self.exports[&dependency]
+                    .get(original)
+                    .ok_or_else(|| {
+                        at(
+                            error(
+                                "MODULE_EXPORT",
+                                format!("{dependency} does not export {original}"),
+                            )
+                            .at_span(*span),
+                            path,
+                        )
+                    })?
+                    .clone();
+                valid_name(alias, symbol.kind).map_err(|e| at(e.at_span(*span), path))?;
+                if symbol.origins.len() >= crate::limits::origin_chain() {
+                    return Err(at(
+                        error("SOURCE_LIMIT", "import alias origin limit exceeded").at_span(*span),
+                        path,
+                    ));
+                }
+                symbol.origins.push(super::source::Origin {
+                    kind: super::source::OriginKind::ImportAlias,
+                    span: *span,
+                });
+                symbol.origin_paths.push(path.into());
+                self.origin_work += symbol.origins.len();
+                if self.origin_work > crate::limits::module_origin_work() {
+                    return Err(at(
+                        error("SOURCE_LIMIT", "module origin budget exceeded").at_span(*span),
+                        path,
+                    ));
+                }
+                let table = if import.reexport {
+                    &mut exports
+                } else {
+                    &mut bindings
+                };
+                if table.insert(alias.clone(), symbol).is_some() {
+                    return Err(at(
+                        error(
+                            "MODULE_BINDING",
+                            format!("duplicate imported/exported name {alias}"),
+                        )
+                        .at_span(*span),
+                        path,
+                    ));
+                }
+            }
+        }
+        for (local, public, span) in &unit.exports {
+            let mut symbol = bindings
+                .get(local)
+                .ok_or_else(|| {
+                    at(
+                        error(
+                            "MODULE_EXPORT",
+                            format!("cannot export unknown name {local}"),
+                        )
+                        .at_span(*span),
+                        path,
+                    )
+                })?
+                .clone();
+            valid_name(public, symbol.kind).map_err(|e| at(e.at_span(*span), path))?;
+            if local != public {
+                symbol.origins.push(super::source::Origin {
+                    kind: super::source::OriginKind::ImportAlias,
+                    span: *span,
+                });
+                symbol.origin_paths.push(path.into());
+                self.origin_work += symbol.origins.len();
+                if symbol.origins.len() > crate::limits::origin_chain()
+                    || self.origin_work > crate::limits::module_origin_work()
+                {
+                    return Err(at(
+                        error("SOURCE_LIMIT", "module origin budget exceeded").at_span(*span),
+                        path,
+                    ));
+                }
+            }
+            if exports.insert(public.clone(), symbol).is_some() {
+                return Err(at(
+                    error("MODULE_EXPORT", format!("duplicate export {public}")).at_span(*span),
+                    path,
+                ));
+            }
+        }
+        self.active.pop();
+        self.order.push(path.into());
+        self.bindings.insert(path.into(), bindings);
+        self.exports.insert(path.into(), exports);
+        self.units.insert(path.into(), unit);
+        Ok(())
+    }
+}
+pub(crate) const BUILTINS: &[&str] = &[
+    "document",
+    "document_value",
+    "document_snapshot",
+    "doc_text",
+    "form",
+    "submission",
+    "issue",
+    "form_capture",
+    "form_submit",
+    "form_reset",
+    "form_refresh",
+    "form_touch",
+    "form_accept",
+    "form_errors",
+    "form_issues",
+    "field_issue",
+    "form_issue",
+    "server_issue",
+    "changes",
+    "patch_empty",
+    "patch",
+    "outcome",
+    "checked_add",
+    "compare",
+    "trim",
+    "lower_ascii",
+    "upper_ascii",
+    "substring",
+    "split",
+    "take",
+    "chunk",
+    "sort_by",
+    "sort_desc_by",
+    "distinct_by",
+    "length",
+    "value_or",
+    "has_value",
+    "contains",
+    "reverse",
+    "append",
+    "flatten",
+    "round",
+    "text",
+    "map",
+    "filter",
+    "take_while",
+    "fold",
+    "join",
+    "drop_while",
+    "any",
+    "all",
+    "find",
+    "match",
+    "if",
+    "true",
+    "false",
+    "null",
+    "number",
+    "bool",
+    "list",
+    "option",
+];
+// New ordinary builtins are fallback names, not newly reserved identifiers.
+// Existing user declarations keep precedence in linked and single-file sources.
+pub(crate) const COLLECTION_BUILTINS: &[&str] = &[
+    "map_indexed",
+    "zip_with",
+    "item_at",
+    "drop",
+    "document_outline",
+    "document_range_valid",
+    "range_anchor",
+    "key_anchor",
+    "selection_anchor",
+];
+fn valid_name(name: &str, kind: Kind) -> Result<(), Diagnostic> {
+    if BUILTINS.contains(&name)
+        || crate::language::builtins::reserved(name)
+        || (kind == Kind::Component && !name.starts_with(|c: char| c.is_ascii_uppercase()))
+    {
+        return Err(error(
+            "MODULE_BINDING",
+            format!("reserved or invalid declaration/import name {name}"),
+        ));
+    }
+    Ok(())
+}

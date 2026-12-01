@@ -1,0 +1,639 @@
+{
+  "$comment": "Shape descriptions use callable markers supplied by the host inspector. Callables and host receipts are never admitted from provider JSON. Select #/$defs/stream_end for stream settlement. dispose is exactly once with host fallback cleanup and a 5000ms completion deadline.",
+  "$defs": {
+    "completion": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/failure"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "ok"
+            },
+            "value": {
+              "$ref": "#/$defs/value"
+            }
+          },
+          "required": [
+            "tag",
+            "value"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "create_input": {
+      "additionalProperties": false,
+      "properties": {
+        "configuration": {
+          "$ref": "#/$defs/value"
+        },
+        "export_id": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "export_id",
+        "configuration"
+      ],
+      "type": "object"
+    },
+    "dispose_result": {
+      "const": "void_or_promise_void"
+    },
+    "factory_shape": {
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "const": "callable"
+        }
+      },
+      "required": [
+        "create"
+      ],
+      "type": "object"
+    },
+    "failure": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "enum": [
+            "denied",
+            "forbidden",
+            "not_found",
+            "conflict",
+            "session_expired",
+            "auth_required",
+            "protocol",
+            "budget",
+            "unavailable"
+          ]
+        },
+        "tag": {
+          "const": "failed"
+        }
+      },
+      "required": [
+        "tag",
+        "code"
+      ],
+      "type": "object"
+    },
+    "incremental_stream_offer": {
+      "$comment": "pn_stream1 host facet shape, not provider JSON. read returns stream_read data; lifetime/order/aggregate limits require host admission.",
+      "additionalProperties": false,
+      "properties": {
+        "headers": {
+          "additionalProperties": {
+            "pattern": "^[^\\r\\n\\u0000]*$",
+            "type": "string"
+          },
+          "maxProperties": 1024,
+          "propertyNames": {
+            "pattern": "^[a-z0-9!#$%&'*+.^_`|~\\-]+$",
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "read": {
+          "const": "callable"
+        },
+        "status": {
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "headers",
+        "read"
+      ],
+      "type": "object"
+    },
+    "instance_scope": {
+      "const": "invocation"
+    },
+    "invocation": {
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+          "type": "string"
+        },
+        "capability": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/scope"
+        },
+        "sequence": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "scope",
+        "capability",
+        "binding",
+        "sequence"
+      ],
+      "type": "object"
+    },
+    "invoke_shape": {
+      "additionalProperties": false,
+      "properties": {
+        "dispose": {
+          "const": "callable"
+        },
+        "invoke": {
+          "const": "callable"
+        }
+      },
+      "required": [
+        "invoke",
+        "dispose"
+      ],
+      "type": "object"
+    },
+    "mode": {
+      "enum": [
+        "runtime",
+        "bundled"
+      ]
+    },
+    "retained_receipt": {
+      "$comment": "Host-only observation model; NOT an adapter input or deserializable authority token.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "invocation": {
+              "$ref": "#/$defs/invocation"
+            },
+            "offer": {
+              "$ref": "#/$defs/transport_offer"
+            },
+            "tag": {
+              "const": "response"
+            }
+          },
+          "required": [
+            "tag",
+            "invocation",
+            "offer"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "code": {
+              "enum": [
+                "denied",
+                "forbidden",
+                "not_found",
+                "conflict",
+                "session_expired",
+                "auth_required",
+                "protocol",
+                "budget",
+                "unavailable"
+              ]
+            },
+            "invocation": {
+              "$ref": "#/$defs/invocation"
+            },
+            "tag": {
+              "const": "failed"
+            }
+          },
+          "required": [
+            "tag",
+            "invocation",
+            "code"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "invocation": {
+              "$ref": "#/$defs/invocation"
+            },
+            "tag": {
+              "const": "cancelled"
+            }
+          },
+          "required": [
+            "tag",
+            "invocation"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "scope": {
+      "additionalProperties": false,
+      "properties": {
+        "actor": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+          "type": "string"
+        },
+        "generation": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mount": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session_generation": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mount",
+        "actor",
+        "generation",
+        "session_generation"
+      ],
+      "type": "object"
+    },
+    "stream_end": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/failure"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "end"
+            }
+          },
+          "required": [
+            "tag"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "stream_read": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bytes": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 67108864,
+              "minItems": 1,
+              "type": "array"
+            },
+            "tag": {
+              "const": "chunk"
+            }
+          },
+          "required": [
+            "tag",
+            "bytes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "eof"
+            }
+          },
+          "required": [
+            "tag"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "subscribe_shape": {
+      "additionalProperties": false,
+      "properties": {
+        "dispose": {
+          "const": "callable"
+        },
+        "subscribe": {
+          "const": "callable"
+        }
+      },
+      "required": [
+        "subscribe",
+        "dispose"
+      ],
+      "type": "object"
+    },
+    "transport_offer": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 67108864,
+          "type": "array"
+        },
+        "headers": {
+          "additionalProperties": {
+            "pattern": "^[^\\r\\n\\u0000]*$",
+            "type": "string"
+          },
+          "maxProperties": 1024,
+          "propertyNames": {
+            "pattern": "^[a-z0-9!#$%&'*+.^_`|~\\-]+$",
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "status": {
+          "maximum": 599,
+          "minimum": 100,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "headers",
+        "body"
+      ],
+      "type": "object"
+    },
+    "trust": {
+      "enum": [
+        "trusted_host",
+        "confined_adapter"
+      ]
+    },
+    "value": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "bool"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "tag",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "text"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tag",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "number"
+            },
+            "value": {
+              "type": "number"
+            }
+          },
+          "required": [
+            "tag",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "scalar"
+            },
+            "type": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tag",
+            "type",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "items": {
+              "items": {
+                "$ref": "#/$defs/value"
+              },
+              "type": "array"
+            },
+            "tag": {
+              "const": "list"
+            }
+          },
+          "required": [
+            "tag",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "tag": {
+              "const": "option"
+            },
+            "value": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/value"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "tag",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fields": {
+              "items": {
+                "items": false,
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/$defs/value"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "tag": {
+              "const": "record"
+            },
+            "type": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tag",
+            "type",
+            "fields"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "fields": {
+              "items": {
+                "items": false,
+                "maxItems": 2,
+                "minItems": 2,
+                "prefixItems": [
+                  {
+                    "maxLength": 1024,
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+                    "type": "string"
+                  },
+                  {
+                    "$ref": "#/$defs/value"
+                  }
+                ],
+                "type": "array"
+              },
+              "type": "array"
+            },
+            "tag": {
+              "const": "patch"
+            },
+            "type": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tag",
+            "type",
+            "fields"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "payload": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/value"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "tag": {
+              "const": "union"
+            },
+            "type": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+              "type": "string"
+            },
+            "variant": {
+              "maxLength": 1024,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tag",
+            "type",
+            "variant",
+            "payload"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$id": "urn:interface:provider-neutral:pn2:2",
+  "$ref": "#/$defs/completion",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "x-javascript-signatures": {
+    "context": "{invocation_id: opaque string, cancel: read-only facet, endowments: approved facets}",
+    "create": "({export_id,configuration}) -> instance (synchronous)",
+    "dispose": "() -> void | Promise<void>",
+    "emit": "(PnValue) -> Promise<void> (actor-state commit barrier)",
+    "invoke": "(PnValue,context) -> Promise<Completion>",
+    "subscribe": "(PnValue,context,emit) -> Promise<StreamEnd>"
+  }
+}

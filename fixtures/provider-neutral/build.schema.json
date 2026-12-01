@@ -1,0 +1,164 @@
+{
+  "$comment": "Shape only. application_base uses the existing ApplicationBase grammar (no dot/parent segments), defaults to /, and selects deployment location only. asset_delivery defaults to files; inline emits data URLs from checked asset snapshots while retaining binary artifacts and asset identity. A version 1 plan is rejected whether or not it carries the removed flow_enforcement member. Material IDs must exactly equal selected bundled bindings; independent package/policy checks and source identity precede publication. Paths are relative to an explicitly supplied material root; dependencies are metadata, not files/imports. UTF-8 byte, graph, material, license and output budgets are enforced by Rust.",
+  "$defs": {},
+  "$id": "urn:interface:provider-neutral:build:3",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 2
+          }
+        }
+      },
+      "then": {
+        "not": {
+          "required": [
+            "value_profile"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": 3
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "value_profile"
+        ]
+      }
+    }
+  ],
+  "properties": {
+    "application_base": {
+      "default": "/",
+      "maxLength": 1024,
+      "pattern": "^/(?:[A-Za-z0-9_.-]{1,64}/){0,16}$",
+      "type": "string"
+    },
+    "asset_delivery": {
+      "default": "files",
+      "enum": [
+        "files",
+        "inline"
+      ]
+    },
+    "materials": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "properties": {
+          "dependencies": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "licenses": {
+                  "items": {
+                    "maxLength": 256,
+                    "minLength": 1,
+                    "pattern": "^[A-Za-z0-9@/._+\\-]+$",
+                    "type": "string"
+                  },
+                  "maxItems": 65536,
+                  "minItems": 1,
+                  "type": "array",
+                  "uniqueItems": true
+                },
+                "name": {
+                  "maxLength": 256,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9@/._+\\-]+$",
+                  "type": "string"
+                },
+                "sha256": {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                "version": {
+                  "maxLength": 1024,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name",
+                "version",
+                "sha256",
+                "licenses"
+              ],
+              "type": "object"
+            },
+            "maxItems": 65536,
+            "type": "array"
+          },
+          "licenses": {
+            "additionalProperties": {
+              "minLength": 3,
+              "pattern": "^\\./",
+              "type": "string"
+            },
+            "maxProperties": 65536,
+            "minProperties": 1,
+            "propertyNames": {
+              "maxLength": 256,
+              "minLength": 1,
+              "pattern": "^[A-Za-z0-9@/._+\\-]+$",
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "source": {
+            "minLength": 3,
+            "pattern": "^\\./",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "licenses",
+          "dependencies"
+        ],
+        "type": "object"
+      },
+      "maxProperties": 65536,
+      "propertyNames": {
+        "maxLength": 1024,
+        "minLength": 1,
+        "pattern": "^[A-Za-z0-9_/.:$<> ,\\-]+$",
+        "type": "string"
+      },
+      "type": "object"
+    },
+    "schema_version": {
+      "enum": [
+        2,
+        3
+      ]
+    },
+    "target": {
+      "enum": [
+        "embed",
+        "shared_document",
+        "embed_static"
+      ]
+    },
+    "value_profile": {
+      "enum": [
+        "bounded",
+        "complete"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "target",
+    "materials"
+  ],
+  "type": "object"
+}

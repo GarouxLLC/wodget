@@ -1,0 +1,127 @@
+module {
+  import {
+    SelectionItem,
+    enabled_keys,
+    key_is,
+    has_key,
+    first_key,
+    next_key,
+    previous_key,
+    last_key
+  } from "./selection.ifc";
+  export type TabsOrientation = enum {
+    values: ["horizontal", "vertical"];
+  };
+  export type TabsActivation = enum {
+    values: ["manual", "automatic"];
+  };
+  fn available<K: Key>(keys: list<K>, value: option<K>) -> bool = any(keys, key => key_is::<K>(key, value));
+  export fn nearest_tab<K: Key>(keys: list<K>, previous: list<K>, selected: option<K>) -> option<K> = if has_value(find(drop_while(previous, key => !key_is::<K>(key, selected)), key => has_key::<K>(keys, key))) then find(drop_while(previous, key => !key_is::<K>(key, selected)), key => has_key::<K>(keys, key)) else if has_value(find(reverse(take_while(previous, key => !key_is::<K>(key, selected))), key => has_key::<K>(keys, key))) then find(reverse(take_while(previous, key => !key_is::<K>(key, selected))), key => has_key::<K>(keys, key)) else first_key::<K>(keys);
+  fn active_key<K: Key>(keys: list<K>, active: option<K>, selected: option<K>) -> option<K> = if available::<K>(keys, active) then active else if available::<K>(keys, selected) then selected else first_key::<K>(keys);
+  fn handles(key: KeyEvent, orientation: TabsOrientation) -> bool = !key.composing && !key.alt && !key.ctrl && !key.meta && (key.key == "Home" || key.key == "End" || (compare(orientation, TabsOrientation::literal("horizontal")) == 0 && (key.key == "ArrowLeft" || key.key == "ArrowRight")) || (compare(orientation, TabsOrientation::literal("vertical")) == 0 && (key.key == "ArrowUp" || key.key == "ArrowDown")));
+  fn backwards(key: text, orientation: TabsOrientation, rtl: bool) -> bool = if compare(orientation, TabsOrientation::literal("vertical")) == 0 then key == "ArrowUp" else if rtl then key == "ArrowRight" else key == "ArrowLeft";
+  export component Tabs<K: Key> {
+    prop items: list<SelectionItem<K>>;
+    prop selected: option<K>;
+    prop label: text;
+    prop disabled: bool = false;
+    prop orientation: TabsOrientation = TabsOrientation::literal("horizontal");
+    prop activation: TabsActivation = TabsActivation::literal("manual");
+    prop rtl: bool = false;
+    prop keep_mounted: bool = false;
+    refs tabs: element_ref<focusable> keyed K;
+    refs panels: element_ref<element> keyed K;
+    state active: option<K> = null;
+    state previous: list<K> = [];
+    event changed: option<K>;
+    event focus_requested: element_ref<focusable>;
+    slot tab(value: SelectionItem<K>, selected: bool, active: bool);
+    slot panel(value: SelectionItem<K>, active: bool);
+    action reconcile(values: list<SelectionItem<K>>, selection: option<K>) {
+      set active = active_key::<K>(enabled_keys::<K>(values), active, selection);
+      if (has_value(selection) && !available::<K>(enabled_keys::<K>(values), selection)) {
+        emit changed(nearest_tab::<K>(enabled_keys::<K>(values), previous, selection));
+      }
+      set previous = map(values, item => item.key);
+    }
+    action pick(key: K) {
+      if ( !disabled && has_key::<K>(enabled_keys::<K>(items), key)) {
+        set active = key;
+        emit changed(key);
+      }
+    }
+    action focused(key: K, within: bool) {
+      if (within && !disabled && has_key::<K>(enabled_keys::<K>(items), key)) {
+        set active = key;
+      }
+    }
+    action keyboard(key: KeyEvent) {
+      if ( !disabled && handles(key, orientation)) {
+        set active = active_key::<K>(enabled_keys::<K>(items), active, selected);
+        set active = if key.key == "Home" then first_key::<K>(enabled_keys::<K>(items)) else if key.key == "End" then last_key::<K>(enabled_keys::<K>(items)) else if backwards(key.key, orientation, rtl) then previous_key::<K>(enabled_keys::<K>(items), active, true) else next_key::<K>(enabled_keys::<K>(items), active, true);
+        match (active) {
+          Some(target) => {
+            if (compare(activation, TabsActivation::literal("automatic")) == 0) {
+              emit changed(target);
+            }
+            emit focus_requested(tabs[target]);
+          }
+          None => {}
+        }
+      }
+    }
+    view {
+      <section
+        class="ui-tabs"
+        on:observe={reconcile(items, selected)}
+        focus-fallback={find(map(filter(items, item => key_is::<K>(item.key, active_key::<K>(enabled_keys::<K>(items), active, selected)) && !item.disabled), item => tabs[item.key]), reference => true)}
+      >
+        <div
+          class={"ui-tabs-list ui-tabs-" + text(orientation)}
+          role="tablist"
+          aria-label={label}
+          aria-orientation={orientation}
+          on:keydown={keyboard(event)}
+          event:keydown={prevent: !disabled && handles(event, orientation), stop: false}
+        >
+          {#each items as item key item.key}
+            <button
+              class={"ui-tabs-tab" + (if key_is::<K>(item.key, selected) then " ui-tabs-selected" else "") + (if disabled || item.disabled then " ui-tabs-disabled" else "")}
+              ref={tabs[item.key]}
+              role="tab"
+              aria-selected={key_is::<K>(item.key, selected)}
+              aria-controls={panels[item.key]}
+              disabled={disabled || item.disabled}
+              tabindex={if !disabled && !item.disabled && key_is::<K>(item.key, active_key::<K>(enabled_keys::<K>(items), active, selected)) then 0 else -1}
+              on:click={pick(item.key)}
+              on:focuswithin={focused(item.key, event.within)}
+            >
+              <slot
+                name="tab"
+                value={item}
+                selected={key_is::<K>(item.key, selected)}
+                active={key_is::<K>(item.key, active_key::<K>(enabled_keys::<K>(items), active, selected))}
+              >{item.label}</slot>
+            </button>
+          {/each}
+        </div>
+        {#each items as item key item.key}
+          {#if keep_mounted || key_is::<K>(item.key, selected)}
+            <section
+              class="ui-tabs-panel"
+              ref={panels[item.key]}
+              role="tabpanel"
+              aria-labelledby={[tabs[item.key]]}
+              hidden={!key_is::<K>(item.key, selected)}
+              inert={!key_is::<K>(item.key, selected)}
+            >
+              <slot name="panel" value={item} active={key_is::<K>(item.key, selected)}>
+                <p>{item.label}</p>
+              </slot>
+            </section>
+          {/if}
+        {/each}
+      </section>
+    }
+  }
+}

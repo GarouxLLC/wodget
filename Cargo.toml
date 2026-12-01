@@ -1,0 +1,43 @@
+[package]
+name = "wodget"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+repository = "https://github.com/GarouxLLC/wodget"
+homepage = "https://wodget.dev"
+description = "Rust compiler for the Wodget language"
+
+[features]
+# Development evidence export only. The verified checker is unconditional.
+release-evidence = []
+
+[dependencies]
+num-bigint = "=0.4.8"
+flow-kernel-checked = { path = "crates/flow-kernel-checked" }
+fetch-boundary-checked = { path = "crates/fetch-boundary-checked" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+sha2 = "=0.10.9"
+toml = "=0.8.23"
+jiff = { version = "=0.2.38", default-features = false, features = ["std"] }
+jiff-tzdb = "=0.1.9"
+oxc_allocator = "=0.75.0"
+oxc_ast = "=0.75.0"
+oxc_ast_visit = "=0.75.0"
+oxc_parser = "=0.75.0"
+oxc_span = "=0.75.0"
+oxc_semantic = "=0.75.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Keep local exploration unoptimized without generating large Windows PDBs.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

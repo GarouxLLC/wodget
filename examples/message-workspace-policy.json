@@ -1,0 +1,35 @@
+{
+  "scalars": {
+    "M$libraries/ui/comment-composer.ifc::Invalid": {
+      "kind": "enum",
+      "values": [
+        "true",
+        "false"
+      ]
+    }
+  },
+  "unions": {},
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "main": {
+      "reads": [],
+      "uses": []
+    }
+  },
+  "operations": {},
+  "records": {
+    "M$libraries/ui/document-outline.ifc::OutlineItem": {
+      "level": "number",
+      "node": "text",
+      "text": "text"
+    },
+    "M$libraries/ui/selection-toolbar.ifc::SelectionAction": {
+      "disabled": "bool",
+      "key": "text",
+      "label": "text"
+    }
+  },
+  "providers": {}
+}

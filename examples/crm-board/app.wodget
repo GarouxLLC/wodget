@@ -1,0 +1,89 @@
+app "CRM · Pipeline" {
+ layout workspace;
+ type SmallText=text {max_utf8_bytes:8000;max_utf16_units:2000;};type Id=uuid;type Int=integer {bits:32;signed:true;};type Money=decimal {precision:18;scale:2;};type Day=date;type Moment=instant;type NoteBody=text {max_utf8_bytes:400000;max_utf16_units:100000;};type Stage=enum {values:["new","screening","meeting","proposal","customer","lost"];};type Status=enum {values:["todo","in_progress","done"];};
+record Card{id:Id;name:SmallText;amount:option<Money>;close_date:option<Day>;stage:Stage;company_id:option<Id>;point_of_contact_id:option<Id>;owner_id:option<Id>;created_by:text;created_at:Moment;}
+record Company{id:Id;name:SmallText;domain_name:option<SmallText>;employees:option<Int>;address:option<SmallText>;linkedin_url:option<SmallText>;annual_recurring_revenue:option<Money>;ideal_customer_profile:bool;account_owner_id:option<Id>;created_by:text;created_at:Moment;}
+ record Key{id:text;} record StageEdit{stage:Stage;} record Move{id:Id;changes:patch<StageEdit>;}
+ record Receipt{id:Id;} union Result{Saved(Receipt);Missing;Denied;Invalid;Conflict;}
+ record Query{stage:text;name:option<SmallText>;cursor:option<text>;page_size:number;sort:text;}
+ record Page{items:list<Card>;next_cursor:option<text>;has_more:bool;}
+ record Pending{card:Card;to:Stage;status:text;}
+ capability page query(Query)->Page;capability move mutation(Move)->Result;capability label query(Key)->Company;
+ querydef Pages(input:Query)->Page{requires fetch:query(Query)->Page;request fetch(input);}
+ querydef Labels(input:Key)->Company{requires fetch:query(Key)->Company;request fetch(input);}
+ fn empty_page()->Page=Page{items:[],next_cursor:null,has_more:false};
+ fn placed(card:Card,to:Stage)->Card=Card{id:card.id,name:card.name,stage:to,company_id:card.company_id,amount:card.amount,close_date:card.close_date,point_of_contact_id:card.point_of_contact_id,owner_id:card.owner_id,created_by:card.created_by,created_at:card.created_at};
+ fn status(log:list<Pending>,id:Id)->text=value_or(find(map(log,item=>ReceiptStatus{id:item.card.id,status:item.status}),item=>text(item.id)==text(id)),ReceiptStatus{id:id,status:""}).status;
+ record ReceiptStatus{id:Id;status:text;}
+ fn mark(log:list<Pending>,id:Id,value:text)->list<Pending>=map(log,item=>if text(item.card.id)==text(id) then Pending{card:item.card,to:item.to,status:value} else item);
+ fn sorted(rows:list<Card>)->list<Card>=sort_by(sort_by(rows,row=>text(row.id)),row=>row.name);
+ component Status{prop pending:bool;prop error:option<text>;prop complete:bool;view{<p class="muted" role="status">{if pending then "Loading…" else if has_value(error) then "Read failed; refresh to retry." else if complete then "All matching cards loaded" else "Partial · more cards available"}</p>}}
+ style {
+  body{margin:0;background:#f7f7f7;color:#333;font-family:Inter,system-ui,sans-serif;font-size:14px;}
+  .workspace{padding:24px;max-width:1600px;margin:auto;}h1{font-size:26px;margin:8px 0;}h2{font-size:18px;}h3{font-size:14px;text-transform:capitalize;}
+  .toolbar{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:20px 0;}.muted{color:#777;font-size:12px;}.notice{color:#805b15;}
+  input,button{border:1px solid #ddd;border-radius:6px;padding:9px;background:white;color:inherit;}button{cursor:pointer;}button:disabled{opacity:0.45;cursor:default;}
+  .board{display:grid;grid-template-columns:repeat(6,minmax(220px,1fr));gap:16px;overflow:auto;align-items:start;}
+  .column{background:#f1f1f1;border-radius:8px;padding:12px;min-height:200px;}.column-cards{min-height:50px;}
+  .card{background:white;border:1px solid #e5e5e5;border-radius:8px;padding:14px;margin:10px 0;box-shadow:0 1px 2px #00000008;}.card-title{font-weight:600;}.handle{font-size:12px;padding:4px 7px;}.amount{font-weight:600;}.editor{background:white;border:1px solid #eee;border-radius:8px;padding:20px;margin:24px;}
+  @media (max-width:700px){.workspace{padding:12px;}.board{grid-template-columns:repeat(6,240px);}}
+  @media (prefers-color-scheme:dark){body{background:#171717;color:#eee;}.column{background:#222;}.card,.editor,input,button{background:#292929;border-color:#444;}.muted{color:#aaa;}}
+ }
+ actor board {
+  uses page,move,label;
+  state search:SmallText="";state log:list<Pending>=[];state epoch:number=0;state message:text="";
+  state stages:list<text>=["new","screening","meeting","proposal","customer","lost"];
+  resource family columns:Page=use Pages(map(stages,stage=>Query{stage:stage,name:if text(search)=="" then null else search,cursor:null,page_size:2,sort:"name_asc"})){
+   bind fetch=page;family{key:stage;max_instances:6;}
+   cursor{input:cursor;items:items;key:id;next:next_cursor;more:has_more;max_pages:10;max_items:200;max_bytes:131072;}
+  } watch epoch;
+  derive accepted:list<Card>=distinct_by(flatten(map(columns.entries,entry=>value_or(entry.data,empty_page()).items)),row=>row.id);
+  derive ready:bool=length(columns.entries)==6 && all(columns.entries,entry=>entry.status=="ready");
+  derive busy:bool=relocate.pending || any(columns.entries,entry=>entry.pending);
+  derive active:list<Pending>=filter(log,item=>item.status!="saved" || !ready);
+  derive projected:list<Card>=sorted(flatten([filter(accepted,row=>!any(active,item=>text(item.card.id)==text(row.id))),map(active,item=>placed(value_or(find(accepted,row=>text(row.id)==text(item.card.id)),item.card),item.to))]));
+  derive company_keys:list<Id>=map(filter(distinct_by(projected,row=>if has_value(row.company_id) then text(value_or(row.company_id,row.id)) else ""),row=>has_value(row.company_id)),row=>value_or(row.company_id,Id::literal("00000000-0000-4000-8000-000000000001")));
+  resource family companies:Company=use Labels(map(take(company_keys,32),id=>Key{id:text(id)})){bind fetch=label;family{key:id;max_instances:32;}};
+  interaction movement{source Card;target text;placement container;accept(card,to)=ready && !busy && length(active)<2 && !any(active,item=>text(item.card.id)==text(card.id)) && text(card.stage)!=to && any(stages,s=>s==to);drop relocate;}
+  action filter_by(value:text){if(!busy && length(active)==0){set search=value_or(SmallText(value),search);set log=[];}}
+  action more(stage:text){if(!busy && length(active)==0){append columns(stage);}}
+  action refresh_all(){if(!busy){set log=active;set epoch=epoch+1;refresh companies;}}
+  action relocate(card:Card,to:text) concurrency drop lifetime actor {
+   if(ready && length(active)<2 && !any(active,item=>text(item.card.id)==text(card.id)) && text(card.stage)!=to && any(stages,s=>s==to) && any(accepted,row=>text(row.id)==text(card.id) && text(row.stage)==text(card.stage))){
+    set log=append(active,Pending{card:card,to:value_or(Stage(to),card.stage),status:"pending"});set message="Saving stage…";
+    await settled result=move(Move{id:card.id,changes:changes(StageEdit{stage:card.stage},StageEdit{stage:value_or(Stage(to),card.stage)})});
+    match(result){
+     Returned(receipt)=>{match(receipt){
+      Saved(saved)=>{if(text(saved.id)==text(card.id)){update log using current=>mark(current,card.id,"saved");set message="Stage saved. Refreshing lists; another user's update may supersede it.";}else{update log using current=>mark(current,card.id,"unknown");set message="Invalid acknowledgement; outcome unknown. This card remains locked.";}}
+      Missing=>{update log using current=>filter(current,item=>text(item.card.id)!=text(card.id));set message="Record unavailable; move refused.";}
+      Denied=>{update log using current=>filter(current,item=>text(item.card.id)!=text(card.id));set message="Move denied.";}
+      Invalid=>{update log using current=>filter(current,item=>text(item.card.id)!=text(card.id));set message="Invalid stage; move refused.";}
+      Conflict=>{update log using current=>filter(current,item=>text(item.card.id)!=text(card.id));set message="Update refused; refreshing current data.";}
+     }}
+     Failed(problem)=>{update log using current=>filter(current,item=>text(item.card.id)!=text(card.id));set message="Move was not dispatched.";}
+     Unknown(receipt)=>{update log using current=>mark(current,card.id,"unknown");set message="Outcome unknown. Card locked; a refresh cannot prove whether this request applied. No automatic retry.";}
+     Cancelled=>{update log using current=>filter(current,item=>text(item.card.id)!=text(card.id));set message="Move cancelled before dispatch.";}
+    }
+    set epoch=epoch+1;
+   }
+  }
+  view{<main class="workspace"><p class="muted">CRM / Opportunities · local synthetic data</p><h1>Pipeline</h1>
+   <div class="toolbar"><input class="search" aria-label="Filter opportunities by name prefix" value={text(search)} disabled={busy || length(active)>0} on:input={filter_by(event.value)}><button class="refresh" disabled={busy} on:click={refresh_all()}>Refresh</button></div>
+   <p class="notice" role="status">{message}</p><p class="muted">Drop onto a column to change stage. Cards are sorted by name, then ID; positions cannot be rearranged. Concurrent updates may overwrite one another.</p>
+   <p class="muted">Columns load independently and may reflect different moments. Counts show loaded cards, not complete pipeline totals.</p>
+   {#if length(company_keys)>32}<p class="label-limit" role="status">Company label lookup is limited to 32 distinct companies. Other cards retain their company IDs.</p>{/if}
+   <div class="board" drag:surface={movement} drag:disabled={busy || !ready}>
+   {#each columns.entries as entry key entry.key}<section class="column" drag:target={movement} drag:key={entry.key} drag:value={entry.key} drag:label={entry.key+" column"} aria-label={entry.key+" column"}>
+    <h3>{entry.key}</h3><p class="muted">{text(length(filter(projected,row=>text(row.stage)==entry.key)))} loaded</p>
+    <div class="column-cards">{#each filter(projected,row=>text(row.stage)==entry.key) as card key card.id}<article class="card" drag:preview="clone" drag:animate="layout">
+     <button class="handle" drag:source={movement} drag:key={text(card.id)} drag:value={card} drag:label={text(card.name)} disabled={busy || !ready || status(active,card.id)!=""} aria-label={"Move "+text(card.name)}>⠿ Move</button>
+     <p class="card-title">{card.name}</p><p class="amount">{if has_value(card.amount) then text(value_or(card.amount,Money::literal("0.00"))) else "Amount not set"}</p>
+     {#each filter(companies.entries,company=>company.key==text(value_or(card.company_id,Id::literal("00000000-0000-4000-8000-000000000001")))) as company key company.key}{#if has_value(company.data)}<p class="muted company-label">{value_or(company.data,Company{id:card.id,name:SmallText::literal(""),domain_name:null,employees:null,address:null,linkedin_url:null,annual_recurring_revenue:null,ideal_customer_profile:false,account_owner_id:null,created_by:"",created_at:card.created_at}).name}</p>{/if}{/each}
+     {#if !has_value(card.company_id) || !any(companies.entries,company=>company.key==text(value_or(card.company_id,card.id)) && has_value(company.data))}<p class="muted company-fallback">{if has_value(card.company_id) then "Company ID: "+text(value_or(card.company_id,card.id)) else "No company"}</p>{/if}
+     <p class="intent" role="status">{status(active,card.id)}</p>
+    </article>{/each}</div>
+    <Status pending={entry.pending} error={entry.error} complete={entry.complete}></Status><button class="more" disabled={busy || length(active)>0 || entry.pending || entry.complete || entry.capped} on:click={more(entry.key)}>Load more</button>{#if entry.capped}<p>Display limit reached. Narrow the filter.</p>{/if}
+   </section>{/each}</div>
+  </main>}
+ }
+}

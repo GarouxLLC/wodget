@@ -1,0 +1,17 @@
+// Compiles with no flow contract. Checked with
+// --flow-contract=examples/invalid-private-flow.contract.json it is rejected:
+// what is typed into the draft reaches the argument of post_message.
+app "Rejected by its flow contract" {
+  layout shell;
+  data board { message: text = "Synthetic board value"; }
+  capability post_message writes board.message;
+  actor notebook_editor {
+    uses post_message;
+    state draft: text = "Synthetic draft value";
+    action blocked_share { invoke post_message(draft); }
+    view {
+      <textarea input="draft" bind:value={draft}></textarea>
+      <button type="button" on:click={blocked_share}>Share</button>
+    }
+  }
+}

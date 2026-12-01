@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "source",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "https://example.invalid/note",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

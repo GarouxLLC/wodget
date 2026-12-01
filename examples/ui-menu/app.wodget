@@ -1,0 +1,197 @@
+app "Headless menu buttons" {
+  import {
+    MenuButton,
+    MenuItem
+  } from "../../libraries/ui/menu-button.ifc";
+  import {
+    FocusInput,
+    FocusReply
+  } from "../../libraries/ui/focus.ifc";
+  layout workspace;
+  capability focus_input mutation(FocusInput) -> FocusReply;
+  style {
+    body {
+      font-family: system-ui,sans-serif;
+      line-height: 1.5;
+    }
+    .workspace {
+      max-width: 900px;
+      margin: auto;
+      padding: 24px;
+    }
+    .paper {
+      padding: 20px;
+      background: #fff8ee;
+      border: 2px solid #65543e;
+    }
+    .compact {
+      padding: 12px;
+      background: #edf4ff;
+      border: 1px solid #244c80;
+    }
+    .paper .ui-menu-trigger {
+      padding: 12px;
+      border: 2px solid #65543e;
+    }
+    .compact .ui-menu-trigger {
+      padding: 6px;
+      border: 1px solid #244c80;
+    }
+    .paper .ui-menu-panel:not([hidden]) {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .compact .ui-menu-panel:not([hidden]) {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .ui-menu-active {
+      font-weight: 700;
+    }
+    .ui-menu-disabled {
+      opacity: 0.5;
+    }
+    .ui-menu-item:focus-visible,.ui-menu-trigger:focus-visible {
+      outline: 3px solid currentColor;
+      outline-offset: 2px;
+    }
+  }
+  actor main {
+    uses focus_input;
+    state items: list<MenuItem<text>> = [ {
+      key: "a",
+      label: "Archive",
+      disabled: false,
+      checked: null
+    }, {
+      key: "b",
+      label: "Disabled",
+      disabled: true,
+      checked: null
+    }, {
+      key: "c",
+      label: "Compact",
+      disabled: false,
+      checked: false
+    }, {
+      key: "d",
+      label: "Details",
+      disabled: false,
+      checked: null
+    }];
+    state open: bool = false;
+    state other: bool = false;
+    state plain: bool = false;
+    state disabled: bool = false;
+    state mounted: bool = true;
+    state accept: bool = true;
+    state result: text = "";
+    action opened(value: bool) {
+      if (accept) {
+        set open = value;
+      }
+    }
+    action opened_other(value: bool) {
+      set other = value;
+    }
+    action opened_plain(value: bool) {
+      set plain = value;
+    }
+    action choose(key: text) {
+      set result = key;
+      set items = map(items, item => MenuItem<text> {
+        key: item.key,
+        label: item.label,
+        disabled: item.disabled,
+        checked: if item.key == key && has_value(item.checked) then !value_or(item.checked, false) else item.checked
+      });
+    }
+    action focus(target: element_ref<focusable>) concurrency latest lifetime actor {
+      let reply = await focus_input(FocusInput {
+        target: target,
+        prevent_scroll: true
+      });
+    }
+    action disable() {
+      set disabled = !disabled;
+    }
+    action mount() {
+      set mounted = !mounted;
+    }
+    action remove() {
+      set items = filter(items, item => item.key != "c");
+    }
+    action reorder() {
+      set items = reverse(items);
+    }
+    action duplicate() {
+      set items = append(items, MenuItem<text> {
+        key: "a",
+        label: "Duplicate",
+        disabled: false,
+        checked: null
+      });
+    }
+    action refuse() {
+      set accept = !accept;
+    }
+    action close() {
+      set open = false;
+    }
+    view {
+      <h1>Reusable menu buttons</h1>
+      <section class="unstyled">
+        <MenuButton
+          types={text}
+          items={items}
+          open={plain}
+          label="Unstyled actions"
+          on:changed={opened_plain(event)}
+          on:chosen={choose(event)}
+          on:focus_requested={focus(event)}
+        ></MenuButton>
+      </section>
+      {#if mounted}
+        <section class="paper">
+          <MenuButton
+            types={text}
+            items={items}
+            open={open}
+            label="Document actions"
+            disabled={disabled}
+            on:changed={opened(event)}
+            on:chosen={choose(event)}
+            on:focus_requested={focus(event)}
+          >
+            <fill name="item" let:value="item" let:active="active">
+              <span>{item.label}</span>
+              <small> synthetic</small>
+            </fill>
+          </MenuButton>
+        </section>
+      {/if}
+      <button class="after">After menu</button>
+      <section class="compact">
+        <MenuButton
+          types={text}
+          items={items}
+          open={other}
+          label="Other actions"
+          on:changed={opened_other(event)}
+          on:chosen={choose(event)}
+          on:focus_requested={focus(event)}
+        ></MenuButton>
+      </section>
+      <p class="result">{result}</p>
+      <button class="disable" on:click={disable()}>Disable</button>
+      <button class="mount" on:click={mount()}>Mount</button>
+      <button class="remove" on:click={remove()}>Remove Compact</button>
+      <button class="reverse" on:click={reorder()}>Reverse</button>
+      <button class="duplicate" on:click={duplicate()}>Duplicate</button>
+      <button class="refuse" on:click={refuse()}>Refuse echoes</button>
+      <button class="close" on:click={close()}>Close externally</button>
+    }
+  }
+}

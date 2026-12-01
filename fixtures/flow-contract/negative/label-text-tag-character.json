@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "read_customer",
+        "field_path": [
+          "notes"
+        ]
+      },
+      "label": "notes\udb40\udc41"
+    }
+  ],
+  "edges": []
+}

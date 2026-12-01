@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "read_customer",
+        "port": "progress",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

@@ -1,0 +1,215 @@
+{
+  "capabilities": [
+    {
+      "effect_ports": [
+        {
+          "direction": "ingress",
+          "family": "completion",
+          "id": "pn.completion",
+          "selectable": false
+        },
+        {
+          "direction": "ingress",
+          "family": "identity",
+          "id": "pn.identity",
+          "selectable": false
+        }
+      ],
+      "kind": "mutation",
+      "name": "archive_note",
+      "ports": [
+        {
+          "port": "cleanup",
+          "role": "not_selectable"
+        },
+        {
+          "port": "error",
+          "role": "source"
+        },
+        {
+          "port": "request",
+          "role": "sink",
+          "schema": "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a"
+        },
+        {
+          "port": "result",
+          "role": "source",
+          "schema": "1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b"
+        }
+      ]
+    },
+    {
+      "effect_ports": [],
+      "kind": "mutation",
+      "name": "open_help",
+      "ports": [
+        {
+          "port": "cleanup",
+          "role": "not_selectable"
+        },
+        {
+          "port": "error",
+          "role": "source"
+        },
+        {
+          "port": "request",
+          "role": "sink",
+          "schema": "1515151515151515151515151515151515151515151515151515151515151515"
+        },
+        {
+          "port": "result",
+          "role": "source",
+          "schema": "1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c"
+        }
+      ]
+    },
+    {
+      "effect_ports": [
+        {
+          "direction": "egress",
+          "family": "transport",
+          "id": "crm.request",
+          "selectable": false
+        },
+        {
+          "direction": "ingress",
+          "family": "transport",
+          "id": "crm.response",
+          "selectable": false
+        },
+        {
+          "direction": "ingress",
+          "family": "completion",
+          "id": "pn.completion",
+          "selectable": false
+        },
+        {
+          "direction": "ingress",
+          "family": "identity",
+          "id": "pn.identity",
+          "selectable": false
+        }
+      ],
+      "kind": "query",
+      "name": "read_customer",
+      "ports": [
+        {
+          "port": "cleanup",
+          "role": "not_selectable"
+        },
+        {
+          "port": "error",
+          "role": "source"
+        },
+        {
+          "port": "request",
+          "role": "sink",
+          "schema": "1111111111111111111111111111111111111111111111111111111111111111"
+        },
+        {
+          "port": "result",
+          "role": "source",
+          "schema": "1212121212121212121212121212121212121212121212121212121212121212"
+        }
+      ]
+    },
+    {
+      "effect_ports": [],
+      "kind": "store_write",
+      "name": "save_draft",
+      "ports": [
+        {
+          "port": "request",
+          "role": "sink",
+          "schema": "1616161616161616161616161616161616161616161616161616161616161616"
+        }
+      ]
+    },
+    {
+      "effect_ports": [
+        {
+          "direction": "ingress",
+          "family": "completion",
+          "id": "pn.completion",
+          "selectable": false
+        },
+        {
+          "direction": "ingress",
+          "family": "identity",
+          "id": "pn.identity",
+          "selectable": false
+        }
+      ],
+      "kind": "mutation",
+      "name": "summarize",
+      "ports": [
+        {
+          "port": "cleanup",
+          "role": "not_selectable"
+        },
+        {
+          "port": "error",
+          "role": "source"
+        },
+        {
+          "port": "request",
+          "role": "sink",
+          "schema": "1313131313131313131313131313131313131313131313131313131313131313"
+        },
+        {
+          "port": "result",
+          "role": "source",
+          "schema": "1414141414141414141414141414141414141414141414141414141414141414"
+        }
+      ]
+    }
+  ],
+  "host_effects": [
+    "asset_request",
+    "clipboard_write",
+    "external_open",
+    "preference_store",
+    "route_publish"
+  ],
+  "input_sites": [
+    {
+      "actors": [
+        "Editor"
+      ],
+      "id": "actor:Editor/customer_picker",
+      "owner": "actor:Editor"
+    },
+    {
+      "actors": [
+        "Editor"
+      ],
+      "id": "component:NoteField/note_body",
+      "owner": "component:NoteField"
+    }
+  ],
+  "outside_contract": [
+    {
+      "effect": "navigation_guard",
+      "independent_check": "browser-owned prompt without application text: argument schema, actor grant"
+    },
+    {
+      "effect": "print_page",
+      "independent_check": "rendered document only: user activation, empty argument schema, shared-document profile denial"
+    },
+    {
+      "effect": "session_end",
+      "independent_check": "no application value leaves: empty argument schema, actor grant"
+    }
+  ],
+  "schema_version": 1,
+  "unnamed_input_sites": [
+    {
+      "owner": "actor:Editor",
+      "position": {
+        "column": 5,
+        "line": 42,
+        "module": "notes"
+      }
+    }
+  ]
+}

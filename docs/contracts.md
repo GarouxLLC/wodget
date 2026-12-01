@@ -1,0 +1,67 @@
+# Wodget Boundary Contracts
+
+This document records the standalone C1 compiler and runtime boundaries for
+Wodget `0.1.0`. Outside the scoped Verus models in
+`crates/flow-kernel-checked/` and `crates/fetch-boundary-checked/`
+(`FG-01..04`, `FM-01..03`, and conditional `FM-JS` under unproved premises
+`F-A1..F-A6`), repository contracts are C1 test evidence only and carry no
+whole-compiler proof or noninterference claim.
+
+## Core compiler and policy boundary
+
+- **Deterministic admission:** Parsing, module linking, type checking, policy
+  admission, asset validation, and flow-contract analysis are pure Rust passes
+  with bounded budgets and no network or browser IO.
+- **Explicit capability authority:** Every actor declares the capabilities it
+  uses and the shared stores it reads; policy files separately approve actor
+  grants, operation bindings, and host adapters. Unknown host adapters,
+  unapproved capabilities, and undeclared reads fail closed before emission.
+- **Flow contracts (`flow.contract.json`):** Optional rules prohibit selected
+  sources (user input sites or capability results) from reaching selected sinks
+  (capability arguments or compiler-owned host effects). No flow check runs
+  unless a flow contract is supplied. `flow-contract.evidence.json` records
+  contract identity and `not_requested` or `checked` status.
+- **Pinned third-party runtime:** Emitted web bundles include the pinned SES
+  `2.3.0` runtime (`vendor/ses-2.3.0.umd.min.js`) and its upstream license
+  notices unchanged.
+
+## Provider-neutral targets (`pn2`)
+
+Provider-neutral emission (`providers-compile --experimental`) separates
+application compilation from host-supplied or bundled provider implementations:
+
+- **`embed`:** Emits a generic ES module (`app.mjs`), stylesheet, requirements,
+  and pinned SES runtime for hosts that supply runtime or bundled providers
+  through `mount(root, environment)`.
+- **`shared_document`:** Applies shared-document admission before emission
+  (including denying `print_page` because a mounted root does not own the
+  surrounding document) while preserving the generic `pn2` module ABI.
+- **`embed_static`:** Applies shared-document admission and rejects confined
+  adapters before material acquisition, emitting static checked actors without
+  dynamic evaluation.
+
+### IFC-PN-EXEC: neutral static shared-document profile
+
+The provider ABI is `pn2` and the static execution profile is
+`pn2.embed.static.v1`. `pn2` requires the `custody` member on provider
+configurations (whose only accepted value is `"browser"`). `pn1` documents are
+rejected with a version error.
+
+The `embed_static` build target admits checked neutral actors with runtime or
+bundled `trusted_host` providers and rejects `confined_adapter` bindings before
+material IO. Emission produces static actor and bundled factory code with no
+dynamic actor/provider evaluator; trusted host code is not confined. An
+`execution.profile.json` artifact identifies `pn2.embed.static.v1`, which hosts
+must authenticate alongside the complete bundle before mounting.
+
+## Host and server duties
+
+- Emitted bundles contain trusted compiler output and C1 test scope, not an
+  arbitrary-JavaScript sandbox.
+- External services and backends retain server-side authorization,
+  authentication, session issuance, and input validation.
+- See [provider-neutral building](provider-neutral-building.md),
+  [actor/capability boundary inventory](actor-capability-boundary-inventory.md),
+  [flow-contract analysis](flow-contract-analysis.md), and
+  [the release ledger](releases/README.md) for detailed limits and verification
+  scope.

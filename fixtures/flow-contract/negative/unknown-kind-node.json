@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "sanitizer",
+      "endpoint": {
+        "kind": "user_input",
+        "input": "actor:Editor/note",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

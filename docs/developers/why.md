@@ -1,0 +1,150 @@
+# Why Wodget
+
+AI agents write interface code faster than anyone can review it. In most UI
+frameworks, that code holds whatever authority the framework gives it: a
+component can call any API it can reach, read any state it is handed, and send
+what it holds wherever the browser allows. A layout change can carry a new
+network request, and nothing marks it.
+
+Wodget is a typed UI language that agents can write in while the security impact
+of their code stays bounded. It does this in three ways.
+
+## Capabilities bound the blast radius
+
+In Wodget source, every security-sensitive effect is a capability: a network
+request, a write to shared data, a navigation, a host service such as moving
+focus or opening an external page. Reading shared data is a grant too. An actor
+declares what it uses, and only a policy grants it. The policy is a separate
+document that the environment's owner approves; source cannot grant itself
+anything. Views and reusable components hold no capabilities at all.
+
+So an agent can restructure layouts, extract components, add derived values and
+rewrite handlers freely, and whatever it writes can use only the authority the
+policy already grants. The compiler rejects anything more. Asking for a new
+capability is a policy change, which is small and is someone's decision.
+
+## Flow contracts control where data goes
+
+A grant says what an actor may do, not which data it may send there. A flow
+contract, also the owner's, adds rules of the form "nothing that depends on
+this input may reach that sink". The compiler follows values and decisions: it
+rejects a change that puts the data in a sink's argument, and also one that
+only decides from the data whether to call the sink. The example below shows
+both.
+
+## Built to be verified, with proofs already in place
+
+The checks are closed rules over a typed program, small enough to verify
+formally. Two parts already have machine-checked proofs in the Verus verifier:
+
+- **The flow-contract graph checker.** When it finds no forbidden flow in a
+  program's dependency graph, none exists in that graph, and a violation it
+  reports is a real path in it. The compiler runs this same verified code on
+  every check.
+- **A model of network access.** In the model, an actor never gains ambient
+  fetch authority, and every fetch it dispatches traces back to an authorized
+  capability invocation.
+
+This verification is preliminary. How the compiler builds the dependency graph
+from source, the JavaScript it emits and the browser runtime are tested rather
+than proved, and the model's result for the runtime rests on documented
+premises. The [verification ledger](../../verification/README.md) records each
+proved obligation and what comes next. [Authority and information
+flow](security.md) describes what each check covers.
+
+## The same form in two languages
+
+An intake form takes an applicant's SSN. It may file the SSN with a system of
+record, and it posts a status to a screen in a public lobby.
+
+In a component framework, the form is code that does both:
+
+```js
+function Intake() {
+  const [ssn, setSsn] = useState("");
+  const [status, setStatus] = useState("A new case was received.");
+  const file = () => fetch("/records/ssn", { method: "POST", body: ssn });
+  const announce = () => fetch("/lobby/status", { method: "POST", body: status });
+  // ...inputs and buttons that call file() and announce()
+}
+```
+
+Nothing here says the form may reach the lobby screen, or that the SSN must
+never appear there. Change `body: status` to `body: "Case received for " + ssn`
+and the edit looks like any other. A reviewer, or a test that happens to look,
+has to catch it.
+
+In Wodget the same actor requests two capabilities by name:
+
+```ifc example=benefits-intake
+actor intake {
+  uses store_ssn,
+  post_status;
+  state ssn: text = "";
+  state status: text = "A new case was received.";
+  action file() {
+    invoke store_ssn(ssn);
+  }
+  action announce() {
+    invoke post_status(status);
+  }
+```
+
+The policy grants them, and the program cannot use anything it does not grant:
+
+```json
+"actors": {
+  "intake": {"reads": [], "uses": ["store_ssn", "post_status"]},
+  "lobby": {"reads": ["board"], "uses": []}
+}
+```
+
+The owner's flow contract adds one rule: nothing that depends on what is typed
+at the `ssn` input may reach the argument of `post_status`.
+
+```json
+"edges": [
+  {"id": "ssn_stays_off_the_lobby_screen", "from": "ssn", "to": "lobby_status", "label": "forbid"}
+]
+```
+
+Now the edit that posts the SSN is rejected by `check --flow-contract=FILE`
+with `FLOW_CONTRACT_VIOLATION`, through a value dependency. So is a quieter edit
+that posts a fixed sentence only when the SSN starts with 9, because whether the
+sentence appears depends on the SSN: a control dependency. Without passing a
+contract to `check` (including ordinary `compile` / `compile-web` runs), both
+edits are admitted; the policy grants `post_status`, and its argument is text.
+
+## What is different
+
+| | Component frameworks | Wodget |
+| --- | --- | --- |
+| Who decides what the interface may do | Its code | A policy the environment owner approves, separate from the code |
+| Effects | Any code can call `fetch`, storage and browser APIs | Only the capabilities an actor declares and the policy grants; views perform no effects |
+| What an agent's edit can reach | Anything the code can call | Only what is already granted; more needs a policy change |
+| Where data may go | Not checked | Checked against a flow contract's rules when one is given, through values and decisions |
+| Reviewing a change | Read the code | Read the source diff; authority changes only when the policy changes |
+| Reusable components | Can do anything their code does | Hold no capabilities; they report typed events to the actor that uses them |
+| Evidence behind the checks | The framework's tests | Verus proofs for the flow-contract graph checker and a network-access model; tests for the rest |
+
+## Scope
+
+- The language is deliberately bounded: views, state, pure functions, actions
+  and declared capabilities, with no arbitrary JavaScript.
+- A flow rule is checked when a contract states it. Without a contract, the
+  compiler checks types and capabilities.
+- The next boundary, in which native input, rendering and style resources also
+  pass through granted capabilities, is specified.
+- Authentication and server-side authorization stay with the host and the
+  server. A capability grant in the browser works alongside them.
+
+## Where to go next
+
+- [Setup](setup.md) installs the toolchain, and [Hello World](hello-world.md)
+  walks through a first program and its policy.
+- [Shared data and capabilities](tutorial.md) builds a two-actor app with a
+  flow contract.
+- [Authority and information flow](security.md) describes what the compiler
+  checks.
+- The [verification ledger](../../verification/README.md) lists each proved
+  obligation.

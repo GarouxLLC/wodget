@@ -1,0 +1,18 @@
+module {
+  import { Tone, tone_name } from "./models.wodget";
+  export component Counter {
+    prop title:text;
+    prop tone:Tone;
+    event change:number;
+    state count:number=0;
+    action increment() { set count=count+1; }
+    view {
+      <section class={"ui-counter " + tone_name(tone)}>
+        <h3>{title}</h3>
+        <p class="count">{count}</p>
+        <button class="increment" on:click={increment()}>Increment</button>
+        <button class="use-count" on:click={change(count)}>Use value</button>
+      </section>
+    }
+  }
+}

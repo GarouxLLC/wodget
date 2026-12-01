@@ -1,0 +1,32 @@
+app "Reactive component defaults" {
+ layout workspace;
+ fn heading(value:text)->text = value + " panel";
+ component Panel {
+  prop title:text;
+  prop caption:text = heading(title);
+  prop compact:bool = true;
+  prop subtitle?:text;
+  prop summary:text = value_or(subtitle, "No subtitle");
+  prop note:option<text> = "Default note";
+  prop amount:number = 7;
+  view {
+   <section class={if compact then "panel compact" else "panel roomy"}>
+    <h2>{caption}</h2><p class="subtitle">{summary}</p>
+    <p class="note">{value_or(note, "No note")}</p><p class="amount">{amount}</p>
+   </section>
+  }
+ }
+ style {
+  .panel { padding:16px; border:1px solid #cbd5e1; margin:12px; }
+  .compact { max-width:320px; }
+ }
+ actor main {
+  state title:text="First";
+  action change(){set title="Second";}
+  view {
+   <button on:click={change()}>Change source title</button>
+   <Panel title={title}></Panel>
+   <Panel title={title} caption="" compact={false} subtitle="Explicit subtitle" note={null} amount={0}></Panel>
+  }
+ }
+}

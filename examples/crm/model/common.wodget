@@ -1,0 +1,39 @@
+module {
+  import {
+    Id,
+    Moment
+  } from "./primitives.wodget";
+  export record TimelineItem {
+    kind: text;
+    id: Id;
+    at: Moment;
+    title: text;
+  }
+  export record Empty {}
+  export record Key {
+    id: Id;
+  }
+  export record Receipt {
+    id: Id;
+  }
+  export union DeleteResult {
+    Deleted;
+    Missing;
+    Denied;
+    Invalid;
+    Conflict;
+  }
+  export union Result {
+    Saved(Receipt);
+    Missing;
+    Denied;
+    Invalid;
+    Conflict;
+  }
+  export union BulkItem {
+    Done(Id);
+    Refused(Id);
+    Unconfirmed(Id);
+    NotStarted(Id);
+  }
+}

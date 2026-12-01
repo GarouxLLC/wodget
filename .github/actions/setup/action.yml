@@ -1,0 +1,50 @@
+name: Pinned Rust and optional verification tools
+description: Prepare isolated hosted runners; ordinary builds do not need Verus.
+inputs:
+  browser:
+    description: Require the runner's installed Chromium
+    default: 'false'
+  formal:
+    description: Download and integrity-check the pinned Verus distribution
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'harnesses/release-hardening/Cargo.toml')
+        foreach ($manifest in $manifests) {
+          cargo fetch --locked --manifest-path $manifest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        }
+    - if: inputs.browser == 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $browserPath = if ($IsWindows) { 'C:\Program Files\Google\Chrome\Application\chrome.exe' } else { '/usr/bin/google-chrome' }
+        if (!(Test-Path -LiteralPath $browserPath -PathType Leaf)) { throw 'Required Chromium missing from hosted image' }
+        "BROWSER_BIN=$browserPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+    - if: inputs.formal == 'true'
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $pin = Get-Content verification/flow-kernel/toolchain.json -Raw | ConvertFrom-Json
+        $platformPin = if ($IsWindows) { $pin.platforms.windows_x86_64 } else { $pin.platforms.linux_x86_64 }
+        $archivePath = Join-Path $env:RUNNER_TEMP $platformPin.archive
+        Invoke-WebRequest -Uri ($pin.download_root + $platformPin.archive) -OutFile $archivePath
+        if ((Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $platformPin.sha256) { throw 'Verus archive hash mismatch' }
+        $toolDirectory = Join-Path $env:RUNNER_TEMP 'pinned-verus'
+        Expand-Archive -LiteralPath $archivePath -DestinationPath $toolDirectory
+        $toolRoot = Join-Path $toolDirectory $(if ($IsWindows) { 'verus-x86-win' } else { 'verus-x86-linux' })
+        $verusPath = Join-Path $toolRoot $(if ($IsWindows) { 'verus.exe' } else { 'verus' })
+        if (!$IsWindows) {
+          foreach ($tool in @('verus', 'rust_verify', 'z3', 'cargo-verus')) {
+            chmod +x (Join-Path $toolRoot $tool)
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+        }
+        if (!(Test-Path -LiteralPath $verusPath -PathType Leaf)) { throw 'Verus launcher missing' }
+        "VERUS_BIN=$verusPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

@@ -1,0 +1,7 @@
+module {
+  // A barrel provides a deliberate public API; it creates no local aliases.
+  export { Card as ItemCard } from "./card.wodget";
+  export { Counter } from "./counter.wodget";
+  export { Item, Tone, make_item } from "./models.wodget";
+  import "./theme.wodget";
+}

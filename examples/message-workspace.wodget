@@ -1,0 +1,106 @@
+app "Message workspace" {
+  layout workspace;
+  style {
+    .saved {
+      overflow-wrap: anywhere;
+      white-space: pre-wrap;
+    }
+  }
+  import {
+    SplitPane
+  } from "../libraries/ui/split-pane.ifc";
+  import {
+    CommentComposer
+  } from "../libraries/ui/comment-composer.ifc";
+  import {
+    OutlineItem,
+    DocumentOutline
+  } from "../libraries/ui/document-outline.ifc";
+  import {
+    SelectionAction,
+    SelectionToolbar
+  } from "../libraries/ui/selection-toolbar.ifc";
+  actor main {
+    state width: number = 420;
+    state accept_resize: bool = true;
+    state disabled: bool = false;
+    state draft: text = "";
+    state draft_session: number = 0;
+    state composer_valid: bool = true;
+    state saved: text = "";
+    state chosen: text = "";
+    state items: list<OutlineItem> = [ {
+      node: "compose",
+      level: 1,
+      text: "Compose"
+    }, {
+      node: "preview",
+      level: 1,
+      text: "Preview"
+    }];
+    state tools: list<SelectionAction> = [ {
+      key: "clear",
+      label: "Clear draft",
+      disabled: false
+    }];
+    action resize(value: number) {
+      if (accept_resize) {
+        set width = value;
+      }
+    }
+    action edit(value: text) {
+      set draft = value;
+    }
+    action validity(value: bool) {
+      set composer_valid = value;
+    }
+    action save(value: text) {
+      set saved = value;
+      set draft = "";
+    }
+    action choose(value: text) {
+      set chosen = value;
+    }
+    action clear(value: text) {
+      if (value == "clear") {
+        set draft = "";
+        set draft_session = draft_session + 1;
+      }
+    }
+    action refuse() {
+      set accept_resize = !accept_resize;
+    }
+    action disable() {
+      set disabled = !disabled;
+    }
+    view {
+      <h1>Message workspace</h1>
+      <DocumentOutline items={items} on:chosen={choose(event)}></DocumentOutline>
+      <button class="refuse" on:click={refuse()}>Toggle resize acceptance</button>
+      <button class="disable" on:click={disable()}>Toggle resizing</button>
+      <output class="width">{width}</output>
+      <output class="chosen">{chosen}</output>
+      <output class="composer-valid">{composer_valid}</output>
+      <SplitPane width={width} disabled={disabled} on:resized={resize(event)}>
+        <fill name="first">
+          <CommentComposer
+            reset={draft_session}
+            draft={draft}
+            label="Message"
+            submit_label="Save preview"
+            on:changed={edit(event)}
+            on:validity_changed={validity(event)}
+            on:submitted={save(event)}
+          ></CommentComposer>
+          <SelectionToolbar actions={tools} on:chosen={clear(event)}></SelectionToolbar>
+        </fill>
+        <fill name="second">
+          <section>
+            <h2>Preview</h2>
+            <p class="saved">{saved}</p>
+          </section>
+        </fill>
+      </SplitPane>
+    }
+  }
+}

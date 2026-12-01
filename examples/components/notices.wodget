@@ -1,0 +1,83 @@
+module {
+  import "./theme.wodget";
+  import {
+    Notices,
+    Notice,
+    NoticeKind,
+    NoticeIdentity,
+    NoticeIntent,
+    NoticeAction,
+    same_notice
+  } from "../../libraries/ui/notices.ifc";
+  fn entry(kind: NoticeKind, key: text, message: text, action: option<NoticeAction<text>>) -> Notice<text,
+  text> = Notice<text,
+  text> {
+    identity: NoticeIdentity<text> {
+      key: key,
+      token: key
+    },
+    kind: kind,
+    message: message,
+    action: action,
+    timeout: null
+  };
+  export component NoticesDemo {
+    state items: list<Notice<text,
+    text>> = [];
+    state sequence: number = 0;
+    state dropped_count: number = 0;
+    state result: text = "nothing dismissed yet";
+    action add_saved() {
+      set sequence = sequence + 1;
+      set items = append(items, entry(NoticeKind::literal("success"), "n" + text(sequence), "Draft saved", null));
+    }
+    action add_archived() {
+      set sequence = sequence + 1;
+      set items = append(items, entry(NoticeKind::literal("info"), "n" + text(sequence), "Record archived", NoticeAction<text> {
+        label: "Undo",
+        intent: "undo archive"
+      }));
+    }
+    action add_failed() {
+      set sequence = sequence + 1;
+      set items = append(items, entry(NoticeKind::literal("error"), "n" + text(sequence), "Sync failed for one record", NoticeAction<text> {
+        label: "Retry",
+        intent: "retry sync"
+      }));
+    }
+    action dismiss(identity: NoticeIdentity<text>) {
+      set items = filter(items, item => !same_notice::<text>(item.identity, identity));
+      set result = "Dismissed " + identity.key;
+    }
+    action choose(intent: NoticeIntent<text, text>) {
+      set items = filter(items, item => !same_notice::<text>(item.identity, intent.identity));
+      set result = "Requested " + intent.value;
+    }
+    action dropped(identities: list<NoticeIdentity<text>>) {
+      set dropped_count = dropped_count + length(identities);
+      set items = filter(items, item => !any(identities, identity => same_notice::<text>(item.identity, identity)));
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <button class="demo-button" on:click={add_saved()}>Add success</button>
+          <button class="demo-button" on:click={add_archived()}>Add with Undo</button>
+          <button class="demo-button" on:click={add_failed()}>Add error</button>
+        </div>
+        <Notices
+          types={text, text}
+          items={items}
+          max_visible={3}
+          label="Workspace notices"
+          on:dismissed={dismiss(event)}
+          on:expired={dismiss(event)}
+          on:action_requested={choose(event)}
+          on:dropped={dropped(event)}
+        >
+          <fill name="timer" let:identity="identity" let:deadline="deadline"></fill>
+        </Notices>
+        <p class="demo-state">{text(length(items))} in the list; {result}; {text(dropped_count)} reported over the limit of three</p>
+      </div>
+    }
+  }
+}

@@ -1,0 +1,607 @@
+app "Plan review" {
+  layout workspace;
+  import {
+    SplitPane
+  } from "../../libraries/ui/split-pane.ifc";
+  import {
+    SelectionAction,
+    SelectionToolbar
+  } from "../../libraries/ui/selection-toolbar.ifc";
+  import {
+    CommentComposer
+  } from "../../libraries/ui/comment-composer.ifc";
+  import {
+    OutlineItem,
+    DocumentOutline
+  } from "../../libraries/ui/document-outline.ifc";
+  import {
+    DocumentStyle,
+    DocumentPosition,
+    DocumentRange,
+    Decoration,
+    DocumentScroll,
+    ReaderInput,
+    ReaderEvent
+  } from "./document-contracts.wodget";
+  import "./theme.wodget";
+  import {
+    AnchoredPopover
+  } from "../../libraries/ui/anchored-popover.ifc";
+  type Feedback = text {
+    max_utf8_bytes: 400000;
+  };
+  type CopyStatus = enum {
+    values: ["copied"];
+  };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum {
+    values: ["never", "explicit", "reconcile"];
+  };
+  type Message = text {
+    max_utf8_bytes: 512;
+  };
+  record Problem {
+    code: ErrorCode;
+    retry: Retry;
+    message: Message;
+  }
+  record CopyInput {
+    text: Feedback;
+  }
+  union CopyReply {
+    Ok(CopyStatus);
+    Error(Problem);
+  }
+  record LoadVersion {
+    version: number;
+  }
+  record PlanDocument {
+    version: number;
+    document: document;
+  }
+  record Annotation {
+    key: text;
+    version: number;
+    kind: text;
+    range: option<DocumentRange>;
+    quote: option<text>;
+    body: text;
+  }
+  type AnchorSequence = integer {
+    signed: false;
+    bits: 64;
+  };
+  record AnnotationKey {
+    identity: text;
+    host: text;
+  }
+  record AnnotationKeys {
+    entries: list<AnnotationKey>;
+    next: AnchorSequence;
+  }
+  fn host_key(keys: list<AnnotationKey>, identity: text) -> option<text> = item_at(map(filter(keys, key => key.identity == identity), key => key.host), 0);
+  record AnnotationRow {
+    index: number;
+    value: Annotation;
+  }
+  record DiffHunk {
+    kind: text;
+    before: text;
+    after: text;
+  }
+  data review {
+    annotations: list<Annotation> = [];
+    decision: text = "Undecided";
+  }
+  capability load query(LoadVersion) -> PlanDocument;
+  capability reader view(ReaderInput) -> ReaderEvent;
+  capability copy mutation(CopyInput) -> CopyReply;
+  capability save_annotations writes review.annotations;
+  capability record_decision writes review.decision;
+  fn annotation_digit(value: text) -> number = if value == "0" then 0 else if value == "1" then 1 else if value == "2" then 2 else if value == "3" then 3 else if value == "4" then 4 else if value == "5" then 5 else if value == "6" then 6 else if value == "7" then 7 else if value == "8" then 8 else 9;
+  fn annotation_number(value: text) -> number = if length(value) <= 4 && all(split(value, ""), digit => contains("0123456789", digit)) then fold(split(value, ""), 0, (number, digit) => number * 10 + annotation_digit(digit)) else 0;
+  fn next_annotation_key(values: list<Annotation>) -> text = if any(values, value => value.key == text(length(values) + 1)) then text(fold(sort_by(map(values, value => annotation_number(value.key)), number => number), 1, (candidate, number) => if number == candidate then candidate + 1 else candidate)) else text(length(values) + 1);
+  fn annotation_anchor(value: Annotation) -> Feedback = match (value.range) {
+    Some(range) => join::<Feedback>(["Range: ", range.revision, " / ", range.start.node, ":", text(range.start.offset), "–", range.end.node, ":", text(range.end.offset)], "");
+    None => Feedback::literal("Range: whole document");
+  };
+  fn annotation_line(value: Annotation) -> Feedback = join([join::<Feedback>(["Version ", text(value.version), " | ", value.kind, " | #", value.key], ""), annotation_anchor(value), if !has_value(value.range) then Feedback::literal("Quote: not applicable (whole document).") else match (value.quote) {
+    Some(quote) => join::<Feedback>(["Quote: ", quote], "");
+    None => Feedback::literal("Quote preview omitted; see range.");
+  }, join::<Feedback>(["Comment: ", value.body], "")], "\n");
+  fn export_feedback(values: list<Annotation>) -> Feedback = join(map(values, value => annotation_line(value)), "\n\n");
+  fn annotation_decoration(value: Annotation, host_key: text) -> Decoration = Decoration {
+    key: host_key,
+    range: value_or(value.range, DocumentRange {
+      revision: "",
+      start: DocumentPosition {
+        node: "",
+        offset: 0
+      },
+      end: DocumentPosition {
+        node: "",
+        offset: 0
+      }
+    }),
+    class: if value.kind == "deletion" then "review-deletion" else "review-highlight"
+  };
+  actor main {
+    uses load,
+    reader,
+    copy,
+    save_annotations,
+    record_decision;
+    reads review;
+    state version: number = 1;
+    state current: option<document> = null;
+    state empty_documents: list<document> = [];
+    state empty_outline: list<OutlineItem> = [];
+    state empty_rows: list<AnnotationRow> = [];
+    state width: number = 650;
+    ref reader_anchor: element_ref<reader>;
+    state selection_open: bool = false;
+    state detail_open: bool = false;
+    state detail_key: option<text> = null;
+    state annotation_keys: AnnotationKeys = {
+      entries: [],
+      next: "0"
+    };
+    action retain_annotation_keys(observed: AnnotationKeys) {
+      set annotation_keys = next_annotation_keys;
+    }
+    state detail_rejected: bool = false;
+    state detail_recover: bool = false;
+    ref draft_fallback: element_ref<focusable>;
+    action close_detail(reason: text) {
+      set detail_open = false;
+      if (reason == "anchor_lost") {
+        set detail_recover = true;
+      }
+    }
+    action resume_detail() {
+      set detail_recover = !has_value(detail_target);
+      set detail_open = true;
+    }
+    action detail_edit(value: text) {
+      set draft = value;
+    }
+    action detail_validity(value: bool) {
+      if (detail_open || detail_rejected) {
+        set detail_rejected = !value;
+        set composer_valid = value;
+      }
+    }
+    action close_selection(reason: text) {
+      set selection_open = false;
+    }
+    state selected: option<DocumentRange> = null;
+    state quote: option<text> = null;
+    state pending: option<DocumentRange> = null;
+    state pending_quote: option<text> = null;
+    state draft: text = "";
+    state composer_valid: bool = true;
+    state draft_session: number = 0;
+    state message: text = "Loading version";
+    state serial: number = 0;
+    state scroll: option<DocumentScroll> = null;
+    state comparison: bool = false;
+    state hunks: list<DiffHunk> = [ {
+      kind: "unchanged",
+      before: "Define the requirements.",
+      after: "Define the requirements."
+    }, {
+      kind: "changed",
+      before: "Release immediately.",
+      after: "Run the validation checklist before release."
+    }, {
+      kind: "inserted",
+      before: "",
+      after: "Keep an audit record of the decision."
+    }];
+    derive documents: list<document> = match (current) {
+      Some(value) => [value];
+      None => empty_documents;
+    };
+    derive outline: list<OutlineItem> = match (current) {
+      Some(value) => document_outline(value);
+      None => empty_outline;
+    };
+    derive all_rows: list<AnnotationRow> = map_indexed(review.annotations, (annotation, index) => AnnotationRow {
+      index: index,
+      value: annotation
+    });
+    derive rows: list<AnnotationRow> = filter(all_rows, row => row.value.version == version);
+    derive annotations: list<Annotation> = map(rows, row => row.value);
+    derive anchored_annotations: number = length(filter(annotations, annotation => has_value(annotation.range)));
+    derive accepted_rows: list<AnnotationRow> = match (current) {
+      Some(snapshot) => fold(filter(rows, row => match (row.value.range) {
+        Some(range) => document_range_valid(snapshot, text(version), range);
+        None => false;
+      }), empty_rows, (accepted, row) => if any(accepted, existing => existing.value.key == row.value.key) then accepted else append(accepted, row));
+      None => empty_rows;
+    };
+    derive next_annotation_keys: AnnotationKeys = fold(accepted_rows, AnnotationKeys {
+      entries: filter(annotation_keys.entries, key => any(rows, row => row.value.key == key.identity)),
+      next: annotation_keys.next
+    }, (keys, row) => if has_value(host_key(keys.entries, row.value.key)) then keys else match (checked_add(keys.next, AnchorSequence::literal("1"))) {
+      Some(next) => AnnotationKeys {
+        entries: append(keys.entries, AnnotationKey {
+          identity: row.value.key,
+          host: text(keys.next)
+        }),
+        next: next
+      };
+      None => keys;
+    });
+    derive keyed_rows: list<AnnotationRow> = filter(accepted_rows, row => has_value(host_key(next_annotation_keys.entries, row.value.key)));
+    derive active_details: list<AnnotationRow> = match (detail_key) {
+      Some(identity) => filter(keyed_rows, row => row.value.key == identity);
+      None => empty_rows;
+    };
+    derive detail_target: option<text> = if length(active_details) == 1 then host_key(next_annotation_keys.entries, value_or(detail_key, "")) else null;
+    derive decorations: list<Decoration> = map(keyed_rows, row => annotation_decoration(row.value, value_or(host_key(next_annotation_keys.entries, row.value.key), "")));
+    derive stale_annotations: number = anchored_annotations - length(decorations);
+    derive selected_decoratable: bool = match (current) {
+      Some(snapshot) => match (selected) {
+        Some(range) => document_range_valid(snapshot, text(version), range);
+        None => false;
+      };
+      None => false;
+    };
+    derive selection_actions: list<SelectionAction> = [SelectionAction {
+      key: "comment",
+      label: "Comment on selection",
+      disabled: !selected_decoratable || draft != "" || !composer_valid
+    }, SelectionAction {
+      key: "delete",
+      label: "Suggest deletion",
+      disabled: !selected_decoratable
+    }];
+    resource document: PlanDocument = load(LoadVersion {
+      version: version
+    }) ready loaded;
+    action loaded(value: PlanDocument) {
+      if (value.version == version) {
+        set current = value.document;
+        set message = "Version " + text(version) + " ready";
+      }
+    }
+    action resize(value: number) {
+      set width = value;
+    }
+    action choose_version(value: number) {
+      if (draft == "" && composer_valid && value != version) {
+        set current = null;
+        set selected = null;
+        set selection_open = false;
+        set pending = null;
+        set quote = null;
+        set pending_quote = null;
+        set scroll = null;
+        set detail_open = false;
+        set detail_key = null;
+        set version = value;
+        set message = "Loading version";
+      }
+    }
+    action reader_event(value: ReaderEvent) {
+      match (value) {
+        SelectionChanged(info) => {
+          if (info.range.revision == text(version)) {
+            set selected = info.range;
+            set detail_open = false;
+            set selection_open = true;
+            set quote = info.text;
+          }
+        }
+        SelectionCleared(info) => {
+          if (info.revision == text(version)) {
+            set selected = null;
+            set selection_open = false;
+            set quote = null;
+          }
+        }
+        DecorationActivated(info) => {
+          if (info.range.revision == text(version)) {
+            match (find(keyed_rows, row => value_or(host_key(next_annotation_keys.entries, row.value.key), "") == info.key)) {
+              Some(annotation) => {
+                if (draft == "" && composer_valid) {
+                  set selected = annotation.value.range;
+                  set selection_open = false;
+                  set detail_key = annotation.value.key;
+                  set detail_recover = false;
+                  set detail_open = true;
+                  set quote = annotation.value.quote;
+                  set pending = annotation.value.range;
+                  set pending_quote = annotation.value.quote;
+                  set message = "Annotation " + text(annotation.index + 1);
+                }
+              }
+              None => {
+                set selected = null;
+                set selection_open = false;
+                set quote = null;
+              }
+            }
+          }
+        }
+        SelectionRejected(info) => {
+          if (info.revision == text(version)) {
+            set selected = null;
+            set selection_open = false;
+            set quote = null;
+            set message = "Selection unavailable";
+          }
+        }
+        _ => {}
+      }
+    }
+    action selection_action(key: text) {
+      match (selected) {
+        Some(range) => {
+          if (range.revision == text(version) && selected_decoratable) {
+            if (key == "comment" && draft == "" && composer_valid) {
+              set pending = range;
+              set pending_quote = quote;
+              set message = "Write a comment on the selection";
+            }
+            if (key == "delete") {
+              invoke save_annotations(append(review.annotations, Annotation {
+                key: next_annotation_key(review.annotations),
+                version: version,
+                kind: "deletion",
+                range: range,
+                quote: quote,
+                body: "Remove selected text"
+              }));
+              set serial = serial + 1;
+              set message = "Deletion suggestion saved";
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    action edit(value: text) {
+      set draft = value;
+    }
+    action validity(value: bool) {
+      if ( !detail_open && !detail_rejected) {
+        set composer_valid = value;
+      }
+    }
+    action overall() {
+      if (draft == "" && composer_valid) {
+        set detail_open = false;
+        set pending = null;
+        set pending_quote = null;
+      }
+    }
+    action discard() {
+      set detail_open = false;
+      set detail_rejected = false;
+      set draft = "";
+      set pending = null;
+      set pending_quote = null;
+      set composer_valid = true;
+      set draft_session = draft_session + 1;
+    }
+    action submit(value: text) {
+      if (composer_valid && trim(value) != "") {
+        invoke save_annotations(append(review.annotations, Annotation {
+          key: next_annotation_key(review.annotations),
+          version: version,
+          kind: if has_value(pending) then "comment" else "overall",
+          range: pending,
+          quote: pending_quote,
+          body: value
+        }));
+        set serial = serial + 1;
+        set draft = "";
+        set pending = null;
+        set pending_quote = null;
+        set detail_open = false;
+        set message = "Comment saved";
+      }
+    }
+    action remove(index: number) {
+      invoke save_annotations(map(filter(all_rows, row => row.index != index), row => row.value));
+    }
+    action scroll_heading(node: text) {
+      set serial = serial + 1;
+      set scroll = DocumentScroll {
+        revision: text(version),
+        node: node,
+        request: text(serial)
+      };
+    }
+    action copied(result: outcome<CopyReply>) {
+      match (result) {
+        Returned(reply) => {
+          match (reply) {
+            Ok(value) => {
+              set message = "Feedback copied";
+            }
+            Error(error) => {
+              set message = text(error.message);
+            }
+          }
+        }
+        Failed(error) => {
+          set message = "Feedback could not be exported. Shorten comments or remove annotations before retrying.";
+        }
+        _ => {
+          set message = "Copy did not complete";
+        }
+      }
+    }
+    action decide(value: text) {
+      invoke record_decision("Version " + text(version) + ": " + value);
+    }
+    action toggle_comparison() {
+      set comparison = !comparison;
+    }
+    action retry_document() {
+      refresh document;
+    }
+    view {
+      <main class="review-page" on:observe={retain_annotation_keys(next_annotation_keys)}>
+        <header class="review-header">
+          <h1>Plan review</h1>
+          <p>With focus in the reader, press F6 to enter open annotation or selection tools; Shift+F6 returns to the reader.</p>
+          <p>Synthetic local review. Select document text to comment or suggest deletion.</p>
+        </header>
+        <div class="review-actions">
+          <button
+            class="version-one"
+            disabled={version == 1 || draft != "" || !composer_valid}
+            on:click={choose_version(1)}
+          >Version 1</button>
+          <button
+            class="version-two"
+            disabled={version == 2 || draft != "" || !composer_valid}
+            on:click={choose_version(2)}
+          >Version 2</button>
+          <button class="compare" on:click={toggle_comparison()}>Compare versions</button>
+          <button
+            class="copy-feedback"
+            disabled={length(review.annotations) == 0}
+            activate:click={copy(CopyInput { text: export_feedback(review.annotations) })}
+            on:activation={copied(event)}
+          >Copy feedback</button>
+        </div>
+        <p class="review-status" role="status">{message}</p>
+        {#if stale_annotations > 0}
+          <p class="annotation-warning" role="status">{stale_annotations} stale or duplicate highlights were excluded. Their comments remain available.</p>
+        {/if}
+        <p class="load-error" role="alert">{value_or(document.error, "")}</p>
+        {#if has_value(document.error)}
+          <button class="retry-document" on:click={retry_document()}>Retry loading document</button>
+        {/if}
+        <SplitPane width={width} on:resized={resize(event)}>
+          <fill name="first">
+            <DocumentOutline items={outline} on:chosen={scroll_heading(event)}></DocumentOutline>
+            <AnchoredPopover
+              at={range_anchor(reader_anchor, selected)}
+              open={selection_open}
+              label="Selection actions"
+              on:closed={close_selection(event)}
+            >
+              <fill name="content">
+                <SelectionToolbar actions={selection_actions} on:chosen={selection_action(event)}></SelectionToolbar>
+              </fill>
+            </AnchoredPopover>
+            {#each documents as snapshot key version}
+              <host
+                class="review-reader"
+                ref={reader_anchor}
+                capability="reader"
+                value={ReaderInput { revision: text(version), decorations: decorations, scroll: scroll, document: snapshot, images: [], references: [], interactive: true, style: DocumentStyle { root: "review-document", paragraph: "review-paragraph", heading: "review-heading", list: "review-list", table: "", cell: "", code: "review-code", image: "", reference: "", selection: "" } }}
+                on:event={reader_event(event)}
+                aria-label="Plan document"
+              ></host>
+            {/each}
+            {#if comparison}
+              <section class="review-diff">
+                <h2>Version 1 → Version 2</h2>
+                <p>Synthetic aligned changes stored in this example.</p>
+                {#each hunks as hunk key hunk.after}
+                  <p>
+                    {#if hunk.kind == "unchanged"}{hunk.after}{:else}
+                      {#if hunk.before != ""}
+                        <del>{hunk.before}</del>
+                      {/if} <ins>{hunk.after}</ins>
+                    {/if}
+                  </p>
+                {/each}
+              </section>
+            {/if}
+          </fill>
+          <fill name="second">
+            <aside class="review-comments">
+              <h2>Comments and suggestions</h2>
+              <p class="pending-quote">{value_or(pending_quote, if has_value(pending) then "Long selection; stored by range" else "")}</p>
+              <button
+                class="overall"
+                disabled={draft != "" || !composer_valid}
+                on:click={overall()}
+              >Overall comment</button>
+              {#if draft != "" || !composer_valid}
+                <p>Submit or discard this draft before changing its target or version.</p>
+              {/if}
+              <button
+                class="resume-detail"
+                ref={draft_fallback}
+                hidden={!detail_rejected && !(detail_recover && detail_open)}
+                on:click={resume_detail()}
+              >Resume rejected annotation draft</button>
+              {#if detail_rejected}
+                <p>The annotation editor retains your rejected text. Resume editing or explicitly discard it.</p>
+              {/if}
+              <div hidden={detail_open || detail_rejected}>
+                <CommentComposer
+                  reset={draft_session}
+                  draft={draft}
+                  label={if has_value(pending) then "Comment on selection" else "Overall comment"}
+                  on:changed={edit(event)}
+                  on:validity_changed={validity(event)}
+                  on:submitted={submit(event)}
+                ></CommentComposer>
+              </div>
+              <button class="discard" disabled={draft == "" && composer_valid} on:click={discard()}>Discard draft</button>
+              {#each rows as row key row.index}
+                <article class="review-comment">
+                  <strong>{row.value.kind}</strong>
+                  <p>{row.value.body}</p>
+                  {#if has_value(row.value.range)}
+                    <blockquote>{value_or(row.value.quote, "Quote preview omitted; see range.")}</blockquote>
+                  {/if}
+                  <button on:click={remove(row.index)}>Remove</button>
+                </article>
+              {/each}
+            </aside>
+          </fill>
+        </SplitPane>
+        <AnchoredPopover
+          at={if detail_recover then draft_fallback else key_anchor(reader_anchor, detail_target)}
+          open={detail_open}
+          label="Annotation detail and comment"
+          on:closed={close_detail(event)}
+        >
+          <fill name="content">
+            <section class="annotation-detail">
+              {#each active_details as detail key detail.index}
+                <strong>{detail.value.kind}</strong>
+                <p>{detail.value.body}</p>
+              {/each}
+              <CommentComposer
+                reset={draft_session}
+                draft={draft}
+                label="Comment on annotation"
+                on:changed={detail_edit(event)}
+                on:validity_changed={detail_validity(event)}
+                on:submitted={submit(event)}
+              ></CommentComposer>
+              <button class="detail-close" on:click={close_detail("close")}>Continue in sidebar</button>
+            </section>
+          </fill>
+        </AnchoredPopover>
+        <footer class="review-actions">
+          <button
+            class="approve"
+            disabled={!has_value(current) || draft != "" || !composer_valid}
+            on:click={decide("approved")}
+          >Approve</button>
+          <button
+            class="deny"
+            disabled={!has_value(current) || draft != "" || !composer_valid}
+            on:click={decide("changes requested")}
+          >Request changes</button>
+          <output class="decision">{review.decision}</output>
+        </footer>
+      </main>
+    }
+  }
+}

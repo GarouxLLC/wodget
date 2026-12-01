@@ -1,0 +1,943 @@
+// Synthetic local CRM example.
+app "Synthetic CRM" {
+ layout workspace;
+ style {
+  :root {
+   --active:#ebebeb; --bg:#f7f7f7; --panel:#ffffff; --panel-2:#fbfbfb; --hover:#f1f1f1;
+   --border:#ebebeb; --border-strong:#d6d6d6; --text:#333333; --text-2:#666666; --text-3:#999999;
+   --accent:#1961ed; --accent-soft:#e8efff; --danger:#d6331c; --danger-soft:#fdecea;
+   --success:#1e8a4c; --success-soft:#e6f6ec; --badge-ink:#1e7a45; color-scheme:light;
+  }
+  @media (prefers-color-scheme: dark) {
+   :root {
+    --active:#2e2e2e; --bg:#141414; --panel:#1b1b1b; --panel-2:#202020; --hover:#262626;
+    --border:#2b2b2b; --border-strong:#3a3a3a; --text:#ebebeb; --text-2:#b3b3b3; --text-3:#808080;
+    --accent:#5b8cf5; --accent-soft:#1d2a45; --danger:#f2725e; --danger-soft:#3a1f1b;
+    --success:#4fbf7f; --success-soft:#173324; --badge-ink:#4fbf7f; color-scheme:dark;
+   }
+  }
+  body { background: var(--bg); color: var(--text); font-family: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; font-size: 13px; line-height: 1.45; }
+  .workspace { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 0; min-height: 100vh; }
+  .workspace > div { display:contents; }
+  .spacer { flex:1; }
+  .drawer { position:fixed; top:8px; right:8px; bottom:8px; left:auto; margin:0; padding:0; width:min(520px, calc(100vw - 16px)); max-width:none; height:calc(100vh - 16px); max-height:none; color:var(--text); background:var(--panel); border:1px solid var(--border); border-radius:8px; box-shadow:0 8px 24px rgba(0, 0, 0, 0.08); }
+  .drawer[open] { display:flex; flex-direction:column; }
+  .drawer::backdrop { background:rgba(0, 0, 0, 0.25); }
+  .drawer-header { display:flex; align-items:center; gap:8px; min-height:44px; padding:0 12px; border-bottom:1px solid var(--border); }
+  .drawer-form { display:flex; flex-direction:column; flex:1; min-height:0; }
+  .drawer-body { flex:1; overflow-y:auto; padding:16px; display:flex; flex-direction:column; gap:12px; }
+  .drawer-footer { display:flex; justify-content:flex-end; gap:8px; padding:10px 12px; border-top:1px solid var(--border); }
+  .danger { background:transparent; color:var(--danger); border-color:var(--border); }
+  .toasts { position:fixed; bottom:16px; left:50%; transform:translateX(-50%); display:flex; flex-direction:column; gap:8px; z-index:60; max-width:calc(100vw - 32px); }
+  .toast { display:flex; align-items:center; gap:12px; min-width:280px; max-width:520px; padding:10px 12px; border-radius:6px; background:#222; color:#fff; box-shadow:0 8px 24px rgba(0,0,0,0.08); }
+  .toast.error { background:var(--danger); }
+  .toast button { margin-left:auto; border:0; background:rgba(255,255,255,0.15); color:inherit; border-radius:4px; padding:3px 8px; }
+  .timer { display:none; }
+  .record { display:grid; grid-template-columns:300px minmax(0, 1fr); min-height:80vh; }
+  .record-side { padding:20px 16px; border-right:1px solid var(--border); }
+  .record-main { padding:20px; }
+  .record-main .timeline { margin-top:0; }
+  .nav-link { width:100%; background:transparent; border:none; color:var(--text); justify-content:flex-start; }
+  .mobile-nav { display:none; }
+  .sidebar { display: flex; flex-direction: column; gap: 2px; padding: 12px 8px; min-height: 100vh; }
+  .brand { display: flex; align-items: center; gap: 8px; padding: 6px 8px 12px; font-weight: 600; }
+  .workspace-logo { width: 20px; height: 20px; border-radius: 5px; background: var(--accent); color: #ffffff; display: grid; place-items: center; font-size: 11px; }
+  .nav-item { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: 4px; color: var(--text-2); }
+  .active { background: var(--active); color: var(--text); font-weight: 500; }
+  .nav-section { margin: 14px 8px 4px; color: var(--text-3); font-size: 11px; font-weight: 500; }
+  .nav-toggle { background: transparent; border: none; color: var(--text-3); padding: 0; height: 24px; }
+  .nav-footer { margin-top: auto; }
+  .timeline { display:flex; flex-direction:column; margin-top:20px; }
+  .event { display:grid; grid-template-columns:24px minmax(0, 1fr); gap:10px; padding:10px 0; border-bottom:1px solid var(--border); align-items:start; }
+  .event-icon { width:24px; height:24px; border-radius:50%; display:grid; place-items:center; background:var(--hover); color:var(--text-2); }
+  .event-title { font-weight:500; }
+  .event-body { color:var(--text-2); white-space:pre-wrap; margin-top:2px; max-height:4.5em; overflow:hidden; }
+  .event-time { color:var(--text-3); font-size:12px; }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; margin: 8px 8px 8px 0; min-height: 96vh; overflow: hidden; }
+  .details { padding: 20px 16px; }
+  .page-header { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border); }
+  .page-title { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+  h1 { font-size: 13px; font-weight: 500; margin: 0; }
+  h2 { font-size: 18px; font-weight: 600; margin: 8px 0; }
+  .eyebrow { color: var(--text-3); font-size: 11px; font-weight: 500; }
+  .muted { color: var(--text-3); font-size: 12px; }
+  .notice { padding: 6px 12px; margin: 0; background: var(--panel-2); color: var(--text-2); border-bottom: 1px solid var(--border); font-size: 12px; }
+  .toolbar { display: flex; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); flex-wrap: wrap; min-height: 40px; }
+  input { border: 1px solid var(--border-strong); border-radius: 4px; padding: 0 8px; height: 30px; background: var(--panel); color: var(--text); }
+  select { border:1px solid var(--border-strong); border-radius:4px; padding:0 8px; height:30px; background:var(--panel); color:var(--text); max-width:100%; }
+  .related { display:flex; flex-direction:column; gap:6px; margin-top:16px; }
+  .board {display:flex;gap:8px;padding:12px;overflow-x:auto;align-items:flex-start;max-width:100%;}
+  .column {flex:0 0 260px;display:flex;flex-direction:column;border-radius:8px;background:var(--panel-2);border:1px solid var(--border);}
+  .column-header {display:flex;align-items:center;gap:8px;padding:8px 10px;flex-wrap:wrap;}
+  .column-header .sum {margin-left:auto;color:var(--text-2);font-size:12px;}
+  .column-cards {display:flex;flex-direction:column;gap:6px;padding:0 8px 8px;overflow-y:auto;max-height:65vh;min-height:40px;}
+  .card {background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:8px 10px;display:flex;flex-direction:column;gap:4px;}
+  .card:hover {border-color:var(--border-strong);}
+  .drag-handle {cursor:grab;}
+  .card-title {font-weight:500;white-space:normal;height:auto;}
+  .card-row {display:flex;align-items:center;gap:6px;color:var(--text-2);font-size:12px;flex-wrap:wrap;}
+  .stage {font-size:12px;border-radius:4px;padding:2px 6px;background:var(--accent-soft);color:var(--accent);}
+  .view-tabs {display:flex;gap:2px;margin-left:12px;}
+  .search { width: 260px; border: none; height: 28px; }
+  button { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 4px; border: 1px solid var(--accent); background: var(--accent); color: #ffffff; cursor: pointer; font-weight: 500; white-space: nowrap; }
+  button:hover { background: var(--accent-soft); color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  .secondary { background: var(--panel); color: var(--text); border-color: var(--border); }
+  .secondary:hover { background: var(--hover); color: var(--text); }
+  .company { background: var(--panel); color: var(--text); padding: 0; text-align: left; border: none; height: 20px; }
+  .company:hover { background: var(--hover); color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { height: 32px; padding: 0 8px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); text-align: left; color: var(--text-2); font-weight: 500; }
+  td { height: 42px; padding: 4px 8px; border-bottom: 1px solid var(--border); border-right: 1px solid var(--border); }
+  .selected { background: var(--accent-soft); }
+  .badge { color: var(--badge-ink); background: var(--success-soft); border-radius: 4px; padding: 2px 6px; font-size: 12px; }
+  .pager { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .stack { display: grid; gap: 8px; margin-top: 20px; }
+  .field { display: grid; gap: 4px; }
+  label { color: var(--text-2); font-size: 12px; }
+  .check { display: flex; align-items: center; gap: 6px; }
+  .check input { width: 16px; height: 16px; }
+  .actions { display: flex; gap: 8px; margin-top: 12px; }
+  .empty { padding: 40px 20px; text-align: center; color: var(--text-3); }
+  .error { color: var(--danger); background: var(--danger-soft); padding: 12px; border-radius: 6px; }
+  .success { color: var(--success); background: var(--success-soft); padding: 10px; border-radius: 4px; }
+  .table-wrap { overflow:auto; max-height:calc(100vh - 230px); }
+  th { position:sticky; top:0; z-index:1; background:var(--panel); }
+  @media (max-width: 1100px) {
+   .workspace { grid-template-columns:180px minmax(0, 1fr); }
+  }
+  @media (max-width: 760px) {
+   .workspace { grid-template-columns:minmax(0, 1fr); grid-template-rows:auto minmax(0, 1fr); }
+   .record { grid-template-columns:minmax(0, 1fr); }
+   .record-side { border-right:none; border-bottom:1px solid var(--border); }
+   .sidebar { display:none; }
+   .mobile-nav { display:flex; gap:8px; padding:8px; border-bottom:1px solid var(--border); }
+   .mobile-nav .nav-link { width:auto; }
+   .panel { margin:0; border-radius:0; min-height:0; }
+   .table-wrap { max-height:50vh; }
+   .search { width:100%; }
+  }
+ }
+ component CompanyLink {
+  prop company: Company;
+  event choose: Company;
+  view {
+   <button class="company" type="button" on:click={choose(company)}>{company.name}</button>
+   <div class="muted">{company.domain}</div>
+  }
+ }
+ component Panel {
+  slot children;
+  view { <section class="panel"><slot></slot></section> }
+ }
+ record Company { id: text; name: text; domain: text; employees: number; city: text; owner: option<text>; icp: bool; version: number; }
+ record NewCompany { name:text; domain:text; employees:number; city:text; icp:bool; }
+ fn same_company(a:Company,b:Company)->bool = a.id==b.id && a.name==b.name && a.domain==b.domain && a.employees==b.employees && a.city==b.city && has_value(a.owner)==has_value(b.owner) && value_or(a.owner, "")==value_or(b.owner, "") && a.icp==b.icp && a.version==b.version;
+ fn valid_new_company(draft:NewCompany)->bool = length(draft.name)>0 && length(draft.name)<=120 && draft.employees>=0 && draft.employees<=1000000;
+ component Drawer {
+  prop title:text;
+  event dismiss:bool;
+  slot children;
+  view {
+   <dialog class="drawer" open={true} closedby="any" aria-labelledby="drawer-title" on:cancel={dismiss(true)}>
+    <header class="drawer-header"><strong id="drawer-title">{title}</strong><span class="spacer"></span><button class="secondary" aria-label="Close drawer" on:click={dismiss(true)}>×</button></header>
+    <slot></slot>
+   </dialog>
+  }
+ }
+ component CompanyCreateForm {
+  prop pending:bool;
+  prop error:text;
+  event submit:NewCompany;
+  event dismiss:bool;
+  state draft:NewCompany={name:"",domain:"",employees:0,city:"",icp:false};
+  action name(value:text) { set draft.name=value; }
+  action domain(value:text) { set draft.domain=value; }
+  action employees(value:InputEvent) { if (has_value(value.number)) { set draft.employees=value_or(value.number, draft.employees); } }
+  action city(value:text) { set draft.city=value; }
+  action icp(value:bool) { set draft.icp=value; }
+  view {
+   <Drawer title="New company" on:dismiss={dismiss(event)}>
+    <form class="drawer-form" on:submit={submit(draft)}>
+     <div class="drawer-body">
+      <div class="field"><label for="new-name">Name</label><input id="new-name" autofocus="" disabled={pending} value={draft.name} on:input={name(event.value)}></div>
+      <div class="field"><label for="new-domain">Domain</label><input id="new-domain" disabled={pending} value={draft.domain} on:input={domain(event.value)}></div>
+      <div class="field"><label for="new-employees">Employees</label><input id="new-employees" type="number" disabled={pending} value={draft.employees} on:input={employees(event)}></div>
+      <div class="field"><label for="new-city">City</label><input id="new-city" disabled={pending} value={draft.city} on:input={city(event.value)}></div>
+      <label class="check"><input type="checkbox" disabled={pending} checked={draft.icp} on:input={icp(event.checked)}>Ideal customer profile</label>
+      {#if error!=""}<p class="error">{error}</p>{/if}
+     </div>
+     <footer class="drawer-footer"><button class="secondary" on:click={dismiss(true)}>Cancel</button><button type="submit" disabled={!valid_new_company(draft) || pending}>{if pending then "Creating…" else "Create company"}</button></footer>
+    </form>
+   </Drawer>
+  }
+ }
+ record CompanyPage { items: list<Company>; total: number; next: option<number>; }
+ record CompanyQuery { search: text; sort: text; offset: number; icp: bool; }
+ record CompanyId { id: text; }
+ union CompanyChangeResult { Applied(CompanyId); Forbidden; Missing; Conflict; }
+
+
+ record Timer { milliseconds:number; token:text; }
+ record Elapsed { }
+ capability notice_timer view(Timer) -> Elapsed;
+ capability delete_company mutation(CompanyId) -> CompanyChangeResult invalidates list_companies, get_company, company_timeline, company_choices, company_labels when Applied;
+ capability restore_company mutation(CompanyId) -> CompanyChangeResult invalidates list_companies, get_company, company_timeline, company_choices, company_labels when Applied;
+ fn change_applied(result:CompanyChangeResult)->bool = match(result) { Applied(id)=>true; Forbidden=>false; Missing=>false; Conflict=>false; };
+ fn changed_id(result:CompanyChangeResult)->CompanyId = match(result) { Applied(id)=>id; Forbidden=>CompanyId {id:""}; Missing=>CompanyId {id:""}; Conflict=>CompanyId {id:""}; };
+ fn change_error(result:CompanyChangeResult)->text = match(result) { Applied(id)=>""; Forbidden=>"You do not have permission to do that."; Missing=>"This record is no longer available."; Conflict=>"This record changed. Reload to check its current state."; };
+ record RouteInput { }
+ union AppRoute { Companies; Company(CompanyId); People; Person(PersonId); Opportunities; Opportunity(OpportunityId); }
+ record Notification {sequence:number;message:text;undo:option<AppRoute>;}
+ record NotificationQueue {sequence:number;items:list<Notification>;}
+ data notifications {queue:NotificationQueue={sequence:0,items:[]};}
+ capability publish_notifications writes notifications.queue;
+ fn notify(queue:NotificationQueue,message:text,undo:option<AppRoute>)->NotificationQueue=NotificationQueue {
+  sequence:queue.sequence+1,
+  items:append(filter(queue.items,item=>length(queue.items)<4 || item.sequence!=value_or(find(queue.items,first=>true),Notification {sequence:0,message:"",undo:null}).sequence),Notification {sequence:queue.sequence+1,message:message,undo:undo})
+ };
+ fn dismiss_notification(queue:NotificationQueue,sequence:number)->NotificationQueue=NotificationQueue {sequence:queue.sequence,items:filter(queue.items,item=>item.sequence!=sequence)};
+ record RouteLocation { route: option<AppRoute>; }
+ fn route_company(route: AppRoute) -> text = match(route) { Companies => ""; Company(company) => company.id; People=>""; Person(person)=>""; Opportunities=>"";Opportunity(row)=>""; };
+ fn route_person(route:AppRoute)->text = match(route){Companies=>"";Company(company)=>"";People=>"";Person(person)=>person.id;Opportunities=>"";Opportunity(row)=>"";};
+ fn route_opportunity(route:AppRoute)->text=match(route){Companies=>"";Company(company)=>"";People=>"";Person(person)=>"";Opportunities=>"";Opportunity(row)=>row.id;};
+ fn company_list_route(route:AppRoute)->bool = match(route){Companies=>true;Company(company)=>false;People=>false;Person(person)=>false;Opportunities=>false;Opportunity(row)=>false;};
+ fn people_list_route(route:AppRoute)->bool = match(route){Companies=>false;Company(company)=>false;People=>true;Person(person)=>false;Opportunities=>false;Opportunity(row)=>false;};
+ fn opportunity_list_route(route:AppRoute)->bool=match(route){Companies=>false;Company(company)=>false;People=>false;Person(person)=>false;Opportunities=>true;Opportunity(row)=>false;};
+ fn people_area(route:AppRoute)->bool = match(route){Companies=>false;Company(company)=>false;People=>true;Person(person)=>true;Opportunities=>false;Opportunity(row)=>false;};
+ fn opportunity_area(route:AppRoute)->bool=match(route){Companies=>false;Company(company)=>false;People=>false;Person(person)=>false;Opportunities=>true;Opportunity(row)=>true;};
+ capability observe_route stream(RouteInput) -> RouteLocation;
+ capability navigate mutation(AppRoute) -> RouteLocation;
+ record TimelineNote { id: text; title: text; body: text; }
+ record TimelineTask { id: text; title: text; }
+ union TimelineEvent { Created; Note(TimelineNote); Task(TimelineTask); }
+ record Activity { id: text; at: text; event: TimelineEvent; }
+ record Timeline { events: list<Activity>; partial: bool; }
+ fn activity_title(event: TimelineEvent,entity:text) -> text = match(event) { Created => entity+" created"; Note(note) => note.title; Task(task) => "Task: " + task.title; };
+ fn activity_body(event: TimelineEvent) -> text = match(event) { Created => ""; Note(note) => note.body; Task(task) => ""; };
+ fn activity_icon(event: TimelineEvent) -> text = match(event) { Created => "✦"; Note(note) => "▧"; Task(task) => "☑"; };
+ component ActivityList {
+  prop entity:text;
+  prop timeline: Timeline;
+  view {
+   <section class="timeline" aria-label={entity+" timeline"}><h2>Timeline</h2>
+    {#if timeline.partial}<p class="notice">Showing the most recent activity only.</p>{/if}
+    {#each timeline.events as activity key activity.id}
+     <div class="event"><span class="event-icon">{activity_icon(activity.event)}</span><div><div class="event-title">{activity_title(activity.event,entity)}</div>
+      {#if activity_body(activity.event) != ""}<div class="event-body">{activity_body(activity.event)}</div>{/if}
+      <span class="event-time">{activity.at}</span></div></div>
+    {/each}
+   </section>
+  }
+ }
+ capability list_companies query(CompanyQuery) -> CompanyPage;
+ capability get_company query(CompanyId) -> Company;
+ capability company_timeline query(CompanyId) -> Timeline;
+ capability update_company mutation(Company) -> Company invalidates list_companies, get_company, company_timeline, company_choices, company_labels;
+ capability create_company mutation(NewCompany) -> Company invalidates list_companies, company_timeline, company_choices;
+ data creation { request:number=0; }
+ capability open_company_creator writes creation.request;
+
+ record PersonId {id:text;}
+ union PersonChangeResult {Applied(PersonId);Forbidden;Missing;Conflict;}
+ fn person_change_applied(result:PersonChangeResult)->bool=match(result){Applied(id)=>true;Forbidden=>false;Missing=>false;Conflict=>false;};
+ fn changed_person_id(result:PersonChangeResult)->PersonId=match(result){Applied(id)=>id;Forbidden=>PersonId {id:""};Missing=>PersonId {id:""};Conflict=>PersonId {id:""};};
+ fn person_change_error(result:PersonChangeResult)->text=match(result){Applied(id)=>"";Forbidden=>"You do not have permission to do that.";Missing=>"This record is no longer available.";Conflict=>"This record changed. Reload to check its current state.";};
+ capability delete_person mutation(PersonId)->PersonChangeResult invalidates list_people,get_person,person_timeline when Applied;
+ capability restore_person mutation(PersonId)->PersonChangeResult invalidates list_people,get_person,person_timeline when Applied;
+ record PersonInput {first_name:text;last_name:text;email:option<text>;phone:option<text>;job_title:option<text>;city:option<text>;linkedin_url:option<text>;company_id:option<text>;}
+ record Person {id:text;first_name:text;last_name:text;email:option<text>;phone:option<text>;job_title:option<text>;city:option<text>;linkedin_url:option<text>;company_id:option<text>;created_at:text;version:number;}
+ record PersonQuery {search:text;sort:text;offset:number;city:text;company_id:option<text>;}
+ record PersonPage {items:list<Person>;total:number;next:option<number>;}
+ record ReferenceChoice {id:text;name:text;}
+ record ReferenceChoices {items:list<ReferenceChoice>;more:bool;}
+ record ReferenceSearch {search:text;selected:option<text>;}
+ record ReferenceIds {ids:list<text>;}
+ record PersonCreateRequest {sequence:number;company_id:option<text>;}
+ data person_creation {request:PersonCreateRequest={sequence:0,company_id:null};}
+ capability open_person_creator writes person_creation.request;
+ capability company_choices query(ReferenceSearch)->ReferenceChoices;
+ capability company_labels query(ReferenceIds)->ReferenceChoices;
+ capability list_people query(PersonQuery)->PersonPage;
+ capability get_person query(PersonId)->Person;
+ capability person_timeline query(PersonId)->Timeline;
+ capability create_person mutation(PersonInput)->Person invalidates list_people, person_timeline;
+ capability update_person mutation(Person)->Person invalidates list_people, get_person, person_timeline;
+ fn person_name(person:Person)->text=person.first_name+" "+person.last_name;
+ fn person_input(person:Person)->PersonInput=PersonInput {first_name:person.first_name,last_name:person.last_name,email:person.email,phone:person.phone,job_title:person.job_title,city:person.city,linkedin_url:person.linkedin_url,company_id:person.company_id};
+ fn with_company(person:PersonInput, company:option<text>)->PersonInput=PersonInput {first_name:person.first_name,last_name:person.last_name,email:person.email,phone:person.phone,job_title:person.job_title,city:person.city,linkedin_url:person.linkedin_url,company_id:company};
+ fn same_optional(a:option<text>,b:option<text>)->bool=has_value(a)==has_value(b) && value_or(a,"")==value_or(b,"");
+ fn same_person(a:Person,b:Person)->bool=a.id==b.id && a.version==b.version && a.first_name==b.first_name && a.last_name==b.last_name && same_optional(a.email,b.email) && same_optional(a.phone,b.phone) && same_optional(a.job_title,b.job_title) && same_optional(a.city,b.city) && same_optional(a.linkedin_url,b.linkedin_url) && same_optional(a.company_id,b.company_id);
+ fn valid_person(person:PersonInput)->bool=length(person.first_name)>0 && length(person.first_name)<=200 && length(person.last_name)>0 && length(person.last_name)<=200;
+ fn reference_label(choices:ReferenceChoices,id:text)->text=value_or(find(choices.items,choice=>choice.id==id),ReferenceChoice {id:id,name:"Unavailable company"}).name;
+ component PersonFields {
+  prop value:PersonInput;prop disabled:bool;prop choices:ReferenceChoices;prop search:text;prop choices_pending:bool;prop choices_error:option<text>;
+  event first_name:text;event last_name:text;event email:text;event phone:text;event job_title:text;event city:text;event linkedin_url:text;event company_id:text;event search_change:text;
+  view {
+   <label class="field">First name *<input class="person-first" value={value.first_name} disabled={disabled} on:input={first_name(event.value)}></label>
+   <label class="field">Last name *<input class="person-last" value={value.last_name} disabled={disabled} on:input={last_name(event.value)}></label>
+   <label class="field">Email<input class="person-email" type="email" value={value_or(value.email,"")} disabled={disabled} on:input={email(event.value)}></label>
+   <label class="field">Phone<input class="person-phone" type="tel" value={value_or(value.phone,"")} disabled={disabled} on:input={phone(event.value)}></label>
+   <label class="field">Job title<input class="person-job" value={value_or(value.job_title,"")} disabled={disabled} on:input={job_title(event.value)}></label>
+   <label class="field">City<input class="person-city" value={value_or(value.city,"")} disabled={disabled} on:input={city(event.value)}></label>
+   <label class="field">LinkedIn<input class="person-linkedin" value={value_or(value.linkedin_url,"")} disabled={disabled} on:input={linkedin_url(event.value)}></label>
+   <label class="field">Find a company<input class="company-search" type="search" value={search} disabled={disabled} on:input={search_change(event.value)}></label>
+   <label class="field">Company<select class="person-company" value={value_or(value.company_id,"")} disabled={disabled || choices_pending} on:change={company_id(event.value)}>
+    <option value="">No company</option>
+    {#if has_value(value.company_id) && !any(choices.items,choice=>choice.id==value_or(value.company_id,""))}<option value={value_or(value.company_id,"")}>Unavailable company</option>{/if}
+    {#each choices.items as choice key choice.id}<option value={choice.id}>{choice.name}</option>{/each}
+   </select></label>
+   {#if choices_pending}<p class="muted">Loading companies…</p>{/if}
+   {#if choices.more}<p class="muted">More companies match. Refine your search.</p>{/if}
+   {#if has_value(choices_error)}<p class="error">{value_or(choices_error,"")}</p>{/if}
+  }
+ }
+ component PersonCreateForm {
+  prop pending:bool;prop error:text;prop choices:ReferenceChoices;prop search:text;prop choices_pending:bool;prop choices_error:option<text>;prop selected_company:option<text>;
+  event submit:PersonInput;event dismiss:bool;event search_change:text;event choose_company:text;
+  state draft:PersonInput={first_name:"",last_name:"",email:null,phone:null,job_title:null,city:null,linkedin_url:null,company_id:null};
+  action first(value:text){set draft.first_name=value;}action last(value:text){set draft.last_name=value;}
+  action email(value:text){if(value==""){set draft.email=null;}else{set draft.email=value;}}
+  action phone(value:text){if(value==""){set draft.phone=null;}else{set draft.phone=value;}}
+  action job(value:text){if(value==""){set draft.job_title=null;}else{set draft.job_title=value;}}
+  action city(value:text){if(value==""){set draft.city=null;}else{set draft.city=value;}}
+  action linkedin(value:text){if(value==""){set draft.linkedin_url=null;}else{set draft.linkedin_url=value;}}
+  view {
+   <Drawer title="New person" on:dismiss={dismiss(event)}>
+    <form class="drawer-form" on:submit={submit(with_company(draft,selected_company))}>
+     <div class="drawer-body">
+      <PersonFields value={with_company(draft,selected_company)} disabled={pending} choices={choices} search={search} choices_pending={choices_pending} choices_error={choices_error}
+       on:first_name={first(event)} on:last_name={last(event)} on:email={email(event)} on:phone={phone(event)} on:job_title={job(event)} on:city={city(event)} on:linkedin_url={linkedin(event)} on:company_id={choose_company(event)} on:search_change={search_change(event)}></PersonFields>
+      {#if error!=""}<p class="error">{error}</p>{/if}
+     </div>
+     <footer class="drawer-footer"><button class="secondary" on:click={dismiss(true)}>Cancel</button><button type="submit" disabled={pending || !valid_person(draft)}>{if pending then "Creating…" else "Create person"}</button></footer>
+    </form>
+   </Drawer>
+  }
+ }
+ component NavGroup {
+  prop label: text;
+  slot children;
+  state expanded: bool = true;
+  action toggle() { set expanded = !expanded; }
+  view { <section><button class="nav-section nav-toggle" aria-expanded={text(expanded)} on:click={toggle()}>{label}</button>{#if expanded}<slot></slot>{/if}</section> }
+ }
+ component NavItem {
+  prop icon: text;
+  prop label: text;
+  prop selected: bool;
+  view { <div class={if selected then "nav-item active" else "nav-item"}><span>{icon}</span><span>{label}</span></div> }
+ }
+ actor navigation {
+  uses navigate, observe_route;
+  resource location:RouteLocation=observe_route(RouteInput {});
+  derive current_route:AppRoute=value_or(value_or(location.data,RouteLocation {route:null}).route,AppRoute::Companies());
+  action companies() lifetime actor { await navigate(AppRoute::Companies()); }
+  action people() lifetime actor { await navigate(AppRoute::People()); }
+  action opportunities() lifetime actor { await navigate(AppRoute::Opportunities()); }
+  view {
+   <nav class="sidebar" aria-label="Workspace">
+    <div class="brand"><span class="workspace-logo">W</span>Wodget CRM</div>
+    <NavItem icon="⌕" label="Search" selected={false}></NavItem>
+    <NavItem icon="☑" label="My tasks" selected={false}></NavItem>
+    <NavGroup label="Workspace">
+    <button class={if people_area(current_route) then "nav-link nav-item active" else "nav-link nav-item"} on:click={people()}><span>♙</span><span>People</span></button>
+    <button class={if !people_area(current_route) && !opportunity_area(current_route) then "nav-link nav-item active" else "nav-link nav-item"} on:click={companies()}><span>▤</span><span>Companies</span></button>
+    <button class={if opportunity_area(current_route) then "nav-link nav-item active" else "nav-link nav-item"} on:click={opportunities()}>Opportunities</button>
+    <NavItem icon="☑" label="Tasks" selected={false}></NavItem>
+    <NavItem icon="▧" label="Notes" selected={false}></NavItem></NavGroup>
+    <div class="nav-footer"><NavItem icon="♙" label="Members" selected={false}></NavItem><div class="brand"><span class="workspace-logo">A</span>Alex Morgan</div><p class="nav-section">Synthetic local CRM preview</p></div>
+   </nav>
+   <nav class="mobile-nav" aria-label="Workspace navigation">
+    <button class={if opportunity_area(current_route) then "nav-link nav-item active" else "nav-link nav-item"} on:click={opportunities()}>Opportunities</button>
+    <button class={if people_area(current_route) then "nav-link nav-item active" else "nav-link nav-item"} on:click={people()}>People</button>
+    <button class={if !people_area(current_route) && !opportunity_area(current_route) then "nav-link nav-item active" else "nav-link nav-item"} on:click={companies()}>Companies</button>
+   </nav>
+  }
+ }
+ actor companies {
+  reads creation;
+  uses list_companies, observe_route, navigate, open_company_creator;
+  action new_company() { invoke open_company_creator(creation.request+1); }
+  resource location: RouteLocation = observe_route(RouteInput {});
+  derive current_route: AppRoute = value_or(value_or(location.data, RouteLocation { route: null }).route, AppRoute::Companies());
+  derive selected_id: text = route_company(current_route);
+  state search: text = "";
+  state ordering: text = "name";
+  state offset: number = 0;
+  state only_icp: bool = false;
+  resource results: CompanyPage = list_companies(CompanyQuery { search: search, sort: ordering, offset: offset, icp: only_icp });
+  derive page: CompanyPage = value_or(results.data, CompanyPage { items: [], total: 0, next: null });
+  action choose(company: Company) lifetime actor { await navigate(AppRoute::Company(CompanyId { id: company.id })); }
+  action reset_page() { set offset = 0; }
+  action sort_by(field: text) { set ordering = field; set offset = 0; }
+  action next_page() { set offset = value_or(page.next, offset); }
+  action previous_page() { set offset = if offset >= 5 then offset - 5 else 0; }
+  action retry() { refresh results; }
+  view {
+   {#if company_list_route(current_route) && has_value(location.data)}
+   <Panel>
+    <header class="page-header"><span>▤</span><h1>Companies</h1><span class="spacer"></span><button on:click={new_company()}>+ New company</button></header>
+    <p class="notice">Your relationships, in one place. Select a company to edit its details.</p>
+    <div class="toolbar">
+     <input class="search" type="search" aria-label="Search companies" placeholder="Search companies or domains" bind:value={search} on:input={reset_page()}>
+     <label class="check"><input type="checkbox" bind:checked={only_icp} on:input={reset_page()}>ICP only</label>
+    </div>
+    <div class="toolbar">
+     <span class="muted">Sort by</span>
+     <button class="secondary" type="button" on:click={sort_by("name")}>Company name</button>
+     <button class="secondary" type="button" on:click={sort_by("employees")}>Team size</button>
+     <button class="secondary" on:click={retry()}>Refresh</button>
+    </div>
+    {#if results.pending}<p class="muted">Loading companies…</p>{/if}
+     {#if has_value(results.error)}
+      <div class="error"><p>{value_or(results.error, "")}</p><button type="button" on:click={retry()}>Try again</button></div>
+     {:else}
+      {#if page.total == 0}<div class="empty"><h2>No companies found</h2><p>Try another search or turn off the ICP filter.</p></div>
+      {:else}
+       <div class="table-wrap"><table>
+        <thead><tr><th>Company</th><th>Employees</th><th>City</th><th>ICP</th></tr></thead>
+        <tbody>
+         {#each page.items as company key company.id}
+          <tr class={if selected_id == company.id then "selected" else ""}>
+           <td><CompanyLink company={company} on:choose={choose(event)}></CompanyLink></td>
+           <td>{company.employees}</td><td>{company.city}</td>
+           <td>{#if company.icp}<span class="badge">ICP</span>{:else}<span class="muted">—</span>{/if}</td>
+          </tr>
+         {/each}
+        </tbody>
+       </table></div>
+       <div class="pager">
+        <span class="muted">{page.total} companies · showing {offset + 1}–{offset + length(page.items)}</span>
+        <div class="actions"><button class="secondary" type="button" disabled={offset == 0} on:click={previous_page()}>Previous</button><button class="secondary" type="button" disabled={!has_value(page.next)} on:click={next_page()}>Next</button></div>
+       </div>
+      {/if}
+     {/if}
+    <p class="notice">Synthetic workspace · changes last for this demo session</p>
+   </Panel>
+   {/if}
+  }
+ }
+ actor company_creator {
+  reads creation;
+  uses create_company, navigate;
+  state closed:number=0;
+  state attempted:number=-1;
+  action dismiss(request:number) { set closed=request; }
+  action create(draft:NewCompany, request:number) concurrency drop lifetime scope {
+   set attempted=request;
+   let result=await create_company(draft);
+   await navigate(AppRoute::Company(CompanyId {id:result.id}));
+   set closed=request;
+  }
+  view {
+   {#if creation.request>closed}
+    {#each [creation.request] as request key request}
+     <CompanyCreateForm pending={create.pending} error={if attempted==request then value_or(create.error, "") else ""} on:submit={create(event, request)} on:dismiss={dismiss(request)}></CompanyCreateForm>
+    {/each}
+   {/if}
+  }
+ }
+ actor company_editor {
+  reads person_creation, notifications;
+  uses get_company, company_timeline, update_company, observe_route, navigate, delete_company, publish_notifications, notice_timer, list_people, open_person_creator;
+  state reported_error:text="";
+  derive transport_error:text=value_or(change_company.error, "");
+  action report_error(message:text) { invoke publish_notifications using current=>notify(current,message,null);set reported_error=message; }
+  action change_company(id:text) concurrency queue lifetime actor {
+   set reported_error="";
+   let outcome=await delete_company(CompanyId {id:id});
+   if(change_applied(outcome)) {
+    invoke publish_notifications using current=>notify(current,"Company deleted",AppRoute::Company(changed_id(outcome)));
+    await navigate(AppRoute::Companies());
+   } else { invoke publish_notifications using current=>notify(current,change_error(outcome),null); }
+  }
+  resource location: RouteLocation = observe_route(RouteInput {});
+  derive current_route: AppRoute = value_or(value_or(location.data, RouteLocation { route: null }).route, AppRoute::Companies());
+  derive selected_id: text = route_company(current_route);
+  state draft: Company = { id: "", name: "", domain: "", employees: 0, city: "", owner: null, icp: false, version: 0 };
+  state baseline: Company = { id: "", name: "", domain: "", employees: 0, city: "", owner: null, icp: false, version: 0 };
+  state saved: bool = false;
+  state force_load: bool = false;
+  resource detail: Company = get_company(CompanyId { id: selected_id }) when selected_id != "" ready load;
+  derive current_company: Company = value_or(detail.data, Company { id: "", name: "", domain: "", employees: 0, city: "", owner: null, icp: false, version: 0 });
+  resource activity: Timeline = company_timeline(CompanyId { id: current_company.id }) when selected_id != "";
+  resource related_people:PersonPage=list_people(PersonQuery {search:"",sort:"first_name",offset:0,city:"",company_id:selected_id}) when selected_id!="";
+  action new_person(){invoke open_person_creator(PersonCreateRequest {sequence:person_creation.request.sequence+1,company_id:selected_id});}
+  action person(id:text) lifetime actor {await navigate(AppRoute::Person(PersonId {id:id}));}
+  action retry_people(){refresh related_people;}
+  derive valid_draft: bool = length(draft.name) > 0 && length(draft.name) <= 120 && draft.employees >= 0 && draft.employees <= 1000000;
+  action load(company: Company) {
+   set saved = if company.id == draft.id then saved else false;
+   if (force_load || company.id != draft.id || same_company(draft, baseline)) { set draft = company; }
+   set baseline = company;
+   set force_load = false;
+  }
+  action edit() { set saved = false; set force_load = false; }
+  action cancel() { set draft = value_or(detail.data, draft); set saved = false; set force_load = false; }
+  action reload() { set force_load = true; refresh detail; }
+  action retry_activity() { refresh activity; }
+  action back_to_list() lifetime actor { await navigate(AppRoute::Companies()); }
+  action save() concurrency drop lifetime scope {
+   if (valid_draft && draft.id == selected_id) {
+    let result = await update_company(draft);
+    set draft = result;
+    set saved = true;
+   }
+  }
+  view {
+   {#if selected_id != ""}
+   <section class="panel">
+    <header class="page-header"><button class="secondary" on:click={back_to_list()}>← Companies</button><span class="muted">Company details</span><span class="spacer"></span><button class="danger" disabled={change_company.pending || detail.pending || !has_value(detail.data)} on:click={change_company(selected_id)}>Delete</button></header>
+     {#if detail.pending && (!has_value(detail.data) || current_company.id != selected_id)}<p class="empty">Loading company profile…</p>
+     {:else}
+      {#if has_value(detail.error)}
+       <div class="error"><p>{value_or(detail.error, "")}</p><button type="button" on:click={reload()}>Reload profile</button></div>
+      {:else}
+       <div class="record"><aside class="record-side">
+       <h2>{draft.name}</h2>
+       <p class="muted">Owner: {value_or(draft.owner, "Unassigned")} · revision {draft.version}</p>
+       <form class="stack" on:submit={save()}>
+        <div class="field"><label for="name">Company name</label><input id="name" type="text" bind:value={draft.name} on:input={edit()}></div>
+        <div class="field"><label for="domain">Domain</label><input id="domain" type="text" bind:value={draft.domain} on:input={edit()}></div>
+        <div class="field"><label for="employees">Employees</label><input id="employees" type="number" bind:value={draft.employees} on:input={edit()}></div>
+        <div class="field"><label for="city">City</label><input id="city" type="text" bind:value={draft.city} on:input={edit()}></div>
+        <label class="check"><input type="checkbox" bind:checked={draft.icp} on:input={edit()}>Ideal customer profile</label>
+        {#if !valid_draft}<p class="error">Enter a name (1–120 characters) and an employee count from 0 to 1,000,000.</p>{/if}
+        <div class="actions"><button type="submit" disabled={!valid_draft || save.pending}>{if save.pending then "Saving…" else "Save changes"}</button><button class="secondary" type="button" disabled={save.pending} on:click={cancel()}>Reset</button></div>
+       </form>
+       {#if saved}<p class="success">Company updated.</p>{/if}
+       {#if has_value(save.error)}<div class="error"><p>{value_or(save.error, "")}</p><button type="button" on:click={reload()}>Reload latest</button></div>{/if}
+       <p class="muted">Your changes appear in the company list after saving.</p>
+       <div class="related"><div class="actions"><h2>People</h2><button class="secondary" on:click={new_person()}>+ Add person</button></div>
+        {#if related_people.pending}<p class="muted">Loading people…</p>{/if}
+        {#if has_value(related_people.error)}<div class="error"><p>{value_or(related_people.error,"")}</p><button class="secondary" on:click={retry_people()}>Retry people</button></div>{:else}
+         {#each value_or(related_people.data,PersonPage {items:[],total:0,next:null}).items as related key related.id}<button class="company related-person" on:click={person(related.id)}>{person_name(related)}</button>{/each}
+         {#if value_or(related_people.data,PersonPage {items:[],total:0,next:null}).total==0}<p class="muted">None</p>{/if}
+         {#if has_value(value_or(related_people.data,PersonPage {items:[],total:0,next:null}).next)}<p class="muted">Showing the first five related people. Use the People company filter to see all.</p>{/if}
+        {/if}
+       </div>
+       </aside><section class="record-main">
+       {#if activity.pending || activity.status == "waiting"}<p class="muted">Loading timeline…</p>
+       {:else}
+        {#if has_value(activity.error)}<div class="error"><p>{value_or(activity.error, "")}</p><button type="button" on:click={retry_activity()}>Retry timeline</button></div>
+        {:else}<ActivityList entity="Company" timeline={value_or(activity.data, Timeline { events: [], partial: false })}></ActivityList>{/if}
+       {/if}
+       </section></div>
+      {/if}
+     {/if}
+   </section>
+   {/if}
+   {#if transport_error!="" && transport_error!=reported_error}<host class="timer" capability="notice_timer" value={Timer {milliseconds:0,token:transport_error}} on:event={report_error(transport_error)}></host>{/if}
+  }
+ }
+ actor people {
+  reads person_creation;
+  uses list_people,company_choices,company_labels,observe_route,navigate,open_person_creator;
+  resource location:RouteLocation=observe_route(RouteInput {});
+  derive current_route:AppRoute=value_or(value_or(location.data,RouteLocation {route:null}).route,AppRoute::Companies());
+  state search:text="";state city:text="";state ordering:text="first_name";state offset:number=0;state company_filter:option<text>=null;state company_search:text="";
+  resource results:PersonPage=list_people(PersonQuery {search:search,sort:ordering,offset:offset,city:city,company_id:company_filter}) when people_list_route(current_route);
+  derive page:PersonPage=value_or(results.data,PersonPage {items:[],total:0,next:null});
+  resource labels:ReferenceChoices=company_labels(ReferenceIds {ids:map(filter(page.items,row=>has_value(row.company_id)),row=>value_or(row.company_id,""))}) when people_list_route(current_route) && any(page.items,row=>has_value(row.company_id));
+  resource choices:ReferenceChoices=company_choices(ReferenceSearch {search:company_search,selected:company_filter}) when people_list_route(current_route);
+  derive options:ReferenceChoices=value_or(choices.data,ReferenceChoices {items:[],more:false});
+  action reset_page(){set offset=0;}action sort_by(field:text){set ordering=field;set offset=0;}
+  action filter_company(value:text){if(value==""){set company_filter=null;}else{set company_filter=value;}set offset=0;}
+  action next_page(){set offset=value_or(page.next,offset);}action previous_page(){set offset=if offset>=5 then offset - 5 else 0;}
+  action retry(){refresh results;refresh labels;refresh choices;}
+  action choose(person:Person) lifetime actor {await navigate(AppRoute::Person(PersonId {id:person.id}));}
+  action company(id:text) lifetime actor {await navigate(AppRoute::Company(CompanyId {id:id}));}
+  action new_person(){invoke open_person_creator(PersonCreateRequest {sequence:person_creation.request.sequence+1,company_id:company_filter});}
+  view {
+   {#if people_list_route(current_route) && has_value(location.data)}
+    <Panel><header class="page-header"><span>♙</span><h1>People</h1><span class="spacer"></span><button on:click={new_person()}>+ New person</button></header>
+     <div class="toolbar"><input class="search" type="search" aria-label="Search people" placeholder="Search names or email" bind:value={search} on:input={reset_page()}><input aria-label="Filter city" placeholder="City" bind:value={city} on:input={reset_page()}></div>
+     <div class="toolbar"><input class="company-filter-search" type="search" aria-label="Find company filter" placeholder="Find company" bind:value={company_search}><select aria-label="Filter company" value={value_or(company_filter,"")} on:change={filter_company(event.value)}><option value="">All companies</option>{#each options.items as choice key choice.id}<option value={choice.id}>{choice.name}</option>{/each}</select><button class="secondary" on:click={retry()}>Refresh</button></div>
+     {#if options.more}<p class="muted">More companies match; refine the company search.</p>{/if}
+     {#if has_value(choices.error) || has_value(labels.error)}<p class="error">Company labels could not be loaded. Refresh to retry.</p>{/if}
+     {#if results.pending}<p class="muted">Loading people…</p>{/if}
+     {#if has_value(results.error)}<div class="error"><p>{value_or(results.error,"")}</p><button class="secondary" on:click={retry()}>Try again</button></div>
+     {:else}
+      {#if page.total==0}<div class="empty"><h2>No people found</h2><p>Try another search or clear the filters.</p></div>
+      {:else}<div class="table-wrap"><table><thead><tr><th><button class="company" on:click={sort_by("first_name")}>First name</button></th><th><button class="company" on:click={sort_by("last_name")}>Last name</button></th><th>Email</th><th>Company</th><th>Job title</th><th>City</th></tr></thead><tbody>
+       {#each page.items as person key person.id}<tr><td><button class="company person-link" on:click={choose(person)}>{person.first_name}</button></td><td>{person.last_name}</td><td>{value_or(person.email,"—")}</td><td>{#if has_value(person.company_id)}<button class="company related-company" on:click={company(value_or(person.company_id,""))}>{reference_label(value_or(labels.data,ReferenceChoices {items:[],more:false}),value_or(person.company_id,""))}</button>{:else}<span class="muted">—</span>{/if}</td><td>{value_or(person.job_title,"—")}</td><td>{value_or(person.city,"—")}</td></tr>{/each}
+      </tbody></table></div><div class="pager"><span class="muted">{page.total} people · showing {offset+1}–{offset+length(page.items)}</span><div class="actions"><button class="secondary" disabled={offset==0} on:click={previous_page()}>Previous</button><button class="secondary" disabled={!has_value(page.next)} on:click={next_page()}>Next</button></div></div>{/if}
+     {/if}
+    </Panel>
+   {/if}
+  }
+ }
+ actor person_creator {
+  reads person_creation;
+  uses create_person,company_choices,navigate;
+  state closed:number=0;state attempted:number=0;state selected_for:number=0;state selected:option<text>=null;state search_for:number=0;state search:text="";
+  derive selected_company:option<text>=if selected_for==person_creation.request.sequence then selected else person_creation.request.company_id;
+  derive current_search:text=if search_for==person_creation.request.sequence then search else "";
+  resource choices:ReferenceChoices=company_choices(ReferenceSearch {search:current_search,selected:selected_company}) when person_creation.request.sequence>closed;
+  action search_change(value:text){set search_for=person_creation.request.sequence;set search=value;}
+  action choose_company(value:text){set selected_for=person_creation.request.sequence;if(value==""){set selected=null;}else{set selected=value;}}
+  action dismiss(request:number){set closed=request;}
+  action create(draft:PersonInput,request:number) concurrency drop lifetime scope {
+   set attempted=request;
+   let result=await create_person(draft);
+   await navigate(AppRoute::Person(PersonId {id:result.id}));
+   set closed=request;
+  }
+  view {
+   {#if person_creation.request.sequence>closed}{#each [person_creation.request.sequence] as request key request}
+    <PersonCreateForm pending={create.pending} error={if attempted==request then value_or(create.error,"") else ""} choices={value_or(choices.data,ReferenceChoices {items:[],more:false})} search={current_search} choices_pending={choices.pending} choices_error={choices.error} selected_company={selected_company}
+     on:submit={create(event,request)} on:dismiss={dismiss(request)} on:search_change={search_change(event)} on:choose_company={choose_company(event)}></PersonCreateForm>
+   {/each}{/if}
+  }
+ }
+ actor person_editor {
+  reads notifications;
+  uses get_person,update_person,person_timeline,company_choices,observe_route,navigate,delete_person,publish_notifications,notice_timer;
+  state reported_error:text="";
+  derive transport_error:text=value_or(change_person.error,"");
+  action report_error(message:text){invoke publish_notifications using current=>notify(current,message,null);set reported_error=message;}
+  action change_person(id:text) concurrency queue lifetime actor {
+   set reported_error="";
+   let outcome=await delete_person(PersonId {id:id});
+   if(person_change_applied(outcome)) {
+    invoke publish_notifications using current=>notify(current,"Person deleted",AppRoute::Person(changed_person_id(outcome)));
+    await navigate(AppRoute::People());
+   } else {invoke publish_notifications using current=>notify(current,person_change_error(outcome),null);}
+  }
+  resource location:RouteLocation=observe_route(RouteInput {});
+  derive current_route:AppRoute=value_or(value_or(location.data,RouteLocation {route:null}).route,AppRoute::Companies());
+  derive selected_id:text=route_person(current_route);
+  state draft:Person={id:"",first_name:"",last_name:"",email:null,phone:null,job_title:null,city:null,linkedin_url:null,company_id:null,created_at:"",version:0};
+  state baseline:Person={id:"",first_name:"",last_name:"",email:null,phone:null,job_title:null,city:null,linkedin_url:null,company_id:null,created_at:"",version:0};
+  state saved:bool=false;state force_load:bool=false;state search:text="";
+  resource detail:Person=get_person(PersonId {id:selected_id}) when selected_id!="" ready load;
+  resource activity:Timeline=person_timeline(PersonId {id:selected_id}) when selected_id!="";
+  resource choices:ReferenceChoices=company_choices(ReferenceSearch {search:search,selected:draft.company_id}) when selected_id!="";
+  action load(person:Person){set saved=if person.id==draft.id then saved else false;if(force_load || person.id!=draft.id || same_person(draft,baseline)){set draft=person;}set baseline=person;set force_load=false;}
+  action first(value:text){set draft.first_name=value;set saved=false;set force_load=false;}
+  action last(value:text){set draft.last_name=value;set saved=false;set force_load=false;}
+  action email(value:text){if(value==""){set draft.email=null;}else{set draft.email=value;}set saved=false;set force_load=false;}
+  action phone(value:text){if(value==""){set draft.phone=null;}else{set draft.phone=value;}set saved=false;set force_load=false;}
+  action job(value:text){if(value==""){set draft.job_title=null;}else{set draft.job_title=value;}set saved=false;set force_load=false;}
+  action city(value:text){if(value==""){set draft.city=null;}else{set draft.city=value;}set saved=false;set force_load=false;}
+  action linkedin(value:text){if(value==""){set draft.linkedin_url=null;}else{set draft.linkedin_url=value;}set saved=false;set force_load=false;}
+  action company(value:text){if(value==""){set draft.company_id=null;}else{set draft.company_id=value;}set saved=false;set force_load=false;}
+  action search_change(value:text){set search=value;}
+  action cancel(){set draft=value_or(detail.data,draft);set saved=false;set force_load=false;}
+  action reload(){set force_load=true;refresh detail;refresh choices;}
+  action retry_activity(){refresh activity;}
+  action back_to_list() lifetime actor {await navigate(AppRoute::People());}
+  action open_company(id:text) lifetime actor {await navigate(AppRoute::Company(CompanyId {id:id}));}
+  action save() concurrency drop lifetime scope {if(valid_person(person_input(draft)) && draft.id==selected_id){let result=await update_person(draft);set draft=result;set saved=true;}}
+  view {
+   {#if selected_id!=""}<Panel><header class="page-header"><button class="secondary" on:click={back_to_list()}>← People</button><span class="muted">Person details</span><span class="spacer"></span><button class="danger" disabled={change_person.pending || detail.pending || !has_value(detail.data)} on:click={change_person(selected_id)}>Delete</button></header>
+    {#if detail.pending && draft.id!=selected_id}<p class="empty">Loading person…</p>
+    {:else}{#if has_value(detail.error)}<div class="error"><p>{value_or(detail.error,"")}</p><button class="secondary" on:click={reload()}>Reload profile</button></div>
+    {:else}{#if has_value(detail.data)}<div class="record"><aside class="record-side"><h2>{person_name(draft)}</h2><p class="muted">Created {draft.created_at} · revision {draft.version}</p>
+     <form class="stack person-edit" on:submit={save()}>
+      <PersonFields value={person_input(draft)} disabled={save.pending} choices={value_or(choices.data,ReferenceChoices {items:[],more:false})} search={search} choices_pending={choices.pending} choices_error={choices.error}
+       on:first_name={first(event)} on:last_name={last(event)} on:email={email(event)} on:phone={phone(event)} on:job_title={job(event)} on:city={city(event)} on:linkedin_url={linkedin(event)} on:company_id={company(event)} on:search_change={search_change(event)}></PersonFields>
+      {#if !valid_person(person_input(draft))}<p class="error">First and last names are required (up to 200 characters).</p>{/if}
+      <div class="actions"><button type="submit" disabled={save.pending || !valid_person(person_input(draft))}>{if save.pending then "Saving…" else "Save changes"}</button><button class="secondary" disabled={save.pending} on:click={cancel()}>Reset</button></div>
+     </form>
+     {#if saved}<p class="success">Person updated.</p>{/if}
+     {#if has_value(save.error)}<div class="error"><p>{value_or(save.error,"")}</p><button class="secondary" on:click={reload()}>Reload latest</button></div>{/if}
+     {#if has_value(draft.company_id)}<div class="related"><span class="muted">Company</span><button class="company open-company" on:click={open_company(value_or(draft.company_id,""))}>{reference_label(value_or(choices.data,ReferenceChoices {items:[],more:false}),value_or(draft.company_id,""))}</button></div>{/if}
+    </aside><section class="record-main">{#if activity.pending}<p class="muted">Loading timeline…</p>{:else}{#if has_value(activity.error)}<div class="error"><p>{value_or(activity.error,"")}</p><button class="secondary" on:click={retry_activity()}>Retry timeline</button></div>{:else}<ActivityList entity="Person" timeline={value_or(activity.data,Timeline {events:[],partial:false})}></ActivityList>{/if}{/if}</section></div>{/if}{/if}{/if}
+   </Panel>{/if}
+   {#if transport_error!="" && transport_error!=reported_error}<host class="timer" capability="notice_timer" value={Timer {milliseconds:0,token:transport_error}} on:event={report_error(transport_error)}></host>{/if}
+  }
+ }
+ union Stage {New;Screening;Meeting;Proposal;Customer;Lost;}
+ fn stage_name(stage:Stage)->text=match(stage){New=>"New";Screening=>"Screening";Meeting=>"Meeting";Proposal=>"Proposal";Customer=>"Customer";Lost=>"Lost";};
+ fn stage_value(value:text)->Stage=if value=="Screening" then Stage::Screening() else if value=="Meeting" then Stage::Meeting() else if value=="Proposal" then Stage::Proposal() else if value=="Customer" then Stage::Customer() else if value=="Lost" then Stage::Lost() else Stage::New();
+ record OpportunityId {id:text;}
+ record OpportunityInput {name:text;amount:option<text>;close_date:option<text>;stage:Stage;company_id:option<text>;point_of_contact_id:option<text>;owner_id:option<text>;}
+ record Opportunity {id:text;name:text;amount:option<text>;close_date:option<text>;stage:Stage;company_id:option<text>;point_of_contact_id:option<text>;owner_id:option<text>;created_at:text;version:number;}
+ record OpportunityFilter {search:text;company_id:option<text>;point_of_contact_id:option<text>;owner_id:option<text>;amount_min:option<text>;amount_max:option<text>;date_min:option<text>;date_max:option<text>;}
+ record OpportunityQuery {filter:OpportunityFilter;stage:option<Stage>;sort:text;offset:number;}
+ record OpportunityPage {items:list<Opportunity>;total:number;next:option<number>;}
+ record StageLimits {new:number;screening:number;meeting:number;proposal:number;customer:number;lost:number;}
+ record BoardQuery {filter:OpportunityFilter;limits:StageLimits;}
+ record StageColumn {stage:Stage;items:list<Opportunity>;total:number;amount:text;more:bool;}
+ record OpportunityBoard {revision:number;columns:list<StageColumn>;}
+ record OpportunityMove {id:text;expected:Stage;to:Stage;before:option<text>;order_revision:number;}
+ record PlacementReceipt {row:Opportunity;revision:number;}
+ union OpportunityMoveResult {Applied(PlacementReceipt);Forbidden;Missing;Conflict;}
+ union OpportunityChangeResult {Applied(OpportunityId);Forbidden;Missing;Conflict;}
+ record OpportunityCreateRequest {sequence:number;initial:OpportunityInput;}
+ data opportunity_creation {request:OpportunityCreateRequest={sequence:0,initial:{name:"",amount:null,close_date:null,stage:{tag:"New",value:null},company_id:null,point_of_contact_id:null,owner_id:null}};}
+ data opportunity_view {board:bool=true;}
+ capability choose_opportunity_view writes opportunity_view.board;
+ capability open_opportunity_creator writes opportunity_creation.request;
+ capability list_opportunities query(OpportunityQuery)->OpportunityPage;
+ capability opportunity_board query(BoardQuery)->OpportunityBoard;
+ capability get_opportunity query(OpportunityId)->Opportunity;
+ capability opportunity_timeline query(OpportunityId)->Timeline;
+ capability person_choices query(ReferenceSearch)->ReferenceChoices;
+ capability person_labels query(ReferenceIds)->ReferenceChoices;
+ capability member_choices query(ReferenceSearch)->ReferenceChoices;
+ capability member_labels query(ReferenceIds)->ReferenceChoices;
+ capability create_opportunity mutation(OpportunityInput)->Opportunity invalidates list_opportunities,opportunity_board;
+ capability update_opportunity mutation(Opportunity)->Opportunity invalidates list_opportunities,opportunity_board,get_opportunity,opportunity_timeline;
+ capability move_opportunity mutation(OpportunityMove)->OpportunityMoveResult invalidates list_opportunities,opportunity_board,get_opportunity when Applied invalidates list_opportunities,opportunity_board,get_opportunity when Conflict invalidates list_opportunities,opportunity_board,get_opportunity when Missing;
+ capability delete_opportunity mutation(OpportunityId)->OpportunityChangeResult invalidates list_opportunities,opportunity_board,get_opportunity,opportunity_timeline when Applied;
+ capability restore_opportunity mutation(OpportunityId)->OpportunityChangeResult invalidates list_opportunities,opportunity_board,get_opportunity,opportunity_timeline when Applied;
+ fn opportunity_input(row:Opportunity)->OpportunityInput=OpportunityInput {name:row.name,amount:row.amount,close_date:row.close_date,stage:row.stage,company_id:row.company_id,point_of_contact_id:row.point_of_contact_id,owner_id:row.owner_id};
+ fn empty_opportunity(stage:Stage)->OpportunityInput=OpportunityInput {name:"",amount:null,close_date:null,stage:stage,company_id:null,point_of_contact_id:null,owner_id:null};
+ fn valid_opportunity(row:OpportunityInput)->bool=length(row.name)>0 && length(row.name)<=2000;
+ fn same_opportunity(a:Opportunity,b:Opportunity)->bool=a.id==b.id && a.version==b.version && a.name==b.name && stage_name(a.stage)==stage_name(b.stage) && same_optional(a.amount,b.amount) && same_optional(a.close_date,b.close_date) && same_optional(a.company_id,b.company_id) && same_optional(a.point_of_contact_id,b.point_of_contact_id) && same_optional(a.owner_id,b.owner_id);
+ fn opportunity_change_applied(result:OpportunityChangeResult)->bool=match(result){Applied(id)=>true;Forbidden=>false;Missing=>false;Conflict=>false;};
+ fn changed_opportunity_id(result:OpportunityChangeResult)->OpportunityId=match(result){Applied(id)=>id;Forbidden=>OpportunityId {id:""};Missing=>OpportunityId {id:""};Conflict=>OpportunityId {id:""};};
+ fn opportunity_change_error(result:OpportunityChangeResult)->text=match(result){Applied(id)=>"";Forbidden=>"You do not have permission to do that.";Missing=>"This record is no longer available.";Conflict=>"This record changed. Reload to check its current state.";};
+ fn move_error(result:OpportunityMoveResult)->text=match(result){Applied(row)=>"";Forbidden=>"You do not have permission to move this opportunity.";Missing=>"This opportunity is no longer available. The board has been refreshed.";Conflict=>"This opportunity changed since you loaded it. The board has been refreshed.";};
+ fn grow_limits(limits:StageLimits,stage:Stage)->StageLimits=StageLimits {new:if stage_name(stage)=="New" then limits.new+25 else limits.new,screening:if stage_name(stage)=="Screening" then limits.screening+25 else limits.screening,meeting:if stage_name(stage)=="Meeting" then limits.meeting+25 else limits.meeting,proposal:if stage_name(stage)=="Proposal" then limits.proposal+25 else limits.proposal,customer:if stage_name(stage)=="Customer" then limits.customer+25 else limits.customer,lost:if stage_name(stage)=="Lost" then limits.lost+25 else limits.lost};
+ component StageSelect {
+  prop value:Stage;prop disabled:bool;event change:Stage;
+  view {<select class="stage-select" aria-label="Stage" value={stage_name(value)} disabled={disabled} on:change={change(stage_value(event.value))}><option value="New">New</option><option value="Screening">Screening</option><option value="Meeting">Meeting</option><option value="Proposal">Proposal</option><option value="Customer">Customer</option><option value="Lost">Lost</option></select>}
+ }
+ component ReferencePicker {
+  prop label:text;prop value:option<text>;prop search:text;prop choices:ReferenceChoices;prop disabled:bool;
+  event choose:text;event search_change:text;
+  view {<label class="field">{label}<input class="reference-search" type="search" aria-label={"Find "+label} placeholder="Search records" value={search} disabled={disabled} on:input={search_change(event.value)}><select class="reference-select" aria-label={label} value={value_or(value,"")} disabled={disabled} on:change={choose(event.value)}><option value="">None</option>{#if has_value(value) && !any(choices.items,row=>row.id==value_or(value,""))}<option value={value_or(value,"")}>Unavailable record</option>{/if}{#each choices.items as choice key choice.id}<option value={choice.id}>{choice.name}</option>{/each}</select></label>{#if choices.more}<p class="muted">More matches; refine the search.</p>{/if}}
+ }
+ component OpportunityFields {
+  prop value:OpportunityInput;prop disabled:bool;prop companies:ReferenceChoices;prop people:ReferenceChoices;prop members:ReferenceChoices;prop company_search:text;prop person_search:text;prop member_search:text;
+  event name:text;event amount:text;event date:text;event stage:Stage;event company:text;event person:text;event owner:text;event search_company:text;event search_person:text;event search_member:text;
+  view {
+   <label class="field">Name *<input class="opportunity-name" value={value.name} disabled={disabled} on:input={name(event.value)}></label>
+   <label class="field">Amount<input class="opportunity-amount" placeholder="1250.00" value={value_or(value.amount,"")} disabled={disabled} on:input={amount(event.value)}></label>
+   <label class="field">Close date<input class="opportunity-date" type="date" value={value_or(value.close_date,"")} disabled={disabled} on:input={date(event.value)}></label>
+   <label class="field">Stage<StageSelect value={value.stage} disabled={disabled} on:change={stage(event)}></StageSelect></label>
+   <ReferencePicker label="Company" value={value.company_id} search={company_search} choices={companies} disabled={disabled} on:choose={company(event)} on:search_change={search_company(event)}></ReferencePicker>
+   <ReferencePicker label="Point of contact" value={value.point_of_contact_id} search={person_search} choices={people} disabled={disabled} on:choose={person(event)} on:search_change={search_person(event)}></ReferencePicker>
+   <ReferencePicker label="Owner" value={value.owner_id} search={member_search} choices={members} disabled={disabled} on:choose={owner(event)} on:search_change={search_member(event)}></ReferencePicker>
+  }
+ }
+ component OpportunityHeader {
+  prop board:bool;event view_change:bool;event create:Stage;
+  view {<header class="page-header"><h1>Opportunities</h1><div class="view-tabs" role="group" aria-label="View"><button class={if board then "board-tab" else "board-tab secondary"} title={if board then "Current view" else "Switch to board"} on:click={view_change(true)}>By stage</button><button class={if board then "table-tab secondary" else "table-tab"} title={if board then "Switch to table" else "Current view"} on:click={view_change(false)}>All</button></div><span class="spacer"></span><button class="new-opportunity" on:click={create(Stage::New())}>+ New opportunity</button></header>}
+ }
+ actor opportunities {
+  reads opportunity_creation,opportunity_view;
+  uses list_opportunities,company_labels,person_labels,member_labels,observe_route,navigate,choose_opportunity_view,open_opportunity_creator;
+  resource location:RouteLocation=observe_route(RouteInput {});
+  derive current_route:AppRoute=value_or(value_or(location.data,RouteLocation {route:null}).route,AppRoute::Companies());
+  state filter:OpportunityFilter={search:"",company_id:null,point_of_contact_id:null,owner_id:null,amount_min:null,amount_max:null,date_min:null,date_max:null};
+  state stage_filter:option<Stage>=null;state ordering:text="name";state offset:number=0;
+  resource results:OpportunityPage=list_opportunities(OpportunityQuery {filter:filter,stage:stage_filter,sort:ordering,offset:offset}) when opportunity_list_route(current_route) && !opportunity_view.board;
+  derive page:OpportunityPage=value_or(results.data,OpportunityPage {items:[],total:0,next:null});
+  resource companies:ReferenceChoices=company_labels(ReferenceIds {ids:map(filter(page.items,row=>has_value(row.company_id)),row=>value_or(row.company_id,""))}) when opportunity_list_route(current_route) && !opportunity_view.board;
+  resource people:ReferenceChoices=person_labels(ReferenceIds {ids:map(filter(page.items,row=>has_value(row.point_of_contact_id)),row=>value_or(row.point_of_contact_id,""))}) when opportunity_list_route(current_route) && !opportunity_view.board;
+  resource owners:ReferenceChoices=member_labels(ReferenceIds {ids:map(filter(page.items,row=>has_value(row.owner_id)),row=>value_or(row.owner_id,""))}) when opportunity_list_route(current_route) && !opportunity_view.board;
+  action view_change(use_board:bool){invoke choose_opportunity_view(use_board);}
+  action create(stage:Stage){invoke open_opportunity_creator using current=>OpportunityCreateRequest {sequence:current.sequence+1,initial:empty_opportunity(stage)};}
+  action reset(){set offset=0;}action sort(field:text){set ordering=field;set offset=0;}
+  action stage_change(value:text){if(value==""){set stage_filter=null;}else{set stage_filter=stage_value(value);}set offset=0;}
+  action next_page(){set offset=value_or(page.next,offset);}action previous_page(){set offset=if offset>=25 then offset - 25 else 0;}
+  action retry(){refresh results;refresh companies;refresh people;refresh owners;}
+  action choose(id:text) lifetime actor{await navigate(AppRoute::Opportunity(OpportunityId {id:id}));}
+  action company(id:text) lifetime actor{await navigate(AppRoute::Company(CompanyId {id:id}));}
+  action person(id:text) lifetime actor{await navigate(AppRoute::Person(PersonId {id:id}));}
+  view {
+   {#if opportunity_list_route(current_route) && !opportunity_view.board}<Panel>
+    <OpportunityHeader board={false} on:view_change={view_change(event)} on:create={create(event)}></OpportunityHeader>
+    <div class="toolbar"><input type="search" class="search" aria-label="Search opportunities" placeholder="Search opportunities" bind:value={filter.search} on:input={reset()}><select aria-label="Filter stage" value={if has_value(stage_filter) then stage_name(value_or(stage_filter,Stage::New())) else ""} on:change={stage_change(event.value)}><option value="">All stages</option><option>New</option><option>Screening</option><option>Meeting</option><option>Proposal</option><option>Customer</option><option>Lost</option></select><button class="secondary" on:click={retry()}>Refresh</button></div>
+    {#if results.pending}<p class="muted">Loading opportunities…</p>{/if}
+    {#if has_value(results.error)}<div class="error">{value_or(results.error,"")}</div>{:else}
+     {#if page.total==0}<div class="empty">No opportunities found.</div>{:else}
+      <div class="table-wrap"><table><thead><tr><th><button class="company" on:click={sort("name")}>Name</button></th><th>Amount</th><th>Close date</th><th><button class="company" on:click={sort("stage")}>Stage</button></th><th>Company</th><th>Point of contact</th><th>Owner</th></tr></thead><tbody>
+       {#each page.items as opportunity key opportunity.id}<tr><td><button class="company opportunity-link" on:click={choose(opportunity.id)}>{opportunity.name}</button></td><td>{value_or(opportunity.amount,"—")}</td><td>{value_or(opportunity.close_date,"—")}</td><td><span class="stage">{stage_name(opportunity.stage)}</span></td><td>{#if has_value(opportunity.company_id)}<button class="company" on:click={company(value_or(opportunity.company_id,""))}>{reference_label(value_or(companies.data,ReferenceChoices {items:[],more:false}),value_or(opportunity.company_id,""))}</button>{/if}</td><td>{#if has_value(opportunity.point_of_contact_id)}<button class="company" on:click={person(value_or(opportunity.point_of_contact_id,""))}>{reference_label(value_or(people.data,ReferenceChoices {items:[],more:false}),value_or(opportunity.point_of_contact_id,""))}</button>{/if}</td><td>{if has_value(opportunity.owner_id) then reference_label(value_or(owners.data,ReferenceChoices {items:[],more:false}),value_or(opportunity.owner_id,"")) else "—"}</td></tr>{/each}
+      </tbody></table></div><div class="pager"><span class="muted">{page.total} opportunities · showing {offset+1}–{offset+length(page.items)}</span><div class="actions"><button class="secondary" disabled={offset==0} on:click={previous_page()}>Previous</button><button class="secondary" disabled={!has_value(page.next)} on:click={next_page()}>Next</button></div></div>
+     {/if}
+    {/if}
+    {#if has_value(companies.error) || has_value(people.error) || has_value(owners.error)}<p class="error">Some relationship labels could not be loaded. Refresh to retry.</p>{/if}
+   </Panel>{/if}
+  }
+ }
+ fn missing_opportunity()->Opportunity=Opportunity {id:"",name:"",amount:null,close_date:null,stage:Stage::New(),company_id:null,point_of_contact_id:null,owner_id:null,created_at:"",version:0};
+ fn placed_card(card:Opportunity,to:Stage)->Opportunity=Opportunity {id:card.id,name:card.name,amount:card.amount,close_date:card.close_date,stage:to,company_id:card.company_id,point_of_contact_id:card.point_of_contact_id,owner_id:card.owner_id,created_at:card.created_at,version:card.version};
+ fn insert_card(rows:list<Opportunity>,card:Opportunity,before:option<text>)->list<Opportunity>=if any(rows,row=>row.id==value_or(before,"")) then flatten(map(rows,row=>if row.id==value_or(before,"") then [card,row] else [row])) else append(rows,card);
+ fn placed_column(column:StageColumn,card:Opportunity,to:Stage,before:option<text>)->StageColumn=StageColumn {stage:column.stage,items:if stage_name(column.stage)==stage_name(to) then insert_card(filter(column.items,row=>row.id!=card.id),placed_card(card,to),before) else filter(column.items,row=>row.id!=card.id),total:column.total,amount:column.amount,more:column.more};
+ fn placement_revision(result:OpportunityMoveResult)->number=match(result){Applied(receipt)=>receipt.revision;Forbidden=>0;Missing=>0;Conflict=>0;};
+ actor pipeline {
+  reads opportunity_creation,opportunity_view,notifications;
+  uses opportunity_board,move_opportunity,company_labels,member_labels,observe_route,navigate,choose_opportunity_view,open_opportunity_creator,publish_notifications,notice_timer;
+  resource location:RouteLocation=observe_route(RouteInput {});
+  derive current_route:AppRoute=value_or(value_or(location.data,RouteLocation {route:null}).route,AppRoute::Companies());
+  state filter:OpportunityFilter={search:"",company_id:null,point_of_contact_id:null,owner_id:null,amount_min:null,amount_max:null,date_min:null,date_max:null};
+  state limits:StageLimits={new:25,screening:25,meeting:25,proposal:25,customer:25,lost:25};
+  state reported_error:text="";
+  state optimistic:bool=false;
+  state moving_card:Opportunity={id:"",name:"",amount:null,close_date:null,stage:{tag:"New",value:null},company_id:null,point_of_contact_id:null,owner_id:null,created_at:"",version:0};
+  state destination:Stage={tag:"New",value:null};
+  state insertion:option<text>=null;
+  state acknowledged:number=0;
+  resource results:OpportunityBoard=opportunity_board(BoardQuery {filter:filter,limits:limits}) when opportunity_list_route(current_route) && opportunity_view.board;
+  derive confirmed:OpportunityBoard=value_or(results.data,OpportunityBoard {revision:0,columns:[]});
+  derive overlay:bool=optimistic && !has_value(move.error) && (acknowledged==0 || confirmed.revision<acknowledged);
+  derive busy:bool=move.pending || overlay;
+  derive board:OpportunityBoard=OpportunityBoard {revision:confirmed.revision,columns:if overlay then map(confirmed.columns,column=>placed_column(column,moving_card,destination,insertion)) else confirmed.columns};
+  interaction stage_move {source Opportunity;target Stage;placement insert;accept(card,to)=!busy;drop move;}
+  derive cards:list<Opportunity>=flatten(map(confirmed.columns,column=>column.items));
+  resource companies:ReferenceChoices=company_labels(ReferenceIds {ids:map(filter(cards,row=>has_value(row.company_id)),row=>value_or(row.company_id,""))}) when opportunity_list_route(current_route) && opportunity_view.board;
+  resource owners:ReferenceChoices=member_labels(ReferenceIds {ids:map(filter(cards,row=>has_value(row.owner_id)),row=>value_or(row.owner_id,""))}) when opportunity_list_route(current_route) && opportunity_view.board;
+  derive transport_error:text=value_or(move.error,"");
+  action view_change(use_board:bool){invoke choose_opportunity_view(use_board);}
+  action create(stage:Stage){invoke open_opportunity_creator using current=>OpportunityCreateRequest {sequence:current.sequence+1,initial:empty_opportunity(stage)};}
+  action reset(){set limits=StageLimits {new:25,screening:25,meeting:25,proposal:25,customer:25,lost:25};}
+  action more(stage:Stage){set limits=grow_limits(limits,stage);}
+  action retry(){refresh results;refresh companies;refresh owners;}
+  action choose(id:text) lifetime actor{await navigate(AppRoute::Opportunity(OpportunityId {id:id}));}
+  action company(id:text) lifetime actor{await navigate(AppRoute::Company(CompanyId {id:id}));}
+  action report_error(message:text){invoke publish_notifications using current=>notify(current,message,null);set reported_error=message;set optimistic=false;}
+  action move(card:Opportunity,to:Stage,placement:InsertPlacement) concurrency drop lifetime actor {
+   set reported_error="";set moving_card=card;set destination=to;set insertion=placement.before;set acknowledged=0;set optimistic=true;
+   let result=await move_opportunity(OpportunityMove {id:card.id,expected:card.stage,to:to,before:placement.before,order_revision:confirmed.revision});
+   set acknowledged=placement_revision(result);
+   if(move_error(result)!=""){set optimistic=false;invoke publish_notifications using current=>notify(current,move_error(result),null);}
+  }
+  view {
+   {#if opportunity_list_route(current_route) && opportunity_view.board}<Panel>
+    <OpportunityHeader board={true} on:view_change={view_change(event)} on:create={create(event)}></OpportunityHeader>
+    <div class="toolbar"><input type="search" class="search" disabled={busy} aria-label="Search pipeline" placeholder="Search opportunities" bind:value={filter.search} on:input={reset()}><button class="secondary" on:click={retry()}>Refresh</button>{#if busy}<span class="muted" role="status">Saving placement… Totals refresh after save.</span>{/if}</div>
+    {#if results.pending}<p class="muted">Loading pipeline…</p>{/if}
+    {#if has_value(results.error)}<div class="error">{value_or(results.error,"")}</div>{:else}<div class="board" drag:surface={stage_move} drag:disabled={busy}>
+     {#each board.columns as column key stage_name(column.stage)}<section class="column" drag:target={stage_move} drag:key={stage_name(column.stage)} drag:value={column.stage} drag:label={stage_name(column.stage)+" column"} aria-label={stage_name(column.stage)+" column"}>
+      <div class="column-header"><span class="stage">{stage_name(column.stage)}</span><span class="muted">{if overlay then "…" else text(column.total)}</span><span class="sum">{if overlay then "…" else column.amount}</span><button class="secondary" aria-label={"New opportunity in "+stage_name(column.stage)} on:click={create(column.stage)}>+</button></div>
+      <div class="column-cards">{#each column.items as card key card.id}<article class="card" drag:preview="clone" drag:animate="layout"><button class="secondary drag-handle" drag:source={stage_move} drag:key={card.id} drag:value={card} drag:label={card.name} disabled={busy} aria-label={"Move "+card.name+". Space to pick up, arrows to choose a stage, Space to drop, Escape to cancel."}>⠿ Move</button><button class="company card-title" on:click={choose(card.id)}>{card.name}</button>
+       {#if has_value(card.company_id)}<button class="company" on:click={company(value_or(card.company_id,""))}>{reference_label(value_or(companies.data,ReferenceChoices {items:[],more:false}),value_or(card.company_id,""))}</button>{/if}
+       <div class="card-row"><span>{value_or(card.amount,"—")}</span><span>{value_or(card.close_date,"")}</span><span>{if has_value(card.owner_id) then reference_label(value_or(owners.data,ReferenceChoices {items:[],more:false}),value_or(card.owner_id,"")) else ""}</span></div>
+       <StageSelect value={card.stage} disabled={busy} on:change={move(card,event,InsertPlacement {before:null})}></StageSelect>
+      </article>{/each}
+      {#if column.more}{#if length(column.items)<150}<button class="secondary load-more" disabled={results.pending} on:click={more(column.stage)}>Load more</button>{:else}<p class="muted">Showing 150 matches. Refine the search to see other opportunities.</p>{/if}{/if}
+      </div>
+     </section>{/each}
+    </div>{/if}
+    {#if has_value(companies.error) || has_value(owners.error)}<p class="error">Some relationship labels could not be loaded. Refresh to retry.</p>{/if}
+   </Panel>{/if}
+   {#if transport_error!="" && transport_error!=reported_error}<host class="timer" capability="notice_timer" value={Timer {milliseconds:0,token:transport_error}} on:event={report_error(transport_error)}></host>{/if}
+  }
+ }
+ actor opportunity_creator {
+  reads opportunity_creation;
+  uses create_opportunity,company_choices,person_choices,member_choices,navigate;
+  state closed:number=0;state attempted:number=0;state draft_for:number=0;
+  state draft:OpportunityInput={name:"",amount:null,close_date:null,stage:{tag:"New",value:null},company_id:null,point_of_contact_id:null,owner_id:null};
+  state company_search:text="";state person_search:text="";state member_search:text="";
+  derive current:OpportunityInput=if draft_for==opportunity_creation.request.sequence then draft else opportunity_creation.request.initial;
+  derive company_query:text=if draft_for==opportunity_creation.request.sequence then company_search else "";
+  derive person_query:text=if draft_for==opportunity_creation.request.sequence then person_search else "";
+  derive member_query:text=if draft_for==opportunity_creation.request.sequence then member_search else "";
+  resource companies:ReferenceChoices=company_choices(ReferenceSearch {search:company_query,selected:current.company_id}) when opportunity_creation.request.sequence>closed;
+  resource people:ReferenceChoices=person_choices(ReferenceSearch {search:person_query,selected:current.point_of_contact_id}) when opportunity_creation.request.sequence>closed;
+  resource members:ReferenceChoices=member_choices(ReferenceSearch {search:member_query,selected:current.owner_id}) when opportunity_creation.request.sequence>closed;
+  action name(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;set draft.name=value;}
+  action amount(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;if(value==""){set draft.amount=null;}else{set draft.amount=value;}}
+  action date(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;if(value==""){set draft.close_date=null;}else{set draft.close_date=value;}}
+  action stage(value:Stage){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;set draft.stage=value;}
+  action company(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;if(value==""){set draft.company_id=null;}else{set draft.company_id=value;}}
+  action person(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;if(value==""){set draft.point_of_contact_id=null;}else{set draft.point_of_contact_id=value;}}
+  action owner(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;if(value==""){set draft.owner_id=null;}else{set draft.owner_id=value;}}
+  action search_company(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;set company_search=value;}
+  action search_person(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;set person_search=value;}
+  action search_member(value:text){set draft=current;set company_search=company_query;set person_search=person_query;set member_search=member_query;set draft_for=opportunity_creation.request.sequence;set member_search=value;}
+  action dismiss(request:number){set closed=request;}
+  action create(value:OpportunityInput,request:number) concurrency drop lifetime scope {set attempted=request;let result=await create_opportunity(value);await navigate(AppRoute::Opportunity(OpportunityId {id:result.id}));set closed=request;}
+  view {{#if opportunity_creation.request.sequence>closed}{#each [opportunity_creation.request.sequence] as request key request}
+   <Drawer title="New opportunity" on:dismiss={dismiss(request)}><form class="drawer-form" on:submit={create(current,request)}><div class="drawer-body">
+    <OpportunityFields value={current} disabled={create.pending} companies={value_or(companies.data,ReferenceChoices {items:[],more:false})} people={value_or(people.data,ReferenceChoices {items:[],more:false})} members={value_or(members.data,ReferenceChoices {items:[],more:false})} company_search={company_query} person_search={person_query} member_search={member_query} on:name={name(event)} on:amount={amount(event)} on:date={date(event)} on:stage={stage(event)} on:company={company(event)} on:person={person(event)} on:owner={owner(event)} on:search_company={search_company(event)} on:search_person={search_person(event)} on:search_member={search_member(event)}></OpportunityFields>
+    {#if has_value(companies.error) || has_value(people.error) || has_value(members.error)}<p class="error">A relationship lookup failed. Change the search to retry.</p>{/if}
+    {#if attempted==request && has_value(create.error)}<p class="error">{value_or(create.error,"")}</p>{/if}
+   </div><footer class="drawer-footer"><button class="secondary" on:click={dismiss(request)}>Cancel</button><button type="submit" disabled={create.pending || !valid_opportunity(current)}>{if create.pending then "Creating…" else "Create opportunity"}</button></footer></form></Drawer>
+  {/each}{/if}}
+ }
+ actor opportunity_editor {
+  reads notifications;
+  uses get_opportunity,update_opportunity,delete_opportunity,opportunity_timeline,company_choices,person_choices,member_choices,observe_route,navigate,publish_notifications,notice_timer;
+  resource location:RouteLocation=observe_route(RouteInput {});
+  derive current_route:AppRoute=value_or(value_or(location.data,RouteLocation {route:null}).route,AppRoute::Companies());
+  derive selected_id:text=route_opportunity(current_route);
+  state draft:Opportunity={id:"",name:"",amount:null,close_date:null,stage:{tag:"New",value:null},company_id:null,point_of_contact_id:null,owner_id:null,created_at:"",version:0};
+  state baseline:Opportunity={id:"",name:"",amount:null,close_date:null,stage:{tag:"New",value:null},company_id:null,point_of_contact_id:null,owner_id:null,created_at:"",version:0};
+  state saved:bool=false;state force_load:bool=false;state reported_error:text="";
+  state company_search:text="";state person_search:text="";state member_search:text="";
+  resource detail:Opportunity=get_opportunity(OpportunityId {id:selected_id}) when selected_id!="" ready load;
+  resource activity:Timeline=opportunity_timeline(OpportunityId {id:selected_id}) when selected_id!="";
+  resource companies:ReferenceChoices=company_choices(ReferenceSearch {search:company_search,selected:draft.company_id}) when selected_id!="";
+  resource people:ReferenceChoices=person_choices(ReferenceSearch {search:person_search,selected:draft.point_of_contact_id}) when selected_id!="";
+  resource members:ReferenceChoices=member_choices(ReferenceSearch {search:member_search,selected:draft.owner_id}) when selected_id!="";
+  derive transport_error:text=value_or(remove.error,"");
+  action load(row:Opportunity){set saved=if row.id==draft.id then saved else false;if(row.id!=draft.id){set company_search="";set person_search="";set member_search="";}if(force_load || row.id!=draft.id || same_opportunity(draft,baseline)){set draft=row;}set baseline=row;set force_load=false;}
+  action name(value:text){set draft.name=value;set saved=false;set force_load=false;}
+  action amount(value:text){if(value==""){set draft.amount=null;}else{set draft.amount=value;}set saved=false;set force_load=false;}
+  action date(value:text){if(value==""){set draft.close_date=null;}else{set draft.close_date=value;}set saved=false;set force_load=false;}
+  action stage(value:Stage){set draft.stage=value;set saved=false;set force_load=false;}
+  action company(value:text){if(value==""){set draft.company_id=null;}else{set draft.company_id=value;}set saved=false;set force_load=false;}
+  action person(value:text){if(value==""){set draft.point_of_contact_id=null;}else{set draft.point_of_contact_id=value;}set saved=false;set force_load=false;}
+  action owner(value:text){if(value==""){set draft.owner_id=null;}else{set draft.owner_id=value;}set saved=false;set force_load=false;}
+  action search_company(value:text){set company_search=value;}
+  action search_person(value:text){set person_search=value;}
+  action search_member(value:text){set member_search=value;}
+  action cancel(){set draft=value_or(detail.data,draft);set saved=false;set force_load=false;}
+  action reload(){set force_load=true;refresh detail;}
+  action retry_activity(){refresh activity;}
+  action back_to_list() lifetime actor{await navigate(AppRoute::Opportunities());}
+  action open_company(id:text) lifetime actor{await navigate(AppRoute::Company(CompanyId {id:id}));}
+  action open_person(id:text) lifetime actor{await navigate(AppRoute::Person(PersonId {id:id}));}
+  action save() concurrency drop lifetime scope {if(valid_opportunity(opportunity_input(draft)) && draft.id==selected_id){let result=await update_opportunity(draft);set draft=result;set saved=true;}}
+  action report_error(message:text){invoke publish_notifications using current=>notify(current,message,null);set reported_error=message;}
+  action remove(id:text) concurrency queue lifetime actor {set reported_error="";let outcome=await delete_opportunity(OpportunityId {id:id});if(opportunity_change_applied(outcome)){invoke publish_notifications using current=>notify(current,"Opportunity deleted",AppRoute::Opportunity(changed_opportunity_id(outcome)));await navigate(AppRoute::Opportunities());}else{invoke publish_notifications using current=>notify(current,opportunity_change_error(outcome),null);}}
+  view {
+   {#if selected_id!=""}<Panel><header class="page-header"><button class="secondary" on:click={back_to_list()}>← Opportunities</button><span class="muted">Opportunity details</span><span class="spacer"></span><button class="danger" disabled={remove.pending || detail.pending || !has_value(detail.data)} on:click={remove(selected_id)}>Delete</button></header>
+    {#if detail.pending && draft.id!=selected_id}<p class="empty">Loading opportunity…</p>{:else}{#if has_value(detail.error)}<div class="error"><p>{value_or(detail.error,"")}</p><button class="secondary" on:click={reload()}>Reload profile</button></div>{:else}{#if has_value(detail.data)}
+     <div class="record"><aside class="record-side"><h2>{draft.name}</h2><p class="muted">Created {draft.created_at} · revision {draft.version}</p><form class="stack opportunity-edit" on:submit={save()}>
+      <OpportunityFields value={opportunity_input(draft)} disabled={save.pending} companies={value_or(companies.data,ReferenceChoices {items:[],more:false})} people={value_or(people.data,ReferenceChoices {items:[],more:false})} members={value_or(members.data,ReferenceChoices {items:[],more:false})} company_search={company_search} person_search={person_search} member_search={member_search} on:name={name(event)} on:amount={amount(event)} on:date={date(event)} on:stage={stage(event)} on:company={company(event)} on:person={person(event)} on:owner={owner(event)} on:search_company={search_company(event)} on:search_person={search_person(event)} on:search_member={search_member(event)}></OpportunityFields>
+      {#if has_value(companies.error) || has_value(people.error) || has_value(members.error)}<p class="error">A relationship lookup failed. Change the search to retry.</p>{/if}
+      <div class="actions"><button type="submit" disabled={save.pending || !valid_opportunity(opportunity_input(draft))}>{if save.pending then "Saving…" else "Save changes"}</button><button class="secondary" disabled={save.pending} on:click={cancel()}>Reset</button></div>
+     </form>{#if saved}<p class="success">Opportunity updated.</p>{/if}{#if has_value(save.error)}<div class="error"><p>{value_or(save.error,"")}</p><button class="secondary" on:click={reload()}>Reload latest</button></div>{/if}
+     <div class="related">{#if has_value(draft.company_id)}<button class="company open-company" on:click={open_company(value_or(draft.company_id,""))}>{reference_label(value_or(companies.data,ReferenceChoices {items:[],more:false}),value_or(draft.company_id,""))}</button>{/if}{#if has_value(draft.point_of_contact_id)}<button class="company open-person" on:click={open_person(value_or(draft.point_of_contact_id,""))}>{reference_label(value_or(people.data,ReferenceChoices {items:[],more:false}),value_or(draft.point_of_contact_id,""))}</button>{/if}</div>
+     </aside><section class="record-main">{#if activity.pending}<p class="muted">Loading timeline…</p>{:else}{#if has_value(activity.error)}<div class="error"><p>{value_or(activity.error,"")}</p><button class="secondary" on:click={retry_activity()}>Retry timeline</button></div>{:else}<ActivityList entity="Opportunity" timeline={value_or(activity.data,Timeline {events:[],partial:false})}></ActivityList>{/if}{/if}</section></div>
+    {/if}{/if}{/if}
+   </Panel>{/if}
+   {#if transport_error!="" && transport_error!=reported_error}<host class="timer" capability="notice_timer" value={Timer {milliseconds:0,token:transport_error}} on:event={report_error(transport_error)}></host>{/if}
+  }
+ }
+ actor notifier {
+  reads notifications;
+  uses publish_notifications,restore_company,restore_person,restore_opportunity,navigate,notice_timer;
+  state reported_error:text="";
+  derive transport_error:text=value_or(undo.error,"");
+  action report_error(message:text){invoke publish_notifications using current=>notify(current,message,null);set reported_error=message;}
+  action expire(sequence:number){invoke publish_notifications using current=>dismiss_notification(current,sequence);}
+  action undo(route:AppRoute,sequence:number) concurrency queue lifetime actor {
+   set reported_error="";
+   invoke publish_notifications using current=>dismiss_notification(current,sequence);
+   if(route_company(route)!="") {
+    let company=await restore_company(CompanyId {id:route_company(route)});
+    if(change_applied(company)){await navigate(AppRoute::Company(changed_id(company)));}
+    else {invoke publish_notifications using current=>notify(current,change_error(company),null);}
+   } else {
+    if(route_person(route)!="") {
+     let person=await restore_person(PersonId {id:route_person(route)});
+     if(person_change_applied(person)){await navigate(AppRoute::Person(changed_person_id(person)));}
+     else {invoke publish_notifications using current=>notify(current,person_change_error(person),null);}
+    } else {if(route_opportunity(route)!=""){let opportunity=await restore_opportunity(OpportunityId {id:route_opportunity(route)});if(opportunity_change_applied(opportunity)){await navigate(AppRoute::Opportunity(changed_opportunity_id(opportunity)));}else{invoke publish_notifications using current=>notify(current,opportunity_change_error(opportunity),null);}}
+    }
+   }
+  }
+  view {
+   <div class="toasts" role="status" aria-live="polite">
+    {#each notifications.queue.items as notice key notice.sequence}
+     <div class={if has_value(notice.undo) then "toast info" else "toast error"}><span>{notice.message}</span>
+      {#if has_value(notice.undo)}<button on:click={undo(value_or(notice.undo,AppRoute::Companies()),notice.sequence)}>Undo</button>{/if}
+      <host class="timer" capability="notice_timer" value={Timer {milliseconds:if has_value(notice.undo) then 7000 else 4500,token:text(notice.sequence)}} on:event={expire(notice.sequence)}></host>
+     </div>
+    {/each}
+   </div>
+   {#if transport_error!="" && transport_error!=reported_error}<host class="timer" capability="notice_timer" value={Timer {milliseconds:0,token:transport_error}} on:event={report_error(transport_error)}></host>{/if}
+  }
+ }
+}
+

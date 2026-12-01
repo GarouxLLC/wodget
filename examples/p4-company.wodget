@@ -1,0 +1,166 @@
+app "Company workspace — owned forms" {
+ layout workspace;
+ type Money=decimal {precision:18;scale:2;};
+ type Int32=integer {bits:32;signed:true;};
+ type Id=uuid;
+ type Moment=instant;
+ record Company {
+  id:Id; name:text; domain_name:option<text>; employees:option<Int32>;
+  annual_recurring_revenue:option<Money>; address:option<text>; linkedin_url:option<text>;
+  ideal_customer_profile:bool; account_owner_id:option<Id>; created_by:text; created_at:Moment;
+ }
+ record CompanyEdit {name:text;domain_name:option<text>;annual_recurring_revenue:option<Money>;}
+ record CompanyKey {id:Id;}
+ record SaveCompany {id:Id;changes:patch<CompanyEdit>;}
+ record SavedId {id:Id;}
+ union SaveResult {Saved(SavedId);Missing;Rejected;Invalid;}
+ capability read_company query(CompanyKey)->Company;
+ capability update_company mutation(SaveCompany)->SaveResult invalidates read_company when Saved;
+ fn editable(company:Company)->CompanyEdit=CompanyEdit {name:company.name,domain_name:company.domain_name,annual_recurring_revenue:company.annual_recurring_revenue};
+ style {
+  :root {--bg:#f7f7f7;--panel:#ffffff;--border:#ebebeb;--text:#333333;--text-2:#666666;--accent:#1961ed;--accent-soft:#e8efff;--danger:#d6331c;}
+  body {background:var(--bg);color:var(--text);font-family:Inter,ui-sans-serif,system-ui;font-size:13px;}
+  .workspace {display:grid;grid-template-columns:minmax(0,1fr);padding:32px;gap:16px;}
+  .workspace > div {display:flex;flex-direction:column;gap:16px;}
+  section {background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:24px;max-width:780px;}
+  .eyebrow {color:#82858c;font-size:12px;letter-spacing:1px;text-transform:uppercase;}
+  h1 {font-size:24px;margin:8px 0 24px;}
+  label {display:flex;flex-direction:column;gap:8px;margin:18px 0;color:#626773;font-size:13px;}
+  .check {flex-direction:row;align-items:center;}
+  input {border:1px solid #dfe1e6;border-radius:6px;padding:10px;font-family:system-ui;color:#303238;}
+  button {border:1px solid #dadce2;border-radius:6px;background:#ffffff;padding:9px 14px;margin:4px;color:#454851;}
+  .save {background:var(--accent);color:#ffffff;border-color:var(--accent);}
+  .status {background:var(--accent-soft);border-radius:6px;padding:12px;}
+  .error {color:var(--danger);}
+  .muted {color:#7b7e86;font-size:13px;}
+ }
+ record CompanyDraft {name:text;domain:text;clear_domain:bool;revenue:text;}
+ record NameDraft {name:text;}
+ record CreateDraft {name:text;domain:text;}
+ record NewCompany {name:text;domain:text;employees:number;city:text;icp:bool;}
+ record CreatedCompany {id:text;name:text;domain:text;employees:number;city:text;owner:option<text>;icp:bool;version:number;}
+ capability create_company mutation(NewCompany)->CreatedCompany;
+ fn to_draft(c:Company,zero:Money)->CompanyDraft=CompanyDraft {name:c.name,domain:value_or(c.domain_name,""),clear_domain:!has_value(c.domain_name),revenue:if has_value(c.annual_recurring_revenue) then text(value_or(c.annual_recurring_revenue,zero)) else ""};
+ fn to_edit(d:CompanyDraft)->CompanyEdit=CompanyEdit {name:trim(d.name),domain_name:if d.clear_domain then null else d.domain,annual_recurring_revenue:Money(d.revenue)};
+ fn validate_company(d:CompanyDraft)->list<issue<CompanyDraft>>=flatten([
+  if length(trim(d.name))==0 then [field_issue(d,"name","required","Company name is required.")] else [],
+  if d.revenue!="" && !has_value(Money(d.revenue)) then [field_issue(d,"revenue","invalid","Enter an exact amount with two decimal places.")] else [],
+  if d.clear_domain && d.domain!="" then [field_issue(d,"domain","conflict","Clear the domain text before selecting null.")] else []
+ ]);
+ fn validate_create(d:CreateDraft)->list<issue<CreateDraft>>=if length(trim(d.name))==0 || length(d.name)>120 then [field_issue(d,"name","required","Enter a company name up to 120 characters.")] else if length(d.domain)>200 then [field_issue(d,"domain","invalid","Domain is limited to 200 characters.")] else [];
+ component TextField {
+  prop label:text;prop value:text;prop css:text;prop disabled:bool;
+  event change:text;event touched:bool;
+  view {<label>{label}<input class={css} value={value} disabled={disabled} on:input={change(event.value)} on:blur={touched(true)}></label>}
+ }
+ component ErrorSummary {
+  prop messages:list<text>;
+  view {<div role="alert">{#each messages as message key message}<p class="error">{message}</p>{/each}</div>}
+ }
+ actor editor {
+  uses read_company,update_company,create_company;
+  state company_id:Id="00000000-0000-4000-8000-000000000001";
+  state zero:Money="0.00";
+  state loaded:bool=false;
+  state uncertain:bool=false;
+  state create_uncertain:bool=false;
+  state message:text="Loading…";
+  state created:text="";
+  form details:CompanyDraft={name:"",domain:"",clear_domain:true,revenue:""};
+  form inline:NameDraft={name:""};
+  form creator:CreateDraft={name:"",domain:""};
+  resource company:Company=read_company(CompanyKey {id:company_id}) ready initialize;
+  derive issues:list<issue<CompanyDraft>>=form_issues(details,validate_company(details.draft));
+  derive create_issues:list<issue<CreateDraft>>=form_issues(creator,validate_create(creator.draft));
+  action initialize(value:Company){update details using f=>form_refresh(f,to_draft(value,zero),save.pending || uncertain);update inline using f=>form_refresh(f,NameDraft {name:value.name},save_inline.pending || uncertain);if(!loaded){set message="Ready";}set loaded=true;}
+  action name(value:text){set details.draft.name=value;}
+  action domain(value:text){set details.draft.domain=value;}
+  action revenue(value:text){set details.draft.revenue=value;}
+  action touch_name(value:bool){update details using f=>form_touch(f,"name");}
+  action touch_domain(value:bool){update details using f=>form_touch(f,"domain");}
+  action touch_revenue(value:bool){update details using f=>form_touch(f,"revenue");}
+  action create_name(value:text){set creator.draft.name=value;}
+  action create_domain(value:text){set creator.draft.domain=value;}
+  action create_touch(value:bool){update creator using f=>form_touch(f,"name");}
+  action refresh(){refresh company;}
+  action replace_record() {await settled reload=read_company(CompanyKey {id:company_id});match(reload){Returned(value)=>{update details using f=>form_reset(f,to_draft(value,zero));update inline using f=>form_reset(f,NameDraft {name:value.name});set uncertain=false;set message="Draft replaced with current server values; previous writes remain unconfirmed.";}Failed(problem)=>{set message="Read failed; draft retained.";}Unknown(receipt)=>{set message="Read unconfirmed; draft retained.";}Cancelled=>{set message="Read cancelled; draft retained.";}}}
+  action save(ticket:submission<CompanyDraft>) concurrency drop lifetime actor {
+   update details using f=>form_submit(f);
+   if(length(validate_company(ticket.draft))==0 && !patch_empty(changes(to_edit(ticket.baseline),to_edit(ticket.draft)))) {
+    await settled result=update_company(SaveCompany {id:company_id,changes:changes(to_edit(ticket.baseline),to_edit(ticket.draft))});
+    match(result){
+     Returned(receipt)=>{match(receipt){
+      Saved(saved)=>{
+       await settled reread=read_company(CompanyKey {id:saved.id});
+       match(reread){
+        Returned(canonical)=>{update details using f=>form_accept(f,ticket,to_draft(canonical,zero));set message="Saved. Newer edits are preserved.";}
+        Failed(problem)=>{set message="Saved; refresh unavailable. Draft retained.";}
+        Unknown(unconfirmed)=>{set message="Saved; refresh unconfirmed. Draft retained.";}
+        Cancelled=>{set message="Saved; refresh cancelled. Draft retained.";}
+       }
+      }
+      Missing=>{update details using f=>form_errors(f,ticket,[form_issue(ticket.draft,"server","Company no longer exists.")]);}
+      Rejected=>{update details using f=>form_errors(f,ticket,[form_issue(ticket.draft,"server","The server refused the change.")]);}
+      Invalid=>{update details using f=>form_errors(f,ticket,[form_issue(ticket.draft,"server","The server rejected the patch.")]);}
+     }}
+     Failed(problem)=>{set message="Save failed: "+text(problem.code);}
+     Unknown(unconfirmed)=>{set uncertain=true;set message="Write unconfirmed. Reconcile before retrying.";}
+     Cancelled=>{set message="Cancelled before dispatch.";}
+    }
+   }
+  }
+  action save_inline(ticket:submission<NameDraft>) concurrency drop lifetime actor {
+   update inline using f=>form_submit(f);
+   if(length(trim(ticket.draft.name))>0){
+    await settled result=update_company(SaveCompany {id:company_id,changes:patch CompanyEdit {name:trim(ticket.draft.name)}});
+    match(result){
+     Returned(receipt)=>{match(receipt){
+      Saved(saved)=>{await settled reread=read_company(CompanyKey {id:saved.id});match(reread){
+       Returned(c)=>{update inline using f=>form_accept(f,ticket,NameDraft {name:c.name});set message="Inline name saved.";}
+       Failed(problem)=>{set message="Inline name saved; refresh unavailable.";}
+       Unknown(unconfirmed)=>{set message="Inline name saved; refresh unconfirmed.";}
+       Cancelled=>{set message="Inline name saved; refresh cancelled.";}
+      }}
+      Missing=>{set message="Company missing.";}Rejected=>{set message="Inline save refused.";}Invalid=>{set message="Inline save invalid.";}
+     }}
+     Failed(problem)=>{set message="Inline save failed.";}Unknown(unconfirmed)=>{set uncertain=true;set message="Inline write unconfirmed.";}Cancelled=>{set message="Inline save cancelled.";}
+    }
+   }
+  }
+  action create(ticket:submission<CreateDraft>) concurrency drop lifetime actor {
+   update creator using f=>form_submit(f);
+   if(length(validate_create(ticket.draft))==0){
+    await settled result=create_company(NewCompany {name:trim(ticket.draft.name),domain:ticket.draft.domain,employees:0,city:"",icp:false});
+    match(result){
+     Returned(c)=>{update creator using f=>form_accept(f,ticket,CreateDraft {name:c.name,domain:c.domain});set created=c.id;set message="Company created.";}
+     Failed(problem)=>{set message="Create failed.";}Unknown(unconfirmed)=>{set create_uncertain=true;set message="Create unconfirmed; do not retry automatically.";}Cancelled=>{set message="Create cancelled.";}
+    }
+   }
+  }
+  view {
+   <section><p class="eyebrow">Workspace / Companies / Details</p><h1>Company details</h1>
+    <TextField label="Name" value={details.draft.name} css="name" disabled={!loaded} on:change={name(event)} on:touched={touch_name(event)}></TextField>
+    <TextField label="Domain" value={details.draft.domain} css="domain" disabled={!loaded} on:change={domain(event)} on:touched={touch_domain(event)}></TextField>
+    <label class="check"><input class="null-domain" type="checkbox" bind:checked={details.draft.clear_domain}>Store domain as null</label>
+    <TextField label="Annual revenue" value={details.draft.revenue} css="revenue" disabled={!loaded} on:change={revenue(event)} on:touched={touch_revenue(event)}></TextField>
+    <ErrorSummary messages={map(filter(issues,i=>details.submitted || (value_or(i.field,"")=="name" && details.touched.name) || (value_or(i.field,"")=="domain" && details.touched.domain) || (value_or(i.field,"")=="revenue" && details.touched.revenue) || !has_value(i.field)),i=>i.message)}></ErrorSummary>
+    <p class="dirty">Unsaved changes: {details.dirty}</p>
+    <button class="save" on:click={save(form_capture(details))} disabled={!loaded || save.pending || save_inline.pending || uncertain}>Save changes</button>
+    <button class="refresh" on:click={refresh()} disabled={!loaded}>Background refresh</button>
+    <button class="reset" on:click={replace_record()} disabled={!loaded || replace_record.pending || save.pending || save_inline.pending}>Replace draft</button>
+    <p class="status" role="status">{message}</p>
+   </section>
+   <section><h2>Inline name</h2><input class="inline-name" bind:value={inline.draft.name} disabled={!loaded}>
+    <button class="inline-save" on:click={save_inline(form_capture(inline))} disabled={!loaded || !inline.dirty || save.pending || save_inline.pending || uncertain}>Save name</button>
+    {#if inline.submitted && length(trim(inline.draft.name))==0}<p role="alert">Name is required.</p>{/if}
+   </section>
+   <section><h2>Create company</h2>
+    <TextField label="New company name" value={creator.draft.name} css="create-name" disabled={false} on:change={create_name(event)} on:touched={create_touch(event)}></TextField>
+    <TextField label="New company domain" value={creator.draft.domain} css="create-domain" disabled={false} on:change={create_domain(event)} on:touched={create_touch(event)}></TextField>
+    {#if creator.submitted}<ErrorSummary messages={map(create_issues,i=>i.message)}></ErrorSummary>{/if}
+    <button class="create" on:click={create(form_capture(creator))} disabled={create.pending || create_uncertain}>Create company</button><p class="created">{created}</p>{#if create_uncertain}<p class="create-uncertain" role="alert">Creation is unconfirmed. Reading another company cannot reconcile this request.</p>{/if}
+    <p class="muted">Synthetic local create operation; full field coverage follows in P7.</p>
+   </section>
+  }
+ }
+}

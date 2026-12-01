@@ -1,0 +1,161 @@
+/* Host page around the Wodget site app: its tokens, the no-JavaScript
+   notice and the sandboxed preview panel, sharing the Wodget site theme (see
+   site.css). chrome.css, loaded after this file, draws the same header and
+   footer as the static pages. The app styles itself and bundles its own
+   Outfit faces; these faces serve the header, footer and panel.
+
+   Every page follows the system colour scheme. The app cannot honour a theme
+   attribute on the root: Wodget admits no app style that qualifies host
+   structure (UIX_STYLE_HOST_SELECTOR), so no page offers a theme switch. */
+
+@font-face {
+  font-family: "Outfit";
+  src: url("fonts/Outfit-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Outfit";
+  src: url("fonts/Outfit-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: light;
+  --ground: #f4f6f4;
+  --surface: #ffffff;
+  --line: #dde3dc;
+  --ink: #262b26;
+  --ink-2: #5e6b57;
+  --link: #0f5f54;
+  --link-hover: #12786a;
+  --teal: #66decc;
+  --teal-deep: #12786a;
+  --rail: #1b201b;
+  --rail-2: #232922;
+  --rail-line: #333a32;
+  --rail-fg: #c6cfc3;
+  --r: 6px;
+  --sans: "Outfit", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --page-width: 1200px;
+  --header-height: 56px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --ground: #171b17;
+    --surface: #1f241e;
+    --line: #333a32;
+    --ink: #e8ede7;
+    --ink-2: #a8b4a4;
+    --link: #7fe3d3;
+    --link-hover: #a6eee2;
+    --teal-deep: #66decc;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+}
+
+.host-noscript {
+  max-width: 1152px;
+  margin: 32px auto;
+  padding: 0 24px;
+  font-family: "Outfit", system-ui, sans-serif;
+}
+
+.host-noscript a {
+  color: var(--link);
+}
+
+.preview-panel {
+  position: fixed;
+  top: 72px;
+  right: 16px;
+  bottom: 16px;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  width: min(460px, calc(100vw - 32px));
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.28);
+}
+
+.preview-panel[hidden] {
+  display: none;
+}
+
+.preview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  background: var(--rail);
+  color: var(--rail-fg);
+  font: 13px "Outfit", system-ui, sans-serif;
+}
+
+.preview-bar button {
+  padding: 4px 10px;
+  color: #ffffff;
+  background: var(--rail-2);
+  border: 1px solid var(--rail-line);
+  border-radius: 6px;
+  font: 500 13px "Outfit", system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.preview-bar button:hover {
+  border-color: var(--teal);
+}
+
+.preview-slot {
+  flex: 1;
+  min-height: 0;
+}
+
+/* The preview runs a user's program, which brings its own light styles. */
+.preview-frame {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #ffffff;
+  color-scheme: light;
+}
+
+:focus-visible {
+  outline: 2px solid var(--teal-deep);
+  outline-offset: 2px;
+}
+
+.preview-bar :focus-visible {
+  outline-color: var(--teal);
+}
+
+@media (min-width: 1160px) {
+  body.preview-open #app {
+    margin-right: 480px;
+  }
+}
+
+@media (max-width: 700px) {
+  .preview-panel {
+    top: auto;
+    left: 16px;
+    width: auto;
+    height: 60vh;
+  }
+}

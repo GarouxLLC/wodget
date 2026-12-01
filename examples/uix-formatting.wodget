@@ -1,0 +1,41 @@
+app "Deterministic presentation" {
+  layout workspace;
+  type Amount = decimal { precision: 18; scale: 2; };
+  type Count = integer { bits: 64; signed: false; };
+  type Day = date;
+  type Moment = instant;
+  actor main {
+    state amount:Amount="1234.50";
+    state count:Count="12345";
+    state bytes:Count="1536";
+    state day:Day="2026-10-30";
+    state instant:Moment="2026-10-30T15:05:09.000Z";
+    state now:Moment="2026-10-30T15:10:09.000Z";
+    state zone:Zone="utc";
+    state currency:CurrencyCode="USD";
+    state max_fraction:number=2;
+    action change() {
+      set amount=Amount::literal("12.00");
+      set zone=Zone::literal("America/New_York");
+    }
+    action invalid_options() { set max_fraction=21; }
+    action recover() { set max_fraction=2; }
+    view {
+      <h1>Exact values, explicit time</h1>
+      <p class="integer">{format_integer(count,Grouping::literal("grouped"))}</p>
+      <p class="decimal">{format_decimal(amount,DecimalFormat {min_fraction:2,max_fraction:max_fraction,rounding:Rounding::literal("half_even"),grouping:Grouping::literal("grouped")})}</p>
+      <p class="currency">{format_currency(amount,currency,CurrencyFormat {fraction:FractionRule::digits(2),rounding:Rounding::literal("half_even")})}</p>
+      <p class="percent">{format_percent(amount,DecimalFormat {min_fraction:0,max_fraction:1,rounding:Rounding::literal("down"),grouping:Grouping::literal("plain")})}</p>
+      <p class="bytes">{format_bytes(bytes,ByteUnits::literal("binary"))}</p>
+      <p class="date">{format_date(day,DateStyle::literal("medium"))}</p>
+      <p class="time">{format_time(instant,zone,TimeStyle::literal("seconds"))}</p>
+      <p class="instant">{format_instant(instant,zone,DateStyle::literal("medium"),TimeStyle::literal("short"))}</p>
+      <p class="elapsed">{format_elapsed(instant,now,ElapsedStyle::literal("short"))}</p>
+      <p class="relative">{format_relative_day(instant,now,zone)}</p>
+      <p class="plural">{plural(count,"item","items")}</p>
+      <button class="change" on:click={change()}>Change amount and zone</button>
+      <button class="invalid" on:click={invalid_options()}>Reject invalid options</button>
+      <button class="recover" on:click={recover()}>Restore options</button>
+    }
+  }
+}

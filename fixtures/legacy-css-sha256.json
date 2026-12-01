@@ -1,0 +1,17 @@
+{
+  "examples/chat.ifc": "4358fadb7c7ca5171fde32fb1e934b08a1e1900c3cfb16424f903a658a6aad9e",
+  "examples/crm-app/app.ifc": "92403fb9d29189db9856f9cf00129a975dab30c8ca12b2df6e67f6070a1d6795",
+  "examples/crm-board/app.ifc": "49458ca92ddba7eb66d01181dc4c741d5ebe7c1c03b0ea6582e2affb5eb7844b",
+  "examples/crm.ifc": "75a77131bf990619ae3e2933e510218a049822a7f98f6f2c9a7a61f702970957",
+  "examples/crm/app.ifc": "9b59e6eb8b019228da700019b5a6d26d7e38336ae59a6ef704d4c4f661a57069",
+  "examples/developer-guide/app.ifc": "22beb77476cf807e8f16f10e24f6ecfde3cb11ef4cd6c00b7b2d3b9b0a28f32c",
+  "examples/intent-playground.ifc": "88436100f739fab6be7fe63fb8b2dfc507bd20194284b66f32af5d49c13e6072",
+  "examples/map.ifc": "9479ce42a09ac2f3fa1f26a567dbb3af165eacd7c9f76b1a3cd55b123e8be00d",
+  "examples/modules/app.ifc": "adaa177c4810eabb730eaf72902cbb6b9c5f377d69199589b75395680f6190f3",
+  "examples/p1-values.ifc": "7c8eaa9937e715789a40c26260fe92d88ecb4d9d8ec82b6dc3a2fe518da993b5",
+  "examples/p2-company.ifc": "b5f1a73d60474693650e7d02a78118ff6c33721b08aba242e55dbc34383fa519",
+  "examples/p4-company.ifc": "2037ceefa4a3f53c2b9637482fec14f390802d8863501c4af2e15a6f0b905903",
+  "examples/p5-company.ifc": "495c04fe76530851d7af0888693e261ecd8a90324e3edaa5a62d71dfef27234b",
+  "examples/p6-workspace.ifc": "880cf53575fad1a7c9194b7c5302b2915dc5aa03a85c15119a0e3d8314018988",
+  "examples/studio.ifc": "8bdb5394cb64ae492f29a8eb7f34d5352927e6e076ddf45eab756baecebffd73"
+}

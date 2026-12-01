@@ -1,0 +1,16 @@
+module {
+  asset outfit_regular: font from "./assets/Outfit-Regular.ttf" licenses ["./assets/OFL.txt"];
+  asset outfit_medium: font from "./assets/Outfit-Medium.ttf" licenses ["./assets/OFL.txt"];
+  export font Outfit {
+    regular: outfit_regular;
+    weight: 400;
+    style: normal;
+    display: swap;
+  }
+  export font OutfitMedium {
+    regular: outfit_medium;
+    weight: 500;
+    style: normal;
+    display: swap;
+  }
+}

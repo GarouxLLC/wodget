@@ -1,0 +1,112 @@
+module {
+  type Invalid = enum {
+    values: ["true", "false"];
+  };
+  export component CommentComposer {
+    prop draft: text;
+    prop reset: number = 0;
+    prop label: text = "Comment";
+    prop submit_label: text = "Add comment";
+    prop disabled: bool = false;
+    prop error: option<text> = null;
+    event changed ? : text;
+    event submitted ? : text;
+    event validity_changed ? : bool;
+    action change(value: text) {
+      emit changed(value);
+    }
+    action submit(value: text) {
+      emit submitted(value);
+    }
+    action validity(value: bool) {
+      emit validity_changed(value);
+    }
+    view {
+      {#each [reset] as generation key generation}
+        <ComposerBody
+          draft={draft}
+          label={label}
+          submit_label={submit_label}
+          disabled={disabled}
+          error={error}
+          on:changed={change(event)}
+          on:submitted={submit(event)}
+          on:validity_changed={validity(event)}
+        ></ComposerBody>
+      {/each}
+    }
+  }
+  component ComposerBody {
+    prop draft: text;
+    prop label: text = "Comment";
+    prop submit_label: text = "Add comment";
+    prop disabled: bool = false;
+    prop error: option<text> = null;
+    state rejected: bool = false;
+    state refusal_generation: number = 0;
+    state announced: bool = false;
+    state rejected_model: text = "";
+    ref entry: element_ref<text_input>;
+    ref problem: element_ref<element>;
+    event changed ? : text;
+    event submitted ? : text;
+    event validity_changed ? : bool;
+    action reconcile(value: text, generation: number) {
+      if (generation == refusal_generation && ( !announced || (rejected && value != rejected_model))) {
+        set announced = true;
+        set rejected = false;
+        emit validity_changed(true);
+      }
+    }
+    action edit(value: text) {
+      if ( !disabled) {
+        set rejected = false;
+        set announced = true;
+        emit changed(value);
+        emit validity_changed(true);
+      }
+    }
+    action invalid() {
+      if ( !disabled) {
+        set announced = true;
+        set refusal_generation = refusal_generation + 1;
+        set rejected = true;
+        set rejected_model = draft;
+        emit validity_changed(false);
+      }
+    }
+    action submit() {
+      if ( !disabled && !(rejected && draft == rejected_model) && trim(draft) != "") {
+        emit submitted(draft);
+      }
+    }
+    view {
+      <div class="ui-comment-composer" on:observe={reconcile(draft, refusal_generation)}>
+        <label for={entry}>{label}</label>
+        <textarea
+          input="draft"
+          ref={entry}
+          value={draft}
+          disabled={disabled}
+          aria-invalid={if has_value(error) || (rejected && draft == rejected_model) then Invalid::literal("true") else Invalid::literal("false")}
+          aria-describedby={if has_value(error) || (rejected && draft == rejected_model) then[problem] else[]}
+          on:input={edit(event.value)}
+          on:valuerejected={invalid()}
+        ></textarea>
+        <p ref={problem} hidden={!has_value(error) && !(rejected && draft == rejected_model)}>{if rejected && draft == rejected_model then "Input exceeds the accepted text limits. Shorten it or discard the draft." else value_or(error, "")}</p>
+        <button
+          type="button"
+          disabled={disabled || (rejected && draft == rejected_model) || trim(draft) == ""}
+          on:click={submit()}
+        >{submit_label}</button>
+      </div>
+    }
+  }
+  style {
+    .ui-comment-composer textarea {
+      display: block;
+      width: 100%;
+      min-height: 96px;
+    }
+  }
+}

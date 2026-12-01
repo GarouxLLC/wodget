@@ -1,0 +1,217 @@
+module {
+  import {
+    key_is,
+    has_key,
+    first_key,
+    last_key,
+    next_key,
+    previous_key
+  } from "./selection.ifc";
+  export record MenuItem<K: Key> {
+    key: K;
+    label: text;
+    disabled: bool;
+    checked: option<bool>;
+  }
+  type CheckedState = enum {
+    values: ["true", "false"];
+  };
+  fn enabled<K: Key>(items: list<MenuItem<K>>) -> list<K> = map(filter(items, item => !item.disabled), item => item.key);
+  fn active_key<K: Key>(items: list<MenuItem<K>>, active: option<K>) -> option<K> = if any(enabled::<K>(items), key => key_is::<K>(key, active)) then active else first_key::<K>(enabled::<K>(items));
+  fn plain(key: KeyEvent) -> bool = !key.composing && !key.alt && !key.ctrl && !key.meta;
+  fn navigation(key: KeyEvent) -> bool = plain(key) && (key.key == "ArrowDown" || key.key == "ArrowUp" || key.key == "Home" || key.key == "End" || key.key == "Escape");
+  export component MenuButton<K: Key> {
+    prop items: list<MenuItem<K>>;
+    prop open: bool;
+    prop opening: bool = false;
+    prop label: text;
+    prop disabled: bool = false;
+    ref trigger: element_ref<focusable>;
+    ref popup: element_ref<element>;
+    refs options: element_ref<focusable> keyed K;
+    state active: option<K> = null;
+    state suppressed: bool = false;
+    state pending: option<K> = null;
+    state request_id: number = 0;
+    state settle_phase: number = 0;
+    event changed: bool;
+    event chosen: K;
+    event focus_requested: element_ref<focusable>;
+    slot item(value: MenuItem<K>, active: bool);
+    action reconcile(value: bool, values: list<MenuItem<K>>, request: number, phase: number, awaiting: bool, unavailable: bool) {
+      if (request == request_id && phase == settle_phase) {
+        if (unavailable) {
+          set pending = null;
+        }
+        if ( !value && !awaiting && has_value(pending)) {
+          if (phase == 2) {
+            set pending = null;
+          } else {
+            set settle_phase = phase + 1;
+          }
+        }
+        if ( !value && !has_value(pending)) {
+          set suppressed = false;
+          set active = null;
+        } else {
+          if (value && !suppressed && !unavailable) {
+            set active = active_key::<K>(values, active);
+            if (has_value(pending)) {
+              set pending = null;
+              match (active) {
+                Some(target) => {
+                  emit focus_requested(options[target]);
+                }
+                None => {}
+              }
+            }
+          }
+        }
+      }
+    }
+    action toggle() {
+      if ( !disabled) {
+        if (open && !suppressed) {
+          set suppressed = true;
+          set pending = null;
+          emit changed(false);
+        } else {
+          set suppressed = false;
+          set active = first_key::<K>(enabled::<K>(items));
+          set pending = active;
+          set settle_phase = 0;
+          set request_id = request_id + 1;
+          emit changed(true);
+        }
+      }
+    }
+    action trigger_key(key: KeyEvent) {
+      if ( !disabled && plain(key) && key.key == "Escape" && ((open && !suppressed) || has_value(pending))) {
+        set suppressed = true;
+        set pending = null;
+        emit changed(false);
+      }
+      if ( !disabled && plain(key) && (key.key == "ArrowUp" || key.key == "ArrowDown")) {
+        set suppressed = false;
+        set active = if key.key == "ArrowUp" then last_key::<K>(enabled::<K>(items)) else first_key::<K>(enabled::<K>(items));
+        set pending = active;
+        set settle_phase = 0;
+        set request_id = request_id + 1;
+        emit changed(true);
+      }
+    }
+    action pick(key: K) {
+      if ( !disabled && open && !suppressed && has_key::<K>(enabled::<K>(items), key)) {
+        set suppressed = true;
+        set pending = null;
+        emit changed(false);
+        emit focus_requested(trigger);
+        emit chosen(key);
+      }
+    }
+    action focus_changed(key: K, within: bool) {
+      if (within && !disabled) {
+        set active = key;
+      }
+    }
+    action left(within: bool) {
+      if ( !within) {
+        set pending = null;
+      }
+      if ( !within && open && !suppressed) {
+        set suppressed = true;
+        emit changed(false);
+      }
+    }
+    action keyboard(key: KeyEvent) {
+      if ( !disabled && open && !suppressed && plain(key)) {
+        if (key.key == "Escape" || key.key == "Tab") {
+          set suppressed = true;
+          set pending = null;
+          emit changed(false);
+          if (key.key == "Escape") {
+            emit focus_requested(trigger);
+          }
+        } else {
+          if (navigation(key)) {
+            set active = active_key::<K>(items, active);
+            set active = if key.key == "Home" then first_key::<K>(enabled::<K>(items)) else if key.key == "End" then last_key::<K>(enabled::<K>(items)) else if key.key == "ArrowUp" then previous_key::<K>(enabled::<K>(items), active, true) else next_key::<K>(enabled::<K>(items), active, true);
+            match (active) {
+              Some(target) => {
+                emit focus_requested(options[target]);
+              }
+              None => {}
+            }
+          }
+        }
+      }
+    }
+    view {
+      <section
+        class="ui-menu"
+        on:observe={reconcile(open, items, request_id, settle_phase, opening, disabled)}
+        on:focuswithin={left(event.within)}
+        focus-fallback={trigger}
+      >
+        <button
+          class="ui-menu-trigger"
+          ref={trigger}
+          disabled={disabled}
+          aria-haspopup="menu"
+          aria-expanded={open && !suppressed && !disabled}
+          aria-controls={popup}
+          on:click={toggle()}
+          on:keydown={trigger_key(event)}
+          event:keydown={prevent: !disabled && plain(event) && (event.key == "ArrowUp" || event.key == "ArrowDown" || (event.key == "Escape" && ((open && !suppressed) || has_value(pending)))), stop: false}
+        >{label}</button>
+        <div
+          class="ui-menu-panel"
+          ref={popup}
+          role="menu"
+          hidden={!open || suppressed || disabled}
+          inert={!open || suppressed || disabled}
+          aria-labelledby={[trigger]}
+          on:keydown={keyboard(event)}
+          event:keydown={prevent: navigation(event), stop: false}
+        >
+          {#each items as item key item.key}
+            {#if has_value(item.checked)}
+              <button
+                class={"ui-menu-item" + (if item.disabled then " ui-menu-disabled" else "") + (if key_is::<K>(item.key, active_key::<K>(items, active)) then " ui-menu-active" else "")}
+                ref={options[item.key]}
+                role="menuitemcheckbox"
+                aria-checked={if value_or(item.checked, false) then CheckedState::literal("true") else CheckedState::literal("false")}
+                disabled={item.disabled}
+                tabindex={if !item.disabled && key_is::<K>(item.key, active_key::<K>(items, active)) then 0 else -1}
+                on:click={pick(item.key)}
+                on:focuswithin={focus_changed(item.key, event.within)}
+              >
+                <slot
+                  name="item"
+                  value={item}
+                  active={key_is::<K>(item.key, active_key::<K>(items, active))}
+                >{item.label}</slot>
+              </button>
+            {:else}
+              <button
+                class={"ui-menu-item" + (if item.disabled then " ui-menu-disabled" else "") + (if key_is::<K>(item.key, active_key::<K>(items, active)) then " ui-menu-active" else "")}
+                ref={options[item.key]}
+                role="menuitem"
+                disabled={item.disabled}
+                tabindex={if !item.disabled && key_is::<K>(item.key, active_key::<K>(items, active)) then 0 else -1}
+                on:click={pick(item.key)}
+                on:focuswithin={focus_changed(item.key, event.within)}
+              >
+                <slot
+                  name="item"
+                  value={item}
+                  active={key_is::<K>(item.key, active_key::<K>(items, active))}
+                >{item.label}</slot>
+              </button>
+            {/if}
+          {/each}
+        </div>
+      </section>
+    }
+  }
+}

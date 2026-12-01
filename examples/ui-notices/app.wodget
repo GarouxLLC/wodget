@@ -1,0 +1,316 @@
+app "Headless notices" {
+  import {
+    Notices,
+    Notice,
+    NoticeKind,
+    NoticeIdentity,
+    NoticeIntent,
+    NoticeAction,
+    same_notice,
+    notice
+  } from "../../libraries/ui/notices.ifc";
+  import {
+    Countdown,
+    CountdownTick
+  } from "../../libraries/ui/countdown.ifc";
+  layout workspace;
+  capability alarm view(Countdown) -> CountdownTick;
+  component Detail {
+    state count: number = 0;
+    action increment() {
+      set count = count + 1;
+    }
+    view {
+      <button class="detail" on:click={increment()}>Inspect</button>
+      <output class="detail-count">{count}</output>
+    }
+  }
+  style {
+    body {
+      font-family: system-ui,sans-serif;
+      line-height: 1.5;
+    }
+    .workspace {
+      max-width: 900px;
+      margin: auto;
+      padding: 24px;
+    }
+    .paper {
+      padding: 20px;
+      background: #fff8ee;
+      border: 2px solid #65543e;
+    }
+    .compact {
+      padding: 12px;
+      background: #edf4ff;
+      border: 1px solid #244c80;
+    }
+    .paper .ui-notice {
+      padding: 12px;
+      margin-bottom: 8px;
+      border: 1px solid #65543e;
+      border-radius: 8px;
+    }
+    .compact .ui-notice {
+      padding: 6px;
+      margin-bottom: 4px;
+      border-left: 4px solid #244c80;
+    }
+    .ui-notice-error {
+      border-color: #9b2424;
+    }
+    .ui-notice-action:focus-visible,.ui-notice-dismiss:focus-visible,.detail:focus-visible {
+      outline: 3px solid currentColor;
+      outline-offset: 2px;
+    }
+  }
+  actor main {
+    uses alarm;
+    state items: list<Notice<text,
+    text>> = [ {
+      identity: {
+        key: "saved",
+        token: "saved-1"
+      },
+      kind: "success",
+      message: "Synthetic company saved",
+      action: null,
+      timeout: null
+    }, {
+      identity: {
+        key: "undo",
+        token: "undo-1"
+      },
+      kind: "info",
+      message: "Synthetic company archived",
+      action: {
+        label: "Undo",
+        intent: "undo archive"
+      },
+      timeout: null
+    }];
+    state other: list<Notice<text,
+    text>> = [ {
+      identity: {
+        key: "other",
+        token: "other-1"
+      },
+      kind: "warning",
+      message: "Independent workspace notice",
+      action: null,
+      timeout: null
+    }];
+    state completion: option<NoticeIdentity<text>> = null;
+    state other_completion: option<NoticeIdentity<text>> = null;
+    state result: text = "";
+    state drops: number = 0;
+    state disabled: bool = false;
+    state paused: bool = false;
+    state mounted: bool = true;
+    state maximum: number = 4;
+    state sequence: number = 0;
+    action completed(key: text, token: text) {
+      set completion = NoticeIdentity<text> {
+        key: key,
+        token: token
+      };
+    }
+    action completed_other(key: text, token: text) {
+      set other_completion = NoticeIdentity<text> {
+        key: key,
+        token: token
+      };
+    }
+    action dismiss(identity: NoticeIdentity<text>) {
+      set items = filter(items, item => !same_notice::<text>(item.identity, identity));
+      set result = "dismissed:" + identity.key;
+    }
+    action expire(identity: NoticeIdentity<text>) {
+      set items = filter(items, item => !same_notice::<text>(item.identity, identity));
+      set result = "expired:" + identity.key;
+    }
+    action choose(intent: NoticeIntent<text, text>) {
+      set items = filter(items, item => !same_notice::<text>(item.identity, intent.identity));
+      set result = intent.value;
+    }
+    action dropped(identities: list<NoticeIdentity<text>>) {
+      set drops = drops + length(identities);
+      set items = filter(items, item => !any(identities, identity => same_notice::<text>(item.identity, identity)));
+    }
+    action other_dismiss(identity: NoticeIdentity<text>) {
+      set other = filter(other, item => !same_notice::<text>(item.identity, identity));
+    }
+    action other_choose(intent: NoticeIntent<text, text>) {
+      set result = intent.value;
+    }
+    action other_dropped(identities: list<NoticeIdentity<text>>) {
+      set other = filter(other, item => !any(identities, identity => same_notice::<text>(item.identity, identity)));
+    }
+    action add() {
+      set sequence = sequence + 1;
+      set items = append(items, Notice<text, text> {
+        identity: NoticeIdentity<text> {
+          key: "n" + text(sequence),
+          token: "t" + text(sequence)
+        },
+        kind: NoticeKind::literal("info"),
+        message: "Queued synthetic notice " + text(sequence),
+        action: null,
+        timeout: null
+      });
+    }
+    action error() {
+      set sequence = sequence + 1;
+      set items = append(items, notice::<text, text>(NoticeIdentity<text> {
+        key: "e" + text(sequence),
+        token: "t" + text(sequence)
+      }, NoticeKind::literal("error"), "Synthetic failure " + text(sequence), null));
+    }
+    action timed() {
+      set sequence = sequence + 1;
+      set items = filter(items, item => item.identity.key != "timed");
+      set items = append(items, Notice<text, text> {
+        identity: NoticeIdentity<text> {
+          key: "timed",
+          token: "timed-" + text(sequence)
+        },
+        kind: NoticeKind::literal("info"),
+        message: "Timed Undo",
+        action: NoticeAction<text> {
+          label: "Undo timed change",
+          intent: "undo timed"
+        },
+        timeout: 500
+      });
+    }
+    action replace_timed() {
+      set sequence = sequence + 1;
+      set items = map(items, item => if item.identity.key == "timed" then Notice<text, text> {
+        identity: NoticeIdentity<text> {
+          key: "timed",
+          token: "timed-" + text(sequence)
+        },
+        kind: item.kind,
+        message: "Replacement timed notice",
+        action: item.action,
+        timeout: 500
+      } else item);
+    }
+    action stale() {
+      set completion = NoticeIdentity<text> {
+        key: "timed",
+        token: "timed-1"
+      };
+    }
+    action duplicate() {
+      set items = append(items, Notice<text, text> {
+        identity: NoticeIdentity<text> {
+          key: "saved",
+          token: "duplicate"
+        },
+        kind: NoticeKind::literal("info"),
+        message: "Duplicate",
+        action: null,
+        timeout: null
+      });
+    }
+    action disable() {
+      set disabled = !disabled;
+    }
+    action pause() {
+      set paused = !paused;
+    }
+    action mount() {
+      set mounted = !mounted;
+    }
+    action narrow() {
+      set maximum = 2;
+    }
+    view {
+      <h1>Reusable notices</h1>
+      <section class="unstyled">
+        <Notices
+          types={text, text}
+          items={other}
+          completion={other_completion}
+          label="Unstyled notices"
+          on:dismissed={other_dismiss(event)}
+          on:expired={other_dismiss(event)}
+          on:action_requested={other_choose(event)}
+          on:dropped={other_dropped(event)}
+        >
+          <fill name="timer" let:identity="identity" let:deadline="deadline">
+            <host
+              capability="alarm"
+              value={deadline}
+              on:event={completed_other(identity.key, event.token)}
+            ></host>
+          </fill>
+        </Notices>
+      </section>
+      {#if mounted}
+        <section class="paper">
+          <Notices
+            types={text, text}
+            items={items}
+            completion={completion}
+            label="Workspace notices"
+            max_visible={maximum}
+            disabled={disabled}
+            paused={paused}
+            on:dismissed={dismiss(event)}
+            on:expired={expire(event)}
+            on:action_requested={choose(event)}
+            on:dropped={dropped(event)}
+          >
+            <fill name="content" let:value="item">
+              <p class="ui-notice-message">{item.message}</p>
+              <Detail></Detail>
+            </fill>
+            <fill name="timer" let:identity="identity" let:deadline="deadline">
+              <host
+                capability="alarm"
+                value={deadline}
+                on:event={completed(identity.key, event.token)}
+              ></host>
+            </fill>
+          </Notices>
+        </section>
+      {/if}
+      <section class="compact">
+        <Notices
+          types={text, text}
+          items={other}
+          completion={other_completion}
+          label="Other notices"
+          on:dismissed={other_dismiss(event)}
+          on:expired={other_dismiss(event)}
+          on:action_requested={other_choose(event)}
+          on:dropped={other_dropped(event)}
+        >
+          <fill name="timer" let:identity="identity" let:deadline="deadline">
+            <host
+              capability="alarm"
+              value={deadline}
+              on:event={completed_other(identity.key, event.token)}
+            ></host>
+          </fill>
+        </Notices>
+      </section>
+      <p class="result">{result}</p>
+      <p class="drops">{drops}</p>
+      <p class="total">{length(items)}</p>
+      <button class="add" on:click={add()}>Add</button>
+      <button class="add-error" on:click={error()}>Add error</button>
+      <button class="timed" on:click={timed()}>Timed notice</button>
+      <button class="replace" on:click={replace_timed()}>Replace timer token</button>
+      <button class="stale" on:click={stale()}>Old receipt</button>
+      <button class="duplicate" on:click={duplicate()}>Duplicate</button>
+      <button class="disable" on:click={disable()}>Disable</button>
+      <button class="pause" on:click={pause()}>Pause</button>
+      <button class="mount" on:click={mount()}>Mount</button>
+      <button class="narrow" on:click={narrow()}>Limit two</button>
+      <button class="outside">Outside</button>
+    }
+  }
+}

@@ -1,0 +1,41 @@
+module {
+  import "./theme.wodget";
+  import {
+    CommentComposer
+  } from "../../libraries/ui/comment-composer.ifc";
+  record Posted {
+    id: number;
+    body: text;
+  }
+  export component CommentComposerDemo {
+    state draft: text = "";
+    state reset: number = 0;
+    state posted: list<Posted> = [];
+    action edit(next: text) {
+      set draft = next;
+    }
+    action submit(value: text) {
+      set posted = append(posted, Posted {
+        id: length(posted),
+        body: value
+      });
+      set draft = "";
+      set reset = reset + 1;
+    }
+    view {
+      <div class="demo">
+        <CommentComposer
+          draft={draft}
+          reset={reset}
+          label="Comment"
+          on:changed={edit(event)}
+          on:submitted={submit(event)}
+        ></CommentComposer>
+        {#each posted as comment key comment.id}
+          <p class="demo-comment">{comment.body}</p>
+        {/each}
+        <p class="demo-state">{text(length(posted))} {if length(posted) == 1 then "comment" else "comments"} posted</p>
+      </div>
+    }
+  }
+}

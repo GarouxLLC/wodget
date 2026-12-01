@@ -1,0 +1,197 @@
+name: Compiler candidate CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+concurrency:
+  group: compiler-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: pwsh
+env:
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "33554432"
+
+jobs:
+  rust:
+    name: Rust / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-17
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup
+      - name: Format and lint public compiler/tooling
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
+          foreach ($manifest in $manifests) {
+            cargo fmt --check --manifest-path $manifest
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            if ($manifest -eq 'harnesses/flow-evidence/Cargo.toml') {
+              cargo clippy --locked --features evidence --all-targets --manifest-path $manifest -- -D warnings
+            } else {
+              cargo clippy --locked --all-targets --manifest-path $manifest -- -D warnings
+            }
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Native tests and explicit evidence-feature regression
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked --lib --tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
+            cargo test --locked --manifest-path $manifest
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          cargo test --locked --features release-evidence --lib flow_contract
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --features release-evidence --test flow_contract_analysis
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo run --locked -- registry-check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Browser compiler and website build with link check (not published)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup target add wasm32-wasip1 --toolchain 1.99.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $repo = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+          $prevEncoded = $env:CARGO_ENCODED_RUSTFLAGS
+          $sep = [string][char]0x1f
+          $flags = @(
+            "--remap-path-prefix=$repo=/wodget",
+            "--remap-path-prefix=$($repo -replace '\\','/')=/wodget",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$($cargoHome -replace '\\','/')=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$($rustupHome -replace '\\','/')=/rustup",
+            "-C", "strip=symbols"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
+          try {
+            cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/wodget-wasm/Cargo.toml
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            $env:CARGO_ENCODED_RUSTFLAGS = $prevEncoded
+          }
+          cargo build --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $compiler = if ($IsWindows) { 'target/debug/wodget.exe' } else { 'target/debug/wodget' }
+          cargo run --locked --manifest-path site/Cargo.toml -- build . target/ci-site "--compiler=$compiler" --wasm=crates/wodget-wasm/target/wasm32-wasip1/release/wodget-wasm.wasm --repository=https://github.com/GarouxLLC/wodget
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Scan generated website and WebAssembly for local path leaks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+          $needles = @(
+            $repo, $cargoHome, $rustupHome,
+            'C:\Users\', 'C:/Users/', '/Users/', '/home/runner/',
+            '.cargo/registry', '.cargo\registry', '.rustup/toolchains', '.rustup\toolchains'
+          ) | Where-Object { $_ } | Select-Object -Unique
+          $enc = [System.Text.Encoding]::GetEncoding('iso-8859-1')
+          $leaks = @()
+          foreach ($file in Get-ChildItem -Path target/ci-site -Recurse -File) {
+            $text = $enc.GetString([System.IO.File]::ReadAllBytes($file.FullName))
+            foreach ($needle in $needles) {
+              if ($text.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $leaks += "$($file.FullName): matched '$needle'"
+              }
+            }
+          }
+          if ($leaks.Count -gt 0) {
+            $leaks | ForEach-Object { Write-Error $_ }
+            exit 1
+          }
+          Write-Host "Site and WebAssembly leak scan passed ($( (Get-ChildItem -Path target/ci-site -Recurse -File).Count ) files checked)."
+  browser:
+    name: Chromium / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-17
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup
+        with:
+          browser: 'true'
+      - name: Explicit browser suites (zero or missing cases fail)
+        run: |
+          foreach ($suite in @('release-browser', 'browser', 'fetch-browser')) {
+            cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- $suite . "target/ci-$suite"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: browser-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            target/ci-release-browser/
+            target/ci-browser/
+            target/ci-fetch-browser/
+          if-no-files-found: error
+          retention-days: 14
+  formal:
+    name: Formal / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-17
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup
+        with:
+          formal: 'true'
+      - name: Both proofs, mutations, production builds and compiler parity
+        run: |
+          foreach ($suite in @('formal', 'fetch-formal')) {
+            cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- $suite . "$env:VERUS_BIN" "target/ci-$suite"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: formal-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            target/ci-formal/*.json
+            target/ci-formal/*.stdout
+            target/ci-formal/*.stderr
+            target/ci-formal/production/
+            target/ci-formal/off-cases/
+            target/ci-formal/on-cases/
+            target/ci-fetch-formal/*.json
+            target/ci-fetch-formal/*.stdout
+            target/ci-fetch-formal/*.stderr
+            target/ci-fetch-formal/production/
+            target/ci-fetch-formal/off-cases/
+            target/ci-fetch-formal/on-cases/
+          if-no-files-found: error
+          retention-days: 14

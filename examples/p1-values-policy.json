@@ -1,0 +1,27 @@
+{
+ "schema_version":3,"data":{},"capabilities":{},
+ "actors":{"main":{"reads":[],"uses":["companies","pipeline"]}},
+ "scalars":{
+  "Money":{"kind":"decimal","precision":18,"scale":2},
+  "Count":{"kind":"integer","bits":64,"signed":true},
+  "Int32":{"kind":"integer","bits":32,"signed":true},
+  "Cursor":{"kind":"text","max_utf8_bytes":32768,"max_utf16_units":8192},
+  "Moment":{"kind":"instant"},"Id":{"kind":"uuid"},
+  "Stage":{"kind":"enum","values":["new","screening","meeting","proposal","customer","lost"]}
+ },
+ "records":{
+  "Empty":{},"PageInput":{"page_size":{"record":"Int32"}},
+  "Company":{"id":{"record":"Id"},"name":"text","domain_name":{"option":"text"},"employees":{"option":{"record":"Int32"}},"annual_recurring_revenue":{"option":{"record":"Money"}},"address":{"option":"text"},"linkedin_url":{"option":"text"},"ideal_customer_profile":"bool","account_owner_id":{"option":{"record":"Id"}},"created_by":"text","created_at":{"record":"Moment"}},
+  "CompanyPage":{"items":{"list":{"record":"Company"}},"has_more":"bool","next_cursor":{"option":{"record":"Cursor"}}},
+  "Group":{"stage":{"record":"Stage"},"count":{"record":"Count"},"amount":{"option":{"record":"Money"}}},
+  "Pipeline":{"items":{"list":{"record":"Group"}},"has_more":"bool","next_cursor":{"option":{"record":"Cursor"}}}
+ },
+ "operations":{
+  "companies":{"kind":"query","input":{"record":"PageInput"},"output":{"record":"CompanyPage"},"binding":"companies"},
+  "pipeline":{"kind":"query","input":{"record":"Empty"},"output":{"record":"Pipeline"},"binding":"pipeline"}
+ },
+ "providers":{
+  "companies":{"transport":"wire","path":"/api/companies","configuration":{"schema_version":1,"operation_id":"crm.list_companies","method":"GET","parameters":[{"field":"page_size","location":"query","name":"page_size"}],"request_bytes":8192,"response_bytes":1000000}},
+  "pipeline":{"transport":"wire","path":"/api/opportunities-pipeline","configuration":{"schema_version":1,"operation_id":"crm.pipeline_summary","method":"GET","parameters":[],"request_bytes":8192,"response_bytes":1000000}}
+ }
+}

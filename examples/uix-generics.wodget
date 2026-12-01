@@ -1,0 +1,48 @@
+app "Generic cells" {
+  layout workspace;
+  record Row {
+    id: text;
+    title: text;
+  }
+  fn keep<T: Value>(value: T) -> T = value;
+  component Cell<T: Value> {
+    prop value: T;
+    state count: number = 0;
+    action increment() {
+      set count = count + 1;
+    }
+    slot content(value: T) required;
+    view {
+      <section class="generic-cell">
+        <slot name="content" value={value}></slot>
+        <button type="button" on:click={increment()}>{text(count)}</button>
+      </section>
+    }
+  }
+  actor main {
+    state rows: list<Row> = [ {
+      id: "a",
+      title: "Alpha"
+    }, {
+      id: "b",
+      title: "Beta"
+    }];
+    action reorder() {
+      set rows = reverse(rows);
+    }
+    action remove() {
+      set rows = take(rows, 1);
+    }
+    view {
+      <button class="reorder" on:click={reorder()}>Reverse</button>
+      <button class="remove" on:click={remove()}>Remove</button>
+      {#each rows as row key row.id}
+        <Cell types={Row} value={keep::<Row>(row)}>
+          <fill name="content" let:value="item">
+            <p>{item.title}</p>
+          </fill>
+        </Cell>
+      {/each}
+    }
+  }
+}

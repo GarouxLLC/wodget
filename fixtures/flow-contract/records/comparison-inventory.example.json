@@ -1,0 +1,66 @@
+{
+  "baseline": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+  "candidate": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+  "changes": [
+    {
+      "class": "loosens",
+      "code": "actor_host_effect_added",
+      "subject": {
+        "actor": "Summary",
+        "effect": "clipboard_write"
+      }
+    },
+    {
+      "class": "loosens",
+      "code": "actor_input_site_added",
+      "subject": {
+        "actor": "Editor",
+        "input": "actor:Editor/search_box"
+      }
+    },
+    {
+      "class": "loosens",
+      "code": "actor_invocation_added",
+      "subject": {
+        "action": "copy_summary",
+        "actor": "Summary",
+        "capability": "copy_text"
+      }
+    },
+    {
+      "class": "tightens",
+      "code": "actor_unnamed_input_sites_decreased",
+      "subject": {
+        "actor": "Editor",
+        "owner": "actor:Editor"
+      }
+    },
+    {
+      "class": "loosens",
+      "code": "actor_use_added",
+      "subject": {
+        "actor": "Summary",
+        "capability": "copy_text"
+      }
+    },
+    {
+      "class": "loosens",
+      "code": "capability_added",
+      "subject": {
+        "capability": "copy_text"
+      }
+    },
+    {
+      "class": "changes",
+      "code": "capability_provider_changed",
+      "subject": {
+        "capability": "summarize"
+      }
+    }
+  ],
+  "compiler_version": "0.0.0-example",
+  "kind": "actor_inventory",
+  "outcome": "compared",
+  "schema_version": 1,
+  "statement": "No changes means the declared actor authority is the same. It says nothing about declared prohibitions. It does not mean the program's flows are the same: a flow the contract does not prohibit can appear or disappear without changing either artifact."
+}

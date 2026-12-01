@@ -1,0 +1,91 @@
+{
+  "schema_version": 3,
+  "data": {
+    "dataset": {
+      "fields": {
+        "points": {
+          "list": {
+            "record": "Point"
+          }
+        }
+      }
+    },
+    "focus": {
+      "fields": {
+        "id": "text"
+      }
+    }
+  },
+  "records": {
+    "Point": {
+      "id": "text",
+      "name": "text",
+      "x": "number",
+      "y": "number",
+      "value": "number",
+      "rank": "number"
+    },
+    "CanvasPoint": {
+      "id": "text",
+      "label": "text",
+      "y": "number",
+      "x": "number"
+    },
+    "CanvasScene": {
+      "selected": "text",
+      "points": {
+        "list": {
+          "record": "CanvasPoint"
+        }
+      }
+    },
+    "CanvasPick": {
+      "id": "text"
+    }
+  },
+  "capabilities": {
+    "select_point": {
+      "store": "focus",
+      "field": "id"
+    }
+  },
+  "actors": {
+    "map": {
+      "reads": [
+        "dataset",
+        "focus"
+      ],
+      "uses": [
+        "select_point"
+      ]
+    },
+    "chart": {
+      "reads": [
+        "dataset",
+        "focus"
+      ],
+      "uses": [
+        "select_point",
+        "plot"
+      ]
+    }
+  },
+  "operations": {
+    "plot": {
+      "binding": "plot",
+      "output": {
+        "record": "CanvasPick"
+      },
+      "kind": "view",
+      "input": {
+        "record": "CanvasScene"
+      }
+    }
+  },
+  "providers": {
+    "plot": {
+      "adapter": "canvas_points",
+      "transport": "host"
+    }
+  }
+}

@@ -1,0 +1,10 @@
+module {
+  export component BoardStatus {
+    prop pending: bool;
+    prop error: option<text>;
+    prop complete: bool;
+    view {
+      <p class="muted" role="status">{if pending then "Loading…" else if has_value(error) then "Read failed; refresh to retry." else if complete then "All matching cards loaded" else "Partial · more cards available"}</p>
+    }
+  }
+}

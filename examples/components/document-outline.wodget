@@ -1,0 +1,43 @@
+module {
+  import "./theme.wodget";
+  import {
+    DocumentOutline,
+    OutlineItem
+  } from "../../libraries/ui/document-outline.ifc";
+  export component DocumentOutlineDemo {
+    state items: list<OutlineItem> = [ {
+      node: "intro",
+      level: 1,
+      text: "Introduction"
+    }, {
+      node: "values",
+      level: 2,
+      text: "Values are typed"
+    }, {
+      node: "actors",
+      level: 2,
+      text: "Actors own authority"
+    }, {
+      node: "limits",
+      level: 1,
+      text: "What the compiler checks"
+    }];
+    state reading: text = "intro";
+    action choose(node: text) {
+      set reading = node;
+    }
+    view {
+      <div class="demo">
+        <DocumentOutline
+          items={items}
+          label="Guide outline"
+          current={reading}
+          on:chosen={choose(event)}
+        ></DocumentOutline>
+        <p class="demo-state">
+          The reader would scroll to <span class="demo-current">{reading}</span>
+        </p>
+      </div>
+    }
+  }
+}

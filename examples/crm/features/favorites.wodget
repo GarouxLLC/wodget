@@ -1,0 +1,70 @@
+module {
+  import {
+    Id,
+    Int,
+    Moment
+  } from "../model/primitives.wodget";
+  export record favoriteRow {
+    id: Id;
+    workspace_member_id: Id;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+    position: Int;
+    created_by: text;
+    created_at: Moment;
+  }
+  export record favoriteEdit {
+    workspace_member_id: Id;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+    position: Int;
+  }
+  export record favoriteDraft {
+    workspace_member_id: text;
+    company_id: text;
+    person_id: text;
+    opportunity_id: text;
+    position: text;
+  }
+  export record favoriteSave {
+    id: Id;
+    changes: patch<favoriteEdit>;
+  }
+  export record favoriteFilters {
+    id_in: text;
+    workspace_member_id: text;
+  }
+  export record favoriteQuery {
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+    id_in: option<list<Id>>;
+    workspace_member_id: option<Id>;
+  }
+  export record favoritePage {
+    items: list<favoriteRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export querydef favoritePages(input: favoriteQuery) -> favoritePage {
+    requires read: query(favoriteQuery) -> favoritePage;
+    request read(input);
+  }
+  export fn favorite_draft(row: favoriteRow) -> favoriteDraft = favoriteDraft {
+    workspace_member_id: text(row.workspace_member_id),
+    company_id: if has_value(row.company_id) then text(value_or(row.company_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    person_id: if has_value(row.person_id) then text(value_or(row.person_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    opportunity_id: if has_value(row.opportunity_id) then text(value_or(row.opportunity_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    position: text(row.position)
+  };
+  export fn favorite_edit(d: favoriteDraft) -> favoriteEdit = favoriteEdit {
+    workspace_member_id: value_or(Id(d.workspace_member_id), Id::literal("00000000-0000-4000-8000-000000000001")),
+    company_id: Id(d.company_id),
+    person_id: Id(d.person_id),
+    opportunity_id: Id(d.opportunity_id),
+    position: value_or(Int(d.position), Int::literal("0"))
+  };
+  export fn favorite_validate(d: favoriteDraft) -> list<issue<favoriteDraft>> = flatten([if !has_value(Id(d.workspace_member_id)) then[field_issue(d, "workspace_member_id", "invalid", "Invalid workspace member")] else[], if d.company_id != "" && !has_value(Id(d.company_id)) then[field_issue(d, "company_id", "invalid", "Invalid company")] else[], if d.person_id != "" && !has_value(Id(d.person_id)) then[field_issue(d, "person_id", "invalid", "Invalid person")] else[], if d.opportunity_id != "" && !has_value(Id(d.opportunity_id)) then[field_issue(d, "opportunity_id", "invalid", "Invalid opportunity")] else[], if !has_value(Int(d.position)) then[field_issue(d, "position", "invalid", "Invalid position")] else[]]);
+}

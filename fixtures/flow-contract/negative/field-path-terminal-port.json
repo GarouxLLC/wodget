@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "source",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "ticket-feed",
+        "port": "terminal",
+        "field_path": [
+          "reason"
+        ]
+      }
+    }
+  ],
+  "edges": []
+}

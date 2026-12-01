@@ -1,0 +1,31 @@
+module {
+  export fn disclosure_next(open: bool, disabled: bool) -> bool = if disabled then open else !open;
+  export component Disclosure {
+    prop open: bool;
+    prop label: text;
+    prop disabled: bool = false;
+    ref panel: element_ref<element>;
+    event changed ? : bool;
+    slot content required;
+    action toggle() {
+      if ( !disabled) {
+        emit changed(disclosure_next(open, disabled));
+      }
+    }
+    view {
+      <section class="ui-disclosure">
+        <button
+          class="ui-disclosure-trigger"
+          type="button"
+          disabled={disabled}
+          aria-expanded={open}
+          aria-controls={panel}
+          on:click={toggle()}
+        >{label}</button>
+        <div class="ui-disclosure-panel" ref={panel} hidden={!open} inert={!open}>
+          <slot name="content"></slot>
+        </div>
+      </section>
+    }
+  }
+}

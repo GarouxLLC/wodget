@@ -1,0 +1,53 @@
+module {
+  import {
+    Id,
+    Moment,
+    SmallText
+  } from "../model/primitives.wodget";
+  export record workspace_memberRow {
+    id: Id;
+    principal: text;
+    name: SmallText;
+    email: SmallText;
+    created_at: Moment;
+  }
+  export record workspace_memberEdit {
+    name: SmallText;
+    email: SmallText;
+  }
+  export record workspace_memberDraft {
+    name: SmallText;
+    email: SmallText;
+  }
+  export record workspace_memberSave {
+    id: Id;
+    changes: patch<workspace_memberEdit>;
+  }
+  export record workspace_memberFilters {
+    id_in: text;
+  }
+  export record workspace_memberQuery {
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+    id_in: option<list<Id>>;
+  }
+  export record workspace_memberPage {
+    items: list<workspace_memberRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export querydef workspace_memberPages(input: workspace_memberQuery) -> workspace_memberPage {
+    requires read: query(workspace_memberQuery) -> workspace_memberPage;
+    request read(input);
+  }
+  export fn workspace_member_draft(row: workspace_memberRow) -> workspace_memberDraft = workspace_memberDraft {
+    name: row.name,
+    email: row.email
+  };
+  export fn workspace_member_edit(d: workspace_memberDraft) -> workspace_memberEdit = workspace_memberEdit {
+    name: d.name,
+    email: d.email
+  };
+  export fn workspace_member_validate(d: workspace_memberDraft) -> list<issue<workspace_memberDraft>> = [];
+}

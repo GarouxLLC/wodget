@@ -1,0 +1,26 @@
+[package]
+name = "flow-kernel-checked"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+description = "Same-source executable flow certificate checker and formal model"
+
+[dependencies]
+vstd = "=0.0.0-2026-11-01-0251"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(verus_keep_ghost_body)', 'cfg(verus_verify_core)'] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

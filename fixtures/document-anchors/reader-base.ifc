@@ -1,0 +1,414 @@
+app "Document interaction showcase" {
+  layout workspace;
+  style {
+    body {
+      font-family: system-ui, sans-serif;
+      background: #f5f6f8;
+      color: #243047;
+    }
+    .reader-viewport {max-height:70vh;overflow:auto;} .highlight {background:#fff2a8;} .documents {
+      max-width: 900px;
+      margin: 32px auto;
+      padding: 24px;
+    }
+    .doc-root {
+      background: #ffffff;
+      border: 1px solid #dce1e8;
+      border-radius: 12px;
+      padding: 32px;
+      line-height: 1.65;
+    }
+    .doc-heading {
+      color: #172b4d;
+      line-height: 1.2;
+    }
+    .doc-paragraph {
+      margin: 12px 0;
+      white-space: pre-wrap;
+    }
+    .doc-list {
+      padding-left: 24px;
+    }
+    .doc-code {
+      font-family: monospace;
+      background: #edf0f4;
+      padding: 4px;
+      white-space: pre-wrap;
+    }
+    .doc-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .doc-cell {
+      border: 1px solid #ccd4df;
+      padding: 10px;
+    }
+    .doc-image {
+      max-width: 100%;
+    }
+    .doc-reference {
+      color: #315ea5;
+    }
+    .source, .exported {
+      width: 100%;
+      min-height: 100px;
+    }
+    @media print {
+      .doc-root {
+        border: none;
+        padding: 0;
+      }
+    }
+  }
+  record DocumentStyle {
+    root: text;
+    paragraph: text;
+    heading: text;
+    list: text;
+    table: text;
+    cell: text;
+    code: text;
+    image: text;
+    reference: text;
+    selection: text;
+  }
+  record DocumentImage {
+    key: text;
+    image: asset<image>;
+  }
+  record DocumentReference {
+    key: text;
+    label: text;
+    enabled: bool;
+  }
+  record Heading { node:text; level:number; text:text; }
+  record DocumentPosition { node: text; offset: number; }
+  record DocumentRange { revision: text; start: DocumentPosition; end: DocumentPosition; }
+  record Decoration { key: text; range: DocumentRange; class: text; }
+  record DocumentScroll { revision: text; node: text; request: text; }
+  record DocumentSelection { range: DocumentRange; text: option<text>; }
+  record SelectionProblem {revision:text;reason:text;}
+  record DocumentRevision { revision: text; }
+  record DecorationKey { key: text; range: DocumentRange; }
+  record ReaderInput {
+    revision: text;
+    decorations: list<Decoration>;
+    scroll: option<DocumentScroll>;
+    document: document;
+    images: list<DocumentImage>;
+    references: list<DocumentReference>;
+    style: DocumentStyle;
+    interactive: bool;
+  }
+  record ReaderReady { revision: text;
+    nodes: number;
+  }
+  record ReferenceKey {
+    key: text;
+  }
+  record LinkHref {
+    href: text;
+  }
+  union ReaderEvent {
+    SelectionChanged(DocumentSelection);
+    SelectionCleared(DocumentRevision);
+    SelectionRejected(SelectionProblem);
+    DecorationActivated(DecorationKey);
+    Ready(ReaderReady);
+    ReferenceActivated(ReferenceKey);
+    LinkActivated(LinkHref);
+    MediaFailed(ReferenceKey);
+  }
+  capability reader view(ReaderInput) -> ReaderEvent;
+  type Format = enum {
+    values: ["markdown", "plain"];
+  };
+  type U32 = integer {
+    bits: 32;
+    signed: false;
+  };
+  type WarningCode = enum {
+    values: ["unsupported_syntax", "raw_html", "link_rejected", "image_rejected", "reference_invalid", "table_irregular", "depth_flattened"];
+  };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum {
+    values: ["never", "explicit", "reconcile"];
+  };
+  type Message = text {
+    max_utf8_bytes: 512;
+  };
+  record LoadInput {
+    large: bool;
+  }
+  record Loaded {
+    document: document;
+    source: doc_text;
+  }
+  record Problem {
+    code: ErrorCode;
+    retry: Retry;
+    message: Message;
+  }
+  record Warning {
+    code: WarningCode;
+    line: number;
+    column: number;
+  }
+  record ParseInput {
+    source: doc_text;
+    format: Format;
+  }
+  record Parsed {
+    document: document;
+    warnings: list<Warning>;
+    omitted_warnings: U32;
+  }
+  record ExportInput {
+    document: document;
+    format: Format;
+  }
+  record Exported {
+    text: doc_text;
+  }
+  union ParseReply {
+    Ok(Parsed);
+    Error(Problem);
+  }
+  union ExportReply {
+    Ok(Exported);
+    Error(Problem);
+  }
+  capability load query(LoadInput) -> Loaded;
+  capability parse query(ParseInput) -> ParseReply;
+  capability export_doc query(ExportInput) -> ExportReply;
+  component Snapshot {
+    prop value: option<document>;
+    event chosen: document;
+    state retained: option<document> = null;
+    action capture() {
+      match (value) {
+        Some(v) => {
+          set retained = v;
+          emit chosen(v);
+        }
+        None => {}
+      }
+    }
+    action forward() {
+      match (retained) {
+        Some(v) => {
+          emit chosen(v);
+        }
+        None => {}
+      }
+    }
+    view {
+      <div class="snapshot">
+        <button class="capture" disabled={!has_value(value)} on:click={capture()}>Retain snapshot</button>
+        <button class="forward" disabled={!has_value(retained)} on:click={forward()}>Restore retained snapshot</button>
+      </div>
+    }
+  }
+  actor main {
+    uses load,
+    parse,
+    export_doc,
+    reader;
+    state empty_documents: list<document> = [];
+    derive snapshots: list<document> = match (current) {
+      Some(value) => [value];
+      None => empty_documents;
+    };
+    state revision: number = 0;
+    state decorations: list<Decoration> = [];
+    state selected: option<DocumentRange> = null;
+    state selected_text: text = "";
+    state scroll: option<DocumentScroll> = null;
+    state serial: number = 0;
+    action highlight() {
+      match (selected) {
+        Some(range) => { set serial=serial+1; set decorations=append(decorations, Decoration{key:text(serial),range:range,class:"highlight"}); }
+        None => {}
+      }
+    }
+    action remove_highlights() { set decorations=[]; }
+    action scroll_selection() {
+      match(selected) {
+        Some(range) => { set serial=serial+1; set scroll=DocumentScroll{revision:range.revision,node:range.start.node,request:text(serial)}; }
+        None => {}
+      }
+    }
+    state empty_headings:list<Heading>=[];
+    derive outline:list<Heading>=match(current){Some(value)=>document_outline(value);None=>empty_headings;};
+    action scroll_heading(node:text){set serial=serial+1;set scroll=DocumentScroll{revision:text(revision),node:node,request:text(serial)};}
+    state reader_status: text = "Loading document";
+    action reader_event(value: ReaderEvent) {
+      match (value) {
+        SelectionChanged(info) => { set selected=info.range; set selected_text=value_or(info.text,"Selection is longer than the text preview limit"); }
+        SelectionRejected(info) => {set selected=null;set reader_status=info.reason;}
+        SelectionCleared(info) => { set selected=null; set selected_text=""; }
+        DecorationActivated(info) => { set selected=info.range; set reader_status="Activated decoration "+info.key; }
+        Ready(info) => {
+          set reader_status = "Document ready";
+        }
+        ReferenceActivated(info) => {
+          set reader_status = info.key;
+        }
+        LinkActivated(info) => {
+          set reader_status = "Link opened";
+        }
+        MediaFailed(info) => {
+          set reader_status = "Image unavailable";
+        }
+      }
+    }
+    state format: Format = "markdown";
+    state large: bool = false;
+    state loading: bool = true;
+    state source: option<doc_text> = null;
+    state current: option<document> = null;
+    state copied: option<document> = null;
+    state exported: option<doc_text> = null;
+    state message: text = "Loading";
+    state show: bool = true;
+    derive characters: number = match (source) {
+      Some(v) => length(v);
+      None => 0;
+    };
+    derive same: bool = match (current) {
+      Some(v) => match (copied) {
+        Some(c) => v == c;
+        None => false;
+      };
+      None => false;
+    };
+    resource initial: Loaded = load(LoadInput {
+      large: large
+    }) when loading ready loaded;
+    action loaded(value: Loaded) {
+      set source = value.source;
+      set revision=revision+1;set decorations=[];set selected=null;set scroll=null;set current = value.document;
+      set message = "Loaded";
+    }
+    action load_large() {
+      set large = true;
+    }
+    action choose(value: document) {
+      set copied = value;
+      set message = "Copied";
+    }
+    action clear() {
+      set loading = false;
+      set current = null;
+      set copied = null;
+      set source = null;
+      set exported = null;
+    }
+    action remove_snapshot() {
+      set show = false;
+    }
+    action parse_source() {
+      match (source) {
+        Some(value) => {
+          await settled result = parse(ParseInput {
+            source: value,
+            format: format
+          });
+          match (result) {
+            Returned(reply) => {
+              match (reply) {
+                Ok(parsed) => {
+                  set revision=revision+1;set decorations=[];set selected=null;set scroll=null;set current = parsed.document;
+                  set message = "Parsed";
+                }
+                Error(problem) => {
+                  set message = text(problem.message);
+                }
+              }
+            }
+            Failed(problem) => {
+              set message = "Parse failed";
+            }
+            Unknown(receipt) => {
+              set message = "Parse uncertain";
+            }
+            Cancelled => {
+              set message = "Parse cancelled";
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    action export_source() {
+      match (current) {
+        Some(value) => {
+          await settled result = export_doc(ExportInput {
+            document: value,
+            format: format
+          });
+          match (result) {
+            Returned(reply) => {
+              match (reply) {
+                Ok(exported_value) => {
+                  set exported = exported_value.text;
+                  set message = "Exported";
+                }
+                Error(problem) => {
+                  set message = text(problem.message);
+                }
+              }
+            }
+            Failed(problem) => {
+              set message = "Export failed";
+            }
+            Unknown(receipt) => {
+              set message = "Export uncertain";
+            }
+            Cancelled => {
+              set message = "Export cancelled";
+            }
+          }
+        }
+        None => {}
+      }
+    }
+    view {
+      <section class="documents">
+                <button class="highlight-selection" disabled={!has_value(selected) || trim(selected_text) == ""} on:click={highlight()}>Highlight selection</button>
+        <button class="remove-highlights" on:click={remove_highlights()}>Remove highlights</button>
+        <button class="scroll-selection" disabled={!has_value(selected)} on:click={scroll_selection()}>Scroll to selection</button>
+        <p class="selected-text">{selected_text}</p>
+                <nav class="outline" aria-label="Document outline">{#each outline as heading key heading.node}<button on:click={scroll_heading(heading.node)}>{heading.text}</button>{/each}</nav>
+        <p class="reader-status">{reader_status}</p>
+        {#each snapshots as snapshot key "current"}
+          <host
+            class="reader-viewport" capability="reader"
+            value={ReaderInput { revision:text(revision), decorations:decorations, scroll:scroll, document: snapshot, images: [], references: [], interactive: true, style: DocumentStyle { root: "doc-root", paragraph: "doc-paragraph", heading: "doc-heading", list: "doc-list", table: "doc-table", cell: "doc-cell", code: "doc-code", image: "doc-image", reference: "doc-reference", selection: "doc-selection" } }}
+            on:event={reader_event(event)}
+            aria-label="Project document"
+          ></host>
+        {/each}
+        <h1>Document interaction showcase</h1>
+        <p>This developer fixture exercises storage and typed bindings. The visual editor is a separate component.</p>
+        <label>Source storage<textarea class="source" bind:value={source}></textarea>
+        </label>
+        <p class="characters">{characters}</p>
+        <button class="parse" on:click={parse_source()}>Parse stored source</button>
+        <button class="export" on:click={export_source()}>Export snapshot</button>
+        <button class="large" on:click={load_large()}>Load large fixture</button>
+        <button class="clear" on:click={clear()}>Clear actor values</button>
+        <button class="remove" on:click={remove_snapshot()}>Remove snapshot component</button>
+        {#if show}
+          <Snapshot value={current} on:chosen={choose(event)}></Snapshot>
+        {/if}
+        <p class="same">{same}</p>
+        <p class="message">{message}</p>
+        <label>Exported storage<textarea class="exported" readonly="true" bind:value={exported}></textarea>
+        </label>
+      </section>
+    }
+  }
+}

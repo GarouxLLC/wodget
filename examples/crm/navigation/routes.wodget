@@ -1,0 +1,108 @@
+module {
+  export record RouteKey {
+    id: text;
+  }
+  export union Route {
+    Home;
+    AllTasks;
+    Members;
+    Personalization;
+    MembersRecord(RouteKey);
+    Companies;
+    CompaniesNew;
+    CompaniesRecord(RouteKey);
+    People;
+    PeopleNew;
+    PeopleRecord(RouteKey);
+    Opportunities;
+    OpportunitiesNew;
+    OpportunitiesRecord(RouteKey);
+    Notes;
+    NotesNew;
+    NotesRecord(RouteKey);
+    Tasks;
+    TasksNew;
+    TasksRecord(RouteKey);
+    Favorites;
+    FavoritesNew;
+    FavoritesRecord(RouteKey);
+  }
+  export record RouteState {
+    route: option<Route>;
+  }
+  export fn route_id(route: Route) -> text = match (route) {
+    Home => "";
+    AllTasks => "";
+    Members => "";
+    Personalization => "";
+    MembersRecord(key) => key.id;
+    Companies => "";
+    CompaniesNew => "";
+    CompaniesRecord(key) => key.id;
+    People => "";
+    PeopleNew => "";
+    PeopleRecord(key) => key.id;
+    Opportunities => "";
+    OpportunitiesNew => "";
+    OpportunitiesRecord(key) => key.id;
+    Notes => "";
+    NotesNew => "";
+    NotesRecord(key) => key.id;
+    Tasks => "";
+    TasksNew => "";
+    TasksRecord(key) => key.id;
+    Favorites => "";
+    FavoritesNew => "";
+    FavoritesRecord(key) => key.id;
+  };
+  export fn is_new_route(route: Route) -> bool = match (route) {
+    Home => false;
+    AllTasks => false;
+    Members => false;
+    Personalization => false;
+    MembersRecord(key) => false;
+    Companies => false;
+    CompaniesNew => true;
+    CompaniesRecord(key) => false;
+    People => false;
+    PeopleNew => true;
+    PeopleRecord(key) => false;
+    Opportunities => false;
+    OpportunitiesNew => true;
+    OpportunitiesRecord(key) => false;
+    Notes => false;
+    NotesNew => true;
+    NotesRecord(key) => false;
+    Tasks => false;
+    TasksNew => true;
+    TasksRecord(key) => false;
+    Favorites => false;
+    FavoritesNew => true;
+    FavoritesRecord(key) => false;
+  };
+  export fn route_section(route: Route) -> text = match (route) {
+    Home => "Companies";
+    AllTasks => "AllTasks";
+    Members => "Members";
+    Personalization => "Personalization";
+    MembersRecord(key) => "Members";
+    Companies => "Companies";
+    CompaniesRecord(key) => "Companies";
+    CompaniesNew => "Companies";
+    People => "People";
+    PeopleRecord(key) => "People";
+    PeopleNew => "People";
+    Opportunities => "Opportunities";
+    OpportunitiesRecord(key) => "Opportunities";
+    OpportunitiesNew => "Opportunities";
+    Notes => "Notes";
+    NotesRecord(key) => "Notes";
+    NotesNew => "Notes";
+    Tasks => "Tasks";
+    TasksRecord(key) => "Tasks";
+    TasksNew => "Tasks";
+    Favorites => "Favorites";
+    FavoritesRecord(key) => "Favorites";
+    FavoritesNew => "Favorites";
+  };
+}

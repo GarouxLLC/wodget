@@ -1,0 +1,272 @@
+//! Closed numeric style parameters. No author CSS text enters the runtime.
+use crate::{
+    Diagnostic,
+    ast::{Program, StyleParameter},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn error(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("STYLE_PARAMETER", message, 0, 0)
+}
+
+pub(crate) fn declaration(
+    name: &str,
+    properties: &[(String, String)],
+) -> Result<StyleParameter, Diagnostic> {
+    if !name
+        .strip_prefix("--")
+        .is_some_and(super::styles::identifier)
+        || name.starts_with("--lab-")
+        || name.starts_with("--ifc-")
+        || name.len() > crate::limits::css_parameter_name()
+        || name.len() < 3
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err(error("expected an author custom-property name"));
+    }
+    let fields: BTreeMap<_, _> = properties
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if fields.len() != properties.len()
+        || fields.len() != 4
+        || !["unit", "min", "max", "initial-value"]
+            .iter()
+            .all(|k| fields.contains_key(k))
+    {
+        return Err(error(
+            "style parameter requires unit, min, max and initial-value exactly once",
+        ));
+    }
+    let unit = fields["unit"];
+    if !["px", "%", "rem", "fr"].contains(&unit) {
+        return Err(error("style parameter unit must be px, %, rem or fr"));
+    }
+    let number = |field| -> Result<f64, Diagnostic> {
+        let raw = fields[field];
+        if raw.len() > crate::limits::css_parameter_token()
+            || !raw
+                .bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'-' | b'.'))
+        {
+            return Err(error(
+                "style parameter bounds must be finite decimal literals",
+            ));
+        }
+        raw.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| error("style parameter bounds must be finite decimal literals"))
+    };
+    let (min, max, initial) = (number("min")?, number("max")?, number("initial-value")?);
+    if min < 0.0
+        || min > initial
+        || initial > max
+        || max > crate::limits::css_parameter_max() as f64
+    {
+        return Err(error(
+            "style parameter requires 0 <= min <= initial-value <= max <= 1000000",
+        ));
+    }
+    Ok(StyleParameter {
+        name: name.into(),
+        unit: unit.into(),
+        min,
+        max,
+        initial,
+    })
+}
+
+pub(crate) fn parameters(program: &Program) -> impl Iterator<Item = &StyleParameter> {
+    program.styles.iter().filter_map(|s| s.parameter.as_ref())
+}
+
+pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
+    let mut declared = BTreeMap::new();
+    for style in &program.styles {
+        if let Some(p) = &style.parameter {
+            if !program.native_profile {
+                return Err(error("typed style parameters require web-uix-1").at_span(style.span));
+            }
+            if !style.media.is_empty() || style.keyframes.is_some() {
+                return Err(
+                    error("style parameters must be declared at the top level").at_span(style.span)
+                );
+            }
+            if declared.insert(p.name.as_str(), p).is_some() {
+                return Err(error("duplicate style parameter").at_span(style.span));
+            }
+        }
+    }
+    if declared.is_empty() {
+        return Ok(());
+    }
+    // Follow ordinary static aliases before checking the terminal CSS property.
+    let references = super::styles::variable_references;
+    // Only grid fractions and ordinary lengths have distinct use policies.
+    // Propagating two bits bounds each alias to two monotone updates.
+    let mut aliases: BTreeMap<String, u8> = declared
+        .iter()
+        .map(|(k, p)| (k.to_string(), if p.unit == "fr" { 1 } else { 2 }))
+        .collect();
+    let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for style in &program.styles {
+        if style.parameter.is_some() {
+            continue;
+        }
+        for (name, value) in &style.properties {
+            if !name.starts_with("--") {
+                continue;
+            }
+            if declared.contains_key(name.as_str()) {
+                return Err(error(
+                    "a typed style parameter cannot have additional CSS definitions",
+                )
+                .at_span(style.span));
+            }
+            for referenced in references(value)? {
+                dependents
+                    .entry(referenced)
+                    .or_default()
+                    .insert(name.clone());
+            }
+        }
+    }
+    let mut pending: std::collections::VecDeque<_> = aliases.keys().cloned().collect();
+    let mut queued: BTreeSet<_> = aliases.keys().cloned().collect();
+    while let Some(name) = pending.pop_front() {
+        queued.remove(&name);
+        let inherited = aliases[&name];
+        for dependent in dependents.get(&name).into_iter().flatten() {
+            let entry = aliases.entry(dependent.clone()).or_default();
+            let old = *entry;
+            *entry |= inherited;
+            if old != *entry && queued.insert(dependent.clone()) {
+                pending.push_back(dependent.clone());
+            }
+        }
+    }
+    for style in &program.styles {
+        if style.parameter.is_some() {
+            continue;
+        }
+        for (name, value) in &style.properties {
+            if name.starts_with("--") || name == "content" {
+                continue;
+            }
+            let uses = references(value)?
+                .iter()
+                .filter_map(|r| aliases.get(r))
+                .fold(0, |bits, category| bits | category);
+            for category in [1, 2].into_iter().filter(|category| uses & category != 0) {
+                let allowed = if category == 1 {
+                    matches!(
+                        name.as_str(),
+                        "grid-template-columns"
+                            | "grid-template-rows"
+                            | "grid-auto-columns"
+                            | "grid-auto-rows"
+                    )
+                } else {
+                    matches!(
+                        name.as_str(),
+                        "width"
+                            | "top"
+                            | "right"
+                            | "bottom"
+                            | "left"
+                            | "inset"
+                            | "inset-inline"
+                            | "inset-block"
+                            | "inset-inline-start"
+                            | "inset-inline-end"
+                            | "inset-block-start"
+                            | "inset-block-end"
+                            | "margin"
+                            | "margin-top"
+                            | "margin-right"
+                            | "margin-bottom"
+                            | "margin-left"
+                            | "height"
+                            | "min-width"
+                            | "max-width"
+                            | "min-height"
+                            | "max-height"
+                            | "flex-basis"
+                            | "gap"
+                            | "row-gap"
+                            | "column-gap"
+                            | "padding"
+                            | "padding-left"
+                            | "padding-right"
+                            | "padding-top"
+                            | "padding-bottom"
+                            | "grid-template-columns"
+                            | "grid-template-rows"
+                            | "grid-auto-columns"
+                            | "grid-auto-rows"
+                    )
+                };
+                if !allowed || style.keyframes.is_some() {
+                    return Err(error(format!("typed style parameter cannot reach {name}"))
+                        .at_span(style.span));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_binding(program: &Program, name: &str) -> Result<(), Diagnostic> {
+    let name = name
+        .strip_prefix("style:")
+        .ok_or_else(|| error("invalid style binding"))?;
+    if !program.native_profile || !parameters(program).any(|p| p.name == name) {
+        return Err(error(
+            "style binding requires a declared numeric parameter in web-uix-1",
+        ));
+    }
+    Ok(())
+}
+
+/// Feature-only hooks: callers leave the original runtime bytes untouched when absent.
+pub(crate) fn runtime(program: &Program, source: &str) -> String {
+    if parameters(program).next().is_none() {
+        return source.into();
+    }
+    let specs: BTreeMap<_, _> = parameters(program)
+        .map(|p| (p.name.as_str(), serde_json::json!([p.min, p.max, p.unit])))
+        .collect();
+    let header = format!(
+        "const typedStyleParameters={};\nfunction typedStyleValue(name,value){{const p=typedStyleParameters[name.slice(6)],n=Number(value);if(!p||typeof value!=='number'||!Number.isFinite(n)||n<p[0]||n>p[1])fail('VALUE_REJECTED');return String(n)+p[2];}}\n",
+        serde_json::to_string(&specs).expect("style parameters")
+    );
+    let mut result = source.to_owned();
+    for (old, new) in [
+        ("function nativeAttribute(el,name,value){",
+         format!("{header}function nativeAttribute(el,name,value){{if(name.startsWith('style:')){{el.style.setProperty(name.slice(6),typedStyleValue(name,value));return true;}}")),
+        ("const attrs={...n.attrs};for(const [name,slot]of Object.entries(n.dynamic))attrs[name]=v[slot];",
+         "const attrs={...n.attrs};for(const [name,slot]of Object.entries(n.dynamic)){if(name.startsWith('style:'))typedStyleValue(name,v[slot]);attrs[name]=v[slot];}".into()),
+    ] {
+        assert_eq!(result.matches(old).count(), 1, "typed style runtime hook changed: {old}");
+        result = result.replacen(old, &new, 1);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn runtime_hooks_fail_closed_on_missing_or_duplicate_anchors() {
+        let program=crate::parser::parse(r#"app "Hooks"{layout workspace;style{@parameter --width{unit:px;min:0;max:100;initial-value:20;}}actor main{view{<p>Test</p>}}}"#).unwrap();
+        for source in [
+            "",
+            "function nativeAttribute(el,name,value){ function nativeAttribute(el,name,value){",
+            "function nativeAttribute(el,name,value){",
+        ] {
+            assert!(std::panic::catch_unwind(|| super::runtime(&program, source)).is_err());
+        }
+    }
+}

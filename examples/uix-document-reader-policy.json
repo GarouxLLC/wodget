@@ -1,0 +1,263 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": {
+    "main": {
+      "reads": [],
+      "uses": [
+        "load",
+        "parse",
+        "export_doc",
+        "reader"
+      ]
+    }
+  },
+  "scalars": {
+    "Format": {
+      "kind": "enum",
+      "values": [
+        "markdown",
+        "plain"
+      ]
+    },
+    "U32": {
+      "kind": "integer",
+      "bits": 32,
+      "signed": false
+    },
+    "WarningCode": {
+      "kind": "enum",
+      "values": [
+        "unsupported_syntax",
+        "raw_html",
+        "link_rejected",
+        "image_rejected",
+        "reference_invalid",
+        "table_irregular",
+        "depth_flattened"
+      ]
+    },
+    "ErrorCode": {
+      "kind": "enum",
+      "values": [
+        "denied",
+        "unsupported",
+        "invalid_input",
+        "stale_owner",
+        "stale_handle",
+        "limit_exceeded",
+        "busy",
+        "io_failure",
+        "activation_required",
+        "unknown_completion"
+      ]
+    },
+    "Retry": {
+      "kind": "enum",
+      "values": [
+        "never",
+        "explicit",
+        "reconcile"
+      ]
+    },
+    "Message": {
+      "kind": "text",
+      "max_utf8_bytes": 512
+    }
+  },
+  "records": {
+    "LoadInput": {
+      "large": "bool"
+    },
+    "Loaded": {
+      "document": "document",
+      "source": "doc_text"
+    },
+    "Problem": {
+      "code": {
+        "record": "ErrorCode"
+      },
+      "retry": {
+        "record": "Retry"
+      },
+      "message": {
+        "record": "Message"
+      }
+    },
+    "Warning": {
+      "code": {
+        "record": "WarningCode"
+      },
+      "line": "number",
+      "column": "number"
+    },
+    "ParseInput": {
+      "source": "doc_text",
+      "format": {
+        "record": "Format"
+      }
+    },
+    "Parsed": {
+      "document": "document",
+      "warnings": {
+        "list": {
+          "record": "Warning"
+        }
+      },
+      "omitted_warnings": {
+        "record": "U32"
+      }
+    },
+    "ExportInput": {
+      "document": "document",
+      "format": {
+        "record": "Format"
+      }
+    },
+    "Exported": {
+      "text": "doc_text"
+    },
+    "DocumentStyle": {
+      "reference": "text",
+      "heading": "text",
+      "paragraph": "text",
+      "selection": "text",
+      "code": "text",
+      "table": "text",
+      "cell": "text",
+      "root": "text",
+      "list": "text",
+      "image": "text"
+    },
+    "DocumentImage": {
+      "image": {
+        "asset": "image"
+      },
+      "key": "text"
+    },
+    "DocumentReference": {
+      "enabled": "bool",
+      "label": "text",
+      "key": "text"
+    },
+    "ReaderInput": {
+      "images": {
+        "list": {
+          "record": "DocumentImage"
+        }
+      },
+      "style": {
+        "record": "DocumentStyle"
+      },
+      "document": "document",
+      "interactive": "bool",
+      "references": {
+        "list": {
+          "record": "DocumentReference"
+        }
+      }
+    },
+    "ReaderReady": {
+      "nodes": "number"
+    },
+    "ReferenceKey": {
+      "key": "text"
+    },
+    "LinkHref": {
+      "href": "text"
+    }
+  },
+  "unions": {
+    "ParseReply": {
+      "Ok": {
+        "record": "Parsed"
+      },
+      "Error": {
+        "record": "Problem"
+      }
+    },
+    "ExportReply": {
+      "Ok": {
+        "record": "Exported"
+      },
+      "Error": {
+        "record": "Problem"
+      }
+    },
+    "ReaderEvent": {
+      "LinkActivated": {
+        "record": "LinkHref"
+      },
+      "ReferenceActivated": {
+        "record": "ReferenceKey"
+      },
+      "MediaFailed": {
+        "record": "ReferenceKey"
+      },
+      "Ready": {
+        "record": "ReaderReady"
+      }
+    }
+  },
+  "operations": {
+    "load": {
+      "kind": "query",
+      "input": {
+        "record": "LoadInput"
+      },
+      "output": {
+        "record": "Loaded"
+      },
+      "binding": "load"
+    },
+    "parse": {
+      "kind": "query",
+      "input": {
+        "record": "ParseInput"
+      },
+      "output": {
+        "record": "ParseReply"
+      },
+      "binding": "parse"
+    },
+    "export_doc": {
+      "kind": "query",
+      "input": {
+        "record": "ExportInput"
+      },
+      "output": {
+        "record": "ExportReply"
+      },
+      "binding": "export"
+    },
+    "reader": {
+      "output": {
+        "record": "ReaderEvent"
+      },
+      "binding": "reader",
+      "input": {
+        "record": "ReaderInput"
+      },
+      "kind": "view"
+    }
+  },
+  "providers": {
+    "load": {
+      "transport": "json",
+      "path": "/demo-api/document_load"
+    },
+    "parse": {
+      "transport": "host",
+      "adapter": "document_parse"
+    },
+    "export": {
+      "transport": "host",
+      "adapter": "document_export"
+    },
+    "reader": {
+      "adapter": "document_reader",
+      "transport": "host"
+    }
+  }
+}

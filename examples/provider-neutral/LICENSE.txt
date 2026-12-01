@@ -1,0 +1,3 @@
+Synthetic provider example authored as part of this exploratory repository.
+This inventory records the source's provenance; it does not select or change
+the repository's release license. No third-party code is included in this factory.

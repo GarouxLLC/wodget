@@ -1,0 +1,1 @@
+app "Rejected anchor" {layout workspace;actor main {ref at:element_ref<focusable>;derive value:anchor=at;view{<button ref={at}>No</button>}}}

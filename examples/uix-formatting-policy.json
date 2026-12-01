@@ -1,0 +1,7 @@
+{
+  "schema_version": 3,
+  "formatting": { "locale": "en-US", "zones": ["America/New_York", "Europe/London"] },
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": [] } }
+}

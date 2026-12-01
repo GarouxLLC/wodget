@@ -1,0 +1,454 @@
+//! Maintained source inventory corresponding to docs/actor-capability-boundary-inventory.md.
+use crate::providers::Transport;
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Application,
+    Loader,
+    Session,
+    Status,
+    Coordinator,
+}
+
+/// Proposed port families, not an implemented capability ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Port {
+    Request,
+    Result,
+    Present,
+    Input,
+    Observe,
+    Control,
+    Cleanup,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Boundary {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub sources: &'static [&'static str],
+    pub owners: &'static [Owner],
+    pub ports: &'static [Port],
+    pub steps: &'static [&'static str],
+    pub assessment: Assessment,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Package,
+    Provider,
+    Shared,
+    Session,
+    Surface,
+    Resource,
+    Content,
+    Device,
+    Navigation,
+    Environment,
+    Lifecycle,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurrentStatus {
+    /// Existing checks/effects, not unified AM/CB port admission.
+    CheckedPath,
+    /// Same-actor computation; boundary effects are catalogued separately.
+    LocalComputation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limitation {
+    NotImplemented(&'static str),
+    /// Design restriction of the future strict profile, not a legacy rejection.
+    PlannedStrictExclusion(&'static str),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Assessment {
+    pub family: Family,
+    pub current: CurrentStatus,
+    pub current_checks: &'static str,
+    pub limitations: &'static [Limitation],
+    pub evidence_owner: &'static str,
+    /// Existing suites/design evidence; listing a suite does not claim it ran.
+    pub evidence: &'static [&'static str],
+}
+
+macro_rules! assessment {
+    ($family:ident, $checks:literal, $limit:ident($reason:literal), $owner:literal, [$($evidence:literal),+]) => {
+        Assessment { family: Family::$family, current: CurrentStatus::CheckedPath,
+            current_checks: $checks, limitations: &[Limitation::$limit($reason)],
+            evidence_owner: $owner, evidence: &[$($evidence),+] }
+    }
+}
+
+// This match is also consumed during const construction: an uncatalogued ID
+// cannot silently inherit a generic support/assurance description.
+const fn assessment_for(id: &str) -> Assessment {
+    match id.as_bytes() {
+        b"B01" => assessment!(
+            Package,
+            "Checked assets, static envelope and startup",
+            NotImplemented("approved loader/initialization port model"),
+            "web bootstrap",
+            ["tests/uix_assets.rs", "tests/developer_guide.rs"]
+        ),
+        b"B02" => assessment!(
+            Package,
+            "Checked AOT and embedded module handoff",
+            NotImplemented("general provider injection/bundling"),
+            "web targets",
+            ["tests/provider_admission.rs", "tests/provider_neutral.rs"]
+        ),
+        b"B03" => assessment!(
+            Provider,
+            "Declared/approved uses, typed bounded results",
+            NotImplemented("provider-neutral registry and receipt ABI"),
+            "provider broker",
+            ["tests/p2.rs"]
+        ),
+        b"B04" => assessment!(
+            Provider,
+            "Fixed JSON/NDJSON and closed Wire plans",
+            NotImplemented("arbitrary transport plugins"),
+            "provider transport",
+            ["tests/p2.rs", "tests/provider_neutral.rs"]
+        ),
+        b"B05" => assessment!(
+            Provider,
+            "Provider-neutral binding admission and closed transport failures",
+            NotImplemented("general remote provider registry"),
+            "provider binding",
+            ["tests/provider_admission.rs", "tests/provider_plans.rs"]
+        ),
+        b"B06" => assessment!(
+            Shared,
+            "Declared/policy reads and fixed-field writes",
+            NotImplemented("explicit duplex shared-port identities"),
+            "actor authority",
+            ["tests/shared_updates.rs"]
+        ),
+        b"B07" => assessment!(
+            Shared,
+            "Approved invalidation, typed cache and live resource generation",
+            NotImplemented("capability-complete cross-actor invalidation relay"),
+            "query scheduler",
+            ["tests/invalidation.rs"]
+        ),
+        b"B08" => assessment!(
+            Shared,
+            "Typed bounded preferences with session namespace",
+            NotImplemented("explicit application-scope relay graph"),
+            "browser services",
+            ["tests/p9.rs"]
+        ),
+        b"B09" => assessment!(
+            Session,
+            "Host session continuity and fail-closed retirement",
+            PlannedStrictExclusion("redirect renewal and arbitrary completion callbacks"),
+            "session runtime",
+            ["tests/provider_admission.rs"]
+        ),
+        b"B10" => assessment!(
+            Session,
+            "Typed info/end services",
+            NotImplemented("bounded system-role port contracts"),
+            "session presentation",
+            ["tests/p9.rs"]
+        ),
+        b"B11" => assessment!(
+            Surface,
+            "Owned DOM, typed events and keyed lifetimes",
+            NotImplemented("implicit native-default port lowering"),
+            "native renderer",
+            ["tests/uix_native.rs", "tests/updates.rs"]
+        ),
+        b"B12" => assessment!(
+            Surface,
+            "Closed ARIA/reference plans; foreign ID scan still present",
+            PlannedStrictExclusion("foreign DOM-ID discovery in actor preparation"),
+            "native/reference admission",
+            ["tests/uix_references.rs", "tests/uix_reference_source.rs"]
+        ),
+        b"B13" => assessment!(
+            Surface,
+            "Closed CSS and selector/availability flow checks",
+            PlannedStrictExclusion("unmodeled cross-root occlusion or geometry influences"),
+            "style admission",
+            ["tests/uix_styles.rs"]
+        ),
+        b"B14" => assessment!(
+            Resource,
+            "Exact bundled assets and generation-checked image decoding",
+            NotImplemented("actor resource ports for cloned resource installations"),
+            "resource renderer",
+            ["tests/uix_assets.rs", "tests/uix_asset_rendering.rs"]
+        ),
+        b"B15" => assessment!(
+            Surface,
+            "Same-actor references and committed focus intents",
+            NotImplemented("coordinator focus/arbitration ports"),
+            "focus runtime",
+            ["tests/uix_focus_flows.rs"]
+        ),
+        b"B16" => assessment!(
+            Surface,
+            "Owned scroll roots, geometry checks and cancellation",
+            NotImplemented("explicit environment and restoration ports"),
+            "scroll runtime",
+            ["tests/uix_scroll.rs"]
+        ),
+        b"B17" => assessment!(
+            Surface,
+            "Modal stack and visibility dependencies",
+            NotImplemented("complete cross-root coordination graph"),
+            "modal runtime",
+            ["tests/uix_modal_flows.rs", "tests/dialogs.rs"]
+        ),
+        b"B18" => assessment!(
+            Surface,
+            "Owned sessions, revision-checked drop and shadow previews",
+            NotImplemented("clone resource grant propagation"),
+            "drag runtime",
+            ["tests/drag_engine.rs"]
+        ),
+        b"B19" => assessment!(
+            Surface,
+            "Fixed canvas_points schema and owned events",
+            NotImplemented("custom map/chart renderer admission"),
+            "canvas adapter",
+            ["tests/composition.rs"]
+        ),
+        b"B20" => assessment!(
+            Surface,
+            "Scoped shortcut and visibility services",
+            NotImplemented("complete foreign-geometry observation dependencies"),
+            "interaction services",
+            ["tests/p9.rs"]
+        ),
+        b"B21" => assessment!(
+            Content,
+            "Owned editor revisions, IME/input and plain paste",
+            NotImplemented("explicit native clipboard ingress capability"),
+            "document editor",
+            ["tests/uix_editor.rs"]
+        ),
+        b"B22" => assessment!(
+            Content,
+            "Structured reader and checked links/resources",
+            PlannedStrictExclusion("native links creating another document"),
+            "document reader",
+            [
+                "tests/uix_document_reader.rs",
+                "tests/document_interaction.rs"
+            ]
+        ),
+        b"B23" => assessment!(
+            Content,
+            "Bounded codecs and actor-local retained roots",
+            NotImplemented("portable actor-local document handles"),
+            "document store/codec",
+            [
+                "tests/uix_document_wire.rs",
+                "tests/uix_document_retention.rs"
+            ]
+        ),
+        b"B24" => assessment!(
+            Device,
+            "Public clipboard/print activation; shared-document rejects print",
+            PlannedStrictExclusion("whole-page print in every strict target"),
+            "activation services",
+            ["tests/uix_activation.rs"]
+        ),
+        b"B25" => assessment!(
+            Navigation,
+            "Typed routes and checked external hosts",
+            PlannedStrictExclusion("external_open and native new-document links"),
+            "navigation runtime",
+            ["tests/navigation.rs"]
+        ),
+        b"B26" => assessment!(
+            Navigation,
+            "History ownership bookkeeping and typed guards",
+            NotImplemented("approved initialization and dirty-state coordinator ports"),
+            "navigation coordinator",
+            ["tests/navigation.rs"]
+        ),
+        b"B27" => assessment!(
+            Environment,
+            "Owned timers/countdown and degraded delivery handling",
+            NotImplemented("environment tick/clock ports"),
+            "timer runtime",
+            ["tests/timers.rs", "tests/uix_countdown.rs"]
+        ),
+        b"B28" => assessment!(
+            Environment,
+            "Scoped native geometry/preference reads",
+            NotImplemented("complete observation classifications and precision policy"),
+            "native environment",
+            ["tests/uix_scroll.rs", "tests/drag_engine.rs"]
+        ),
+        b"B29" => assessment!(
+            Environment,
+            "Host UUID/deadline/cache clock use",
+            NotImplemented("explicit entropy/deadline port dependencies"),
+            "provider/lifetime runtime",
+            ["tests/p2.rs"]
+        ),
+        b"B30" => assessment!(
+            Lifecycle,
+            "Actor-local recovery notice; native confirm still used",
+            PlannedStrictExclusion("browser-modal recovery confirmation"),
+            "recovery runtime",
+            ["tests/uix_recovery.rs"]
+        ),
+        b"B31" => assessment!(
+            Lifecycle,
+            "Startup rejection and session status surfaces",
+            PlannedStrictExclusion("raw exception-message startup fallback"),
+            "bootstrap/status",
+            ["tests/uix_recovery.rs"]
+        ),
+        b"B32" => assessment!(
+            Lifecycle,
+            "Pagehide/disposal retirement and bfcache reload",
+            NotImplemented("approved page lifecycle/reload ports"),
+            "web lifecycle",
+            ["tests/provider_admission.rs"]
+        ),
+        b"B33" => assessment!(
+            Lifecycle,
+            "Actor/view/execution generations and cleanup",
+            NotImplemented("unified monotonic capability revocation model"),
+            "lifetime/resource runtime",
+            ["tests/uix_document_retention.rs", "tests/updates.rs"]
+        ),
+        b"B34" => Assessment {
+            current: CurrentStatus::LocalComputation,
+            ..assessment!(
+                Local,
+                "Same-actor pure/state/output computation",
+                NotImplemented("cross-actor local-output transfer (requires an explicit relay)"),
+                "local evaluation",
+                [
+                    "tests/composition.rs",
+                    "tests/uix_outputs.rs",
+                    "tests/uix_formatting.rs"
+                ]
+            )
+        },
+        _ => panic!("boundary assessment is required"),
+    }
+}
+
+use Owner::{Application as A, Coordinator as C, Loader as L, Session as S, Status as H};
+use Port::{Cleanup, Control, Input, Local, Observe, Present, Request, Result};
+
+macro_rules! boundaries {
+    ($($id:literal, $name:literal, [$($source:literal),+], [$($owner:ident),+], [$($port:ident),+], [$($step:literal),+];)+) => {
+        pub const ALL: &[Boundary] = &[$(Boundary {
+            id: $id, name: $name, sources: &[$($source),+], owners: &[$($owner),+],
+            ports: &[$($port),+], steps: &[$($step),+],
+            assessment: assessment_for($id),
+        }),+];
+    }
+}
+
+boundaries! {
+    "B01", "package loading and initialization", ["src/backends/web/html.rs", "src/backends/web/css.rs", "src/backends/web/bootstrap.rs"], [L,A], [Request,Present,Input,Cleanup], ["BC04"];
+    "B02", "embedded and static handoff", ["src/backends/web/static_execution.rs", "src/backends/web/embed.rs"], [L,S,A], [Request,Input,Cleanup], ["BC04","BC05","BC11"];
+    "B03", "operation broker", ["src/runtime/broker.rs", "src/providers/mod.rs"], [A], [Request,Result,Cleanup], ["BC05"];
+    "B04", "JSON NDJSON and wire transport", ["src/runtime/broker.rs", "src/providers/wire.rs"], [A], [Request,Result,Cleanup], ["BC05"];
+    "B05", "provider-neutral binding admission", ["src/providers/neutral/admission.rs", "src/providers/neutral/build.rs"], [A,S], [Request,Result,Cleanup], ["BC05"];
+    "B06", "shared store relay", ["src/runtime/authority.rs"], [A], [Request,Result,Control], ["BC06"];
+    "B07", "query cache and invalidation", ["src/runtime/invalidation.rs", "src/runtime/queries.rs", "src/runtime/scheduler.rs"], [A], [Request,Result,Control,Observe], ["BC06"];
+    "B08", "preferences", ["src/backends/web/services.rs"], [A,S], [Request,Result,Cleanup], ["BC06"];
+    "B09", "session and renewal continuations", ["src/providers/neutral/session.rs", "src/runtime/provider.rs"], [S,A], [Request,Result,Control,Cleanup], ["BC05"];
+    "B10", "session service and notices", ["src/backends/web/services.rs", "src/execution/session.rs"], [A,S,H], [Request,Result,Present,Input,Control], ["BC05","BC10"];
+    "B11", "owned native DOM", ["src/backends/web/dom.rs", "src/backends/web/patch.rs", "src/backends/web/lowering.rs"], [A], [Present,Input,Control,Cleanup], ["BC07"];
+    "B12", "native validity accessibility and reference discovery", ["src/backends/web/native_runtime.rs", "src/backends/web/native.rs", "src/backends/web/control_invalid.rs", "src/backends/web/references.rs"], [A,C], [Present,Input,Observe,Control], ["BC04","BC07","BC10"];
+    "B13", "CSS effects", ["src/backends/web/styles.rs", "src/backends/web/styles/selectors.rs", "src/backends/web/styles/animations.rs", "src/backends/web/typed_styles.rs", "src/backends/web/css.rs"], [A], [Present,Observe,Request], ["BC08"];
+    "B14", "image font and cloned resources", ["src/backends/web/assets.rs", "src/assets/mod.rs", "src/backends/web/drag/presentation.rs"], [A,L], [Request,Result,Present,Cleanup], ["BC08"];
+    "B15", "focus", ["src/backends/web/focus_runtime.rs", "src/backends/web/focus_effects.rs", "src/backends/web/focus_restoration.rs"], [A,C], [Request,Input,Observe,Control,Cleanup], ["BC07","BC10"];
+    "B16", "scroll and placement", ["src/backends/web/interaction_services.rs", "src/backends/web/view_services.rs"], [A,C], [Request,Result,Observe,Cleanup], ["BC07","BC10"];
+    "B17", "modal and popover coordination", ["src/backends/web/dialogs.rs", "src/backends/web/view_services.rs"], [A,C], [Present,Input,Control,Cleanup], ["BC10"];
+    "B18", "drag preview drop and animation", ["src/backends/web/drag/mod.rs", "src/backends/web/drag/presentation.rs", "src/backends/web/drag/input.rs"], [A,C], [Input,Present,Request,Observe,Cleanup], ["BC07","BC08","BC10"];
+    "B19", "canvas view", ["src/backends/web/host_adapters.rs", "src/backends/web/services.rs"], [A], [Present,Input,Observe,Cleanup], ["BC07"];
+    "B20", "shortcut and visibility", ["src/backends/web/services.rs"], [A,C], [Input,Observe,Control,Cleanup], ["BC07","BC10"];
+    "B21", "native editor and clipboard paste", ["src/backends/web/document_editor_dom.rs", "src/backends/web/document_editor_runtime.rs", "src/backends/web/document_editor_controller.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
+    "B22", "document reader and links", ["src/backends/web/document_reader.rs", "src/backends/web/document_reader_v2.rs", "src/backends/web/document_links.rs", "src/backends/web/documents.rs"], [A], [Present,Input,Request,Result,Cleanup], ["BC09"];
+    "B23", "document codec and retention", ["src/backends/web/documents.rs", "src/runtime/documents.rs", "src/runtime/document_wire.rs"], [A], [Local,Request,Result,Cleanup], ["BC06","BC09"];
+    "B24", "app clipboard and print", ["src/backends/web/activation.rs", "src/backends/web/host_adapters.rs", "src/backends/web/embed.rs"], [A], [Request,Result,Present], ["BC09"];
+    "B25", "navigation", ["src/backends/web/navigation_runtime.rs", "src/backends/web/dom.rs", "src/backends/web/services.rs"], [A,C], [Request,Result,Observe,Control], ["BC10"];
+    "B26", "history initialization and guards", ["src/backends/web/navigation_runtime.rs", "src/backends/web/services.rs"], [C,A], [Request,Observe,Input,Control], ["BC04","BC10"];
+    "B27", "timers and clocks", ["src/backends/web/timers.rs", "src/backends/web/countdown.rs", "src/backends/web/services.rs"], [A], [Request,Input,Observe,Cleanup], ["BC07"];
+    "B28", "environment geometry and preferences", ["src/backends/web/interaction_services.rs", "src/backends/web/drag/presentation.rs", "src/backends/web/styles.rs"], [A,C], [Observe,Control], ["BC07","BC08","BC10"];
+    "B29", "protocol entropy and deadlines", ["src/runtime/outcomes.rs", "src/runtime/queries.rs", "src/backends/web/navigation_runtime.rs", "src/runtime/lifetime.rs"], [A,S,C], [Observe,Control], ["BC02","BC05","BC06","BC07"];
+    "B30", "recovery and confirmation", ["src/backends/web/host.rs", "src/backends/web/recovery.rs", "src/backends/web/dom.rs"], [A,H,C], [Input,Present,Control,Cleanup], ["BC10"];
+    "B31", "startup and session status", ["src/backends/web/bootstrap.rs", "src/execution/session.rs"], [L,S,H], [Present,Input,Control], ["BC04","BC10"];
+    "B32", "page lifecycle and reload", ["src/backends/web/dom.rs", "src/backends/web/embed.rs"], [C,L,S,A], [Observe,Control,Request,Cleanup], ["BC04","BC10","BC11"];
+    "B33", "lifetime revocation and retained roots", ["src/runtime/lifetime.rs", "src/runtime/resources.rs", "src/runtime/reference_registry.rs", "src/runtime/documents.rs", "src/backends/web/references.rs"], [A,C], [Local,Control,Cleanup], ["BC02","BC04","BC05","BC06","BC07","BC10","BC11"];
+    "B34", "actor-local computations and outputs", ["src/runtime/authority.rs", "src/runtime/outputs.rs", "src/backends/web/observations.rs", "src/runtime/values.rs", "src/backends/web/formatting.rs"], [A], [Local], ["BC02","BC06"];
+}
+
+/// Exhaustive match: adding a transport requires an explicit inventory decision.
+pub fn transport_boundaries(transport: &Transport) -> &'static [&'static str] {
+    match transport {
+        Transport::Neutral => &["B01", "B02", "B03", "B04", "B05", "B09", "B29", "B33"],
+        Transport::Wire => &["B03", "B04", "B33"],
+        Transport::Host => &["B03"], // Adapter-specific entries come from HostAdapter.
+        Transport::Json | Transport::Ndjson => &["B03", "B04", "B09", "B33"],
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CoverageError {
+    Duplicate(String),
+    Incomplete(String),
+    Unknown(String),
+}
+
+/// Structural inventory coverage only. This never admits a grant/profile.
+/// Callers supply required effects independently of the entries being checked.
+pub fn check_coverage(
+    catalog: &[Boundary],
+    required: &[&str],
+) -> std::result::Result<(), CoverageError> {
+    let mut ids = BTreeSet::new();
+    for entry in catalog {
+        if !ids.insert(entry.id) {
+            return Err(CoverageError::Duplicate(entry.id.into()));
+        }
+        if entry.id.is_empty()
+            || entry.name.is_empty()
+            || entry.sources.is_empty()
+            || entry.owners.is_empty()
+            || entry.ports.is_empty()
+            || entry.steps.is_empty()
+            || entry.assessment.current_checks.is_empty()
+            || entry.assessment.limitations.is_empty()
+            || entry.assessment.evidence_owner.is_empty()
+            || entry.assessment.evidence.is_empty()
+            || entry.assessment.evidence.iter().any(|path| path.is_empty())
+            || entry
+                .assessment
+                .limitations
+                .iter()
+                .any(|limit| match limit {
+                    Limitation::NotImplemented(reason)
+                    | Limitation::PlannedStrictExclusion(reason) => reason.is_empty(),
+                })
+        {
+            return Err(CoverageError::Incomplete(entry.id.into()));
+        }
+    }
+    for id in required {
+        if !ids.contains(id) {
+            return Err(CoverageError::Unknown((*id).into()));
+        }
+    }
+    Ok(())
+}

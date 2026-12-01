@@ -1,0 +1,195 @@
+module {
+  export type SelectionMode = enum {
+    values: ["single", "multiple"];
+  };
+  export type Retention = enum {
+    values: ["visible_only", "retain_unloaded"];
+  };
+  export type SelectionStatus = enum {
+    values: ["accepted", "invalid_options", "invalid_config", "disabled_or_missing", "limit", "stale_range"];
+  };
+  export record SelectionItem<K: Key> {
+    key: K;
+    label: text;
+    disabled: bool;
+  }
+  export fn key_is<K: Key>(key: K, candidate: option<K>) -> bool = has_value(candidate) && compare(key, value_or(candidate, key)) == 0;
+  export fn has_key<K: Key>(keys: list<K>, candidate: K) -> bool = any(keys, key => compare(key, candidate) == 0);
+  export fn first_key<K: Key>(keys: list<K>) -> option<K> = find(keys, key => true);
+  export fn last_key<K: Key>(keys: list<K>) -> option<K> = find(reverse(keys), key => true);
+  export fn enabled_keys<K: Key>(items: list<SelectionItem<K>>) -> list<K> = map(filter(items, item => !item.disabled), item => item.key);
+  export fn valid_options<K: Key>(items: list<SelectionItem<K>>) -> bool = length(items) == length(distinct_by(items, item => item.key));
+  export fn valid_selection_config(maximum: number) -> bool = maximum >= 1 && maximum <= 1000 && round(maximum) == maximum;
+  fn after_key<K: Key>(keys: list<K>, active: option<K>) -> list<K> = drop_while(drop_while(keys, key => !key_is::<K>(key, active)), key => key_is::<K>(key, active));
+  export fn next_key<K: Key>(keys: list<K>, active: option<K>, wrap: bool) -> option<K> = if !any(keys, key => key_is::<K>(key, active)) then first_key::<K>(keys) else if length(after_key::<K>(keys, active)) > 0 then first_key::<K>(after_key::<K>(keys, active)) else if wrap then first_key::<K>(keys) else active;
+  export fn previous_key<K: Key>(keys: list<K>, active: option<K>, wrap: bool) -> option<K> = next_key::<K>(reverse(keys), active, wrap);
+  fn forward_range<K: Key>(keys: list<K>, start: K, end: K) -> list<K> = append(take_while(drop_while(keys, key => compare(key, start) != 0), key => compare(key, end) != 0), end);
+  export fn selection_range<K: Key>(keys: list<K>, anchor: K, target: K) -> list<K> = if !has_key::<K>(keys, anchor) || !has_key::<K>(keys, target) then[] else if has_key::<K>(drop_while(keys, key => compare(key, anchor) != 0), target) then forward_range::<K>(keys, anchor, target) else forward_range::<K>(keys, target, anchor);
+  export fn retained_keys<K: Key>(selected: list<K>, items: list<SelectionItem<K>>, retention: Retention) -> list<K> = if compare(retention, Retention::literal("retain_unloaded")) == 0 then selected else filter(selected, key => any(items, item => compare(item.key, key) == 0));
+  export fn hidden_selection_count<K: Key>(selected: list<K>, items: list<SelectionItem<K>>) -> number = length(filter(selected, key => !any(items, item => compare(item.key, key) == 0)));
+  export behavior Selection<K: Key>() {
+    state mode: SelectionMode = "single";
+    state retention: Retention = "visible_only";
+    state maximum: number = 1000;
+    state selected: list<K> = [];
+    state anchor: option<K> = null;
+    state items: list<SelectionItem<K>> = [];
+    state generation: number = 0;
+    state status: SelectionStatus = "accepted";
+    output keys: list<K> = selected;
+    output range_anchor: option<K> = anchor;
+    output options: list<SelectionItem<K>> = items;
+    output revision: number = generation;
+    output count: number = length(selected);
+    output hidden_count: number = hidden_selection_count::<K>(selected, items);
+    output result: SelectionStatus = status;
+    output selection_mode: SelectionMode = mode;
+    output retention_policy: Retention = retention;
+    output maximum_count: number = maximum;
+    expose configure;
+    expose replace;
+    expose toggle;
+    expose select_only;
+    expose clear;
+    expose range_select;
+    expose range_from;
+    expose select_all;
+    action configure(next_mode: SelectionMode, next_retention: Retention, next_maximum: number) {
+      if ( !valid_selection_config(next_maximum)) {
+        set status = SelectionStatus::literal("invalid_config");
+      } else {
+        set selected = take(retained_keys::<K>(selected, items, next_retention), if compare(next_mode, SelectionMode::literal("single")) == 0 then 1 else next_maximum);
+        set mode = next_mode;
+        set retention = next_retention;
+        set maximum = next_maximum;
+        set status = SelectionStatus::literal("accepted");
+      }
+    }
+    action replace(next: list<SelectionItem<K>>) {
+      if ( !valid_options::<K>(next)) {
+        set status = SelectionStatus::literal("invalid_options");
+      } else {
+        set items = next;
+        set generation = generation + 1;
+        set selected = retained_keys::<K>(selected, next, retention);
+        if ( !any(enabled_keys::<K>(next), key => key_is::<K>(key, anchor))) {
+          set anchor = null;
+        }
+        set status = SelectionStatus::literal("accepted");
+      }
+    }
+    action toggle(key: K) {
+      if ( !valid_selection_config(maximum)) {
+        set status = SelectionStatus::literal("invalid_config");
+      } else {
+        if (has_key::<K>(selected, key)) {
+          set selected = filter(selected, existing => compare(existing, key) != 0);
+          set anchor = if has_key::<K>(enabled_keys::<K>(items), key) then key else null;
+          set status = SelectionStatus::literal("accepted");
+        } else {
+          if ( !has_key::<K>(enabled_keys::<K>(items), key)) {
+            set status = SelectionStatus::literal("disabled_or_missing");
+          } else {
+            if (compare(mode, SelectionMode::literal("single")) == 0) {
+              set selected = [key];
+              set anchor = key;
+              set status = SelectionStatus::literal("accepted");
+            } else {
+              if (length(selected) >= maximum) {
+                set status = SelectionStatus::literal("limit");
+              } else {
+                set selected = append(selected, key);
+                set anchor = key;
+                set status = SelectionStatus::literal("accepted");
+              }
+            }
+          }
+        }
+      }
+    }
+    action select_only(key: K) {
+      if ( !valid_selection_config(maximum)) {
+        set status = SelectionStatus::literal("invalid_config");
+      } else {
+        if ( !has_key::<K>(enabled_keys::<K>(items), key)) {
+          set status = SelectionStatus::literal("disabled_or_missing");
+        } else {
+          set selected = [key];
+          set anchor = key;
+          set status = SelectionStatus::literal("accepted");
+        }
+      }
+    }
+    action clear() {
+      set selected = [];
+      set anchor = null;
+      set status = SelectionStatus::literal("accepted");
+    }
+    action select_all() {
+      if ( !valid_selection_config(maximum)) {
+        set status = SelectionStatus::literal("invalid_config");
+      } else {
+        if (length(enabled_keys::<K>(items)) > maximum || (compare(mode, SelectionMode::literal("single")) == 0 && length(enabled_keys::<K>(items)) > 1)) {
+          set status = SelectionStatus::literal("limit");
+        } else {
+          set selected = enabled_keys::<K>(items);
+          set anchor = first_key::<K>(enabled_keys::<K>(items));
+          set status = SelectionStatus::literal("accepted");
+        }
+      }
+    }
+    action range_select(target: K, expected_revision: number) {
+      if (expected_revision != generation) {
+        set status = SelectionStatus::literal("stale_range");
+      } else {
+        if ( !valid_selection_config(maximum)) {
+          set status = SelectionStatus::literal("invalid_config");
+        } else {
+          if ( !has_key::<K>(enabled_keys::<K>(items), target)) {
+            set status = SelectionStatus::literal("disabled_or_missing");
+          } else {
+            if (compare(mode, SelectionMode::literal("single")) == 0 || !has_value(anchor)) {
+              set selected = [target];
+              set anchor = target;
+              set status = SelectionStatus::literal("accepted");
+            } else {
+              if (length(selection_range::<K>(enabled_keys::<K>(items), value_or(anchor, target), target)) > maximum) {
+                set status = SelectionStatus::literal("limit");
+              } else {
+                set selected = selection_range::<K>(enabled_keys::<K>(items), value_or(anchor, target), target);
+                set status = SelectionStatus::literal("accepted");
+              }
+            }
+          }
+        }
+      }
+    }
+    action range_from(origin: K, target: K, expected_revision: number) {
+      if (expected_revision != generation) {
+        set status = SelectionStatus::literal("stale_range");
+      } else {
+        if ( !valid_selection_config(maximum)) {
+          set status = SelectionStatus::literal("invalid_config");
+        } else {
+          if ( !has_key::<K>(enabled_keys::<K>(items), origin) || !has_key::<K>(enabled_keys::<K>(items), target)) {
+            set status = SelectionStatus::literal("disabled_or_missing");
+          } else {
+            if (compare(mode, SelectionMode::literal("single")) == 0) {
+              set selected = [target];
+              set anchor = target;
+              set status = SelectionStatus::literal("accepted");
+            } else {
+              if (length(selection_range::<K>(enabled_keys::<K>(items), origin, target)) > maximum) {
+                set status = SelectionStatus::literal("limit");
+              } else {
+                set selected = selection_range::<K>(enabled_keys::<K>(items), origin, target);
+                set anchor = origin;
+                set status = SelectionStatus::literal("accepted");
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

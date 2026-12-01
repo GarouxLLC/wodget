@@ -1,0 +1,130 @@
+name: Source and native release rehearsal
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: pwsh
+env:
+  CARGO_TERM_COLOR: never
+  RUST_MIN_STACK: "33554432"
+jobs:
+  validate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+  package:
+    needs: validate
+    name: Rehearsal / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-17
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup
+      - name: Build and rehearse native/source archives
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = (Get-Location).Path
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $HOME '.rustup' }
+          $prevEncoded = $env:CARGO_ENCODED_RUSTFLAGS
+          $sep = [string][char]0x1f
+          $flags = @(
+            "--remap-path-prefix=$repo=/wodget",
+            "--remap-path-prefix=$($repo -replace '\\','/')=/wodget",
+            "--remap-path-prefix=$cargoHome=/cargo",
+            "--remap-path-prefix=$($cargoHome -replace '\\','/')=/cargo",
+            "--remap-path-prefix=$rustupHome=/rustup",
+            "--remap-path-prefix=$($rustupHome -replace '\\','/')=/rustup",
+            "-C", "strip=symbols"
+          )
+          $env:CARGO_ENCODED_RUSTFLAGS = $flags -join $sep
+          try {
+            cargo build --locked --release
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally {
+            $env:CARGO_ENCODED_RUSTFLAGS = $prevEncoded
+          }
+          $binary = if ($IsWindows) { 'target/release/wodget.exe' } else { 'target/release/wodget' }
+          $enc = [System.Text.Encoding]::GetEncoding('iso-8859-1')
+          $binText = $enc.GetString([System.IO.File]::ReadAllBytes($binary))
+          foreach ($needle in @($repo, $cargoHome, $rustupHome, 'C:\Users\', 'C:/Users/', '/Users/', '/home/runner/', '.cargo/registry', '.cargo\registry', '.rustup/toolchains', '.rustup\toolchains')) {
+            if ($needle -and $binText.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+              Write-Error "$binary leaked local path '$needle'"
+              exit 1
+            }
+          }
+          Write-Host "Release binary path-leak scan passed: $binary"
+          cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- package . $binary target/rehearsal --candidate
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Record runner OS and runtime baseline
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($IsLinux) {
+            @(
+              "os=$(uname -srm)",
+              "ldd=$((ldd --version | Select-Object -First 1))",
+              "binary_deps:"
+            ) + (ldd target/release/wodget) | Set-Content -Path target/rehearsal/runtime-baseline.txt -Encoding utf8
+          } else {
+            @(
+              "os=$([System.Environment]::OSVersion.VersionString)",
+              "rustc=$(rustc --version)"
+            ) | Set-Content -Path target/rehearsal/runtime-baseline.txt -Encoding utf8
+          }
+      - name: Build unpacked source without Git metadata or external repositories
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isolated = Join-Path $env:RUNNER_TEMP 'isolated source Ω'
+          New-Item -ItemType Directory -Path $isolated | Out-Null
+          Copy-Item target/rehearsal/source.tar.gz (Join-Path $isolated 'source.tar.gz')
+          Push-Location $isolated
+          tar -xzf source.tar.gz
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+          $sourceRoot = Join-Path $isolated 'source'
+          $buildTarget = Join-Path $env:RUNNER_TEMP 'isolated-build'
+          cargo build --locked --manifest-path (Join-Path $sourceRoot 'Cargo.toml') --target-dir $buildTarget
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $compiled = Join-Path $buildTarget $(if ($IsWindows) { 'debug/wodget.exe' } else { 'debug/wodget' })
+          Push-Location $sourceRoot
+          & $compiled check examples/hello-world/app.wodget examples/hello-world/policy.json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Pop-Location
+      - name: Generate build provenance attestations
+        # GitHub Artifact Attestations are free on public repositories and require
+        # an upgraded plan on private repositories; run automatically once public.
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@00014ed6ed5efc5b1ab7f7f34a39eb55d41aa4f8 # v3.1.0
+        with:
+          subject-path: |
+            target/rehearsal/native.tar.gz
+            target/rehearsal/source.tar.gz
+            target/rehearsal/SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rehearsal-${{ matrix.os }}-${{ github.sha }}
+          path: |
+            target/rehearsal/*.tar.gz
+            target/rehearsal/SHA256SUMS
+            target/rehearsal/*manifest.json
+            target/rehearsal/rehearsal.json
+            target/rehearsal/runtime-baseline.txt
+            target/rehearsal/native/package.json
+            target/rehearsal/native/dependency-licenses.json
+          if-no-files-found: error
+          retention-days: 14
+  # Deliberately no publication job, tag trigger, write permission or signing key.

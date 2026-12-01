@@ -1,0 +1,31 @@
+module {
+  import "./theme.wodget";
+  import {
+    AnchoredPopover
+  } from "../../libraries/ui/anchored-popover.ifc";
+  export component AnchoredPopoverDemo {
+    ref trigger: element_ref<element>;
+    state open: bool = false;
+    state reason: text = "Closed";
+    action toggle() {
+      set open = !open;
+      set reason = if open then "Closed" else "Open";
+    }
+    action closed(why: text) {
+      set open = false;
+      set reason = "Closed by " + why;
+    }
+    view {
+      <div class="demo">
+        <button class="demo-button" ref={trigger} on:click={toggle()}>Related controls</button>
+        <AnchoredPopover at={trigger} open={open} on:closed={closed(event)}>
+          <fill name="content">
+            <p>Positioned beside its anchor. Escape or a click outside closes it.</p>
+            <button class="demo-button" on:click={closed("the close button")}>Close</button>
+          </fill>
+        </AnchoredPopover>
+        <p class="demo-state">{reason}</p>
+      </div>
+    }
+  }
+}

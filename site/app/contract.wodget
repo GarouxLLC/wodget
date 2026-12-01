@@ -1,0 +1,322 @@
+module {
+  import {
+    ContractView,
+    ContractRule,
+    ContractEndpoint
+  } from "./types.wodget";
+  fn with_source(rule: ContractRule, key: text, value: text) -> ContractRule = if rule.key == key then ContractRule {
+    key: rule.key,
+    id: rule.id,
+    source: value,
+    sink: rule.sink
+  } else rule;
+  fn with_sink(rule: ContractRule, key: text, value: text) -> ContractRule = if rule.key == key then ContractRule {
+    key: rule.key,
+    id: rule.id,
+    source: rule.source,
+    sink: value
+  } else rule;
+  fn with_id(rule: ContractRule, key: text, value: text) -> ContractRule = if rule.key == key then ContractRule {
+    key: rule.key,
+    id: value,
+    source: rule.source,
+    sink: rule.sink
+  } else rule;
+  fn first_id(endpoints: list<ContractEndpoint>) -> text = value_or(item_at(map(endpoints, endpoint => endpoint.id), 0), "");
+  fn endpoint_class(endpoint: ContractEndpoint, used: bool) -> text = "contract-endpoint" + (if used then " contract-endpoint-used" else "") + (if endpoint.known then "" else " contract-endpoint-unknown");
+  style {
+    .contract-visual {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 14px;
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .contract-intro {
+      margin: 0;
+      color: var(--ink-2);
+    }
+    .contract-map {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 1fr);
+      gap: 12px;
+      align-items: start;
+    }
+    .contract-heading {
+      margin: 0 0 6px;
+      color: var(--ink-2);
+      font-family: var(--font-medium);
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .contract-endpoints {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .contract-endpoint {
+      display: flex;
+      flex-direction: column;
+      padding: 6px 8px;
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+    }
+    .contract-endpoint-used {
+      border-color: var(--crit);
+      box-shadow: inset 3px 0 0 var(--crit);
+    }
+    .contract-endpoint-unknown {
+      border-style: dashed;
+    }
+    .contract-endpoint-name {
+      font-family: var(--mono);
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }
+    .contract-endpoint-detail {
+      color: var(--ink-2);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .contract-rules {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin: 0 0 10px;
+      padding: 0;
+      list-style: none;
+    }
+    .contract-rule {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px;
+      background: var(--crit-bg);
+      border: 1px solid var(--crit);
+      border-radius: 8px;
+    }
+    .contract-field {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--ink-2);
+      font-size: 12px;
+    }
+    .contract-id {
+      flex: 1;
+      min-width: 0;
+      padding: 4px 6px;
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--line-2);
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    .contract-route {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 4px;
+    }
+    .contract-route select {
+      min-width: 0;
+      padding: 4px 6px;
+      color: var(--ink);
+      background: var(--surface);
+      border: 1px solid var(--line-2);
+      border-radius: 4px;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    .contract-arrow {
+      color: var(--crit);
+      font-family: var(--font-medium);
+      font-size: 12px;
+      font-weight: 500;
+    }
+    .contract-remove {
+      align-self: flex-start;
+      padding: 2px 8px;
+      color: var(--crit);
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .contract-remove:hover {
+      border-color: var(--crit);
+    }
+    .contract-empty {
+      margin: 0 0 10px;
+      color: var(--ink-2);
+    }
+    .contract-problems {
+      padding: 10px 12px;
+      color: var(--crit);
+      background: var(--crit-bg);
+      border-radius: 6px;
+    }
+    .contract-problems p {
+      margin: 0;
+    }
+    .contract-foot {
+      margin: 0;
+      color: var(--ink-2);
+      font-size: 12px;
+    }
+    .contract-reload {
+      padding: 0;
+      color: var(--link);
+      background: none;
+      border: 0;
+      font: inherit;
+      text-decoration: underline;
+      cursor: pointer;
+    }
+    @media (max-width: 700px) {
+      .contract-map {
+        grid-template-columns: minmax(0, 1fr);
+      }
+    }
+  }
+  export component ContractEditor {
+    prop view: ContractView;
+    prop rules: list<ContractRule>;
+    prop busy: bool;
+    event changed: list<ContractRule>;
+    event refresh: bool;
+    state added: number = 0;
+    action set_source(key: text, value: text) {
+      emit changed(map(rules, rule => with_source(rule, key, value)));
+    }
+    action set_sink(key: text, value: text) {
+      emit changed(map(rules, rule => with_sink(rule, key, value)));
+    }
+    action rename(key: text, value: text) {
+      emit changed(map(rules, rule => with_id(rule, key, value)));
+    }
+    action remove(key: text) {
+      emit changed(filter(rules, rule => rule.key != key));
+    }
+    action add() {
+      emit changed(append(rules, ContractRule {
+        key: "added" + text(added),
+        id: "rule_" + text(added + length(rules) + 1),
+        source: first_id(view.sources),
+        sink: first_id(view.sinks)
+      }));
+      set added = added + 1;
+    }
+    action reload() {
+      emit refresh(true);
+    }
+    view {
+      <div class="contract-visual">
+        {#if busy}
+          <p class="contract-intro">Reading the program and the contract…</p>
+        {/if}
+        {#if !view.ok}
+          <div class="contract-problems">
+            {#each view.problems as problem key problem.id}
+              <p>{problem.code}: {problem.message}</p>
+            {/each}
+          </div>
+          <p class="contract-foot">
+            <button class="contract-reload" on:click={reload()}>Read the program and contract again</button>
+          </p>
+        {:else}
+          <p class="contract-intro">Each rule forbids a flow. The compiler rejects the program if anything that depends on the source can reach the sink, through a value or through a decision. Edits here rewrite the contract text.</p>
+          <div class="contract-map">
+            <div>
+              <h3 class="contract-heading">Sources in this program</h3>
+              <ul class="contract-endpoints">
+                {#each view.sources as endpoint key endpoint.id}
+                  <li
+                    class={endpoint_class(endpoint, any(rules, rule => rule.source == endpoint.id))}
+                  >
+                    <span class="contract-endpoint-name">{endpoint.name}</span>
+                    <span class="contract-endpoint-detail">{endpoint.detail}</span>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+            <div>
+              <h3 class="contract-heading">Forbidden flows</h3>
+              {#if length(rules) == 0}
+                <p class="contract-empty">No rules. Without a rule, no flow is checked.</p>
+              {/if}
+              <ol class="contract-rules">
+                {#each rules as rule key rule.key}
+                  <li class="contract-rule">
+                    <label class="contract-field">Rule
+                      <input
+                        class="contract-id"
+                        spellcheck="false"
+                        value={rule.id}
+                        on:input={rename(rule.key, event.value)}
+                      >
+                    </label>
+                    <div class="contract-route">
+                      <select
+                        aria-label={"Source of " + rule.id}
+                        value={rule.source}
+                        on:change={set_source(rule.key, event.value)}
+                      >
+                        {#each view.sources as endpoint key endpoint.id}
+                          <option value={endpoint.id}>{endpoint.name} ({endpoint.detail})</option>
+                        {/each}
+                      </select>
+                      <span class="contract-arrow">must not reach</span>
+                      <select
+                        aria-label={"Sink of " + rule.id}
+                        value={rule.sink}
+                        on:change={set_sink(rule.key, event.value)}
+                      >
+                        {#each view.sinks as endpoint key endpoint.id}
+                          <option value={endpoint.id}>{endpoint.name} ({endpoint.detail})</option>
+                        {/each}
+                      </select>
+                    </div>
+                    <button
+                      class="contract-remove"
+                      aria-label={"Remove " + rule.id}
+                      on:click={remove(rule.key)}
+                    >Remove</button>
+                  </li>
+                {/each}
+              </ol>
+              <button
+                class="button"
+                disabled={length(view.sources) == 0 || length(view.sinks) == 0}
+                on:click={add()}
+              >Add a rule</button>
+            </div>
+            <div>
+              <h3 class="contract-heading">Sinks in this program</h3>
+              <ul class="contract-endpoints">
+                {#each view.sinks as endpoint key endpoint.id}
+                  <li
+                    class={endpoint_class(endpoint, any(rules, rule => rule.sink == endpoint.id))}
+                  >
+                    <span class="contract-endpoint-name">{endpoint.name}</span>
+                    <span class="contract-endpoint-detail">{endpoint.detail}</span>
+                  </li>
+                {/each}
+              </ul>
+            </div>
+          </div>
+          <p class="contract-foot">Outlined entries are named by a rule; dashed ones are named by the contract but not found in the program.
+            <button class="contract-reload" on:click={reload()}>Read the program again</button>
+          </p>
+        {/if}
+      </div>
+    }
+  }
+}

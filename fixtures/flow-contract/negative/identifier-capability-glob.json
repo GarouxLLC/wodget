@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "read_*",
+        "field_path": []
+      }
+    }
+  ],
+  "edges": []
+}

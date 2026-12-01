@@ -1,0 +1,114 @@
+// All values are synthetic; CSS and templates are authored here.
+app "Small interfaces, explicit boundaries." {
+  layout shell;
+  style {
+    body { background: #eef2f6; color: #172b3a; font-family: system-ui, sans-serif; line-height: 1.5; }
+    .masthead { padding: 36px; background: #102c38; color: #f2f7f5; }
+    .shell { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 24px; padding: 32px; }
+    .panel { background: #ffffff; border-radius: 20px; padding: 26px; border-color: #d5dfe5; border-width: 1px; border-style: solid; }
+    .panel.private-panel { background: #f4f1ff; border-color: #d5cbee; }
+    .output { background: #eaf6f0; border-radius: 12px; padding: 16px; margin-bottom: 20px; }
+    form { display: grid; gap: 0.75rem; }
+    input, textarea { background: #ffffff; color: #172b3a; border-color: #a9bac8; border-width: 1px; border-style: solid; padding: 12px; border-radius: 8px; }
+    .draft { width: 100%; min-height: 110px; }
+    .announcement { width: 100%; }
+    .settings { display: flex; align-items: center; gap: 8px; margin: 12px 0; }
+    .visits { width: 6rem; }
+    button { background: #174f4b; color: #ffffff; padding: 12px; border-radius: 8px; border-style: none; font-weight: 600; margin-bottom: 12px; }
+    button:hover { background: #102c38; }
+    .status { background: #edf0f7; color: #273b50; padding: 12px; border-radius: 8px; font-size: 14px; }
+    .footer { padding: 32px; color: #4b6273; font-size: 14px; }
+  }
+
+  data notebook { note: text = "The private notebook starts here."; }
+  data board { message: text = "Welcome to the shared noticeboard."; count: number = 0; }
+  capability save_note writes notebook.note;
+  capability post_message writes board.message;
+  capability count_visit writes board.count;
+
+  actor notebook_editor {
+    reads notebook, board;
+    uses save_note, post_message;
+    state draft: text = "A private idea for the next release.";
+    derive characters: number = length(draft);
+    action save { invoke save_note(draft); }
+    // This action forwards a board field. A flow contract can forbid draft ->
+    // post_message; see invalid-private-flow.wodget and its contract file.
+    action share_public { invoke post_message(board.message); }
+    view {
+      <section class="panel private-panel">
+        <p>01 / PRIVATE INFORMATION</p>
+        <h2>Your notebook</h2>
+        <p>Edit freely. Save through one explicit write capability.</p>
+        <form on:submit={save}>
+          <label for="draft">Private draft</label>
+          <textarea id="draft" class="draft" rows="4" bind:value={draft}></textarea>
+          <button type="submit">Save private note</button>
+        </form>
+        <p><span>{characters}</span> Unicode characters in this draft. This computed field is private too.</p>
+        <div class="output"><p>Saved private note</p><p>{notebook.note}</p></div>
+        <button type="button" on:click={share_public}>Republish public message</button>
+        <p>Only the public board field flows into this action. Sending the private draft is rejected only when a flow contract forbids it.</p>
+        <p class="status" role="status" data-runtime-status="true"></p>
+      </section>
+    }
+  }
+  actor publisher {
+    reads board;
+    uses post_message, count_visit;
+    state announcement: text = "A new public update.";
+    state visits: number = 1;
+    state acknowledged: bool = false;
+    derive remaining: number = 280 - length(announcement);
+    derive can_submit: bool = length(announcement) > 0 && remaining >= 0;
+    derive message: text = if can_submit then announcement else "Please enter 1–280 characters.";
+    derive readiness: text = if can_submit then "Ready to publish" else "Check the announcement length";
+    action publish { invoke post_message(message); }
+    action visit { invoke count_visit(board.count + visits); }
+    view {
+      <section class="panel">
+        <p>02 / PUBLIC WRITE CAPABILITY</p>
+        <h2>Share an update</h2>
+        <p>This actor receives no notebook read capability.</p>
+        <form on:submit={publish}>
+          <label for="draft">Public announcement</label>
+          <input id="draft" class="announcement" type="text" bind:value={announcement}>
+          <p class="remaining">{remaining} characters remaining</p>
+          <p class="readiness">{readiness}</p>
+          <button type="submit">Publish announcement</button>
+        </form>
+        <div class="output"><p>Current shared message</p><p>{board.message}</p></div>
+        <div class="settings">
+          <label for="visits">Visits to add</label>
+          <input id="visits" class="visits" type="number" bind:value={visits}>
+        </div>
+        <button type="button" on:click={visit}>Add visits</button>
+        <p><span>{board.count}</span> accepted visits. The read-only view updates after each write.</p>
+        <div class="settings">
+          <input id="ack" type="checkbox" bind:checked={acknowledged}>
+          <label for="ack">I have read the local-only notice</label>
+        </div>
+        <p>Acknowledged: <strong>{acknowledged}</strong></p>
+        <p class="status" role="status" data-runtime-status="true"></p>
+      </section>
+    }
+  }
+  actor reader {
+    reads board;
+    derive message_size: number = length(board.message);
+    view {
+      <article class="panel">
+        <p>03 / READ-ONLY COMPARTMENT</p>
+        <h2>Shared view</h2>
+        <p>A separate SES actor. No mutation capabilities, DOM, networking or storage.</p>
+        <div class="output"><p>{board.message}</p><p><span>{board.count}</span> visits</p></div>
+        <p class="message-size">{message_size} characters in the shared message.</p>
+        <ul>
+          <li>Try editing and saving in the other panels.</li>
+          <li>This view shares immutable observations, not mutable references.</li>
+        </ul>
+        <p class="status" role="status" data-runtime-status="true"></p>
+      </article>
+    }
+  }
+}

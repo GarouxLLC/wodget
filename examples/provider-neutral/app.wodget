@@ -1,0 +1,127 @@
+app "Portable notes" {
+  import {
+    Note,
+    SaveInput
+  } from "./types.wodget";
+  layout workspace;
+  capability list_notes query(text) -> list<Note>;
+  capability save_note mutation(SaveInput) -> Note;
+  capability events stream(text) -> text;
+  style {
+    .workspace {
+      max-width: 800px;
+      margin: 32px auto;
+      padding: 24px;
+      font-family: system-ui, sans-serif;
+      color: #173048;
+    }
+    .card {
+      background: #ffffff;
+      padding: 24px;
+      border: 1px solid #ccd8e2;
+      border-radius: 12px;
+    }
+    .toolbar {
+      display: flex;
+      gap: 12px;
+      margin: 16px 0;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin: 12px 0;
+    }
+    .text-input {
+      padding: 10px;
+      border: 1px solid #9aafbf;
+      border-radius: 6px;
+    }
+    .button {
+      padding: 8px 14px;
+      border: 0;
+      border-radius: 6px;
+      background: #145b73;
+      color: #ffffff;
+      cursor: pointer;
+    }
+    .note {
+      border-top: 1px solid #dae3e9;
+      padding: 12px 0;
+    }
+    .muted {
+      color: #536c7e;
+      font-size: 14px;
+    }
+  }
+  actor notes {
+    uses list_notes,
+    save_note,
+    events;
+    state filter: text = "";
+    state draft: text = "";
+    state message: text = "Ready";
+    state log: text = "";
+    resource rows: list<Note> = list_notes(filter);
+    resource activity: text = events("notes") ready received;
+    derive items: list<Note> = value_or(rows.data, []);
+    action received(item: text) {
+      set log = log + item + "\n";
+    }
+    action reload() {
+      refresh rows;
+    }
+    action save() {
+      await settled result = save_note(SaveInput {
+        body: draft
+      });
+      match (result) {
+        Returned(note) => {
+          set message = "Saved " + note.id;
+          set draft = "";
+          refresh rows;
+        }
+        Failed(problem) => {
+          set message = text(problem.code) + "/" + text(problem.retry);
+        }
+        Cancelled => {
+          set message = "Cancelled";
+        }
+        Unknown(receipt) => {
+          set message = "Write unconfirmed. Refresh before trying again.";
+        }
+      }
+    }
+    view {
+      <section class="card">
+        <p class="muted">One app • injected or bundled providers • synthetic local data</p>
+        <h1>Portable notes</h1>
+        <label class="field">Filter<input class="text-input filter" aria-label="Filter notes" bind:value={filter}>
+        </label>
+        <div class="field">
+          <label for="draft">New note</label>
+          <input id="draft" class="text-input draft" bind:value={draft}>
+        </div>
+        <div class="toolbar">
+          <button
+            class="button save"
+            on:click={save()}
+            disabled={length(draft) == 0 || save.pending}
+          >Save note</button>
+          <button class="button reload" on:click={reload()}>Refresh</button>
+        </div>
+        <p class="message" role="status">{message}</p>
+        <p class="query-status muted">{rows.status}</p>
+        {#each items as note key note.id}
+          <article class="note">
+            <p>{note.body}</p>
+            <small>{note.id}</small>
+          </article>
+        {/each}
+        <h2>Stream</h2>
+        <pre class="activity">{log}</pre>
+        <p class="stream-status muted">{activity.status}</p>
+      </section>
+    }
+  }
+}

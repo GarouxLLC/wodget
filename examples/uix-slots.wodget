@@ -1,0 +1,36 @@
+app "Typed scoped slots" {
+ layout workspace;
+ record Row {id:text; title:text;}
+ component Cell {
+  prop title:text;
+  state count:number=0;
+  action increment(){set count=count+1;}
+  view {<button on:click={increment()}>{title}: {count}</button>}
+ }
+ component Rows {
+  prop items:list<Row>;
+  slot item(row:Row, selected:bool) required;
+  slot empty;
+  view {
+   {#if length(items)==0}<slot name="empty"><p class="fallback">No rows</p></slot>{/if}
+   {#each items as row key row.id}
+    <article class="row"><slot name="item" row={row} selected={false}></slot><slot name="item" row={row} selected={true}></slot></article>
+   {/each}
+  }
+ }
+ actor main {
+  state rows:list<Row>=[{id:"a",title:"Alpha"},{id:"b",title:"Beta"}];
+  action reverse_rows(){set rows=reverse(rows);}
+  action ignore(value:text){}
+  action empty_rows(){set rows=[];}
+  action reset(){set rows=[Row{id:"a",title:"Alpha"},Row{id:"b",title:"Beta"}];}
+  view {
+   <button class="reverse" on:click={reverse_rows()}>Reverse</button>
+   <button class="empty" on:click={empty_rows()}>Remove</button>
+   <button class="reset" on:click={reset()}>Restore</button>
+   <Rows items={rows}><fill name="item" let:row="record" let:selected="chosen">
+    <section class={if chosen then "chosen" else "ordinary"}><label for="title">Title</label><input id="title" readonly="true" value={record.title} on:input={ignore(event.value)}><Cell title={record.title}></Cell></section>
+   </fill></Rows>
+  }
+ }
+}

@@ -1,0 +1,96 @@
+module {
+  import { instant_input } from "../ui/format.wodget";
+  import {
+    Id,
+    Moment,
+    NoteBody,
+    SmallText,
+    Status
+  } from "../model/primitives.wodget";
+  export record taskRow {
+    id: Id;
+    title: SmallText;
+    body: NoteBody;
+    due_at: option<Moment>;
+    status: Status;
+    assignee_id: option<Id>;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+    created_by: text;
+    created_at: Moment;
+  }
+  export record taskEdit {
+    title: SmallText;
+    body: NoteBody;
+    due_at: option<Moment>;
+    status: Status;
+    assignee_id: option<Id>;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+  }
+  export record taskDraft {
+    title: SmallText;
+    body: NoteBody;
+    due_at: text;
+    status: text;
+    assignee_id: text;
+    company_id: text;
+    person_id: text;
+    opportunity_id: text;
+  }
+  export record taskSave {
+    id: Id;
+    changes: patch<taskEdit>;
+  }
+  export record taskFilters {
+    id_in: text;
+    status: text;
+    assignee_id: text;
+    company_id: text;
+    person_id: text;
+    opportunity_id: text;
+  }
+  export record taskQuery {
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+    id_in: option<list<Id>>;
+    status: option<SmallText>;
+    assignee_id: option<Id>;
+    company_id: option<Id>;
+    person_id: option<Id>;
+    opportunity_id: option<Id>;
+  }
+  export record taskPage {
+    items: list<taskRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export querydef taskPages(input: taskQuery) -> taskPage {
+    requires read: query(taskQuery) -> taskPage;
+    request read(input);
+  }
+  export fn task_draft(row: taskRow) -> taskDraft = taskDraft {
+    title: row.title,
+    body: row.body,
+    due_at: if has_value(row.due_at) then substring(text(value_or(row.due_at, Moment::literal("2026-10-28T00:00:00.000Z"))), 0, 19) else "",
+    status: text(row.status),
+    assignee_id: if has_value(row.assignee_id) then text(value_or(row.assignee_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    company_id: if has_value(row.company_id) then text(value_or(row.company_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    person_id: if has_value(row.person_id) then text(value_or(row.person_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else "",
+    opportunity_id: if has_value(row.opportunity_id) then text(value_or(row.opportunity_id, Id::literal("00000000-0000-4000-8000-000000000001"))) else ""
+  };
+  export fn task_edit(d: taskDraft) -> taskEdit = taskEdit {
+    title: d.title,
+    body: d.body,
+    due_at: Moment(instant_input(d.due_at)),
+    status: value_or(Status(d.status), Status::literal("todo")),
+    assignee_id: Id(d.assignee_id),
+    company_id: Id(d.company_id),
+    person_id: Id(d.person_id),
+    opportunity_id: Id(d.opportunity_id)
+  };
+  export fn task_validate(d: taskDraft) -> list<issue<taskDraft>> = flatten([if d.due_at != "" && !has_value(Moment(instant_input(d.due_at))) then[field_issue(d, "due_at", "invalid", "Invalid due at")] else[], if !has_value(Status(d.status)) then[field_issue(d, "status", "invalid", "Invalid status")] else[], if d.assignee_id != "" && !has_value(Id(d.assignee_id)) then[field_issue(d, "assignee_id", "invalid", "Invalid assignee")] else[], if d.company_id != "" && !has_value(Id(d.company_id)) then[field_issue(d, "company_id", "invalid", "Invalid company")] else[], if d.person_id != "" && !has_value(Id(d.person_id)) then[field_issue(d, "person_id", "invalid", "Invalid person")] else[], if d.opportunity_id != "" && !has_value(Id(d.opportunity_id)) then[field_issue(d, "opportunity_id", "invalid", "Invalid opportunity")] else[]]);
+}

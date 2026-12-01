@@ -1,0 +1,50 @@
+module {
+  import "./theme.wodget";
+  import {
+    FormField
+  } from "../../libraries/ui/form-field.ifc";
+  fn name_error(touched: bool, name: text) -> option<text> = if touched && length(trim(name)) == 0 then "Enter a name" else null;
+  export component FormFieldDemo {
+    state name: text = "";
+    state touched: bool = false;
+    state readonly: bool = false;
+    state saved: text = "Nothing saved yet";
+    action edit(next: text) {
+      set name = next;
+    }
+    action touch(value: bool) {
+      set touched = true;
+    }
+    action lock(value: bool) {
+      set readonly = value;
+    }
+    action save() {
+      set touched = true;
+      if (length(trim(name)) > 0) {
+        set saved = "Saved " + trim(name);
+      }
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={readonly} on:change={lock(event.checked)}>Read only</label>
+        </div>
+        <FormField
+          value={name}
+          label="Name"
+          help="Required. Leave it empty and press Save to see the error."
+          error={name_error(touched, name)}
+          required={true}
+          readonly={readonly}
+          on:changed={edit(event)}
+          on:touched={touch(event)}
+        ></FormField>
+        <div class="demo-row">
+          <button class="demo-button" on:click={save()}>Save</button>
+        </div>
+        <p class="demo-state">{saved}</p>
+      </div>
+    }
+  }
+}

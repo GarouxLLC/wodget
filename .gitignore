@@ -1,0 +1,17 @@
+/target/
+/.firebase/
+/harnesses/**/target/
+/dist/
+/dist-*/
+*.log
+/test-output/
+/verification/.tools/
+/verification/.evidence/
+/formal-evidence/
+/crates/*/target/
+/site/target/
+
+/dist-crm/
+/dist-crm-shared/
+/dist-chat/
+/dist-map/

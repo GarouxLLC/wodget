@@ -1,0 +1,2085 @@
+{
+  "actors": {
+    "company": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "set_busy",
+        "select_route",
+        "list_favorites",
+        "create_favorite",
+        "delete_favorite",
+        "list_members",
+        "list_notes",
+        "list_tasks",
+        "list_companies",
+        "get_company",
+        "create_company",
+        "update_company",
+        "delete_company",
+        "restore_company"
+      ]
+    },
+    "favorite": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "set_busy",
+        "select_route",
+        "list_opportunities",
+        "list_people",
+        "list_companies",
+        "list_members",
+        "list_favorites",
+        "get_favorite",
+        "create_favorite",
+        "delete_favorite",
+        "restore_favorite"
+      ]
+    },
+    "note": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "set_busy",
+        "select_route",
+        "list_opportunities",
+        "list_people",
+        "list_companies",
+        "list_notes",
+        "get_note",
+        "create_note",
+        "update_note",
+        "delete_note",
+        "restore_note"
+      ]
+    },
+    "opportunity": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "set_busy",
+        "select_route",
+        "list_favorites",
+        "create_favorite",
+        "delete_favorite",
+        "list_members",
+        "list_people",
+        "list_companies",
+        "list_notes",
+        "list_tasks",
+        "list_opportunities",
+        "get_opportunity",
+        "create_opportunity",
+        "update_opportunity",
+        "delete_opportunity",
+        "restore_opportunity"
+      ]
+    },
+    "person": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "set_busy",
+        "select_route",
+        "list_favorites",
+        "create_favorite",
+        "delete_favorite",
+        "list_companies",
+        "list_notes",
+        "list_tasks",
+        "list_people",
+        "get_person",
+        "create_person",
+        "update_person",
+        "delete_person",
+        "restore_person"
+      ]
+    },
+    "saved": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "list_favorites",
+        "get_company",
+        "get_person",
+        "get_opportunity",
+        "select_route"
+      ]
+    },
+    "search": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "select_route",
+        "timer",
+        "search_shortcut",
+        "list_companies",
+        "list_people",
+        "list_opportunities"
+      ]
+    },
+    "shell": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "select_route"
+      ]
+    },
+    "task": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "set_busy",
+        "select_route",
+        "list_opportunities",
+        "list_people",
+        "list_companies",
+        "list_members",
+        "list_tasks",
+        "get_task",
+        "create_task",
+        "update_task",
+        "delete_task",
+        "restore_task"
+      ]
+    },
+    "workspace_member": {
+      "reads": [
+        "workspace"
+      ],
+      "uses": [
+        "set_busy",
+        "select_route",
+        "timer",
+        "set_member",
+        "list_members",
+        "register_member"
+      ]
+    }
+  },
+  "capabilities": {
+    "select_route": {
+      "field": "route",
+      "store": "workspace"
+    },
+    "set_busy": {
+      "field": "busy",
+      "store": "workspace"
+    },
+    "set_member": {
+      "field": "member",
+      "store": "workspace"
+    }
+  },
+  "data": {
+    "workspace": {
+      "fields": {
+        "busy": "bool",
+        "member": {
+          "option": {
+            "record": "Id"
+          }
+        },
+        "principal": "text",
+        "route": {
+          "record": "Route"
+        }
+      }
+    }
+  },
+  "operations": {
+    "create_company": {
+      "binding": "create_company",
+      "input": {
+        "record": "companyEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "create_favorite": {
+      "binding": "create_favorite",
+      "input": {
+        "record": "favoriteEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_favorites"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "create_note": {
+      "binding": "create_note",
+      "input": {
+        "record": "noteEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "create_opportunity": {
+      "binding": "create_opportunity",
+      "input": {
+        "record": "opportunityEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "create_person": {
+      "binding": "create_person",
+      "input": {
+        "record": "personEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "create_task": {
+      "binding": "create_task",
+      "input": {
+        "record": "taskEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "delete_company": {
+      "binding": "delete_company",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "delete_favorite": {
+      "binding": "delete_favorite",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_favorites",
+            "get_favorite"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "delete_note": {
+      "binding": "delete_note",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes",
+            "get_note"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "delete_opportunity": {
+      "binding": "delete_opportunity",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "get_opportunity"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "delete_person": {
+      "binding": "delete_person",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "delete_task": {
+      "binding": "delete_task",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks",
+            "get_task"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "get_company": {
+      "binding": "get_company",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "companyRow"
+      }
+    },
+    "get_favorite": {
+      "binding": "get_favorite",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "favoriteRow"
+      }
+    },
+    "get_note": {
+      "binding": "get_note",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "noteRow"
+      }
+    },
+    "get_opportunity": {
+      "binding": "get_opportunity",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "opportunityRow"
+      }
+    },
+    "get_person": {
+      "binding": "get_person",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "personRow"
+      }
+    },
+    "get_task": {
+      "binding": "get_task",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "taskRow"
+      }
+    },
+    "list_companies": {
+      "binding": "list_companies",
+      "input": {
+        "record": "companyQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "companyPage"
+      }
+    },
+    "list_favorites": {
+      "binding": "list_favorites",
+      "input": {
+        "record": "favoriteQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "favoritePage"
+      }
+    },
+    "list_members": {
+      "binding": "list_members",
+      "input": {
+        "record": "workspace_memberQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "workspace_memberPage"
+      }
+    },
+    "list_notes": {
+      "binding": "list_notes",
+      "input": {
+        "record": "noteQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "notePage"
+      }
+    },
+    "list_opportunities": {
+      "binding": "list_opportunities",
+      "input": {
+        "record": "opportunityQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "opportunityPage"
+      }
+    },
+    "list_people": {
+      "binding": "list_people",
+      "input": {
+        "record": "personQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "personPage"
+      }
+    },
+    "list_tasks": {
+      "binding": "list_tasks",
+      "input": {
+        "record": "taskQuery"
+      },
+      "invalidates": [],
+      "kind": "query",
+      "output": {
+        "record": "taskPage"
+      }
+    },
+    "register_member": {
+      "binding": "register_member",
+      "input": {
+        "record": "workspace_memberEdit"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_members"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "restore_company": {
+      "binding": "restore_company",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "restore_favorite": {
+      "binding": "restore_favorite",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_favorites",
+            "get_favorite"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "restore_note": {
+      "binding": "restore_note",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes",
+            "get_note"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "restore_opportunity": {
+      "binding": "restore_opportunity",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "get_opportunity"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "restore_person": {
+      "binding": "restore_person",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "restore_task": {
+      "binding": "restore_task",
+      "input": {
+        "record": "Key"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks",
+            "get_task"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "search_shortcut": {
+      "binding": "search_shortcut",
+      "input": {
+        "record": "Enabled"
+      },
+      "invalidates": [],
+      "kind": "view",
+      "output": {
+        "record": "Empty"
+      }
+    },
+    "timer": {
+      "binding": "timer",
+      "input": {
+        "record": "Timer"
+      },
+      "invalidates": [],
+      "kind": "view",
+      "output": {
+        "record": "Empty"
+      }
+    },
+    "update_company": {
+      "binding": "update_company",
+      "input": {
+        "record": "companySave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "update_note": {
+      "binding": "update_note",
+      "input": {
+        "record": "noteSave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_notes",
+            "get_note"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "update_opportunity": {
+      "binding": "update_opportunity",
+      "input": {
+        "record": "opportunitySave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "get_opportunity"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "update_person": {
+      "binding": "update_person",
+      "input": {
+        "record": "personSave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    },
+    "update_task": {
+      "binding": "update_task",
+      "input": {
+        "record": "taskSave"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_tasks",
+            "get_task"
+          ],
+          "when": "Saved"
+        }
+      ],
+      "kind": "mutation",
+      "output": {
+        "record": "Result"
+      }
+    }
+  },
+  "providers": {
+    "create_company": {
+      "path": "/demo-api/p7_create_company",
+      "transport": "json"
+    },
+    "create_favorite": {
+      "path": "/demo-api/p7_create_favorite",
+      "transport": "json"
+    },
+    "create_note": {
+      "path": "/demo-api/p7_create_note",
+      "transport": "json"
+    },
+    "create_opportunity": {
+      "path": "/demo-api/p7_create_opportunity",
+      "transport": "json"
+    },
+    "create_person": {
+      "path": "/demo-api/p7_create_person",
+      "transport": "json"
+    },
+    "create_task": {
+      "path": "/demo-api/p7_create_task",
+      "transport": "json"
+    },
+    "delete_company": {
+      "path": "/demo-api/p7_delete_company",
+      "transport": "json"
+    },
+    "delete_favorite": {
+      "path": "/demo-api/p7_delete_favorite",
+      "transport": "json"
+    },
+    "delete_note": {
+      "path": "/demo-api/p7_delete_note",
+      "transport": "json"
+    },
+    "delete_opportunity": {
+      "path": "/demo-api/p7_delete_opportunity",
+      "transport": "json"
+    },
+    "delete_person": {
+      "path": "/demo-api/p7_delete_person",
+      "transport": "json"
+    },
+    "delete_task": {
+      "path": "/demo-api/p7_delete_task",
+      "transport": "json"
+    },
+    "get_company": {
+      "path": "/demo-api/p7_get_company",
+      "transport": "json"
+    },
+    "get_favorite": {
+      "path": "/demo-api/p7_get_favorite",
+      "transport": "json"
+    },
+    "get_note": {
+      "path": "/demo-api/p7_get_note",
+      "transport": "json"
+    },
+    "get_opportunity": {
+      "path": "/demo-api/p7_get_opportunity",
+      "transport": "json"
+    },
+    "get_person": {
+      "path": "/demo-api/p7_get_person",
+      "transport": "json"
+    },
+    "get_task": {
+      "path": "/demo-api/p7_get_task",
+      "transport": "json"
+    },
+    "list_companies": {
+      "path": "/demo-api/p7_list_companies",
+      "transport": "json"
+    },
+    "list_favorites": {
+      "path": "/demo-api/p7_list_favorites",
+      "transport": "json"
+    },
+    "list_members": {
+      "path": "/demo-api/p7_list_members",
+      "transport": "json"
+    },
+    "list_notes": {
+      "path": "/demo-api/p7_list_notes",
+      "transport": "json"
+    },
+    "list_opportunities": {
+      "path": "/demo-api/p7_list_opportunities",
+      "transport": "json"
+    },
+    "list_people": {
+      "path": "/demo-api/p7_list_people",
+      "transport": "json"
+    },
+    "list_tasks": {
+      "path": "/demo-api/p7_list_tasks",
+      "transport": "json"
+    },
+    "register_member": {
+      "path": "/demo-api/p7_register_member",
+      "transport": "json"
+    },
+    "restore_company": {
+      "path": "/demo-api/p7_restore_company",
+      "transport": "json"
+    },
+    "restore_favorite": {
+      "path": "/demo-api/p7_restore_favorite",
+      "transport": "json"
+    },
+    "restore_note": {
+      "path": "/demo-api/p7_restore_note",
+      "transport": "json"
+    },
+    "restore_opportunity": {
+      "path": "/demo-api/p7_restore_opportunity",
+      "transport": "json"
+    },
+    "restore_person": {
+      "path": "/demo-api/p7_restore_person",
+      "transport": "json"
+    },
+    "restore_task": {
+      "path": "/demo-api/p7_restore_task",
+      "transport": "json"
+    },
+    "search_shortcut": {
+      "adapter": "shortcut",
+      "configuration": {
+        "ctrl": true,
+        "key": "k"
+      },
+      "transport": "host"
+    },
+    "timer": {
+      "adapter": "timer_once",
+      "transport": "host"
+    },
+    "update_company": {
+      "path": "/demo-api/p7_update_company",
+      "transport": "json"
+    },
+    "update_note": {
+      "path": "/demo-api/p7_update_note",
+      "transport": "json"
+    },
+    "update_opportunity": {
+      "path": "/demo-api/p7_update_opportunity",
+      "transport": "json"
+    },
+    "update_person": {
+      "path": "/demo-api/p7_update_person",
+      "transport": "json"
+    },
+    "update_task": {
+      "path": "/demo-api/p7_update_task",
+      "transport": "json"
+    }
+  },
+  "records": {
+    "Empty": {},
+    "Enabled": {
+      "enabled": "bool"
+    },
+    "Hit": {
+      "id": {
+        "record": "Id"
+      },
+      "kind": "text",
+      "title": "text"
+    },
+    "Key": {
+      "id": {
+        "record": "Id"
+      }
+    },
+    "Receipt": {
+      "id": {
+        "record": "Id"
+      }
+    },
+    "RouteKey": {
+      "id": "text"
+    },
+    "RouteState": {
+      "route": {
+        "option": {
+          "record": "Route"
+        }
+      }
+    },
+    "TimelineItem": {
+      "at": {
+        "record": "Moment"
+      },
+      "id": {
+        "record": "Id"
+      },
+      "kind": "text",
+      "title": "text"
+    },
+    "Timer": {
+      "milliseconds": "number",
+      "token": "text"
+    },
+    "companyDraft": {
+      "account_owner_id": "text",
+      "address": {
+        "record": "SmallText"
+      },
+      "annual_recurring_revenue": "text",
+      "domain_name": {
+        "record": "SmallText"
+      },
+      "employees": "text",
+      "ideal_customer_profile": "bool",
+      "linkedin_url": {
+        "record": "SmallText"
+      },
+      "name": {
+        "record": "SmallText"
+      }
+    },
+    "companyEdit": {
+      "account_owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "address": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "annual_recurring_revenue": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "domain_name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "employees": {
+        "option": {
+          "record": "Int"
+        }
+      },
+      "ideal_customer_profile": "bool",
+      "linkedin_url": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "name": {
+        "record": "SmallText"
+      }
+    },
+    "companyFilters": {
+      "account_owner_id": "text",
+      "arr_gte": "text",
+      "arr_lte": "text",
+      "employees_gte": "text",
+      "employees_lte": "text",
+      "id_in": "text",
+      "ideal_customer_profile": "text",
+      "name": "text"
+    },
+    "companyPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "companyRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "companyQuery": {
+      "account_owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "arr_gte": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "arr_lte": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "employees_gte": {
+        "option": {
+          "record": "Int"
+        }
+      },
+      "employees_lte": {
+        "option": {
+          "record": "Int"
+        }
+      },
+      "id_in": {
+        "option": "text"
+      },
+      "ideal_customer_profile": {
+        "option": "bool"
+      },
+      "name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "page_size": "number",
+      "sort": "text"
+    },
+    "companyRow": {
+      "account_owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "address": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "annual_recurring_revenue": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "domain_name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "employees": {
+        "option": {
+          "record": "Int"
+        }
+      },
+      "id": {
+        "record": "Id"
+      },
+      "ideal_customer_profile": "bool",
+      "linkedin_url": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "name": {
+        "record": "SmallText"
+      }
+    },
+    "companySave": {
+      "changes": {
+        "patch": {
+          "record": "companyEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "favoriteDraft": {
+      "company_id": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "position": "text",
+      "workspace_member_id": "text"
+    },
+    "favoriteEdit": {
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "position": {
+        "record": "Int"
+      },
+      "workspace_member_id": {
+        "record": "Id"
+      }
+    },
+    "favoriteFilters": {
+      "id_in": "text",
+      "workspace_member_id": "text"
+    },
+    "favoritePage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "favoriteRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "favoriteQuery": {
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": "text"
+      },
+      "page_size": "number",
+      "sort": "text",
+      "workspace_member_id": {
+        "option": {
+          "record": "Id"
+        }
+      }
+    },
+    "favoriteRow": {
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "id": {
+        "record": "Id"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "position": {
+        "record": "Int"
+      },
+      "workspace_member_id": {
+        "record": "Id"
+      }
+    },
+    "favoriteSave": {
+      "changes": {
+        "patch": {
+          "record": "favoriteEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "noteDraft": {
+      "body": {
+        "record": "NoteBody"
+      },
+      "company_id": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "title": {
+        "record": "SmallText"
+      }
+    },
+    "noteEdit": {
+      "body": {
+        "record": "NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "title": {
+        "record": "SmallText"
+      }
+    },
+    "noteFilters": {
+      "company_id": "text",
+      "id_in": "text",
+      "opportunity_id": "text",
+      "person_id": "text"
+    },
+    "notePage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "noteRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "noteQuery": {
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": "text"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "page_size": "number",
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "sort": "text"
+    },
+    "noteRow": {
+      "body": {
+        "record": "NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "id": {
+        "record": "Id"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "title": {
+        "record": "SmallText"
+      }
+    },
+    "noteSave": {
+      "changes": {
+        "patch": {
+          "record": "noteEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "opportunityDraft": {
+      "amount": "text",
+      "close_date": "text",
+      "company_id": "text",
+      "name": {
+        "record": "SmallText"
+      },
+      "owner_id": "text",
+      "point_of_contact_id": "text",
+      "stage": "text"
+    },
+    "opportunityEdit": {
+      "amount": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "close_date": {
+        "option": {
+          "record": "Day"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "name": {
+        "record": "SmallText"
+      },
+      "owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "point_of_contact_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "stage": {
+        "record": "Stage"
+      }
+    },
+    "opportunityFilters": {
+      "amount_gte": "text",
+      "amount_lte": "text",
+      "close_date_gte": "text",
+      "close_date_lte": "text",
+      "company_id": "text",
+      "id_in": "text",
+      "name": "text",
+      "owner_id": "text",
+      "point_of_contact_id": "text",
+      "stage": "text"
+    },
+    "opportunityPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "opportunityRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "opportunityQuery": {
+      "amount_gte": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "amount_lte": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "close_date_gte": {
+        "option": {
+          "record": "Day"
+        }
+      },
+      "close_date_lte": {
+        "option": {
+          "record": "Day"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": "text"
+      },
+      "name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "page_size": "number",
+      "point_of_contact_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "sort": "text",
+      "stage": {
+        "option": {
+          "record": "SmallText"
+        }
+      }
+    },
+    "opportunityRow": {
+      "amount": {
+        "option": {
+          "record": "Money"
+        }
+      },
+      "close_date": {
+        "option": {
+          "record": "Day"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "id": {
+        "record": "Id"
+      },
+      "name": {
+        "record": "SmallText"
+      },
+      "owner_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "point_of_contact_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "stage": {
+        "record": "Stage"
+      }
+    },
+    "opportunitySave": {
+      "changes": {
+        "patch": {
+          "record": "opportunityEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "personDraft": {
+      "city": {
+        "record": "SmallText"
+      },
+      "company_id": "text",
+      "email": {
+        "record": "SmallText"
+      },
+      "first_name": {
+        "record": "SmallText"
+      },
+      "job_title": {
+        "record": "SmallText"
+      },
+      "last_name": {
+        "record": "SmallText"
+      },
+      "linkedin_url": {
+        "record": "SmallText"
+      },
+      "phone": {
+        "record": "SmallText"
+      }
+    },
+    "personEdit": {
+      "city": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "email": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "first_name": {
+        "record": "SmallText"
+      },
+      "job_title": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "last_name": {
+        "record": "SmallText"
+      },
+      "linkedin_url": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "phone": {
+        "option": {
+          "record": "SmallText"
+        }
+      }
+    },
+    "personFilters": {
+      "city": "text",
+      "company_id": "text",
+      "email": "text",
+      "first_name": "text",
+      "id_in": "text",
+      "last_name": "text"
+    },
+    "personPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "personRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "personQuery": {
+      "city": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "email": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "first_name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "id_in": {
+        "option": "text"
+      },
+      "last_name": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "page_size": "number",
+      "sort": "text"
+    },
+    "personRow": {
+      "city": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "email": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "first_name": {
+        "record": "SmallText"
+      },
+      "id": {
+        "record": "Id"
+      },
+      "job_title": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "last_name": {
+        "record": "SmallText"
+      },
+      "linkedin_url": {
+        "option": {
+          "record": "SmallText"
+        }
+      },
+      "phone": {
+        "option": {
+          "record": "SmallText"
+        }
+      }
+    },
+    "personSave": {
+      "changes": {
+        "patch": {
+          "record": "personEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "taskDraft": {
+      "assignee_id": "text",
+      "body": {
+        "record": "NoteBody"
+      },
+      "company_id": "text",
+      "due_at": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "status": "text",
+      "title": {
+        "record": "SmallText"
+      }
+    },
+    "taskEdit": {
+      "assignee_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "body": {
+        "record": "NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "due_at": {
+        "option": {
+          "record": "Moment"
+        }
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "status": {
+        "record": "Status"
+      },
+      "title": {
+        "record": "SmallText"
+      }
+    },
+    "taskFilters": {
+      "assignee_id": "text",
+      "company_id": "text",
+      "id_in": "text",
+      "opportunity_id": "text",
+      "person_id": "text",
+      "status": "text"
+    },
+    "taskPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "taskRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "taskQuery": {
+      "assignee_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": "text"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "page_size": "number",
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "sort": "text",
+      "status": {
+        "option": {
+          "record": "SmallText"
+        }
+      }
+    },
+    "taskRow": {
+      "assignee_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "body": {
+        "record": "NoteBody"
+      },
+      "company_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "created_at": {
+        "record": "Moment"
+      },
+      "created_by": "text",
+      "due_at": {
+        "option": {
+          "record": "Moment"
+        }
+      },
+      "id": {
+        "record": "Id"
+      },
+      "opportunity_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "person_id": {
+        "option": {
+          "record": "Id"
+        }
+      },
+      "status": {
+        "record": "Status"
+      },
+      "title": {
+        "record": "SmallText"
+      }
+    },
+    "taskSave": {
+      "changes": {
+        "patch": {
+          "record": "taskEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    },
+    "workspace_memberDraft": {
+      "email": {
+        "record": "SmallText"
+      },
+      "name": {
+        "record": "SmallText"
+      }
+    },
+    "workspace_memberEdit": {
+      "email": {
+        "record": "SmallText"
+      },
+      "name": {
+        "record": "SmallText"
+      }
+    },
+    "workspace_memberFilters": {
+      "id_in": "text"
+    },
+    "workspace_memberPage": {
+      "has_more": "bool",
+      "items": {
+        "list": {
+          "record": "workspace_memberRow"
+        }
+      },
+      "next_cursor": {
+        "option": "text"
+      }
+    },
+    "workspace_memberQuery": {
+      "cursor": {
+        "option": "text"
+      },
+      "id_in": {
+        "option": "text"
+      },
+      "page_size": "number",
+      "sort": "text"
+    },
+    "workspace_memberRow": {
+      "created_at": {
+        "record": "Moment"
+      },
+      "email": {
+        "record": "SmallText"
+      },
+      "id": {
+        "record": "Id"
+      },
+      "name": {
+        "record": "SmallText"
+      },
+      "principal": "text"
+    },
+    "workspace_memberSave": {
+      "changes": {
+        "patch": {
+          "record": "workspace_memberEdit"
+        }
+      },
+      "id": {
+        "record": "Id"
+      }
+    }
+  },
+  "scalars": {
+    "Day": {
+      "kind": "date"
+    },
+    "Id": {
+      "kind": "uuid"
+    },
+    "Int": {
+      "bits": 32,
+      "kind": "integer",
+      "signed": true
+    },
+    "Moment": {
+      "kind": "instant"
+    },
+    "Money": {
+      "kind": "decimal",
+      "precision": 18,
+      "scale": 2
+    },
+    "NoteBody": {
+      "kind": "text",
+      "max_utf16_units": 100000,
+      "max_utf8_bytes": 400000
+    },
+    "SmallText": {
+      "kind": "text",
+      "max_utf16_units": 2000,
+      "max_utf8_bytes": 8000
+    },
+    "Stage": {
+      "kind": "enum",
+      "values": [
+        "new",
+        "screening",
+        "meeting",
+        "proposal",
+        "customer",
+        "lost"
+      ]
+    },
+    "Status": {
+      "kind": "enum",
+      "values": [
+        "todo",
+        "in_progress",
+        "done"
+      ]
+    }
+  },
+  "schema_version": 3,
+  "unions": {
+    "BulkItem": {
+      "Done": {
+        "record": "Id"
+      },
+      "NotStarted": {
+        "record": "Id"
+      },
+      "Refused": {
+        "record": "Id"
+      },
+      "Unconfirmed": {
+        "record": "Id"
+      }
+    },
+    "Result": {
+      "Conflict": null,
+      "Denied": null,
+      "Invalid": null,
+      "Missing": null,
+      "Saved": {
+        "record": "Receipt"
+      }
+    },
+    "Route": {
+      "AllTasks": null,
+      "Companies": null,
+      "CompaniesRecord": {
+        "record": "RouteKey"
+      },
+      "Favorites": null,
+      "FavoritesRecord": {
+        "record": "RouteKey"
+      },
+      "Home": null,
+      "Members": null,
+      "MembersRecord": {
+        "record": "RouteKey"
+      },
+      "Notes": null,
+      "NotesRecord": {
+        "record": "RouteKey"
+      },
+      "Opportunities": null,
+      "OpportunitiesRecord": {
+        "record": "RouteKey"
+      },
+      "People": null,
+      "PeopleRecord": {
+        "record": "RouteKey"
+      },
+      "Tasks": null,
+      "TasksRecord": {
+        "record": "RouteKey"
+      }
+    }
+  }
+}

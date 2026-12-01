@@ -1,0 +1,16 @@
+pub(super) const SOURCE: &str = r#"
+function dragStep(s,event){if(dragSession!==s||s.generation!==dragGeneration)return null;const t=dragTransitions[s.phase]?.[event];if(!t)return null;s.phase=t.phase;if(t.activate)activateDragPresentation(s);return t;}
+function dropDrag(s){if(dragSession!==s)return;if(!dragSourceValid(s)||!s.target||!s.target.live||s.target.revision!==s.targetRevision||s.acceptanceVersion!==s.surface.acceptanceVersion||!dragAllowed(s,s.target)||(s.before&&(!s.before.live||s.before.revision!==s.anchorRevision||s.before.container!==s.target))){cancelDrag('stale-selection');return;}
+ const surface=s.surface,target=s.target,value=s.value,targetValue=target.value,before=s.before?.key??null;
+ const delivery={};contentRetain(surface.a,delivery,[value,targetValue]);try{
+ const t=dragStep(s,'drop');if(!t)return;finishDrag(s,'dropped');
+ if(!dragSourceValid(s)||!target.live||target.revision!==s.targetRevision||s.acceptanceVersion!==surface.acceptanceVersion||(s.before&&(!s.before.live||s.before.disabled||s.before.revision!==s.anchorRevision||s.before.container!==target)))return;
+ if(surface.typed){const args=[typedLocal(surface.a,value,surface.config.source),typedLocal(surface.a,targetValue,surface.config.target)];if(surface.config.placement==='insert')args.push(typed({before}, {record:'InsertPlacement'}));const admit=()=>{const allowed=dragSourceValid(s)&&target.live&&target.revision===s.targetRevision&&s.acceptanceVersion===surface.acceptanceVersion&&(!s.before||s.before.live&&!s.before.disabled&&s.before.revision===s.anchorRevision&&s.before.container===target);if(!allowed)recoverySuppressed(surface.a);return allowed;};dispatch(surface.a,surface.config.action,args,false,{scope:surface.r.lifetime,admit,current:()=>surface.live&&surface.el.isConnected}).catch(()=>setStatus(surface.a,'Rejected: DRAG_DELIVERY'));}
+ else surface.r.dragDeliver('drop',{source:value,target:targetValue});
+ }finally{contentRelease(surface.a,delivery);}
+}
+function cancelDrag(reason='cancelled'){const s=dragSession;if(!s)return;const t=dragStep(s,'cancel');if(t)finishDrag(s,reason);}
+function finishDrag(s,reason){if(dragSession!==s)return;dragSession=null;contentRelease(s.surface.a,s);cancelAnimationFrame(s.frame);s.events.abort();s.target?.el.removeAttribute('data-drag-over');s.source.el.removeAttribute('data-dragging');s.preview?.remove();s.marker?.remove();try{if(s.source.el.hasPointerCapture?.(s.pointer))s.source.el.releasePointerCapture(s.pointer);}catch{}
+ if(s.active){s.surface.suppress={el:s.source.el,until:performance.now()+500};if(s.keyboard&&reason!=='tab'&&s.source.el.isConnected&&(document.activeElement===s.source.el||document.activeElement===document.body))focusHostOffer(s.surface.a,'restore',()=>s.source.live&&s.source.el.isConnected?s.source.el:null);if(reason==='dropped'&&s.keyboard&&(!focusManaged(s.surface.a)||!s.surface.a.focusPending&&!s.surface.a.focusCommitting)){s.surface.pendingFocus={source:s.source.el,key:s.source.key,revision:s.surface.a.focusExplicitRevision};clearTimeout(s.surface.focusTimer);s.surface.focusTimer=setTimeout(()=>{s.surface.pendingFocus=null;},5000);}if(s.surface.live)terminalDragAnnouncement(s.surface,reason==='dropped'?'Drop requested for '+s.source.label+'.':'Move cancelled.',s.context);}
+}
+"#;

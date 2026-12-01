@@ -1,0 +1,34 @@
+[package]
+name = "wodget-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+description = "Wodget compiler entry point for WebAssembly (WASI) hosts"
+
+# The compiler library is used unchanged. On wasm32-wasip1 the standard library
+# exports the entry point itself, so this crate needs no unsafe code, no
+# wasm-bindgen and no hand-written exports.
+[dependencies]
+wodget = { path = "../.." }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = 0
+strip = "symbols"

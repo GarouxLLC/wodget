@@ -1,0 +1,4885 @@
+{
+  "cases": [
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "direct-flow",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){await summarize(Prompt{text:value_or(customer.data,blank).notes,style:\"\"});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "transitive-flow",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){await summarize(Prompt{text:kept,style:\"\"});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "invocation-flow",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){if(value_or(customer.data,blank).notes!=\"\"){await summarize(Prompt{text:\"constant\",style:\"\"});}}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "archive",
+              "field_path": [
+                "reason"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "shared-state-flow",
+      "policy": {
+        "actors": {
+          "Clerk": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "archive"
+            ]
+          },
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  \n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   \n  }\n }\n actor Clerk{reads drafts;uses archive;\n  state why:text=\"\";\n  action file(){await archive(Reason{reason:why});}\n  action post(){await archive(Reason{reason:drafts.body});}\n  view{<input type=\"text\" input=\"why\" bind:value={why}><button on:click={file()}>File</button><button on:click={post()}>Post</button>}}\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "shared-capability-flow",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Other": {
+            "reads": [],
+            "uses": [
+              "read_customer"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){await summarize(Prompt{text:value_or(customer.data,blank).notes,style:\"\"});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Other{uses read_customer; resource customer:Customer=read_customer(Empty{}); view{<p>{value_or(customer.data,Customer{name:\"\",notes:\"\",contact:null,tags:[]}).name}</p>}} actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "copy_text",
+              "field_path": [],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "focus-activation-flow",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "focus_input",
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "focus_input": {
+            "binding": "focus_input",
+            "input": {
+              "record": "FocusInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "FocusReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "focus_input": {
+            "adapter": "focus",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "FocusInput": {
+            "prevent_scroll": "bool",
+            "target": {
+              "elementref": "focusable"
+            }
+          },
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "FocusStatus": {
+            "kind": "enum",
+            "values": [
+              "focused",
+              "not_mounted",
+              "not_focusable",
+              "blocked_by_modal"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          },
+          "FocusReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "FocusStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n type FocusStatus=enum{values:[\"focused\",\"not_mounted\",\"not_focusable\",\"blocked_by_modal\"];};record FocusInput{target:element_ref<focusable>;prevent_scroll:bool;}union FocusReply{Ok(FocusStatus);Error(Problem);}capability focus_input mutation(FocusInput)->FocusReply;\n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses focus_input,read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  ref a:element_ref<focusable>;ref b:element_ref<focusable>;action go(){let reply=await focus_input(FocusInput{target:if value_or(customer.data,blank).notes==\"x\" then a else b,prevent_scroll:true});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={go()}>Go</button><button ref={a} activate:click={copy_text(CopyInput{text:ClipboardText::literal(\"fixed\")})} on:activation={done(event)}>Copy fixed</button><button ref={b}>Other</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "save_draft",
+              "field_path": [],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "reference-eligibility-flow",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "focus_input",
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "focus_input": {
+            "binding": "focus_input",
+            "input": {
+              "record": "FocusInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "FocusReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "focus_input": {
+            "adapter": "focus",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "FocusInput": {
+            "prevent_scroll": "bool",
+            "target": {
+              "elementref": "focusable"
+            }
+          },
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "FocusStatus": {
+            "kind": "enum",
+            "values": [
+              "focused",
+              "not_mounted",
+              "not_focusable",
+              "blocked_by_modal"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          },
+          "FocusReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "FocusStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n type FocusStatus=enum{values:[\"focused\",\"not_mounted\",\"not_focusable\",\"blocked_by_modal\"];};record FocusInput{target:element_ref<focusable>;prevent_scroll:bool;}union FocusReply{Ok(FocusStatus);Error(Problem);}capability focus_input mutation(FocusInput)->FocusReply;\n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses focus_input,read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=\"\";}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  ref field:element_ref<text_input>;action go(){let r=await focus_input(FocusInput{target:field,prevent_scroll:true});match(r){Ok(s)=>{if(text(s)==\"focused\"){invoke save_draft(\"fixed\");}}Error(e)=>{}}}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   {#if value_or(customer.data,blank).notes==\"x\"}<input type=\"text\" bind:value={summary} ref={field}>{/if}<button on:click={go()}>Go</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "ticket_feed",
+              "field_path": [
+                "body"
+              ],
+              "kind": "capability_result",
+              "port": "item"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "save_draft",
+              "field_path": [],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "violated"
+      },
+      "id": "stream-flow",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action stash(){set kept=value_or(feed.data,Ticket{body:\"\"}).body;}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={stash()}>Stash</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "name"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "direct-separate",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){await summarize(Prompt{text:value_or(customer.data,blank).notes,style:\"\"});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "name"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "transitive-separate",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){await summarize(Prompt{text:kept,style:\"\"});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "name"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "invocation-separate",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){if(value_or(customer.data,blank).notes!=\"\"){await summarize(Prompt{text:\"constant\",style:\"\"});}}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "name"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "archive",
+              "field_path": [
+                "reason"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "shared-state-separate",
+      "policy": {
+        "actors": {
+          "Clerk": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "archive"
+            ]
+          },
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  \n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   \n  }\n }\n actor Clerk{reads drafts;uses archive;\n  state why:text=\"\";\n  action file(){await archive(Reason{reason:why});}\n  action post(){await archive(Reason{reason:drafts.body});}\n  view{<input type=\"text\" input=\"why\" bind:value={why}><button on:click={file()}>File</button><button on:click={post()}>Post</button>}}\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "name"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "summarize",
+              "field_path": [
+                "text"
+              ],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "shared-capability-separate",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Other": {
+            "reads": [],
+            "uses": [
+              "read_customer"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action send(){await summarize(Prompt{text:value_or(customer.data,blank).notes,style:\"\"});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={send()}>Send</button>\n  }\n }\n actor Other{uses read_customer; resource customer:Customer=read_customer(Empty{}); view{<p>{value_or(customer.data,Customer{name:\"\",notes:\"\",contact:null,tags:[]}).name}</p>}} actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "copy_text",
+              "field_path": [],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "focus-activation-separate",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "focus_input",
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "focus_input": {
+            "binding": "focus_input",
+            "input": {
+              "record": "FocusInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "FocusReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "focus_input": {
+            "adapter": "focus",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "FocusInput": {
+            "prevent_scroll": "bool",
+            "target": {
+              "elementref": "focusable"
+            }
+          },
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "FocusStatus": {
+            "kind": "enum",
+            "values": [
+              "focused",
+              "not_mounted",
+              "not_focusable",
+              "blocked_by_modal"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          },
+          "FocusReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "FocusStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n type FocusStatus=enum{values:[\"focused\",\"not_mounted\",\"not_focusable\",\"blocked_by_modal\"];};record FocusInput{target:element_ref<focusable>;prevent_scroll:bool;}union FocusReply{Ok(FocusStatus);Error(Problem);}capability focus_input mutation(FocusInput)->FocusReply;\n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses focus_input,read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  ref a:element_ref<focusable>;ref b:element_ref<focusable>;action go(){let reply=await focus_input(FocusInput{target:if value_or(customer.data,blank).name==\"x\" then a else b,prevent_scroll:true});}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={go()}>Go</button><button ref={a} activate:click={copy_text(CopyInput{text:ClipboardText::literal(\"fixed\")})} on:activation={done(event)}>Copy fixed</button><button ref={b}>Other</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "read_customer",
+              "field_path": [
+                "notes"
+              ],
+              "kind": "capability_result"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "save_draft",
+              "field_path": [],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "reference-eligibility-separate",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "focus_input",
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "focus_input": {
+            "binding": "focus_input",
+            "input": {
+              "record": "FocusInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "FocusReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "focus_input": {
+            "adapter": "focus",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "FocusInput": {
+            "prevent_scroll": "bool",
+            "target": {
+              "elementref": "focusable"
+            }
+          },
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "FocusStatus": {
+            "kind": "enum",
+            "values": [
+              "focused",
+              "not_mounted",
+              "not_focusable",
+              "blocked_by_modal"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          },
+          "FocusReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "FocusStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n type FocusStatus=enum{values:[\"focused\",\"not_mounted\",\"not_focusable\",\"blocked_by_modal\"];};record FocusInput{target:element_ref<focusable>;prevent_scroll:bool;}union FocusReply{Ok(FocusStatus);Error(Problem);}capability focus_input mutation(FocusInput)->FocusReply;\n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses focus_input,read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=\"\";}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  ref field:element_ref<text_input>;action go(){let r=await focus_input(FocusInput{target:field,prevent_scroll:true});match(r){Ok(s)=>{if(text(s)==\"focused\"){invoke save_draft(\"fixed\");}}Error(e)=>{}}}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   {#if value_or(customer.data,blank).name==\"x\"}<input type=\"text\" bind:value={summary} ref={field}>{/if}<button on:click={go()}>Go</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    },
+    {
+      "contract": {
+        "edges": [
+          {
+            "from": "source",
+            "id": "forbid",
+            "label": "forbid",
+            "to": "sink"
+          }
+        ],
+        "nodes": [
+          {
+            "endpoint": {
+              "capability": "ticket_feed",
+              "field_path": [],
+              "kind": "capability_result",
+              "port": "error"
+            },
+            "id": "source",
+            "kind": "source"
+          },
+          {
+            "endpoint": {
+              "capability": "save_draft",
+              "field_path": [],
+              "kind": "capability_argument"
+            },
+            "id": "sink",
+            "kind": "sink"
+          }
+        ],
+        "schema_version": 1
+      },
+      "entry": "app.ifc",
+      "expected": {
+        "forbid": "passed"
+      },
+      "id": "stream-separate",
+      "policy": {
+        "actors": {
+          "Editor": {
+            "reads": [
+              "drafts"
+            ],
+            "uses": [
+              "read_customer",
+              "summarize",
+              "ticket_feed",
+              "open_help",
+              "copy_text",
+              "note_editor",
+              "save_draft"
+            ]
+          },
+          "Reviewer": {
+            "reads": [],
+            "uses": []
+          }
+        },
+        "capabilities": {
+          "save_draft": {
+            "field": "body",
+            "store": "drafts"
+          }
+        },
+        "data": {
+          "drafts": {
+            "fields": {
+              "body": "text"
+            }
+          }
+        },
+        "operations": {
+          "archive": {
+            "binding": "archive",
+            "input": {
+              "record": "Reason"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "copy_text": {
+            "binding": "copy_text",
+            "input": {
+              "record": "CopyInput"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "CopyReply"
+            }
+          },
+          "note_editor": {
+            "binding": "note_editor",
+            "input": {
+              "record": "Watch"
+            },
+            "invalidates": [],
+            "kind": "view",
+            "output": {
+              "record": "Visible"
+            }
+          },
+          "open_help": {
+            "binding": "open_help",
+            "input": "text",
+            "invalidates": [],
+            "kind": "mutation",
+            "output": {
+              "record": "Opened"
+            }
+          },
+          "read_customer": {
+            "binding": "read_customer",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "query",
+            "output": {
+              "record": "Customer"
+            }
+          },
+          "summarize": {
+            "binding": "summarize",
+            "input": {
+              "record": "Prompt"
+            },
+            "invalidates": [],
+            "kind": "mutation",
+            "output": "text"
+          },
+          "ticket_feed": {
+            "binding": "ticket_feed",
+            "input": {
+              "record": "Empty"
+            },
+            "invalidates": [],
+            "kind": "stream",
+            "output": {
+              "record": "Ticket"
+            }
+          }
+        },
+        "providers": {
+          "archive": {
+            "path": "/demo-api/archive",
+            "transport": "json"
+          },
+          "copy_text": {
+            "adapter": "clipboard_write",
+            "path": "",
+            "transport": "host"
+          },
+          "note_editor": {
+            "adapter": "visibility",
+            "path": "",
+            "transport": "host"
+          },
+          "open_help": {
+            "adapter": "external_open",
+            "configuration": {
+              "hosts": [
+                "example.test"
+              ]
+            },
+            "path": "",
+            "transport": "host"
+          },
+          "read_customer": {
+            "path": "/demo-api/read_customer",
+            "transport": "json"
+          },
+          "summarize": {
+            "path": "/demo-api/summarize",
+            "transport": "json"
+          },
+          "ticket_feed": {
+            "path": "/demo-api/ticket_feed",
+            "transport": "ndjson"
+          }
+        },
+        "records": {
+          "Contact": {
+            "email": "text"
+          },
+          "CopyInput": {
+            "text": {
+              "record": "ClipboardText"
+            }
+          },
+          "Customer": {
+            "contact": {
+              "option": {
+                "record": "Contact"
+              }
+            },
+            "name": "text",
+            "notes": "text",
+            "tags": {
+              "list": "text"
+            }
+          },
+          "Empty": {},
+          "Opened": {},
+          "Problem": {
+            "code": {
+              "record": "ErrorCode"
+            },
+            "message": {
+              "record": "Message"
+            },
+            "retry": {
+              "record": "Retry"
+            }
+          },
+          "Prompt": {
+            "style": "text",
+            "text": "text"
+          },
+          "Reason": {
+            "reason": "text"
+          },
+          "Ticket": {
+            "body": "text"
+          },
+          "Visible": {
+            "visible": "bool"
+          },
+          "Watch": {
+            "enabled": "bool",
+            "threshold": "number"
+          }
+        },
+        "scalars": {
+          "ClipboardText": {
+            "kind": "text",
+            "max_utf8_bytes": 400000
+          },
+          "CopyStatus": {
+            "kind": "enum",
+            "values": [
+              "copied"
+            ]
+          },
+          "ErrorCode": {
+            "kind": "enum",
+            "values": [
+              "denied",
+              "unsupported",
+              "invalid_input",
+              "stale_owner",
+              "stale_handle",
+              "limit_exceeded",
+              "busy",
+              "io_failure",
+              "activation_required",
+              "unknown_completion"
+            ]
+          },
+          "Message": {
+            "kind": "text",
+            "max_utf8_bytes": 512
+          },
+          "Retry": {
+            "kind": "enum",
+            "values": [
+              "never",
+              "explicit",
+              "reconcile"
+            ]
+          }
+        },
+        "schema_version": 3,
+        "unions": {
+          "CopyReply": {
+            "Error": {
+              "record": "Problem"
+            },
+            "Ok": {
+              "record": "CopyStatus"
+            }
+          }
+        }
+      },
+      "profile": "web-uix-1",
+      "sources": {
+        "app.ifc": "app \"Notes\" {layout workspace;\n type ClipboardText=text{max_utf8_bytes:400000;};\n type CopyStatus=enum{values:[\"copied\"];};\n type ErrorCode=enum{values:[\"denied\",\"unsupported\",\"invalid_input\",\"stale_owner\",\"stale_handle\",\"limit_exceeded\",\"busy\",\"io_failure\",\"activation_required\",\"unknown_completion\"];};\n type Retry=enum{values:[\"never\",\"explicit\",\"reconcile\"];};\n type Message=text{max_utf8_bytes:512;};\n record Problem{code:ErrorCode;retry:Retry;message:Message;}\n record CopyInput{text:ClipboardText;}\n union CopyReply{Ok(CopyStatus);Error(Problem);}\n record Empty{}\n record Opened{}\n record Contact{email:text;}\n record Customer{name:text;notes:text;contact:option<Contact>;tags:list<text>;}\n record Prompt{text:text;style:text;}\n record Ticket{body:text;}\n record Reason{reason:text;}\n record Watch{enabled:bool;threshold:number;}\n record Visible{visible:bool;}\n data drafts{body:text=\"\";}\n \n capability read_customer query(Empty)->Customer;\n capability summarize mutation(Prompt)->text;\n capability ticket_feed stream(Empty)->Ticket;\n capability archive mutation(Reason)->text;\n capability open_help mutation(text)->Opened;\n capability copy_text mutation(CopyInput)->CopyReply;\n capability note_editor view(Watch)->Visible;\n capability save_draft writes drafts.body;\n actor Editor{reads drafts;uses read_customer,summarize,ticket_feed,open_help,copy_text,note_editor,save_draft;\n  state note:text=\"\";\n  state style:text=\"plain\";\n  state summary:text=\"\";\n  state kept:text=\"\";\n  state clip:ClipboardText=\"Synthetic\";\n  state copied:text=\"\";\n  state ticks:number=0;\n  resource customer:Customer=read_customer(Empty{});\n  resource feed:Ticket=ticket_feed(Empty{});\n  derive blank:Customer=Customer{name:\"\",notes:\"\",contact:null,tags:[]};\n  action summarise(){let reply=await summarize(Prompt{text:note,style:style});set summary=reply;}\n  action keep(){set kept=value_or(customer.data,blank).notes;}\n  action save(){invoke save_draft(kept);}\n  action help(){await open_help(\"https://example.test/help\");}\n  action done(result:outcome<CopyReply>){match(result){Returned(reply)=>{set copied=\"done\";}Failed(error)=>{set copied=\"failed\";}Unknown(error)=>{set copied=\"unknown\";}Cancelled=>{set copied=\"cancelled\";}}}\n  action tick(e:Visible){set ticks=ticks+1;}\n  action stash(){set kept=value_or(feed.data,Ticket{body:\"\"}).body;}\n  view{\n   <textarea input=\"note_body\" bind:value={note}></textarea>\n   <input type=\"text\" bind:value={style}>\n   <button on:click={summarise()}>Summarise</button>\n   <button on:click={keep()}>Keep</button>\n   <button on:click={save()}>Save</button>\n   <button on:click={help()}>Help</button>\n   <button activate:click={copy_text(CopyInput{text:clip})} on:activation={done(event)}>Copy</button>\n   <host capability=\"note_editor\" input=\"note_timer\" value={Watch{enabled:true,threshold:0}} on:event={tick(event)}></host>\n   <p>{summary}</p><p>{value_or(feed.data,Ticket{body:\"\"}).body}</p>\n   <button on:click={stash()}>Stash</button>\n  }\n }\n actor Reviewer{state comment:text=\"\";view{<input type=\"text\" bind:value={comment}><p>{comment}</p>}}\n}"
+      }
+    }
+  ],
+  "schema": 1
+}

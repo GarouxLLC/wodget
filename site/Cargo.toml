@@ -1,0 +1,27 @@
+[package]
+name = "wodget-site"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+description = "Builds the Wodget website and its Wodget site app"
+
+# The Markdown subset, highlighters and diagram layout are project-owned. The
+# compiler library supplies provider-neutral digests for the site app; the
+# other two crates are already pinned by the compiler at these exact versions.
+[dependencies]
+wodget = { path = ".." }
+serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+sha2 = "=0.10.9"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

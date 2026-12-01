@@ -1,0 +1,29 @@
+app "Component outputs" {
+  layout workspace;
+  component Counter {
+    prop caption: text;
+    event changed ? : number;
+    state count: number = 0;
+    action increment() {
+      set count = count + 1;
+      emit changed(count);
+    }
+    view {
+      <section class="counter">
+        <button on:click={increment()}>{caption}</button>
+        <span>{count}</span>
+      </section>
+    }
+  }
+  actor main {
+    state received: number = 0;
+    action accept(value: number) {
+      set received = value;
+    }
+    view {
+      <Counter caption="Notify parent" on:changed={accept(event)}></Counter>
+      <Counter caption="Local only"></Counter>
+      <p class="received">{received}</p>
+    }
+  }
+}

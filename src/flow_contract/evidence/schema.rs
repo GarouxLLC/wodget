@@ -1,0 +1,259 @@
+use super::super::kernel;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Incomplete,
+    NotRequested,
+    Checked,
+    RuleFailure,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Context {
+    pub ir_sha256: String,
+    pub checked_ast_sha256: String,
+    pub admitted_policy_sha256: String,
+    pub bindings_sha256: String,
+    pub schemas_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    pub schema: String,
+    pub model: String,
+    pub build_id: String,
+    pub implementation: Vec<Source>,
+    pub profile: crate::web::profile::Profile,
+    pub asset_files: bool,
+    pub sources: Vec<Source>,
+    pub source_ast_sha256: String,
+    pub policy_sha256: String,
+    pub contract_sha256: String,
+    pub contract: String,
+    pub asset_sha256: Vec<Source>,
+    pub graph_edges_limit: usize,
+    pub solve_steps_limit: usize,
+    pub context: Option<Context>,
+    pub graph: Option<kernel::Graph>,
+    pub numeric_graph: Option<NumericGraph>,
+    pub places: Vec<Place>,
+    pub lowering: Option<Lowering>,
+    pub resolutions: Vec<Resolution>,
+    pub runs: Vec<Run>,
+    pub status: Status,
+    pub diagnostic: Option<String>,
+    pub nodes: Vec<NodeResult>,
+    pub rules: Vec<RuleResult>,
+    pub work: Option<Work>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub node: usize,
+    pub location: Location,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Location {
+    State {
+        actor: String,
+        scope: Option<usize>,
+        name: String,
+    },
+    Store {
+        field: String,
+    },
+    Member {
+        actor: String,
+        owner: String,
+        member: String,
+    },
+    Request {
+        actor: String,
+        capability: String,
+    },
+    Port {
+        actor: String,
+        capability: String,
+        port: String,
+    },
+    Called {
+        actor: String,
+        action: String,
+    },
+    Parameter {
+        actor: String,
+        action: String,
+        name: String,
+    },
+    Site {
+        identity: String,
+    },
+    Derived {
+        actor: String,
+        index: usize,
+    },
+    Effect {
+        effect: String,
+    },
+    Preference {
+        identity: String,
+    },
+    Navigation,
+    Layers,
+    Keys,
+    Focus,
+    Pointer,
+    Scroll,
+    Selection,
+    Layout,
+    Attachments,
+    Documents,
+    Lost,
+    Unknown,
+    Temp {
+        index: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lowering {
+    pub overflow: bool,
+    pub ungranted: Vec<(String, String)>,
+    pub instantiated: Vec<String>,
+    pub unplaced_generic: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    pub id: String,
+    pub seeds: Vec<kernel::Seed>,
+    pub probes: Vec<Probe>,
+    pub unseen: bool,
+    pub unresolved: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Probe {
+    pub node: usize,
+    pub path: Vec<kernel::Seg>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeResult {
+    pub id: String,
+    pub used: bool,
+    pub unresolved: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleResult {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub status: String,
+    pub dependency: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Work {
+    pub graph_nodes: usize,
+    pub graph_edges: usize,
+    pub propagations: usize,
+    pub slice_nodes: usize,
+    pub visited_nodes: usize,
+    pub facts: usize,
+    pub applications: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Atom {
+    Field(usize),
+    Each,
+    Variant(usize),
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Transfer {
+    Select(Atom),
+    Wrap(Atom),
+    Flatten,
+    Whole,
+    Control,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumericEdge {
+    pub from: usize,
+    pub to: usize,
+    pub steps: Vec<Transfer>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumericGraph {
+    pub nodes: usize,
+    pub edges: Vec<NumericEdge>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumericSeed {
+    pub node: usize,
+    pub path: Vec<Atom>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumericFact {
+    pub seed: usize,
+    pub path: Vec<Atom>,
+    pub control: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Held {
+    pub fact: kernel::Fact,
+    pub cause: kernel::Cause,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Witness {
+    pub node: usize,
+    pub fact: kernel::Fact,
+    pub edges: Vec<usize>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Query {
+    pub probes: Vec<Probe>,
+    pub witness: Option<Witness>,
+    pub incomplete: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Run {
+    pub names: Vec<String>,
+    pub roots: Vec<usize>,
+    pub seeds: Vec<kernel::Seed>,
+    pub slice: Vec<bool>,
+    pub solver: Vec<Vec<Held>>,
+    pub numeric_seeds: Vec<NumericSeed>,
+    pub facts: Vec<Vec<NumericFact>>,
+    pub seed_slots: Vec<usize>,
+    pub edge_slots: Vec<Vec<Option<usize>>>,
+    pub queries: Vec<Query>,
+}

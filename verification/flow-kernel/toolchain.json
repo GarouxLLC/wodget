@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "verus_version": "0.2026.11.02.8bf68ee",
+  "verus_commit": "8bf68ee741df833ea5d0fe6a2255126fdea87e47",
+  "rust_version": "1.99.1",
+  "rust_commit": "58cf8f9c3",
+  "vstd_version": "0.0.0-2026-11-01-0251",
+  "z3_version": "4.16.0",
+  "platforms": {
+    "windows_x86_64": {
+      "archive": "verus-0.2026.11.02.8bf68ee-x86-win.zip",
+      "sha256": "221f471d5925c4b55362cbd20a1bb15333338962902c2283b3f2b4d4c8930456",
+      "toolchain": "1.99.1-x86_64-pc-windows-msvc"
+    },
+    "linux_x86_64": {
+      "archive": "verus-0.2026.11.02.8bf68ee-x86-linux.zip",
+      "sha256": "f3a0119292df8855e4435da8130bee1873b0e6a60c306accf81a08ea687bba3c",
+      "toolchain": "1.99.1-x86_64-unknown-linux-gnu"
+    }
+  },
+  "source_archive_sha256": "400ec55df3afa1c5ae70f376768a712c652bd3379f86a4b59f7bb27c6d630976",
+  "download_root": "https://github.com/verus-lang/verus/releases/download/release/0.2026.11.02.8bf68ee/",
+  "verification_arguments": ["--crate-type", "lib", "--crate-name", "flow_kernel_checked", "SOURCE_SNAPSHOT", "--no-cheating", "--output-json", "--trace", "--rlimit", "10", "--num-threads", "1"],
+  "status": "pinned Verus 0.2026.11.02 toolchain verified on Windows and Linux"
+}

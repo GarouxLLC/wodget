@@ -1,0 +1,46 @@
+module {
+  import "./theme.wodget";
+  import {
+    SelectionToolbar,
+    SelectionAction
+  } from "../../libraries/ui/selection-toolbar.ifc";
+  fn toolbar_actions(suggest: bool) -> list<SelectionAction> = [SelectionAction {
+    key: "comment",
+    label: "Comment",
+    disabled: false
+  }, SelectionAction {
+    key: "highlight",
+    label: "Highlight",
+    disabled: false
+  }, SelectionAction {
+    key: "suggest",
+    label: "Suggest edit",
+    disabled: !suggest
+  }];
+  export component SelectionToolbarDemo {
+    state comments: number = 0;
+    state highlights: number = 0;
+    state suggest: bool = false;
+    action choose(key: text) {
+      if (key == "comment") {
+        set comments = comments + 1;
+      }
+      if (key == "highlight") {
+        set highlights = highlights + 1;
+      }
+    }
+    action allow(value: bool) {
+      set suggest = value;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={suggest} on:change={allow(event.checked)}>Allow suggestions</label>
+        </div>
+        <SelectionToolbar actions={toolbar_actions(suggest)} on:chosen={choose(event)}></SelectionToolbar>
+        <p class="demo-state">{text(comments)} comments, {text(highlights)} highlights</p>
+      </div>
+    }
+  }
+}

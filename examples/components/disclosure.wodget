@@ -1,0 +1,38 @@
+module {
+  import "./theme.wodget";
+  import {
+    Disclosure
+  } from "../../libraries/ui/disclosure.ifc";
+  export component DisclosureDemo {
+    state open: bool = false;
+    state locked: bool = false;
+    state toggles: number = 0;
+    action toggled(next: bool) {
+      set open = next;
+      set toggles = toggles + 1;
+    }
+    action lock(value: bool) {
+      set locked = value;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={locked} on:change={lock(event.checked)}>Disabled</label>
+          <button class="demo-button" on:click={toggled( !open)}>Toggle from outside</button>
+        </div>
+        <Disclosure
+          open={open}
+          label="What does a disclosure own?"
+          disabled={locked}
+          on:changed={toggled(event)}
+        >
+          <fill name="content">
+            <p>Only its keyboard behavior and accessible wiring. The caller keeps the open flag, so any other control can open it too.</p>
+          </fill>
+        </Disclosure>
+        <p class="demo-state">open is {if open then "true" else "false"}; changed {text(toggles)} {if toggles == 1 then "time" else "times"}</p>
+      </div>
+    }
+  }
+}

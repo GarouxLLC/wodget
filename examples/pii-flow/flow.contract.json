@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "ssn",
+      "kind": "source",
+      "endpoint": {"kind": "user_input", "input": "actor:intake/ssn", "field_path": []}
+    },
+    {
+      "id": "lobby_status",
+      "kind": "sink",
+      "endpoint": {"kind": "capability_argument", "capability": "post_status", "field_path": []}
+    }
+  ],
+  "edges": [
+    {"id": "ssn_stays_off_the_lobby_screen", "from": "ssn", "to": "lobby_status", "label": "forbid"}
+  ]
+}

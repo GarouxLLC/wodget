@@ -1,0 +1,84 @@
+module {
+  import "./theme.wodget";
+  import {
+    Combobox,
+    prefix_options
+  } from "../../libraries/ui/combobox.ifc";
+  import {
+    SelectionItem
+  } from "../../libraries/ui/selection.ifc";
+  export component ComboboxDemo {
+    state items: list<SelectionItem<text>> = [ {
+      key: "apple",
+      label: "Apple",
+      disabled: false
+    }, {
+      key: "apricot",
+      label: "Apricot",
+      disabled: false
+    }, {
+      key: "banana",
+      label: "Banana",
+      disabled: true
+    }, {
+      key: "blueberry",
+      label: "Blueberry",
+      disabled: false
+    }, {
+      key: "cherry",
+      label: "Cherry",
+      disabled: false
+    }];
+    state query: text = "";
+    state selected: option<text> = null;
+    state loading: bool = false;
+    state failing: bool = false;
+    state free: text = "";
+    action edit(value: text) {
+      set query = value;
+    }
+    action choose(key: text) {
+      set selected = key;
+      set query = value_or(find(map(filter(items, item => item.key == key), item => item.label), label => true), query);
+      set free = "";
+    }
+    action clear() {
+      set selected = null;
+    }
+    action commit(value: text) {
+      set selected = null;
+      set free = value;
+    }
+    action set_loading(value: bool) {
+      set loading = value;
+    }
+    action set_failing(value: bool) {
+      set failing = value;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={loading} on:change={set_loading(event.checked)}>Loading</label>
+          <label class="demo-control">
+            <input type="checkbox" checked={failing} on:change={set_failing(event.checked)}>Search error</label>
+        </div>
+        <Combobox
+          types={text}
+          items={prefix_options::<text>(items, query)}
+          selected={selected}
+          query={query}
+          label="Fruit"
+          loading={loading}
+          error={if failing then "Search failed. Try again." else null}
+          allow_free_text={true}
+          on:query_changed={edit(event)}
+          on:chosen={choose(event)}
+          on:cleared={clear()}
+          on:free_text_committed={commit(event)}
+        ></Combobox>
+        <p class="demo-state">selected is {value_or(selected, "none")}{if length(free) > 0 then "; free text: " + free else ""}</p>
+      </div>
+    }
+  }
+}

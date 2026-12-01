@@ -1,0 +1,55 @@
+module {
+  type Invalid = enum {
+    values: ["true", "false"];
+  };
+  export fn field_editable(disabled: bool, readonly: bool) -> bool = !disabled && !readonly;
+  export component FormField {
+    prop value: text;
+    prop label: text;
+    prop help: option<text> = null;
+    prop error: option<text> = null;
+    prop disabled: bool = false;
+    prop readonly: bool = false;
+    prop required: bool = false;
+    ref entry: element_ref<text_input>;
+    ref description: element_ref<element>;
+    ref problem: element_ref<element>;
+    export ref entry;
+    event changed ? : text;
+    event touched ? : bool;
+    slot before;
+    slot after;
+    action edit(next: text) {
+      if (field_editable(disabled, readonly)) {
+        emit changed(next);
+      }
+    }
+    action touch() {
+      if ( !disabled) {
+        emit touched(true);
+      }
+    }
+    view {
+      <div class="ui-field">
+        <label class="ui-field-label" for={entry}>{label}</label>
+        <slot name="before"></slot>
+        <input
+          class="ui-field-input"
+          ref={entry}
+          type="text"
+          value={value}
+          disabled={disabled}
+          readonly={readonly}
+          required={required}
+          aria-invalid={if has_value(error) then Invalid::literal("true") else Invalid::literal("false")}
+          aria-describedby={if has_value(help) then(if has_value(error) then[description, problem] else[description]) else(if has_value(error) then[problem] else[])}
+          on:input={edit(event.value)}
+          on:blur={touch()}
+        >
+        <p class="ui-field-description" ref={description} hidden={!has_value(help)}>{value_or(help, "")}</p>
+        <p class="ui-field-error" ref={problem} hidden={!has_value(error)}>{value_or(error, "")}</p>
+        <slot name="after"></slot>
+      </div>
+    }
+  }
+}

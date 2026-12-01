@@ -1,0 +1,614 @@
+{
+  "$defs": {
+    "capability_argument": {
+      "additionalProperties": false,
+      "properties": {
+        "capability": {
+          "$ref": "#/$defs/name"
+        },
+        "field_path": {
+          "$ref": "#/$defs/path"
+        },
+        "kind": {
+          "const": "capability_argument"
+        }
+      },
+      "required": [
+        "kind",
+        "capability",
+        "field_path"
+      ],
+      "type": "object"
+    },
+    "capability_result": {
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "port": {
+            "enum": [
+              "error",
+              "terminal"
+            ]
+          }
+        },
+        "required": [
+          "port"
+        ]
+      },
+      "properties": {
+        "capability": {
+          "$ref": "#/$defs/name"
+        },
+        "field_path": {
+          "$ref": "#/$defs/path"
+        },
+        "kind": {
+          "const": "capability_result"
+        },
+        "port": {
+          "enum": [
+            "error",
+            "item",
+            "terminal"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "capability",
+        "field_path"
+      ],
+      "then": {
+        "properties": {
+          "field_path": {
+            "$ref": "#/$defs/empty_path"
+          }
+        }
+      },
+      "type": "object"
+    },
+    "digest": {
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "empty_path": {
+      "maxItems": 0,
+      "type": "array"
+    },
+    "host_effect": {
+      "additionalProperties": false,
+      "properties": {
+        "effect": {
+          "enum": [
+            "external_open",
+            "route_publish",
+            "clipboard_write",
+            "preference_store",
+            "asset_request"
+          ]
+        },
+        "field_path": {
+          "$ref": "#/$defs/empty_path"
+        },
+        "kind": {
+          "const": "host_effect"
+        }
+      },
+      "required": [
+        "kind",
+        "effect",
+        "field_path"
+      ],
+      "type": "object"
+    },
+    "id": {
+      "pattern": "^[A-Za-z][A-Za-z0-9_.-]{0,127}$",
+      "type": "string"
+    },
+    "identifier": {
+      "maxLength": 1024,
+      "minLength": 1,
+      "not": {
+        "pattern": "^([A-Za-z]:)?/"
+      },
+      "pattern": "^[A-Za-z0-9_/.:$<> ,-]+$",
+      "type": "string"
+    },
+    "input": {
+      "maxLength": 1024,
+      "pattern": "^(?:(?:actor|component):[A-Za-z_][A-Za-z0-9_-]*|component:M\\$(?:[A-Za-z0-9._-]*[A-Za-z0-9_-]/){0,31}[A-Za-z0-9._-]*\\.(?:wodget|ifc)::[A-Za-z_][A-Za-z0-9_-]*)/[a-z][a-z0-9_]{0,63}$",
+      "type": "string"
+    },
+    "member": {
+      "maxLength": 2049,
+      "pattern": "^[A-Za-z_][A-Za-z0-9_-]*(\\.[A-Za-z_][A-Za-z0-9_-]*)?$",
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 1024,
+      "minLength": 1,
+      "pattern": "^[A-Za-z_][A-Za-z0-9_-]*$",
+      "type": "string"
+    },
+    "owner": {
+      "maxLength": 1024,
+      "pattern": "^(?:(?:actor|component):[A-Za-z_][A-Za-z0-9_-]*|component:M\\$(?:[A-Za-z0-9._-]*[A-Za-z0-9_-]/){0,31}[A-Za-z0-9._-]*\\.(?:wodget|ifc)::[A-Za-z_][A-Za-z0-9_-]*)$",
+      "type": "string"
+    },
+    "path": {
+      "items": {
+        "$ref": "#/$defs/segment"
+      },
+      "maxItems": 32,
+      "type": "array"
+    },
+    "provider": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "binding": {
+              "$ref": "#/$defs/identifier"
+            },
+            "binding_digest": {
+              "$ref": "#/$defs/digest"
+            },
+            "contract_digest": {
+              "$ref": "#/$defs/digest"
+            },
+            "export": {
+              "$ref": "#/$defs/identifier"
+            },
+            "kind": {
+              "const": "neutral"
+            },
+            "operation": {
+              "$ref": "#/$defs/identifier"
+            }
+          },
+          "required": [
+            "binding",
+            "binding_digest",
+            "contract_digest",
+            "export",
+            "kind",
+            "operation"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "adapter": {
+              "enum": [
+                "document_editor",
+                "editor_command",
+                "editor_state",
+                "document_reader",
+                "document_reader_v2",
+                "document_parse",
+                "document_export",
+                "clipboard_write",
+                "print_page",
+                "focus",
+                "scroll_to",
+                "shortcut",
+                "visibility",
+                "session_info",
+                "session_end",
+                "relative_clock",
+                "navigation_guard",
+                "external_open",
+                "preference_read",
+                "preference_write",
+                "timer_once",
+                "timer_countdown",
+                "history_watch",
+                "history_push",
+                "history_replace",
+                "canvas_points"
+              ]
+            },
+            "binding_digest": {
+              "$ref": "#/$defs/digest"
+            },
+            "kind": {
+              "const": "host"
+            }
+          },
+          "required": [
+            "adapter",
+            "binding_digest",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "binding_digest": {
+              "$ref": "#/$defs/digest"
+            },
+            "kind": {
+              "enum": [
+                "wire",
+                "json",
+                "ndjson"
+              ]
+            }
+          },
+          "required": [
+            "binding_digest",
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "none"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "segment": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/name"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "each": {
+              "const": true
+            }
+          },
+          "required": [
+            "each"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "variant": {
+              "$ref": "#/$defs/name"
+            }
+          },
+          "required": [
+            "variant"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "user_input": {
+      "additionalProperties": false,
+      "properties": {
+        "field_path": {
+          "$ref": "#/$defs/empty_path"
+        },
+        "input": {
+          "$ref": "#/$defs/input"
+        },
+        "kind": {
+          "const": "user_input"
+        }
+      },
+      "required": [
+        "kind",
+        "input",
+        "field_path"
+      ],
+      "type": "object"
+    },
+    "version": {
+      "maxLength": 128,
+      "minLength": 1,
+      "pattern": "^[A-Za-z0-9._+-]+$",
+      "type": "string"
+    }
+  },
+  "$id": "urn:interface:flow-contract:resolved-contract:1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "analysis_version": {
+      "$ref": "#/$defs/version"
+    },
+    "bindings": {
+      "$ref": "#/$defs/digest"
+    },
+    "compiler_version": {
+      "$ref": "#/$defs/version"
+    },
+    "contract": {
+      "$ref": "#/$defs/digest"
+    },
+    "nodes": {
+      "items": {
+        "additionalProperties": false,
+        "else": {
+          "properties": {
+            "resolution": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "capability_port",
+                    "host_effect",
+                    "unresolved"
+                  ]
+                },
+                "port": {
+                  "const": "request"
+                }
+              }
+            }
+          }
+        },
+        "if": {
+          "properties": {
+            "kind": {
+              "const": "source"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "kind": {
+            "enum": [
+              "source",
+              "sink"
+            ]
+          },
+          "resolution": {
+            "oneOf": [
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "actors": {
+                    "items": {
+                      "$ref": "#/$defs/name"
+                    },
+                    "maxItems": 65536,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "input": {
+                    "$ref": "#/$defs/input"
+                  },
+                  "kind": {
+                    "const": "input_site"
+                  },
+                  "used": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "actors",
+                  "input",
+                  "kind",
+                  "used"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "actors": {
+                    "items": {
+                      "$ref": "#/$defs/name"
+                    },
+                    "maxItems": 65536,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "capability": {
+                    "$ref": "#/$defs/name"
+                  },
+                  "kind": {
+                    "const": "capability_port"
+                  },
+                  "operation_kind": {
+                    "enum": [
+                      "query",
+                      "mutation",
+                      "stream",
+                      "view",
+                      "store_write"
+                    ]
+                  },
+                  "port": {
+                    "enum": [
+                      "request",
+                      "result",
+                      "item",
+                      "error",
+                      "terminal"
+                    ]
+                  },
+                  "provider": {
+                    "$ref": "#/$defs/provider"
+                  },
+                  "schema": {
+                    "$ref": "#/$defs/digest"
+                  },
+                  "used": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "actors",
+                  "capability",
+                  "kind",
+                  "operation_kind",
+                  "port",
+                  "provider",
+                  "used"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "actors": {
+                    "items": {
+                      "$ref": "#/$defs/name"
+                    },
+                    "maxItems": 65536,
+                    "type": "array",
+                    "uniqueItems": true
+                  },
+                  "effect": {
+                    "enum": [
+                      "external_open",
+                      "route_publish",
+                      "clipboard_write",
+                      "preference_store",
+                      "asset_request"
+                    ]
+                  },
+                  "kind": {
+                    "const": "host_effect"
+                  },
+                  "used": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "actors",
+                  "effect",
+                  "kind",
+                  "used"
+                ],
+                "type": "object"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "unresolved"
+                  },
+                  "reason": {
+                    "enum": [
+                      "unknown_input",
+                      "unknown_capability",
+                      "port_not_on_operation_kind",
+                      "unknown_field",
+                      "not_a_list",
+                      "unknown_variant",
+                      "path_not_traversable"
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "reason"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "resolution"
+        ],
+        "then": {
+          "properties": {
+            "resolution": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "input_site",
+                    "capability_port",
+                    "unresolved"
+                  ]
+                },
+                "port": {
+                  "enum": [
+                    "result",
+                    "item",
+                    "error",
+                    "terminal"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "type": "object"
+      },
+      "maxItems": 4096,
+      "type": "array"
+    },
+    "rules": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "$ref": "#/$defs/id"
+          },
+          "id": {
+            "$ref": "#/$defs/id"
+          },
+          "status": {
+            "enum": [
+              "passed",
+              "violated",
+              "unsupported",
+              "unresolved"
+            ]
+          },
+          "to": {
+            "$ref": "#/$defs/id"
+          }
+        },
+        "required": [
+          "from",
+          "id",
+          "status",
+          "to"
+        ],
+        "type": "object"
+      },
+      "maxItems": 16384,
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "source": {
+      "$ref": "#/$defs/digest"
+    },
+    "status": {
+      "enum": [
+        "not_requested",
+        "checked"
+      ]
+    }
+  },
+  "required": [
+    "analysis_version",
+    "bindings",
+    "compiler_version",
+    "contract",
+    "nodes",
+    "rules",
+    "schema_version",
+    "source"
+  ],
+  "type": "object"
+}

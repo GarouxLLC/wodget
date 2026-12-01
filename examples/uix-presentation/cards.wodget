@@ -1,0 +1,59 @@
+module {
+  export type Amount = decimal {
+    precision: 18;
+    scale: 2;
+  };
+  export asset outfit: font from "./assets/Outfit-Regular.ttf" licenses ["./assets/OFL.txt"];
+  export font Body {
+    regular: outfit;
+    weight: 400;
+    style: normal;
+    display: swap;
+  }
+  asset illustration: image from "./assets/synthetic.webp";
+  export component CompanyCard {
+    prop name: text;
+    prop location: text;
+    prop amount: Amount;
+    view {
+      <article class="company">
+        <img
+          class="company-image"
+          src={illustration}
+          alt="Synthetic red and blue illustration"
+          width="48"
+          height="36"
+        >
+        <h2>{name}</h2>
+        <p class="location">{location}</p>
+        <p class="amount">{format_currency(amount, CurrencyCode::literal("USD"), CurrencyFormat { fraction: FractionRule::currency_default(), rounding: Rounding::literal("half_even") })}</p>
+      </article>
+    }
+  }
+  style {
+    .company {
+      padding: 20px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+    }
+    .company h2 {
+      margin: 12px 0 4px;
+      font-size: 18px;
+    }
+    .company-image {
+      object-fit: contain;
+      object-position: center;
+      aspect-ratio: 4/3;
+      border-radius: 4px;
+    }
+    .location {
+      color: var(--muted);
+      margin: 0;
+    }
+    .amount {
+      font-size: 24px;
+      margin: 16px 0 0;
+    }
+  }
+}

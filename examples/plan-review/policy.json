@@ -1,0 +1,363 @@
+{
+  "scalars": {
+    "AnchorSequence": {
+      "kind": "integer",
+      "bits": 64,
+      "signed": false
+    },
+    "CopyStatus": {
+      "kind": "enum",
+      "values": [
+        "copied"
+      ]
+    },
+    "ErrorCode": {
+      "kind": "enum",
+      "values": [
+        "denied",
+        "unsupported",
+        "invalid_input",
+        "stale_owner",
+        "stale_handle",
+        "limit_exceeded",
+        "busy",
+        "io_failure",
+        "activation_required",
+        "unknown_completion"
+      ]
+    },
+    "Feedback": {
+      "kind": "text",
+      "max_utf8_bytes": 400000
+    },
+    "M$libraries/ui/comment-composer.ifc::Invalid": {
+      "kind": "enum",
+      "values": [
+        "true",
+        "false"
+      ]
+    },
+    "Message": {
+      "kind": "text",
+      "max_utf8_bytes": 512
+    },
+    "Retry": {
+      "kind": "enum",
+      "values": [
+        "never",
+        "explicit",
+        "reconcile"
+      ]
+    }
+  },
+  "unions": {
+    "CopyReply": {
+      "Error": {
+        "record": "Problem"
+      },
+      "Ok": {
+        "record": "CopyStatus"
+      }
+    },
+    "M$examples/plan-review/document-contracts.wodget::ReaderEvent": {
+      "DecorationActivated": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DecorationKey"
+      },
+      "LinkActivated": {
+        "record": "M$examples/plan-review/document-contracts.wodget::LinkHref"
+      },
+      "MediaFailed": {
+        "record": "M$examples/plan-review/document-contracts.wodget::ReferenceKey"
+      },
+      "Ready": {
+        "record": "M$examples/plan-review/document-contracts.wodget::ReaderReady"
+      },
+      "ReferenceActivated": {
+        "record": "M$examples/plan-review/document-contracts.wodget::ReferenceKey"
+      },
+      "SelectionChanged": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentSelection"
+      },
+      "SelectionCleared": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentRevision"
+      },
+      "SelectionRejected": {
+        "record": "M$examples/plan-review/document-contracts.wodget::SelectionProblem"
+      }
+    }
+  },
+  "schema_version": 3,
+  "data": {
+    "review": {
+      "fields": {
+        "annotations": {
+          "list": {
+            "record": "Annotation"
+          }
+        },
+        "decision": "text"
+      }
+    }
+  },
+  "capabilities": {
+    "record_decision": {
+      "store": "review",
+      "field": "decision"
+    },
+    "save_annotations": {
+      "store": "review",
+      "field": "annotations"
+    }
+  },
+  "actors": {
+    "main": {
+      "reads": [
+        "review"
+      ],
+      "uses": [
+        "load",
+        "reader",
+        "copy",
+        "save_annotations",
+        "record_decision"
+      ]
+    }
+  },
+  "operations": {
+    "copy": {
+      "invalidates": [],
+      "kind": "mutation",
+      "input": {
+        "record": "CopyInput"
+      },
+      "output": {
+        "record": "CopyReply"
+      },
+      "binding": "copy"
+    },
+    "load": {
+      "invalidates": [],
+      "kind": "query",
+      "input": {
+        "record": "LoadVersion"
+      },
+      "output": {
+        "record": "PlanDocument"
+      },
+      "binding": "load"
+    },
+    "reader": {
+      "invalidates": [],
+      "kind": "view",
+      "input": {
+        "record": "M$examples/plan-review/document-contracts.wodget::ReaderInput"
+      },
+      "output": {
+        "record": "M$examples/plan-review/document-contracts.wodget::ReaderEvent"
+      },
+      "binding": "reader"
+    }
+  },
+  "records": {
+    "Annotation": {
+      "body": "text",
+      "key": "text",
+      "kind": "text",
+      "quote": {
+        "option": "text"
+      },
+      "range": {
+        "option": {
+          "record": "M$examples/plan-review/document-contracts.wodget::DocumentRange"
+        }
+      },
+      "version": "number"
+    },
+    "AnnotationKey": {
+      "host": "text",
+      "identity": "text"
+    },
+    "AnnotationKeys": {
+      "entries": {
+        "list": {
+          "record": "AnnotationKey"
+        }
+      },
+      "next": {
+        "record": "AnchorSequence"
+      }
+    },
+    "AnnotationRow": {
+      "index": "number",
+      "value": {
+        "record": "Annotation"
+      }
+    },
+    "CopyInput": {
+      "text": {
+        "record": "Feedback"
+      }
+    },
+    "DiffHunk": {
+      "after": "text",
+      "before": "text",
+      "kind": "text"
+    },
+    "LoadVersion": {
+      "version": "number"
+    },
+    "M$examples/plan-review/document-contracts.wodget::Decoration": {
+      "class": "text",
+      "key": "text",
+      "range": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentRange"
+      }
+    },
+    "M$examples/plan-review/document-contracts.wodget::DecorationKey": {
+      "key": "text",
+      "range": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentRange"
+      }
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentImage": {
+      "image": {
+        "asset": "image"
+      },
+      "key": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentPosition": {
+      "node": "text",
+      "offset": "number"
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentRange": {
+      "end": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentPosition"
+      },
+      "revision": "text",
+      "start": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentPosition"
+      }
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentReference": {
+      "enabled": "bool",
+      "key": "text",
+      "label": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentRevision": {
+      "revision": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentScroll": {
+      "node": "text",
+      "request": "text",
+      "revision": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentSelection": {
+      "range": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentRange"
+      },
+      "text": {
+        "option": "text"
+      }
+    },
+    "M$examples/plan-review/document-contracts.wodget::DocumentStyle": {
+      "cell": "text",
+      "code": "text",
+      "heading": "text",
+      "image": "text",
+      "list": "text",
+      "paragraph": "text",
+      "reference": "text",
+      "root": "text",
+      "selection": "text",
+      "table": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::Heading": {
+      "level": "number",
+      "node": "text",
+      "text": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::LinkHref": {
+      "href": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::ReaderInput": {
+      "decorations": {
+        "list": {
+          "record": "M$examples/plan-review/document-contracts.wodget::Decoration"
+        }
+      },
+      "document": "document",
+      "images": {
+        "list": {
+          "record": "M$examples/plan-review/document-contracts.wodget::DocumentImage"
+        }
+      },
+      "interactive": "bool",
+      "references": {
+        "list": {
+          "record": "M$examples/plan-review/document-contracts.wodget::DocumentReference"
+        }
+      },
+      "revision": "text",
+      "scroll": {
+        "option": {
+          "record": "M$examples/plan-review/document-contracts.wodget::DocumentScroll"
+        }
+      },
+      "style": {
+        "record": "M$examples/plan-review/document-contracts.wodget::DocumentStyle"
+      }
+    },
+    "M$examples/plan-review/document-contracts.wodget::ReaderReady": {
+      "nodes": "number",
+      "revision": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::ReferenceKey": {
+      "key": "text"
+    },
+    "M$examples/plan-review/document-contracts.wodget::SelectionProblem": {
+      "reason": "text",
+      "revision": "text"
+    },
+    "M$libraries/ui/document-outline.ifc::OutlineItem": {
+      "level": "number",
+      "node": "text",
+      "text": "text"
+    },
+    "M$libraries/ui/selection-toolbar.ifc::SelectionAction": {
+      "disabled": "bool",
+      "key": "text",
+      "label": "text"
+    },
+    "PlanDocument": {
+      "document": "document",
+      "version": "number"
+    },
+    "Problem": {
+      "code": {
+        "record": "ErrorCode"
+      },
+      "message": {
+        "record": "Message"
+      },
+      "retry": {
+        "record": "Retry"
+      }
+    }
+  },
+  "providers": {
+    "copy": {
+      "adapter": "clipboard_write",
+      "path": "",
+      "transport": "host"
+    },
+    "load": {
+      "path": "/demo-api/review_version",
+      "transport": "json"
+    },
+    "reader": {
+      "adapter": "document_reader_v2",
+      "path": "",
+      "transport": "host"
+    }
+  }
+}

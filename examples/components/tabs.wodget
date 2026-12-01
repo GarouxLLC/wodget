@@ -1,0 +1,72 @@
+module {
+  import "./theme.wodget";
+  import {
+    Tabs,
+    TabsOrientation,
+    TabsActivation
+  } from "../../libraries/ui/tabs.ifc";
+  import {
+    SelectionItem
+  } from "../../libraries/ui/selection.ifc";
+  export component TabsDemo {
+    event focus_requested: element_ref<focusable>;
+    state items: list<SelectionItem<text>> = [ {
+      key: "overview",
+      label: "Overview",
+      disabled: false
+    }, {
+      key: "activity",
+      label: "Activity",
+      disabled: false
+    }, {
+      key: "archived",
+      label: "Archived",
+      disabled: true
+    }, {
+      key: "history",
+      label: "History",
+      disabled: false
+    }];
+    state selected: option<text> = "overview";
+    state vertical: bool = false;
+    state automatic: bool = false;
+    action choose(value: option<text>) {
+      set selected = value;
+    }
+    action forward(target: element_ref<focusable>) {
+      emit focus_requested(target);
+    }
+    action set_vertical(value: bool) {
+      set vertical = value;
+    }
+    action set_automatic(value: bool) {
+      set automatic = value;
+    }
+    view {
+      <div class="demo">
+        <div class="demo-controls">
+          <label class="demo-control">
+            <input type="checkbox" checked={vertical} on:change={set_vertical(event.checked)}>Vertical</label>
+          <label class="demo-control">
+            <input type="checkbox" checked={automatic} on:change={set_automatic(event.checked)}>Select on focus</label>
+          <button class="demo-button" on:click={choose("history")}>Show History</button>
+        </div>
+        <Tabs
+          types={text}
+          items={items}
+          selected={selected}
+          label="Record sections"
+          orientation={if vertical then TabsOrientation::literal("vertical") else TabsOrientation::literal("horizontal")}
+          activation={if automatic then TabsActivation::literal("automatic") else TabsActivation::literal("manual")}
+          on:changed={choose(event)}
+          on:focus_requested={forward(event)}
+        >
+          <fill name="panel" let:value="tab" let:active="active">
+            <p>The {tab.label} panel. Arrow keys move between tabs and skip the disabled one.</p>
+          </fill>
+        </Tabs>
+        <p class="demo-state">selected is {value_or(selected, "none")}</p>
+      </div>
+    }
+  }
+}

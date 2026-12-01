@@ -1,0 +1,19 @@
+app "Intent library · chat and map simulations" {
+ import {Revision,Intent,intent_new,intent_applied,intent_unknown,intent_confirmable,intent_admit} from "./libraries/intents.wodget";
+ layout grid;
+ component Delivery{prop items:list<Intent>;view{<ul>{#each items as item key item.key}<li>{item.key+": "+item.status}</li>{/each}</ul>}}
+ actor chat {
+  state log:list<Intent>=[];
+  action send(){if(intent_admit(log,"message-1")){update log using current=>append(current,intent_new("message-1",1,Revision::literal("0")));}}
+  action delivered(){update log using current=>map(current,item=>intent_applied(item,Revision::literal("1")));}
+  action history(){update log using current=>filter(current,item=>!intent_confirmable(item,Revision::literal("1")));}
+  view{<section><h2>Chat delivery simulation</h2><p>Local intent transitions; no message is sent.</p><button class="send" on:click={send()}>Compose local send</button><button class="delivered" on:click={delivered()}>Receive acknowledgement</button><button class="history" on:click={history()}>Observe accepted history</button><Delivery items={log}></Delivery></section>}
+ }
+ actor map {
+  state log:list<Intent>=[];
+  action annotate(){if(intent_admit(log,"feature-7")){update log using current=>append(current,intent_new("feature-7",1,Revision::literal("10")));}}
+  action lost(){update log using current=>map(current,item=>intent_unknown(item));}
+  action reread(){update log using current=>filter(current,item=>!intent_confirmable(item,Revision::literal("11")));}
+  view{<section><h2>Map annotation simulation</h2><p>Local intent transitions; no map service is contacted.</p><button class="annotate" on:click={annotate()}>Annotate feature</button><button class="lost" on:click={lost()}>Lose reply</button><button class="reread" on:click={reread()}>Observe map revision</button><Delivery items={log}></Delivery></section>}
+ }
+}

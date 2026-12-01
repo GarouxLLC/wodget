@@ -1,0 +1,123 @@
+module {
+  fn bounded_width(value: number) -> number = if value < 160 then 160 else if value > 1200 then 1200 else value;
+  export component SplitPane {
+    prop width: number = 400;
+    prop label: text = "Resize first pane";
+    prop disabled: bool = false;
+    state pointer: option<number> = null;
+    state offset: number = 0;
+    event resized ? : number;
+    slot first required;
+    slot second required;
+    action begin(event: PointerEvent) {
+      if ( !disabled && event.button == 0 && !has_value(pointer)) {
+        set pointer = event.pointer_id;
+        set offset = event.x;
+      }
+    }
+    action move(event: PointerEvent) {
+      if (has_value(pointer) && value_or(pointer, -1) == event.pointer_id) {
+        if (disabled || event.buttons == 0) {
+          set pointer = null;
+        } else {
+          emit resized(bounded_width(event.x - offset - 8));
+        }
+      }
+    }
+    action release(event: PointerEvent) {
+      if (has_value(pointer) && value_or(pointer, -1) == event.pointer_id) {
+        if ( !disabled) {
+          emit resized(bounded_width(event.x - offset - 8));
+        }
+        set pointer = null;
+      }
+    }
+    action cancel(event: PointerEvent) {
+      if (has_value(pointer) && value_or(pointer, -1) == event.pointer_id) {
+        set pointer = null;
+      }
+    }
+    action key(event: KeyEvent) {
+      if (event.key == "Escape") {
+        set pointer = null;
+      }
+      if ( !disabled && !event.composing && !event.alt && !event.ctrl && !event.meta) {
+        if (event.key == "ArrowLeft") {
+          emit resized(bounded_width(width - 20));
+        }
+        if (event.key == "ArrowRight") {
+          emit resized(bounded_width(width + 20));
+        }
+        if (event.key == "Home") {
+          emit resized(160);
+        }
+        if (event.key == "End") {
+          emit resized(1200);
+        }
+      }
+    }
+    view {
+      <div
+        class="ui-split-pane"
+        style:--ui-pane-width={bounded_width(width)}
+        on:pointermove={move(event)}
+        on:pointerup={release(event)}
+        on:pointercancel={cancel(event)}
+      >
+        <section class="ui-split-first">
+          <slot name="first"></slot>
+        </section>
+        <div
+          class="ui-split-divider"
+          role="separator"
+          tabindex="0"
+          aria-orientation="vertical"
+          aria-label={label}
+          aria-disabled={disabled}
+          aria-valuemin={160}
+          aria-valuemax={1200}
+          aria-valuenow={bounded_width(width)}
+          aria-valuetext={text(bounded_width(width)) + " pixels preferred; constrained to available space"}
+          event:pointerdown={prevent: !disabled, stop: false}
+          event:keydown={prevent: !disabled && !event.composing && !event.alt && !event.ctrl && !event.meta && (event.key == "ArrowLeft" || event.key == "ArrowRight" || event.key == "Home" || event.key == "End"), stop: false}
+          on:pointerdown={begin(event)}
+          on:keydown={key(event)}
+        >⋮</div>
+        <section class="ui-split-second">
+          <slot name="second"></slot>
+        </section>
+      </div>
+    }
+  }
+  style {
+    @parameter --ui-pane-width {
+      unit: px;
+      min: 160;
+      max: 1200;
+      initial-value: 400;
+    }
+    .ui-split-pane {
+      display: grid;
+      grid-template-columns: minmax(0px, min(var(--ui-pane-width), max(0px, calc(100% - 284px)))) 28px minmax(0px, 1fr);
+      gap: 8px;
+    }
+    .ui-split-first, .ui-split-second {
+      min-width: 0;
+    }
+    .ui-split-divider {
+      cursor: move;
+      padding: 0;
+      border: 1px solid #d8dfe9;
+      background: #f4f6f9;
+      border-radius: 6px;
+    }
+    @media (max-width: 640px) {
+      .ui-split-pane {
+        grid-template-columns: 1fr;
+      }
+      .ui-split-divider {
+        display: none;
+      }
+    }
+  }
+}

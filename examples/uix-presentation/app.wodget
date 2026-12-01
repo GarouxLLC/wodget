@@ -1,0 +1,142 @@
+app "Presentation workspace" {
+  layout workspace;
+  import {
+    Amount,
+    Body,
+    CompanyCard
+  } from "./cards.wodget";
+  type Day = date;
+  actor main {
+    state dark: bool = false;
+    state amount: Amount = "12500.00";
+    state updated: bool = false;
+    state day: Day = "2026-10-30";
+    action toggle_theme() {
+      set dark = !dark;
+    }
+    action update_amount() {
+      set amount = Amount::literal("24000.00");
+      set updated = true;
+    }
+    view {
+      <main class={if dark then "page dark" else "page"}>
+        <header>
+          <p class="eyebrow">Local presentation example</p>
+          <h1>Company overview</h1>
+          <p class="date">{format_date(day, DateStyle::literal("medium"))}</p>
+        </header>
+        <section class="controls">
+          <button class="theme" on:click={toggle_theme()}>Switch theme</button>
+          <button class="update" on:click={update_amount()}>Update synthetic amount</button>
+          <p role="status" class="status">{if updated then "Synthetic amount updated" else "Ready"}</p>
+        </section>
+        <section class="cards">
+          <CompanyCard name="Northstar Demo" location="Synthetic location A" amount={amount}></CompanyCard>
+          <CompanyCard
+            name="Beacon Demo"
+            location="Synthetic location B"
+            amount={Amount::literal("8750.50")}
+          ></CompanyCard>
+        </section>
+        <footer>All data and images are local examples. Use the browser print command for the report layout.</footer>
+      </main>
+    }
+  }
+  style {
+    :root {
+      --border: #dedede;
+      --panel: #ffffff;
+      --muted: #666666;
+      color-scheme: light;
+    }
+    .page {
+      min-height: 100vh;
+      padding: 32px;
+      background: #f7f7f7;
+      color: #333333;
+      font: 14px/1.5 Body, sans-serif;
+      transition: background-color .15s, color .15s;
+    }
+    .page.dark {
+      --border: #414141;
+      --panel: #222222;
+      --muted: #b3b3b3;
+      color-scheme: dark;
+      background: #141414;
+      color: #ebebeb;
+    }
+    header {
+      margin-bottom: 24px;
+    }
+    h1 {
+      font-size: 28px;
+      margin: 4px 0;
+    }
+    .eyebrow {
+      color: var(--muted);
+      margin: 0;
+    }
+    .date {
+      margin: 0;
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+    button {
+      font: inherit;
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--panel);
+      color: inherit;
+      cursor: pointer;
+    }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+    }
+    footer {
+      margin-top: 24px;
+      color: var(--muted);
+    }
+    @media (max-width: 640px) {
+      .page {
+        padding: 16px;
+      }
+      .cards {
+        grid-template-columns: 1fr;
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .page {
+        transition: none;
+      }
+    }
+    @media print {
+      .controls {
+        display: none;
+      }
+      .page, .page.dark {
+        --border: #999999;
+        --panel: #ffffff;
+        --muted: #333333;
+        color-scheme: light;
+        background: white;
+        color: black;
+        padding: 6mm;
+        font-size: 10pt;
+      }
+      .cards {
+        display: block;
+      }
+      .company {
+        margin-bottom: 6mm;
+      }
+    }
+  }
+}

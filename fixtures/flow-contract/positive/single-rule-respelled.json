@@ -1,0 +1,13 @@
+{
+	"edges" : [ { "label":"\u0066orbid", "to":"external_prompt",
+	             "from":"customer_notes", "id":"no_customer_notes_to_ai" } ],
+	"nodes" : [
+		{ "endpoint": { "field_path":["text"], "capability":"summarize",
+		              "kind":"capability_argument" },
+		  "kind":"sink", "id":"external_prompt" },
+		{ "label":"CRM customer notes", "id":"customer_notes", "kind":"source",
+		  "endpoint": { "capability":"read_\u0063ustomer", "field_path":["notes"],
+		                "kind":"capability_result" } }
+	],
+	"schema_version" : 1
+}

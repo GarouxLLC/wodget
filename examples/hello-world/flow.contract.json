@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "name",
+      "kind": "source",
+      "endpoint": {"kind": "user_input", "input": "actor:greeter/name", "field_path": []}
+    },
+    {
+      "id": "board_message",
+      "kind": "sink",
+      "endpoint": {"kind": "capability_argument", "capability": "post", "field_path": []}
+    }
+  ],
+  "edges": [
+    {"id": "name_stays_off_the_board", "from": "name", "to": "board_message", "label": "forbid"}
+  ]
+}

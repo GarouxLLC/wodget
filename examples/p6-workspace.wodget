@@ -1,0 +1,127 @@
+app "CRM · Reusable workspace" {
+ layout workspace;
+ record Empty {}
+ record Query {search:text;stage:text;sort:text;cursor:option<text>;limit:number;}
+ record Row {id:text;label:text;stage:text;}
+ record Page {items:list<Row>;next:option<text>;more:bool;}
+ record Draft {name:text;}
+ record NewCompany {name:text;domain:text;employees:number;city:text;icp:bool;}
+ record CreatedCompany {id:text;name:text;domain:text;employees:number;city:text;owner:option<text>;icp:bool;version:number;}
+ record RouteState {route:option<Route>;}
+ union Route {Companies;People;}
+ record Enabled {enabled:bool;}
+ record Sentinel {enabled:bool;threshold:number;}
+ record Visible {visible:bool;}
+ record Clock {interval_ms:number;}
+ record Tick {now:number;}
+ record Guard {dirty:bool;answer:number;allow:bool;}
+ record Prompt {id:number;}
+ record Preference {value:option<text>;}
+ capability companies query(Query)->Page;
+ capability people query(Query)->Page;
+ capability create mutation(NewCompany)->CreatedCompany;
+ capability location stream(Empty)->RouteState;
+ capability navigate mutation(Route)->RouteState;
+ capability shortcut view(Enabled)->Empty;
+ capability visible view(Sentinel)->Visible;
+ capability clock view(Clock)->Tick;
+ capability guard view(Guard)->Prompt;
+ capability read_preference query(Empty)->Preference;
+ capability write_preference mutation(text)->Preference;
+ capability website mutation(text)->Empty;
+ behavior Picker(limit:number) {
+  requires read:query(Query)->Page;
+  state search:text="";
+  resource page:Page=read(Query {search:search,stage:"",sort:"asc",cursor:null,limit:limit});
+  output rows:list<Row>=value_or(page.data,Page {items:[],next:null,more:false}).items;
+  output term:text=search;
+  output pending:bool=page.pending;
+  expose find;
+  action find(value:text){set search=value;}
+ }
+ behavior CreateCompany() {
+  requires write:mutation(NewCompany)->CreatedCompany;
+  form entry:Draft={name:""};
+  state message:text="";
+  state edited:bool=false;
+  output name:text=entry.draft.name;
+  output result:text=message;
+  output dirty:bool=edited;
+  output pending:bool=save.pending;
+  expose change;expose save;expose discard;
+  action change(value:text){set entry.draft.name=value;set edited=true;}
+  action discard(){update entry using f=>form_reset(f,Draft {name:""});set edited=false;set message="";}
+  action save() {
+   if(length(trim(entry.draft.name))>0){
+    let created=await write(NewCompany {name:trim(entry.draft.name),domain:"",employees:0,city:"",icp:false});
+    set message=created.name;
+   }
+  }
+ }
+ fn route_key(route:Route)->text=match(route){Companies=>"companies";People=>"people";};
+ component Results {prop rows:list<Row>;view {<ul>{#each rows as row key row.id}<li>{row.label}</li>{/each}</ul>}}
+ style {
+  body {margin:0;background:#f7f7f7;color:#333;font-family:Inter,system-ui,sans-serif;font-size:14px;}
+  .workspace {max-width:1100px;margin:auto;padding:28px;}
+  header,nav,.toolbar {display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
+  header {justify-content:space-between;}
+  h1 {font-size:26px;} h2 {font-size:18px;}
+  a {color:#1961ed;text-decoration:none;} a:hover {text-decoration:underline;}
+  .panels {display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:24px;}
+  .panel {padding:22px;background:white;border:1px solid #ebebeb;border-radius:9px;}
+  input {padding:10px;border:1px solid #ddd;border-radius:6px;max-width:100%;box-sizing:border-box;}
+  button {padding:9px 14px;border:1px solid #ddd;border-radius:6px;background:white;cursor:pointer;}
+  button:disabled {opacity:0.5;} .primary {color:white;background:#1961ed;border-color:#1961ed;}
+  li {padding:12px 0;border-bottom:1px solid #eee;} ul {padding:0;}
+  .muted {color:#777;font-size:12px;} .popover {border:1px solid #ddd;border-radius:8px;padding:16px;background:white;}
+  dialog {border:1px solid #ddd;border-radius:10px;padding:24px;max-width:420px;}
+  .sentinel {height:12px;}
+  @media (max-width:700px) {.panels {grid-template-columns:1fr;} .workspace {padding:16px;}}
+ }
+ actor crm {
+  uses companies,people,create,location,navigate,shortcut,visible,clock,guard,read_preference,write_preference,website;
+  state current:Route={tag:"Companies",value:null};
+  state prompt:number=0;
+  state answer:number=0;
+  state allow:bool=false;
+  state menu:bool=false;
+  state clock_value:number=0;
+  state in_view:bool=false;
+  state compact:bool=false;
+  use company_picker=Picker(2) lifetime actor {bind read=companies;output rows=company_rows;output term=company_term;action find=find_company;}
+  use people_picker=Picker(2) lifetime actor {bind read=people;output rows=people_rows;output term=people_term;action find=find_people;}
+  use primary=CreateCompany() lifetime actor {bind write=create;output name=primary_name;output result=primary_result;output pending=primary_pending;output dirty=primary_dirty;action change=primary_change;action save=primary_save;action discard=primary_discard;}
+  use secondary=CreateCompany() lifetime view {bind write=create;output name=secondary_name;output result=secondary_result;output pending=secondary_pending;output dirty=secondary_dirty;action change=secondary_change;action save=secondary_save;action discard=secondary_discard;}
+  resource route:RouteState=location(Empty {}) ready routed;
+  resource preference:Preference=read_preference(Empty {}) ready preferred;
+  action routed(value:RouteState){set current=value_or(value.route,Route::Companies());}
+  action preferred(value:Preference){set compact=value_or(value.value,"comfortable")=="compact";}
+  action configure(){set menu=!menu;}
+  action close_menu(){set menu=false;}
+  action tick(value:Tick){set clock_value=value.now;}
+  action visibility(value:Visible){set in_view=value.visible;}
+  action ask(value:Prompt){set prompt=value.id;}
+  action confirm(){set allow=true;set answer=prompt;set prompt=0;}
+  action cancel(){set allow=false;set answer=prompt;set prompt=0;}
+  action density(){set compact=!compact;await write_preference(if compact then "compact" else "comfortable");}
+  view {
+   <header><h1>Companies</h1><nav><a class="companies-link" route:navigate={Route::Companies()}>Companies</a><a class="people-link" route:navigate={Route::People()}>People</a><a external:website={"https://example.com/"}>Website</a></nav><button id="settings" class="settings" on:click={configure()}>View options</button></header>
+   <aside class="popover" anchor="settings" popover={menu} on:cancel={close_menu()}><button class="density" on:click={density()}>Toggle density</button><button on:click={close_menu()}>Close</button></aside>
+   <host capability="shortcut" value={Enabled {enabled:true}} on:event={configure()}></host>
+   <host capability="clock" value={Clock {interval_ms:60000}} on:event={tick(event)}></host>
+   <host capability="guard" value={Guard {dirty:primary_dirty || secondary_dirty,answer:answer,allow:allow}} on:event={ask(event)}></host>
+   <dialog open={prompt>0} aria-label="Unsaved changes" on:cancel={cancel()}><h2>Leave this view?</h2><p>You have edited a draft. Actor-owned drafts are retained; view-owned drafts are cleared when their view closes.</p><button class="stay" on:click={cancel()}>Stay</button><button class="leave" on:click={confirm()}>Leave view</button></dialog>
+   {#outlet current as page key route_key(page)}
+    <section focus-on-mount="true" scroll-key="crm-route">
+     <p class="route-title">{route_key(page)}</p>
+     <div class="panels"><section class="panel"><h2>Find companies</h2><input class="company-search" aria-label="Search companies" value={company_term} on:input={find_company(event.value)}><Results rows={company_rows}></Results></section><section class="panel"><h2>Find people</h2><input class="people-search" aria-label="Search people" value={people_term} on:input={find_people(event.value)}><Results rows={people_rows}></Results></section></div>
+    </section>
+   {/outlet}
+   <div class="panels"><section class="panel"><h2>Company draft</h2><input class="primary-name" aria-label="Company name" value={primary_name} on:input={primary_change(event.value)}><div class="toolbar"><button class="primary primary-save" disabled={primary_pending} on:click={primary_save()}>Create company</button><button class="primary-discard" on:click={primary_discard()}>Discard</button></div><p class="primary-result">{primary_result}</p></section>
+    {#if route_key(current)=="companies"}<section class="panel" behavior-scope="secondary"><h2>Quick create</h2><input class="secondary-name" aria-label="Quick company name" value={secondary_name} on:input={secondary_change(event.value)}><button class="secondary-save" disabled={secondary_pending} on:click={secondary_save()}>Create company</button><p class="secondary-result">{secondary_result}</p></section>{/if}
+   </div>
+   <host class="sentinel" capability="visible" value={Sentinel {enabled:true,threshold:0}} on:event={visibility(event)}></host>
+   <p class="muted">{if compact then "Compact" else "Comfortable"} view · clock {clock_value}</p>
+  }
+ }
+}

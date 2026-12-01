@@ -1,0 +1,37 @@
+module {
+  export record OutlineItem {
+    node: text;
+    level: number;
+    text: text;
+  }
+  export component DocumentOutline {
+    prop items: list<OutlineItem>;
+    prop label: text = "Document outline";
+    prop current: option<text> = null;
+    event chosen ? : text;
+    view {
+      <nav class="ui-document-outline" aria-label={label}>
+        <ol>
+          {#each items as item key item.node}
+            <li>
+              <button
+                type="button"
+                class={"ui-outline-item ui-outline-level-" + text(item.level) + (if has_value(current) && value_or(current, "") == item.node then " ui-outline-current" else "")}
+                on:click={chosen(item.node)}
+              >{item.text}</button>
+            </li>
+          {/each}
+        </ol>
+      </nav>
+    }
+  }
+  style {
+    .ui-document-outline ol {
+      list-style: none;
+      padding: 0;
+    }
+    .ui-document-outline button {
+      text-align: left;
+    }
+  }
+}

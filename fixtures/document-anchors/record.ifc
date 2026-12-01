@@ -1,0 +1,1 @@
+app "Rejected anchor" {layout workspace;record Box{value:anchor;}actor main{view{<p>No</p>}}}

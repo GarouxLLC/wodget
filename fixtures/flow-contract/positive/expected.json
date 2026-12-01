@@ -1,0 +1,32 @@
+{
+  "all-endpoints.json": {
+    "edges": 10,
+    "nodes": 17,
+    "requests_analysis": true,
+    "sha256": "182b81888a4958768aad2282970ef0a8c815e94540235b8158d500f3fa1381c2"
+  },
+  "empty.json": {
+    "edges": 0,
+    "nodes": 0,
+    "requests_analysis": false,
+    "sha256": "3349795dc1d790827ff4bae71049f32f505ee5d49db4fd32a1a83bb5d15fb1de"
+  },
+  "nodes-only.json": {
+    "edges": 0,
+    "nodes": 2,
+    "requests_analysis": false,
+    "sha256": "0366b9a63b6a066ee388622200c0a916dff8285a8cad8de7adaf9312ae9e45d4"
+  },
+  "single-rule-respelled.json": {
+    "edges": 1,
+    "nodes": 2,
+    "requests_analysis": true,
+    "sha256": "90d16ade0e21be813fbb955e839da98cf093dfa5acd9531276ba03906e2e2b23"
+  },
+  "single-rule.json": {
+    "edges": 1,
+    "nodes": 2,
+    "requests_analysis": true,
+    "sha256": "90d16ade0e21be813fbb955e839da98cf093dfa5acd9531276ba03906e2e2b23"
+  }
+}

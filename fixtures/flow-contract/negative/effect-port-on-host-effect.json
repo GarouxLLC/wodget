@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "a",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "host_effect",
+        "effect": "external_open",
+        "field_path": [],
+        "port": "clock"
+      }
+    }
+  ],
+  "edges": []
+}

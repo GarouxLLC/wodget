@@ -1,0 +1,15 @@
+{
+  "schema_version": 3,
+  "data": {
+    "records": {"fields": {"ssn": "text"}},
+    "board": {"fields": {"status": "text"}}
+  },
+  "capabilities": {
+    "store_ssn": {"store": "records", "field": "ssn"},
+    "post_status": {"store": "board", "field": "status"}
+  },
+  "actors": {
+    "intake": {"reads": [], "uses": ["store_ssn", "post_status"]},
+    "lobby": {"reads": ["board"], "uses": []}
+  }
+}

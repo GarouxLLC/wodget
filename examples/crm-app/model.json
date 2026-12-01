@@ -1,0 +1,1434 @@
+[
+  {
+    "editable": [
+      {
+        "name": "name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "email",
+        "nullable": false,
+        "type": "text"
+      }
+    ],
+    "fields": [
+      {
+        "name": "id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "principal",
+        "nullable": false,
+        "security_labels": [
+          "principal_ref"
+        ],
+        "type": "principal"
+      },
+      {
+        "name": "name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "email",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "created_at",
+        "nullable": false,
+        "type": "timestamptz"
+      }
+    ],
+    "filters": [
+      {
+        "column": "member.id",
+        "name": "id_in",
+        "op": "in",
+        "type": "uuid"
+      }
+    ],
+    "name": "workspace_member",
+    "operations": [
+      {
+        "kind": "list",
+        "name": "list_members"
+      },
+      {
+        "kind": "create",
+        "name": "register_member"
+      }
+    ],
+    "plural": "members",
+    "sorts": [
+      {
+        "columns": [
+          {
+            "column": "member.name",
+            "direction": "asc"
+          },
+          {
+            "column": "member.id",
+            "direction": "asc"
+          }
+        ],
+        "default": true,
+        "name": "name_asc"
+      }
+    ],
+    "tag": "Members",
+    "title": "name"
+  },
+  {
+    "editable": [
+      {
+        "name": "name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "domain_name",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "employees",
+        "nullable": true,
+        "type": "int"
+      },
+      {
+        "name": "address",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "linkedin_url",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "annual_recurring_revenue",
+        "nullable": true,
+        "type": "@money"
+      },
+      {
+        "default": false,
+        "name": "ideal_customer_profile",
+        "nullable": false,
+        "type": "bool"
+      },
+      {
+        "name": "account_owner_id",
+        "nullable": true,
+        "type": "uuid"
+      }
+    ],
+    "fields": [
+      {
+        "name": "id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "domain_name",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "employees",
+        "nullable": true,
+        "type": "int"
+      },
+      {
+        "name": "address",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "linkedin_url",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "annual_recurring_revenue",
+        "nullable": true,
+        "type": "@money"
+      },
+      {
+        "default": false,
+        "name": "ideal_customer_profile",
+        "nullable": false,
+        "type": "bool"
+      },
+      {
+        "name": "account_owner_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "created_by",
+        "nullable": false,
+        "security_labels": [
+          "principal_ref"
+        ],
+        "type": "principal"
+      },
+      {
+        "name": "created_at",
+        "nullable": false,
+        "type": "timestamptz"
+      }
+    ],
+    "filters": [
+      {
+        "column": "company.id",
+        "name": "id_in",
+        "op": "in",
+        "type": "uuid"
+      },
+      {
+        "column": "company.name",
+        "name": "name",
+        "op": "prefix",
+        "type": "text"
+      },
+      {
+        "column": "company.account_owner_id",
+        "name": "account_owner_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "company.ideal_customer_profile",
+        "name": "ideal_customer_profile",
+        "op": "eq",
+        "type": "bool"
+      },
+      {
+        "column": "company.employees",
+        "name": "employees_gte",
+        "op": "gte",
+        "type": "int"
+      },
+      {
+        "column": "company.employees",
+        "name": "employees_lte",
+        "op": "lte",
+        "type": "int"
+      },
+      {
+        "column": "company.annual_recurring_revenue",
+        "name": "arr_gte",
+        "op": "gte",
+        "type": "@money"
+      },
+      {
+        "column": "company.annual_recurring_revenue",
+        "name": "arr_lte",
+        "op": "lte",
+        "type": "@money"
+      }
+    ],
+    "name": "company",
+    "operations": [
+      {
+        "kind": "list",
+        "name": "list_companies"
+      },
+      {
+        "kind": "read_one",
+        "name": "get_company"
+      },
+      {
+        "kind": "create",
+        "name": "create_company"
+      },
+      {
+        "kind": "update_one",
+        "name": "update_company"
+      },
+      {
+        "kind": "delete_one",
+        "name": "delete_company"
+      },
+      {
+        "kind": "restore_one",
+        "name": "restore_company"
+      }
+    ],
+    "plural": "companies",
+    "sorts": [
+      {
+        "columns": [
+          {
+            "column": "company.created_at",
+            "direction": "desc"
+          },
+          {
+            "column": "company.id",
+            "direction": "asc"
+          }
+        ],
+        "default": true,
+        "name": "created_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "company.created_at",
+            "direction": "asc"
+          },
+          {
+            "column": "company.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "created_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "company.name",
+            "direction": "asc"
+          },
+          {
+            "column": "company.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "name_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "company.name",
+            "direction": "desc"
+          },
+          {
+            "column": "company.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "name_desc"
+      }
+    ],
+    "tag": "Companies",
+    "title": "name"
+  },
+  {
+    "editable": [
+      {
+        "name": "first_name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "last_name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "email",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "phone",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "job_title",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "city",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "linkedin_url",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      }
+    ],
+    "fields": [
+      {
+        "name": "id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "first_name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "last_name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "email",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "phone",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "job_title",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "city",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "linkedin_url",
+        "nullable": true,
+        "type": "text"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "created_by",
+        "nullable": false,
+        "security_labels": [
+          "principal_ref"
+        ],
+        "type": "principal"
+      },
+      {
+        "name": "created_at",
+        "nullable": false,
+        "type": "timestamptz"
+      }
+    ],
+    "filters": [
+      {
+        "column": "person.id",
+        "name": "id_in",
+        "op": "in",
+        "type": "uuid"
+      },
+      {
+        "column": "person.first_name",
+        "name": "first_name",
+        "op": "prefix",
+        "type": "text"
+      },
+      {
+        "column": "person.last_name",
+        "name": "last_name",
+        "op": "prefix",
+        "type": "text"
+      },
+      {
+        "column": "person.email",
+        "name": "email",
+        "op": "prefix",
+        "type": "text"
+      },
+      {
+        "column": "person.city",
+        "name": "city",
+        "op": "eq",
+        "type": "text"
+      },
+      {
+        "column": "person.company_id",
+        "name": "company_id",
+        "op": "eq",
+        "type": "uuid"
+      }
+    ],
+    "name": "person",
+    "operations": [
+      {
+        "kind": "list",
+        "name": "list_people"
+      },
+      {
+        "kind": "read_one",
+        "name": "get_person"
+      },
+      {
+        "kind": "create",
+        "name": "create_person"
+      },
+      {
+        "kind": "update_one",
+        "name": "update_person"
+      },
+      {
+        "kind": "delete_one",
+        "name": "delete_person"
+      },
+      {
+        "kind": "restore_one",
+        "name": "restore_person"
+      }
+    ],
+    "plural": "people",
+    "sorts": [
+      {
+        "columns": [
+          {
+            "column": "person.created_at",
+            "direction": "desc"
+          },
+          {
+            "column": "person.id",
+            "direction": "asc"
+          }
+        ],
+        "default": true,
+        "name": "created_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "person.created_at",
+            "direction": "asc"
+          },
+          {
+            "column": "person.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "created_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "person.first_name",
+            "direction": "asc"
+          },
+          {
+            "column": "person.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "first_name_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "person.first_name",
+            "direction": "desc"
+          },
+          {
+            "column": "person.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "first_name_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "person.last_name",
+            "direction": "asc"
+          },
+          {
+            "column": "person.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "last_name_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "person.last_name",
+            "direction": "desc"
+          },
+          {
+            "column": "person.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "last_name_desc"
+      }
+    ],
+    "tag": "People",
+    "title": "first_name"
+  },
+  {
+    "editable": [
+      {
+        "name": "name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "amount",
+        "nullable": true,
+        "type": "@money"
+      },
+      {
+        "name": "close_date",
+        "nullable": true,
+        "type": "date"
+      },
+      {
+        "name": "stage",
+        "nullable": false,
+        "type": "@opportunity_stage"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "point_of_contact_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "owner_id",
+        "nullable": true,
+        "type": "uuid"
+      }
+    ],
+    "fields": [
+      {
+        "name": "id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "name",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "amount",
+        "nullable": true,
+        "type": "@money"
+      },
+      {
+        "name": "close_date",
+        "nullable": true,
+        "type": "date"
+      },
+      {
+        "name": "stage",
+        "nullable": false,
+        "type": "@opportunity_stage"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "point_of_contact_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "owner_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "created_by",
+        "nullable": false,
+        "security_labels": [
+          "principal_ref"
+        ],
+        "type": "principal"
+      },
+      {
+        "name": "created_at",
+        "nullable": false,
+        "type": "timestamptz"
+      }
+    ],
+    "filters": [
+      {
+        "column": "opportunity.id",
+        "name": "id_in",
+        "op": "in",
+        "type": "uuid"
+      },
+      {
+        "column": "opportunity.name",
+        "name": "name",
+        "op": "prefix",
+        "type": "text"
+      },
+      {
+        "column": "opportunity.stage",
+        "name": "stage",
+        "op": "eq",
+        "type": "text"
+      },
+      {
+        "column": "opportunity.company_id",
+        "name": "company_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "opportunity.point_of_contact_id",
+        "name": "point_of_contact_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "opportunity.owner_id",
+        "name": "owner_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "opportunity.amount",
+        "name": "amount_gte",
+        "op": "gte",
+        "type": "@money"
+      },
+      {
+        "column": "opportunity.amount",
+        "name": "amount_lte",
+        "op": "lte",
+        "type": "@money"
+      },
+      {
+        "column": "opportunity.close_date",
+        "name": "close_date_gte",
+        "op": "gte",
+        "type": "date"
+      },
+      {
+        "column": "opportunity.close_date",
+        "name": "close_date_lte",
+        "op": "lte",
+        "type": "date"
+      }
+    ],
+    "name": "opportunity",
+    "operations": [
+      {
+        "kind": "list",
+        "name": "list_opportunities"
+      },
+      {
+        "kind": "read_one",
+        "name": "get_opportunity"
+      },
+      {
+        "kind": "create",
+        "name": "create_opportunity"
+      },
+      {
+        "kind": "update_one",
+        "name": "update_opportunity"
+      },
+      {
+        "kind": "delete_one",
+        "name": "delete_opportunity"
+      },
+      {
+        "kind": "restore_one",
+        "name": "restore_opportunity"
+      },
+      {
+        "kind": "update_one_field",
+        "name": "move_opportunity"
+      },
+      {
+        "kind": "aggregate",
+        "name": "pipeline_summary"
+      }
+    ],
+    "plural": "opportunities",
+    "sorts": [
+      {
+        "columns": [
+          {
+            "column": "opportunity.created_at",
+            "direction": "desc"
+          },
+          {
+            "column": "opportunity.id",
+            "direction": "asc"
+          }
+        ],
+        "default": true,
+        "name": "created_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "opportunity.created_at",
+            "direction": "asc"
+          },
+          {
+            "column": "opportunity.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "created_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "opportunity.name",
+            "direction": "asc"
+          },
+          {
+            "column": "opportunity.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "name_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "opportunity.name",
+            "direction": "desc"
+          },
+          {
+            "column": "opportunity.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "name_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "opportunity.stage",
+            "direction": "asc"
+          },
+          {
+            "column": "opportunity.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "stage_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "opportunity.stage",
+            "direction": "desc"
+          },
+          {
+            "column": "opportunity.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "stage_desc"
+      }
+    ],
+    "tag": "Opportunities",
+    "title": "name"
+  },
+  {
+    "editable": [
+      {
+        "name": "title",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "default": "",
+        "name": "body",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "person_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "opportunity_id",
+        "nullable": true,
+        "type": "uuid"
+      }
+    ],
+    "fields": [
+      {
+        "name": "id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "title",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "default": "",
+        "name": "body",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "person_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "opportunity_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "created_by",
+        "nullable": false,
+        "security_labels": [
+          "principal_ref"
+        ],
+        "type": "principal"
+      },
+      {
+        "name": "created_at",
+        "nullable": false,
+        "type": "timestamptz"
+      }
+    ],
+    "filters": [
+      {
+        "column": "note.id",
+        "name": "id_in",
+        "op": "in",
+        "type": "uuid"
+      },
+      {
+        "column": "note.company_id",
+        "name": "company_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "note.person_id",
+        "name": "person_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "note.opportunity_id",
+        "name": "opportunity_id",
+        "op": "eq",
+        "type": "uuid"
+      }
+    ],
+    "name": "note",
+    "operations": [
+      {
+        "kind": "list",
+        "name": "list_notes"
+      },
+      {
+        "kind": "read_one",
+        "name": "get_note"
+      },
+      {
+        "kind": "create",
+        "name": "create_note"
+      },
+      {
+        "kind": "update_one",
+        "name": "update_note"
+      },
+      {
+        "kind": "delete_one",
+        "name": "delete_note"
+      },
+      {
+        "kind": "restore_one",
+        "name": "restore_note"
+      }
+    ],
+    "plural": "notes",
+    "sorts": [
+      {
+        "columns": [
+          {
+            "column": "note.created_at",
+            "direction": "desc"
+          },
+          {
+            "column": "note.id",
+            "direction": "asc"
+          }
+        ],
+        "default": true,
+        "name": "created_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "note.created_at",
+            "direction": "asc"
+          },
+          {
+            "column": "note.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "created_asc"
+      }
+    ],
+    "tag": "Notes",
+    "title": "title"
+  },
+  {
+    "editable": [
+      {
+        "name": "title",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "default": "",
+        "name": "body",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "due_at",
+        "nullable": true,
+        "type": "timestamptz"
+      },
+      {
+        "name": "status",
+        "nullable": false,
+        "type": "@task_status"
+      },
+      {
+        "name": "assignee_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "person_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "opportunity_id",
+        "nullable": true,
+        "type": "uuid"
+      }
+    ],
+    "fields": [
+      {
+        "name": "id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "title",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "default": "",
+        "name": "body",
+        "nullable": false,
+        "type": "text"
+      },
+      {
+        "name": "due_at",
+        "nullable": true,
+        "type": "timestamptz"
+      },
+      {
+        "name": "status",
+        "nullable": false,
+        "type": "@task_status"
+      },
+      {
+        "name": "assignee_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "person_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "opportunity_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "created_by",
+        "nullable": false,
+        "security_labels": [
+          "principal_ref"
+        ],
+        "type": "principal"
+      },
+      {
+        "name": "created_at",
+        "nullable": false,
+        "type": "timestamptz"
+      }
+    ],
+    "filters": [
+      {
+        "column": "task.id",
+        "name": "id_in",
+        "op": "in",
+        "type": "uuid"
+      },
+      {
+        "column": "task.status",
+        "name": "status",
+        "op": "eq",
+        "type": "text"
+      },
+      {
+        "column": "task.assignee_id",
+        "name": "assignee_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "task.company_id",
+        "name": "company_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "task.person_id",
+        "name": "person_id",
+        "op": "eq",
+        "type": "uuid"
+      },
+      {
+        "column": "task.opportunity_id",
+        "name": "opportunity_id",
+        "op": "eq",
+        "type": "uuid"
+      }
+    ],
+    "name": "task",
+    "operations": [
+      {
+        "kind": "list",
+        "name": "list_tasks"
+      },
+      {
+        "kind": "read_one",
+        "name": "get_task"
+      },
+      {
+        "kind": "create",
+        "name": "create_task"
+      },
+      {
+        "kind": "update_one",
+        "name": "update_task"
+      },
+      {
+        "kind": "delete_one",
+        "name": "delete_task"
+      },
+      {
+        "kind": "restore_one",
+        "name": "restore_task"
+      }
+    ],
+    "plural": "tasks",
+    "sorts": [
+      {
+        "columns": [
+          {
+            "column": "task.created_at",
+            "direction": "desc"
+          },
+          {
+            "column": "task.id",
+            "direction": "asc"
+          }
+        ],
+        "default": true,
+        "name": "created_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "task.created_at",
+            "direction": "asc"
+          },
+          {
+            "column": "task.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "created_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "task.status",
+            "direction": "asc"
+          },
+          {
+            "column": "task.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "status_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "task.status",
+            "direction": "desc"
+          },
+          {
+            "column": "task.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "status_desc"
+      }
+    ],
+    "tag": "Tasks",
+    "title": "title"
+  },
+  {
+    "editable": [
+      {
+        "name": "workspace_member_id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "person_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "opportunity_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "default": 0,
+        "name": "position",
+        "nullable": false,
+        "type": "int"
+      }
+    ],
+    "fields": [
+      {
+        "name": "id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "workspace_member_id",
+        "nullable": false,
+        "type": "uuid"
+      },
+      {
+        "name": "company_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "person_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "name": "opportunity_id",
+        "nullable": true,
+        "type": "uuid"
+      },
+      {
+        "default": 0,
+        "name": "position",
+        "nullable": false,
+        "type": "int"
+      },
+      {
+        "name": "created_by",
+        "nullable": false,
+        "security_labels": [
+          "principal_ref"
+        ],
+        "type": "principal"
+      },
+      {
+        "name": "created_at",
+        "nullable": false,
+        "type": "timestamptz"
+      }
+    ],
+    "filters": [
+      {
+        "column": "favorite.id",
+        "name": "id_in",
+        "op": "in",
+        "type": "uuid"
+      },
+      {
+        "column": "favorite.workspace_member_id",
+        "name": "workspace_member_id",
+        "op": "eq",
+        "type": "uuid"
+      }
+    ],
+    "name": "favorite",
+    "operations": [
+      {
+        "kind": "list",
+        "name": "list_favorites"
+      },
+      {
+        "kind": "read_one",
+        "name": "get_favorite"
+      },
+      {
+        "kind": "create",
+        "name": "create_favorite"
+      },
+      {
+        "kind": "delete_one",
+        "name": "delete_favorite"
+      },
+      {
+        "kind": "restore_one",
+        "name": "restore_favorite"
+      }
+    ],
+    "plural": "favorites",
+    "sorts": [
+      {
+        "columns": [
+          {
+            "column": "favorite.created_at",
+            "direction": "desc"
+          },
+          {
+            "column": "favorite.id",
+            "direction": "asc"
+          }
+        ],
+        "default": true,
+        "name": "created_desc"
+      },
+      {
+        "columns": [
+          {
+            "column": "favorite.created_at",
+            "direction": "asc"
+          },
+          {
+            "column": "favorite.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "created_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "favorite.position",
+            "direction": "asc"
+          },
+          {
+            "column": "favorite.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "position_asc"
+      },
+      {
+        "columns": [
+          {
+            "column": "favorite.position",
+            "direction": "desc"
+          },
+          {
+            "column": "favorite.id",
+            "direction": "asc"
+          }
+        ],
+        "default": false,
+        "name": "position_desc"
+      }
+    ],
+    "tag": "Favorites",
+    "title": "position"
+  }
+]

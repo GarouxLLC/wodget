@@ -1,0 +1,10 @@
+module {
+ export type Revision=integer {bits:64;signed:false;};
+ export record Intent {key:text;sequence:number;base:Revision;receipt:Revision;status:text;}
+ export fn intent_new(key:text,sequence:number,base:Revision)->Intent=Intent {key:key,sequence:sequence,base:base,receipt:base,status:"pending"};
+ export fn intent_applied(intent:Intent,revision:Revision)->Intent=Intent {key:intent.key,sequence:intent.sequence,base:intent.base,receipt:revision,status:if compare(revision,intent.base)>0 then "applied" else "unknown"};
+ export fn intent_unknown(intent:Intent)->Intent=Intent {key:intent.key,sequence:intent.sequence,base:intent.base,receipt:intent.receipt,status:"unknown"};
+ export fn intent_confirmable(intent:Intent,revision:Revision)->bool=intent.status=="applied" && compare(revision,intent.receipt)>=0;
+ export fn intent_admit(log:list<Intent>,key:text)->bool=length(log)<4 && !any(log,item=>item.key==key);
+ export fn intent_status(log:list<Intent>,key:text)->text=value_or(find(log,item=>item.key==key),Intent {key:"",sequence:0,base:Revision::literal("0"),receipt:Revision::literal("0"),status:""}).status;
+}

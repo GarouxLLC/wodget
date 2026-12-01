@@ -1,0 +1,65 @@
+{
+  "analysis_version": "0.0.0-example",
+  "bindings": "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+  "compiler_version": "0.0.0-example",
+  "contract": "90d16ade0e21be813fbb955e839da98cf093dfa5acd9531276ba03906e2e2b23",
+  "nodes": [
+    {
+      "id": "customer_notes",
+      "kind": "source",
+      "resolution": {
+        "actors": [
+          "Editor"
+        ],
+        "capability": "read_customer",
+        "kind": "capability_port",
+        "operation_kind": "query",
+        "port": "result",
+        "provider": {
+          "binding": "crm_directory",
+          "binding_digest": "2121212121212121212121212121212121212121212121212121212121212121",
+          "contract_digest": "3131313131313131313131313131313131313131313131313131313131313131",
+          "export": "directory",
+          "kind": "neutral",
+          "operation": "read"
+        },
+        "schema": "4141414141414141414141414141414141414141414141414141414141414141",
+        "used": true
+      }
+    },
+    {
+      "id": "external_prompt",
+      "kind": "sink",
+      "resolution": {
+        "actors": [
+          "Summary"
+        ],
+        "capability": "summarize",
+        "kind": "capability_port",
+        "operation_kind": "mutation",
+        "port": "request",
+        "provider": {
+          "binding": "text_tools",
+          "binding_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+          "contract_digest": "3232323232323232323232323232323232323232323232323232323232323232",
+          "export": "summaries",
+          "kind": "neutral",
+          "operation": "summarize"
+        },
+        "schema": "4242424242424242424242424242424242424242424242424242424242424242",
+        "used": true
+      }
+    }
+  ],
+  "rules": [
+    {
+      "from": "customer_notes",
+      "id": "no_customer_notes_to_ai",
+      "status": "passed",
+      "to": "external_prompt"
+    }
+  ],
+  "schema_version": 1,
+  "source": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+  "status": "checked"
+}

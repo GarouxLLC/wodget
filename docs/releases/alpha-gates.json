@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "status": "prepared_clean_public_export",
+  "owner": "Garoux LLC",
+  "repository": "https://github.com/GarouxLLC/wodget",
+  "license": "Apache-2.0",
+  "host": "GitHub",
+  "version": "0.1.0",
+  "planned_tag": "v0.1.0-alpha.1",
+  "publication_authorized": false,
+  "collaborator_guidelines": "deferred_by_owner",
+  "security_contact": "wodget-security@garoux.com and GitHub Private Vulnerability Reporting",
+  "attestation_policy": "unsigned binaries + SHA256SUMS + GitHub Artifact Attestations (actions/attest-build-provenance)",
+  "targets": ["windows-x86_64", "linux-x86_64"],
+  "rust": "1.99.1",
+  "workflows": [".github/workflows/ci.yml", ".github/workflows/rehearsal.yml"],
+  "gates": {
+    "native": "locked build/tests, formatting, strict --all-targets Clippy across all 7 crates, registry, checked cores, evidence-feature regressions, wasm32-wasip1 compiler, and website build/link check",
+    "browser": {"release_browser_runs": 12, "graph_correspondence_runs": 8, "fetch_correspondence_runs": 40, "discovery": "exact test names/counts in Rust driver; missing cases fail"},
+    "formal": "both pinned Verus gates, mutations, same-source production builds and compiler parity",
+    "package": "source/native tar.gz, copied notices, SHA-256 manifests, GitHub Artifact Attestations, unpacked CLI/serve smoke, isolated source build",
+    "publication_audit": "clean-history export with internal fixtures removed, third-party ISO 4217 XML replaced by clean-room currency table, retained Outfit/Roboto Mono notices, dependency license inventory reviewed",
+    "onboarding": "pending independent user acceptance (spec section 5)",
+    "stage_reviews": "two consecutive clean-context review/fix rounds required before candidate freeze"
+  },
+  "ignored_test_disposition": {
+    "browser_tests": "IO tests; explicit required subset plus graph/fetch suites run separately; unselected browser cases are not claimed accepted by this gate",
+    "schema_or_fixture_publication": "maintenance commands that rewrite golden artifacts; not ordinary acceptance tests"
+  },
+  "limitations": [
+    "This file is a human-readable gate inventory, not a release authorization token or aggregate evidence verifier",
+    "GitHub jobs bind to github.sha; final evidence/artifact approval remains explicit",
+    "Formal runtime claim remains conditional on F-A1 through F-A6"
+  ]
+}

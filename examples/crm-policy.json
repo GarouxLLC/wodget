@@ -1,0 +1,1285 @@
+{
+  "schema_version": 3,
+  "data": {
+    "creation": {
+      "fields": {
+        "request": "number"
+      }
+    },
+    "person_creation": {
+      "fields": {
+        "request": {
+          "record": "PersonCreateRequest"
+        }
+      }
+    },
+    "notifications": {
+      "fields": {
+        "queue": {
+          "record": "NotificationQueue"
+        }
+      }
+    },
+    "opportunity_creation": {
+      "fields": {
+        "request": {
+          "record": "OpportunityCreateRequest"
+        }
+      }
+    },
+    "opportunity_view": {
+      "fields": {
+        "board": "bool"
+      }
+    }
+  },
+  "capabilities": {
+    "open_company_creator": {
+      "field": "request",
+      "store": "creation"
+    },
+    "open_person_creator": {
+      "field": "request",
+      "store": "person_creation"
+    },
+    "publish_notifications": {
+      "store": "notifications",
+      "field": "queue"
+    },
+    "choose_opportunity_view": {
+      "field": "board",
+      "store": "opportunity_view"
+    },
+    "open_opportunity_creator": {
+      "field": "request",
+      "store": "opportunity_creation"
+    }
+  },
+  "operations": {
+    "list_companies": {
+      "kind": "query",
+      "input": {
+        "record": "CompanyQuery"
+      },
+      "output": {
+        "record": "CompanyPage"
+      },
+      "binding": "list_companies"
+    },
+    "get_company": {
+      "kind": "query",
+      "input": {
+        "record": "CompanyId"
+      },
+      "output": {
+        "record": "Company"
+      },
+      "binding": "get_company"
+    },
+    "update_company": {
+      "kind": "mutation",
+      "input": {
+        "record": "Company"
+      },
+      "output": {
+        "record": "Company"
+      },
+      "binding": "update_company",
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company",
+            "company_timeline",
+            "company_choices",
+            "company_labels"
+          ],
+          "when": null
+        }
+      ]
+    },
+    "company_timeline": {
+      "kind": "query",
+      "output": {
+        "record": "Timeline"
+      },
+      "input": {
+        "record": "CompanyId"
+      },
+      "binding": "company_timeline"
+    },
+    "observe_route": {
+      "binding": "observe_route",
+      "input": {
+        "record": "RouteInput"
+      },
+      "output": {
+        "record": "RouteLocation"
+      },
+      "kind": "stream"
+    },
+    "navigate": {
+      "binding": "navigate",
+      "input": {
+        "record": "AppRoute"
+      },
+      "output": {
+        "record": "RouteLocation"
+      },
+      "kind": "mutation"
+    },
+    "create_company": {
+      "binding": "create_company",
+      "output": {
+        "record": "Company"
+      },
+      "input": {
+        "record": "NewCompany"
+      },
+      "kind": "mutation",
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "company_timeline",
+            "company_choices"
+          ],
+          "when": null
+        }
+      ]
+    },
+    "delete_company": {
+      "kind": "mutation",
+      "output": {
+        "record": "CompanyChangeResult"
+      },
+      "input": {
+        "record": "CompanyId"
+      },
+      "binding": "delete_company",
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company",
+            "company_timeline",
+            "company_choices",
+            "company_labels"
+          ],
+          "when": "Applied"
+        }
+      ]
+    },
+    "restore_company": {
+      "kind": "mutation",
+      "output": {
+        "record": "CompanyChangeResult"
+      },
+      "input": {
+        "record": "CompanyId"
+      },
+      "binding": "restore_company",
+      "invalidates": [
+        {
+          "queries": [
+            "list_companies",
+            "get_company",
+            "company_timeline",
+            "company_choices",
+            "company_labels"
+          ],
+          "when": "Applied"
+        }
+      ]
+    },
+    "notice_timer": {
+      "kind": "view",
+      "output": {
+        "record": "Elapsed"
+      },
+      "input": {
+        "record": "Timer"
+      },
+      "binding": "notice_timer"
+    },
+    "company_choices": {
+      "output": {
+        "record": "ReferenceChoices"
+      },
+      "kind": "query",
+      "binding": "company_choices",
+      "input": {
+        "record": "ReferenceSearch"
+      }
+    },
+    "company_labels": {
+      "output": {
+        "record": "ReferenceChoices"
+      },
+      "kind": "query",
+      "binding": "company_labels",
+      "input": {
+        "record": "ReferenceIds"
+      }
+    },
+    "list_people": {
+      "output": {
+        "record": "PersonPage"
+      },
+      "kind": "query",
+      "binding": "list_people",
+      "input": {
+        "record": "PersonQuery"
+      }
+    },
+    "get_person": {
+      "output": {
+        "record": "Person"
+      },
+      "kind": "query",
+      "binding": "get_person",
+      "input": {
+        "record": "PersonId"
+      }
+    },
+    "person_timeline": {
+      "output": {
+        "record": "Timeline"
+      },
+      "kind": "query",
+      "binding": "person_timeline",
+      "input": {
+        "record": "PersonId"
+      }
+    },
+    "create_person": {
+      "invalidates": [
+        {
+          "when": null,
+          "queries": [
+            "list_people",
+            "person_timeline"
+          ]
+        }
+      ],
+      "output": {
+        "record": "Person"
+      },
+      "kind": "mutation",
+      "binding": "create_person",
+      "input": {
+        "record": "PersonInput"
+      }
+    },
+    "update_person": {
+      "invalidates": [
+        {
+          "when": null,
+          "queries": [
+            "list_people",
+            "get_person",
+            "person_timeline"
+          ]
+        }
+      ],
+      "output": {
+        "record": "Person"
+      },
+      "kind": "mutation",
+      "binding": "update_person",
+      "input": {
+        "record": "Person"
+      }
+    },
+    "delete_person": {
+      "output": {
+        "record": "PersonChangeResult"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person",
+            "person_timeline"
+          ],
+          "when": "Applied"
+        }
+      ],
+      "binding": "delete_person",
+      "input": {
+        "record": "PersonId"
+      },
+      "kind": "mutation"
+    },
+    "restore_person": {
+      "output": {
+        "record": "PersonChangeResult"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_people",
+            "get_person",
+            "person_timeline"
+          ],
+          "when": "Applied"
+        }
+      ],
+      "binding": "restore_person",
+      "input": {
+        "record": "PersonId"
+      },
+      "kind": "mutation"
+    },
+    "list_opportunities": {
+      "kind": "query",
+      "output": {
+        "record": "OpportunityPage"
+      },
+      "binding": "list_opportunities",
+      "input": {
+        "record": "OpportunityQuery"
+      }
+    },
+    "opportunity_board": {
+      "kind": "query",
+      "output": {
+        "record": "OpportunityBoard"
+      },
+      "binding": "opportunity_board",
+      "input": {
+        "record": "BoardQuery"
+      }
+    },
+    "get_opportunity": {
+      "kind": "query",
+      "output": {
+        "record": "Opportunity"
+      },
+      "binding": "get_opportunity",
+      "input": {
+        "record": "OpportunityId"
+      }
+    },
+    "opportunity_timeline": {
+      "kind": "query",
+      "output": {
+        "record": "Timeline"
+      },
+      "binding": "opportunity_timeline",
+      "input": {
+        "record": "OpportunityId"
+      }
+    },
+    "person_choices": {
+      "kind": "query",
+      "output": {
+        "record": "ReferenceChoices"
+      },
+      "binding": "person_choices",
+      "input": {
+        "record": "ReferenceSearch"
+      }
+    },
+    "person_labels": {
+      "kind": "query",
+      "output": {
+        "record": "ReferenceChoices"
+      },
+      "binding": "person_labels",
+      "input": {
+        "record": "ReferenceIds"
+      }
+    },
+    "member_choices": {
+      "kind": "query",
+      "output": {
+        "record": "ReferenceChoices"
+      },
+      "binding": "member_choices",
+      "input": {
+        "record": "ReferenceSearch"
+      }
+    },
+    "member_labels": {
+      "kind": "query",
+      "output": {
+        "record": "ReferenceChoices"
+      },
+      "binding": "member_labels",
+      "input": {
+        "record": "ReferenceIds"
+      }
+    },
+    "create_opportunity": {
+      "kind": "mutation",
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "opportunity_board"
+          ]
+        }
+      ],
+      "output": {
+        "record": "Opportunity"
+      },
+      "binding": "create_opportunity",
+      "input": {
+        "record": "OpportunityInput"
+      }
+    },
+    "update_opportunity": {
+      "kind": "mutation",
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "opportunity_board",
+            "get_opportunity",
+            "opportunity_timeline"
+          ]
+        }
+      ],
+      "output": {
+        "record": "Opportunity"
+      },
+      "binding": "update_opportunity",
+      "input": {
+        "record": "Opportunity"
+      }
+    },
+    "move_opportunity": {
+      "kind": "mutation",
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "opportunity_board",
+            "get_opportunity"
+          ],
+          "when": "Applied"
+        },
+        {
+          "queries": [
+            "list_opportunities",
+            "opportunity_board",
+            "get_opportunity"
+          ],
+          "when": "Conflict"
+        },
+        {
+          "queries": [
+            "list_opportunities",
+            "opportunity_board",
+            "get_opportunity"
+          ],
+          "when": "Missing"
+        }
+      ],
+      "output": {
+        "record": "OpportunityMoveResult"
+      },
+      "binding": "move_opportunity",
+      "input": {
+        "record": "OpportunityMove"
+      }
+    },
+    "delete_opportunity": {
+      "kind": "mutation",
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "opportunity_board",
+            "get_opportunity",
+            "opportunity_timeline"
+          ],
+          "when": "Applied"
+        }
+      ],
+      "output": {
+        "record": "OpportunityChangeResult"
+      },
+      "binding": "delete_opportunity",
+      "input": {
+        "record": "OpportunityId"
+      }
+    },
+    "restore_opportunity": {
+      "kind": "mutation",
+      "invalidates": [
+        {
+          "queries": [
+            "list_opportunities",
+            "opportunity_board",
+            "get_opportunity",
+            "opportunity_timeline"
+          ],
+          "when": "Applied"
+        }
+      ],
+      "output": {
+        "record": "OpportunityChangeResult"
+      },
+      "binding": "restore_opportunity",
+      "input": {
+        "record": "OpportunityId"
+      }
+    }
+  },
+  "actors": {
+    "companies": {
+      "reads": [
+        "creation"
+      ],
+      "uses": [
+        "list_companies",
+        "observe_route",
+        "navigate",
+        "open_company_creator"
+      ]
+    },
+    "company_editor": {
+      "reads": [
+        "person_creation",
+        "notifications"
+      ],
+      "uses": [
+        "get_company",
+        "update_company",
+        "company_timeline",
+        "observe_route",
+        "navigate",
+        "delete_company",
+        "notice_timer",
+        "list_people",
+        "open_person_creator",
+        "publish_notifications"
+      ]
+    },
+    "navigation": {
+      "reads": [],
+      "uses": [
+        "navigate",
+        "observe_route"
+      ]
+    },
+    "company_creator": {
+      "reads": [
+        "creation"
+      ],
+      "uses": [
+        "create_company",
+        "navigate"
+      ]
+    },
+    "people": {
+      "reads": [
+        "person_creation"
+      ],
+      "uses": [
+        "list_people",
+        "company_choices",
+        "company_labels",
+        "observe_route",
+        "navigate",
+        "open_person_creator"
+      ]
+    },
+    "person_creator": {
+      "reads": [
+        "person_creation"
+      ],
+      "uses": [
+        "create_person",
+        "company_choices",
+        "navigate"
+      ]
+    },
+    "person_editor": {
+      "reads": [
+        "notifications"
+      ],
+      "uses": [
+        "get_person",
+        "update_person",
+        "person_timeline",
+        "company_choices",
+        "observe_route",
+        "navigate",
+        "delete_person",
+        "publish_notifications",
+        "notice_timer"
+      ]
+    },
+    "notifier": {
+      "uses": [
+        "publish_notifications",
+        "restore_company",
+        "restore_person",
+        "navigate",
+        "notice_timer",
+        "restore_opportunity"
+      ],
+      "reads": [
+        "notifications"
+      ]
+    },
+    "opportunities": {
+      "reads": [
+        "opportunity_creation",
+        "opportunity_view"
+      ],
+      "uses": [
+        "list_opportunities",
+        "company_labels",
+        "person_labels",
+        "member_labels",
+        "observe_route",
+        "navigate",
+        "choose_opportunity_view",
+        "open_opportunity_creator"
+      ]
+    },
+    "pipeline": {
+      "reads": [
+        "opportunity_creation",
+        "opportunity_view",
+        "notifications"
+      ],
+      "uses": [
+        "opportunity_board",
+        "move_opportunity",
+        "company_labels",
+        "member_labels",
+        "observe_route",
+        "navigate",
+        "choose_opportunity_view",
+        "open_opportunity_creator",
+        "publish_notifications",
+        "notice_timer"
+      ]
+    },
+    "opportunity_creator": {
+      "reads": [
+        "opportunity_creation"
+      ],
+      "uses": [
+        "create_opportunity",
+        "company_choices",
+        "person_choices",
+        "member_choices",
+        "navigate"
+      ]
+    },
+    "opportunity_editor": {
+      "reads": [
+        "notifications"
+      ],
+      "uses": [
+        "get_opportunity",
+        "update_opportunity",
+        "delete_opportunity",
+        "opportunity_timeline",
+        "company_choices",
+        "person_choices",
+        "member_choices",
+        "observe_route",
+        "navigate",
+        "publish_notifications",
+        "notice_timer"
+      ]
+    }
+  },
+  "records": {
+    "CompanyQuery": {
+      "sort": "text",
+      "search": "text",
+      "icp": "bool",
+      "offset": "number"
+    },
+    "Company": {
+      "domain": "text",
+      "name": "text",
+      "employees": "number",
+      "city": "text",
+      "icp": "bool",
+      "id": "text",
+      "version": "number",
+      "owner": {
+        "option": "text"
+      }
+    },
+    "CompanyId": {
+      "id": "text"
+    },
+    "CompanyPage": {
+      "items": {
+        "list": {
+          "record": "Company"
+        }
+      },
+      "total": "number",
+      "next": {
+        "option": "number"
+      }
+    },
+    "TimelineNote": {
+      "body": "text",
+      "title": "text",
+      "id": "text"
+    },
+    "TimelineTask": {
+      "title": "text",
+      "id": "text"
+    },
+    "Activity": {
+      "event": {
+        "record": "TimelineEvent"
+      },
+      "at": "text",
+      "id": "text"
+    },
+    "Timeline": {
+      "partial": "bool",
+      "events": {
+        "list": {
+          "record": "Activity"
+        }
+      }
+    },
+    "RouteInput": {},
+    "RouteLocation": {
+      "route": {
+        "option": {
+          "record": "AppRoute"
+        }
+      }
+    },
+    "NewCompany": {
+      "employees": "number",
+      "name": "text",
+      "icp": "bool",
+      "city": "text",
+      "domain": "text"
+    },
+    "Timer": {
+      "milliseconds": "number",
+      "token": "text"
+    },
+    "Elapsed": {},
+    "PersonInput": {
+      "company_id": {
+        "option": "text"
+      },
+      "city": {
+        "option": "text"
+      },
+      "phone": {
+        "option": "text"
+      },
+      "linkedin_url": {
+        "option": "text"
+      },
+      "email": {
+        "option": "text"
+      },
+      "last_name": "text",
+      "first_name": "text",
+      "job_title": {
+        "option": "text"
+      }
+    },
+    "Person": {
+      "company_id": {
+        "option": "text"
+      },
+      "city": {
+        "option": "text"
+      },
+      "phone": {
+        "option": "text"
+      },
+      "linkedin_url": {
+        "option": "text"
+      },
+      "email": {
+        "option": "text"
+      },
+      "last_name": "text",
+      "first_name": "text",
+      "job_title": {
+        "option": "text"
+      },
+      "id": "text",
+      "created_at": "text",
+      "version": "number"
+    },
+    "PersonId": {
+      "id": "text"
+    },
+    "PersonQuery": {
+      "offset": "number",
+      "sort": "text",
+      "search": "text",
+      "city": "text",
+      "company_id": {
+        "option": "text"
+      }
+    },
+    "PersonPage": {
+      "total": "number",
+      "next": {
+        "option": "number"
+      },
+      "items": {
+        "list": {
+          "record": "Person"
+        }
+      }
+    },
+    "ReferenceChoice": {
+      "id": "text",
+      "name": "text"
+    },
+    "ReferenceChoices": {
+      "items": {
+        "list": {
+          "record": "ReferenceChoice"
+        }
+      },
+      "more": "bool"
+    },
+    "ReferenceSearch": {
+      "search": "text",
+      "selected": {
+        "option": "text"
+      }
+    },
+    "ReferenceIds": {
+      "ids": {
+        "list": "text"
+      }
+    },
+    "PersonCreateRequest": {
+      "company_id": {
+        "option": "text"
+      },
+      "sequence": "number"
+    },
+    "Notification": {
+      "undo": {
+        "option": {
+          "record": "AppRoute"
+        }
+      },
+      "message": "text",
+      "sequence": "number"
+    },
+    "NotificationQueue": {
+      "items": {
+        "list": {
+          "record": "Notification"
+        }
+      },
+      "sequence": "number"
+    },
+    "OpportunityQuery": {
+      "offset": "number",
+      "stage": {
+        "option": {
+          "record": "Stage"
+        }
+      },
+      "filter": {
+        "record": "OpportunityFilter"
+      },
+      "sort": "text"
+    },
+    "OpportunityInput": {
+      "name": "text",
+      "company_id": {
+        "option": "text"
+      },
+      "stage": {
+        "record": "Stage"
+      },
+      "amount": {
+        "option": "text"
+      },
+      "point_of_contact_id": {
+        "option": "text"
+      },
+      "owner_id": {
+        "option": "text"
+      },
+      "close_date": {
+        "option": "text"
+      }
+    },
+    "OpportunityPage": {
+      "items": {
+        "list": {
+          "record": "Opportunity"
+        }
+      },
+      "total": "number",
+      "next": {
+        "option": "number"
+      }
+    },
+    "OpportunityCreateRequest": {
+      "sequence": "number",
+      "initial": {
+        "record": "OpportunityInput"
+      }
+    },
+    "OpportunityMove": {
+      "id": "text",
+      "expected": {
+        "record": "Stage"
+      },
+      "to": {
+        "record": "Stage"
+      },
+      "before": {
+        "option": "text"
+      },
+      "order_revision": "number"
+    },
+    "BoardQuery": {
+      "limits": {
+        "record": "StageLimits"
+      },
+      "filter": {
+        "record": "OpportunityFilter"
+      }
+    },
+    "OpportunityBoard": {
+      "columns": {
+        "list": {
+          "record": "StageColumn"
+        }
+      },
+      "revision": "number"
+    },
+    "OpportunityFilter": {
+      "company_id": {
+        "option": "text"
+      },
+      "date_max": {
+        "option": "text"
+      },
+      "date_min": {
+        "option": "text"
+      },
+      "point_of_contact_id": {
+        "option": "text"
+      },
+      "owner_id": {
+        "option": "text"
+      },
+      "amount_max": {
+        "option": "text"
+      },
+      "search": "text",
+      "amount_min": {
+        "option": "text"
+      }
+    },
+    "OpportunityId": {
+      "id": "text"
+    },
+    "StageColumn": {
+      "items": {
+        "list": {
+          "record": "Opportunity"
+        }
+      },
+      "total": "number",
+      "stage": {
+        "record": "Stage"
+      },
+      "more": "bool",
+      "amount": "text"
+    },
+    "Opportunity": {
+      "name": "text",
+      "id": "text",
+      "company_id": {
+        "option": "text"
+      },
+      "stage": {
+        "record": "Stage"
+      },
+      "created_at": "text",
+      "amount": {
+        "option": "text"
+      },
+      "point_of_contact_id": {
+        "option": "text"
+      },
+      "owner_id": {
+        "option": "text"
+      },
+      "close_date": {
+        "option": "text"
+      },
+      "version": "number"
+    },
+    "StageLimits": {
+      "new": "number",
+      "meeting": "number",
+      "customer": "number",
+      "lost": "number",
+      "screening": "number",
+      "proposal": "number"
+    },
+    "PlacementReceipt": {
+      "revision": "number",
+      "row": {
+        "record": "Opportunity"
+      }
+    }
+  },
+  "providers": {
+    "update_company": {
+      "path": "/demo-api/update_company",
+      "transport": "json"
+    },
+    "get_company": {
+      "path": "/demo-api/get_company",
+      "transport": "json"
+    },
+    "list_companies": {
+      "path": "/demo-api/list_companies",
+      "transport": "json"
+    },
+    "company_timeline": {
+      "transport": "json",
+      "path": "/demo-api/company_timeline"
+    },
+    "observe_route": {
+      "adapter": "history_watch",
+      "configuration": {
+        "routes": {
+          "Company": {
+            "path": "/companies/:id"
+          },
+          "Companies": {
+            "path": "/companies"
+          },
+          "People": {
+            "path": "/people"
+          },
+          "Person": {
+            "path": "/people/:id"
+          },
+          "Opportunities": {
+            "path": "/opportunities"
+          },
+          "Opportunity": {
+            "path": "/opportunities/:id"
+          }
+        }
+      },
+      "transport": "host"
+    },
+    "navigate": {
+      "adapter": "history_push",
+      "configuration": {
+        "routes": {
+          "Company": {
+            "path": "/companies/:id"
+          },
+          "Companies": {
+            "path": "/companies"
+          },
+          "People": {
+            "path": "/people"
+          },
+          "Person": {
+            "path": "/people/:id"
+          },
+          "Opportunities": {
+            "path": "/opportunities"
+          },
+          "Opportunity": {
+            "path": "/opportunities/:id"
+          }
+        }
+      },
+      "transport": "host"
+    },
+    "create_company": {
+      "transport": "json",
+      "path": "/demo-api/create_company"
+    },
+    "delete_company": {
+      "transport": "json",
+      "path": "/demo-api/delete_company"
+    },
+    "restore_company": {
+      "transport": "json",
+      "path": "/demo-api/restore_company"
+    },
+    "notice_timer": {
+      "transport": "host",
+      "adapter": "timer_once"
+    },
+    "company_choices": {
+      "path": "/demo-api/company_choices",
+      "transport": "json"
+    },
+    "company_labels": {
+      "path": "/demo-api/company_labels",
+      "transport": "json"
+    },
+    "list_people": {
+      "path": "/demo-api/list_people",
+      "transport": "json"
+    },
+    "get_person": {
+      "path": "/demo-api/get_person",
+      "transport": "json"
+    },
+    "person_timeline": {
+      "path": "/demo-api/person_timeline",
+      "transport": "json"
+    },
+    "create_person": {
+      "path": "/demo-api/create_person",
+      "transport": "json"
+    },
+    "update_person": {
+      "path": "/demo-api/update_person",
+      "transport": "json"
+    },
+    "delete_person": {
+      "transport": "json",
+      "path": "/demo-api/delete_person"
+    },
+    "restore_person": {
+      "transport": "json",
+      "path": "/demo-api/restore_person"
+    },
+    "list_opportunities": {
+      "path": "/demo-api/list_opportunities",
+      "transport": "json"
+    },
+    "opportunity_board": {
+      "path": "/demo-api/opportunity_board",
+      "transport": "json"
+    },
+    "get_opportunity": {
+      "path": "/demo-api/get_opportunity",
+      "transport": "json"
+    },
+    "opportunity_timeline": {
+      "path": "/demo-api/opportunity_timeline",
+      "transport": "json"
+    },
+    "person_choices": {
+      "path": "/demo-api/person_choices",
+      "transport": "json"
+    },
+    "person_labels": {
+      "path": "/demo-api/person_labels",
+      "transport": "json"
+    },
+    "member_choices": {
+      "path": "/demo-api/member_choices",
+      "transport": "json"
+    },
+    "member_labels": {
+      "path": "/demo-api/member_labels",
+      "transport": "json"
+    },
+    "create_opportunity": {
+      "path": "/demo-api/create_opportunity",
+      "transport": "json"
+    },
+    "update_opportunity": {
+      "path": "/demo-api/update_opportunity",
+      "transport": "json"
+    },
+    "move_opportunity": {
+      "path": "/demo-api/move_opportunity",
+      "transport": "json"
+    },
+    "delete_opportunity": {
+      "path": "/demo-api/delete_opportunity",
+      "transport": "json"
+    },
+    "restore_opportunity": {
+      "path": "/demo-api/restore_opportunity",
+      "transport": "json"
+    }
+  },
+  "unions": {
+    "TimelineEvent": {
+      "Task": {
+        "record": "TimelineTask"
+      },
+      "Note": {
+        "record": "TimelineNote"
+      },
+      "Created": null
+    },
+    "AppRoute": {
+      "Company": {
+        "record": "CompanyId"
+      },
+      "Companies": null,
+      "People": null,
+      "Person": {
+        "record": "PersonId"
+      },
+      "Opportunities": null,
+      "Opportunity": {
+        "record": "OpportunityId"
+      }
+    },
+    "CompanyChangeResult": {
+      "Conflict": null,
+      "Missing": null,
+      "Applied": {
+        "record": "CompanyId"
+      },
+      "Forbidden": null
+    },
+    "PersonChangeResult": {
+      "Conflict": null,
+      "Applied": {
+        "record": "PersonId"
+      },
+      "Forbidden": null,
+      "Missing": null
+    },
+    "Stage": {
+      "New": null,
+      "Proposal": null,
+      "Meeting": null,
+      "Customer": null,
+      "Screening": null,
+      "Lost": null
+    },
+    "OpportunityMoveResult": {
+      "Missing": null,
+      "Forbidden": null,
+      "Applied": {
+        "record": "PlacementReceipt"
+      },
+      "Conflict": null
+    },
+    "OpportunityChangeResult": {
+      "Missing": null,
+      "Forbidden": null,
+      "Applied": {
+        "record": "OpportunityId"
+      },
+      "Conflict": null
+    }
+  }
+}

@@ -1,0 +1,42 @@
+app "Keyboard interaction policies" {
+  layout workspace;
+  style {
+    .workspace { max-width: 640px; margin: 48px auto; padding: 24px; font-family: system-ui; color: #24344b; }
+    .stepper { padding: 24px; border: 2px solid #c5d0e0; border-radius: 12px; background: #f5f7fb; }
+    .stepper:focus-within { border-color: #2864dc; }
+    button { padding: 10px 18px; margin: 8px; background: white; border: 1px solid #b8c5d6; border-radius: 6px; }
+    .value { font-size: 36px; font-weight: 600; }
+  }
+  component Stepper {
+    prop value:number;
+    event changed:text;
+    event focused:bool;
+    view {
+      <section class="stepper" tabindex="0"
+        on:keydown={changed(event.key)}
+        event:keydown={prevent:event.key=="ArrowDown" || event.key=="ArrowUp",stop:false}
+        on:focuswithin={focused(event.within)}>
+        <h2>Keyboard counter</h2>
+        <p>Focus this panel or either button. Arrow Up increases; Arrow Down decreases.</p>
+        <p class="value">{value}</p>
+        <button on:click={changed("ArrowDown")}>Decrease</button>
+        <button on:click={changed("ArrowUp")}>Increase</button>
+      </section>
+    }
+  }
+  actor main {
+    state count:number=0;
+    state focused:bool=false;
+    action move(key:text) {
+      if(key=="ArrowUp") { set count=count+1; }
+      if(key=="ArrowDown") { set count=count - 1; }
+    }
+    action focus_changed(within:bool) { set focused=within; }
+    view {
+      <h1>Typed interaction policies</h1>
+      <Stepper value={count} on:changed={move(event)} on:focused={focus_changed(event)}></Stepper>
+      <p role="status">{if focused then "Focus is within the counter" else "Focus is outside the counter"}</p>
+      <button>Outside the counter</button>
+    }
+  }
+}

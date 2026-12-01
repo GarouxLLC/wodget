@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "nodes": [
+    {
+      "id": "customer_notes",
+      "kind": "source",
+      "label": "CRM customer notes",
+      "endpoint": {
+        "kind": "capability_result",
+        "capability": "read_customer",
+        "field_path": [
+          "notes"
+        ]
+      }
+    },
+    {
+      "id": "external_prompt",
+      "kind": "sink",
+      "endpoint": {
+        "kind": "capability_argument",
+        "capability": "summarize",
+        "field_path": [
+          "text"
+        ]
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "no_customer_notes_to_ai",
+      "from": "customer_notes",
+      "to": "external_prompt",
+      "label": "forbid"
+    }
+  ]
+}

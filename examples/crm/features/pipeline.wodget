@@ -1,0 +1,99 @@
+module {
+  import {
+    companyRow
+  } from "./companies.wodget";
+  import {
+    opportunityRow
+  } from "./opportunities.wodget";
+  import {
+    Count,
+    Id,
+    Money,
+    SmallText,
+    Stage
+  } from "../model/primitives.wodget";
+  export record BoardKey {
+    id: text;
+  }
+  export record BoardStageEdit {
+    stage: Stage;
+  }
+  export record BoardMove {
+    id: Id;
+    changes: patch<BoardStageEdit>;
+  }
+  export record BoardQuery {
+    stage: text;
+    name: option<SmallText>;
+    cursor: option<text>;
+    page_size: number;
+    sort: text;
+  }
+  export record BoardPage {
+    items: list<opportunityRow>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+  export record BoardPending {
+    card: opportunityRow;
+    to: Stage;
+    status: text;
+  }
+  export querydef BoardPages(input: BoardQuery) -> BoardPage {
+    requires fetch: query(BoardQuery) -> BoardPage;
+    request fetch(input);
+  }
+  export querydef BoardLabels(input: BoardKey) -> companyRow {
+    requires fetch: query(BoardKey) -> companyRow;
+    request fetch(input);
+  }
+  export fn empty_page() -> BoardPage = BoardPage {
+    items: [],
+    next_cursor: null,
+    has_more: false
+  };
+  export fn placed(card: opportunityRow, to: Stage) -> opportunityRow = opportunityRow {
+    id: card.id,
+    name: card.name,
+    stage: to,
+    company_id: card.company_id,
+    amount: card.amount,
+    close_date: card.close_date,
+    point_of_contact_id: card.point_of_contact_id,
+    owner_id: card.owner_id,
+    created_by: card.created_by,
+    created_at: card.created_at
+  };
+  export fn status(log: list<BoardPending>, id: Id) -> text = value_or(find(map(log, item => BoardReceiptStatus {
+    id: item.card.id,
+    status: item.status
+  }), item => text(item.id) == text(id)), BoardReceiptStatus {
+    id: id,
+    status: ""
+  }).status;
+  export record BoardReceiptStatus {
+    id: Id;
+    status: text;
+  }
+  export fn mark(log: list<BoardPending>, id: Id, value: text) -> list<BoardPending> = map(log, item => if text(item.card.id) == text(id) then BoardPending {
+    card: item.card,
+    to: item.to,
+    status: value
+  } else item);
+  export fn sorted(rows: list<opportunityRow>) -> list<opportunityRow> = sort_by(sort_by(rows, row => text(row.id)), row => row.name);
+  export record SummaryQuery {
+    owner_id: option<Id>;
+    cursor: option<text>;
+    page_size: number;
+  }
+  export record StageTotal {
+    stage: Stage;
+    count: Count;
+    amount: option<Money>;
+  }
+  export record SummaryPage {
+    items: list<StageTotal>;
+    next_cursor: option<text>;
+    has_more: bool;
+  }
+}

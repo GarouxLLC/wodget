@@ -1,0 +1,17 @@
+{
+  "schema_version": 3,
+  "data": {
+    "notebook": {"fields":{"note":"text"}},
+    "board": {"fields":{"message":"text","count":"number"}}
+  },
+  "capabilities": {
+    "save_note": {"store":"notebook","field":"note"},
+    "post_message": {"store":"board","field":"message"},
+    "count_visit": {"store":"board","field":"count"}
+  },
+  "actors": {
+    "notebook_editor": {"reads":["notebook","board"],"uses":["save_note","post_message"]},
+    "publisher": {"reads":["board"],"uses":["post_message","count_visit"]},
+    "reader": {"reads":["board"],"uses":[]}
+  }
+}

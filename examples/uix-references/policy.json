@@ -1,0 +1,21 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "actors": { "main": { "reads": [], "uses": ["focus_input"] } },
+  "scalars": {
+    "FocusStatus": { "kind": "enum", "values": ["focused", "not_mounted", "not_focusable", "blocked_by_modal"] },
+    "ErrorCode": { "kind": "enum", "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"] },
+    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+    "Message": { "kind": "text", "max_utf8_bytes": 512 }
+  },
+  "records": {
+    "Problem": { "code": { "record": "ErrorCode" }, "retry": { "record": "Retry" }, "message": { "record": "Message" } },
+    "FocusInput": { "target": { "elementref": "focusable" }, "prevent_scroll": "bool" }
+  },
+  "unions": { "FocusReply": { "Ok": { "record": "FocusStatus" }, "Error": { "record": "Problem" } } },
+  "operations": {
+    "focus_input": { "kind": "mutation", "input": { "record": "FocusInput" }, "output": { "record": "FocusReply" }, "binding": "focus" }
+  },
+  "providers": { "focus": { "transport": "host", "adapter": "focus", "path": "" } }
+}
