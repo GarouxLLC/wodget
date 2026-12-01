@@ -1,5 +1,105 @@
 app "Benefits intake" {
   layout workspace;
+  style {
+    .intake,
+    .lobby {
+      max-width: 540px;
+      margin: 20px auto;
+      padding: 22px 24px;
+      font-family: system-ui, sans-serif;
+      color: #262b26;
+      background: #ffffff;
+      border: 1px solid #dde3dc;
+      border-top: 3px solid #5a2fd0;
+      border-radius: 12px;
+      box-shadow: 0 1px 3px #262b2614;
+    }
+    .lobby {
+      border-top-color: #12786a;
+    }
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .title {
+      margin: 0;
+      font-size: 19px;
+      font-weight: 600;
+    }
+    .badge {
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #f5eedd;
+      color: #7a5a17;
+    }
+    .badge-public {
+      background: #dff2ee;
+      color: #0f5f54;
+    }
+    .group {
+      padding-top: 14px;
+      margin-top: 14px;
+      border-top: 1px solid #edf0ed;
+    }
+    .label {
+      display: block;
+      font-size: 13.5px;
+      font-weight: 600;
+      margin-bottom: 4px;
+    }
+    .hint {
+      margin: 0 0 8px;
+      font-size: 12.5px;
+      color: #5e6b57;
+    }
+    .input {
+      display: block;
+      width: 100%;
+      box-sizing: border-box;
+      padding: 9px 12px;
+      margin-bottom: 10px;
+      border: 1px solid #c8d1c6;
+      border-radius: 8px;
+      background: #fafbfa;
+      font-size: 14px;
+    }
+    .btn {
+      padding: 9px 15px;
+      border: 0;
+      border-radius: 7px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: #ffffff;
+      background: #262b26;
+      cursor: pointer;
+    }
+    .btn:hover {
+      background: #333a32;
+    }
+    .btn-lobby {
+      background: #0f5f54;
+    }
+    .btn-lobby:hover {
+      background: #12786a;
+    }
+    .screen {
+      padding: 14px 16px;
+      border-radius: 8px;
+      background: #f4f6f4;
+      border: 1px solid #dde3dc;
+      border-left: 4px solid #12786a;
+    }
+    .status-text {
+      margin: 0;
+      font-size: 15.5px;
+      font-weight: 500;
+    }
+  }
   data records {
     ssn: text = "";
   }
@@ -21,13 +121,22 @@ app "Benefits intake" {
     }
     view {
       <section class="intake">
-        <h2>Intake</h2>
-        <label for="ssn">Applicant SSN</label>
-        <input id="ssn" input="ssn" bind:value={ssn}>
-        <button on:click={file()}>File with the system of record</button>
-        <label for="status">Lobby status</label>
-        <input id="status" bind:value={status}>
-        <button on:click={announce()}>Post to the lobby screen</button>
+        <div class="head">
+          <h2 class="title">Benefits intake</h2>
+          <span class="badge">PII protected</span>
+        </div>
+        <div>
+          <label class="label" for="ssn">Applicant SSN</label>
+          <p class="hint">Allowed to reach the system of record; blocked from the public lobby screen.</p>
+          <input class="input" id="ssn" input="ssn" bind:value={ssn}>
+          <button class="btn" on:click={file()}>File with the system of record</button>
+        </div>
+        <div class="group">
+          <label class="label" for="status">Lobby status</label>
+          <p class="hint">Non-sensitive status message posted to the waiting-room display.</p>
+          <input class="input" id="status" bind:value={status}>
+          <button class="btn btn-lobby" on:click={announce()}>Post to the lobby screen</button>
+        </div>
       </section>
     }
   }
@@ -35,8 +144,13 @@ app "Benefits intake" {
     reads board;
     view {
       <section class="lobby">
-        <h2>Lobby screen</h2>
-        <p>{board.status}</p>
+        <div class="head">
+          <h2 class="title">Lobby screen</h2>
+          <span class="badge badge-public">Public display</span>
+        </div>
+        <div class="screen">
+          <p class="status-text">{board.status}</p>
+        </div>
       </section>
     }
   }
