@@ -1,5 +1,5 @@
 //! Opt-in internal editor geometry bridge. Public editor values remain unchanged.
-pub(crate) fn extend(mut source: String) -> String {
+pub(crate) fn extend(mut source: String, has_editor: bool) -> String {
     for (from, to) in [
         (
             "function anchorValue(actor,kind,reference,target){",
@@ -42,10 +42,6 @@ pub(crate) fn extend(mut source: String) -> String {
             "else{anchorActive.delete(r);anchorHide(r);if(restorePending)anchorReturn(r);s.resolved=null;",
         ),
         (
-            "finally{processing=false;if(!disposed&&processed!==updateEpoch)processed=updateEpoch;queueMicrotask(drain);}",
-            "finally{processing=false;if(!disposed&&processed!==updateEpoch)processed=updateEpoch;anchorFocusWake();anchorSchedule();queueMicrotask(drain);}",
-        ),
-        (
             "const supportedFeatures=[",
             "const supportedFeatures=['UIX-07.editor.anchors',",
         ),
@@ -56,6 +52,19 @@ pub(crate) fn extend(mut source: String) -> String {
         (
             "if(meta.kind!=='reader')fail('REFERENCE_KIND');",
             "if(meta.kind!==(kind==='selection_anchor'?'editor':'reader'))fail('REFERENCE_KIND');",
+        ),
+    ] {
+        assert_eq!(
+            source.matches(from).count(),
+            1,
+            "editor anchor hook changed: {from}"
+        );
+        source = source.replacen(from, to, 1);
+    }
+    let editor_hooks = [
+        (
+            "finally{processing=false;if(!disposed&&processed!==updateEpoch)processed=updateEpoch;queueMicrotask(drain);}",
+            "finally{processing=false;if(!disposed&&processed!==updateEpoch)processed=updateEpoch;anchorFocusWake();anchorSchedule();queueMicrotask(drain);}",
         ),
         (
             "const instance={actor,root,",
@@ -105,13 +114,23 @@ pub(crate) fn extend(mut source: String) -> String {
             "dispose(){disposed=true;active=false;composition=null;events.abort();",
             "dispose(){disposed=true;active=false;composition=null;anchorCached=null;anchorFrozen=null;anchorLast=null;anchorOffsets=new WeakMap();events.abort();",
         ),
-    ] {
+    ];
+    if has_editor {
+        for (from, to) in editor_hooks {
+            assert_eq!(
+                source.matches(from).count(),
+                1,
+                "editor anchor hook changed: {from}"
+            );
+            source = source.replacen(from, to, 1);
+        }
+        source = source.replacen("EDITOR_ANCHOR_DOM", DOM, 1);
+    } else {
         assert_eq!(
-            source.matches(from).count(),
-            1,
-            "editor anchor hook changed: {from}"
+            source.matches("const instance={actor,root,").count(),
+            0,
+            "editor runtime must be absent when UIX-07.editor is not enabled"
         );
-        source = source.replacen(from, to, 1);
     }
     assert_eq!(source.matches("function anchorReturn(r){").count(), 1);
     source
@@ -120,7 +139,6 @@ pub(crate) fn extend(mut source: String) -> String {
             "function anchorReturnBase(r){",
             1,
         )
-        .replacen("EDITOR_ANCHOR_DOM", DOM, 1)
         .replacen("EDITOR_ANCHOR_FOCUS", FOCUS, 1)
 }
 

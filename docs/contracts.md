@@ -24,6 +24,11 @@ whole-compiler proof or noninterference claim.
 - **Pinned third-party runtime:** Emitted web bundles include the pinned SES
   `2.3.0` runtime (`vendor/ses-2.3.0.umd.min.js`) and its upstream license
   notices unchanged.
+- **Feature-gated target emission:** Actor `view` and `inspect` paths evaluate a
+  single shared slot program parameterized by laziness, and optional web runtime
+  subsystems (document value store/services, document reader, document editor,
+  drag engine, canvas/timer host adapters, and `web-uix-1` ARIA tables) emit
+  only when admitted by `Checked`, falling back to fail-closed stubs otherwise.
 
 ## Provider-neutral targets (`pn2`)
 
