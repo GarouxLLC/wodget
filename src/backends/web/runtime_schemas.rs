@@ -76,6 +76,12 @@ impl<'a> Reachable<'a> {
     fn visit_expr(&mut self, e: &Expr) {
         self.visit_type(&e.ty);
         match &e.kind {
+            ExprKind::Let { bindings, body } => {
+                for (_, value) in bindings {
+                    self.visit_expr(value);
+                }
+                self.visit_expr(body);
+            }
             ExprKind::PairTransform {
                 items, other, body, ..
             } => {

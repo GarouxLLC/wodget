@@ -1340,6 +1340,21 @@ fn check_target<'a>(
             .iter()
             .any(|s| s.parameter.is_some() || crate::web::styles::animations::new_rule(s))
         || typed_actors.iter().any(|a| new_elements(&a.view));
+    let base_schema = if anchor_feature {
+        crate::ir::ANCHOR_SCHEMA_VERSION
+    } else if motion_feature || refusal_feature {
+        crate::ir::UI_EXTENSION_SCHEMA_VERSION
+    } else if interaction_feature {
+        crate::ir::INTERACTION_SCHEMA_VERSION
+    } else if resolution_work.collection_feature {
+        crate::ir::COLLECTION_SCHEMA_VERSION
+    } else if folds.0 {
+        crate::ir::FOLD_SCHEMA_VERSION
+    } else if has_default_match {
+        crate::ir::MATCH_SCHEMA_VERSION
+    } else {
+        crate::ir::SCHEMA_VERSION
+    };
     let mut ir = crate::ir::Program {
         provider_bindings: BTreeMap::new(),
         runtime_limits: crate::limits::CompilerLimits::current().runtime_overrides(),
@@ -1349,21 +1364,8 @@ fn check_target<'a>(
         // Defaults select their aware-consumer schema; other programs keep
         // the FLOW4 versions. Provider-neutral resolutions select the paired
         // version below. Host declarations alone select no version.
-        schema_version: if anchor_feature {
-            crate::ir::ANCHOR_SCHEMA_VERSION
-        } else if motion_feature || refusal_feature {
-            crate::ir::UI_EXTENSION_SCHEMA_VERSION
-        } else if interaction_feature {
-            crate::ir::INTERACTION_SCHEMA_VERSION
-        } else if resolution_work.collection_feature {
-            crate::ir::COLLECTION_SCHEMA_VERSION
-        } else if folds.0 {
-            crate::ir::FOLD_SCHEMA_VERSION
-        } else if has_default_match {
-            crate::ir::MATCH_SCHEMA_VERSION
-        } else {
-            crate::ir::SCHEMA_VERSION
-        },
+        schema_version: base_schema,
+        base_schema_version: base_schema,
         components,
         actors: typed_actors,
     };
@@ -1409,6 +1411,7 @@ fn check_target<'a>(
         } else {
             crate::ir::PN_SCHEMA_VERSION
         };
+        ir.base_schema_version = ir.schema_version;
         ir.provider_bindings = approved.resolutions.clone();
     }
     if !ir.runtime_limits.is_empty() {
@@ -1416,6 +1419,13 @@ fn check_target<'a>(
             crate::ir::LIMITS_SCHEMA_VERSION
         } else {
             crate::ir::PN_LIMITS_SCHEMA_VERSION
+        };
+    }
+    if ir_uses_let(&ir) {
+        ir.schema_version = if ir.provider_bindings.is_empty() {
+            crate::ir::LET_SCHEMA_VERSION
+        } else {
+            crate::ir::PN_LET_SCHEMA_VERSION
         };
     }
     (target.links)(program, configuration)?;
@@ -1683,3 +1693,150 @@ fn schema_authority(
 }
 
 pub(crate) use crate::language::views::nodes;
+
+fn expr_uses_let(e: &crate::ir::Expr) -> bool {
+    use crate::ir::ExprKind;
+    match &e.kind {
+        ExprKind::Let { .. } => true,
+        ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_uses_let(items)
+                || other.as_deref().is_some_and(expr_uses_let)
+                || expr_uses_let(body)
+        }
+        ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => expr_uses_let(items) || expr_uses_let(initial) || expr_uses_let(body),
+        ExprKind::Reference { owner, key, .. } => {
+            owner.as_deref().is_some_and(expr_uses_let) || key.as_deref().is_some_and(expr_uses_let)
+        }
+        ExprKind::Transform { items, body, .. } | ExprKind::Binary(_, items, body) => {
+            expr_uses_let(items) || expr_uses_let(body)
+        }
+        ExprKind::Match { value, arms } => {
+            expr_uses_let(value) || arms.iter().any(|arm| expr_uses_let(&arm.body))
+        }
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => expr_uses_let(a),
+        ExprKind::If(a, b, c) => expr_uses_let(a) || expr_uses_let(b) || expr_uses_let(c),
+        ExprKind::Record(fields) => fields.iter().any(|(_, v)| expr_uses_let(v)),
+        ExprKind::List(items) | ExprKind::Call(_, items) => items.iter().any(expr_uses_let),
+        ExprKind::Literal(_) | ExprKind::Source(_) | ExprKind::Derived { .. } => false,
+    }
+}
+
+fn statements_use_let(stmts: &[crate::ir::Statement]) -> bool {
+    use crate::ir::Statement as S;
+    stmts.iter().any(|s| match s {
+        S::Emit {
+            argument,
+            arguments,
+            ..
+        } => expr_uses_let(argument) || arguments.iter().any(expr_uses_let),
+        S::For { items, body, .. } => expr_uses_let(items) || statements_use_let(body),
+        S::ResourceCommand { key, .. } => key.as_ref().is_some_and(expr_uses_let),
+        S::Invalidate { predicate, .. } => expr_uses_let(predicate),
+        S::InvokeUpdate { current, value, .. } | S::Update { current, value, .. } => {
+            expr_uses_let(current) || expr_uses_let(value)
+        }
+        S::Set { value, .. } => expr_uses_let(value),
+        S::Invoke { argument, .. } | S::Await { argument, .. } => expr_uses_let(argument),
+        S::Match { value, arms, .. } => {
+            expr_uses_let(value) || arms.iter().any(|arm| statements_use_let(&arm.body))
+        }
+        S::If {
+            condition, yes, no, ..
+        } => expr_uses_let(condition) || statements_use_let(yes) || statements_use_let(no),
+        S::Refresh(_, _) | S::Cancel(_, _) | S::CancelAction(_, _) => false,
+    })
+}
+
+fn event_uses_let(event: &crate::ir::Event) -> bool {
+    event
+        .activation
+        .as_ref()
+        .is_some_and(|a| expr_uses_let(&a.argument))
+        || event
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.iter().any(expr_uses_let))
+        || event.arguments.iter().any(expr_uses_let)
+}
+
+fn nodes_use_let(nodes: &[crate::ir::Node]) -> bool {
+    use crate::ir::Node;
+    nodes.iter().any(|n| match n {
+        Node::Fragment { children, .. } => nodes_use_let(children),
+        Node::Host {
+            argument,
+            event,
+            reference,
+            ..
+        } => {
+            expr_uses_let(argument)
+                || event_uses_let(event)
+                || reference.as_ref().is_some_and(expr_uses_let)
+        }
+        Node::Slot {
+            arguments,
+            fallback,
+            ..
+        } => arguments.values().any(expr_uses_let) || nodes_use_let(fallback),
+        Node::Scope {
+            props,
+            reference_aliases,
+            children,
+            ..
+        } => {
+            props.values().any(expr_uses_let)
+                || reference_aliases
+                    .iter()
+                    .any(|a| expr_uses_let(&a.consumer) || expr_uses_let(&a.exported))
+                || nodes_use_let(children)
+        }
+        Node::If {
+            condition, yes, no, ..
+        } => expr_uses_let(condition) || nodes_use_let(yes) || nodes_use_let(no),
+        Node::Each {
+            items,
+            key,
+            children,
+            ..
+        } => expr_uses_let(items) || expr_uses_let(key) || nodes_use_let(children),
+        Node::Text { value } => expr_uses_let(value),
+        Node::Element {
+            binding,
+            events,
+            dynamic,
+            children,
+            ..
+        } => {
+            binding.as_ref().is_some_and(|b| expr_uses_let(&b.value))
+                || events.values().any(event_uses_let)
+                || dynamic.values().any(expr_uses_let)
+                || nodes_use_let(children)
+        }
+    })
+}
+
+fn ir_uses_let(ir: &crate::ir::Program) -> bool {
+    ir.components
+        .iter()
+        .any(|c| c.actions.iter().any(|a| statements_use_let(&a.body)) || nodes_use_let(&c.view))
+        || ir.actors.iter().any(|a| {
+            a.derived.iter().any(|d| expr_uses_let(&d.value))
+                || a.interactions
+                    .iter()
+                    .any(|i| expr_uses_let(&i.accept) || i.arguments.iter().any(expr_uses_let))
+                || a.resources.iter().any(|r| {
+                    expr_uses_let(&r.argument)
+                        || r.when.as_ref().is_some_and(expr_uses_let)
+                        || r.watch.as_ref().is_some_and(expr_uses_let)
+                })
+                || a.actions.iter().any(|act| statements_use_let(&act.body))
+                || nodes_use_let(&a.view)
+        })
+}

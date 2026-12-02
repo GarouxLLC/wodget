@@ -18,7 +18,7 @@ fn compiled() -> wodget::artifacts::Artifacts {
 fn p7_full_app_checks_and_uses_only_catalog_operations() {
     let out = compiled();
     let ir: Value = serde_json::from_str(&out.files["ir.json"]).unwrap();
-    assert_eq!(ir["schema_version"], 38);
+    assert_eq!(ir["schema_version"], 54);
     let policy: Value =
         serde_json::from_str(include_str!("../examples/crm-app/policy.json")).unwrap();
     assert!(!policy["operations"].as_object().unwrap().is_empty());
