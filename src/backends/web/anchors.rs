@@ -1,5 +1,5 @@
 //! Feature-gated local relationship runtime. Geometry never crosses into IFC.
-pub(crate) fn extend(mut source: String, reader: bool, editor: bool) -> String {
+pub(crate) fn extend(mut source: String, reader: bool, editor: bool, has_editor: bool) -> String {
     let edits = [
         (
             "const apiFor=a=>harden({",
@@ -97,7 +97,7 @@ pub(crate) fn extend(mut source: String, reader: bool, editor: bool) -> String {
     assert_eq!(source.matches(at).count(), 1);
     let source = source.replacen(at, &format!("{SOURCE}\n{READER}\n{at}"), 1);
     if editor {
-        super::editor_anchors::extend(source)
+        super::editor_anchors::extend(source, has_editor)
     } else {
         source
     }

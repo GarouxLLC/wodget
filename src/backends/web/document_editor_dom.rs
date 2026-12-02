@@ -1,12 +1,17 @@
 //! Owned browser editing surface. Model transactions and session acknowledgements
 //! stay outside this module; no Markdown parser runs in native input handlers.
+pub(crate) const OFFSETS: &str = r#"
+const documentScalarOffset=(text,offset)=>{if(!Number.isInteger(offset)||offset<0||offset>text.length||offset>0&&offset<text.length&&/[\uD800-\uDBFF]/.test(text[offset-1])&&/[\uDC00-\uDFFF]/.test(text[offset]))throw Error('selection');return Array.from(text.slice(0,offset)).length;};
+const documentDomOffset=(text,offset)=>{const scalars=Array.from(text);if(!Number.isInteger(offset)||offset<0||offset>scalars.length)throw Error('selection');return scalars.slice(0,offset).join('').length;};
+"#;
+
 pub(crate) const SOURCE: &str = r#"
 function createDocumentEditorDom(root,options){
  const events=new AbortController(),elements=new Map(),positions=new WeakMap(),emptyPositions=new WeakMap(),textNodes=new Map();
  let disposed=false,active=false,editable=false,composition=null,revision=0,wire=null,nodes=null,style=null,resolution=null,images=[];
  const surface=root;surface.setAttribute('role','textbox');surface.setAttribute('aria-multiline','true');if(!surface.hasAttribute('aria-label'))surface.setAttribute('aria-label','Document editor');surface.contentEditable='false';surface.spellcheck=true;
- const scalarOffset=(text,offset)=>{if(!Number.isInteger(offset)||offset<0||offset>text.length||offset>0&&offset<text.length&&/[\uD800-\uDBFF]/.test(text[offset-1])&&/[\uDC00-\uDFFF]/.test(text[offset]))throw Error('selection');return Array.from(text.slice(0,offset)).length;};
- const domOffset=(text,offset)=>{const scalars=Array.from(text);if(!Number.isInteger(offset)||offset<0||offset>scalars.length)throw Error('selection');return scalars.slice(0,offset).join('').length;};
+ const scalarOffset=documentScalarOffset;
+ const domOffset=documentDomOffset;
  function edge(node,last){
   if(emptyPositions.has(node))return {id:emptyPositions.get(node),offset:0};
   if(positions.has(node)){const id=positions.get(node);return {id,offset:node.nodeType===Node.TEXT_NODE?(last?Array.from(node.data).length:0):(last?1:0)};}

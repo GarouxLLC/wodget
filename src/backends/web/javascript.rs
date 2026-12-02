@@ -727,36 +727,82 @@ fn statements(body: &[crate::ir::Statement]) -> String {
         })
         .collect()
 }
-fn slot_values(values: &[super::lowering::Slot]) -> String {
-    slot_program(values, false, "")
-}
-fn slot_program(values: &[super::lowering::Slot], lazy: bool, prefix: &str) -> String {
+fn slot_program(values: &[super::lowering::Slot], prefix: &str) -> String {
     use super::lowering::Slot;
     format!(
         "[{}]",
         values
             .iter()
-            .enumerate().map(|(index,s)| {let binding=format!("{prefix}{index}");let code=match s {
-                Slot::Scope(id,b) => format!("((path)=>[path,((locals)=>{})({{...locals,$path:path,[{}]:path}})])(api.scope({},locals.$path+{}))",slot_program(&b.values,lazy,&format!("{binding}/s/")),js(&format!("$scope{}",id.0)),id.0,js(&format!("/c{}",id.0))),
-                Slot::Value(e) => expr(e),
-                Slot::If(c, y, n) => format!(
-                    "({}? [true,{}]:[false,{}])",
-                    expr(c),
-                    slot_program(&y.values,lazy,&format!("{binding}/y/")),
-                    slot_program(&n.values,lazy,&format!("{binding}/n/"))
-                ),
-                Slot::Each(items, name, key, body) => format!(
-                    "{}.map(item=>((locals)=>{{const key={};return [key,((locals)=>{})({{...locals,$path:locals.$path+{}+JSON.stringify(key)}})];}})({{...locals,[{}]:item}}))",
-                    expr(items),
-                    expr(key),
-                    slot_program(&body.values,lazy,&format!("{binding}/e/")),
-                    js(&format!("/e{index}:")),
-                    js(name)
-                ),
-            };let code=format!("api.viewBinding({},()=>({code}))",js(&binding));if lazy{format!("()=>({code})")}else{code}})
+            .enumerate()
+            .map(|(index, s)| {
+                let binding = format!("{prefix}{index}");
+                let code = match s {
+                    Slot::Scope(id, b) => format!(
+                        "((path)=>[path,((locals)=>{})({{...locals,$path:path,[{}]:path}})])(api.scope({},locals.$path+{}))",
+                        slot_program(&b.values, &format!("{binding}/s/")),
+                        js(&format!("$scope{}", id.0)),
+                        id.0,
+                        js(&format!("/c{}", id.0))
+                    ),
+                    Slot::Value(e) => expr(e),
+                    Slot::If(c, y, n) => format!(
+                        "({}? [true,{}]:[false,{}])",
+                        expr(c),
+                        slot_program(&y.values, &format!("{binding}/y/")),
+                        slot_program(&n.values, &format!("{binding}/n/"))
+                    ),
+                    Slot::Each(items, name, key, body) => format!(
+                        "{}.map(item=>((locals)=>{{const key={};return [key,((locals)=>{})({{...locals,$path:locals.$path+{}+JSON.stringify(key)}})];}})({{...locals,[{}]:item}}))",
+                        expr(items),
+                        expr(key),
+                        slot_program(&body.values, &format!("{binding}/e/")),
+                        js(&format!("/e{index}:")),
+                        js(name)
+                    ),
+                };
+                format!("$slot({},()=>({code}))", js(&binding))
+            })
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+fn uses_drag_nodes(nodes: &[crate::ir::Node]) -> bool {
+    let drag_attr = |k: &str| {
+        k.starts_with("drag:")
+            || matches!(
+                k,
+                "data-drag-scope"
+                    | "data-drag-source"
+                    | "data-drop-target"
+                    | "data-drag-preview"
+                    | "data-drag-disabled"
+            )
+    };
+    nodes.iter().any(|n| match n {
+        crate::ir::Node::Element {
+            attributes,
+            dynamic,
+            children,
+            ..
+        } => {
+            attributes.keys().any(|k| drag_attr(k))
+                || dynamic.keys().any(|k| drag_attr(k))
+                || uses_drag_nodes(children)
+        }
+        crate::ir::Node::If { yes, no, .. } => uses_drag_nodes(yes) || uses_drag_nodes(no),
+        crate::ir::Node::Each { children, .. }
+        | crate::ir::Node::Scope { children, .. }
+        | crate::ir::Node::Fragment { children, .. } => uses_drag_nodes(children),
+        crate::ir::Node::Slot { fallback, .. } => uses_drag_nodes(fallback),
+        crate::ir::Node::Text { .. } | crate::ir::Node::Host { .. } => false,
+    })
+}
+fn uses_drag(checked: &Checked<'_>) -> bool {
+    checked
+        .ir
+        .actors
+        .iter()
+        .any(|a| !a.interactions.is_empty() || uses_drag_nodes(&a.view))
 }
 fn asynchronous(body: &[crate::ir::Statement]) -> bool {
     body.iter().any(|s| match s {
@@ -825,10 +871,9 @@ fn actor_code_template(
         })
         .collect::<Vec<_>>()
         .join(",");
-    let inspection = slot_program(values, true, "");
-    let values = slot_values(values);
+    let slots = slot_program(values, "");
     format!(
-        "(()=>{{{helpers}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};return harden({{view:()=>{{const locals={{$path:''}};const d=computed(token);return harden({values});}},inspect:()=>{{const locals={{$path:''}};const d=computed(token);return harden({inspection});}},interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});}})()"
+        "(()=>{{{helpers}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});}})()"
     )
 }
 pub(super) fn emit_mode_at(
@@ -932,8 +977,29 @@ fn emit_environment_scoped(
         scalars.extend(crate::language::formatting::scalars().clone());
     }
     scalars.extend(p.scalars.clone());
-    let config = json!({"nativeAria":{"roles":super::native_aria::roles(),"states":super::native_aria::states()},"features":checked.features,"scalars":scalars,"unions":checked.unions,"providers":checked.deployment.operations,"records":checked.schemas,"data":data,"actors":actors,"policy":{"actors":checked.authority.actors,"capabilities":checked.authority.capabilities,"operations":checked.authority.operations}});
-    let drag = super::drag::emit();
+    let is_uix = checked.features.profile == super::profile::Profile::Uix1;
+    let native_aria = if is_uix {
+        json!({"roles":super::native_aria::roles(),"states":super::native_aria::states()})
+    } else {
+        json!({"roles":{},"states":{}})
+    };
+    let config = json!({"nativeAria":native_aria,"features":checked.features,"scalars":scalars,"unions":checked.unions,"providers":checked.deployment.operations,"records":checked.schemas,"data":data,"actors":actors,"policy":{"actors":checked.authority.actors,"capabilities":checked.authority.capabilities,"operations":checked.authority.operations}});
+    let has_feature = |name: &str| checked.features.required_features.iter().any(|f| f == name);
+    let has_adapter = |name: &str| {
+        checked.deployment.operations.values().any(|b| {
+            b.transport == crate::providers::Transport::Host && b.adapter.as_deref() == Some(name)
+        })
+    };
+    let has_editor = has_feature("UIX-07.editor");
+    let has_reader_v2 = has_feature("UIX-07.reader.v2");
+    let has_document_offsets = has_editor || has_reader_v2;
+    let has_reader = has_feature("UIX-07.reader") || has_reader_v2 || has_editor;
+    let has_documents = has_feature("UIX-07.values") || has_reader || has_editor;
+    let drag = if uses_drag(checked) {
+        super::drag::emit()
+    } else {
+        "const dragOverlaySlots=new WeakMap();function installDrag(){}function snapshotDragMotion(){return null;}function validateDragPlan(){}function publishDrags(){}function animateDragMotion(){}".into()
+    };
     let mut config = config;
     if let Some(neutral) = &checked.neutral {
         config["valueProfile"] = json!(neutral.value_profile);
@@ -1002,21 +1068,62 @@ fn emit_environment_scoped(
         } else {
             super::host::SOURCE
         },
-        super::host_adapters::SOURCE,
+        if has_adapter("canvas_points") {
+            super::host_adapters::SOURCE
+        } else {
+            "const hostAdapters={};"
+        },
         &navigation,
-        super::timers::SOURCE,
-        super::countdown::SOURCE,
+        if has_adapter("timer_once") {
+            super::timers::SOURCE
+        } else {
+            ""
+        },
+        if has_feature("UIX-06.countdown") {
+            super::countdown::SOURCE
+        } else {
+            ""
+        },
         if embedded.is_some() {
             super::services::EMBEDDED
         } else {
             super::services::SOURCE
         },
-        super::documents::SOURCE,
-        super::document_links::SOURCE,
-        super::document_reader::SOURCE,
-        super::document_editor_dom::SOURCE,
-        super::document_editor_controller::SOURCE,
-        super::document_editor_runtime::SOURCE,
+        if has_documents {
+            super::documents::SOURCE
+        } else {
+            "function documentServiceRequest(){fail('CAP_DENIED');}"
+        },
+        if has_documents {
+            super::document_links::SOURCE
+        } else {
+            "function documentLinkPolicy(){return {allowsExternal:()=>false,allowsRoute:()=>false};}"
+        },
+        if has_reader {
+            super::document_reader::SOURCE
+        } else {
+            "function validateDocumentReaders(){}"
+        },
+        if has_document_offsets {
+            super::document_editor_dom::OFFSETS
+        } else {
+            ""
+        },
+        if has_editor {
+            super::document_editor_dom::SOURCE
+        } else {
+            ""
+        },
+        if has_editor {
+            super::document_editor_controller::SOURCE
+        } else {
+            ""
+        },
+        if has_editor {
+            super::document_editor_runtime::SOURCE
+        } else {
+            "function editorOperation(){return false;}function editorServiceRequest(){fail('CAP_DENIED');}function validateDocumentEditors(){}"
+        },
         super::view_services::SOURCE,
     ]
     .join("\n");
@@ -1025,7 +1132,7 @@ fn emit_environment_scoped(
             "const globalStatus=null,report=()=>{{}};\nconst actors=new Map();let commits=0,scopeId=0,scheduled=false;\n{}\ntry{{\npnActivateSession();root.className=program.layout;\n{}\n{}\n{}\n{}\nreturn Object.freeze({{dispose:pnDispose}});\n}}catch(error){{pnDispose();throw error;}}",
             crate::runtime::provider::LIFETIME,
             crate::render::reconcile::SOURCE,
-            crate::runtime::emit_provider(),
+            crate::runtime::emit_provider(has_documents),
             web_runtime,
             super::bootstrap::EMBEDDED,
         )
@@ -1035,7 +1142,7 @@ fn emit_environment_scoped(
             format_args!(
                 "{}\n{}",
                 crate::render::reconcile::SOURCE,
-                crate::runtime::emit()
+                crate::runtime::emit(has_documents)
             ),
             web_runtime,
             super::bootstrap::SOURCE
@@ -1044,7 +1151,7 @@ fn emit_environment_scoped(
     let runtime = if super::assets::enabled(checked) {
         if embedded.is_some() {
             match asset_urls {
-                Some(urls) => super::assets::extend_inline(runtime, urls),
+                Some(urls) => super::assets::extend_inline(runtime, urls, has_reader, has_editor),
                 None => super::assets::extend_embedded(runtime),
             }
         } else {
@@ -1066,19 +1173,20 @@ fn emit_environment_scoped(
     } else {
         runtime
     };
-    let runtime = if checked.ir.schema_version >= crate::ir::COLLECTION_SCHEMA_VERSION {
-        runtime.replacen(
-            "const apiFor=a=>harden({",
-            &format!(
-                "{}\n{}",
-                super::document_outline::RANGES,
-                super::document_outline::API
-            ),
-            1,
-        )
-    } else {
-        runtime
-    };
+    let runtime =
+        if has_documents && checked.ir.schema_version >= crate::ir::COLLECTION_SCHEMA_VERSION {
+            runtime.replacen(
+                "const apiFor=a=>harden({",
+                &format!(
+                    "{}\n{}",
+                    super::document_outline::RANGES,
+                    super::document_outline::API
+                ),
+                1,
+            )
+        } else {
+            runtime
+        };
     let runtime = if checked
         .features
         .required_features
@@ -1098,16 +1206,9 @@ fn emit_environment_scoped(
     {
         super::anchors::extend(
             runtime,
-            checked
-                .features
-                .required_features
-                .iter()
-                .any(|f| f == "UIX-07.reader.v2"),
-            checked
-                .features
-                .required_features
-                .iter()
-                .any(|f| f == "UIX-07.editor.anchors"),
+            has_reader_v2,
+            has_feature("UIX-07.editor.anchors"),
+            has_editor,
         )
     } else {
         runtime
