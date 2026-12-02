@@ -68,7 +68,11 @@ fn children<'a, E>(
                 visit(value)?;
             }
         }
-        List(values) | Call(_, values) => {
+        List(values)
+        | Call(_, values)
+        | UserCall {
+            arguments: values, ..
+        } => {
             for value in values {
                 visit(value)?;
             }
@@ -282,6 +286,10 @@ fn lower_phase(e: &Expr, slot: &mut impl FnMut(&Expr) -> usize, activation: bool
         Record(fields) => Record(fields.iter().map(|(n, e)| (n.clone(), lower(e))).collect()),
         List(values) => List(values.iter().map(&mut lower).collect()),
         Call(n, values) => Call(n.clone(), values.iter().map(&mut lower).collect()),
+        UserCall { name, arguments } => UserCall {
+            name: name.clone(),
+            arguments: arguments.iter().map(&mut lower).collect(),
+        },
         Literal(_) if activation => e.kind.clone(),
         _ => unreachable!("interaction dependency on leaf"),
     };

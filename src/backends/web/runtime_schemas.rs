@@ -21,6 +21,7 @@ struct Reachable<'a> {
     records: BTreeSet<String>,
     unions: BTreeSet<String>,
     scalars: BTreeSet<String>,
+    visited_fns: BTreeSet<String>,
 }
 
 impl<'a> Reachable<'a> {
@@ -150,6 +151,20 @@ impl<'a> Reachable<'a> {
                 }
                 for arg in args {
                     self.visit_expr(arg);
+                }
+            }
+            ExprKind::UserCall { name, arguments } => {
+                for arg in arguments {
+                    self.visit_expr(arg);
+                }
+                if self.visited_fns.insert(name.clone())
+                    && let Some(f) = self.checked.ir.functions.iter().find(|f| f.name == *name)
+                {
+                    for param in &f.parameters {
+                        self.visit_type(&param.ty);
+                    }
+                    self.visit_type(&f.result);
+                    self.visit_expr(&f.body);
                 }
             }
             ExprKind::Literal(_) | ExprKind::Source(_) | ExprKind::Derived { .. } => (),
@@ -310,6 +325,7 @@ pub(super) fn select(checked: &Checked<'_>) -> RuntimeSchemas {
         records: BTreeSet::new(),
         unions: BTreeSet::new(),
         scalars: BTreeSet::new(),
+        visited_fns: BTreeSet::new(),
     };
     // Built-in and entry-app schemas stay unconditionally available; imported
     // module schemas (`M$...`) are included only when transitively reachable.

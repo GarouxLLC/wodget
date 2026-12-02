@@ -91,6 +91,8 @@ mod private_presentation_browser;
 mod private_services_browser;
 #[path = "support/runtime_regressions.rs"]
 mod runtime_regressions_fixture;
+#[path = "support/shared_pure_functions_browser.rs"]
+mod shared_pure_functions_browser;
 #[path = "support/shared_updates.rs"]
 mod shared_update_fixture;
 #[path = "support/source_host_browser.rs"]
