@@ -228,9 +228,22 @@ fn pure_function_inlining_is_bounded_before_copying_expanded_arguments() {
         app(definitions, &format!("view{{<p>{{{expression}}}</p>}}"))
     };
     compile(&nested(8), &policy()).unwrap();
-    // Whichever independent metadata/origin allowance is reached first must
-    // reject before copying an unbounded expansion. Exact edges are unit-tested.
-    let error = compile(&nested(24), &policy()).err().unwrap();
+    // Call-by-value Let binding keeps nested multi-use argument chains linear.
+    compile(&nested(24), &policy()).unwrap();
+
+    // Functions that stay on the inline specialization path (such as unused-parameter
+    // specialization) remain bounded by metadata/origin allowances before copying an
+    // unbounded expansion. Exact edges are unit-tested.
+    let mut diamond = "fn d0(n:number,ignored:number)->number=n+n;".to_string();
+    for i in 1..=24 {
+        let prev = i - 1;
+        diamond.push_str(&format!(
+            "fn d{i}(n:number,ignored:number)->number=d{prev}(n,0)+d{prev}(n,0);"
+        ));
+    }
+    let error = compile(&app(&diamond, "view{<p>{d24(1,0)}</p>}"), &policy())
+        .err()
+        .unwrap();
     assert!(
         matches!(error.code.as_str(), "IR_SIZE" | "SOURCE_LIMIT"),
         "{error}"

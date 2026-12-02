@@ -42,6 +42,293 @@ impl WorkBudget {
 fn error(code: &str, message: impl Into<String>, span: ast::Span) -> Diagnostic {
     Diagnostic::new(code, message, span.line, span.column).at_span(span)
 }
+
+pub(crate) fn type_contains_ref_or_anchor(program: &ast::Program, ty: &ast::Type) -> bool {
+    fn walk<'a>(
+        program: &'a ast::Program,
+        ty: &'a ast::Type,
+        seen: &mut BTreeSet<&'a str>,
+    ) -> bool {
+        use ast::Type as T;
+        match ty {
+            T::ElementRef(_) | T::Anchor | T::Abstract(..) | T::Application(_) => true,
+            T::List(inner)
+            | T::Option(inner)
+            | T::Patch(inner)
+            | T::Outcome(inner)
+            | T::Form(inner)
+            | T::Submission(inner)
+            | T::Issue(inner)
+            | T::Flags(inner)
+            | T::Snapshot(inner)
+            | T::QueryEntry(inner) => walk(program, inner, seen),
+            T::Record(name) => {
+                seen.insert(name)
+                    && (program
+                        .records
+                        .iter()
+                        .find(|r| r.name == *name)
+                        .is_some_and(|r| r.fields.iter().any(|f| walk(program, &f.ty, seen)))
+                        || program
+                            .unions
+                            .iter()
+                            .find(|u| u.name == *name)
+                            .is_some_and(|u| {
+                                u.variants.iter().any(|(_, t)| {
+                                    t.as_ref().is_some_and(|t| walk(program, t, seen))
+                                })
+                            }))
+            }
+            _ => false,
+        }
+    }
+    let mut seen = BTreeSet::new();
+    walk(program, ty, &mut seen)
+}
+
+pub(crate) fn type_contains_formatting_option(program: &ast::Program, ty: &ast::Type) -> bool {
+    fn walk<'a>(
+        program: &'a ast::Program,
+        ty: &'a ast::Type,
+        seen: &mut BTreeSet<&'a str>,
+    ) -> bool {
+        use ast::Type as T;
+        match ty {
+            T::List(inner)
+            | T::Option(inner)
+            | T::Patch(inner)
+            | T::Outcome(inner)
+            | T::Form(inner)
+            | T::Submission(inner)
+            | T::Issue(inner)
+            | T::Flags(inner)
+            | T::Snapshot(inner)
+            | T::QueryEntry(inner) => walk(program, inner, seen),
+            T::Record(name) => {
+                super::formatting::type_name(name)
+                    || (seen.insert(name)
+                        && (program
+                            .records
+                            .iter()
+                            .find(|r| r.name == *name)
+                            .is_some_and(|r| r.fields.iter().any(|f| walk(program, &f.ty, seen)))
+                            || program
+                                .unions
+                                .iter()
+                                .find(|u| u.name == *name)
+                                .is_some_and(|u| {
+                                    u.variants.iter().any(|(_, t)| {
+                                        t.as_ref().is_some_and(|t| walk(program, t, seen))
+                                    })
+                                })))
+            }
+            _ => false,
+        }
+    }
+    let mut seen = BTreeSet::new();
+    walk(program, ty, &mut seen)
+}
+
+fn count_parameter_uses(expr: &ast::Expr, param: &str) -> usize {
+    use ast::ExprKind as A;
+    match &expr.kind {
+        A::Name(name) => usize::from(name == param),
+        A::Literal(_) | A::Data(_, _) => 0,
+        A::Unary(_, a) | A::Length(a) | A::Field(a, _) => count_parameter_uses(a, param),
+        A::Binary(_, a, b) | A::Index(a, b) => {
+            count_parameter_uses(a, param) + count_parameter_uses(b, param)
+        }
+        A::If(a, b, c) => {
+            count_parameter_uses(a, param)
+                + count_parameter_uses(b, param)
+                + count_parameter_uses(c, param)
+        }
+        A::Variant { value, .. } => value
+            .as_deref()
+            .map_or(0, |v| count_parameter_uses(v, param)),
+        A::Record(_, fields) | A::Patch(_, fields) => fields
+            .iter()
+            .map(|(_, v)| count_parameter_uses(v, param))
+            .sum(),
+        A::List(items) | A::Call(_, items) => {
+            items.iter().map(|v| count_parameter_uses(v, param)).sum()
+        }
+        A::Transform {
+            items,
+            binding,
+            body,
+            ..
+        } => {
+            count_parameter_uses(items, param)
+                + if binding == param {
+                    0
+                } else {
+                    count_parameter_uses(body, param)
+                }
+        }
+        A::PairTransform {
+            items,
+            other,
+            first,
+            second,
+            body,
+            ..
+        } => {
+            count_parameter_uses(items, param)
+                + other
+                    .as_deref()
+                    .map_or(0, |v| count_parameter_uses(v, param))
+                + if first == param || second == param {
+                    0
+                } else {
+                    count_parameter_uses(body, param)
+                }
+        }
+        A::Fold {
+            items,
+            initial,
+            accumulator,
+            binding,
+            body,
+        } => {
+            count_parameter_uses(items, param)
+                + count_parameter_uses(initial, param)
+                + if accumulator == param || binding == param {
+                    0
+                } else {
+                    count_parameter_uses(body, param)
+                }
+        }
+        A::Match { value, arms } => {
+            count_parameter_uses(value, param)
+                + arms
+                    .iter()
+                    .map(|arm| {
+                        if arm.binding.as_deref() == Some(param) {
+                            0
+                        } else {
+                            count_parameter_uses(&arm.body, param)
+                        }
+                    })
+                    .sum::<usize>()
+        }
+    }
+}
+
+pub(super) fn ast_must_eval(program: &ast::Program, expr: &ast::Expr, param: &str) -> bool {
+    use ast::ExprKind as A;
+    match &expr.kind {
+        A::Name(name) => name == param,
+        A::Literal(_) | A::Data(_, _) => false,
+        A::Unary(_, a) | A::Length(a) | A::Field(a, _) => ast_must_eval(program, a, param),
+        A::Variant { value, .. } => value
+            .as_deref()
+            .is_some_and(|v| ast_must_eval(program, v, param)),
+        A::Index(a, b) => ast_must_eval(program, a, param) || ast_must_eval(program, b, param),
+        A::Binary(ast::BinaryOp::And | ast::BinaryOp::Or, a, _) => ast_must_eval(program, a, param),
+        A::Binary(_, a, b) => ast_must_eval(program, a, param) || ast_must_eval(program, b, param),
+        A::If(c, yes, no) => {
+            ast_must_eval(program, c, param)
+                || (ast_must_eval(program, yes, param) && ast_must_eval(program, no, param))
+        }
+        A::Match { value, arms } => {
+            ast_must_eval(program, value, param)
+                || (!arms.is_empty()
+                    && arms.iter().all(|arm| {
+                        arm.binding.as_deref() != Some(param)
+                            && ast_must_eval(program, &arm.body, param)
+                    }))
+        }
+        A::Record(_, fields) | A::Patch(_, fields) => {
+            fields.iter().any(|(_, v)| ast_must_eval(program, v, param))
+        }
+        A::List(items) => items.iter().any(|v| ast_must_eval(program, v, param)),
+        A::Call(callee, items) => {
+            !program.functions.iter().any(|f| f.name == *callee)
+                && if callee == "value_or" {
+                    items
+                        .first()
+                        .is_some_and(|v| ast_must_eval(program, v, param))
+                } else {
+                    items.iter().any(|v| ast_must_eval(program, v, param))
+                }
+        }
+        A::Transform { items, .. } => ast_must_eval(program, items, param),
+        A::PairTransform { items, other, .. } => {
+            ast_must_eval(program, items, param)
+                || other
+                    .as_deref()
+                    .is_some_and(|v| ast_must_eval(program, v, param))
+        }
+        A::Fold { items, initial, .. } => {
+            ast_must_eval(program, items, param) || ast_must_eval(program, initial, param)
+        }
+    }
+}
+
+pub(super) fn ast_calls_formatting(
+    program: &ast::Program,
+    expr: &ast::Expr,
+    visited: &mut BTreeSet<String>,
+) -> bool {
+    use ast::ExprKind as A;
+    match &expr.kind {
+        A::Literal(_) | A::Name(_) | A::Data(_, _) => false,
+        A::Unary(_, a) | A::Length(a) | A::Field(a, _) => ast_calls_formatting(program, a, visited),
+        A::Variant { value, .. } => value
+            .as_deref()
+            .is_some_and(|v| ast_calls_formatting(program, v, visited)),
+        A::Binary(_, a, b)
+        | A::Index(a, b)
+        | A::Transform {
+            items: a, body: b, ..
+        } => ast_calls_formatting(program, a, visited) || ast_calls_formatting(program, b, visited),
+        A::If(a, b, c)
+        | A::Fold {
+            items: a,
+            initial: b,
+            body: c,
+            ..
+        } => {
+            ast_calls_formatting(program, a, visited)
+                || ast_calls_formatting(program, b, visited)
+                || ast_calls_formatting(program, c, visited)
+        }
+        A::PairTransform {
+            items, other, body, ..
+        } => {
+            ast_calls_formatting(program, items, visited)
+                || other
+                    .as_deref()
+                    .is_some_and(|v| ast_calls_formatting(program, v, visited))
+                || ast_calls_formatting(program, body, visited)
+        }
+        A::Record(_, fields) | A::Patch(_, fields) => fields
+            .iter()
+            .any(|(_, v)| ast_calls_formatting(program, v, visited)),
+        A::List(items) => items
+            .iter()
+            .any(|v| ast_calls_formatting(program, v, visited)),
+        A::Call(callee, items) => {
+            super::formatting::FUNCTIONS.contains(&callee.as_str())
+                || items
+                    .iter()
+                    .any(|v| ast_calls_formatting(program, v, visited))
+                || (visited.insert(callee.clone())
+                    && program
+                        .functions
+                        .iter()
+                        .find(|f| f.name == *callee)
+                        .is_some_and(|f| ast_calls_formatting(program, &f.body, visited)))
+        }
+        A::Match { value, arms } => {
+            ast_calls_formatting(program, value, visited)
+                || arms
+                    .iter()
+                    .any(|a| ast_calls_formatting(program, &a.body, visited))
+        }
+    }
+}
 fn merge(
     target: &mut BTreeMap<String, Dependency>,
     other: &BTreeMap<String, Dependency>,
@@ -75,6 +362,10 @@ fn charge_clone(
             ));
         }
         match &value.kind {
+            ExprKind::Let { bindings, body } => {
+                pending.extend(bindings.iter().map(|(_, value)| value));
+                pending.push(body);
+            }
             ExprKind::PairTransform {
                 items, other, body, ..
             } => {
@@ -723,9 +1014,51 @@ impl<'a> Resolver<'a> {
                         let saved = std::mem::take(&mut self.locals);
                         let environment = self.actor;
                         self.actor = super::environment::Environment::function(function);
+                        let mut pending_bindings = Vec::new();
+                        let mut visited_fmt = BTreeSet::from([name.clone()]);
+                        let allow_let =
+                            !type_contains_ref_or_anchor(self.program, &function.result)
+                                && !type_contains_formatting_option(self.program, &function.result)
+                                && !ast_calls_formatting(
+                                    self.program,
+                                    &function.body,
+                                    &mut visited_fmt,
+                                );
                         for (parameter, mut value) in function.parameters.iter().zip(out) {
                             value.ty = parameter.ty.clone();
-                            self.locals.insert(parameter.name.clone(), value);
+                            let bind_let = allow_let
+                                && count_parameter_uses(&function.body, &parameter.name) >= 2
+                                && !matches!(
+                                    value.kind,
+                                    ExprKind::Literal(_)
+                                        | ExprKind::Source(SourceRef::Local { .. })
+                                        | ExprKind::Reference { .. }
+                                )
+                                && !type_contains_ref_or_anchor(self.program, &value.ty)
+                                && !type_contains_formatting_option(self.program, &value.ty);
+                            if bind_let {
+                                let prefix =
+                                    if ast_must_eval(self.program, &function.body, &parameter.name)
+                                    {
+                                        "$let"
+                                    } else {
+                                        "$letlazy"
+                                    };
+                                let binding =
+                                    format!("{prefix}{}_{}", self.binding_count, parameter.name);
+                                self.binding_count += 1;
+                                let mut local = crate::actions::local(
+                                    &binding,
+                                    parameter.ty.clone(),
+                                    format!("$let:{binding}"),
+                                    value.span,
+                                );
+                                local.evaluation_depth = value.evaluation_depth;
+                                self.locals.insert(parameter.name.clone(), local);
+                                pending_bindings.push((binding, value));
+                            } else {
+                                self.locals.insert(parameter.name.clone(), value);
+                            }
                         }
                         self.function_stack.push(name.clone());
                         let result = self.expression_context(
@@ -742,10 +1075,61 @@ impl<'a> Resolver<'a> {
                             return Err(error("TYPE", "function result type mismatch", span));
                         }
                         result.ty = function.result.clone();
+                        let mut retained = Vec::new();
+                        for (binding, arg) in pending_bindings {
+                            let key = format!("$let:{binding}");
+                            if let Some(dep) = result.dependencies.remove(&key) {
+                                merge(&mut result.dependencies, &arg.dependencies, dep.control);
+                                result
+                                    .computed_fields
+                                    .extend(arg.computed_fields.iter().cloned());
+                                result.derived_depth = result.derived_depth.max(arg.derived_depth);
+                                result.evaluation_depth =
+                                    result.evaluation_depth.max(arg.evaluation_depth + 1);
+                                retained.push((binding, arg));
+                            }
+                        }
                         result.origins.push(super::source::Origin {
                             kind: super::source::OriginKind::FunctionCall,
                             span,
                         });
+                        if !retained.is_empty() {
+                            self.metadata_count +=
+                                1 + result.dependencies.len() + result.computed_fields.len();
+                            if result.evaluation_depth > crate::limits::resolution_depth() {
+                                return Err(error(
+                                    "IR_SIZE",
+                                    "combined expression/computation depth exceeds 64",
+                                    span,
+                                ));
+                            }
+                            if self.metadata_count > crate::limits::metadata_work() {
+                                return Err(error(
+                                    "IR_SIZE",
+                                    "expanded expressions exceed 2000000 expression/dependency entries per owner",
+                                    span,
+                                ));
+                            }
+                            let origins = result.origins.clone();
+                            let dependencies = result.dependencies.clone();
+                            let computed_fields = result.computed_fields.clone();
+                            let derived_depth = result.derived_depth;
+                            let evaluation_depth = result.evaluation_depth;
+                            let ty = result.ty.clone();
+                            return Ok(Expr {
+                                origins,
+                                kind: ExprKind::Let {
+                                    bindings: retained,
+                                    body: Box::new(result),
+                                },
+                                ty,
+                                span,
+                                dependencies,
+                                computed_fields,
+                                derived_depth,
+                                evaluation_depth,
+                            });
+                        }
                         return Ok(result);
                     }
                     let ty = match (name.as_str(), out.as_slice()) {

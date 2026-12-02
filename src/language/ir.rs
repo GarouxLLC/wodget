@@ -31,6 +31,9 @@ pub const ANCHOR_SCHEMA_VERSION: u32 = 50;
 pub const PN_ANCHOR_SCHEMA_VERSION: u32 = 51;
 pub const LIMITS_SCHEMA_VERSION: u32 = 52;
 pub const PN_LIMITS_SCHEMA_VERSION: u32 = 53;
+/// Programs emitting local `ExprKind::Let` parameter bindings.
+pub const LET_SCHEMA_VERSION: u32 = 54;
+pub const PN_LET_SCHEMA_VERSION: u32 = 55;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
@@ -42,6 +45,8 @@ pub struct Program {
     pub sources: BTreeMap<usize, super::source::SourceFile>,
     pub scalars: BTreeMap<String, crate::values::Scalar>,
     pub schema_version: u32,
+    #[serde(skip)]
+    pub base_schema_version: u32,
     pub components: Vec<Component>,
     pub actors: Vec<Actor>,
 }
@@ -370,6 +375,10 @@ pub struct Expr {
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum ExprKind {
+    Let {
+        bindings: Vec<(String, Expr)>,
+        body: Box<Expr>,
+    },
     PairTransform {
         name: String,
         items: Box<Expr>,

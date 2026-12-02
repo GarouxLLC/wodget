@@ -59,6 +59,9 @@ pub(crate) fn editor_selection(nodes: &[crate::ir::Node]) -> bool {
         match &e.kind {
             ExprKind::Call(name, _) => name == "selection_anchor",
             ExprKind::If(_, yes, no) => expression(yes) || expression(no),
+            ExprKind::Let { bindings, body } => {
+                bindings.iter().any(|(_, v)| expression(v)) || expression(body)
+            }
             _ => false,
         }
     }
@@ -100,6 +103,7 @@ pub(crate) fn validate_cycles(nodes: &[crate::ir::Node]) -> Result<(), crate::Di
             {
                 args.first().and_then(reference)
             }
+            ExprKind::Let { body, .. } => reference(body),
             _ => None,
         }
     }

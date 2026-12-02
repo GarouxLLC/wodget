@@ -200,6 +200,7 @@ fn named(expr: &Expr, out: &mut BTreeSet<usize>) -> bool {
             true
         }
         ExprKind::If(_, yes, no) => named(yes, out) && named(no, out),
+        ExprKind::Let { body, .. } => named(body, out),
         _ => false,
     }
 }
@@ -1085,6 +1086,14 @@ impl Lower<'_> {
             return Val::new();
         }
         let value = match &expr.kind {
+            ExprKind::Let { bindings, body } => {
+                let mut inner = env.clone();
+                for (name, value) in bindings {
+                    let evaluated = self.eval(actor, env, value);
+                    inner.locals.insert(name.clone(), evaluated);
+                }
+                self.eval(actor, &inner, body)
+            }
             ExprKind::Literal(_) => Val::new(),
             ExprKind::Source(source) => self.leaf(actor, env, source, Some(expr)),
             ExprKind::Derived { index, .. } => {
@@ -4211,7 +4220,7 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         lower.resources(actor);
         lower.actions(actor);
         let layout = if lower.touch_policy
-            || program.schema_version >= crate::ir::INTERACTION_SCHEMA_VERSION
+            || program.base_schema_version >= crate::ir::INTERACTION_SCHEMA_VERSION
         {
             vec![(
                 lower.place(Place::Layout),
