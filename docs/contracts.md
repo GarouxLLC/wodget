@@ -34,6 +34,10 @@ whole-compiler proof or noninterference claim.
   emitted `program` metadata prunes unreachable imported module (`M$...`)
   schemas and actor code interns repeated structured type descriptors into
   frozen `$t` tables.
+- **Call-by-value `Let` parameter binding:** Pure `fn` arguments referenced
+  multiple times on non-trivial expressions bind once through `ExprKind::Let`
+  (selecting IR 54/55 when present), preserving exact per-field and control
+  flow-contract precision without exponential expression-tree cloning.
 
 ## Provider-neutral targets (`pn2`)
 

@@ -17,7 +17,7 @@ fn listbox_is_an_ordinary_generic_component_with_versioned_key_metadata() {
         );
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&out.files["ir.json"]).unwrap()["schema_version"],
-            38
+            54
         );
     }
 }

@@ -12,6 +12,9 @@ struct TypeInterner {
     entries: Vec<String>,
     indices: BTreeMap<String, usize>,
     counts: Vec<usize>,
+    uses_thunk: bool,
+    uses_cat: bool,
+    uses_app: bool,
 }
 
 impl TypeInterner {
@@ -130,8 +133,28 @@ fn pair_transform(e: &Expr, fold: bool) -> String {
         expr(items)
     )
 }
+fn emit_let(bindings: &[(String, Expr)], body_js: String) -> String {
+    let params = bindings
+        .iter()
+        .map(|(n, e)| {
+            let v = expr(e);
+            if n.starts_with("$letlazy") {
+                ACTOR_TYPES.with(|cell| {
+                    if let Some(interner) = cell.borrow_mut().as_mut() {
+                        interner.uses_thunk = true;
+                    }
+                });
+                format!(",[{}]:$th(()=>{v})", js(n))
+            } else {
+                format!(",[{}]:{v}", js(n))
+            }
+        })
+        .collect::<String>();
+    format!("((locals)=>{body_js})({{...locals{params}}})")
+}
 fn expr(e: &Expr) -> String {
     match &e.kind {
+        ExprKind::Let { bindings, body } => emit_let(bindings, expr(body)),
         ExprKind::PairTransform { .. } => pair_transform(e, false),
         ExprKind::Fold {
             items,
@@ -263,7 +286,13 @@ fn expr(e: &Expr) -> String {
                 format!("api.state({},token)", js(name))
             }
         }
-        ExprKind::Source(SourceRef::Local { name }) => format!("locals[{}]", js(name)),
+        ExprKind::Source(SourceRef::Local { name }) => {
+            if name.starts_with("$letlazy") {
+                format!("locals[{}]()", js(name))
+            } else {
+                format!("locals[{}]", js(name))
+            }
+        }
         ExprKind::Source(SourceRef::Resource { name, member }) => {
             format!("api.resource({},{},token)", js(name), js(member))
         }
@@ -433,7 +462,22 @@ fn expr(e: &Expr) -> String {
                 "flatten" => format!(
                     "((items)=>{{if(items.reduce((n,row)=>n+row.length,0)>__IFC_LIMIT_list_items__)throw Object.assign(Error('flatten exceeds list limit'),{{code:'VALUE_REJECTED'}});return items.flat();}})({a})"
                 ),
-                "append" => format!("[...{a},{}]", expr(&args[1])),
+                "append" => {
+                    let used = ACTOR_TYPES.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        if let Some(interner) = slot.as_mut() {
+                            interner.uses_app = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if used {
+                        format!("$app({a},{})", expr(&args[1]))
+                    } else {
+                        format!("[...{a},{}]", expr(&args[1]))
+                    }
+                }
                 "round" => format!("Math.round({a})"),
                 "text" => format!("String({a})"),
                 _ => unreachable!(),
@@ -461,6 +505,20 @@ fn expr(e: &Expr) -> String {
                     expr(l),
                     expr(r)
                 );
+            }
+            if matches!(op, BinaryOp::Add) && l.ty == crate::ast::Type::Text {
+                let used = ACTOR_TYPES.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if let Some(interner) = slot.as_mut() {
+                        interner.uses_cat = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if used {
+                    return format!("$cat({},{})", expr(l), expr(r));
+                }
             }
             let op = match op {
                 BinaryOp::Add => "+",
@@ -526,6 +584,7 @@ fn fold_result_checked(body: &Expr, accumulator: &crate::ast::Type) -> bool {
 /// ordinary expression semantics; the complete result is validated per step.
 fn fold_result(e: &Expr) -> String {
     match &e.kind {
+        ExprKind::Let { bindings, body } => emit_let(bindings, fold_result(body)),
         ExprKind::PairTransform { .. } => pair_transform(e, true),
         ExprKind::Call(name, args) if name == "join" => {
             let crate::ast::Type::List(item_type) = &args[0].ty else {
@@ -627,6 +686,7 @@ fn fold_selected(e: &Expr, path: &[&str]) -> String {
         return fold_result(e);
     }
     match &e.kind {
+        ExprKind::Let { bindings, body } => emit_let(bindings, fold_selected(body, path)),
         ExprKind::If(c, a, b) => format!(
             "({}?{}:{})",
             expr(c),
@@ -685,8 +745,8 @@ fn fold_selected(e: &Expr, path: &[&str]) -> String {
     }
 }
 
-// Included only in actors of programs selecting IR 42/43. No ambient API or
-// shared-runtime builtin is introduced; the host supplies validation only.
+// Included only in actors of programs using the fold/collection runtime tier.
+// No ambient API or shared-runtime builtin is introduced; the host supplies validation only.
 const FOLD_HELPERS: &str = r#"let foldBudget=null;
 const foldUtf8=(s,limit)=>{let n=0;for(const c of s){const p=c.codePointAt(0);n+=p<128?1:p<2048?2:p<65536?3:4;if(n>limit)break;}return n;};
 function foldTextBytes(items,separator,bytes,end){
@@ -895,13 +955,19 @@ fn asynchronous(body: &[crate::ir::Statement]) -> bool {
         _ => false,
     })
 }
-fn actor_code(a: &Actor, lowered: &super::lowering::LoweredTemplate, folds: bool) -> String {
-    crate::limits::javascript(&actor_code_template(a, lowered, folds))
+fn actor_code(
+    a: &Actor,
+    lowered: &super::lowering::LoweredTemplate,
+    folds: bool,
+    complete_values: bool,
+) -> String {
+    crate::limits::javascript(&actor_code_template(a, lowered, folds, complete_values))
 }
 fn actor_code_template(
     a: &Actor,
     lowered: &super::lowering::LoweredTemplate,
     folds: bool,
+    complete_values: bool,
 ) -> String {
     struct Guard;
     impl Drop for Guard {
@@ -967,8 +1033,34 @@ fn actor_code_template(
     let interner = ACTOR_TYPES
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_default();
+    let mut expr_helpers = String::new();
+    if interner.uses_thunk {
+        expr_helpers.push_str("const $th=f=>{let v,s=0;return()=>s?v:(v=f(),s=1,v)};");
+    }
+    if interner.uses_cat {
+        if complete_values {
+            expr_helpers.push_str(
+                "const $cat=(a,b)=>{if(a.length+b.length>268435440)throw Object.assign(Error('text limit'),{code:'VALUE_REJECTED'});return a+b;};",
+            );
+        } else {
+            expr_helpers.push_str(
+                "const $cat=(a,b)=>{if(a.length+b.length>Math.min(268435440,Math.max(__IFC_LIMIT_value_bytes__,__IFC_LIMIT_text_bytes__,__IFC_LIMIT_named_text_bytes__)*2))throw Object.assign(Error('text limit'),{code:'VALUE_REJECTED'});return a+b;};",
+            );
+        }
+    }
+    if interner.uses_app {
+        if complete_values {
+            expr_helpers.push_str(
+                "const $app=(a,b)=>{if(a.length>1000000)throw Object.assign(Error('list limit'),{code:'VALUE_REJECTED'});return[...a,b];};",
+            );
+        } else {
+            expr_helpers.push_str(
+                "const $app=(a,b)=>{if(a.length>__IFC_LIMIT_value_nodes__)throw Object.assign(Error('list limit'),{code:'VALUE_REJECTED'});return[...a,b];};",
+            );
+        }
+    }
     let body = format!(
-        "const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
+        "{expr_helpers}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
     );
     let (types_decl, body) = interner.finish(body);
     format!("(()=>{{{helpers}{types_decl}{body}}})()")
@@ -1019,6 +1111,10 @@ fn emit_environment_scoped(
             .collect();
         data.insert(d.name.clone(), json!({"fields":fields}));
     }
+    let complete_values = checked
+        .neutral
+        .as_ref()
+        .is_some_and(|n| json!(n.value_profile) == json!("complete"));
     let mut actors: Vec<_> = checked.ir
         .actors
         .iter()
@@ -1037,7 +1133,7 @@ fn emit_environment_scoped(
             let lowered = super::lowering::lower(&a.view);
             let mut view_bindings = std::collections::BTreeMap::from([("view".to_owned(), a.span)]);
             lowered.diagnostic_bindings("", &mut view_bindings);
-            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":actor_code(a, &lowered, checked.ir.schema_version >= crate::ir::FOLD_SCHEMA_VERSION),"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
+            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":actor_code(a, &lowered, checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION, complete_values),"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
             config["viewBindings"] = json!(view_bindings);
             if !a.references.is_empty() {
                 config["references"] = json!(a.references.iter().map(|r| json!({"kind":r.kind,"key":r.key})).collect::<Vec<_>>());
@@ -1258,7 +1354,7 @@ fn emit_environment_scoped(
     } else {
         runtime
     };
-    let runtime = if checked.ir.schema_version >= crate::ir::FOLD_SCHEMA_VERSION {
+    let runtime = if checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION {
         runtime.replacen("const apiFor=a=>harden({", r#"const apiFor=a=>harden({
  foldCheck:(value,type)=>harden(typedLocal(a,value,type)),
  foldTextLimits:type=>{if(type==='text')return harden([__IFC_LIMIT_text_bytes__,__IFC_LIMIT_text_bytes__]);const t=type.record&&program.scalars[type.record];if(t?.kind!=='text')fail('TYPE_DENIED');return harden([t.max_utf8_bytes,t.max_utf16_units??t.max_utf8_bytes]);},
@@ -1266,20 +1362,21 @@ fn emit_environment_scoped(
     } else {
         runtime
     };
-    let runtime =
-        if has_documents && checked.ir.schema_version >= crate::ir::COLLECTION_SCHEMA_VERSION {
-            runtime.replacen(
-                "const apiFor=a=>harden({",
-                &format!(
-                    "{}\n{}",
-                    super::document_outline::RANGES,
-                    super::document_outline::API
-                ),
-                1,
-            )
-        } else {
-            runtime
-        };
+    let runtime = if has_documents
+        && checked.ir.base_schema_version >= crate::ir::COLLECTION_SCHEMA_VERSION
+    {
+        runtime.replacen(
+            "const apiFor=a=>harden({",
+            &format!(
+                "{}\n{}",
+                super::document_outline::RANGES,
+                super::document_outline::API
+            ),
+            1,
+        )
+    } else {
+        runtime
+    };
     let runtime = if checked
         .features
         .required_features
