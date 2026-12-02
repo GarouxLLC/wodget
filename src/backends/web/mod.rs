@@ -49,6 +49,7 @@ pub mod profile;
 mod recovery;
 mod reference_admission;
 mod references;
+mod runtime_schemas;
 mod service_contracts;
 mod services;
 pub mod static_execution;

@@ -5,6 +5,85 @@ use crate::{
     ir::{Actor, Expr, ExprKind, SourceRef},
 };
 use serde_json::{Value as Json, json};
+use std::{cell::RefCell, collections::BTreeMap};
+
+#[derive(Default)]
+struct TypeInterner {
+    entries: Vec<String>,
+    indices: BTreeMap<String, usize>,
+    counts: Vec<usize>,
+}
+
+impl TypeInterner {
+    fn intern(&mut self, ty: &crate::ast::Type) -> String {
+        let raw = serde_json::to_string(ty).expect("checked type");
+        if !raw.starts_with('{') {
+            return raw;
+        }
+        let idx = if let Some(&idx) = self.indices.get(&raw) {
+            idx
+        } else {
+            let idx = self.entries.len();
+            self.entries.push(raw.clone());
+            self.indices.insert(raw, idx);
+            self.counts.push(0);
+            idx
+        };
+        self.counts[idx] += 1;
+        format!("\0T{idx}\0")
+    }
+
+    fn finish(self, code: String) -> (String, String) {
+        let mut table = Vec::new();
+        let mut replacements = Vec::with_capacity(self.entries.len());
+        for (idx, raw) in self.entries.iter().enumerate() {
+            if self.counts[idx] >= 2 {
+                let slot = table.len();
+                table.push(raw.as_str());
+                replacements.push(format!("$t[{slot}]"));
+            } else {
+                replacements.push(raw.clone());
+            }
+        }
+        // JSON string literals escape NUL as `\u0000`, so raw `\0` bytes in
+        // `code` exclusively delimit `\0T{idx}\0` type markers.
+        let mut out = String::with_capacity(code.len());
+        for (part_idx, part) in code.split('\0').enumerate() {
+            if part_idx % 2 == 0 {
+                out.push_str(part);
+            } else {
+                let idx: usize = part
+                    .strip_prefix('T')
+                    .expect("type marker")
+                    .parse()
+                    .expect("type index");
+                out.push_str(&replacements[idx]);
+            }
+        }
+        debug_assert!(!out.contains('\0'));
+        let decl = if table.is_empty() {
+            String::new()
+        } else {
+            format!("const $t=harden([{}]);", table.join(","))
+        };
+        (decl, out)
+    }
+}
+
+thread_local! {
+    static ACTOR_TYPES: RefCell<Option<TypeInterner>> = const { RefCell::new(None) };
+}
+
+fn type_json(ty: &crate::ast::Type) -> String {
+    ACTOR_TYPES.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(interner) = slot.as_mut() {
+            interner.intern(ty)
+        } else {
+            serde_json::to_string(ty).expect("checked type")
+        }
+    })
+}
 
 fn js(s: &str) -> String {
     serde_json::to_string(s).expect("string serialization")
@@ -61,7 +140,7 @@ fn expr(e: &Expr) -> String {
             binding,
             body,
         } => {
-            let ty = serde_json::to_string(&initial.ty).unwrap();
+            let ty = type_json(&initial.ty);
             if numeric_append(initial, accumulator, binding, body) {
                 // Only this exact numeric append body cannot observe an intermediate
                 // accumulator. Scratch storage never escapes to IFC code. Validate
@@ -76,7 +155,8 @@ fn expr(e: &Expr) -> String {
             let next = if fold_result_checked(body, &initial.ty) {
                 "next".to_owned()
             } else {
-                format!("api.foldCheck(next,{ty})")
+                let ty2 = type_json(&initial.ty);
+                format!("api.foldCheck(next,{ty2})")
             };
             format!(
                 "(()=>{{const outer=foldBudget===null;if(outer)foldBudget={{steps:0}};try{{const items={};if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('fold list limit'),{{code:'VALUE_REJECTED'}});let acc=api.foldCheck({},{ty});for(const item of items){{if(++foldBudget.steps>__IFC_LIMIT_fold_steps__)throw Object.assign(Error('fold step limit'),{{code:'VALUE_REJECTED'}});const next=((locals)=>{})({{...locals,[{}]:acc,[{}]:item}});if(!Object.is(next,acc))acc={next};}}return acc;}}finally{{if(outer)foldBudget=null;}}}})()",
@@ -122,7 +202,7 @@ fn expr(e: &Expr) -> String {
                     js(name),
                     expr(body),
                     js(binding),
-                    serde_json::to_string(&body.ty).unwrap(),
+                    type_json(&body.ty),
                     expr(items)
                 );
             }
@@ -212,7 +292,7 @@ fn expr(e: &Expr) -> String {
                 };
                 return format!(
                     "((items,separator)=>{{if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('join list limit'),{{code:'VALUE_REJECTED'}});{check_items}api.foldCheck(separator,'text');return foldText(items,separator,{});}})({},{})",
-                    serde_json::to_string(&crate::ast::Type::Record(target.into())).unwrap(),
+                    type_json(&crate::ast::Type::Record(target.into())),
                     expr(&args[0]),
                     expr(&args[1])
                 );
@@ -222,7 +302,7 @@ fn expr(e: &Expr) -> String {
                 // larger than ordinary text; JS split would allocate all pieces first.
                 return format!(
                     "((value,separator)=>{{const out=[];const add=piece=>{{if(out.length===__IFC_LIMIT_list_items__)throw Object.assign(Error('split list limit'),{{code:'VALUE_REJECTED'}});out.push(piece);}};if(separator===''){{for(const scalar of value)add(scalar);}}else{{let start=0;for(;;){{const end=value.indexOf(separator,start);if(end<0){{add(value.slice(start));break;}}add(value.slice(start,end));start=end+separator.length;}}}}return api.foldCheck(out,{});}})({},{})",
-                    serde_json::to_string(&e.ty).unwrap(),
+                    type_json(&e.ty),
                     expr(&args[0]),
                     expr(&args[1])
                 );
@@ -236,7 +316,7 @@ fn expr(e: &Expr) -> String {
                         999,
                         format!(
                             "api.foldCheck(items[index]??null,{})",
-                            serde_json::to_string(&crate::ast::Type::Option(item.clone())).unwrap()
+                            type_json(&crate::ast::Type::Option(item.clone()))
                         ),
                     )
                 } else {
@@ -244,7 +324,7 @@ fn expr(e: &Expr) -> String {
                         crate::limits::list_items(),
                         format!(
                             "api.foldCheck(items.slice(index),{})",
-                            serde_json::to_string(&args[0].ty).unwrap()
+                            type_json(&args[0].ty)
                         ),
                     )
                 };
@@ -265,7 +345,7 @@ fn expr(e: &Expr) -> String {
                 };
                 return format!(
                     "((items,separator)=>{{if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('join list limit'),{{code:'VALUE_REJECTED'}});return foldText(items,separator,{});}})({},{})",
-                    serde_json::to_string(item_type).unwrap(),
+                    type_json(item_type),
                     expr(&args[0]),
                     expr(&args[1])
                 );
@@ -277,38 +357,12 @@ fn expr(e: &Expr) -> String {
                     args.iter().map(expr).collect::<Vec<_>>().join(",")
                 );
             }
-            let a = expr(&args[0]);
             if crate::forms::language::BUILTINS.contains(&name.as_str()) {
                 return format!(
                     "api.formOp({},{},{})",
                     js(name),
-                    serde_json::to_string(&args[0].ty).unwrap(),
+                    type_json(&args[0].ty),
                     args.iter().map(expr).collect::<Vec<_>>().join(",")
-                );
-            }
-            if name == "changes" {
-                return format!(
-                    "api.changes({},{a},{})",
-                    serde_json::to_string(&args[0].ty).unwrap(),
-                    expr(&args[1])
-                );
-            }
-            if name == "patch_empty" {
-                return format!("api.patchEmpty({a})");
-            }
-            if let Some(alias) = name.strip_prefix("$parse:") {
-                return format!("api.parseScalar({},{a})", js(alias));
-            }
-            if name == "checked_add" || name == "compare" {
-                return format!(
-                    "api.{}({},{a},{})",
-                    if name == "checked_add" {
-                        "addScalar"
-                    } else {
-                        "compareValue"
-                    },
-                    serde_json::to_string(&args[0].ty).unwrap(),
-                    expr(&args[1])
                 );
             }
             if [
@@ -327,13 +381,39 @@ fn expr(e: &Expr) -> String {
                     "api.pure({},[{}],{})",
                     js(name),
                     args.iter().map(expr).collect::<Vec<_>>().join(","),
-                    serde_json::to_string(&e.ty).unwrap()
+                    type_json(&e.ty)
+                );
+            }
+            let a = expr(&args[0]);
+            if name == "changes" {
+                return format!(
+                    "api.changes({},{a},{})",
+                    type_json(&args[0].ty),
+                    expr(&args[1])
+                );
+            }
+            if name == "patch_empty" {
+                return format!("api.patchEmpty({a})");
+            }
+            if let Some(alias) = name.strip_prefix("$parse:") {
+                return format!("api.parseScalar({},{a})", js(alias));
+            }
+            if name == "checked_add" || name == "compare" {
+                return format!(
+                    "api.{}({},{a},{})",
+                    if name == "checked_add" {
+                        "addScalar"
+                    } else {
+                        "compareValue"
+                    },
+                    type_json(&args[0].ty),
+                    expr(&args[1])
                 );
             }
             match name.as_str() {
                 "value_or" => format!("({a}??{})", expr(&args[1])),
                 "has_value" => format!("({a}!==null)"),
-                "selection_anchor" => format!("api.anchor({}, {}, null)", js(name), expr(&args[0])),
+                "selection_anchor" => format!("api.anchor({}, {a}, null)", js(name)),
                 "range_anchor" | "key_anchor" => {
                     format!("api.anchor({}, {a}, {})", js(name), expr(&args[1]))
                 }
@@ -344,7 +424,7 @@ fn expr(e: &Expr) -> String {
                 ),
                 "document_outline" => format!(
                     "api.foldCheck(api.contentOutline({a}),{})",
-                    serde_json::to_string(&e.ty).unwrap()
+                    type_json(&e.ty)
                 ),
                 "document_value" => format!("api.contentConvert({a},'document_value')"),
                 "document_snapshot" => format!("api.contentConvert({a},'document')"),
@@ -453,7 +533,7 @@ fn fold_result(e: &Expr) -> String {
             };
             format!(
                 "((items,separator)=>{{if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('join list limit'),{{code:'VALUE_REJECTED'}});return foldText(items,separator,{});}})({},{})",
-                serde_json::to_string(item_type).unwrap(),
+                type_json(item_type),
                 fold_result(&args[0]),
                 expr(&args[1])
             )
@@ -823,6 +903,18 @@ fn actor_code_template(
     lowered: &super::lowering::LoweredTemplate,
     folds: bool,
 ) -> String {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTOR_TYPES.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    ACTOR_TYPES.with(|cell| {
+        *cell.borrow_mut() = Some(TypeInterner::default());
+    });
+    let _guard = Guard;
     let helpers = if folds { FOLD_HELPERS } else { "" };
     let interactions=a.interactions.iter().map(|i|format!("[{}]:(source,target)=>{{const locals={{$dragSource:source,$dragTarget:target}};const d=computed(token);return {};}}",js(&i.name),expr(&i.accept))).collect::<Vec<_>>().join(",");
     let values = &lowered.values;
@@ -872,9 +964,14 @@ fn actor_code_template(
         .collect::<Vec<_>>()
         .join(",");
     let slots = slot_program(values, "");
-    format!(
-        "(()=>{{{helpers}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});}})()"
-    )
+    let interner = ACTOR_TYPES
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    let body = format!(
+        "const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
+    );
+    let (types_decl, body) = interner.finish(body);
+    format!("(()=>{{{helpers}{types_decl}{body}}})()")
 }
 pub(super) fn emit_mode_at(
     checked: &Checked<'_>,
@@ -972,18 +1069,14 @@ fn emit_environment_scoped(
     } else {
         String::new()
     };
-    let mut scalars = crate::language::builtins::scalars().clone();
-    if checked.formatting.is_some() {
-        scalars.extend(crate::language::formatting::scalars().clone());
-    }
-    scalars.extend(p.scalars.clone());
+    let runtime_schemas = super::runtime_schemas::select(checked);
     let is_uix = checked.features.profile == super::profile::Profile::Uix1;
     let native_aria = if is_uix {
         json!({"roles":super::native_aria::roles(),"states":super::native_aria::states()})
     } else {
         json!({"roles":{},"states":{}})
     };
-    let config = json!({"nativeAria":native_aria,"features":checked.features,"scalars":scalars,"unions":checked.unions,"providers":checked.deployment.operations,"records":checked.schemas,"data":data,"actors":actors,"policy":{"actors":checked.authority.actors,"capabilities":checked.authority.capabilities,"operations":checked.authority.operations}});
+    let config = json!({"nativeAria":native_aria,"features":checked.features,"scalars":runtime_schemas.scalars,"unions":runtime_schemas.unions,"providers":checked.deployment.operations,"records":runtime_schemas.records,"data":data,"actors":actors,"policy":{"actors":checked.authority.actors,"capabilities":checked.authority.capabilities,"operations":checked.authority.operations}});
     let has_feature = |name: &str| checked.features.required_features.iter().any(|f| f == name);
     let has_adapter = |name: &str| {
         checked.deployment.operations.values().any(|b| {

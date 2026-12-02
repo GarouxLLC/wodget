@@ -29,6 +29,11 @@ whole-compiler proof or noninterference claim.
   subsystems (document value store/services, document reader, document editor,
   drag engine, canvas/timer host adapters, and `web-uix-1` ARIA tables) emit
   only when admitted by `Checked`, falling back to fail-closed stubs otherwise.
+- **Reachable runtime schemas and interned type descriptors:** Compile-time
+  checking retains every declared record, union, and scalar in `Checked`, while
+  emitted `program` metadata prunes unreachable imported module (`M$...`)
+  schemas and actor code interns repeated structured type descriptors into
+  frozen `$t` tables.
 
 ## Provider-neutral targets (`pn2`)
 

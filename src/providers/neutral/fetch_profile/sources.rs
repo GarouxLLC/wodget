@@ -702,6 +702,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/runtime_schemas.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/runtime_schemas.rs"
+        )),
+    ),
+    (
         "src/backends/web/service_contracts.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
