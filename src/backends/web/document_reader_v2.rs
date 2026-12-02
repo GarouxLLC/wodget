@@ -187,36 +187,24 @@ pub(crate) fn extend(source: String) -> String {
         );
         source = source.replacen(from, to, 1);
     }
-    // Reuse the editor's exact scalar conversions, with a shared definition in
-    // v2 bundles. Their legacy emitted spelling remains unchanged otherwise.
-    let mut helpers = String::new();
-    for (name, target) in [
-        ("scalarOffset", "documentScalarOffset"),
-        ("domOffset", "documentDomOffset"),
-    ] {
-        let start = format!(" const {name}=");
-        let at = source.find(&start).expect("editor position helper");
-        let end = at + source[at..].find('\n').expect("position helper line");
-        let definition = source[at + start.len()..end]
-            .trim_end_matches(';')
-            .to_owned();
-        source.replace_range(at..end, &format!(" const {name}={target};"));
-        helpers.push_str(&format!("const {target}={definition};\n"));
-    }
+    assert_eq!(
+        source.matches("const documentScalarOffset=").count(),
+        1,
+        "shared scalar offset helper missing"
+    );
+    assert_eq!(
+        source.matches("const documentDomOffset=").count(),
+        1,
+        "shared DOM offset helper missing"
+    );
     let source = source.replacen(
         "'UIX-07.reader','UIX-07.editor'",
         "'UIX-07.reader','UIX-07.reader.v2','UIX-07.editor'",
         1,
     );
-    assert_eq!(
-        source.matches("function createDocumentEditorDom(").count(),
-        1
-    );
-    source.replacen(
-        "function createDocumentEditorDom(",
-        &format!("{helpers}\n{SOURCE}\nfunction createDocumentEditorDom("),
-        1,
-    )
+    let at = "const viewServices=new Set()";
+    assert_eq!(source.matches(at).count(), 1);
+    source.replacen(at, &format!("{SOURCE}\n{at}"), 1)
 }
 
 pub(crate) const SOURCE: &str = r#"
