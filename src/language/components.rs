@@ -715,6 +715,13 @@ pub(crate) fn instantiate(
         r.scoped_states
             .insert(state.field.name.clone(), (instance, state));
     }
+    let selected_fills = super::slots::select_fills(children);
+    let mut prop_fmt_ctx = super::resolver::PropFmtCtx::new(r.program, r.fn_info);
+    let prop_fmt_frame = (!selected_fills.is_empty()).then(|| super::resolver::FillFrame {
+        fills: &selected_fills,
+        ctx_id: prop_fmt_ctx.alloc_fill_ctx(),
+        parent: None,
+    });
     let mut env = Substitutions::new();
     let mut reference_aliases = vec![];
     let mut handlers = BTreeMap::new();
@@ -762,7 +769,15 @@ pub(crate) fn instantiate(
                     .iter()
                     .find(|p| p.name == *name)
                     .ok_or_else(|| err(format!("unknown prop {name}")))?;
-                let mut typed = r.expression_expected(value, &prop.ty)?;
+                let prop_fmt = prop_fmt_ctx.component_prop(c, &prop.name, prop_fmt_frame.as_ref());
+                if prop_fmt {
+                    r.in_formatting_context += 1;
+                }
+                let resolved = r.expression_expected(value, &prop.ty);
+                if prop_fmt {
+                    r.in_formatting_context -= 1;
+                }
+                let mut typed = resolved?;
                 if !crate::types::assignable(&typed.ty, &prop.ty) {
                     return Err(err(format!("prop {name} has wrong type")));
                 }
@@ -832,7 +847,15 @@ pub(crate) fn instantiate(
             .get(&prop.name)
             .ok_or_else(|| err(format!("missing required prop {} on {name}", prop.name)))?;
         let value = expression(default, &env);
-        let mut typed = r.expression_expected(&value, &prop.ty)?;
+        let prop_fmt = prop_fmt_ctx.component_prop(c, &prop.name, prop_fmt_frame.as_ref());
+        if prop_fmt {
+            r.in_formatting_context += 1;
+        }
+        let resolved = r.expression_expected(&value, &prop.ty);
+        if prop_fmt {
+            r.in_formatting_context -= 1;
+        }
+        let mut typed = resolved?;
         let mut referenced = BTreeSet::new();
         names(default, &mut referenced);
         for name in referenced {
@@ -1412,13 +1435,37 @@ pub(crate) fn check_templates(
     target: &'static super::target::Target,
     work: &mut super::resolver::WorkBudget,
 ) -> Result<Vec<ir::Component>, Diagnostic> {
-    check_templates_with_warnings(p, policy, target, work, &mut vec![], &mut false)
+    check_templates_with_warnings(
+        p,
+        policy,
+        target,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        work,
+        &mut vec![],
+        &mut false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_templates_with_warnings(
     p: &Program,
     policy: &super::authority::Authority<'_>,
     target: &'static super::target::Target,
+    live_shared_functions: Option<
+        &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    >,
+    compile_shared_functions: Option<
+        &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    >,
+    live_components: Option<&BTreeSet<usize>>,
+    active_components: Option<&BTreeSet<usize>>,
+    active_slot_fallbacks: Option<&BTreeSet<(usize, String)>>,
+    fn_info: Option<&super::resolver::ProgramFunctionInfo>,
     work: &mut super::resolver::WorkBudget,
     warnings: &mut Vec<Diagnostic>,
     has_default_match: &mut bool,
@@ -1431,9 +1478,42 @@ pub(crate) fn check_templates_with_warnings(
             policy,
             target,
         )?;
+        let is_live = live_components.is_none_or(|live| live.contains(&id));
+        let is_replaced_fallback_only =
+            is_live && active_components.is_some_and(|active| !active.contains(&id));
+        let shared_for_component = if is_live {
+            live_shared_functions
+        } else {
+            compile_shared_functions.or(live_shared_functions)
+        };
+        if let Some(shared) = shared_for_component {
+            r = r.with_shared_functions(shared);
+        }
+        if let Some(compile_shared) = compile_shared_functions {
+            r = r.with_compile_shared_functions(compile_shared);
+            if is_replaced_fallback_only {
+                r.fallback_to_compile_shared = 1;
+            }
+        }
+        r.current_component_id = Some(id);
+        if let Some(active_fallbacks) = active_slot_fallbacks {
+            r = r.with_active_slot_fallbacks(active_fallbacks);
+        }
+        if let Some(info) = fn_info {
+            r = r.with_function_info(info);
+        }
+        let mut prop_fmt_ctx = super::resolver::PropFmtCtx::new(p, r.fn_info);
         for prop in &c.props {
             if let Some(default) = c.defaults.get(&prop.name) {
-                let value = r.expression(default)?;
+                let prop_fmt = prop_fmt_ctx.component_prop(c, &prop.name, None);
+                if prop_fmt {
+                    r.in_formatting_context += 1;
+                }
+                let resolved = r.expression(default);
+                if prop_fmt {
+                    r.in_formatting_context -= 1;
+                }
+                let value = resolved?;
                 if !crate::types::assignable(&value.ty, &prop.ty) {
                     return Err(Diagnostic::new(
                         "UIX_PROP_DEFAULT",

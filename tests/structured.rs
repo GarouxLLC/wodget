@@ -29,7 +29,7 @@ fn reject(from: &str, to: &str, code: &str) {
 fn crm_emits_typed_resources_and_statements() {
     let a = compile(SOURCE, &policy()).unwrap();
     let ir: serde_json::Value = serde_json::from_str(&a.files["ir.json"]).unwrap();
-    assert_eq!(ir["schema_version"], 54);
+    assert_eq!(ir["schema_version"], 56);
     assert_eq!(
         ir["actors"]
             .as_array()

@@ -283,6 +283,64 @@ pub(super) fn arguments(
         .collect()
 }
 #[derive(Clone)]
+pub(super) struct SelectedFill<'a> {
+    pub bindings: BTreeMap<&'a str, &'a str>,
+    pub body: Vec<&'a Node>,
+}
+
+/// Extracts caller-supplied `<fill>` overrides and any implicit `"children"` fill
+/// (containing only ordinary non-`<fill>` children) from a component element's child
+/// AST nodes, matching the exact partitioning rules of `components::instantiate`.
+pub(super) fn select_fills<'a>(children: &'a [Node]) -> BTreeMap<&'a str, SelectedFill<'a>> {
+    let mut fills: BTreeMap<&'a str, SelectedFill<'a>> = BTreeMap::new();
+    let mut default_children: Vec<&'a Node> = Vec::new();
+    for child in children {
+        if let Node::Element {
+            tag,
+            attributes,
+            children: cbody,
+            ..
+        } = child
+            && tag == "fill"
+        {
+            let Some(fname) = attributes.iter().find_map(|a| match a {
+                Attribute::Static { name, value, .. } if name == "name" => Some(value.as_str()),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let mut bindings = BTreeMap::new();
+            for a in attributes {
+                if let Attribute::Static { name, value, .. } = a
+                    && let Some(param) = name.strip_prefix("let:")
+                {
+                    bindings.insert(param, value.as_str());
+                }
+            }
+            fills.insert(
+                fname,
+                SelectedFill {
+                    bindings,
+                    body: cbody.iter().collect(),
+                },
+            );
+        } else {
+            default_children.push(child);
+        }
+    }
+    if !default_children.is_empty() && !fills.contains_key("children") {
+        fills.insert(
+            "children",
+            SelectedFill {
+                bindings: BTreeMap::new(),
+                body: default_children,
+            },
+        );
+    }
+    fills
+}
+
+#[derive(Clone)]
 pub(super) struct Fill {
     pub span: Span,
     pub bindings: BTreeMap<String, String>,
