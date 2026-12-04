@@ -597,13 +597,16 @@ pub(crate) fn validate(p: &Program) -> Result<(), Diagnostic> {
         p: &Program,
         name: &str,
         path: &mut Vec<String>,
-        done: &mut BTreeSet<String>,
-    ) -> Result<(), Diagnostic> {
+        heights: &mut BTreeMap<String, usize>,
+    ) -> Result<usize, Diagnostic> {
         if path.iter().any(|n| n == name) || path.len() >= crate::limits::component_depth() {
             return Err(err("recursive/deep component composition"));
         }
-        if done.contains(name) {
-            return Ok(());
+        if let Some(&height) = heights.get(name) {
+            if path.len() + height > crate::limits::component_depth() {
+                return Err(err("recursive/deep component composition"));
+            }
+            return Ok(height);
         }
         let c = p
             .components
@@ -611,12 +614,13 @@ pub(crate) fn validate(p: &Program) -> Result<(), Diagnostic> {
             .find(|c| c.name == name)
             .ok_or_else(|| err(format!("unknown component {name}")))?;
         path.push(name.into());
+        let mut height = 1;
         let mut pending: Vec<_> = c.view.iter().collect();
         while let Some(n) = pending.pop() {
             match n {
                 Node::Element { tag, children, .. } => {
                     if tag.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                        visit(p, tag, path, done)?;
+                        height = height.max(1 + visit(p, tag, path, heights)?);
                     }
                     pending.extend(children);
                 }
@@ -629,12 +633,12 @@ pub(crate) fn validate(p: &Program) -> Result<(), Diagnostic> {
             }
         }
         path.pop();
-        done.insert(name.into());
-        Ok(())
+        heights.insert(name.into(), height);
+        Ok(height)
     }
-    let mut done = BTreeSet::new();
+    let mut heights = BTreeMap::new();
     for c in &p.components {
-        visit(p, &c.name, &mut vec![], &mut done)?;
+        visit(p, &c.name, &mut vec![], &mut heights)?;
     }
     Ok(())
 }
@@ -715,6 +719,16 @@ pub(crate) fn instantiate(
         r.scoped_states
             .insert(state.field.name.clone(), (instance, state));
     }
+    let mut prop_fmt_ctx = super::resolver::PropFmtCtx::new(r.program, r.fn_info);
+    let mut prop_fmt_frame = None;
+    let mut prop_formats = |name: &str, work: &mut usize| -> Result<bool, Diagnostic> {
+        let frame = *prop_fmt_frame.get_or_insert_with(|| {
+            prop_fmt_ctx.intern_fills(&super::slots::select_fills(children), 0, c, attrs)
+        });
+        let formats = prop_fmt_ctx.component_prop(c, name, frame);
+        prop_fmt_ctx.account(work)?;
+        Ok(formats)
+    };
     let mut env = Substitutions::new();
     let mut reference_aliases = vec![];
     let mut handlers = BTreeMap::new();
@@ -762,7 +776,15 @@ pub(crate) fn instantiate(
                     .iter()
                     .find(|p| p.name == *name)
                     .ok_or_else(|| err(format!("unknown prop {name}")))?;
-                let mut typed = r.expression_expected(value, &prop.ty)?;
+                let prop_fmt = prop_formats(&prop.name, &mut r.composition_work)?;
+                if prop_fmt {
+                    r.in_formatting_context += 1;
+                }
+                let resolved = r.expression_expected(value, &prop.ty);
+                if prop_fmt {
+                    r.in_formatting_context -= 1;
+                }
+                let mut typed = resolved?;
                 if !crate::types::assignable(&typed.ty, &prop.ty) {
                     return Err(err(format!("prop {name} has wrong type")));
                 }
@@ -832,7 +854,15 @@ pub(crate) fn instantiate(
             .get(&prop.name)
             .ok_or_else(|| err(format!("missing required prop {} on {name}", prop.name)))?;
         let value = expression(default, &env);
-        let mut typed = r.expression_expected(&value, &prop.ty)?;
+        let prop_fmt = prop_formats(&prop.name, &mut r.composition_work)?;
+        if prop_fmt {
+            r.in_formatting_context += 1;
+        }
+        let resolved = r.expression_expected(&value, &prop.ty);
+        if prop_fmt {
+            r.in_formatting_context -= 1;
+        }
+        let mut typed = resolved?;
         let mut referenced = BTreeSet::new();
         names(default, &mut referenced);
         for name in referenced {
@@ -1412,13 +1442,33 @@ pub(crate) fn check_templates(
     target: &'static super::target::Target,
     work: &mut super::resolver::WorkBudget,
 ) -> Result<Vec<ir::Component>, Diagnostic> {
-    check_templates_with_warnings(p, policy, target, work, &mut vec![], &mut false)
+    check_templates_with_warnings(
+        p,
+        policy,
+        target,
+        None,
+        None,
+        None,
+        None,
+        work,
+        &mut vec![],
+        &mut false,
+    )
 }
 
-pub(crate) fn check_templates_with_warnings(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn check_templates_with_warnings(
     p: &Program,
     policy: &super::authority::Authority<'_>,
     target: &'static super::target::Target,
+    live_shared_functions: Option<
+        &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    >,
+    compile_shared_functions: Option<
+        &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    >,
+    live_plan: Option<&super::check::LiveSharedPlan>,
+    fn_info: Option<&super::resolver::ProgramFunctionInfo>,
     work: &mut super::resolver::WorkBudget,
     warnings: &mut Vec<Diagnostic>,
     has_default_match: &mut bool,
@@ -1431,9 +1481,40 @@ pub(crate) fn check_templates_with_warnings(
             policy,
             target,
         )?;
+        r.composition_work = live_plan.map_or(0, |plan| plan.component_work[id]);
+        let is_live = live_plan.is_none_or(|plan| plan.live_components.contains(&id));
+        let is_replaced_fallback_only =
+            is_live && live_plan.is_some_and(|plan| !plan.active_components.contains(&id));
+        let shared_for_component = if is_live {
+            live_shared_functions
+        } else {
+            compile_shared_functions.or(live_shared_functions)
+        };
+        if let Some(shared) = shared_for_component {
+            r = r.with_shared_functions(shared);
+        }
+        if let Some(compile_shared) = compile_shared_functions {
+            r = r.with_compile_shared_functions(compile_shared);
+            if is_replaced_fallback_only {
+                r.fallback_to_compile_shared = 1;
+            }
+        }
+        r.current_component_id = Some(id);
+        if let Some(plan) = live_plan {
+            r = r.with_active_slot_fallbacks(&plan.active_slot_fallbacks);
+        }
+        if let Some(info) = fn_info {
+            r = r.with_function_info(info);
+        }
         for prop in &c.props {
             if let Some(default) = c.defaults.get(&prop.name) {
-                let value = r.expression(default)?;
+                // Template validation discards this value. Its own formatting
+                // calls validate their inputs. A mount applies the consuming
+                // prop's formatting context when it actually selects the default.
+                r.fallback_to_compile_shared += 1;
+                let resolved = r.expression(default);
+                r.fallback_to_compile_shared -= 1;
+                let value = resolved?;
                 if !crate::types::assignable(&value.ty, &prop.ty) {
                     return Err(Diagnostic::new(
                         "UIX_PROP_DEFAULT",
@@ -1503,6 +1584,31 @@ pub(crate) fn check_templates_with_warnings(
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn composition_depth_is_independent_of_declaration_order() {
+        let limit = crate::limits::component_depth();
+        let mut declarations = vec!["component C0 { view { <p>leaf</p> } }".to_string()];
+        for i in 1..=limit {
+            let child = i - 1;
+            declarations.push(format!(
+                "component C{i} {{ view {{ <C{child}></C{child}> }} }}"
+            ));
+        }
+        for depth in [limit, limit + 1] {
+            let decls = &declarations[..depth];
+            for ordered in [
+                decls.join("\n"),
+                decls.iter().rev().cloned().collect::<Vec<_>>().join("\n"),
+            ] {
+                let source = format!(
+                    r#"app "Depth" {{ layout workspace; {ordered} actor main {{ view {{ <p>ok</p> }} }} }}"#
+                );
+                let program = crate::parser::parse(&source).unwrap();
+                assert_eq!(validate(&program).is_ok(), depth == limit);
+            }
+        }
+    }
 
     #[test]
     fn nested_origins_and_repeated_fills_do_not_spend_syntax_budget() {

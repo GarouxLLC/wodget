@@ -15,6 +15,228 @@ struct TypeInterner {
     uses_thunk: bool,
     uses_cat: bool,
     uses_app: bool,
+    used_fns: std::collections::BTreeSet<String>,
+    fn_lazy_params: BTreeMap<String, Vec<bool>>,
+    active_lazy_params: std::collections::BTreeSet<String>,
+    has_shared: bool,
+    derived_has_call: Vec<bool>,
+}
+
+fn expr_reaches_user_call(e: &Expr, derived_has_call: &[bool]) -> bool {
+    match &e.kind {
+        ExprKind::UserCall { .. } => true,
+        ExprKind::Derived { index, .. } => derived_has_call.get(*index).copied().unwrap_or(false),
+        ExprKind::Let { bindings, body } => {
+            bindings
+                .iter()
+                .any(|(_, v)| expr_reaches_user_call(v, derived_has_call))
+                || expr_reaches_user_call(body, derived_has_call)
+        }
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+            expr_reaches_user_call(a, derived_has_call)
+        }
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Transform {
+            items: a, body: b, ..
+        } => {
+            expr_reaches_user_call(a, derived_has_call)
+                || expr_reaches_user_call(b, derived_has_call)
+        }
+        ExprKind::If(a, b, c)
+        | ExprKind::Fold {
+            items: a,
+            initial: b,
+            body: c,
+            ..
+        } => {
+            expr_reaches_user_call(a, derived_has_call)
+                || expr_reaches_user_call(b, derived_has_call)
+                || expr_reaches_user_call(c, derived_has_call)
+        }
+        ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_reaches_user_call(items, derived_has_call)
+                || other
+                    .as_deref()
+                    .is_some_and(|o| expr_reaches_user_call(o, derived_has_call))
+                || expr_reaches_user_call(body, derived_has_call)
+        }
+        ExprKind::Record(fields) => fields
+            .iter()
+            .any(|(_, v)| expr_reaches_user_call(v, derived_has_call)),
+        ExprKind::List(items) | ExprKind::Call(_, items) => items
+            .iter()
+            .any(|v| expr_reaches_user_call(v, derived_has_call)),
+        ExprKind::Match { value, arms } => {
+            expr_reaches_user_call(value, derived_has_call)
+                || arms
+                    .iter()
+                    .any(|a| expr_reaches_user_call(&a.body, derived_has_call))
+        }
+        ExprKind::Reference { owner, key, .. } => {
+            owner
+                .as_deref()
+                .is_some_and(|o| expr_reaches_user_call(o, derived_has_call))
+                || key
+                    .as_deref()
+                    .is_some_and(|k| expr_reaches_user_call(k, derived_has_call))
+        }
+        ExprKind::Literal(_) | ExprKind::Source(_) => false,
+    }
+}
+
+fn expr_has_user_call(e: &Expr) -> bool {
+    expr_reaches_user_call(e, &[])
+}
+
+fn stmts_have_user_call(stmts: &[crate::ir::Statement]) -> bool {
+    use crate::ir::Statement as S;
+    stmts.iter().any(|s| match s {
+        S::Emit {
+            argument,
+            arguments,
+            ..
+        } => expr_has_user_call(argument) || arguments.iter().any(expr_has_user_call),
+        S::For { items, body, .. } => expr_has_user_call(items) || stmts_have_user_call(body),
+        S::InvokeUpdate { current, value, .. } | S::Update { current, value, .. } => {
+            expr_has_user_call(current) || expr_has_user_call(value)
+        }
+        S::Set { value, .. }
+        | S::Invoke {
+            argument: value, ..
+        }
+        | S::Await {
+            argument: value, ..
+        } => expr_has_user_call(value),
+        S::Match { value, arms, .. } => {
+            expr_has_user_call(value) || arms.iter().any(|a| stmts_have_user_call(&a.body))
+        }
+        S::ResourceCommand { key, .. } => key.as_ref().is_some_and(expr_has_user_call),
+        S::Invalidate { predicate, .. } => expr_has_user_call(predicate),
+        S::If {
+            condition, yes, no, ..
+        } => expr_has_user_call(condition) || stmts_have_user_call(yes) || stmts_have_user_call(no),
+        S::CancelAction(_, _) | S::Cancel(_, _) | S::Refresh(_, _) => false,
+    })
+}
+
+fn slots_have_user_call(slots: &[super::lowering::Slot]) -> bool {
+    use super::lowering::Slot;
+    slots.iter().any(|s| match s {
+        Slot::Value(e) => expr_has_user_call(e),
+        Slot::Scope(_, b) => slots_have_user_call(&b.values),
+        Slot::If(c, y, n) => {
+            expr_has_user_call(c)
+                || slots_have_user_call(&y.values)
+                || slots_have_user_call(&n.values)
+        }
+        Slot::Each(items, _, key, body) => {
+            expr_has_user_call(items)
+                || expr_has_user_call(key)
+                || slots_have_user_call(&body.values)
+        }
+    })
+}
+
+fn actor_has_user_call(a: &Actor, lowered: &super::lowering::LoweredTemplate) -> bool {
+    a.derived.iter().any(|d| expr_has_user_call(&d.value))
+        || a.resources.iter().any(|r| {
+            expr_has_user_call(&r.argument)
+                || r.when.as_ref().is_some_and(expr_has_user_call)
+                || r.watch.as_ref().is_some_and(expr_has_user_call)
+        })
+        || a.interactions.iter().any(|i| expr_has_user_call(&i.accept))
+        || a.actions.iter().any(|act| stmts_have_user_call(&act.body))
+        || slots_have_user_call(&lowered.values)
+        || lowered
+            .events
+            .iter()
+            .any(|e| e.arguments.iter().any(expr_has_user_call))
+}
+
+fn reaches_user_call(e: &Expr) -> bool {
+    ACTOR_TYPES.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|i| i.has_shared && expr_reaches_user_call(e, &i.derived_has_call))
+    })
+}
+
+fn wrap_eval_if(needs_run: bool, code: String) -> String {
+    if needs_run {
+        format!("$run(()=>({code}))")
+    } else {
+        code
+    }
+}
+
+fn top_expr(e: &Expr) -> String {
+    wrap_eval_if(reaches_user_call(e), expr(e))
+}
+
+fn ir_must_eval(e: &Expr, param: &str, fn_lazy_params: &BTreeMap<String, Vec<bool>>) -> bool {
+    match &e.kind {
+        ExprKind::Source(SourceRef::Local { name }) => name == param,
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+            ir_must_eval(a, param, fn_lazy_params)
+        }
+        ExprKind::Binary(BinaryOp::And | BinaryOp::Or, a, _) => {
+            ir_must_eval(a, param, fn_lazy_params)
+        }
+        ExprKind::Binary(_, a, b) => {
+            ir_must_eval(a, param, fn_lazy_params) || ir_must_eval(b, param, fn_lazy_params)
+        }
+        ExprKind::If(c, yes, no) => {
+            ir_must_eval(c, param, fn_lazy_params)
+                || (ir_must_eval(yes, param, fn_lazy_params)
+                    && ir_must_eval(no, param, fn_lazy_params))
+        }
+        ExprKind::Match { value, arms } => {
+            ir_must_eval(value, param, fn_lazy_params)
+                || (!arms.is_empty()
+                    && arms.iter().all(|a| {
+                        a.binding.as_deref() != Some(param)
+                            && ir_must_eval(&a.body, param, fn_lazy_params)
+                    }))
+        }
+        ExprKind::Let { bindings, body } => {
+            bindings
+                .iter()
+                .any(|(n, v)| !n.starts_with("$letlazy") && ir_must_eval(v, param, fn_lazy_params))
+                || (!bindings.iter().any(|(n, _)| n == param)
+                    && ir_must_eval(body, param, fn_lazy_params))
+        }
+        ExprKind::Record(fields) => fields
+            .iter()
+            .any(|(_, v)| ir_must_eval(v, param, fn_lazy_params)),
+        ExprKind::Call(name, items) if name == "value_or" => items
+            .first()
+            .is_some_and(|v| ir_must_eval(v, param, fn_lazy_params)),
+        ExprKind::List(items) | ExprKind::Call(_, items) => {
+            items.iter().any(|v| ir_must_eval(v, param, fn_lazy_params))
+        }
+        ExprKind::Transform { items, .. } => ir_must_eval(items, param, fn_lazy_params),
+        ExprKind::PairTransform { items, other, .. } => {
+            ir_must_eval(items, param, fn_lazy_params)
+                || other
+                    .as_deref()
+                    .is_some_and(|o| ir_must_eval(o, param, fn_lazy_params))
+        }
+        ExprKind::Fold { items, initial, .. } => {
+            ir_must_eval(items, param, fn_lazy_params)
+                || ir_must_eval(initial, param, fn_lazy_params)
+        }
+        ExprKind::UserCall { name, arguments } => {
+            fn_lazy_params.get(name).is_some_and(|lazy_mask| {
+                arguments
+                    .iter()
+                    .zip(lazy_mask)
+                    .any(|(arg, &is_lazy)| !is_lazy && ir_must_eval(arg, param, fn_lazy_params))
+            })
+        }
+        _ => false,
+    }
 }
 
 impl TypeInterner {
@@ -154,6 +376,36 @@ fn emit_let(bindings: &[(String, Expr)], body_js: String) -> String {
 }
 fn expr(e: &Expr) -> String {
     match &e.kind {
+        ExprKind::UserCall { name, arguments } => {
+            let lazy_mask = ACTOR_TYPES.with(|cell| {
+                if let Some(interner) = cell.borrow_mut().as_mut() {
+                    interner.used_fns.insert(name.clone());
+                    interner
+                        .fn_lazy_params
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            });
+            let mut args_js = Vec::with_capacity(arguments.len() + 1);
+            args_js.push(format!("$fn[{}]", js(name)));
+            for (i, arg) in arguments.iter().enumerate() {
+                let a = expr(arg);
+                if lazy_mask.get(i) == Some(&true) {
+                    ACTOR_TYPES.with(|cell| {
+                        if let Some(interner) = cell.borrow_mut().as_mut() {
+                            interner.uses_thunk = true;
+                        }
+                    });
+                    args_js.push(format!("$th(()=>{a})"));
+                } else {
+                    args_js.push(a);
+                }
+            }
+            format!("$call({})", args_js.join(","))
+        }
         ExprKind::Let { bindings, body } => emit_let(bindings, expr(body)),
         ExprKind::PairTransform { .. } => pair_transform(e, false),
         ExprKind::Fold {
@@ -287,7 +539,13 @@ fn expr(e: &Expr) -> String {
             }
         }
         ExprKind::Source(SourceRef::Local { name }) => {
-            if name.starts_with("$letlazy") {
+            let is_lazy = name.starts_with("$letlazy")
+                || ACTOR_TYPES.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .is_some_and(|interner| interner.active_lazy_params.contains(name))
+                });
+            if is_lazy {
                 format!("locals[{}]()", js(name))
             } else {
                 format!("locals[{}]", js(name))
@@ -800,15 +1058,15 @@ fn statements(body: &[crate::ir::Statement]) -> String {
     use crate::ir::Statement as S;
     body.iter()
         .map(|s| match s {
-            S::Emit { binding, argument, arguments, .. } => format!("((output,outer)=>{{const locals={{...outer,[{}]:output}};api.emit(token,{},output,[{}]);}})({},locals);",js(binding),js(binding),arguments.iter().map(expr).collect::<Vec<_>>().join(","),expr(argument)),
-            S::For{binding,items,limit,body, .. }=>format!("{{const sequence=api.iterate(token,{},{}),outer=locals;for(const item of sequence){{api.current(token);const locals={{...outer,[{}]:item}};{} }}d=computed(token);}}",expr(items),limit,js(binding),statements(body)),
+            S::Emit { binding, argument, arguments, .. } => format!("((output,outer)=>{{const locals={{...outer,[{}]:output}};api.emit(token,{},output,{});}})({},locals);",js(binding),js(binding),wrap_eval_if(arguments.iter().any(reaches_user_call), format!("[{}]",arguments.iter().map(expr).collect::<Vec<_>>().join(","))),top_expr(argument)),
+            S::For{binding,items,limit,body, .. }=>format!("{{const sequence=api.iterate(token,{},{}),outer=locals;for(const item of sequence){{api.current(token);const locals={{...outer,[{}]:item}};{} }}d=computed(token);}}",top_expr(items),limit,js(binding),statements(body)),
             S::InvokeUpdate {capability,binding,current,value, .. } => format!(
                 "api.current(token);((locals)=>{{api.invoke(token,{},{});}})({{...locals,[{}]:{}}});d=computed(token);",
-                js(&capability.name),expr(value),js(binding),expr(current)
+                js(&capability.name),top_expr(value),js(binding),top_expr(current)
             ),
             S::Update {scope,path,binding,current,value, .. } => {
                 let setter=if let Some(scope)=scope {format!("api.setScope(token,locals[{}],",js(&format!("$scope{}",scope.0)))}else{"api.set(token,".into()};
-                format!("api.current(token);((locals)=>{{{setter}{},{});}})({{...locals,[{}]:{}}});d=computed(token);",serde_json::to_string(path).unwrap(),expr(value),js(binding),expr(current))
+                format!("api.current(token);((locals)=>{{{setter}{},{});}})({{...locals,[{}]:{}}});d=computed(token);",serde_json::to_string(path).unwrap(),top_expr(value),js(binding),top_expr(current))
             }
             S::Set {
                 scope: Some(scope),
@@ -817,7 +1075,7 @@ fn statements(body: &[crate::ir::Statement]) -> String {
                 "api.setScope(token,locals[{}],{},{});d=computed(token);",
                 js(&format!("$scope{}", scope.0)),
                 serde_json::to_string(path).unwrap(),
-                expr(value)
+                top_expr(value)
             ),
             S::Set {
                 scope: None,
@@ -825,14 +1083,14 @@ fn statements(body: &[crate::ir::Statement]) -> String {
                 value, .. } => format!(
                 "api.set(token,{},{});d=computed(token);",
                 serde_json::to_string(path).unwrap(),
-                expr(value)
+                top_expr(value)
             ),
             S::Invoke {
                 capability,
                 argument, .. } => format!(
                 "api.invoke(token,{},{});d=computed(token);",
                 js(&capability.name),
-                expr(argument)
+                top_expr(argument)
             ),
             S::Await {
                 name,
@@ -846,21 +1104,21 @@ fn statements(body: &[crate::ir::Statement]) -> String {
                     .unwrap_or_default(),
                 if *settled {"settled"} else {"mutate"},
                 js(operation),
-                expr(argument),
+                top_expr(argument),
                 serde_json::to_string(effect).unwrap()
             ),
             S::Match {value,arms, .. } => {
                 let cases=arms.iter().map(|crate::ir::MatchArm { variant: pattern, binding, body, .. }|format!("{}:{{const locals={{...outer{}}};{}break;}}",match_case(pattern),binding.as_ref().map(|n|format!(",[{}]:matched.value",js(n))).unwrap_or_default(),statements(body))).collect::<String>();
-                format!("{{const matched={},outer=locals;switch(matched.tag){{{cases}}}}}",match_value(value))
+                format!("{{const matched={},outer=locals;switch(matched.tag){{{cases}}}}}",wrap_eval_if(reaches_user_call(value), match_value(value)))
             }
             S::CancelAction(name, _) => format!("api.cancelAction(token,{});d=computed(token);",js(name)),
             S::Cancel(name, _) => format!("api.cancel(token,{});d=computed(token);", js(name)),
             S::Refresh(name, _) => format!("api.refresh(token,{});d=computed(token);", js(name)),
-            S::ResourceCommand{command,name,key, .. }=>format!("api.queryCommand(token,{},{},{});d=computed(token);",js(command),js(name),key.as_ref().map(expr).unwrap_or("null".into())),
-            S::Invalidate{query,input,result,predicate,..}=>format!("{{const localsOuter=locals;api.invalidateQuery(token,{},(queryInput,queryResult)=>{{const locals={{...localsOuter,[{}]:queryInput,[{}]:queryResult}};return {};}});}}d=computed(token);",js(query),js(input),js(result),expr(predicate)),
+            S::ResourceCommand{command,name,key, .. }=>format!("api.queryCommand(token,{},{},{});d=computed(token);",js(command),js(name),key.as_ref().map(top_expr).unwrap_or("null".into())),
+            S::Invalidate{query,input,result,predicate,..}=>format!("{{const localsOuter=locals;api.invalidateQuery(token,{},(queryInput,queryResult)=>{{const locals={{...localsOuter,[{}]:queryInput,[{}]:queryResult}};return {};}});}}d=computed(token);",js(query),js(input),js(result),top_expr(predicate)),
             S::If { condition, yes, no, .. } => format!(
                 "if({}){{{}}}else{{{}}}",
-                expr(condition),
+                top_expr(condition),
                 statements(yes),
                 statements(no)
             ),
@@ -884,17 +1142,17 @@ fn slot_program(values: &[super::lowering::Slot], prefix: &str) -> String {
                         id.0,
                         js(&format!("/c{}", id.0))
                     ),
-                    Slot::Value(e) => expr(e),
+                    Slot::Value(e) => top_expr(e),
                     Slot::If(c, y, n) => format!(
                         "({}? [true,{}]:[false,{}])",
-                        expr(c),
+                        top_expr(c),
                         slot_program(&y.values, &format!("{binding}/y/")),
                         slot_program(&n.values, &format!("{binding}/n/"))
                     ),
                     Slot::Each(items, name, key, body) => format!(
                         "{}.map(item=>((locals)=>{{const key={};return [key,((locals)=>{})({{...locals,$path:locals.$path+{}+JSON.stringify(key)}})];}})({{...locals,[{}]:item}}))",
-                        expr(items),
-                        expr(key),
+                        top_expr(items),
+                        top_expr(key),
                         slot_program(&body.values, &format!("{binding}/e/")),
                         js(&format!("/e{index}:")),
                         js(name)
@@ -958,14 +1216,22 @@ fn asynchronous(body: &[crate::ir::Statement]) -> bool {
 fn actor_code(
     a: &Actor,
     lowered: &super::lowering::LoweredTemplate,
+    functions: &[crate::ir::Function],
     folds: bool,
     complete_values: bool,
 ) -> String {
-    crate::limits::javascript(&actor_code_template(a, lowered, folds, complete_values))
+    crate::limits::javascript(&actor_code_template(
+        a,
+        lowered,
+        functions,
+        folds,
+        complete_values,
+    ))
 }
 fn actor_code_template(
     a: &Actor,
     lowered: &super::lowering::LoweredTemplate,
+    functions: &[crate::ir::Function],
     folds: bool,
     complete_values: bool,
 ) -> String {
@@ -977,17 +1243,47 @@ fn actor_code_template(
             });
         }
     }
+    let mut fn_lazy_params: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    for f in functions {
+        let mask = f
+            .parameters
+            .iter()
+            .map(|p| !ir_must_eval(&f.body, &p.name, &fn_lazy_params))
+            .collect();
+        fn_lazy_params.insert(f.name.clone(), mask);
+    }
+    let has_shared = !functions.is_empty() && actor_has_user_call(a, lowered);
+    let mut derived_has_call = vec![false; a.derived.len()];
+    if has_shared {
+        loop {
+            let mut changed = false;
+            for (i, d) in a.derived.iter().enumerate() {
+                if !derived_has_call[i] && expr_reaches_user_call(&d.value, &derived_has_call) {
+                    derived_has_call[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
     ACTOR_TYPES.with(|cell| {
-        *cell.borrow_mut() = Some(TypeInterner::default());
+        *cell.borrow_mut() = Some(TypeInterner {
+            fn_lazy_params,
+            has_shared,
+            derived_has_call,
+            ..TypeInterner::default()
+        });
     });
     let _guard = Guard;
     let helpers = if folds { FOLD_HELPERS } else { "" };
-    let interactions=a.interactions.iter().map(|i|format!("[{}]:(source,target)=>{{const locals={{$dragSource:source,$dragTarget:target}};const d=computed(token);return {};}}",js(&i.name),expr(&i.accept))).collect::<Vec<_>>().join(",");
+    let interactions=a.interactions.iter().map(|i|format!("[{}]:(source,target)=>{{const locals={{$dragSource:source,$dragTarget:target}};const d=computed(token);return {};}}",js(&i.name),top_expr(&i.accept))).collect::<Vec<_>>().join(",");
     let values = &lowered.values;
     let events=lowered.events.iter().map(|e|{
         let locals=(0..e.captures).map(|i|format!("[{}]:captures[{i}]",js(&format!("$capture{i}")))).collect::<Vec<_>>().join(",");
         let args=e.arguments.iter().map(expr).collect::<Vec<_>>().join(",");
-        format!("(interaction,captures)=>{{const locals={{{locals}}};const d=computed(token);return harden([{args}]);}}")
+        format!("(interaction,captures)=>{{const locals={{{locals}}};const d=computed(token);return {};}}",wrap_eval_if(e.arguments.iter().any(reaches_user_call), format!("harden([{args}])")))
     }).collect::<Vec<_>>().join(",");
     let actions = a
         .actions
@@ -1012,7 +1308,7 @@ fn actor_code_template(
     let definitions = a
         .derived
         .iter()
-        .map(|d| format!("()=>{}", expr(&d.value)))
+        .map(|d| format!("()=>{}", top_expr(&d.value)))
         .collect::<Vec<_>>()
         .join(",");
     let resources = a
@@ -1020,16 +1316,92 @@ fn actor_code_template(
         .iter()
         .map(|r| {
             format!(
-                "[{}]:{{enabled:()=>{{const locals={{}};const d=computed(token);return {}; }},inputs:()=>{{const locals={{}};const d=computed(token);return harden([{}, {}]);}}}}",
+                "[{}]:{{enabled:()=>{{const locals={{}};const d=computed(token);return {}; }},inputs:()=>{{const locals={{}};const d=computed(token);return {};}}}}",
                 js(&r.name),
-                r.when.as_ref().map(expr).unwrap_or("true".into()),
-                expr(&r.argument),
-                r.watch.as_ref().map(expr).unwrap_or("null".into())
+                r.when.as_ref().map(top_expr).unwrap_or("true".into()),
+                wrap_eval_if(
+                    reaches_user_call(&r.argument)
+                        || r.watch.as_ref().is_some_and(reaches_user_call),
+                    format!(
+                        "harden([{}, {}])",
+                        expr(&r.argument),
+                        r.watch.as_ref().map(expr).unwrap_or("null".into())
+                    )
+                )
             )
         })
         .collect::<Vec<_>>()
         .join(",");
     let slots = slot_program(values, "");
+    let mut emitted_fns: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let pending: Vec<String> = ACTOR_TYPES.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|interner| {
+                    interner
+                        .used_fns
+                        .iter()
+                        .filter(|n| !emitted_fns.contains_key(*n))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if pending.is_empty() {
+            break;
+        }
+        for name in pending {
+            let f = functions
+                .iter()
+                .find(|f| f.name == name)
+                .expect("checked ir::Function for UserCall");
+            let params = f
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("[{}]:$a[{i}]", js(&p.name)))
+                .collect::<Vec<_>>()
+                .join(",");
+            ACTOR_TYPES.with(|cell| {
+                if let Some(interner) = cell.borrow_mut().as_mut() {
+                    interner.active_lazy_params.clear();
+                    if let Some(mask) = interner.fn_lazy_params.get(&f.name).cloned() {
+                        for (p, is_lazy) in f.parameters.iter().zip(mask) {
+                            if is_lazy {
+                                interner.active_lazy_params.insert(p.name.clone());
+                            }
+                        }
+                    }
+                }
+            });
+            let fn_body = expr(&f.body);
+            ACTOR_TYPES.with(|cell| {
+                if let Some(interner) = cell.borrow_mut().as_mut() {
+                    interner.active_lazy_params.clear();
+                }
+            });
+            emitted_fns.insert(
+                name,
+                format!(
+                    "[{}]:(...$a)=>{{const locals={{{params}}};return {fn_body};}}",
+                    js(&f.name)
+                ),
+            );
+        }
+    }
+    let fns_decl = if emitted_fns.is_empty() {
+        String::new()
+    } else {
+        let entries: Vec<&str> = functions
+            .iter()
+            .filter_map(|f| emitted_fns.get(&f.name).map(String::as_str))
+            .collect();
+        format!(
+            "let $cb=null;const $run=f=>{{const o=$cb===null;if(o)$cb={{n:0}};try{{return f();}}finally{{if(o)$cb=null;}}}};const $call=(f,...a)=>{{const o=$cb===null;if(o)$cb={{n:0}};try{{if(++$cb.n>__IFC_LIMIT_function_steps__)throw Object.assign(Error('function step limit'),{{code:'VALUE_REJECTED'}});return f(...a);}}finally{{if(o)$cb=null;}}}};const $fn=harden({{{}}});",
+            entries.join(",")
+        )
+    };
     let interner = ACTOR_TYPES
         .with(|cell| cell.borrow_mut().take())
         .unwrap_or_default();
@@ -1060,7 +1432,7 @@ fn actor_code_template(
         }
     }
     let body = format!(
-        "{expr_helpers}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
+        "{expr_helpers}{fns_decl}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
     );
     let (types_decl, body) = interner.finish(body);
     format!("(()=>{{{helpers}{types_decl}{body}}})()")
@@ -1133,7 +1505,7 @@ fn emit_environment_scoped(
             let lowered = super::lowering::lower(&a.view);
             let mut view_bindings = std::collections::BTreeMap::from([("view".to_owned(), a.span)]);
             lowered.diagnostic_bindings("", &mut view_bindings);
-            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":actor_code(a, &lowered, checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION, complete_values),"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
+            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":actor_code(a, &lowered, &checked.ir.functions, checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION, complete_values),"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
             config["viewBindings"] = json!(view_bindings);
             if !a.references.is_empty() {
                 config["references"] = json!(a.references.iter().map(|r| json!({"kind":r.kind,"key":r.key})).collect::<Vec<_>>());

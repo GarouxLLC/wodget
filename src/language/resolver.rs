@@ -13,11 +13,21 @@ pub(crate) struct WorkBudget {
     origins: usize,
 }
 impl WorkBudget {
+    pub(crate) fn merge_budget(&mut self, other: &Self) -> Result<(), Diagnostic> {
+        self.collection_feature |= other.collection_feature;
+        self.metadata = self.metadata.saturating_add(other.metadata);
+        self.composition = self.composition.saturating_add(other.composition);
+        self.origins = self.origins.saturating_add(other.origins);
+        self.check_limits()
+    }
     pub(crate) fn retain(&mut self, resolver: &Resolver<'_>) -> Result<(), Diagnostic> {
         self.collection_feature |= resolver.collection_feature;
         self.metadata = self.metadata.saturating_add(resolver.metadata_count);
         self.composition = self.composition.saturating_add(resolver.composition_work);
         self.origins = self.origins.saturating_add(resolver.origin_work());
+        self.check_limits()
+    }
+    fn check_limits(&self) -> Result<(), Diagnostic> {
         if self.metadata > crate::limits::metadata_total_work() {
             return Err(crate::check::err(
                 "IR_SIZE",
@@ -129,7 +139,227 @@ pub(crate) fn type_contains_formatting_option(program: &ast::Program, ty: &ast::
     walk(program, ty, &mut seen)
 }
 
-fn count_parameter_uses(expr: &ast::Expr, param: &str) -> usize {
+/// Per-parameter usage facts shared by planning, resolution, components, and generics.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ParamUsage {
+    /// Whether the parameter contributes to the function's runtime result.
+    pub runtime_used: bool,
+    /// Whether the parameter feeds compile-time formatting validation inside the function.
+    pub feeds_formatting: bool,
+}
+
+/// Checked per-function description consumed across all checking entry points.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FunctionSummary {
+    pub params: Vec<ParamUsage>,
+}
+
+/// Program-wide immutable function analysis consumed by planning, resolution,
+/// views, components, and generics.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProgramFunctionInfo {
+    pub summaries: BTreeMap<String, FunctionSummary>,
+}
+
+impl ProgramFunctionInfo {
+    pub(crate) fn summary(&self, name: &str) -> Option<&FunctionSummary> {
+        self.summaries.get(name).or_else(|| {
+            name.split_once('$')
+                .and_then(|(base, _)| self.summaries.get(base))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedFunction {
+    pub emitted_name: String,
+    pub ir: std::sync::Arc<Function>,
+    pub param_used: Vec<bool>,
+    pub param_control: Vec<bool>,
+    pub base_eval_depth: usize,
+    pub param_eval_depth: Vec<Option<usize>>,
+    pub call_depth: usize,
+    pub collection_feature: bool,
+    pub has_default_match: bool,
+}
+
+pub(crate) fn compute_param_eval_depth(
+    e: &Expr,
+    param: &str,
+    shared: &BTreeMap<String, std::sync::Arc<SharedFunction>>,
+) -> Option<usize> {
+    match &e.kind {
+        ExprKind::Source(SourceRef::Local { name }) => (name == param).then_some(0),
+        ExprKind::Literal(_) | ExprKind::Source(_) | ExprKind::Derived { .. } => None,
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+            compute_param_eval_depth(a, param, shared).map(|d| d + 1)
+        }
+        ExprKind::Binary(_, a, b) => compute_param_eval_depth(a, param, shared)
+            .max(compute_param_eval_depth(b, param, shared))
+            .map(|d| d + 1),
+        ExprKind::Transform {
+            items,
+            binding,
+            body,
+            ..
+        } => {
+            let d_items = compute_param_eval_depth(items, param, shared);
+            let direct_body = if binding == param {
+                None
+            } else {
+                compute_param_eval_depth(body, param, shared)
+            };
+            let via_binding = d_items
+                .and_then(|di| compute_param_eval_depth(body, binding, shared).map(|du| du + di));
+            [d_items, direct_body, via_binding]
+                .into_iter()
+                .flatten()
+                .max()
+                .map(|d| d + 1)
+        }
+        ExprKind::PairTransform {
+            items,
+            other,
+            first,
+            second,
+            body,
+            ..
+        } => {
+            let d_items = compute_param_eval_depth(items, param, shared);
+            let d_other = other
+                .as_deref()
+                .and_then(|o| compute_param_eval_depth(o, param, shared));
+            let direct_body = if first == param || second == param {
+                None
+            } else {
+                compute_param_eval_depth(body, param, shared)
+            };
+            let via_first = d_items
+                .and_then(|di| compute_param_eval_depth(body, first, shared).map(|du| du + di));
+            let via_second = if other.is_some() {
+                d_other.and_then(|do_| {
+                    compute_param_eval_depth(body, second, shared).map(|du| du + do_)
+                })
+            } else {
+                d_items
+                    .and_then(|di| compute_param_eval_depth(body, second, shared).map(|du| du + di))
+            };
+            [d_items, d_other, direct_body, via_first, via_second]
+                .into_iter()
+                .flatten()
+                .max()
+                .map(|d| d + 1)
+        }
+        ExprKind::Fold {
+            items,
+            initial,
+            accumulator,
+            binding,
+            body,
+        } => {
+            let d_items = compute_param_eval_depth(items, param, shared);
+            let d_init = compute_param_eval_depth(initial, param, shared);
+            let direct_body = if accumulator == param || binding == param {
+                None
+            } else {
+                compute_param_eval_depth(body, param, shared)
+            };
+            let via_acc = d_init.and_then(|di| {
+                compute_param_eval_depth(body, accumulator, shared).map(|du| du + di)
+            });
+            let via_bind = d_items
+                .and_then(|di| compute_param_eval_depth(body, binding, shared).map(|du| du + di));
+            [d_items, d_init, direct_body, via_acc, via_bind]
+                .into_iter()
+                .flatten()
+                .max()
+                .map(|d| d + 1)
+        }
+        ExprKind::If(a, b, c) => [
+            compute_param_eval_depth(a, param, shared),
+            compute_param_eval_depth(b, param, shared),
+            compute_param_eval_depth(c, param, shared),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .map(|d| d + 1),
+        ExprKind::Match { value, arms } => {
+            let d_val = compute_param_eval_depth(value, param, shared);
+            let mut best = d_val;
+            for arm in arms {
+                if arm.binding.as_deref() != Some(param) {
+                    best = best.max(compute_param_eval_depth(&arm.body, param, shared));
+                }
+                if let (Some(dv), Some(b)) = (d_val, arm.binding.as_deref())
+                    && let Some(du) = compute_param_eval_depth(&arm.body, b, shared)
+                {
+                    best = best.max(Some(du + dv));
+                }
+            }
+            best.map(|d| d + 1)
+        }
+        ExprKind::Record(fields) => fields
+            .iter()
+            .filter_map(|(_, v)| compute_param_eval_depth(v, param, shared))
+            .max()
+            .map(|d| d + 1),
+        ExprKind::List(items) | ExprKind::Call(_, items) => items
+            .iter()
+            .filter_map(|v| compute_param_eval_depth(v, param, shared))
+            .max()
+            .map(|d| d + 1),
+        ExprKind::Reference { owner, key, .. } => [
+            owner
+                .as_deref()
+                .and_then(|o| compute_param_eval_depth(o, param, shared)),
+            key.as_deref()
+                .and_then(|k| compute_param_eval_depth(k, param, shared)),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .map(|d| d + 1),
+        ExprKind::Let { bindings, body } => {
+            let mut best = if bindings.iter().any(|(n, _)| n == param) {
+                None
+            } else {
+                compute_param_eval_depth(body, param, shared)
+            };
+            for (b_name, b_val) in bindings {
+                if let Some(d_val) = compute_param_eval_depth(b_val, param, shared) {
+                    let via_body = compute_param_eval_depth(body, b_name, shared)
+                        .map_or(d_val + 1, |d_use| (d_use + d_val).max(d_val + 1));
+                    best = best.max(Some(via_body));
+                }
+            }
+            best
+        }
+        ExprKind::UserCall { name, arguments } => {
+            if let Some(callee) = shared
+                .get(name)
+                .or_else(|| shared.values().find(|s| s.emitted_name == *name))
+            {
+                arguments
+                    .iter()
+                    .zip(&callee.param_eval_depth)
+                    .filter_map(|(arg, &p_depth)| {
+                        let d_arg = compute_param_eval_depth(arg, param, shared)?;
+                        Some(p_depth.map_or(d_arg + 1, |dp| dp + d_arg))
+                    })
+                    .max()
+            } else {
+                arguments
+                    .iter()
+                    .filter_map(|v| compute_param_eval_depth(v, param, shared))
+                    .max()
+                    .map(|d| d + 1)
+            }
+        }
+    }
+}
+
+pub(crate) fn count_parameter_uses(expr: &ast::Expr, param: &str) -> usize {
     use ast::ExprKind as A;
     match &expr.kind {
         A::Name(name) => usize::from(name == param),
@@ -329,6 +559,777 @@ pub(super) fn ast_calls_formatting(
         }
     }
 }
+
+fn expr_param_feeds_formatting(
+    e: &ast::Expr,
+    in_fmt: bool,
+    param: &str,
+    fn_info: Option<&ProgramFunctionInfo>,
+) -> bool {
+    use ast::ExprKind as A;
+    match &e.kind {
+        A::Name(n) => in_fmt && n == param,
+        A::Literal(_) | A::Data(_, _) => false,
+        A::Unary(_, a) | A::Length(a) | A::Field(a, _) => {
+            expr_param_feeds_formatting(a, in_fmt, param, fn_info)
+        }
+        A::Variant { union, value, .. } => value.as_deref().is_some_and(|v| {
+            expr_param_feeds_formatting(
+                v,
+                in_fmt || super::formatting::type_name(union),
+                param,
+                fn_info,
+            )
+        }),
+        A::Record(name, fields) | A::Patch(name, fields) => {
+            let fmt = in_fmt || super::formatting::type_name(name);
+            fields
+                .iter()
+                .any(|(_, v)| expr_param_feeds_formatting(v, fmt, param, fn_info))
+        }
+        A::List(items) => items
+            .iter()
+            .any(|v| expr_param_feeds_formatting(v, in_fmt, param, fn_info)),
+        A::Binary(_, a, b) | A::Index(a, b) => {
+            expr_param_feeds_formatting(a, in_fmt, param, fn_info)
+                || expr_param_feeds_formatting(b, in_fmt, param, fn_info)
+        }
+        A::Transform {
+            items,
+            binding,
+            body,
+            ..
+        } => {
+            expr_param_feeds_formatting(items, in_fmt, param, fn_info)
+                || (binding != param && expr_param_feeds_formatting(body, in_fmt, param, fn_info))
+        }
+        A::If(a, b, c) => {
+            expr_param_feeds_formatting(a, in_fmt, param, fn_info)
+                || expr_param_feeds_formatting(b, in_fmt, param, fn_info)
+                || expr_param_feeds_formatting(c, in_fmt, param, fn_info)
+        }
+        A::Fold {
+            items,
+            initial,
+            accumulator,
+            binding,
+            body,
+        } => {
+            expr_param_feeds_formatting(items, in_fmt, param, fn_info)
+                || expr_param_feeds_formatting(initial, in_fmt, param, fn_info)
+                || (accumulator != param
+                    && binding != param
+                    && expr_param_feeds_formatting(body, in_fmt, param, fn_info))
+        }
+        A::PairTransform {
+            items,
+            other,
+            first,
+            second,
+            body,
+            ..
+        } => {
+            expr_param_feeds_formatting(items, in_fmt, param, fn_info)
+                || other
+                    .as_deref()
+                    .is_some_and(|v| expr_param_feeds_formatting(v, in_fmt, param, fn_info))
+                || (first != param
+                    && second != param
+                    && expr_param_feeds_formatting(body, in_fmt, param, fn_info))
+        }
+        A::Match { value, arms } => {
+            expr_param_feeds_formatting(value, in_fmt, param, fn_info)
+                || arms.iter().any(|a| {
+                    a.binding.as_deref() != Some(param)
+                        && expr_param_feeds_formatting(&a.body, in_fmt, param, fn_info)
+                })
+        }
+        A::Call(callee, args) => {
+            if super::formatting::FUNCTIONS.contains(&callee.as_str())
+                || super::formatting::type_name(callee)
+            {
+                return args
+                    .iter()
+                    .any(|arg| expr_param_feeds_formatting(arg, true, param, fn_info));
+            }
+            if let Some(summary) = fn_info.and_then(|info| info.summary(callee.as_str())) {
+                return args.iter().enumerate().any(|(i, arg)| {
+                    let usage = summary.params.get(i);
+                    let used = usage.is_none_or(|u| u.runtime_used);
+                    let callee_fmt = usage.is_some_and(|u| u.feeds_formatting);
+                    let arg_fmt = callee_fmt || (in_fmt && used);
+                    expr_param_feeds_formatting(arg, arg_fmt, param, fn_info)
+                });
+            }
+            args.iter()
+                .any(|arg| expr_param_feeds_formatting(arg, in_fmt, param, fn_info))
+        }
+    }
+}
+
+fn stmts_param_feeds_formatting(
+    stmts: &[ast::Statement],
+    param: &str,
+    fn_info: Option<&ProgramFunctionInfo>,
+) -> bool {
+    stmts.iter().any(|s| match s {
+        ast::Statement::Emit { argument, .. }
+        | ast::Statement::Invoke { argument, .. }
+        | ast::Statement::Await { argument, .. }
+        | ast::Statement::Invalidate {
+            predicate: argument,
+            ..
+        }
+        | ast::Statement::InvokeUpdate {
+            value: argument, ..
+        }
+        | ast::Statement::Update {
+            value: argument, ..
+        }
+        | ast::Statement::Set {
+            value: argument, ..
+        } => expr_param_feeds_formatting(argument, false, param, fn_info),
+        ast::Statement::Deliver {
+            argument,
+            arguments,
+            ..
+        } => {
+            expr_param_feeds_formatting(argument, false, param, fn_info)
+                || arguments
+                    .iter()
+                    .any(|a| expr_param_feeds_formatting(a, false, param, fn_info))
+        }
+        ast::Statement::For {
+            binding,
+            items,
+            body,
+            ..
+        } => {
+            expr_param_feeds_formatting(items, false, param, fn_info)
+                || (binding != param && stmts_param_feeds_formatting(body, param, fn_info))
+        }
+        ast::Statement::ResourceCommand { key: Some(key), .. } => {
+            expr_param_feeds_formatting(key, false, param, fn_info)
+        }
+        ast::Statement::ResourceCommand { key: None, .. }
+        | ast::Statement::Refresh(_, _)
+        | ast::Statement::Cancel(_, _)
+        | ast::Statement::CancelAction(_, _) => false,
+        ast::Statement::Match { value, arms, .. } => {
+            expr_param_feeds_formatting(value, false, param, fn_info)
+                || arms.iter().any(|arm| {
+                    arm.binding.as_deref() != Some(param)
+                        && stmts_param_feeds_formatting(&arm.body, param, fn_info)
+                })
+        }
+        ast::Statement::If {
+            condition, yes, no, ..
+        } => {
+            expr_param_feeds_formatting(condition, false, param, fn_info)
+                || stmts_param_feeds_formatting(yes, param, fn_info)
+                || stmts_param_feeds_formatting(no, param, fn_info)
+        }
+    })
+}
+
+fn expr_mentions_ident(e: &ast::Expr, ident: &str) -> bool {
+    use ast::ExprKind as A;
+    match &e.kind {
+        A::Name(n) => n == ident,
+        A::Literal(_) | A::Data(_, _) => false,
+        A::Unary(_, a) | A::Length(a) | A::Field(a, _) => expr_mentions_ident(a, ident),
+        A::Variant { value, .. } => value
+            .as_deref()
+            .is_some_and(|v| expr_mentions_ident(v, ident)),
+        A::Binary(_, a, b) | A::Index(a, b) => {
+            expr_mentions_ident(a, ident) || expr_mentions_ident(b, ident)
+        }
+        A::If(a, b, c) => {
+            expr_mentions_ident(a, ident)
+                || expr_mentions_ident(b, ident)
+                || expr_mentions_ident(c, ident)
+        }
+        A::Record(_, fields) | A::Patch(_, fields) => {
+            fields.iter().any(|(_, v)| expr_mentions_ident(v, ident))
+        }
+        A::List(items) | A::Call(_, items) => items.iter().any(|v| expr_mentions_ident(v, ident)),
+        A::Transform {
+            items,
+            binding,
+            body,
+            ..
+        } => {
+            expr_mentions_ident(items, ident)
+                || (binding != ident && expr_mentions_ident(body, ident))
+        }
+        A::PairTransform {
+            items,
+            other,
+            first,
+            second,
+            body,
+            ..
+        } => {
+            expr_mentions_ident(items, ident)
+                || other
+                    .as_deref()
+                    .is_some_and(|v| expr_mentions_ident(v, ident))
+                || (first != ident && second != ident && expr_mentions_ident(body, ident))
+        }
+        A::Fold {
+            items,
+            initial,
+            accumulator,
+            binding,
+            body,
+        } => {
+            expr_mentions_ident(items, ident)
+                || expr_mentions_ident(initial, ident)
+                || (accumulator != ident && binding != ident && expr_mentions_ident(body, ident))
+        }
+        A::Match { value, arms } => {
+            expr_mentions_ident(value, ident)
+                || arms.iter().any(|a| {
+                    a.binding.as_deref() != Some(ident) && expr_mentions_ident(&a.body, ident)
+                })
+        }
+    }
+}
+
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct FillDemand<'a> {
+    // A selected slot shadows its fallback even when none of its parameters feeds formatting.
+    slots: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    supplied_defaults: BTreeSet<&'a str>,
+}
+
+pub(crate) struct PropFmtCtx<'a> {
+    program: &'a ast::Program,
+    fn_info: Option<&'a ProgramFunctionInfo>,
+    visited: BTreeSet<(usize, &'a str, String)>,
+    memo: BTreeMap<(usize, &'a str, String), bool>,
+    // A binding's selected body and local name are fixed by its AST site and fill frame.
+    // All referenced expressions live for 'a. The pointer is used only for identity.
+    binding_demand: BTreeMap<(usize, *const ast::Expr), bool>,
+    child_contexts: BTreeMap<(usize, *const ast::Node), usize>,
+    fill_ids: BTreeMap<std::rc::Rc<FillDemand<'a>>, usize>,
+    fills: Vec<std::rc::Rc<FillDemand<'a>>>,
+    work: usize,
+    work_limit: usize,
+    pub(crate) visits: usize,
+    #[cfg(test)]
+    node_visits: usize,
+}
+
+impl<'a> PropFmtCtx<'a> {
+    pub(crate) fn new(program: &'a ast::Program, fn_info: Option<&'a ProgramFunctionInfo>) -> Self {
+        Self::with_work_limit(program, fn_info, crate::limits::composition_work())
+    }
+
+    pub(super) fn with_work_limit(
+        program: &'a ast::Program,
+        fn_info: Option<&'a ProgramFunctionInfo>,
+        limit: usize,
+    ) -> Self {
+        Self {
+            program,
+            fn_info,
+            visited: BTreeSet::new(),
+            memo: BTreeMap::new(),
+            binding_demand: BTreeMap::new(),
+            child_contexts: BTreeMap::new(),
+            fill_ids: BTreeMap::new(),
+            fills: Vec::new(),
+            work: 0,
+            work_limit: limit.min(crate::limits::composition_work()),
+            visits: 0,
+            #[cfg(test)]
+            node_visits: 0,
+        }
+    }
+
+    fn spend(&mut self, units: usize) -> bool {
+        self.work = self.work.saturating_add(units);
+        self.work <= self.work_limit
+    }
+
+    pub(super) fn work(&self) -> usize {
+        self.work
+    }
+
+    pub(super) fn charge(&mut self, units: usize) -> Result<(), Diagnostic> {
+        if self.spend(units) {
+            Ok(())
+        } else {
+            Err(super::slots::error(
+                "formatting-demand analysis exceeds the composition work budget",
+            ))
+        }
+    }
+
+    pub(super) fn account(&mut self, owner: &mut usize) -> Result<(), Diagnostic> {
+        self.charge(*owner)?;
+        *owner = std::mem::take(&mut self.work);
+        Ok(())
+    }
+
+    pub(super) fn intern_fills(
+        &mut self,
+        fills: &BTreeMap<&'a str, super::slots::SelectedFill<'a>>,
+        parent: usize,
+        component: &ast::Component,
+        attributes: &'a [ast::Attribute],
+    ) -> usize {
+        let mut demand = FillDemand::default();
+        if !component.defaults.is_empty() {
+            demand.supplied_defaults = attributes
+                .iter()
+                .filter_map(|attr| match attr {
+                    ast::Attribute::Static { name, .. } | ast::Attribute::Dynamic { name, .. }
+                        if component.defaults.contains_key(name) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        for (&slot, fill) in fills {
+            if !self.spend(1 + fill.bindings.len()) {
+                return 0;
+            }
+            let params = fill
+                .bindings
+                .iter()
+                .filter_map(|(&param, &local)| {
+                    self.node_refs(&fill.body, local, parent).then_some(param)
+                })
+                .collect();
+            demand.slots.insert(slot, params);
+        }
+        if demand.slots.is_empty() && demand.supplied_defaults.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.fill_ids.get(&demand) {
+            return id;
+        }
+        // Zero denotes an empty selection and needs no allocation.
+        let id = self.fills.len() + 1;
+        let demand = std::rc::Rc::new(demand);
+        self.fills.push(std::rc::Rc::clone(&demand));
+        self.fill_ids.insert(demand, id);
+        id
+    }
+
+    pub(super) fn fill_context(
+        &mut self,
+        site: &'a ast::Node,
+        fills: &BTreeMap<&'a str, super::slots::SelectedFill<'a>>,
+        parent: usize,
+        component: &ast::Component,
+    ) -> usize {
+        if fills.is_empty() && component.defaults.is_empty() {
+            return 0;
+        }
+        let key = (parent, std::ptr::from_ref(site));
+        if let Some(&id) = self.child_contexts.get(&key) {
+            return id;
+        }
+        let ast::Node::Element { attributes, .. } = site else {
+            unreachable!("fill contexts belong to component mounts");
+        };
+        let id = self.intern_fills(fills, parent, component, attributes);
+        self.child_contexts.insert(key, id);
+        id
+    }
+
+    pub(super) fn fill_param_formats(&self, frame: usize, slot: &str, param: &str) -> Option<bool> {
+        self.slot_demand(frame, slot)
+            .map(|params| params.contains(param))
+    }
+
+    fn slot_demand(&self, frame: usize, slot: &str) -> Option<&BTreeSet<&'a str>> {
+        self.fills[frame.checked_sub(1)?].slots.get(slot)
+    }
+
+    pub(super) fn nodes(&mut self, nodes: &'a [ast::Node], param: &str, frame: usize) -> bool {
+        self.spend(nodes.len()) && nodes.iter().any(|node| self.node(node, param, frame))
+    }
+
+    fn node_refs(&mut self, nodes: &[&'a ast::Node], param: &str, frame: usize) -> bool {
+        self.spend(nodes.len()) && nodes.iter().any(|node| self.node(node, param, frame))
+    }
+
+    fn binding_feeds_formatting(
+        &mut self,
+        value: &'a ast::Expr,
+        param: &str,
+        frame: usize,
+        body_demand: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        if !expr_mentions_ident(value, param) {
+            return false;
+        }
+        let key = (frame, std::ptr::from_ref(value));
+        let inner_fmt = if let Some(&cached) = self.binding_demand.get(&key) {
+            cached
+        } else {
+            let demanded = body_demand(self);
+            self.binding_demand.insert(key, demanded);
+            demanded
+        };
+        expr_param_feeds_formatting(value, inner_fmt, param, self.fn_info)
+    }
+
+    fn node(&mut self, node: &'a ast::Node, param: &str, frame: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.node_visits += 1;
+        }
+        match node {
+            ast::Node::Text { value } => {
+                expr_param_feeds_formatting(value, false, param, self.fn_info)
+            }
+            ast::Node::If {
+                condition, yes, no, ..
+            } => {
+                expr_param_feeds_formatting(condition, false, param, self.fn_info)
+                    || self.nodes(yes, param, frame)
+                    || self.nodes(no, param, frame)
+            }
+            ast::Node::Each {
+                items,
+                name,
+                key,
+                children,
+                ..
+            } => {
+                expr_param_feeds_formatting(items, false, param, self.fn_info)
+                    || (name != param
+                        && (expr_param_feeds_formatting(key, false, param, self.fn_info)
+                            || self.nodes(children, param, frame)))
+            }
+            ast::Node::Outlet {
+                bindings, children, ..
+            } => {
+                bindings.iter().any(|(p, v)| {
+                    self.binding_feeds_formatting(v, param, 0, |ctx| {
+                        ctx.nodes(children, &p.name, 0)
+                    })
+                }) || (!bindings.iter().any(|(p, _)| p.name == param)
+                    && self.nodes(children, param, frame))
+            }
+            ast::Node::Element {
+                tag,
+                attributes,
+                children,
+                ..
+            } => {
+                if tag == "slot" {
+                    let slot_name = attributes
+                        .iter()
+                        .find_map(|attr| match attr {
+                            ast::Attribute::Static { name, value, .. } if name == "name" => {
+                                Some(value.as_str())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or("children");
+                    if let Some(params) = self.slot_demand(frame, slot_name) {
+                        return attributes.iter().any(|attr| match attr {
+                            ast::Attribute::Dynamic { name, value, .. } => {
+                                expr_param_feeds_formatting(
+                                    value,
+                                    params.contains(name.as_str()),
+                                    param,
+                                    self.fn_info,
+                                )
+                            }
+                            _ => false,
+                        });
+                    }
+                    // Outer slot uses its fallback: preserve remaining caller `frame`
+                    // so nested outlets inside the fallback still see their caller overrides.
+                    let attr_feeds = attributes.iter().any(|attr| match attr {
+                        ast::Attribute::Dynamic { name, value, .. } => self
+                            .binding_feeds_formatting(value, param, frame, |ctx| {
+                                ctx.nodes(children, name, frame)
+                            }),
+                        _ => false,
+                    });
+                    let shadowed = attributes.iter().any(
+                        |attr| matches!(attr, ast::Attribute::Dynamic { name, .. } if name == param),
+                    );
+                    return attr_feeds || (!shadowed && self.nodes(children, param, frame));
+                }
+                let child_comp = self.program.components.iter().find(|c| c.name == *tag);
+                let mut child_frame = None;
+                let attr_feeds = attributes.iter().any(|attr| match attr {
+                    ast::Attribute::Dynamic { name, value, .. } => {
+                        if !expr_mentions_ident(value, param) {
+                            return false;
+                        }
+                        let inner_fmt = child_comp.is_some_and(|c| {
+                            let id = *child_frame.get_or_insert_with(|| {
+                                self.fill_context(
+                                    node,
+                                    &super::slots::select_fills(children),
+                                    frame,
+                                    c,
+                                )
+                            });
+                            self.component_prop(c, name, id)
+                        });
+                        expr_param_feeds_formatting(value, inner_fmt, param, self.fn_info)
+                    }
+                    ast::Attribute::Event { arguments, .. } => arguments
+                        .iter()
+                        .any(|a| expr_param_feeds_formatting(a, false, param, self.fn_info)),
+                    ast::Attribute::Types { .. }
+                    | ast::Attribute::Static { .. }
+                    | ast::Attribute::Bind { .. } => false,
+                });
+                let shadowed = tag == "fill"
+                    && attributes.iter().any(|attr| {
+                        matches!(
+                            attr,
+                            ast::Attribute::Static { name, value, .. }
+                                if name.starts_with("let:") && value == param
+                        )
+                    });
+                attr_feeds || (!shadowed && self.nodes(children, param, frame))
+            }
+        }
+    }
+
+    pub(crate) fn component_prop(
+        &mut self,
+        component: &'a ast::Component,
+        prop_name: &str,
+        frame: usize,
+    ) -> bool {
+        let key = (frame, component.name.as_str(), prop_name.to_string());
+        if let Some(&cached) = self.memo.get(&key) {
+            return cached;
+        }
+        if !self.spend(1 + component.defaults.len()) || !self.visited.insert(key.clone()) {
+            return false;
+        }
+        self.visits = self.visits.saturating_add(1);
+        let result = self.nodes(&component.view, prop_name, frame)
+            || component.actions.iter().any(|a| {
+                !a.parameters.iter().any(|p| p.name == prop_name)
+                    && stmts_param_feeds_formatting(&a.body, prop_name, self.fn_info)
+            })
+            || component.defaults.iter().any(|(other_prop, default_expr)| {
+                if other_prop == prop_name
+                    || frame.checked_sub(1).is_some_and(|i| {
+                        self.fills[i]
+                            .supplied_defaults
+                            .contains(other_prop.as_str())
+                    })
+                    || !expr_mentions_ident(default_expr, prop_name)
+                {
+                    return false;
+                }
+                let other_fmt = self.component_prop(component, other_prop, frame);
+                expr_param_feeds_formatting(default_expr, other_fmt, prop_name, self.fn_info)
+            });
+        self.visited.remove(&key);
+        self.memo.insert(key, result);
+        result
+    }
+}
+
+/// Measures the deterministic work (component-prop visits) needed to analyze formatting
+/// sensitivity across all props of `component_name`. Exposed for bounded-work tests.
+#[doc(hidden)]
+pub fn prop_formatting_analysis_visits(program: &ast::Program, component_name: &str) -> usize {
+    let Some(component) = program.components.iter().find(|c| c.name == component_name) else {
+        return 0;
+    };
+    let mut ctx = PropFmtCtx::new(program, None);
+    for prop in &component.props {
+        let _ = ctx.component_prop(component, &prop.name, 0);
+        if ctx.charge(0).is_err() {
+            return usize::MAX;
+        }
+    }
+    ctx.visits
+}
+
+/// Computes the per-parameter formatting-sensitivity mask for a single function `f`
+/// using already-computed masks for its callees (in topological call-graph order, with
+/// no inter-function recursion).
+pub(super) fn ast_param_feeds_formatting_step(
+    program: &ast::Program,
+    f: &ast::Function,
+    fn_index: &BTreeMap<&str, usize>,
+    callee_masks: &[Vec<bool>],
+    param_used: &[Vec<bool>],
+) -> Vec<bool> {
+    struct WalkCtx<'a> {
+        param_names: &'a [&'a str],
+        fn_index: &'a BTreeMap<&'a str, usize>,
+        callee_masks: &'a [Vec<bool>],
+        param_used: &'a [Vec<bool>],
+    }
+
+    fn walk<'a>(
+        ctx: &WalkCtx<'_>,
+        e: &'a ast::Expr,
+        in_fmt: bool,
+        out: &mut [bool],
+        shadowed: &mut BTreeSet<&'a str>,
+    ) {
+        use ast::ExprKind as A;
+        match &e.kind {
+            A::Name(n) => {
+                if in_fmt && !shadowed.contains(n.as_str()) {
+                    for (i, p) in ctx.param_names.iter().enumerate() {
+                        if *p == n.as_str() {
+                            out[i] = true;
+                        }
+                    }
+                }
+            }
+            A::Literal(_) | A::Data(_, _) => (),
+            A::Unary(_, a) | A::Length(a) | A::Field(a, _) => {
+                walk(ctx, a, in_fmt, out, shadowed);
+            }
+            A::Variant { union, value, .. } => {
+                if let Some(v) = value {
+                    walk(
+                        ctx,
+                        v,
+                        in_fmt || super::formatting::type_name(union),
+                        out,
+                        shadowed,
+                    );
+                }
+            }
+            A::Record(name, fields) | A::Patch(name, fields) => {
+                let fmt = in_fmt || super::formatting::type_name(name);
+                for (_, v) in fields {
+                    walk(ctx, v, fmt, out, shadowed);
+                }
+            }
+            A::List(items) => {
+                for v in items {
+                    walk(ctx, v, in_fmt, out, shadowed);
+                }
+            }
+            A::Binary(_, a, b) | A::Index(a, b) => {
+                walk(ctx, a, in_fmt, out, shadowed);
+                walk(ctx, b, in_fmt, out, shadowed);
+            }
+            A::Transform {
+                items,
+                binding,
+                body,
+                ..
+            } => {
+                walk(ctx, items, in_fmt, out, shadowed);
+                let added = shadowed.insert(binding.as_str());
+                walk(ctx, body, in_fmt, out, shadowed);
+                if added {
+                    shadowed.remove(binding.as_str());
+                }
+            }
+            A::If(a, b, c) => {
+                walk(ctx, a, in_fmt, out, shadowed);
+                walk(ctx, b, in_fmt, out, shadowed);
+                walk(ctx, c, in_fmt, out, shadowed);
+            }
+            A::Fold {
+                items,
+                initial,
+                accumulator,
+                binding,
+                body,
+            } => {
+                walk(ctx, items, in_fmt, out, shadowed);
+                walk(ctx, initial, in_fmt, out, shadowed);
+                let a1 = shadowed.insert(accumulator.as_str());
+                let a2 = shadowed.insert(binding.as_str());
+                walk(ctx, body, in_fmt, out, shadowed);
+                if a2 {
+                    shadowed.remove(binding.as_str());
+                }
+                if a1 {
+                    shadowed.remove(accumulator.as_str());
+                }
+            }
+            A::PairTransform {
+                items,
+                other,
+                first,
+                second,
+                body,
+                ..
+            } => {
+                walk(ctx, items, in_fmt, out, shadowed);
+                if let Some(o) = other {
+                    walk(ctx, o, in_fmt, out, shadowed);
+                }
+                let a1 = shadowed.insert(first.as_str());
+                let a2 = shadowed.insert(second.as_str());
+                walk(ctx, body, in_fmt, out, shadowed);
+                if a2 {
+                    shadowed.remove(second.as_str());
+                }
+                if a1 {
+                    shadowed.remove(first.as_str());
+                }
+            }
+            A::Match { value, arms } => {
+                walk(ctx, value, in_fmt, out, shadowed);
+                for arm in arms {
+                    let added = arm.binding.as_deref().is_some_and(|b| shadowed.insert(b));
+                    walk(ctx, &arm.body, in_fmt, out, shadowed);
+                    if added && let Some(b) = arm.binding.as_deref() {
+                        shadowed.remove(b);
+                    }
+                }
+            }
+            A::Call(callee, args) => {
+                if super::formatting::FUNCTIONS.contains(&callee.as_str())
+                    || super::formatting::type_name(callee)
+                {
+                    for a in args {
+                        walk(ctx, a, true, out, shadowed);
+                    }
+                } else if let Some(&callee_idx) = ctx.fn_index.get(callee.as_str()) {
+                    let mask = &ctx.callee_masks[callee_idx];
+                    let used_mask = &ctx.param_used[callee_idx];
+                    for (idx, a) in args.iter().enumerate() {
+                        let used = used_mask.get(idx).copied().unwrap_or(true);
+                        let callee_fmt = mask.get(idx).copied().unwrap_or(false);
+                        let arg_fmt = callee_fmt || (in_fmt && used);
+                        walk(ctx, a, arg_fmt, out, shadowed);
+                    }
+                } else {
+                    for a in args {
+                        walk(ctx, a, in_fmt, out, shadowed);
+                    }
+                }
+            }
+        }
+    }
+
+    let param_names: Vec<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+    let mut out = vec![false; param_names.len()];
+    let mut shadowed = BTreeSet::new();
+    let result_is_fmt = type_contains_formatting_option(program, &f.result);
+    let ctx = WalkCtx {
+        param_names: &param_names,
+        fn_index,
+        callee_masks,
+        param_used,
+    };
+    walk(&ctx, &f.body, result_is_fmt, &mut out, &mut shadowed);
+    out
+}
 fn merge(
     target: &mut BTreeMap<String, Dependency>,
     other: &BTreeMap<String, Dependency>,
@@ -385,7 +1386,11 @@ fn charge_clone(
             ExprKind::If(a, b, c) => pending.extend([a.as_ref(), b.as_ref(), c.as_ref()]),
             ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => pending.push(a),
             ExprKind::Record(fields) => pending.extend(fields.iter().map(|(_, value)| value)),
-            ExprKind::List(values) | ExprKind::Call(_, values) => pending.extend(values),
+            ExprKind::List(values)
+            | ExprKind::Call(_, values)
+            | ExprKind::UserCall {
+                arguments: values, ..
+            } => pending.extend(values),
             ExprKind::Match { value, arms } => {
                 pending.push(value);
                 pending.extend(
@@ -425,6 +1430,14 @@ pub(crate) struct Resolver<'a> {
     pub scoped_references: BTreeMap<String, (UseId, usize, ast::Reference)>,
     pub scoped_declarations: BTreeMap<String, ast::Action>,
     pub component_actions: Vec<Action>,
+    pub shared_functions: Option<&'a BTreeMap<String, std::sync::Arc<SharedFunction>>>,
+    pub compile_shared_functions: Option<&'a BTreeMap<String, std::sync::Arc<SharedFunction>>>,
+    pub fn_info: Option<&'a ProgramFunctionInfo>,
+    pub in_fold_body: usize,
+    pub in_formatting_context: usize,
+    pub fallback_to_compile_shared: usize,
+    pub current_component_id: Option<usize>,
+    pub active_slot_fallbacks: Option<&'a BTreeSet<(usize, String)>>,
     derived: Vec<Option<Derived>>,
     visiting: Vec<usize>,
     metadata_count: usize,
@@ -487,11 +1500,44 @@ impl<'a> Resolver<'a> {
             scoped_references: BTreeMap::new(),
             scoped_declarations: BTreeMap::new(),
             component_actions: vec![],
+            shared_functions: None,
+            compile_shared_functions: None,
+            fn_info: None,
+            in_fold_body: 0,
+            in_formatting_context: 0,
+            fallback_to_compile_shared: 0,
+            current_component_id: None,
+            active_slot_fallbacks: None,
             derived: vec![None; actor.derived.len()],
             visiting: vec![],
             metadata_count: 0,
             expression_depth: 0,
         })
+    }
+    pub fn with_shared_functions(
+        mut self,
+        shared_functions: &'a BTreeMap<String, std::sync::Arc<SharedFunction>>,
+    ) -> Self {
+        self.shared_functions = Some(shared_functions);
+        self
+    }
+    pub fn with_compile_shared_functions(
+        mut self,
+        compile_shared_functions: &'a BTreeMap<String, std::sync::Arc<SharedFunction>>,
+    ) -> Self {
+        self.compile_shared_functions = Some(compile_shared_functions);
+        self
+    }
+    pub fn with_function_info(mut self, fn_info: &'a ProgramFunctionInfo) -> Self {
+        self.fn_info = Some(fn_info);
+        self
+    }
+    pub fn with_active_slot_fallbacks(
+        mut self,
+        active_slot_fallbacks: &'a BTreeSet<(usize, String)>,
+    ) -> Self {
+        self.active_slot_fallbacks = Some(active_slot_fallbacks);
+        self
     }
     pub fn definitions(&mut self) -> Result<Vec<Derived>, Diagnostic> {
         // Resolve in topological order without consuming the native stack for forward chains.
@@ -908,6 +1954,7 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| error("UNKNOWN_TYPE", name, span))?;
                 let mut seen = BTreeSet::new();
                 let mut out = vec![];
+                let formatting_ctx = super::formatting::type_name(name);
                 for (name, value) in fields {
                     if !seen.insert(name) {
                         return Err(error(
@@ -921,7 +1968,14 @@ impl<'a> Resolver<'a> {
                         .iter()
                         .find(|f| &f.name == name)
                         .ok_or_else(|| error("UNKNOWN_FIELD", name, span))?;
-                    let value = self.expression_context(value, depth + 1, Some(&expected.ty))?;
+                    if formatting_ctx {
+                        self.in_formatting_context += 1;
+                    }
+                    let resolved = self.expression_context(value, depth + 1, Some(&expected.ty));
+                    if formatting_ctx {
+                        self.in_formatting_context -= 1;
+                    }
+                    let value = resolved?;
                     if !crate::types::assignable(&value.ty, &expected.ty) {
                         return Err(error(
                             "TYPE",
@@ -957,6 +2011,21 @@ impl<'a> Resolver<'a> {
             }
             A::List(items) | A::Call(_, items) => {
                 let mut out = vec![];
+                let (call_all_fmt, callee_summary) = match &source.kind {
+                    A::Call(name, _) => {
+                        if super::formatting::FUNCTIONS.contains(&name.as_str())
+                            || super::formatting::type_name(name)
+                        {
+                            (true, None)
+                        } else {
+                            (
+                                false,
+                                self.fn_info.and_then(|info| info.summary(name.as_str())),
+                            )
+                        }
+                    }
+                    _ => (false, None),
+                };
                 for (index, value) in items.iter().enumerate() {
                     let expected = match &source.kind {
                         A::List(_) => match context {
@@ -972,7 +2041,43 @@ impl<'a> Resolver<'a> {
                             .map(|p| &p.ty),
                         _ => None,
                     };
-                    let value = self.expression_context(value, depth + 1, expected)?;
+                    let param_usage = callee_summary.and_then(|s| s.params.get(index));
+                    let arg_fmt = call_all_fmt || param_usage.is_some_and(|u| u.feeds_formatting);
+                    let arg_discarded = param_usage.is_some_and(|u| !u.runtime_used);
+                    let suspend_for_discarded =
+                        arg_discarded && !arg_fmt && self.compile_shared_functions.is_some();
+                    let saved_shared = suspend_for_discarded.then(|| {
+                        let prev = self.shared_functions;
+                        self.shared_functions = self.compile_shared_functions;
+                        prev
+                    });
+                    let saved_fold = suspend_for_discarded.then(|| {
+                        let prev = self.in_fold_body;
+                        self.in_fold_body = 0;
+                        prev
+                    });
+                    let saved_fmt = suspend_for_discarded.then(|| {
+                        let prev = self.in_formatting_context;
+                        self.in_formatting_context = 0;
+                        prev
+                    });
+                    if arg_fmt && !suspend_for_discarded {
+                        self.in_formatting_context += 1;
+                    }
+                    let resolved = self.expression_context(value, depth + 1, expected);
+                    if arg_fmt && !suspend_for_discarded {
+                        self.in_formatting_context -= 1;
+                    }
+                    if let Some(prev) = saved_fmt {
+                        self.in_formatting_context = prev;
+                    }
+                    if let Some(prev) = saved_fold {
+                        self.in_fold_body = prev;
+                    }
+                    if let Some(prev) = saved_shared {
+                        self.shared_functions = prev;
+                    }
+                    let value = resolved?;
                     if value.ty == Type::Anchor {
                         return Err(error(
                             "TYPE",
@@ -1011,22 +2116,112 @@ impl<'a> Resolver<'a> {
                                     ));
                             }
                         }
+                        if self.in_fold_body == 0
+                            && self.in_formatting_context == 0
+                            && let Some(shared) = self
+                                .shared_functions
+                                .and_then(|map| map.get(name))
+                                .or_else(|| {
+                                    (self.fallback_to_compile_shared > 0)
+                                        .then(|| {
+                                            self.compile_shared_functions
+                                                .and_then(|map| map.get(name))
+                                        })
+                                        .flatten()
+                                })
+                        {
+                            if self.function_stack.len() + shared.call_depth
+                                > crate::limits::function_depth()
+                            {
+                                return Err(error(
+                                    "FUNCTION_CYCLE",
+                                    "recursive/deep function calls are not supported",
+                                    span,
+                                ));
+                            }
+                            self.collection_feature |= shared.collection_feature;
+                            self.has_default_match |= shared.has_default_match;
+                            let mut call_deps = BTreeMap::new();
+                            let mut call_computed = BTreeSet::new();
+                            let mut call_derived_depth = 0;
+                            let mut call_eval_depth = shared.base_eval_depth;
+                            let mut arguments = Vec::with_capacity(shared.ir.parameters.len());
+                            let mut p_depth_iter = shared.param_eval_depth.iter().copied();
+                            for (((mut arg, param), &is_used), &is_control) in out
+                                .into_iter()
+                                .zip(&function.parameters)
+                                .zip(&shared.param_used)
+                                .zip(&shared.param_control)
+                            {
+                                if !is_used {
+                                    continue;
+                                }
+                                let p_depth = p_depth_iter.next().flatten();
+                                arg.ty = param.ty.clone();
+                                merge(&mut call_deps, &arg.dependencies, is_control);
+                                call_computed.extend(arg.computed_fields.iter().cloned());
+                                call_derived_depth = call_derived_depth.max(arg.derived_depth);
+                                let contrib = p_depth
+                                    .map_or(arg.evaluation_depth + 1, |d| d + arg.evaluation_depth);
+                                call_eval_depth = call_eval_depth.max(contrib);
+                                arguments.push(arg);
+                            }
+                            self.metadata_count += 1 + call_deps.len() + call_computed.len();
+                            if call_eval_depth > crate::limits::resolution_depth() {
+                                return Err(error(
+                                    "IR_SIZE",
+                                    "combined expression/computation depth exceeds 64",
+                                    span,
+                                ));
+                            }
+                            if self.metadata_count > crate::limits::metadata_work() {
+                                return Err(error(
+                                    "IR_SIZE",
+                                    "owner exceeds 2000000 expression/dependency entries",
+                                    span,
+                                ));
+                            }
+                            return Ok(Expr {
+                                origins: vec![super::source::Origin {
+                                    kind: super::source::OriginKind::FunctionCall,
+                                    span,
+                                }],
+                                kind: ExprKind::UserCall {
+                                    name: shared.emitted_name.clone(),
+                                    arguments,
+                                },
+                                ty: function.result.clone(),
+                                span,
+                                dependencies: call_deps,
+                                computed_fields: call_computed,
+                                derived_depth: call_derived_depth,
+                                evaluation_depth: call_eval_depth,
+                            });
+                        }
                         let saved = std::mem::take(&mut self.locals);
                         let environment = self.actor;
                         self.actor = super::environment::Environment::function(function);
                         let mut pending_bindings = Vec::new();
                         let mut visited_fmt = BTreeSet::from([name.clone()]);
-                        let allow_let =
-                            !type_contains_ref_or_anchor(self.program, &function.result)
-                                && !type_contains_formatting_option(self.program, &function.result)
-                                && !ast_calls_formatting(
+                        let fn_summary = self.fn_info.and_then(|info| info.summary(name.as_str()));
+                        let allow_let = self.in_formatting_context == 0
+                            && !type_contains_ref_or_anchor(self.program, &function.result)
+                            && !type_contains_formatting_option(self.program, &function.result)
+                            && (fn_summary.is_some()
+                                || !ast_calls_formatting(
                                     self.program,
                                     &function.body,
                                     &mut visited_fmt,
-                                );
-                        for (parameter, mut value) in function.parameters.iter().zip(out) {
+                                ));
+                        for (param_idx, (parameter, mut value)) in
+                            function.parameters.iter().zip(out).enumerate()
+                        {
                             value.ty = parameter.ty.clone();
+                            let param_feeds_fmt = fn_summary
+                                .and_then(|s| s.params.get(param_idx))
+                                .is_some_and(|u| u.feeds_formatting);
                             let bind_let = allow_let
+                                && !param_feeds_fmt
                                 && count_parameter_uses(&function.body, &parameter.name) >= 2
                                 && !matches!(
                                     value.kind,
@@ -2016,7 +3211,9 @@ impl<'a> Resolver<'a> {
                 let element = local(&items, item_symbol.clone(), *item.clone());
                 self.locals.insert(accumulator.clone(), acc);
                 self.locals.insert(binding.clone(), element);
+                self.in_fold_body += 1;
                 let body = self.expression_context(body, depth + 1, Some(&initial.ty));
+                self.in_fold_body -= 1;
                 self.locals.remove(accumulator);
                 self.locals.remove(binding);
                 let body = body?;
@@ -2169,9 +3366,17 @@ impl<'a> Resolver<'a> {
                     .find(|(n, _)| n == variant)
                     .ok_or_else(|| error("VARIANT", "unknown union variant", span))?;
                 let payload = payload.clone();
+                let formatting_ctx = super::formatting::type_name(union);
                 let value = match (payload, value) {
                     (Some(ty), Some(value)) => {
-                        let e = self.expression_at(value, depth + 1)?;
+                        if formatting_ctx {
+                            self.in_formatting_context += 1;
+                        }
+                        let resolved = self.expression_at(value, depth + 1);
+                        if formatting_ctx {
+                            self.in_formatting_context -= 1;
+                        }
+                        let e = resolved?;
                         if !crate::types::assignable(&e.ty, &ty) {
                             return Err(error("TYPE", "union payload type mismatch", span));
                         }
@@ -2321,6 +3526,111 @@ impl<'a> Resolver<'a> {
             evaluation_depth,
             computed_fields,
         })
+    }
+}
+
+#[cfg(test)]
+mod formatting_tests {
+    use super::*;
+
+    #[test]
+    fn supplied_prop_cuts_the_formatting_dependency_through_its_default() {
+        let program = crate::parser::parse(
+            r#"app "Default demand" { layout workspace;
+                component Card { prop base:text; prop label:text=base;
+                    view { <p>{base}</p><p>{plural(1,label,label)}</p> }
+                }
+                actor main { state seed:text="seed"; view {
+                    <Card base={seed} label="fixed"></Card>
+                    <Card base={seed}></Card>
+                } }
+            }"#,
+        )
+        .unwrap();
+        let mut ctx = PropFmtCtx::new(&program, None);
+        let mounts = &program.actors[0].view;
+        assert!(!ctx.node(&mounts[0], "seed", 0));
+        assert!(ctx.node(&mounts[1], "seed", 0));
+
+        let mut capped = PropFmtCtx::new(&program, None);
+        capped.work = crate::limits::composition_work() - 1;
+        let _ = capped.node(&mounts[1], "seed", 0);
+        let mut owner = 0;
+        assert_eq!(capped.account(&mut owner).unwrap_err().code, "UIX_SLOT");
+        assert_eq!(owner, 0);
+    }
+
+    #[test]
+    fn relays_reuse_equivalent_fills_and_distinguish_formatting_fills() {
+        let levels = 10;
+        let mut declarations = String::from(
+            r#"component C0 { prop x:text; slot body(v:text);
+                view { <slot name="body" v={x}><p>{v}</p></slot> } }"#,
+        );
+        for i in 1..levels {
+            let child = i - 1;
+            let mount = format!(
+                r#"<C{child} x={{x}}><fill name="body" let:v="v">
+                    <slot name="body" v={{v}}><p>{{v}}</p></slot>
+                </fill></C{child}>"#
+            );
+            declarations.push_str(&format!(
+                "component C{i} {{ prop x:text; slot body(v:text); view {{ {mount}{mount} }} }}"
+            ));
+        }
+        let root = levels - 1;
+        let source = format!(
+            r#"app "Relay demand" {{
+                layout workspace;
+                {declarations}
+                actor main {{ state seed:text = "seed"; view {{
+                    <C{root} x={{seed}}><fill name="body" let:v="label"><p>{{label}}</p></fill></C{root}>
+                    <C{root} x={{seed}}><fill name="body" let:v="label"><p>{{plural(1,label,label)}}</p></fill></C{root}>
+                }} }}
+            }}"#
+        );
+        let program = crate::parser::parse(&source).unwrap();
+        let mut ctx = PropFmtCtx::new(&program, None);
+        let mounts = &program.actors[0].view;
+        assert!(!ctx.node(&mounts[0], "seed", 0));
+        assert!(ctx.node(&mounts[1], "seed", 0));
+        assert_eq!(ctx.visits, 2 * levels);
+    }
+
+    #[test]
+    fn nested_slot_bindings_share_fallback_demand() {
+        let depth = 16;
+        for (leaf, expected) in [("{a}", false), ("{plural(1, a, b)}", true)] {
+            let mut view = String::from(r#"<slot name="body" a={seed} b={seed}>"#);
+            for _ in 1..depth {
+                view.push_str(r#"<slot name="body" a={pick(a,b)} b={pick(a,b)}>"#);
+            }
+            view.push_str(&format!("<p>{leaf}</p>"));
+            view.push_str(&"</slot>".repeat(depth));
+            let source = format!(
+                r#"app "Nested slot demand" {{
+                    layout workspace;
+                    fn pick(x:text,y:text)->text=x;
+                    component Nested {{
+                        prop seed:text;
+                        slot body(a:text,b:text);
+                        view {{ {view} }}
+                    }}
+                    actor main {{ view {{ <p>main</p> }} }}
+                }}"#
+            );
+            let program = crate::parser::parse(&source).unwrap();
+            let mut ctx = PropFmtCtx::new(&program, None);
+            assert_eq!(
+                ctx.component_prop(&program.components[0], "seed", 0),
+                expected
+            );
+            assert!(
+                ctx.node_visits <= depth * 4 + 8,
+                "visited {} nodes for {depth} nested outlets",
+                ctx.node_visits
+            );
+        }
     }
 }
 

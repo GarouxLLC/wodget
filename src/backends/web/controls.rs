@@ -22,21 +22,24 @@ function patchControl(r,value){
 }
 function installControl(a,r,listen,deliver){
  const {el,n}=r;if(!['input','textarea','select'].includes(n.tag))return;
- const c={record:r,model:undefined,draft:false,invalid:false,composing:false,superseded:false,suppress:null,writes:0,echoes:new Set(),echoQueued:false,echoRevision:0};controlStates.set(el,c);
+ const c={record:r,model:undefined,draft:false,invalid:false,composing:false,superseded:false,suppress:null,writes:0,echoes:new Set(),echoQueued:false,echoRevision:0,pendingInput:false};controlStates.set(el,c);
  const textEdit=n.tag==='textarea'||n.tag==='input'&&['text','search','tel','url','password','email'].includes(el.type);
- const forgetEchoes=()=>{c.echoRevision++;c.echoQueued=false;c.echoes.clear();};
+ const forgetEchoes=()=>{c.echoRevision++;c.echoQueued=false;c.echoes.clear();c.pendingInput=false;};
  r.lifetime.cleanup.add(forgetEchoes);
+ const queueSettle=()=>{
+   if(c.echoQueued)return;
+   c.echoQueued=true;const revision=++c.echoRevision;
+   const settle=()=>{if(revision!==c.echoRevision)return;if(c.pendingInput){c.echoQueued=false;return;}if(scheduled||a.outputScheduled){queueMicrotask(settle);return;}c.echoQueued=false;c.echoes.clear();if(!n.binding&&!c.composing&&!c.invalid&&r.live&&el.isConnected&&c.model!==undefined){c.draft=false;writeControl(r,controlText(r,c.model));}};
+   queueMicrotask(settle);
+ };
+ c.finishInput=()=>{c.pendingInput=false;if(c.draft)queueSettle();};
  const rememberEdit=()=>{
    if(!textEdit)return;
    c.draft=true;c.echoes.add(el.value);
    // Only synchronous input/output propagation counts as an acknowledgement.
    // Later asynchronous replacements are authoritative. Do not retain an
    // unbounded history when an application deliberately ignores input.
-   if(!c.echoQueued){
-     c.echoQueued=true;const revision=++c.echoRevision;
-     const settle=()=>{if(revision!==c.echoRevision)return;if(a.outputScheduled){queueMicrotask(settle);return;}c.echoQueued=false;c.echoes.clear();};
-     queueMicrotask(settle);
-   }
+   queueSettle();
  };
  // maxLength counts UTF-16 units and cannot express a UTF-8 byte bound, so a
  // draft can fit the control and still exceed its text type. That refusal is
@@ -77,6 +80,7 @@ function installControl(a,r,listen,deliver){
    if(!live())return;
    if(c.composing||e.isComposing){r.skippedInput=e;return;}
    if(c.suppress!==null){const {raw,rejected}=c.suppress;const duplicate=raw===el.value||rejected&&controlText(r,c.model)===el.value;c.suppress=null;if(duplicate){if(rejected)restore();r.skippedInput=e;return;}}
+   if(n.tag!=='select'&&n.events.input)c.pendingInput=true;
    publish();
  });
  listen('blur',()=>{if(!live())return;c.composing=false;c.superseded=false;c.suppress=null;if(textEdit&&c.echoes.size&&!c.invalid)return;restore();});

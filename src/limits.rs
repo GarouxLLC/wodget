@@ -307,6 +307,7 @@ const RUNTIME_NAMES: &[&str] = &[
     "value_bytes",
     "json_depth",
     "fold_steps",
+    "function_steps",
     "render_values",
     "document_nodes",
     "document_depth",
@@ -539,6 +540,7 @@ define_limits! {
     value_bytes = 2000000 => "Ordinary value/wire bytes.";
     json_depth = 256 => "Tagged JSON scalar/envelope depth.";
     fold_steps = 100000 => "Body evaluations in an outermost fold.";
+    function_steps = 100000 => "Shared pure function calls in one top-level expression evaluation.";
     render_values = 30000 => "Slots/rows traversed in one render.";
     document_nodes = 10000 => "Nodes in a document.";
     document_depth = 32 => "Document tree depth.";

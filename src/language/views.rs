@@ -41,8 +41,18 @@ fn nodes_inner(
                 ..
             } => {
                 let mut arguments = Vec::new();
+                let mut fmt = super::resolver::PropFmtCtx::new(resolver.program, resolver.fn_info);
                 for (p, e) in bindings {
-                    let mut value = resolver.expression_expected(e, &p.ty)?;
+                    let arg_fmt = fmt.nodes(children, &p.name, 0);
+                    fmt.account(&mut resolver.composition_work)?;
+                    if arg_fmt {
+                        resolver.in_formatting_context += 1;
+                    }
+                    let resolved = resolver.expression_expected(e, &p.ty);
+                    if arg_fmt {
+                        resolver.in_formatting_context -= 1;
+                    }
+                    let mut value = resolved?;
                     if !crate::types::assignable(&value.ty, &p.ty) {
                         return Err(super::slots::error("slot argument has wrong type"));
                     }
@@ -183,8 +193,18 @@ fn nodes_inner(
                 .find(|s| s.name == name)
                 .ok_or_else(|| super::slots::error("unknown slot"))?;
             let mut args = BTreeMap::new();
+            let mut fmt = super::resolver::PropFmtCtx::new(resolver.program, resolver.fn_info);
             for (p, e) in super::slots::arguments(slot, attributes)? {
-                let mut value = resolver.expression_expected(&e, &p.ty)?;
+                let arg_fmt = fmt.nodes(children, &p.name, 0);
+                fmt.account(&mut resolver.composition_work)?;
+                if arg_fmt {
+                    resolver.in_formatting_context += 1;
+                }
+                let resolved = resolver.expression_expected(&e, &p.ty);
+                if arg_fmt {
+                    resolver.in_formatting_context -= 1;
+                }
+                let mut value = resolved?;
                 if !crate::types::assignable(&value.ty, &p.ty) {
                     return Err(super::slots::error("slot argument has wrong type"));
                 }
@@ -200,7 +220,19 @@ fn nodes_inner(
                     )
                 })
                 .collect();
-            let fallback = nodes(resolver, children, in_form)?;
+            let replaced_only = resolver.current_component_id.is_some_and(|cid| {
+                resolver
+                    .active_slot_fallbacks
+                    .is_some_and(|active| !active.contains(&(cid, name.to_string())))
+            });
+            if replaced_only {
+                resolver.fallback_to_compile_shared += 1;
+            }
+            let fallback_res = nodes(resolver, children, in_form);
+            if replaced_only {
+                resolver.fallback_to_compile_shared -= 1;
+            }
+            let fallback = fallback_res?;
             for (name, value) in old {
                 if let Some(value) = value {
                     resolver.locals.insert(name, value);

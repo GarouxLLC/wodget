@@ -7,6 +7,26 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (FG-01..04, FM-01..03, conditional FM-JS) are tracked separately under verification/.",
     "obligations":  [
                         {
+                            "id":  "LAB-047",
+                            "level":  "C1",
+                            "paths":  [
+                                          "docs/contracts.md",
+                                          "src/language/ir.rs",
+                                          "src/language/resolver.rs",
+                                          "src/language/components.rs",
+                                          "src/language/views.rs",
+                                          "src/language/generics.rs",
+                                          "src/language/check.rs",
+                                          "src/limits.rs",
+                                          "src/render/event.rs",
+                                          "src/flow_contract/lower.rs",
+                                          "src/backends/web/runtime_schemas.rs",
+                                          "src/backends/web/javascript.rs",
+                                          "tests/shared_pure_functions.rs",
+                                          "tests/support/shared_pure_functions_browser.rs"
+                                      ]
+                        },
+                        {
                             "id":  "LAB-046",
                             "level":  "C1",
                             "paths":  [
