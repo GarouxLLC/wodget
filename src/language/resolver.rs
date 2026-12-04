@@ -796,11 +796,11 @@ fn expr_mentions_ident(e: &ast::Expr, ident: &str) -> bool {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct FillFrame<'f, 'n> {
-    pub(crate) fills: &'f BTreeMap<&'n str, super::slots::SelectedFill<'n>>,
-    pub(crate) ctx_id: usize,
-    pub(crate) parent: Option<&'f FillFrame<'f, 'n>>,
+#[derive(Default, PartialEq, Eq, PartialOrd, Ord)]
+struct FillDemand<'a> {
+    // A selected slot shadows its fallback even when none of its parameters feeds formatting.
+    slots: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    supplied_defaults: BTreeSet<&'a str>,
 }
 
 pub(crate) struct PropFmtCtx<'a> {
@@ -808,47 +808,184 @@ pub(crate) struct PropFmtCtx<'a> {
     fn_info: Option<&'a ProgramFunctionInfo>,
     visited: BTreeSet<(usize, &'a str, String)>,
     memo: BTreeMap<(usize, &'a str, String), bool>,
-    next_ctx_id: usize,
+    // A binding's selected body and local name are fixed by its AST site and fill frame.
+    // All referenced expressions live for 'a. The pointer is used only for identity.
+    binding_demand: BTreeMap<(usize, *const ast::Expr), bool>,
+    child_contexts: BTreeMap<(usize, *const ast::Node), usize>,
+    fill_ids: BTreeMap<std::rc::Rc<FillDemand<'a>>, usize>,
+    fills: Vec<std::rc::Rc<FillDemand<'a>>>,
+    work: usize,
+    work_limit: usize,
     pub(crate) visits: usize,
+    #[cfg(test)]
+    node_visits: usize,
 }
 
 impl<'a> PropFmtCtx<'a> {
     pub(crate) fn new(program: &'a ast::Program, fn_info: Option<&'a ProgramFunctionInfo>) -> Self {
+        Self::with_work_limit(program, fn_info, crate::limits::composition_work())
+    }
+
+    pub(super) fn with_work_limit(
+        program: &'a ast::Program,
+        fn_info: Option<&'a ProgramFunctionInfo>,
+        limit: usize,
+    ) -> Self {
         Self {
             program,
             fn_info,
             visited: BTreeSet::new(),
             memo: BTreeMap::new(),
-            next_ctx_id: 1,
+            binding_demand: BTreeMap::new(),
+            child_contexts: BTreeMap::new(),
+            fill_ids: BTreeMap::new(),
+            fills: Vec::new(),
+            work: 0,
+            work_limit: limit.min(crate::limits::composition_work()),
             visits: 0,
+            #[cfg(test)]
+            node_visits: 0,
         }
     }
 
-    pub(crate) fn alloc_fill_ctx(&mut self) -> usize {
-        let id = self.next_ctx_id;
-        self.next_ctx_id = self.next_ctx_id.saturating_add(1);
+    fn spend(&mut self, units: usize) -> bool {
+        self.work = self.work.saturating_add(units);
+        self.work <= self.work_limit
+    }
+
+    pub(super) fn work(&self) -> usize {
+        self.work
+    }
+
+    pub(super) fn charge(&mut self, units: usize) -> Result<(), Diagnostic> {
+        if self.spend(units) {
+            Ok(())
+        } else {
+            Err(super::slots::error(
+                "formatting-demand analysis exceeds the composition work budget",
+            ))
+        }
+    }
+
+    pub(super) fn account(&mut self, owner: &mut usize) -> Result<(), Diagnostic> {
+        self.charge(*owner)?;
+        *owner = std::mem::take(&mut self.work);
+        Ok(())
+    }
+
+    pub(super) fn intern_fills(
+        &mut self,
+        fills: &BTreeMap<&'a str, super::slots::SelectedFill<'a>>,
+        parent: usize,
+        component: &ast::Component,
+        attributes: &'a [ast::Attribute],
+    ) -> usize {
+        let mut demand = FillDemand::default();
+        if !component.defaults.is_empty() {
+            demand.supplied_defaults = attributes
+                .iter()
+                .filter_map(|attr| match attr {
+                    ast::Attribute::Static { name, .. } | ast::Attribute::Dynamic { name, .. }
+                        if component.defaults.contains_key(name) =>
+                    {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        for (&slot, fill) in fills {
+            if !self.spend(1 + fill.bindings.len()) {
+                return 0;
+            }
+            let params = fill
+                .bindings
+                .iter()
+                .filter_map(|(&param, &local)| {
+                    self.node_refs(&fill.body, local, parent).then_some(param)
+                })
+                .collect();
+            demand.slots.insert(slot, params);
+        }
+        if demand.slots.is_empty() && demand.supplied_defaults.is_empty() {
+            return 0;
+        }
+        if let Some(&id) = self.fill_ids.get(&demand) {
+            return id;
+        }
+        // Zero denotes an empty selection and needs no allocation.
+        let id = self.fills.len() + 1;
+        let demand = std::rc::Rc::new(demand);
+        self.fills.push(std::rc::Rc::clone(&demand));
+        self.fill_ids.insert(demand, id);
         id
     }
 
-    fn nodes(
+    pub(super) fn fill_context(
         &mut self,
-        nodes: &[ast::Node],
-        param: &str,
-        frame: Option<&FillFrame<'_, '_>>,
-    ) -> bool {
-        nodes.iter().any(|node| self.node(node, param, frame))
+        site: &'a ast::Node,
+        fills: &BTreeMap<&'a str, super::slots::SelectedFill<'a>>,
+        parent: usize,
+        component: &ast::Component,
+    ) -> usize {
+        if fills.is_empty() && component.defaults.is_empty() {
+            return 0;
+        }
+        let key = (parent, std::ptr::from_ref(site));
+        if let Some(&id) = self.child_contexts.get(&key) {
+            return id;
+        }
+        let ast::Node::Element { attributes, .. } = site else {
+            unreachable!("fill contexts belong to component mounts");
+        };
+        let id = self.intern_fills(fills, parent, component, attributes);
+        self.child_contexts.insert(key, id);
+        id
     }
 
-    fn node_refs(
-        &mut self,
-        nodes: &[&ast::Node],
-        param: &str,
-        frame: Option<&FillFrame<'_, '_>>,
-    ) -> bool {
-        nodes.iter().any(|node| self.node(node, param, frame))
+    pub(super) fn fill_param_formats(&self, frame: usize, slot: &str, param: &str) -> Option<bool> {
+        self.slot_demand(frame, slot)
+            .map(|params| params.contains(param))
     }
 
-    fn node(&mut self, node: &ast::Node, param: &str, frame: Option<&FillFrame<'_, '_>>) -> bool {
+    fn slot_demand(&self, frame: usize, slot: &str) -> Option<&BTreeSet<&'a str>> {
+        self.fills[frame.checked_sub(1)?].slots.get(slot)
+    }
+
+    pub(super) fn nodes(&mut self, nodes: &'a [ast::Node], param: &str, frame: usize) -> bool {
+        self.spend(nodes.len()) && nodes.iter().any(|node| self.node(node, param, frame))
+    }
+
+    fn node_refs(&mut self, nodes: &[&'a ast::Node], param: &str, frame: usize) -> bool {
+        self.spend(nodes.len()) && nodes.iter().any(|node| self.node(node, param, frame))
+    }
+
+    fn binding_feeds_formatting(
+        &mut self,
+        value: &'a ast::Expr,
+        param: &str,
+        frame: usize,
+        body_demand: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        if !expr_mentions_ident(value, param) {
+            return false;
+        }
+        let key = (frame, std::ptr::from_ref(value));
+        let inner_fmt = if let Some(&cached) = self.binding_demand.get(&key) {
+            cached
+        } else {
+            let demanded = body_demand(self);
+            self.binding_demand.insert(key, demanded);
+            demanded
+        };
+        expr_param_feeds_formatting(value, inner_fmt, param, self.fn_info)
+    }
+
+    fn node(&mut self, node: &'a ast::Node, param: &str, frame: usize) -> bool {
+        #[cfg(test)]
+        {
+            self.node_visits += 1;
+        }
         match node {
             ast::Node::Text { value } => {
                 expr_param_feeds_formatting(value, false, param, self.fn_info)
@@ -876,11 +1013,9 @@ impl<'a> PropFmtCtx<'a> {
                 bindings, children, ..
             } => {
                 bindings.iter().any(|(p, v)| {
-                    if !expr_mentions_ident(v, param) {
-                        return false;
-                    }
-                    let inner_fmt = self.nodes(children, &p.name, None);
-                    expr_param_feeds_formatting(v, inner_fmt, param, self.fn_info)
+                    self.binding_feeds_formatting(v, param, 0, |ctx| {
+                        ctx.nodes(children, &p.name, 0)
+                    })
                 }) || (!bindings.iter().any(|(p, _)| p.name == param)
                     && self.nodes(children, param, frame))
             }
@@ -900,21 +1035,15 @@ impl<'a> PropFmtCtx<'a> {
                             _ => None,
                         })
                         .unwrap_or("children");
-                    if let Some(active) = frame
-                        && let Some(fill) = active.fills.get(slot_name)
-                    {
-                        // A fill body belongs to the caller's scope, so restore `active.parent`
-                        // when following its body (preserving two-component slot relays).
+                    if let Some(params) = self.slot_demand(frame, slot_name) {
                         return attributes.iter().any(|attr| match attr {
                             ast::Attribute::Dynamic { name, value, .. } => {
-                                if !expr_mentions_ident(value, param) {
-                                    return false;
-                                }
-                                let inner_fmt =
-                                    fill.bindings.get(name.as_str()).is_some_and(|local| {
-                                        self.node_refs(&fill.body, local, active.parent)
-                                    });
-                                expr_param_feeds_formatting(value, inner_fmt, param, self.fn_info)
+                                expr_param_feeds_formatting(
+                                    value,
+                                    params.contains(name.as_str()),
+                                    param,
+                                    self.fn_info,
+                                )
                             }
                             _ => false,
                         });
@@ -922,13 +1051,10 @@ impl<'a> PropFmtCtx<'a> {
                     // Outer slot uses its fallback: preserve remaining caller `frame`
                     // so nested outlets inside the fallback still see their caller overrides.
                     let attr_feeds = attributes.iter().any(|attr| match attr {
-                        ast::Attribute::Dynamic { name, value, .. } => {
-                            if !expr_mentions_ident(value, param) {
-                                return false;
-                            }
-                            let inner_fmt = self.nodes(children, name, frame);
-                            expr_param_feeds_formatting(value, inner_fmt, param, self.fn_info)
-                        }
+                        ast::Attribute::Dynamic { name, value, .. } => self
+                            .binding_feeds_formatting(value, param, frame, |ctx| {
+                                ctx.nodes(children, name, frame)
+                            }),
                         _ => false,
                     });
                     let shadowed = attributes.iter().any(
@@ -937,23 +1063,23 @@ impl<'a> PropFmtCtx<'a> {
                     return attr_feeds || (!shadowed && self.nodes(children, param, frame));
                 }
                 let child_comp = self.program.components.iter().find(|c| c.name == *tag);
-                let child_fills = child_comp.map(|_| super::slots::select_fills(children));
-                let child_frame =
-                    child_fills
-                        .as_ref()
-                        .filter(|f| !f.is_empty())
-                        .map(|fills| FillFrame {
-                            fills,
-                            ctx_id: self.alloc_fill_ctx(),
-                            parent: frame,
-                        });
+                let mut child_frame = None;
                 let attr_feeds = attributes.iter().any(|attr| match attr {
                     ast::Attribute::Dynamic { name, value, .. } => {
                         if !expr_mentions_ident(value, param) {
                             return false;
                         }
-                        let inner_fmt = child_comp
-                            .is_some_and(|c| self.component_prop(c, name, child_frame.as_ref()));
+                        let inner_fmt = child_comp.is_some_and(|c| {
+                            let id = *child_frame.get_or_insert_with(|| {
+                                self.fill_context(
+                                    node,
+                                    &super::slots::select_fills(children),
+                                    frame,
+                                    c,
+                                )
+                            });
+                            self.component_prop(c, name, id)
+                        });
                         expr_param_feeds_formatting(value, inner_fmt, param, self.fn_info)
                     }
                     ast::Attribute::Event { arguments, .. } => arguments
@@ -980,14 +1106,13 @@ impl<'a> PropFmtCtx<'a> {
         &mut self,
         component: &'a ast::Component,
         prop_name: &str,
-        frame: Option<&FillFrame<'_, '_>>,
+        frame: usize,
     ) -> bool {
-        let fill_ctx_id = frame.map_or(0, |f| f.ctx_id);
-        let key = (fill_ctx_id, component.name.as_str(), prop_name.to_string());
+        let key = (frame, component.name.as_str(), prop_name.to_string());
         if let Some(&cached) = self.memo.get(&key) {
             return cached;
         }
-        if !self.visited.insert(key.clone()) {
+        if !self.spend(1 + component.defaults.len()) || !self.visited.insert(key.clone()) {
             return false;
         }
         self.visits = self.visits.saturating_add(1);
@@ -997,7 +1122,14 @@ impl<'a> PropFmtCtx<'a> {
                     && stmts_param_feeds_formatting(&a.body, prop_name, self.fn_info)
             })
             || component.defaults.iter().any(|(other_prop, default_expr)| {
-                if other_prop == prop_name || !expr_mentions_ident(default_expr, prop_name) {
+                if other_prop == prop_name
+                    || frame.checked_sub(1).is_some_and(|i| {
+                        self.fills[i]
+                            .supplied_defaults
+                            .contains(other_prop.as_str())
+                    })
+                    || !expr_mentions_ident(default_expr, prop_name)
+                {
                     return false;
                 }
                 let other_fmt = self.component_prop(component, other_prop, frame);
@@ -1009,49 +1141,6 @@ impl<'a> PropFmtCtx<'a> {
     }
 }
 
-/// Returns true if `param` reaches any formatting builtin, formatting option type, or
-/// formatting-sensitive helper parameter inside `nodes` (respecting shadowing, nested
-/// slot bindings, child component props, and discarded helper arguments).
-pub(crate) fn nodes_param_feeds_formatting(
-    program: &ast::Program,
-    nodes: &[ast::Node],
-    param: &str,
-    fn_info: Option<&ProgramFunctionInfo>,
-) -> bool {
-    let mut ctx = PropFmtCtx::new(program, fn_info);
-    ctx.nodes(nodes, param, None)
-}
-
-/// Like `nodes_param_feeds_formatting`, but operates on a slice of node references
-/// (such as a `SelectedFill::body`).
-pub(crate) fn node_refs_param_feeds_formatting(
-    program: &ast::Program,
-    nodes: &[&ast::Node],
-    param: &str,
-    fn_info: Option<&ProgramFunctionInfo>,
-) -> bool {
-    let mut ctx = PropFmtCtx::new(program, fn_info);
-    ctx.node_refs(nodes, param, None)
-}
-
-/// Like `nodes_param_feeds_formatting`, preserving caller-supplied `active_fills` for
-/// nested outlets inside a fallback.
-pub(super) fn nodes_param_feeds_formatting_with_fills(
-    program: &ast::Program,
-    nodes: &[ast::Node],
-    param: &str,
-    fn_info: Option<&ProgramFunctionInfo>,
-    active_fills: Option<&BTreeMap<&str, super::slots::SelectedFill<'_>>>,
-) -> bool {
-    let mut ctx = PropFmtCtx::new(program, fn_info);
-    let frame = active_fills.map(|fills| FillFrame {
-        fills,
-        ctx_id: ctx.alloc_fill_ctx(),
-        parent: None,
-    });
-    ctx.nodes(nodes, param, frame.as_ref())
-}
-
 /// Measures the deterministic work (component-prop visits) needed to analyze formatting
 /// sensitivity across all props of `component_name`. Exposed for bounded-work tests.
 #[doc(hidden)]
@@ -1061,7 +1150,10 @@ pub fn prop_formatting_analysis_visits(program: &ast::Program, component_name: &
     };
     let mut ctx = PropFmtCtx::new(program, None);
     for prop in &component.props {
-        let _ = ctx.component_prop(component, &prop.name, None);
+        let _ = ctx.component_prop(component, &prop.name, 0);
+        if ctx.charge(0).is_err() {
+            return usize::MAX;
+        }
     }
     ctx.visits
 }
@@ -3434,6 +3526,111 @@ impl<'a> Resolver<'a> {
             evaluation_depth,
             computed_fields,
         })
+    }
+}
+
+#[cfg(test)]
+mod formatting_tests {
+    use super::*;
+
+    #[test]
+    fn supplied_prop_cuts_the_formatting_dependency_through_its_default() {
+        let program = crate::parser::parse(
+            r#"app "Default demand" { layout workspace;
+                component Card { prop base:text; prop label:text=base;
+                    view { <p>{base}</p><p>{plural(1,label,label)}</p> }
+                }
+                actor main { state seed:text="seed"; view {
+                    <Card base={seed} label="fixed"></Card>
+                    <Card base={seed}></Card>
+                } }
+            }"#,
+        )
+        .unwrap();
+        let mut ctx = PropFmtCtx::new(&program, None);
+        let mounts = &program.actors[0].view;
+        assert!(!ctx.node(&mounts[0], "seed", 0));
+        assert!(ctx.node(&mounts[1], "seed", 0));
+
+        let mut capped = PropFmtCtx::new(&program, None);
+        capped.work = crate::limits::composition_work() - 1;
+        let _ = capped.node(&mounts[1], "seed", 0);
+        let mut owner = 0;
+        assert_eq!(capped.account(&mut owner).unwrap_err().code, "UIX_SLOT");
+        assert_eq!(owner, 0);
+    }
+
+    #[test]
+    fn relays_reuse_equivalent_fills_and_distinguish_formatting_fills() {
+        let levels = 10;
+        let mut declarations = String::from(
+            r#"component C0 { prop x:text; slot body(v:text);
+                view { <slot name="body" v={x}><p>{v}</p></slot> } }"#,
+        );
+        for i in 1..levels {
+            let child = i - 1;
+            let mount = format!(
+                r#"<C{child} x={{x}}><fill name="body" let:v="v">
+                    <slot name="body" v={{v}}><p>{{v}}</p></slot>
+                </fill></C{child}>"#
+            );
+            declarations.push_str(&format!(
+                "component C{i} {{ prop x:text; slot body(v:text); view {{ {mount}{mount} }} }}"
+            ));
+        }
+        let root = levels - 1;
+        let source = format!(
+            r#"app "Relay demand" {{
+                layout workspace;
+                {declarations}
+                actor main {{ state seed:text = "seed"; view {{
+                    <C{root} x={{seed}}><fill name="body" let:v="label"><p>{{label}}</p></fill></C{root}>
+                    <C{root} x={{seed}}><fill name="body" let:v="label"><p>{{plural(1,label,label)}}</p></fill></C{root}>
+                }} }}
+            }}"#
+        );
+        let program = crate::parser::parse(&source).unwrap();
+        let mut ctx = PropFmtCtx::new(&program, None);
+        let mounts = &program.actors[0].view;
+        assert!(!ctx.node(&mounts[0], "seed", 0));
+        assert!(ctx.node(&mounts[1], "seed", 0));
+        assert_eq!(ctx.visits, 2 * levels);
+    }
+
+    #[test]
+    fn nested_slot_bindings_share_fallback_demand() {
+        let depth = 16;
+        for (leaf, expected) in [("{a}", false), ("{plural(1, a, b)}", true)] {
+            let mut view = String::from(r#"<slot name="body" a={seed} b={seed}>"#);
+            for _ in 1..depth {
+                view.push_str(r#"<slot name="body" a={pick(a,b)} b={pick(a,b)}>"#);
+            }
+            view.push_str(&format!("<p>{leaf}</p>"));
+            view.push_str(&"</slot>".repeat(depth));
+            let source = format!(
+                r#"app "Nested slot demand" {{
+                    layout workspace;
+                    fn pick(x:text,y:text)->text=x;
+                    component Nested {{
+                        prop seed:text;
+                        slot body(a:text,b:text);
+                        view {{ {view} }}
+                    }}
+                    actor main {{ view {{ <p>main</p> }} }}
+                }}"#
+            );
+            let program = crate::parser::parse(&source).unwrap();
+            let mut ctx = PropFmtCtx::new(&program, None);
+            assert_eq!(
+                ctx.component_prop(&program.components[0], "seed", 0),
+                expected
+            );
+            assert!(
+                ctx.node_visits <= depth * 4 + 8,
+                "visited {} nodes for {depth} nested outlets",
+                ctx.node_visits
+            );
+        }
     }
 }
 

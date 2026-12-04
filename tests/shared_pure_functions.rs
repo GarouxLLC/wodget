@@ -18,6 +18,208 @@ fn base_policy() -> Policy {
 }
 
 #[test]
+fn forwarded_slot_binding_counts_only_mounts_with_plain_fills() {
+    let policy: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "formatting": { "locale": "en-US", "zones": [] },
+        "data": {}, "capabilities": {},
+        "scalars": { "Money": { "kind": "decimal", "precision": 12, "scale": 2 } },
+        "actors": { "main": { "reads": [], "uses": [] } }
+    }))
+    .unwrap();
+    for plain in [0, 9, 10] {
+        let mounts = (0..10)
+            .map(|i| {
+                let fill = if i < plain {
+                    r#"<fill name="out" let:q="amount"><p>{amount}</p></fill>"#
+                } else {
+                    ""
+                };
+                format!(r#"<Relay price={{price}} seed={{seed + {i}}}>{fill}</Relay>"#)
+            })
+            .collect::<String>();
+        let source = r#"app "Forwarded binding counts" {
+  layout workspace;
+  type Money = decimal { precision: 12; scale: 2; };
+  fn badge(x: number) -> number =
+    if x < 0 then 0 else ((x + 1) * (x + 2) + (x + 3) * (x + 4) + (x + 5) * (x + 6)) - ((x + 1) * (x + 2) + (x + 3) * (x + 4) + (x + 5) * (x + 6)) + 1;
+  component Leaf {
+    prop seed: number;
+    slot body(v: number);
+    view { <slot name="body" v={badge(seed)}><p>{v}</p></slot> }
+  }
+  component Relay {
+    prop price: Money;
+    prop seed: number;
+    slot out(q: number);
+    view {
+      <Leaf seed={seed}>
+        <fill name="body" let:v="forwarded">
+          <slot name="out" q={forwarded}>
+            <p>{format_decimal(price, DecimalFormat {
+              min_fraction: q, max_fraction: 2, rounding: Rounding::literal("half_even"),
+              grouping: Grouping::literal("grouped")
+            })}</p>
+          </slot>
+        </fill>
+      </Leaf>
+    }
+  }
+  actor main {
+    state price: Money = "12.50";
+    state seed: number = 1;
+    view { <div>MOUNTS</div> }
+  }
+}"#
+        .replace("MOUNTS", &mounts);
+        let program = parser::parse(&source).unwrap();
+        let checked = check::check_profile(&program, &policy, Profile::Uix1).unwrap();
+        let output = wodget::web::emit(&checked);
+        let ir: serde_json::Value = serde_json::from_str(&output.files["ir.json"]).unwrap();
+        assert_eq!(
+            count_named_user_calls(&ir["actors"][0]["view"], "badge"),
+            plain,
+            "{plain} mounts replaced the formatting fallback"
+        );
+        assert_eq!(ir.get("functions").is_some(), plain != 0);
+    }
+}
+
+#[test]
+fn repeated_forwarded_binding_queries_stay_bounded_by_the_component_graph() {
+    let mut components = String::from(
+        r#"component Relay0 {
+    prop x: number;
+    slot body(v: number);
+    view { <slot name="body" v={badge(x)}><p>{v}</p></slot> }
+  }"#,
+    );
+    for level in 1..=12 {
+        let prev = level - 1;
+        let mount = format!(
+            r#"<Relay{prev} x={{x}}><fill name="body" let:v="n"><slot name="body" v={{n}}></slot></fill></Relay{prev}>"#
+        );
+        components.push_str(&format!(
+            r#"component Relay{level} {{
+    prop x: number;
+    slot body(v: number);
+    view {{ <div>{mount}{mount}</div> }}
+  }}"#
+        ));
+    }
+    let source = format!(
+        r#"app "Repeated binding queries" {{
+  layout workspace;
+  fn badge(x: number) -> number = (x + 1) * (x + 2);
+  {components}
+  actor main {{
+    state x: number = 1;
+    view {{ <Relay12 x={{x}}><fill name="body" let:v="value"><p>{{value}}</p></fill></Relay12> }}
+  }}
+}}"#
+    );
+    let program = parser::parse(&source).unwrap();
+    let (visits, _) = check::shared_planner_work_counts(&program);
+    assert!(visits < 256, "12 levels of relays needed {visits} visits");
+}
+
+#[test]
+fn deferred_call_planning_obeys_owner_and_aggregate_composition_limits() {
+    use wodget::limits::CompilerLimits;
+
+    let actor = r#"actor alpha {
+    state x: number = 1;
+    view { <div><Card x={bump(x)}></Card><Card x={bump(x + 1)}></Card></div> }
+  }"#;
+    let source = format!(
+        r#"app "Deferred planning limits" {{
+  layout workspace;
+  fn bump(x: number) -> number = x + 1;
+  component Card {{ prop x: number; view {{ <p>{{x}}</p> }} }}
+  {actor}
+  {}
+}}"#,
+        actor.replace("alpha", "beta")
+    );
+    let both = parser::parse(&source).unwrap();
+    let mut one = both.clone();
+    one.actors.pop();
+    let admitted = |program, name: &str, limit| {
+        let mut limits = CompilerLimits::default();
+        limits.set(name, limit).unwrap();
+        limits.run(|| check::shared_planner_work_counts(program).0 != usize::MAX)
+    };
+    assert!(!admitted(&one, "composition_work", 1));
+    let bound = |name| (2..256).find(|&limit| admitted(&one, name, limit)).unwrap();
+    let per_actor = bound("composition_work");
+    assert!(admitted(&both, "composition_work", per_actor));
+
+    let mut limits = CompilerLimits::default();
+    limits.set("composition_work", per_actor).unwrap();
+    let one_policy: Policy = serde_json::from_value(json!({
+        "schema_version": 3, "data": {}, "capabilities": {},
+        "actors": {"alpha": {"reads": [], "uses": []}}
+    }))
+    .unwrap();
+    let error = limits
+        .run(|| check::check_profile(&one, &one_policy, Profile::Uix1))
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "UIX_SLOT");
+
+    limits
+        .set("composition_total_work", bound("composition_total_work"))
+        .unwrap();
+    let rejected = limits.run(|| check::shared_planner_work_counts(&both));
+    assert_eq!(rejected, (usize::MAX, usize::MAX));
+    let policy: Policy = serde_json::from_value(json!({
+        "schema_version": 3, "data": {}, "capabilities": {},
+        "actors": {"alpha": {"reads": [], "uses": []}, "beta": {"reads": [], "uses": []}}
+    }))
+    .unwrap();
+    let error = limits
+        .run(|| check::check_profile(&both, &policy, Profile::Uix1))
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "UIX_SLOT");
+    assert_eq!(error.line, both.actors[1].span.line);
+}
+
+#[test]
+fn unmounted_template_pays_for_collecting_omitted_defaults_on_each_child() {
+    let props = (0..12)
+        .map(|i| format!("prop p{i}: number = bump({i});\n"))
+        .collect::<String>();
+    let source = |mounts| {
+        let children = "<Card></Card>".repeat(mounts);
+        format!(
+            r#"app "Unused summary budget" {{
+  layout workspace;
+  fn bump(x: number) -> number = x + 1;
+  component Card {{ {props} view {{ <p>{{p0}}</p> }} }}
+  component Unused {{ view {{ <div>{children}</div> }} }}
+  actor main {{ view {{ <p>Idle</p> }} }}
+}}"#
+        )
+    };
+    let mut limits = wodget::limits::CompilerLimits::default();
+    limits.set("composition_work", 256).unwrap();
+    let small = parser::parse(&source(1)).unwrap();
+    let large = parser::parse(&source(16)).unwrap();
+    assert_ne!(
+        limits.run(|| check::shared_planner_work_counts(&small).0),
+        usize::MAX
+    );
+    let policy = base_policy();
+    let error = limits
+        .run(|| check::check_profile(&large, &policy, Profile::Uix1))
+        .err()
+        .unwrap();
+    assert_eq!(error.code, "UIX_SLOT");
+    assert_eq!(error.line, large.components[1].span.line);
+}
+
+#[test]
 fn diamond_call_graph_compiles_in_linear_ir_and_js_size() {
     // 15-step quadrupling diamond (16 call levels == default function_depth):
     // 4^15 = 1,073,741,824 virtual leaf expansions without shared pure functions.
@@ -4619,11 +4821,11 @@ fn fibonacci_prop_defaults_with_unrelated_fill_stay_linear_in_planner() {
     );
     let prog = parser::parse(&source).unwrap();
     let (_, prop_fmt_visits) = check::shared_planner_work_counts(&prog);
-    // 18 props checked once for caller-independent defaults + at most 18 for the
-    // filled call site = 18..=64 visits (unmemoized Fibonacci(18) would exceed 4,000).
+    // p0 feeds p2 through p17. The independent p1 default needs no demand query.
+    // Unmemoized Fibonacci(18) would exceed 4,000 visits.
     assert!(
-        (18..=64).contains(&prop_fmt_visits),
-        "expected nonzero linear memoized prop_fmt_visits (18..=64) for 18 Fibonacci defaults with unrelated fill, got {prop_fmt_visits}"
+        (17..=64).contains(&prop_fmt_visits),
+        "expected 17..=64 formatting analysis visits for Fibonacci defaults with unrelated fill, got {prop_fmt_visits}"
     );
     let policy = base_policy();
     assert!(
@@ -4829,4 +5031,119 @@ fn mounted_component_single_use_helper_stays_inline_despite_unused_double_caller
             "in_active_fallback={in_active_fallback}: mounted component template must inline tiny"
         );
     }
+}
+
+#[test]
+fn only_mounts_that_omit_a_prop_count_its_default_helper() {
+    let policy = base_policy();
+    for omitted in [0, 1, 8] {
+        let mounts = (0..12)
+            .map(|i| match i {
+                i if i < omitted => r#"<Card seed={seed}></Card>"#,
+                i if i % 2 == 0 => r#"<Card seed={seed} label="supplied"></Card>"#,
+                _ => r#"<Card seed={seed} label={seed}></Card>"#,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = format!(
+            r#"app "Default helper calls" {{
+  layout workspace;
+  fn badge(s: text) -> text = "[default label for this card, rendered when the label prop is omitted: " + s + ":" + s + ":" + s + "]";
+  component Card {{
+    prop seed: text;
+    prop label: text = badge(seed);
+    view {{ <p>{{label}}</p> }}
+  }}
+  actor main {{
+    state seed: text = "seed";
+    view {{ <div>{mounts}</div> }}
+  }}
+}}"#
+        );
+        let prog = parser::parse(&source).unwrap();
+        let checked = check::check_profile(&prog, &policy, Profile::Uix1).unwrap();
+        let out = wodget::web::emit(&checked);
+        let ir: serde_json::Value = serde_json::from_str(&out.files["ir.json"]).unwrap();
+        assert_eq!(
+            ir.get("functions").is_some(),
+            omitted == 8,
+            "number of mounts selecting the default: {omitted}"
+        );
+        assert_eq!(
+            count_named_user_calls(&ir["actors"][0]["view"], "badge"),
+            if omitted == 8 { omitted } else { 0 },
+            "number of mounts selecting the default: {omitted}"
+        );
+    }
+}
+
+#[test]
+fn overridden_diamond_default_is_checked_without_emitting_its_helpers() {
+    let mut helpers = String::from("fn q0(x: number) -> number = x + 1;\n");
+    for i in 1..=12 {
+        let prev = i - 1;
+        helpers.push_str(&format!(
+            "fn q{i}(x: number) -> number = (q{prev}(x) + q{prev}(x)) + (q{prev}(x) + q{prev}(x));\n"
+        ));
+    }
+    let source = format!(
+        r#"app "Overridden diamond default" {{
+  layout workspace;
+  type Money = decimal {{ precision: 12; scale: 2; }};
+  {helpers}
+  fn show(amt: Money, digits: number) -> text = format_decimal(amt, DecimalFormat {{
+    min_fraction: digits, max_fraction: 2,
+    rounding: Rounding::literal("half_even"), grouping: Grouping::literal("grouped")
+  }});
+  component Card {{
+    prop price: Money;
+    prop seed: number;
+    prop value: number = q12(seed);
+    view {{ <p>{{show(price, value)}}</p> }}
+  }}
+  component Pair {{
+    prop price: Money;
+    prop n: number;
+    view {{ <div>
+      <Card price={{price}} seed={{n}} value={{n}}></Card>
+      <Card price={{price}} seed={{n}} value={{n}}></Card>
+    </div> }}
+  }}
+  actor main {{
+    state price: Money = "12.50";
+    state n: number = 1;
+    view {{ <Pair price={{price}} n={{n}}></Pair> }}
+  }}
+}}"#
+    );
+    let policy: Policy = serde_json::from_value(json!({
+        "schema_version": 3,
+        "formatting": { "locale": "en-US", "zones": [] },
+        "data": {}, "capabilities": {},
+        "scalars": { "Money": { "kind": "decimal", "precision": 12, "scale": 2 } },
+        "actors": { "main": { "reads": [], "uses": [] } }
+    }))
+    .unwrap();
+    let prog = parser::parse(&source).unwrap();
+    let checked = check::check_profile(&prog, &policy, Profile::Uix1).unwrap();
+    let out = wodget::web::emit(&checked);
+    let ir: serde_json::Value = serde_json::from_str(&out.files["ir.json"]).unwrap();
+    assert!(ir.get("functions").is_none());
+
+    let invalid = source.replace(
+        "prop value: number = q12(seed);",
+        "prop value: number = true;",
+    );
+    let prog = parser::parse(&invalid).unwrap();
+    let error = check::check_profile(&prog, &policy, Profile::Uix1)
+        .err()
+        .expect("the overridden default must still satisfy its declared type");
+    assert_eq!(error.code, "UIX_PROP_DEFAULT");
+
+    let invalid = source.replace("q12(seed);", "show(price, 5);");
+    let prog = parser::parse(&invalid).unwrap();
+    let error = check::check_profile(&prog, &policy, Profile::Uix1)
+        .err()
+        .expect("formatting calls inside an overridden default must validate their options");
+    assert_eq!(error.code, "UIX_FORMAT_INVALID_INPUT");
 }

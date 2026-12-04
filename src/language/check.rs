@@ -860,7 +860,7 @@ fn check_target<'a>(
         })()
         .map_err(|error| error.with_fallback_span(f.span))?;
     }
-    let live_plan = plan_live_shared_functions(program);
+    let live_plan = plan_live_shared_functions(program)?;
     type SharedVariantKey = (usize, Vec<(String, String)>);
     type SharedMap = BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>;
     fn collect_callee_env(
@@ -1029,7 +1029,7 @@ fn check_target<'a>(
         has_default_match: &mut has_default_match,
     };
 
-    let compile_plan = plan_shared_functions(program, true);
+    let compile_plan = plan_compile_shared_functions(program)?.order;
     for &(idx, call_depth) in &compile_plan {
         let callee_env = collect_callee_env(
             idx,
@@ -1214,9 +1214,7 @@ fn check_target<'a>(
         target,
         Some(&canonical_live_shared),
         Some(&compile_shared_functions),
-        Some(&live_plan.live_components),
-        Some(&live_plan.active_components),
-        Some(&live_plan.active_slot_fallbacks),
+        Some(&live_plan),
         Some(&live_plan.fn_info),
         &mut resolution_work,
         &mut warnings,
@@ -1300,6 +1298,7 @@ fn check_target<'a>(
                 .with_shared_functions(&actor_shared_envs[actor_idx])
                 .with_compile_shared_functions(&compile_shared_functions)
                 .with_function_info(&live_plan.fn_info);
+            resolver.composition_work = live_plan.actor_work[actor_idx];
             let derived = resolver.definitions()?;
             let resources = crate::actions::resources(&mut resolver)?;
             let mut actions = vec![];
@@ -2176,6 +2175,8 @@ fn ast_calls_anchor_builtin(e: &Expr) -> bool {
 }
 
 pub(super) struct LiveSharedPlan {
+    pub component_work: Vec<usize>,
+    pub actor_work: Vec<usize>,
     pub order: Vec<(usize, usize)>,
     pub per_actor: Vec<BTreeSet<String>>,
     pub live_components: BTreeSet<usize>,
@@ -2190,40 +2191,50 @@ pub(super) struct LiveSharedPlan {
 
 #[doc(hidden)]
 pub fn shared_planner_estimator_visits(program: &Program) -> usize {
-    plan_live_shared_functions(program).estimator_visits
+    plan_live_shared_functions(program).map_or(usize::MAX, |plan| plan.estimator_visits)
 }
 
 /// Returns `(planner_node_visits, prop_fmt_visits)` from the production shared-function
-/// planner for deterministic bounded-work regression tests.
+/// planner for deterministic bounded-work regression tests. An admission failure
+/// returns maximum counts, so a bounded-work assertion also requires admission.
 #[doc(hidden)]
 pub fn shared_planner_work_counts(program: &Program) -> (usize, usize) {
-    let plan = plan_live_shared_functions(program);
-    (plan.planner_node_visits, plan.prop_fmt_visits)
+    plan_live_shared_functions(program).map_or((usize::MAX, usize::MAX), |plan| {
+        (plan.planner_node_visits, plan.prop_fmt_visits)
+    })
 }
 
-pub(super) fn plan_shared_functions(
+pub(super) fn plan_compile_shared_functions(
     program: &Program,
-    include_all_roots: bool,
-) -> Vec<(usize, usize)> {
-    plan_shared_functions_core(program, include_all_roots).order
-}
-
-pub(super) fn plan_compile_shared_functions(program: &Program) -> LiveSharedPlan {
+) -> Result<LiveSharedPlan, Diagnostic> {
     plan_shared_functions_core(program, true)
 }
 
-fn plan_live_shared_functions(program: &Program) -> LiveSharedPlan {
+fn plan_live_shared_functions(program: &Program) -> Result<LiveSharedPlan, Diagnostic> {
     plan_shared_functions_core(program, false)
 }
 
-fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> LiveSharedPlan {
+fn plan_shared_functions_core(
+    program: &Program,
+    include_all_roots: bool,
+) -> Result<LiveSharedPlan, Diagnostic> {
     const MAX_CALL_COUNT: usize = 100_000;
     const MAX_EST_BYTES: usize = 1_000_000;
     // Fixed per-actor JS overhead for `$cb`, `$run`, `$call`, and `const $fn=harden({...});`.
     const ACTOR_WRAPPER_BYTES: usize = 316;
 
     if program.functions.is_empty() {
-        return LiveSharedPlan {
+        return Ok(LiveSharedPlan {
+            component_work: if include_all_roots {
+                Vec::new()
+            } else {
+                vec![0; program.components.len()]
+            },
+            actor_work: if include_all_roots {
+                Vec::new()
+            } else {
+                vec![0; program.actors.len()]
+            },
             order: Vec::new(),
             per_actor: vec![BTreeSet::new(); program.actors.len()],
             live_components: BTreeSet::new(),
@@ -2234,7 +2245,7 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
             estimator_visits: 0,
             planner_node_visits: 0,
             prop_fmt_visits: 0,
-        };
+        });
     }
     let fn_index: BTreeMap<&str, usize> = program
         .functions
@@ -2317,48 +2328,245 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
         }
     }
 
+    type Counts = BTreeMap<usize, usize>;
+    type Fills<'a> = BTreeMap<&'a str, super::slots::SelectedFill<'a>>;
+
+    #[derive(Default)]
+    struct PlannerWork {
+        owner: usize,
+        total: usize,
+        span: Span,
+    }
+
+    impl PlannerWork {
+        fn start(&mut self, span: Span) {
+            self.owner = 0;
+            self.span = span;
+        }
+
+        fn remaining(&self) -> usize {
+            crate::limits::composition_work()
+                .saturating_sub(self.owner)
+                .min(crate::limits::composition_total_work().saturating_sub(self.total))
+        }
+
+        fn charge(&mut self, units: usize) -> Result<(), Diagnostic> {
+            if units > self.remaining() {
+                return Err(super::slots::error(
+                    "shared-function planning exceeds the composition work budget",
+                )
+                .at_span(self.span));
+            }
+            self.owner += units;
+            self.total += units;
+            Ok(())
+        }
+
+        fn merge(
+            &mut self,
+            dest: &mut Counts,
+            counts: &Counts,
+            mult: usize,
+        ) -> Result<(), Diagnostic> {
+            self.charge(counts.len())?;
+            add_scaled(dest, counts, mult);
+            Ok(())
+        }
+    }
+
+    fn add_scaled(dest: &mut Counts, counts: &Counts, mult: usize) {
+        for (&id, &count) in counts {
+            let entry = dest.entry(id).or_default();
+            *entry = entry
+                .saturating_add(count.saturating_mul(mult))
+                .min(MAX_CALL_COUNT);
+        }
+    }
+
+    // Formatting determines whether the calls in an outlet binding can be shared.
+    // Keep these counts conditional until the actor supplies the outermost fills.
+    enum SlotCalls<'a> {
+        Binding {
+            slot: Option<&'a str>,
+            param: &'a str,
+            fallback: &'a [Node],
+            calls: Counts,
+        },
+        Prop {
+            component: &'a Component,
+            prop: &'a str,
+            calls: Counts,
+        },
+        Mount {
+            site: &'a Node,
+            component: &'a Component,
+            cid: usize,
+            fills: Fills<'a>,
+            children: Counts,
+        },
+    }
+
+    struct SlotCallGraph<'a> {
+        nodes: Vec<SlotCalls<'a>>,
+        components: Vec<Counts>,
+    }
+
+    impl<'a> SlotCallGraph<'a> {
+        fn insert(
+            &mut self,
+            node: SlotCalls<'a>,
+            work: &mut PlannerWork,
+        ) -> Result<usize, Diagnostic> {
+            work.charge(1)?;
+            let id = self.nodes.len();
+            self.nodes.push(node);
+            Ok(id)
+        }
+
+        fn resolve(
+            &self,
+            roots: &Counts,
+            fmt: &mut super::resolver::PropFmtCtx<'a>,
+            visits: &mut usize,
+        ) -> Result<Counts, Diagnostic> {
+            // Child nodes are registered before the mounts that use them. Descending
+            // order combines all paths to a node with the same fill demand before
+            // processing it, including diamonds and repeated outlets.
+            fmt.charge(roots.len())?;
+            let mut pending: BTreeMap<_, _> =
+                roots.iter().map(|(&id, &count)| ((id, 0), count)).collect();
+            let mut total = Counts::new();
+            while let Some(((id, frame), mult)) = pending.pop_last() {
+                fmt.charge(1)?;
+                *visits = visits.saturating_add(1);
+                match &self.nodes[id] {
+                    SlotCalls::Binding {
+                        slot,
+                        param,
+                        fallback,
+                        calls,
+                    } => {
+                        let formatting = slot
+                            .and_then(|name| fmt.fill_param_formats(frame, name, param))
+                            .unwrap_or_else(|| fmt.nodes(fallback, param, frame));
+                        fmt.charge(if formatting { 0 } else { calls.len() })?;
+                        if !formatting {
+                            add_scaled(&mut total, calls, mult);
+                        }
+                    }
+                    SlotCalls::Prop {
+                        component,
+                        prop,
+                        calls,
+                    } => {
+                        let formatting = fmt.component_prop(component, prop, frame);
+                        fmt.charge(if formatting { 0 } else { calls.len() })?;
+                        if !formatting {
+                            add_scaled(&mut total, calls, mult);
+                        }
+                    }
+                    SlotCalls::Mount {
+                        site,
+                        component,
+                        cid,
+                        fills,
+                        children,
+                    } => {
+                        let child_frame = fmt.fill_context(site, fills, frame, component);
+                        let template_roots = &self.components[*cid];
+                        fmt.charge(children.len().saturating_add(template_roots.len()))?;
+                        for (&child, &count) in children.iter().chain(template_roots) {
+                            let entry = pending.entry((child, child_frame)).or_default();
+                            *entry = entry
+                                .saturating_add(count.saturating_mul(mult))
+                                .min(MAX_CALL_COUNT);
+                        }
+                    }
+                }
+            }
+            Ok(total)
+        }
+    }
+
     struct CompSlot<'a> {
         owner_cid: usize,
         name: &'a str,
         multiplicity: usize,
-        bindings: Vec<(&'a str, &'a Expr)>,
-        fallback_nodes: &'a [Node],
+        binding_calls: Counts,
+        fallback_slot_calls: Counts,
         fallback_fn_calls: BTreeMap<usize, usize>,
         fallback_child_uses: BTreeMap<usize, usize>,
-        fallback_active_slots: BTreeSet<(usize, String)>,
+        fallback_active_slots: BTreeSet<(usize, &'a str)>,
         nested_slots: Vec<CompSlot<'a>>,
     }
 
     impl<'a> CompSlot<'a> {
-        fn scale_multiplicity(&mut self, mult: usize) {
+        fn scale_multiplicity(
+            &mut self,
+            mult: usize,
+            work: &mut PlannerWork,
+        ) -> Result<(), Diagnostic> {
+            work.charge(1)?;
             self.multiplicity = self.multiplicity.saturating_mul(mult).min(MAX_CALL_COUNT);
             for nested in &mut self.nested_slots {
-                nested.scale_multiplicity(mult);
+                nested.scale_multiplicity(mult, work)?;
             }
+            Ok(())
         }
     }
 
     #[derive(Default)]
     struct VisitState<'a> {
         fn_calls: BTreeMap<usize, usize>,
+        slot_calls: Counts,
         comp_uses: BTreeMap<usize, usize>,
-        active_fallbacks: BTreeSet<(usize, String)>,
+        active_fallbacks: BTreeSet<(usize, &'a str)>,
         slots: Vec<CompSlot<'a>>,
     }
 
     struct VisitCtx<'a> {
+        work: PlannerWork,
+        slot_graph: SlotCallGraph<'a>,
         program: &'a Program,
         fn_index: &'a BTreeMap<&'a str, usize>,
         param_feeds_fmt: &'a [Vec<bool>],
         param_used: &'a [Vec<bool>],
-        fn_info: &'a super::resolver::ProgramFunctionInfo,
         comp_index: &'a BTreeMap<&'a str, usize>,
+        default_calls: Vec<Vec<(&'a str, usize)>>,
         skip_discarded: bool,
         node_visits: usize,
-        prop_fmt_ctx: super::resolver::PropFmtCtx<'a>,
     }
 
     impl<'a> VisitCtx<'a> {
+        fn count_omitted_defaults(
+            &mut self,
+            cid: usize,
+            attributes: &[Attribute],
+            prop_calls: &mut Counts,
+        ) -> Result<(), Diagnostic> {
+            let defaults = &self.default_calls[cid];
+            if defaults.is_empty() {
+                return Ok(());
+            }
+            self.work
+                .charge(attributes.len().saturating_add(defaults.len()))?;
+            let supplied: BTreeSet<&str> = attributes
+                .iter()
+                .filter_map(|attr| match attr {
+                    Attribute::Static { name, .. } | Attribute::Dynamic { name, .. } => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for &(name, id) in defaults {
+                if !supplied.contains(name) {
+                    prop_calls.insert(id, 1);
+                }
+            }
+            Ok(())
+        }
+
         fn expr(
             &self,
             e: &Expr,
@@ -2521,10 +2729,11 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
             comp_slots: &[Vec<CompSlot<'a>>],
             state: &mut VisitState<'a>,
             collect_owner_cid: Option<usize>,
-        ) {
+        ) -> Result<(), Diagnostic> {
             for node in nodes {
-                self.node(node, comp_slots, state, collect_owner_cid);
+                self.node(node, comp_slots, state, collect_owner_cid)?;
             }
+            Ok(())
         }
 
         fn node_refs(
@@ -2533,126 +2742,68 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
             comp_slots: &[Vec<CompSlot<'a>>],
             state: &mut VisitState<'a>,
             collect_owner_cid: Option<usize>,
-        ) {
+        ) -> Result<(), Diagnostic> {
             for node in nodes {
-                self.node(node, comp_slots, state, collect_owner_cid);
+                self.node(node, comp_slots, state, collect_owner_cid)?;
             }
+            Ok(())
         }
 
         fn apply_slots(
             &mut self,
             slots: &[CompSlot<'a>],
-            fills: &BTreeMap<&'a str, super::slots::SelectedFill<'a>>,
+            fills: &Fills<'a>,
             comp_slots: &[Vec<CompSlot<'a>>],
             state: &mut VisitState<'a>,
             collect_owner_cid: Option<usize>,
-        ) {
-            let mut fill_outlet_counts: BTreeMap<&'a str, usize> = BTreeMap::new();
-            let mut fill_param_fmt_cache: BTreeMap<(&'a str, &'a str), bool> = BTreeMap::new();
-            let fills_opt = (!fills.is_empty()).then_some(fills);
-
+        ) -> Result<Counts, Diagnostic> {
             fn walk_outlets<'a>(
-                ctx: &mut VisitCtx<'a>,
+                work: &mut PlannerWork,
                 slots: &[CompSlot<'a>],
-                fills: &BTreeMap<&'a str, super::slots::SelectedFill<'a>>,
-                fills_opt: Option<&BTreeMap<&'a str, super::slots::SelectedFill<'a>>>,
+                fills: &Fills<'a>,
                 fill_outlet_counts: &mut BTreeMap<&'a str, usize>,
-                fill_param_fmt_cache: &mut BTreeMap<(&'a str, &'a str), bool>,
+                callee_slot_calls: &mut Counts,
                 state: &mut VisitState<'a>,
-            ) {
+            ) -> Result<(), Diagnostic> {
+                work.charge(slots.len())?;
                 for slot in slots {
                     let mult = slot.multiplicity;
-                    if let Some(fill) = fills.get(slot.name) {
-                        let count = fill_outlet_counts.entry(slot.name).or_insert(0);
+                    work.merge(callee_slot_calls, &slot.binding_calls, mult)?;
+                    if fills.contains_key(slot.name) {
+                        let count = fill_outlet_counts.entry(slot.name).or_default();
                         *count = count.saturating_add(mult).min(MAX_CALL_COUNT);
-                        for &(param_name, expr) in &slot.bindings {
-                            let arg_fmt = *fill_param_fmt_cache
-                                .entry((slot.name, param_name))
-                                .or_insert_with(|| {
-                                    fill.bindings.get(param_name).is_some_and(|local| {
-                                        super::resolver::node_refs_param_feeds_formatting(
-                                            ctx.program,
-                                            &fill.body,
-                                            local,
-                                            Some(ctx.fn_info),
-                                        )
-                                    })
-                                });
-                            if mult == 1 {
-                                ctx.expr(expr, false, arg_fmt, &mut state.fn_calls);
-                            } else {
-                                let mut tmp = BTreeMap::new();
-                                ctx.expr(expr, false, arg_fmt, &mut tmp);
-                                for (fid, c) in tmp {
-                                    let entry = state.fn_calls.entry(fid).or_insert(0);
-                                    *entry = entry
-                                        .saturating_add(c.saturating_mul(mult))
-                                        .min(MAX_CALL_COUNT);
-                                }
-                            }
-                        }
                     } else {
+                        work.charge(slot.fallback_active_slots.len())?;
+                        state.active_fallbacks.insert((slot.owner_cid, slot.name));
                         state
                             .active_fallbacks
-                            .insert((slot.owner_cid, slot.name.to_string()));
-                        state
-                            .active_fallbacks
-                            .extend(slot.fallback_active_slots.iter().cloned());
-                        for (&fid, &c) in &slot.fallback_fn_calls {
-                            let entry = state.fn_calls.entry(fid).or_insert(0);
-                            *entry = entry
-                                .saturating_add(c.saturating_mul(mult))
-                                .min(MAX_CALL_COUNT);
-                        }
-                        for (&child_cid, &c) in &slot.fallback_child_uses {
-                            let entry = state.comp_uses.entry(child_cid).or_insert(0);
-                            *entry = entry
-                                .saturating_add(c.saturating_mul(mult))
-                                .min(MAX_CALL_COUNT);
-                        }
-                        for &(param_name, expr) in &slot.bindings {
-                            let arg_fmt = super::resolver::nodes_param_feeds_formatting_with_fills(
-                                ctx.program,
-                                slot.fallback_nodes,
-                                param_name,
-                                Some(ctx.fn_info),
-                                fills_opt,
-                            );
-                            if mult == 1 {
-                                ctx.expr(expr, false, arg_fmt, &mut state.fn_calls);
-                            } else {
-                                let mut tmp = BTreeMap::new();
-                                ctx.expr(expr, false, arg_fmt, &mut tmp);
-                                for (fid, c) in tmp {
-                                    let entry = state.fn_calls.entry(fid).or_insert(0);
-                                    *entry = entry
-                                        .saturating_add(c.saturating_mul(mult))
-                                        .min(MAX_CALL_COUNT);
-                                }
-                            }
-                        }
+                            .extend(slot.fallback_active_slots.iter().copied());
+                        work.merge(&mut state.fn_calls, &slot.fallback_fn_calls, mult)?;
+                        work.merge(&mut state.comp_uses, &slot.fallback_child_uses, mult)?;
+                        work.merge(callee_slot_calls, &slot.fallback_slot_calls, mult)?;
                         walk_outlets(
-                            ctx,
+                            work,
                             &slot.nested_slots,
                             fills,
-                            fills_opt,
                             fill_outlet_counts,
-                            fill_param_fmt_cache,
+                            callee_slot_calls,
                             state,
-                        );
+                        )?;
                     }
                 }
+                Ok(())
             }
 
+            let mut fill_outlet_counts = BTreeMap::new();
+            let mut callee_slot_calls = Counts::new();
             walk_outlets(
-                self,
+                &mut self.work,
                 slots,
                 fills,
-                fills_opt,
                 &mut fill_outlet_counts,
-                &mut fill_param_fmt_cache,
+                &mut callee_slot_calls,
                 state,
-            );
+            )?;
 
             // Summarize each selected fill body once and scale by total outlet multiplicity
             // using saturating arithmetic so nested multi-outlet components stay linear.
@@ -2662,27 +2813,49 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
                 }
                 let fill = &fills[slot_name];
                 let mut fill_state = VisitState::default();
-                self.node_refs(&fill.body, comp_slots, &mut fill_state, collect_owner_cid);
-                for (fid, c) in fill_state.fn_calls {
-                    let entry = state.fn_calls.entry(fid).or_insert(0);
-                    *entry = entry
-                        .saturating_add(c.saturating_mul(mult))
-                        .min(MAX_CALL_COUNT);
-                }
-                for (child_cid, c) in fill_state.comp_uses {
-                    let entry = state.comp_uses.entry(child_cid).or_insert(0);
-                    *entry = entry
-                        .saturating_add(c.saturating_mul(mult))
-                        .min(MAX_CALL_COUNT);
-                }
+                self.node_refs(&fill.body, comp_slots, &mut fill_state, collect_owner_cid)?;
+                self.work
+                    .merge(&mut state.fn_calls, &fill_state.fn_calls, mult)?;
+                self.work
+                    .merge(&mut state.comp_uses, &fill_state.comp_uses, mult)?;
+                self.work
+                    .merge(&mut state.slot_calls, &fill_state.slot_calls, mult)?;
+                self.work.charge(fill_state.active_fallbacks.len())?;
                 state.active_fallbacks.extend(fill_state.active_fallbacks);
                 if collect_owner_cid.is_some() {
                     for mut s in fill_state.slots {
-                        s.scale_multiplicity(mult);
+                        s.scale_multiplicity(mult, &mut self.work)?;
                         state.slots.push(s);
                     }
                 }
             }
+            Ok(callee_slot_calls)
+        }
+
+        fn slot_binding(
+            &mut self,
+            expr: &Expr,
+            slot: Option<&'a str>,
+            param: &'a str,
+            fallback: &'a [Node],
+            bindings: &mut Counts,
+        ) -> Result<(), Diagnostic> {
+            self.work.charge(ast_expr_size(expr))?;
+            let mut calls = Counts::new();
+            self.expr(expr, false, false, &mut calls);
+            if !calls.is_empty() {
+                let id = self.slot_graph.insert(
+                    SlotCalls::Binding {
+                        slot,
+                        param,
+                        fallback,
+                        calls,
+                    },
+                    &mut self.work,
+                )?;
+                bindings.insert(id, 1);
+            }
+            Ok(())
         }
 
         fn node(
@@ -2691,29 +2864,24 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
             comp_slots: &[Vec<CompSlot<'a>>],
             state: &mut VisitState<'a>,
             collect_owner_cid: Option<usize>,
-        ) {
+        ) -> Result<(), Diagnostic> {
+            self.work.charge(1)?;
             self.node_visits = self.node_visits.saturating_add(1);
             match node {
                 Node::Outlet {
                     bindings, children, ..
                 } => {
                     for (p, v) in bindings {
-                        let arg_fmt = super::resolver::nodes_param_feeds_formatting(
-                            self.program,
-                            children,
-                            &p.name,
-                            Some(self.fn_info),
-                        );
-                        self.expr(v, false, arg_fmt, &mut state.fn_calls);
+                        self.slot_binding(v, None, &p.name, children, &mut state.slot_calls)?;
                     }
-                    self.nodes(children, comp_slots, state, collect_owner_cid);
+                    self.nodes(children, comp_slots, state, collect_owner_cid)?;
                 }
                 Node::If {
                     condition, yes, no, ..
                 } => {
                     self.expr(condition, false, false, &mut state.fn_calls);
-                    self.nodes(yes, comp_slots, state, collect_owner_cid);
-                    self.nodes(no, comp_slots, state, collect_owner_cid);
+                    self.nodes(yes, comp_slots, state, collect_owner_cid)?;
+                    self.nodes(no, comp_slots, state, collect_owner_cid)?;
                 }
                 Node::Each {
                     items,
@@ -2723,7 +2891,7 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
                 } => {
                     self.expr(items, false, false, &mut state.fn_calls);
                     self.expr(key, false, false, &mut state.fn_calls);
-                    self.nodes(children, comp_slots, state, collect_owner_cid);
+                    self.nodes(children, comp_slots, state, collect_owner_cid)?;
                 }
                 Node::Element {
                     tag,
@@ -2731,6 +2899,7 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
                     children,
                     ..
                 } => {
+                    self.work.charge(attributes.len())?;
                     if tag == "slot"
                         && let Some(owner_cid) = collect_owner_cid
                     {
@@ -2743,62 +2912,69 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
                                 _ => None,
                             })
                             .unwrap_or("children");
-                        let mut bindings = Vec::new();
+                        let mut binding_calls = Counts::new();
                         for attr in attributes {
                             if let Attribute::Dynamic { name, value, .. } = attr {
-                                bindings.push((name.as_str(), value));
+                                self.slot_binding(
+                                    value,
+                                    Some(slot_name),
+                                    name,
+                                    children,
+                                    &mut binding_calls,
+                                )?;
                             }
                         }
                         let mut fb_state = VisitState::default();
-                        self.nodes(children, comp_slots, &mut fb_state, Some(owner_cid));
+                        self.nodes(children, comp_slots, &mut fb_state, Some(owner_cid))?;
                         state.slots.push(CompSlot {
                             owner_cid,
                             name: slot_name,
                             multiplicity: 1,
-                            bindings,
-                            fallback_nodes: children,
+                            binding_calls,
+                            fallback_slot_calls: fb_state.slot_calls,
                             fallback_fn_calls: fb_state.fn_calls,
                             fallback_child_uses: fb_state.comp_uses,
                             fallback_active_slots: fb_state.active_fallbacks,
                             nested_slots: fb_state.slots,
                         });
-                        return;
+                        return Ok(());
                     }
                     let comp_id = self.comp_index.get(tag.as_str()).copied();
-                    let selected_fills = comp_id.map(|_| super::slots::select_fills(children));
-                    let fill_frame =
-                        selected_fills
-                            .as_ref()
-                            .filter(|f| !f.is_empty())
-                            .map(|fills| super::resolver::FillFrame {
-                                fills,
-                                ctx_id: self.prop_fmt_ctx.alloc_fill_ctx(),
-                                parent: None,
-                            });
+                    let mut prop_calls = Counts::new();
                     if let Some(cid) = comp_id {
                         let entry = state.comp_uses.entry(cid).or_insert(0);
                         *entry = entry.saturating_add(1).min(MAX_CALL_COUNT);
+                        self.count_omitted_defaults(cid, attributes, &mut prop_calls)?;
                     }
                     for attr in attributes {
                         match attr {
                             Attribute::Dynamic { name, value, .. } => {
-                                let arg_fmt = if tag == "slot" {
-                                    super::resolver::nodes_param_feeds_formatting(
-                                        self.program,
+                                if tag == "slot" {
+                                    self.slot_binding(
+                                        value,
+                                        None,
+                                        name,
                                         children,
-                                        name,
-                                        Some(self.fn_info),
-                                    )
+                                        &mut state.slot_calls,
+                                    )?;
                                 } else if let Some(cid) = comp_id {
-                                    self.prop_fmt_ctx.component_prop(
-                                        &self.program.components[cid],
-                                        name,
-                                        fill_frame.as_ref(),
-                                    )
+                                    self.work.charge(ast_expr_size(value))?;
+                                    let mut calls = Counts::new();
+                                    self.expr(value, false, false, &mut calls);
+                                    if !calls.is_empty() {
+                                        let id = self.slot_graph.insert(
+                                            SlotCalls::Prop {
+                                                component: &self.program.components[cid],
+                                                prop: name,
+                                                calls,
+                                            },
+                                            &mut self.work,
+                                        )?;
+                                        prop_calls.insert(id, 1);
+                                    }
                                 } else {
-                                    false
-                                };
-                                self.expr(value, false, arg_fmt, &mut state.fn_calls);
+                                    self.expr(value, false, false, &mut state.fn_calls);
+                                }
                             }
                             Attribute::Event { arguments, .. } => {
                                 for a in arguments {
@@ -2811,22 +2987,51 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
                         }
                     }
                     if let Some(cid) = comp_id {
-                        let fills = selected_fills.as_ref().expect("computed for comp_id");
-                        self.apply_slots(
+                        self.work.charge(children.len())?;
+                        for child in children {
+                            if let Node::Element {
+                                tag,
+                                attributes,
+                                children,
+                                ..
+                            } = child
+                                && tag == "fill"
+                            {
+                                self.work
+                                    .charge(attributes.len().saturating_add(children.len()))?;
+                            }
+                        }
+                        let fills = super::slots::select_fills(children);
+                        let mut callee_calls = self.apply_slots(
                             &comp_slots[cid],
-                            fills,
+                            &fills,
                             comp_slots,
                             state,
                             collect_owner_cid,
-                        );
+                        )?;
+                        self.work.merge(&mut callee_calls, &prop_calls, 1)?;
+                        if !callee_calls.is_empty() || !self.slot_graph.components[cid].is_empty() {
+                            let id = self.slot_graph.insert(
+                                SlotCalls::Mount {
+                                    site: node,
+                                    component: &self.program.components[cid],
+                                    cid,
+                                    fills,
+                                    children: callee_calls,
+                                },
+                                &mut self.work,
+                            )?;
+                            state.slot_calls.insert(id, 1);
+                        }
                     } else {
-                        self.nodes(children, comp_slots, state, collect_owner_cid);
+                        self.nodes(children, comp_slots, state, collect_owner_cid)?;
                     }
                 }
                 Node::Text { value } => {
                     self.expr(value, false, false, &mut state.fn_calls);
                 }
             }
+            Ok(())
         }
     }
 
@@ -3066,15 +3271,19 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
     };
 
     let mut visit_ctx = VisitCtx {
+        work: PlannerWork::default(),
+        slot_graph: SlotCallGraph {
+            nodes: Vec::new(),
+            components: Vec::new(),
+        },
         program,
         fn_index: &fn_index,
         param_feeds_fmt: &param_feeds_fmt,
         param_used: &param_used_ast,
-        fn_info: &fn_info,
         comp_index: &comp_index,
+        default_calls: Vec::new(),
         skip_discarded: !include_all_roots,
         node_visits: 0,
-        prop_fmt_ctx: super::resolver::PropFmtCtx::new(program, Some(&fn_info)),
     };
 
     let mut fn_non_fold_calls = vec![BTreeMap::new(); n_fns];
@@ -3105,69 +3314,6 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
                 Node::Text { .. } => (),
             }
         }
-    }
-
-    let n_comps = program.components.len();
-    let mut comp_edges = vec![BTreeSet::new(); n_comps];
-    for (i, c) in program.components.iter().enumerate() {
-        collect_comp_edges(&c.view, &comp_index, &mut comp_edges[i]);
-    }
-
-    let mut comp_state = vec![0_u8; n_comps];
-    let mut comp_topo = Vec::with_capacity(n_comps);
-    for root in 0..n_comps {
-        if comp_state[root] != 0 {
-            continue;
-        }
-        let mut stack = vec![(root, false)];
-        while let Some((u, done)) = stack.pop() {
-            if done {
-                if comp_edges[u].iter().all(|&v| comp_state[v] == 2) {
-                    comp_state[u] = 2;
-                    comp_topo.push(u);
-                } else {
-                    comp_state[u] = 3;
-                }
-                continue;
-            }
-            if comp_state[u] >= 2 {
-                continue;
-            }
-            if comp_state[u] == 1 {
-                comp_state[u] = 3;
-                continue;
-            }
-            comp_state[u] = 1;
-            stack.push((u, true));
-            for &v in comp_edges[u].iter().rev() {
-                if comp_state[v] == 1 {
-                    comp_state[v] = 3;
-                } else if comp_state[v] == 0 {
-                    stack.push((v, false));
-                }
-            }
-        }
-    }
-
-    let mut comp_fn_calls = vec![BTreeMap::new(); n_comps];
-    let mut comp_child_uses = vec![BTreeMap::new(); n_comps];
-    let mut comp_active_fallbacks = vec![BTreeSet::new(); n_comps];
-    let mut comp_slots: Vec<Vec<CompSlot<'_>>> = (0..n_comps).map(|_| Vec::new()).collect();
-    for &i in &comp_topo {
-        let c = &program.components[i];
-        let mut comp_state = VisitState::default();
-        for (prop_name, default) in &c.defaults {
-            let arg_fmt = visit_ctx.prop_fmt_ctx.component_prop(c, prop_name, None);
-            visit_ctx.expr(default, false, arg_fmt, &mut comp_state.fn_calls);
-        }
-        for action in &c.actions {
-            visit_ctx.statements(&action.body, &mut comp_state.fn_calls);
-        }
-        visit_ctx.nodes(&c.view, &comp_slots, &mut comp_state, Some(i));
-        comp_fn_calls[i] = comp_state.fn_calls;
-        comp_child_uses[i] = comp_state.comp_uses;
-        comp_active_fallbacks[i] = comp_state.active_fallbacks;
-        comp_slots[i] = comp_state.slots;
     }
 
     fn ast_expr_size(e: &Expr) -> usize {
@@ -3431,9 +3577,10 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
             })
             .collect();
         let planner_node_visits = visit_ctx.node_visits;
-        let prop_fmt_visits = visit_ctx.prop_fmt_ctx.visits;
         drop(visit_ctx);
-        return LiveSharedPlan {
+        return Ok(LiveSharedPlan {
+            component_work: Vec::new(),
+            actor_work: Vec::new(),
             order,
             per_actor: vec![BTreeSet::new(); program.actors.len()],
             live_components: BTreeSet::new(),
@@ -3443,8 +3590,95 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
             fn_info,
             estimator_visits: 0,
             planner_node_visits,
-            prop_fmt_visits,
-        };
+            prop_fmt_visits: 0,
+        });
+    }
+
+    let n_comps = program.components.len();
+    visit_ctx
+        .slot_graph
+        .components
+        .resize_with(n_comps, Counts::new);
+    visit_ctx.default_calls.resize_with(n_comps, Vec::new);
+    let mut component_work = vec![0; n_comps];
+    let mut comp_edges = vec![BTreeSet::new(); n_comps];
+    for (i, c) in program.components.iter().enumerate() {
+        collect_comp_edges(&c.view, &comp_index, &mut comp_edges[i]);
+    }
+
+    let mut comp_state = vec![0_u8; n_comps];
+    let mut comp_topo = Vec::with_capacity(n_comps);
+    for root in 0..n_comps {
+        if comp_state[root] != 0 {
+            continue;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((u, done)) = stack.pop() {
+            if done {
+                if comp_edges[u].iter().all(|&v| comp_state[v] == 2) {
+                    comp_state[u] = 2;
+                    comp_topo.push(u);
+                } else {
+                    comp_state[u] = 3;
+                }
+                continue;
+            }
+            if comp_state[u] >= 2 {
+                continue;
+            }
+            if comp_state[u] == 1 {
+                comp_state[u] = 3;
+                continue;
+            }
+            comp_state[u] = 1;
+            stack.push((u, true));
+            for &v in comp_edges[u].iter().rev() {
+                if comp_state[v] == 1 {
+                    comp_state[v] = 3;
+                } else if comp_state[v] == 0 {
+                    stack.push((v, false));
+                }
+            }
+        }
+    }
+
+    let mut comp_fn_calls = vec![BTreeMap::new(); n_comps];
+    let mut comp_child_uses = vec![BTreeMap::new(); n_comps];
+    let mut comp_active_fallbacks = vec![BTreeSet::new(); n_comps];
+    let mut comp_slots: Vec<Vec<CompSlot<'_>>> = (0..n_comps).map(|_| Vec::new()).collect();
+    for &i in &comp_topo {
+        let c = &program.components[i];
+        visit_ctx.work.start(c.span);
+        visit_ctx.work.charge(c.defaults.len())?;
+        let mut defaults = Vec::new();
+        for (prop, expr) in &c.defaults {
+            visit_ctx.work.charge(ast_expr_size(expr))?;
+            let mut calls = BTreeMap::new();
+            visit_ctx.expr(expr, false, false, &mut calls);
+            if !calls.is_empty() {
+                let id = visit_ctx.slot_graph.insert(
+                    SlotCalls::Prop {
+                        component: c,
+                        prop,
+                        calls,
+                    },
+                    &mut visit_ctx.work,
+                )?;
+                defaults.push((prop.as_str(), id));
+            }
+        }
+        visit_ctx.default_calls[i] = defaults;
+        let mut comp_state = VisitState::default();
+        for action in &c.actions {
+            visit_ctx.statements(&action.body, &mut comp_state.fn_calls);
+        }
+        visit_ctx.nodes(&c.view, &comp_slots, &mut comp_state, Some(i))?;
+        component_work[i] = visit_ctx.work.owner;
+        comp_fn_calls[i] = comp_state.fn_calls;
+        comp_child_uses[i] = comp_state.comp_uses;
+        comp_active_fallbacks[i] = comp_state.active_fallbacks;
+        comp_slots[i] = comp_state.slots;
+        visit_ctx.slot_graph.components[i] = comp_state.slot_calls;
     }
 
     let mut per_actor = Vec::with_capacity(program.actors.len());
@@ -3495,7 +3729,11 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
         (entry_overhead, call_site_overhead)
     };
 
+    let mut prop_fmt_visits = 0_usize;
+    let mut actor_work = Vec::with_capacity(program.actors.len());
+    let template_query_count = visit_ctx.slot_graph.nodes.len();
     for actor in &program.actors {
+        visit_ctx.work.start(actor.span);
         let mut actor_state = VisitState::default();
         for use_ in &actor.behavior_uses {
             for arg in &use_.arguments {
@@ -3519,10 +3757,33 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
         for a in &actor.actions {
             visit_ctx.statements(&a.body, &mut actor_state.fn_calls);
         }
-        visit_ctx.nodes(&actor.view, &comp_slots, &mut actor_state, None);
+        visit_ctx.nodes(&actor.view, &comp_slots, &mut actor_state, None)?;
+        if !actor_state.slot_calls.is_empty() {
+            let mut fmt = super::resolver::PropFmtCtx::with_work_limit(
+                program,
+                Some(&fn_info),
+                visit_ctx.work.remaining(),
+            );
+            let conditional_calls = visit_ctx
+                .slot_graph
+                .resolve(
+                    &actor_state.slot_calls,
+                    &mut fmt,
+                    &mut visit_ctx.node_visits,
+                )
+                .map_err(|error| error.with_fallback_span(actor.span))?;
+            prop_fmt_visits = prop_fmt_visits.saturating_add(fmt.visits);
+            visit_ctx.work.charge(fmt.work())?;
+            visit_ctx
+                .work
+                .merge(&mut actor_state.fn_calls, &conditional_calls, 1)?;
+        }
+        visit_ctx.slot_graph.nodes.truncate(template_query_count);
+        visit_ctx.work.charge(actor_state.active_fallbacks.len())?;
         active_slot_fallbacks.extend(actor_state.active_fallbacks);
 
         if actor_state.fn_calls.is_empty() && actor_state.comp_uses.is_empty() {
+            actor_work.push(visit_ctx.work.owner);
             per_actor.push(BTreeSet::new());
             continue;
         }
@@ -3543,8 +3804,14 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
             if mult == 0 {
                 continue;
             }
+            visit_ctx.work.charge(
+                comp_active_fallbacks[cid]
+                    .len()
+                    .saturating_add(comp_child_uses[cid].len())
+                    .saturating_add(comp_fn_calls[cid].len()),
+            )?;
             active_components.insert(cid);
-            active_slot_fallbacks.extend(comp_active_fallbacks[cid].iter().cloned());
+            active_slot_fallbacks.extend(comp_active_fallbacks[cid].iter().copied());
             for (&child_c, &count) in &comp_child_uses[cid] {
                 comp_counts[child_c] = comp_counts[child_c]
                     .saturating_add(mult.saturating_mul(count))
@@ -3556,6 +3823,7 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
                     .min(MAX_CALL_COUNT);
             }
         }
+        actor_work.push(visit_ctx.work.owner);
 
         let mut reachable = vec![false; n_fns];
         let mut expanded_counts = direct_fn_counts.clone();
@@ -3704,25 +3972,29 @@ fn plan_shared_functions_core(program: &Program, include_all_roots: bool) -> Liv
     }
 
     let planner_node_visits = visit_ctx.node_visits;
-    let prop_fmt_visits = visit_ctx.prop_fmt_ctx.visits;
     drop(visit_ctx);
     let order = topo
         .into_iter()
         .filter(|i| live_union.contains(i))
         .map(|i| (i, call_depth[i]))
         .collect();
-    LiveSharedPlan {
+    Ok(LiveSharedPlan {
+        component_work,
+        actor_work,
         order,
         per_actor,
         live_components,
         active_components,
-        active_slot_fallbacks,
+        active_slot_fallbacks: active_slot_fallbacks
+            .into_iter()
+            .map(|(id, name)| (id, name.to_owned()))
+            .collect(),
         fn_eligible_callees,
         fn_info,
         estimator_visits,
         planner_node_visits,
         prop_fmt_visits,
-    }
+    })
 }
 
 pub(super) type PrecheckedEntry = (

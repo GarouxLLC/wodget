@@ -48,7 +48,11 @@ whole-compiler proof or noninterference claim.
   marginal inlining bytes (so identity helpers always stay inline), reassessing
   candidate helpers against the call sites that survive after callers are
   shared, and sharing only when savings beat inline body, call-site, table,
-  and wrapper overhead (or keep diamond call graphs compact). Distinct
+  and wrapper overhead (or keep diamond call graphs compact). The planner counts
+  prop defaults only at mounts that omit the prop. It follows selected fills
+  through forwarded slots and combines repeated call counts for mounts with
+  equivalent formatting demand. Formatting analysis and its pending planner
+  work use the compiler's per-owner and aggregate composition limits. Distinct
   per-actor callee-sharing combinations (including shared callees reachable
   through inlined helpers) lower to deduplicated `ir.functions` variants, each
   charging its aggregate compiler budget on first construction, so one actor's
