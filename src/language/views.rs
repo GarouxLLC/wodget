@@ -41,13 +41,10 @@ fn nodes_inner(
                 ..
             } => {
                 let mut arguments = Vec::new();
+                let mut fmt = super::resolver::PropFmtCtx::new(resolver.program, resolver.fn_info);
                 for (p, e) in bindings {
-                    let arg_fmt = super::resolver::nodes_param_feeds_formatting(
-                        resolver.program,
-                        children,
-                        &p.name,
-                        resolver.fn_info,
-                    );
+                    let arg_fmt = fmt.nodes(children, &p.name, 0);
+                    fmt.account(&mut resolver.composition_work)?;
                     if arg_fmt {
                         resolver.in_formatting_context += 1;
                     }
@@ -196,13 +193,10 @@ fn nodes_inner(
                 .find(|s| s.name == name)
                 .ok_or_else(|| super::slots::error("unknown slot"))?;
             let mut args = BTreeMap::new();
+            let mut fmt = super::resolver::PropFmtCtx::new(resolver.program, resolver.fn_info);
             for (p, e) in super::slots::arguments(slot, attributes)? {
-                let arg_fmt = super::resolver::nodes_param_feeds_formatting(
-                    resolver.program,
-                    children,
-                    &p.name,
-                    resolver.fn_info,
-                );
+                let arg_fmt = fmt.nodes(children, &p.name, 0);
+                fmt.account(&mut resolver.composition_work)?;
                 if arg_fmt {
                     resolver.in_formatting_context += 1;
                 }

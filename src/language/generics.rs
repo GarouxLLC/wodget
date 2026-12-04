@@ -737,7 +737,7 @@ pub(crate) fn check_bodies(
     super::references::declarations(p)?;
     let authority = super::authority::Authority::from(&policy);
     let mut resolution_work = super::resolver::WorkBudget::default();
-    let compile_plan = super::check::plan_compile_shared_functions(p);
+    let compile_plan = super::check::plan_compile_shared_functions(p)?;
     let mut compile_shared = BTreeMap::new();
     let mut checked_fns = BTreeSet::new();
     for &(idx, call_depth) in &compile_plan.order {
@@ -812,8 +812,6 @@ pub(crate) fn check_bodies(
         target,
         Some(&compile_shared),
         Some(&compile_shared),
-        None,
-        None,
         None,
         Some(&compile_plan.fn_info),
         &mut resolution_work,

@@ -14,6 +14,7 @@
                                           "src/language/ir.rs",
                                           "src/language/resolver.rs",
                                           "src/language/components.rs",
+                                          "src/language/views.rs",
                                           "src/language/generics.rs",
                                           "src/language/check.rs",
                                           "src/limits.rs",
