@@ -150,7 +150,7 @@ function mount(a,n,v,scope='',parent=a.viewLifetime){
  }
  for(const [event,binding]of Object.entries(n.events)){
    if(event==='activation'||event==='cancel'||event==='drop'||event==='toggle'||event==='invalid'||event==='focuswithin'||event==='observe')continue;
-   el.dataset.action=binding.action;listen(event==='textkeydown'?'keydown':event,e=>deliver(event,e));
+   el.dataset.action=binding.action;listen(event==='textkeydown'?'keydown':event,e=>{try{deliver(event,e);}finally{if(event==='input')controlStates.get(el)?.finishInput?.();}});
  }
  function virtualRouteLink(){return typeof pnVirtualNavigation!=='undefined'&&pnVirtualNavigation&&Object.keys(n.dynamic).some(name=>name.startsWith('route:'));}
  if(n.tag==='a'){listen('auxclick',e=>{const binding=n.events.click;if(r.nativeLink&&binding&&(virtualRouteLink()||!admitInteraction(a,r,binding,binding.reads_payload?typed(interactionPayload('click',e,el),binding.payload):null)))e.preventDefault();});listen('contextmenu',e=>{if(virtualRouteLink())e.preventDefault();});}
