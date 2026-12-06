@@ -1,7 +1,7 @@
 {
   "chat-ses": {
     "app.css": "4358fadb7c7ca5171fde32fb1e934b08a1e1900c3cfb16424f903a658a6aad9e",
-    "app.js": "2fd553f7f1539facfb1b15d71fb2e47dc2512825f5d3e0e5710c729f64f967de",
+    "app.js": "5ae6b10cccd366f9869a90c3b3360ee33d18afcac57333d7967a5cab6d0c3566",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "66da1f8825466e6b626c58c40882073b5288dfc218ceb21aef611c00d38b1dd6",
@@ -10,7 +10,7 @@
   },
   "crm-ses": {
     "app.css": "9b59e6eb8b019228da700019b5a6d26d7e38336ae59a6ef704d4c4f661a57069",
-    "app.js": "0a5f40e3707de90c9cc5203d2def3da55c11420fb2480369594ae32a7a12c884",
+    "app.js": "003a745d73fd62adb61853c466243f7008a6e7fbc964e2c01467a465c311cce3",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "70ee4c1f34c7779dc56175b8f41593b922dbfc9b19389480b1fea2588a60fa89",
@@ -20,7 +20,7 @@
   },
   "editor-static": {
     "app.css": "3ced0eaf45d786496cc9e0eb6f53e6b21cdefcf306bb467e9f9b2bfc000c571a",
-    "app.js": "26fb9228b9718b26c0d2ffebe59c0b20831b56b9a5ac42f401f074a6d0a39b09",
+    "app.js": "51681498ef2c4bd14c2a0832282db1428699ffd6663fc84ee6ed38968c2ed8e2",
     "features.json": "b3bcd3acaad1a5f88d9148d363aebe6d7dd697bdd8ae009808acf3618100e468",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "77adf424de3cd3413aa2ee5aa282fd605250f2a6d015884a7e9a8d54b37f8499",
@@ -29,7 +29,7 @@
   },
   "map-ses": {
     "app.css": "9479ce42a09ac2f3fa1f26a567dbb3af165eacd7c9f76b1a3cd55b123e8be00d",
-    "app.js": "2e9e312193aa6e1eb4ef32560e6340874d9c4033a895c9bfa547ff21ff0eb9f1",
+    "app.js": "1218ade144a5e118c6c20fad6735cd733b5e59d409d636279935b2ba181ad053",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "347626258a96ed4b64f1063efe1f7693011d441020b73f9637a284140eb43f1b",
@@ -38,7 +38,7 @@
   },
   "tutorial-ses": {
     "app.css": "22beb77476cf807e8f16f10e24f6ecfde3cb11ef4cd6c00b7b2d3b9b0a28f32c",
-    "app.js": "d2920984e489bee739f992afb31c83a89dce44f190265af9cc5d1b655b50aca4",
+    "app.js": "7b25531f1f72f5a27951fb38484dffef5028aa13c6a4188daf4376749173fd65",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "c5c95d17c6058918b745f9d9a8de2904e234bded7c2d5df29d227fdb15cbb675",
@@ -47,7 +47,7 @@
   },
   "tutorial-static": {
     "app.css": "22beb77476cf807e8f16f10e24f6ecfde3cb11ef4cd6c00b7b2d3b9b0a28f32c",
-    "app.js": "11f318f13799a8de2a4bb41f503e90f8a04312eaa9ed9aa2c867dc664abf9b6e",
+    "app.js": "5711a75a7a9d2e1452ca6cd62512140c5d08a9f4f3f43903e643496c91adae1c",
     "features.json": "03c7ca42d4928e32c4724a95ffe4e2019aa63d42be37061daf1100a1587caf2e",
     "flow-contract.evidence.json": "10c6559d78670a8c76a227aea79e051c4e27c800658dac0d29aebbdc24805df5",
     "index.html": "c81afca6698984e651805e931c42a4f3bc8d4eeab5c8c1a29c35f21d38fcbd34",
