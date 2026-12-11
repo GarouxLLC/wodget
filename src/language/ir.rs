@@ -31,6 +31,12 @@ pub const ANCHOR_SCHEMA_VERSION: u32 = 50;
 pub const PN_ANCHOR_SCHEMA_VERSION: u32 = 51;
 pub const LIMITS_SCHEMA_VERSION: u32 = 52;
 pub const PN_LIMITS_SCHEMA_VERSION: u32 = 53;
+/// Programs emitting local `ExprKind::Let` parameter bindings.
+pub const LET_SCHEMA_VERSION: u32 = 54;
+pub const PN_LET_SCHEMA_VERSION: u32 = 55;
+/// Programs emitting shared `ir.functions` definitions and `ExprKind::UserCall`.
+pub const FUNCTION_SCHEMA_VERSION: u32 = 56;
+pub const PN_FUNCTION_SCHEMA_VERSION: u32 = 57;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
@@ -38,12 +44,24 @@ pub struct Program {
     pub runtime_limits: BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub provider_bindings: BTreeMap<String, crate::providers::neutral::admission::Resolution>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<Function>,
     pub span: ast::Span,
     pub sources: BTreeMap<usize, super::source::SourceFile>,
     pub scalars: BTreeMap<String, crate::values::Scalar>,
     pub schema_version: u32,
+    #[serde(skip)]
+    pub base_schema_version: u32,
     pub components: Vec<Component>,
     pub actors: Vec<Actor>,
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct Function {
+    pub span: ast::Span,
+    pub name: String,
+    pub parameters: Vec<ast::Parameter>,
+    pub result: ast::Type,
+    pub body: Expr,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct DefinitionId(pub usize);
@@ -370,6 +388,10 @@ pub struct Expr {
 }
 #[derive(Clone, Debug, Serialize)]
 pub enum ExprKind {
+    Let {
+        bindings: Vec<(String, Expr)>,
+        body: Box<Expr>,
+    },
     PairTransform {
         name: String,
         items: Box<Expr>,
@@ -414,6 +436,10 @@ pub enum ExprKind {
     List(Vec<Expr>),
     Field(Box<Expr>, String),
     Call(String, Vec<Expr>),
+    UserCall {
+        name: String,
+        arguments: Vec<Expr>,
+    },
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ReferenceAlias {

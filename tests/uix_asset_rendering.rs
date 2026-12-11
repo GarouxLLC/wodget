@@ -58,18 +58,10 @@ fn asset_free_programs_omit_asset_runtime_and_event_schema() {
         ] {
             assert!(!script.contains(code), "{profile:?}: {code}");
         }
-        // The document reader and editor runtimes are part of every page.
-        // Each names `assetBase` once, on the path that loads an image of a
-        // document; such an image is an `asset<image>` value, which only a
-        // program that declares assets has. The asset runtime that defines
-        // `assetBase` is the part omitted here.
-        assert_eq!(script.matches("assetBase").count(), 2, "{profile:?}");
-        for path in [
-            "image.src=new URL(asset.path,assetBase).href",
-            "imageSource:symbol=>new URL(program.assets[symbol].path,assetBase).href",
-        ] {
-            assert!(script.contains(path), "{profile:?}: {path}");
-        }
+        // Plain asset-free, document-free pages omit the asset runtime as well
+        // as the optional document reader and editor runtimes, so `assetBase`
+        // does not appear at all.
+        assert_eq!(script.matches("assetBase").count(), 0, "{profile:?}");
         assert!(!out.files.contains_key("assets.json"));
     }
     let events = source.replace(

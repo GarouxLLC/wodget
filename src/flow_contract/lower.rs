@@ -200,6 +200,7 @@ fn named(expr: &Expr, out: &mut BTreeSet<usize>) -> bool {
             true
         }
         ExprKind::If(_, yes, no) => named(yes, out) && named(no, out),
+        ExprKind::Let { body, .. } => named(body, out),
         _ => false,
     }
 }
@@ -249,12 +250,23 @@ impl Env {
     }
 }
 
+fn push_step(all: &mut Vec<Step>, step: Step) {
+    match (all.last_mut(), step) {
+        (Some(Step::Flatten | Step::Control), Step::Flatten)
+        | (Some(Step::Control), Step::Control) => (),
+        (Some(last @ Step::Flatten), Step::Control) => *last = Step::Control,
+        (_, other) => all.push(other),
+    }
+}
+
 fn with(value: &Val, steps: &[Step]) -> Val {
     value
         .iter()
         .map(|(node, before)| {
             let mut all = before.clone();
-            all.extend_from_slice(steps);
+            for step in steps {
+                push_step(&mut all, step.clone());
+            }
             (*node, all)
         })
         .collect()
@@ -363,6 +375,8 @@ struct Lower<'a> {
     asset_files: bool,
     max_edges: usize,
     components: &'a [ir::Component],
+    functions: BTreeMap<&'a str, &'a ir::Function>,
+    fn_cache: BTreeMap<(String, Vec<Val>), Val>,
     out: Lowered,
     site: usize,
     temps: usize,
@@ -925,6 +939,7 @@ impl Lower<'_> {
             self.out.spans.push(span);
         }
         self.site = self.out.spans.len() - 1;
+        self.fn_cache.clear();
     }
 
     fn edge(&mut self, from: NodeId, to: NodeId, steps: Vec<Step>) {
@@ -1085,6 +1100,52 @@ impl Lower<'_> {
             return Val::new();
         }
         let value = match &expr.kind {
+            ExprKind::UserCall { name, arguments } => {
+                let arg_vals: Vec<Val> = arguments
+                    .iter()
+                    .map(|arg| self.eval(actor, env, arg))
+                    .collect();
+                let arg_cost: usize = arg_vals
+                    .iter()
+                    .map(|v| 1 + v.iter().map(|(_, s)| 1 + s.len()).sum::<usize>())
+                    .sum();
+                self.work = self.work.saturating_add(arg_cost);
+                if self.work > self.max_work {
+                    self.out.overflow = true;
+                    return Val::new();
+                }
+                let key = (name.clone(), arg_vals);
+                if let Some(cached) = self.fn_cache.get(&key) {
+                    cached.clone()
+                } else if let Some(&function) = self.functions.get(name.as_str()) {
+                    let mut fn_env = Env::default();
+                    for (param, val) in function.parameters.iter().zip(key.1.iter()) {
+                        fn_env.locals.insert(param.name.clone(), val.clone());
+                    }
+                    let result = self.eval(actor, &fn_env, &function.body);
+                    let res_cost: usize = result.iter().map(|(_, s)| 1 + s.len()).sum();
+                    self.work = self.work.saturating_add(res_cost);
+                    if self.work > self.max_work {
+                        self.out.overflow = true;
+                        return Val::new();
+                    }
+                    if self.fn_cache.len() >= 4096 {
+                        self.fn_cache.clear();
+                    }
+                    self.fn_cache.insert(key, result.clone());
+                    result
+                } else {
+                    self.fallback(actor, Some(expr))
+                }
+            }
+            ExprKind::Let { bindings, body } => {
+                let mut inner = env.clone();
+                for (name, value) in bindings {
+                    let evaluated = self.eval(actor, env, value);
+                    inner.locals.insert(name.clone(), evaluated);
+                }
+                self.eval(actor, &inner, body)
+            }
             ExprKind::Literal(_) => Val::new(),
             ExprKind::Source(source) => self.leaf(actor, env, source, Some(expr)),
             ExprKind::Derived { index, .. } => {
@@ -4135,6 +4196,12 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         asset_files: inputs.asset_files,
         max_edges,
         components: &program.components,
+        functions: program
+            .functions
+            .iter()
+            .map(|f| (f.name.as_str(), f))
+            .collect(),
+        fn_cache: BTreeMap::new(),
         out: Lowered {
             graph: Graph {
                 nodes: 0,
@@ -4192,6 +4259,7 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         lower.focusing = true;
     }
     for actor in &program.actors {
+        lower.fn_cache.clear();
         if lower.out.overflow {
             break;
         }
@@ -4211,7 +4279,7 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         lower.resources(actor);
         lower.actions(actor);
         let layout = if lower.touch_policy
-            || program.schema_version >= crate::ir::INTERACTION_SCHEMA_VERSION
+            || program.base_schema_version >= crate::ir::INTERACTION_SCHEMA_VERSION
         {
             vec![(
                 lower.place(Place::Layout),

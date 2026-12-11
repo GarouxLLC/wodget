@@ -2,6 +2,9 @@ use crate::{Diagnostic, ast::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[doc(hidden)]
+pub use super::resolver::prop_formatting_analysis_visits;
+
 /// Declaration bound, independent of per-actor syntax/value and aggregate work.
 /// Large applications can compartmentalize by responsibility without the former
 /// exploratory sixteen-actor ceiling.
@@ -853,12 +856,238 @@ fn check_target<'a>(
                 return Err(err("FUNCTION", "reserved function name"));
             }
             unique(f.parameters.iter().map(|p| p.name.as_str()), "parameter")?;
+            Ok(())
+        })()
+        .map_err(|error| error.with_fallback_span(f.span))?;
+    }
+    let live_plan = plan_live_shared_functions(program)?;
+    type SharedVariantKey = (usize, Vec<(String, String)>);
+    type SharedMap = BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>;
+    fn collect_callee_env(
+        root: usize,
+        program: &Program,
+        fn_eligible_callees: &[BTreeSet<usize>],
+        available: &SharedMap,
+    ) -> SharedMap {
+        let mut env = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        let mut stack: Vec<usize> = fn_eligible_callees[root].iter().copied().collect();
+        while let Some(callee_idx) = stack.pop() {
+            if !visited.insert(callee_idx) {
+                continue;
+            }
+            let callee_name = &program.functions[callee_idx].name;
+            if let Some(callee_shared) = available.get(callee_name) {
+                env.insert(callee_name.clone(), std::sync::Arc::clone(callee_shared));
+            } else {
+                // Callee will be inlined when resolving `root`, so any shared function
+                // reachable through it at an eligible call site must also be present
+                // in `env` and in the variant key.
+                for &nested in &fn_eligible_callees[callee_idx] {
+                    if !visited.contains(&nested) {
+                        stack.push(nested);
+                    }
+                }
+            }
+        }
+        env
+    }
+    struct VariantStore<'a> {
+        program: &'a Program,
+        policy: &'a super::authority::Authority<'a>,
+        target: &'static super::target::Target,
+        fn_info: &'a super::resolver::ProgramFunctionInfo,
+        cache: BTreeMap<SharedVariantKey, std::sync::Arc<super::resolver::SharedFunction>>,
+        promoted_live: BTreeMap<SharedVariantKey, std::sync::Arc<super::resolver::SharedFunction>>,
+        live_variants: Vec<std::sync::Arc<super::resolver::SharedFunction>>,
+        live_by_ir_name: SharedMap,
+        canonical_live: SharedMap,
+        compile_shared: SharedMap,
+        variant_counts: BTreeMap<usize, usize>,
+        checked_fns: BTreeSet<usize>,
+        resolution_work: &'a mut super::resolver::WorkBudget,
+        warnings: &'a mut Vec<Diagnostic>,
+        has_default_match: &'a mut bool,
+    }
+    impl<'a> VariantStore<'a> {
+        fn get_or_build(
+            &mut self,
+            idx: usize,
+            call_depth: usize,
+            callee_env: SharedMap,
+            promote_live: bool,
+        ) -> Result<Option<std::sync::Arc<super::resolver::SharedFunction>>, Diagnostic> {
+            let fn_name = &self.program.functions[idx].name;
+            let key = (
+                idx,
+                callee_env
+                    .iter()
+                    .map(|(src, s)| (src.clone(), s.emitted_name.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            if promote_live && let Some(live) = self.promoted_live.get(&key) {
+                return Ok(Some(std::sync::Arc::clone(live)));
+            }
+            if let Some(cached) = self.cache.get(&key) {
+                let reused = std::sync::Arc::clone(cached);
+                if !promote_live {
+                    return Ok(Some(reused));
+                }
+                let count = self.variant_counts.entry(idx).or_insert(0);
+                let live_name = if *count == 0 {
+                    fn_name.clone()
+                } else {
+                    format!("{fn_name}${count}")
+                };
+                *count += 1;
+                let live = if reused.emitted_name == live_name {
+                    reused
+                } else {
+                    let mut renamed = (*reused).clone();
+                    renamed.emitted_name = live_name;
+                    std::sync::Arc::new(renamed)
+                };
+                self.promoted_live.insert(key, std::sync::Arc::clone(&live));
+                self.live_by_ir_name
+                    .insert(live.emitted_name.clone(), std::sync::Arc::clone(&live));
+                self.live_variants.push(std::sync::Arc::clone(&live));
+                self.canonical_live
+                    .entry(fn_name.clone())
+                    .or_insert_with(|| std::sync::Arc::clone(&live));
+                return Ok(Some(live));
+            }
+            let ir_name = if promote_live {
+                let count = *self.variant_counts.get(&idx).unwrap_or(&0);
+                if count == 0 {
+                    Some(fn_name.clone())
+                } else {
+                    Some(format!("{fn_name}${count}"))
+                }
+            } else {
+                None
+            };
+            let Some((shared, (budget_res, fn_budget, fn_warnings, fn_default_match))) =
+                precheck_shared_function(
+                    self.program,
+                    idx,
+                    call_depth,
+                    ir_name,
+                    self.policy,
+                    self.target,
+                    &callee_env,
+                    Some(&self.compile_shared),
+                    Some(self.fn_info),
+                )
+            else {
+                return Ok(None);
+            };
+            let span = self.program.functions[idx].span;
+            budget_res.map_err(|error| error.with_fallback_span(span))?;
+            self.resolution_work
+                .merge_budget(&fn_budget)
+                .map_err(|error| error.with_fallback_span(span))?;
+            if self.checked_fns.insert(idx) {
+                self.warnings.extend(fn_warnings);
+            }
+            *self.has_default_match |= fn_default_match;
+            let shared = std::sync::Arc::new(shared);
+            self.cache
+                .insert(key.clone(), std::sync::Arc::clone(&shared));
+            if promote_live {
+                *self.variant_counts.entry(idx).or_insert(0) += 1;
+                self.promoted_live
+                    .insert(key, std::sync::Arc::clone(&shared));
+                self.live_by_ir_name
+                    .insert(shared.emitted_name.clone(), std::sync::Arc::clone(&shared));
+                self.live_variants.push(std::sync::Arc::clone(&shared));
+                self.canonical_live
+                    .entry(fn_name.clone())
+                    .or_insert_with(|| std::sync::Arc::clone(&shared));
+            } else {
+                self.compile_shared
+                    .insert(fn_name.clone(), std::sync::Arc::clone(&shared));
+            }
+            Ok(Some(shared))
+        }
+    }
+
+    let mut store = VariantStore {
+        program,
+        policy,
+        target,
+        fn_info: &live_plan.fn_info,
+        cache: BTreeMap::new(),
+        promoted_live: BTreeMap::new(),
+        live_variants: Vec::new(),
+        live_by_ir_name: BTreeMap::new(),
+        canonical_live: BTreeMap::new(),
+        compile_shared: BTreeMap::new(),
+        variant_counts: BTreeMap::new(),
+        checked_fns: BTreeSet::new(),
+        resolution_work: &mut resolution_work,
+        warnings: &mut warnings,
+        has_default_match: &mut has_default_match,
+    };
+
+    let compile_plan = plan_compile_shared_functions(program)?.order;
+    for &(idx, call_depth) in &compile_plan {
+        let callee_env = collect_callee_env(
+            idx,
+            program,
+            &live_plan.fn_eligible_callees,
+            &store.compile_shared,
+        );
+        store.get_or_build(idx, call_depth, callee_env, false)?;
+    }
+
+    let mut actor_shared_envs: Vec<
+        BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    > = Vec::with_capacity(program.actors.len());
+
+    for actor_set in &live_plan.per_actor {
+        let mut actor_env: BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>> =
+            BTreeMap::new();
+        if !actor_set.is_empty() {
+            for &(idx, call_depth) in &live_plan.order {
+                let fn_name = &program.functions[idx].name;
+                if !actor_set.contains(fn_name) {
+                    continue;
+                }
+                let callee_env =
+                    collect_callee_env(idx, program, &live_plan.fn_eligible_callees, &actor_env);
+                if let Some(shared) = store.get_or_build(idx, call_depth, callee_env, true)? {
+                    actor_env.insert(fn_name.clone(), shared);
+                }
+            }
+        }
+        actor_shared_envs.push(actor_env);
+    }
+
+    for (name, shared) in &store.canonical_live {
+        store
+            .compile_shared
+            .entry(name.clone())
+            .or_insert_with(|| std::sync::Arc::clone(shared));
+    }
+    let live_variants = store.live_variants;
+    let live_by_ir_name = store.live_by_ir_name;
+    let canonical_live_shared = store.canonical_live;
+    let compile_shared_functions = store.compile_shared;
+    let checked_fns = store.checked_fns;
+    for (idx, f) in program.functions.iter().enumerate() {
+        (|| -> Result<(), Diagnostic> {
+            if checked_fns.contains(&idx) {
+                return Ok(());
+            }
             let mut resolver = crate::ir::Resolver::in_environment(
                 program,
                 super::environment::Environment::function(f),
                 policy,
                 target,
-            )?;
+            )?
+            .with_shared_functions(&compile_shared_functions)
+            .with_compile_shared_functions(&compile_shared_functions)
+            .with_function_info(&live_plan.fn_info);
             for parameter in &f.parameters {
                 resolver.locals.insert(
                     parameter.name.clone(),
@@ -979,16 +1208,20 @@ fn check_target<'a>(
         })()
         .map_err(|error| error.with_fallback_span(cap.span))?;
     }
-    let components = crate::language::components::check_templates_with_warnings(
+    let mut components = crate::language::components::check_templates_with_warnings(
         program,
         policy,
         target,
+        Some(&canonical_live_shared),
+        Some(&compile_shared_functions),
+        Some(&live_plan),
+        Some(&live_plan.fn_info),
         &mut resolution_work,
         &mut warnings,
         &mut has_default_match,
     )?;
     let mut typed_actors = vec![];
-    for actor in &program.actors {
+    for (actor_idx, actor) in program.actors.iter().enumerate() {
         (|| -> Result<(), Diagnostic> {
             let p = policy.actors.get(&actor.name).ok_or_else(|| {
                 err(
@@ -1061,7 +1294,11 @@ fn check_target<'a>(
             for state in &actor.state {
                 field_valid(program, &state.field)?;
             }
-            let mut resolver = crate::ir::Resolver::new(program, actor, policy, target)?;
+            let mut resolver = crate::ir::Resolver::new(program, actor, policy, target)?
+                .with_shared_functions(&actor_shared_envs[actor_idx])
+                .with_compile_shared_functions(&compile_shared_functions)
+                .with_function_info(&live_plan.fn_info);
+            resolver.composition_work = live_plan.actor_work[actor_idx];
             let derived = resolver.definitions()?;
             let resources = crate::actions::resources(&mut resolver)?;
             let mut actions = vec![];
@@ -1340,44 +1577,79 @@ fn check_target<'a>(
             .iter()
             .any(|s| s.parameter.is_some() || crate::web::styles::animations::new_rule(s))
         || typed_actors.iter().any(|a| new_elements(&a.view));
+    let base_schema = if anchor_feature {
+        crate::ir::ANCHOR_SCHEMA_VERSION
+    } else if motion_feature || refusal_feature {
+        crate::ir::UI_EXTENSION_SCHEMA_VERSION
+    } else if interaction_feature {
+        crate::ir::INTERACTION_SCHEMA_VERSION
+    } else if resolution_work.collection_feature {
+        crate::ir::COLLECTION_SCHEMA_VERSION
+    } else if folds.0 {
+        crate::ir::FOLD_SCHEMA_VERSION
+    } else if has_default_match {
+        crate::ir::MATCH_SCHEMA_VERSION
+    } else {
+        crate::ir::SCHEMA_VERSION
+    };
+    if target.profile == crate::web::profile::Profile::Uix1 {
+        for component in &components {
+            crate::web::native::definition_content(&component.view)?;
+            crate::web::native_selection::validate(program, &component.view)?;
+        }
+        for actor in &typed_actors {
+            crate::web::native::content(&actor.view, None, false)?;
+            crate::web::native_selection::validate(program, &actor.view)?;
+            crate::web::native::warnings(&actor.view, &mut warnings);
+        }
+    }
+    let mut dropped_components: BTreeSet<usize> = components
+        .iter()
+        .filter(|component| {
+            !live_plan.live_components.contains(&component.id.0)
+                && component_has_non_live_user_call(component, &live_by_ir_name)
+        })
+        .map(|component| component.id.0)
+        .collect();
+    if !dropped_components.is_empty() {
+        loop {
+            let mut changed = false;
+            for component in &components {
+                if !dropped_components.contains(&component.id.0)
+                    && component_references_dropped_scope(&component.view, &dropped_components)
+                {
+                    dropped_components.insert(component.id.0);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        components.retain(|component| !dropped_components.contains(&component.id.0));
+    }
+    let ir_functions = retain_reachable_shared_functions(
+        &live_variants,
+        &compile_shared_functions,
+        &components,
+        &typed_actors,
+    );
     let mut ir = crate::ir::Program {
         provider_bindings: BTreeMap::new(),
         runtime_limits: crate::limits::CompilerLimits::current().runtime_overrides(),
+        functions: ir_functions,
         span: program.span,
         sources: program.sources.clone(),
         scalars: program.scalars.clone(),
         // Defaults select their aware-consumer schema; other programs keep
         // the FLOW4 versions. Provider-neutral resolutions select the paired
         // version below. Host declarations alone select no version.
-        schema_version: if anchor_feature {
-            crate::ir::ANCHOR_SCHEMA_VERSION
-        } else if motion_feature || refusal_feature {
-            crate::ir::UI_EXTENSION_SCHEMA_VERSION
-        } else if interaction_feature {
-            crate::ir::INTERACTION_SCHEMA_VERSION
-        } else if resolution_work.collection_feature {
-            crate::ir::COLLECTION_SCHEMA_VERSION
-        } else if folds.0 {
-            crate::ir::FOLD_SCHEMA_VERSION
-        } else if has_default_match {
-            crate::ir::MATCH_SCHEMA_VERSION
-        } else {
-            crate::ir::SCHEMA_VERSION
-        },
+        schema_version: base_schema,
+        base_schema_version: base_schema,
         components,
         actors: typed_actors,
     };
-    if target.profile == crate::web::profile::Profile::Uix1 {
-        for component in &ir.components {
-            crate::web::native::definition_content(&component.view)?;
-            crate::web::native_selection::validate(program, &component.view)?;
-        }
-        for actor in &ir.actors {
-            crate::web::native::content(&actor.view, None, false)?;
-            crate::web::native_selection::validate(program, &actor.view)?;
-            crate::web::native::warnings(&actor.view, &mut warnings);
-        }
-    }
+    verify_ir_references(&ir)?;
     let inventory = crate::analysis::inventory::collect(program, policy, &ir)?;
     let deployment = crate::providers::admit(program, configuration, target.host_binding)?;
     let neutral = pn
@@ -1409,6 +1681,7 @@ fn check_target<'a>(
         } else {
             crate::ir::PN_SCHEMA_VERSION
         };
+        ir.base_schema_version = ir.schema_version;
         ir.provider_bindings = approved.resolutions.clone();
     }
     if !ir.runtime_limits.is_empty() {
@@ -1416,6 +1689,20 @@ fn check_target<'a>(
             crate::ir::LIMITS_SCHEMA_VERSION
         } else {
             crate::ir::PN_LIMITS_SCHEMA_VERSION
+        };
+    }
+    if ir_uses_let(&ir) {
+        ir.schema_version = if ir.provider_bindings.is_empty() {
+            crate::ir::LET_SCHEMA_VERSION
+        } else {
+            crate::ir::PN_LET_SCHEMA_VERSION
+        };
+    }
+    if !ir.functions.is_empty() {
+        ir.schema_version = if ir.provider_bindings.is_empty() {
+            crate::ir::FUNCTION_SCHEMA_VERSION
+        } else {
+            crate::ir::PN_FUNCTION_SCHEMA_VERSION
         };
     }
     (target.links)(program, configuration)?;
@@ -1683,3 +1970,2550 @@ fn schema_authority(
 }
 
 pub(crate) use crate::language::views::nodes;
+
+fn expr_uses_let(e: &crate::ir::Expr) -> bool {
+    use crate::ir::ExprKind;
+    match &e.kind {
+        ExprKind::Let { .. } => true,
+        ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_uses_let(items)
+                || other.as_deref().is_some_and(expr_uses_let)
+                || expr_uses_let(body)
+        }
+        ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => expr_uses_let(items) || expr_uses_let(initial) || expr_uses_let(body),
+        ExprKind::Reference { owner, key, .. } => {
+            owner.as_deref().is_some_and(expr_uses_let) || key.as_deref().is_some_and(expr_uses_let)
+        }
+        ExprKind::Transform { items, body, .. } | ExprKind::Binary(_, items, body) => {
+            expr_uses_let(items) || expr_uses_let(body)
+        }
+        ExprKind::Match { value, arms } => {
+            expr_uses_let(value) || arms.iter().any(|arm| expr_uses_let(&arm.body))
+        }
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => expr_uses_let(a),
+        ExprKind::If(a, b, c) => expr_uses_let(a) || expr_uses_let(b) || expr_uses_let(c),
+        ExprKind::Record(fields) => fields.iter().any(|(_, v)| expr_uses_let(v)),
+        ExprKind::List(items)
+        | ExprKind::Call(_, items)
+        | ExprKind::UserCall {
+            arguments: items, ..
+        } => items.iter().any(expr_uses_let),
+        ExprKind::Literal(_) | ExprKind::Source(_) | ExprKind::Derived { .. } => false,
+    }
+}
+
+fn statements_use_let(stmts: &[crate::ir::Statement]) -> bool {
+    use crate::ir::Statement as S;
+    stmts.iter().any(|s| match s {
+        S::Emit {
+            argument,
+            arguments,
+            ..
+        } => expr_uses_let(argument) || arguments.iter().any(expr_uses_let),
+        S::For { items, body, .. } => expr_uses_let(items) || statements_use_let(body),
+        S::ResourceCommand { key, .. } => key.as_ref().is_some_and(expr_uses_let),
+        S::Invalidate { predicate, .. } => expr_uses_let(predicate),
+        S::InvokeUpdate { current, value, .. } | S::Update { current, value, .. } => {
+            expr_uses_let(current) || expr_uses_let(value)
+        }
+        S::Set { value, .. } => expr_uses_let(value),
+        S::Invoke { argument, .. } | S::Await { argument, .. } => expr_uses_let(argument),
+        S::Match { value, arms, .. } => {
+            expr_uses_let(value) || arms.iter().any(|arm| statements_use_let(&arm.body))
+        }
+        S::If {
+            condition, yes, no, ..
+        } => expr_uses_let(condition) || statements_use_let(yes) || statements_use_let(no),
+        S::Refresh(_, _) | S::Cancel(_, _) | S::CancelAction(_, _) => false,
+    })
+}
+
+fn event_uses_let(event: &crate::ir::Event) -> bool {
+    event
+        .activation
+        .as_ref()
+        .is_some_and(|a| expr_uses_let(&a.argument))
+        || event
+            .policy
+            .as_ref()
+            .is_some_and(|p| p.iter().any(expr_uses_let))
+        || event.arguments.iter().any(expr_uses_let)
+}
+
+fn nodes_use_let(nodes: &[crate::ir::Node]) -> bool {
+    use crate::ir::Node;
+    nodes.iter().any(|n| match n {
+        Node::Fragment { children, .. } => nodes_use_let(children),
+        Node::Host {
+            argument,
+            event,
+            reference,
+            ..
+        } => {
+            expr_uses_let(argument)
+                || event_uses_let(event)
+                || reference.as_ref().is_some_and(expr_uses_let)
+        }
+        Node::Slot {
+            arguments,
+            fallback,
+            ..
+        } => arguments.values().any(expr_uses_let) || nodes_use_let(fallback),
+        Node::Scope {
+            props,
+            reference_aliases,
+            children,
+            ..
+        } => {
+            props.values().any(expr_uses_let)
+                || reference_aliases
+                    .iter()
+                    .any(|a| expr_uses_let(&a.consumer) || expr_uses_let(&a.exported))
+                || nodes_use_let(children)
+        }
+        Node::If {
+            condition, yes, no, ..
+        } => expr_uses_let(condition) || nodes_use_let(yes) || nodes_use_let(no),
+        Node::Each {
+            items,
+            key,
+            children,
+            ..
+        } => expr_uses_let(items) || expr_uses_let(key) || nodes_use_let(children),
+        Node::Text { value } => expr_uses_let(value),
+        Node::Element {
+            binding,
+            events,
+            dynamic,
+            children,
+            ..
+        } => {
+            binding.as_ref().is_some_and(|b| expr_uses_let(&b.value))
+                || events.values().any(event_uses_let)
+                || dynamic.values().any(expr_uses_let)
+                || nodes_use_let(children)
+        }
+    })
+}
+
+fn ir_uses_let(ir: &crate::ir::Program) -> bool {
+    ir.functions.iter().any(|f| expr_uses_let(&f.body))
+        || ir.components.iter().any(|c| {
+            c.actions.iter().any(|a| statements_use_let(&a.body)) || nodes_use_let(&c.view)
+        })
+        || ir.actors.iter().any(|a| {
+            a.derived.iter().any(|d| expr_uses_let(&d.value))
+                || a.interactions
+                    .iter()
+                    .any(|i| expr_uses_let(&i.accept) || i.arguments.iter().any(expr_uses_let))
+                || a.resources.iter().any(|r| {
+                    expr_uses_let(&r.argument)
+                        || r.when.as_ref().is_some_and(expr_uses_let)
+                        || r.watch.as_ref().is_some_and(expr_uses_let)
+                })
+                || a.actions.iter().any(|act| statements_use_let(&act.body))
+                || nodes_use_let(&a.view)
+        })
+}
+
+fn ast_calls_anchor_builtin(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call(name, args) => {
+            matches!(
+                name.as_str(),
+                "range_anchor" | "key_anchor" | "selection_anchor"
+            ) || args.iter().any(ast_calls_anchor_builtin)
+        }
+        ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            ast_calls_anchor_builtin(items)
+                || other.as_deref().is_some_and(ast_calls_anchor_builtin)
+                || ast_calls_anchor_builtin(body)
+        }
+        ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            ast_calls_anchor_builtin(items)
+                || ast_calls_anchor_builtin(initial)
+                || ast_calls_anchor_builtin(body)
+        }
+        ExprKind::Transform { items, body, .. }
+        | ExprKind::Binary(_, items, body)
+        | ExprKind::Index(items, body) => {
+            ast_calls_anchor_builtin(items) || ast_calls_anchor_builtin(body)
+        }
+        ExprKind::Variant { value, .. } => value.as_deref().is_some_and(ast_calls_anchor_builtin),
+        ExprKind::Match { value, arms } => {
+            ast_calls_anchor_builtin(value)
+                || arms.iter().any(|a| ast_calls_anchor_builtin(&a.body))
+        }
+        ExprKind::If(a, b, c) => {
+            ast_calls_anchor_builtin(a)
+                || ast_calls_anchor_builtin(b)
+                || ast_calls_anchor_builtin(c)
+        }
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+            ast_calls_anchor_builtin(a)
+        }
+        ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
+            fields.iter().any(|(_, v)| ast_calls_anchor_builtin(v))
+        }
+        ExprKind::List(items) => items.iter().any(ast_calls_anchor_builtin),
+        ExprKind::Literal(_) | ExprKind::Name(_) | ExprKind::Data(_, _) => false,
+    }
+}
+
+pub(super) struct LiveSharedPlan {
+    pub component_work: Vec<usize>,
+    pub actor_work: Vec<usize>,
+    pub order: Vec<(usize, usize)>,
+    pub per_actor: Vec<BTreeSet<String>>,
+    pub live_components: BTreeSet<usize>,
+    pub active_components: BTreeSet<usize>,
+    pub active_slot_fallbacks: BTreeSet<(usize, String)>,
+    pub fn_eligible_callees: Vec<BTreeSet<usize>>,
+    pub fn_info: super::resolver::ProgramFunctionInfo,
+    pub estimator_visits: usize,
+    pub planner_node_visits: usize,
+    pub prop_fmt_visits: usize,
+}
+
+#[doc(hidden)]
+pub fn shared_planner_estimator_visits(program: &Program) -> usize {
+    plan_live_shared_functions(program).map_or(usize::MAX, |plan| plan.estimator_visits)
+}
+
+/// Returns `(planner_node_visits, prop_fmt_visits)` from the production shared-function
+/// planner for deterministic bounded-work regression tests. An admission failure
+/// returns maximum counts, so a bounded-work assertion also requires admission.
+#[doc(hidden)]
+pub fn shared_planner_work_counts(program: &Program) -> (usize, usize) {
+    plan_live_shared_functions(program).map_or((usize::MAX, usize::MAX), |plan| {
+        (plan.planner_node_visits, plan.prop_fmt_visits)
+    })
+}
+
+pub(super) fn plan_compile_shared_functions(
+    program: &Program,
+) -> Result<LiveSharedPlan, Diagnostic> {
+    plan_shared_functions_core(program, true)
+}
+
+fn plan_live_shared_functions(program: &Program) -> Result<LiveSharedPlan, Diagnostic> {
+    plan_shared_functions_core(program, false)
+}
+
+fn plan_shared_functions_core(
+    program: &Program,
+    include_all_roots: bool,
+) -> Result<LiveSharedPlan, Diagnostic> {
+    const MAX_CALL_COUNT: usize = 100_000;
+    const MAX_EST_BYTES: usize = 1_000_000;
+    // Fixed per-actor JS overhead for `$cb`, `$run`, `$call`, and `const $fn=harden({...});`.
+    const ACTOR_WRAPPER_BYTES: usize = 316;
+
+    if program.functions.is_empty() {
+        return Ok(LiveSharedPlan {
+            component_work: if include_all_roots {
+                Vec::new()
+            } else {
+                vec![0; program.components.len()]
+            },
+            actor_work: if include_all_roots {
+                Vec::new()
+            } else {
+                vec![0; program.actors.len()]
+            },
+            order: Vec::new(),
+            per_actor: vec![BTreeSet::new(); program.actors.len()],
+            live_components: BTreeSet::new(),
+            active_components: BTreeSet::new(),
+            active_slot_fallbacks: BTreeSet::new(),
+            fn_eligible_callees: Vec::new(),
+            fn_info: super::resolver::ProgramFunctionInfo::default(),
+            estimator_visits: 0,
+            planner_node_visits: 0,
+            prop_fmt_visits: 0,
+        });
+    }
+    let fn_index: BTreeMap<&str, usize> = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let comp_index: BTreeMap<&str, usize> = program
+        .components
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+
+    fn collect_ast_callees(e: &Expr, fn_index: &BTreeMap<&str, usize>, out: &mut BTreeSet<usize>) {
+        match &e.kind {
+            ExprKind::Call(name, args) => {
+                if let Some(&callee) = fn_index.get(name.as_str()) {
+                    out.insert(callee);
+                }
+                for arg in args {
+                    collect_ast_callees(arg, fn_index, out);
+                }
+            }
+            ExprKind::Fold {
+                items,
+                initial,
+                body,
+                ..
+            } => {
+                collect_ast_callees(items, fn_index, out);
+                collect_ast_callees(initial, fn_index, out);
+                collect_ast_callees(body, fn_index, out);
+            }
+            ExprKind::PairTransform {
+                items, other, body, ..
+            } => {
+                collect_ast_callees(items, fn_index, out);
+                if let Some(other) = other {
+                    collect_ast_callees(other, fn_index, out);
+                }
+                collect_ast_callees(body, fn_index, out);
+            }
+            ExprKind::Transform { items, body, .. }
+            | ExprKind::Binary(_, items, body)
+            | ExprKind::Index(items, body) => {
+                collect_ast_callees(items, fn_index, out);
+                collect_ast_callees(body, fn_index, out);
+            }
+            ExprKind::Variant { value, .. } => {
+                if let Some(value) = value {
+                    collect_ast_callees(value, fn_index, out);
+                }
+            }
+            ExprKind::Match { value, arms } => {
+                collect_ast_callees(value, fn_index, out);
+                for arm in arms {
+                    collect_ast_callees(&arm.body, fn_index, out);
+                }
+            }
+            ExprKind::If(a, b, c) => {
+                collect_ast_callees(a, fn_index, out);
+                collect_ast_callees(b, fn_index, out);
+                collect_ast_callees(c, fn_index, out);
+            }
+            ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+                collect_ast_callees(a, fn_index, out);
+            }
+            ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
+                for (_, v) in fields {
+                    collect_ast_callees(v, fn_index, out);
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    collect_ast_callees(item, fn_index, out);
+                }
+            }
+            ExprKind::Literal(_) | ExprKind::Name(_) | ExprKind::Data(_, _) => (),
+        }
+    }
+
+    type Counts = BTreeMap<usize, usize>;
+    type Fills<'a> = BTreeMap<&'a str, super::slots::SelectedFill<'a>>;
+
+    #[derive(Default)]
+    struct PlannerWork {
+        owner: usize,
+        total: usize,
+        span: Span,
+    }
+
+    impl PlannerWork {
+        fn start(&mut self, span: Span) {
+            self.owner = 0;
+            self.span = span;
+        }
+
+        fn remaining(&self) -> usize {
+            crate::limits::composition_work()
+                .saturating_sub(self.owner)
+                .min(crate::limits::composition_total_work().saturating_sub(self.total))
+        }
+
+        fn charge(&mut self, units: usize) -> Result<(), Diagnostic> {
+            if units > self.remaining() {
+                return Err(super::slots::error(
+                    "shared-function planning exceeds the composition work budget",
+                )
+                .at_span(self.span));
+            }
+            self.owner += units;
+            self.total += units;
+            Ok(())
+        }
+
+        fn merge(
+            &mut self,
+            dest: &mut Counts,
+            counts: &Counts,
+            mult: usize,
+        ) -> Result<(), Diagnostic> {
+            self.charge(counts.len())?;
+            add_scaled(dest, counts, mult);
+            Ok(())
+        }
+    }
+
+    fn add_scaled(dest: &mut Counts, counts: &Counts, mult: usize) {
+        for (&id, &count) in counts {
+            let entry = dest.entry(id).or_default();
+            *entry = entry
+                .saturating_add(count.saturating_mul(mult))
+                .min(MAX_CALL_COUNT);
+        }
+    }
+
+    // Formatting determines whether the calls in an outlet binding can be shared.
+    // Keep these counts conditional until the actor supplies the outermost fills.
+    enum SlotCalls<'a> {
+        Binding {
+            slot: Option<&'a str>,
+            param: &'a str,
+            fallback: &'a [Node],
+            calls: Counts,
+        },
+        Prop {
+            component: &'a Component,
+            prop: &'a str,
+            calls: Counts,
+        },
+        Mount {
+            site: &'a Node,
+            component: &'a Component,
+            cid: usize,
+            fills: Fills<'a>,
+            children: Counts,
+        },
+    }
+
+    struct SlotCallGraph<'a> {
+        nodes: Vec<SlotCalls<'a>>,
+        components: Vec<Counts>,
+    }
+
+    impl<'a> SlotCallGraph<'a> {
+        fn insert(
+            &mut self,
+            node: SlotCalls<'a>,
+            work: &mut PlannerWork,
+        ) -> Result<usize, Diagnostic> {
+            work.charge(1)?;
+            let id = self.nodes.len();
+            self.nodes.push(node);
+            Ok(id)
+        }
+
+        fn resolve(
+            &self,
+            roots: &Counts,
+            fmt: &mut super::resolver::PropFmtCtx<'a>,
+            visits: &mut usize,
+        ) -> Result<Counts, Diagnostic> {
+            // Child nodes are registered before the mounts that use them. Descending
+            // order combines all paths to a node with the same fill demand before
+            // processing it, including diamonds and repeated outlets.
+            fmt.charge(roots.len())?;
+            let mut pending: BTreeMap<_, _> =
+                roots.iter().map(|(&id, &count)| ((id, 0), count)).collect();
+            let mut total = Counts::new();
+            while let Some(((id, frame), mult)) = pending.pop_last() {
+                fmt.charge(1)?;
+                *visits = visits.saturating_add(1);
+                match &self.nodes[id] {
+                    SlotCalls::Binding {
+                        slot,
+                        param,
+                        fallback,
+                        calls,
+                    } => {
+                        let formatting = slot
+                            .and_then(|name| fmt.fill_param_formats(frame, name, param))
+                            .unwrap_or_else(|| fmt.nodes(fallback, param, frame));
+                        fmt.charge(if formatting { 0 } else { calls.len() })?;
+                        if !formatting {
+                            add_scaled(&mut total, calls, mult);
+                        }
+                    }
+                    SlotCalls::Prop {
+                        component,
+                        prop,
+                        calls,
+                    } => {
+                        let formatting = fmt.component_prop(component, prop, frame);
+                        fmt.charge(if formatting { 0 } else { calls.len() })?;
+                        if !formatting {
+                            add_scaled(&mut total, calls, mult);
+                        }
+                    }
+                    SlotCalls::Mount {
+                        site,
+                        component,
+                        cid,
+                        fills,
+                        children,
+                    } => {
+                        let child_frame = fmt.fill_context(site, fills, frame, component);
+                        let template_roots = &self.components[*cid];
+                        fmt.charge(children.len().saturating_add(template_roots.len()))?;
+                        for (&child, &count) in children.iter().chain(template_roots) {
+                            let entry = pending.entry((child, child_frame)).or_default();
+                            *entry = entry
+                                .saturating_add(count.saturating_mul(mult))
+                                .min(MAX_CALL_COUNT);
+                        }
+                    }
+                }
+            }
+            Ok(total)
+        }
+    }
+
+    struct CompSlot<'a> {
+        owner_cid: usize,
+        name: &'a str,
+        multiplicity: usize,
+        binding_calls: Counts,
+        fallback_slot_calls: Counts,
+        fallback_fn_calls: BTreeMap<usize, usize>,
+        fallback_child_uses: BTreeMap<usize, usize>,
+        fallback_active_slots: BTreeSet<(usize, &'a str)>,
+        nested_slots: Vec<CompSlot<'a>>,
+    }
+
+    impl<'a> CompSlot<'a> {
+        fn scale_multiplicity(
+            &mut self,
+            mult: usize,
+            work: &mut PlannerWork,
+        ) -> Result<(), Diagnostic> {
+            work.charge(1)?;
+            self.multiplicity = self.multiplicity.saturating_mul(mult).min(MAX_CALL_COUNT);
+            for nested in &mut self.nested_slots {
+                nested.scale_multiplicity(mult, work)?;
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct VisitState<'a> {
+        fn_calls: BTreeMap<usize, usize>,
+        slot_calls: Counts,
+        comp_uses: BTreeMap<usize, usize>,
+        active_fallbacks: BTreeSet<(usize, &'a str)>,
+        slots: Vec<CompSlot<'a>>,
+    }
+
+    struct VisitCtx<'a> {
+        work: PlannerWork,
+        slot_graph: SlotCallGraph<'a>,
+        program: &'a Program,
+        fn_index: &'a BTreeMap<&'a str, usize>,
+        param_feeds_fmt: &'a [Vec<bool>],
+        param_used: &'a [Vec<bool>],
+        comp_index: &'a BTreeMap<&'a str, usize>,
+        default_calls: Vec<Vec<(&'a str, usize)>>,
+        skip_discarded: bool,
+        node_visits: usize,
+    }
+
+    impl<'a> VisitCtx<'a> {
+        fn count_omitted_defaults(
+            &mut self,
+            cid: usize,
+            attributes: &[Attribute],
+            prop_calls: &mut Counts,
+        ) -> Result<(), Diagnostic> {
+            let defaults = &self.default_calls[cid];
+            if defaults.is_empty() {
+                return Ok(());
+            }
+            self.work
+                .charge(attributes.len().saturating_add(defaults.len()))?;
+            let supplied: BTreeSet<&str> = attributes
+                .iter()
+                .filter_map(|attr| match attr {
+                    Attribute::Static { name, .. } | Attribute::Dynamic { name, .. } => {
+                        Some(name.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            for &(name, id) in defaults {
+                if !supplied.contains(name) {
+                    prop_calls.insert(id, 1);
+                }
+            }
+            Ok(())
+        }
+
+        fn expr(
+            &self,
+            e: &Expr,
+            in_fold: bool,
+            in_formatting: bool,
+            non_fold_calls: &mut BTreeMap<usize, usize>,
+        ) {
+            match &e.kind {
+                ExprKind::Call(name, args) => {
+                    let callee_idx = self.fn_index.get(name.as_str()).copied();
+                    if let Some(callee) = callee_idx
+                        && !in_fold
+                        && !in_formatting
+                    {
+                        let entry = non_fold_calls.entry(callee).or_insert(0);
+                        *entry = entry.saturating_add(1).min(MAX_CALL_COUNT);
+                    }
+                    let call_all_fmt = super::formatting::FUNCTIONS.contains(&name.as_str())
+                        || super::formatting::type_name(name);
+                    for (arg_idx, arg) in args.iter().enumerate() {
+                        if self.skip_discarded
+                            && callee_idx.is_some_and(|c| {
+                                !self.param_used[c].get(arg_idx).copied().unwrap_or(true)
+                            })
+                        {
+                            continue;
+                        }
+                        let arg_fmt = in_formatting
+                            || call_all_fmt
+                            || callee_idx.is_some_and(|c| {
+                                self.param_feeds_fmt[c]
+                                    .get(arg_idx)
+                                    .copied()
+                                    .unwrap_or(false)
+                            });
+                        self.expr(arg, in_fold, arg_fmt, non_fold_calls);
+                    }
+                }
+                ExprKind::Fold {
+                    items,
+                    initial,
+                    body,
+                    ..
+                } => {
+                    self.expr(items, in_fold, in_formatting, non_fold_calls);
+                    self.expr(initial, in_fold, in_formatting, non_fold_calls);
+                    self.expr(body, true, in_formatting, non_fold_calls);
+                }
+                ExprKind::PairTransform {
+                    items, other, body, ..
+                } => {
+                    self.expr(items, in_fold, in_formatting, non_fold_calls);
+                    if let Some(other) = other {
+                        self.expr(other, in_fold, in_formatting, non_fold_calls);
+                    }
+                    self.expr(body, in_fold, in_formatting, non_fold_calls);
+                }
+                ExprKind::Transform { items, body, .. }
+                | ExprKind::Binary(_, items, body)
+                | ExprKind::Index(items, body) => {
+                    self.expr(items, in_fold, in_formatting, non_fold_calls);
+                    self.expr(body, in_fold, in_formatting, non_fold_calls);
+                }
+                ExprKind::Variant { union, value, .. } => {
+                    if let Some(value) = value {
+                        self.expr(
+                            value,
+                            in_fold,
+                            in_formatting || super::formatting::type_name(union),
+                            non_fold_calls,
+                        );
+                    }
+                }
+                ExprKind::Match { value, arms } => {
+                    self.expr(value, in_fold, in_formatting, non_fold_calls);
+                    for arm in arms {
+                        self.expr(&arm.body, in_fold, in_formatting, non_fold_calls);
+                    }
+                }
+                ExprKind::If(a, b, c) => {
+                    self.expr(a, in_fold, in_formatting, non_fold_calls);
+                    self.expr(b, in_fold, in_formatting, non_fold_calls);
+                    self.expr(c, in_fold, in_formatting, non_fold_calls);
+                }
+                ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+                    self.expr(a, in_fold, in_formatting, non_fold_calls);
+                }
+                ExprKind::Record(name, fields) | ExprKind::Patch(name, fields) => {
+                    let fmt = in_formatting || super::formatting::type_name(name);
+                    for (_, v) in fields {
+                        self.expr(v, in_fold, fmt, non_fold_calls);
+                    }
+                }
+                ExprKind::List(items) => {
+                    for item in items {
+                        self.expr(item, in_fold, in_formatting, non_fold_calls);
+                    }
+                }
+                ExprKind::Literal(_) | ExprKind::Name(_) | ExprKind::Data(_, _) => (),
+            }
+        }
+
+        fn statements(&self, stmts: &[Statement], non_fold_calls: &mut BTreeMap<usize, usize>) {
+            for s in stmts {
+                match s {
+                    Statement::Emit { argument, .. }
+                    | Statement::Invoke { argument, .. }
+                    | Statement::Await { argument, .. } => {
+                        self.expr(argument, false, false, non_fold_calls);
+                    }
+                    Statement::Deliver {
+                        argument,
+                        arguments,
+                        ..
+                    } => {
+                        self.expr(argument, false, false, non_fold_calls);
+                        for a in arguments {
+                            self.expr(a, false, false, non_fold_calls);
+                        }
+                    }
+                    Statement::For { items, body, .. } => {
+                        self.expr(items, false, false, non_fold_calls);
+                        self.statements(body, non_fold_calls);
+                    }
+                    Statement::ResourceCommand { key: Some(key), .. } => {
+                        self.expr(key, false, false, non_fold_calls);
+                    }
+                    Statement::ResourceCommand { key: None, .. }
+                    | Statement::Refresh(_, _)
+                    | Statement::Cancel(_, _)
+                    | Statement::CancelAction(_, _) => (),
+                    Statement::Invalidate { predicate, .. } => {
+                        self.expr(predicate, false, false, non_fold_calls);
+                    }
+                    Statement::InvokeUpdate { value, .. }
+                    | Statement::Update { value, .. }
+                    | Statement::Set { value, .. } => {
+                        self.expr(value, false, false, non_fold_calls);
+                    }
+                    Statement::Match { value, arms, .. } => {
+                        self.expr(value, false, false, non_fold_calls);
+                        for arm in arms {
+                            self.statements(&arm.body, non_fold_calls);
+                        }
+                    }
+                    Statement::If {
+                        condition, yes, no, ..
+                    } => {
+                        self.expr(condition, false, false, non_fold_calls);
+                        self.statements(yes, non_fold_calls);
+                        self.statements(no, non_fold_calls);
+                    }
+                }
+            }
+        }
+
+        fn nodes(
+            &mut self,
+            nodes: &'a [Node],
+            comp_slots: &[Vec<CompSlot<'a>>],
+            state: &mut VisitState<'a>,
+            collect_owner_cid: Option<usize>,
+        ) -> Result<(), Diagnostic> {
+            for node in nodes {
+                self.node(node, comp_slots, state, collect_owner_cid)?;
+            }
+            Ok(())
+        }
+
+        fn node_refs(
+            &mut self,
+            nodes: &[&'a Node],
+            comp_slots: &[Vec<CompSlot<'a>>],
+            state: &mut VisitState<'a>,
+            collect_owner_cid: Option<usize>,
+        ) -> Result<(), Diagnostic> {
+            for node in nodes {
+                self.node(node, comp_slots, state, collect_owner_cid)?;
+            }
+            Ok(())
+        }
+
+        fn apply_slots(
+            &mut self,
+            slots: &[CompSlot<'a>],
+            fills: &Fills<'a>,
+            comp_slots: &[Vec<CompSlot<'a>>],
+            state: &mut VisitState<'a>,
+            collect_owner_cid: Option<usize>,
+        ) -> Result<Counts, Diagnostic> {
+            fn walk_outlets<'a>(
+                work: &mut PlannerWork,
+                slots: &[CompSlot<'a>],
+                fills: &Fills<'a>,
+                fill_outlet_counts: &mut BTreeMap<&'a str, usize>,
+                callee_slot_calls: &mut Counts,
+                state: &mut VisitState<'a>,
+            ) -> Result<(), Diagnostic> {
+                work.charge(slots.len())?;
+                for slot in slots {
+                    let mult = slot.multiplicity;
+                    work.merge(callee_slot_calls, &slot.binding_calls, mult)?;
+                    if fills.contains_key(slot.name) {
+                        let count = fill_outlet_counts.entry(slot.name).or_default();
+                        *count = count.saturating_add(mult).min(MAX_CALL_COUNT);
+                    } else {
+                        work.charge(slot.fallback_active_slots.len())?;
+                        state.active_fallbacks.insert((slot.owner_cid, slot.name));
+                        state
+                            .active_fallbacks
+                            .extend(slot.fallback_active_slots.iter().copied());
+                        work.merge(&mut state.fn_calls, &slot.fallback_fn_calls, mult)?;
+                        work.merge(&mut state.comp_uses, &slot.fallback_child_uses, mult)?;
+                        work.merge(callee_slot_calls, &slot.fallback_slot_calls, mult)?;
+                        walk_outlets(
+                            work,
+                            &slot.nested_slots,
+                            fills,
+                            fill_outlet_counts,
+                            callee_slot_calls,
+                            state,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+
+            let mut fill_outlet_counts = BTreeMap::new();
+            let mut callee_slot_calls = Counts::new();
+            walk_outlets(
+                &mut self.work,
+                slots,
+                fills,
+                &mut fill_outlet_counts,
+                &mut callee_slot_calls,
+                state,
+            )?;
+
+            // Summarize each selected fill body once and scale by total outlet multiplicity
+            // using saturating arithmetic so nested multi-outlet components stay linear.
+            for (slot_name, mult) in fill_outlet_counts {
+                if mult == 0 {
+                    continue;
+                }
+                let fill = &fills[slot_name];
+                let mut fill_state = VisitState::default();
+                self.node_refs(&fill.body, comp_slots, &mut fill_state, collect_owner_cid)?;
+                self.work
+                    .merge(&mut state.fn_calls, &fill_state.fn_calls, mult)?;
+                self.work
+                    .merge(&mut state.comp_uses, &fill_state.comp_uses, mult)?;
+                self.work
+                    .merge(&mut state.slot_calls, &fill_state.slot_calls, mult)?;
+                self.work.charge(fill_state.active_fallbacks.len())?;
+                state.active_fallbacks.extend(fill_state.active_fallbacks);
+                if collect_owner_cid.is_some() {
+                    for mut s in fill_state.slots {
+                        s.scale_multiplicity(mult, &mut self.work)?;
+                        state.slots.push(s);
+                    }
+                }
+            }
+            Ok(callee_slot_calls)
+        }
+
+        fn slot_binding(
+            &mut self,
+            expr: &Expr,
+            slot: Option<&'a str>,
+            param: &'a str,
+            fallback: &'a [Node],
+            bindings: &mut Counts,
+        ) -> Result<(), Diagnostic> {
+            self.work.charge(ast_expr_size(expr))?;
+            let mut calls = Counts::new();
+            self.expr(expr, false, false, &mut calls);
+            if !calls.is_empty() {
+                let id = self.slot_graph.insert(
+                    SlotCalls::Binding {
+                        slot,
+                        param,
+                        fallback,
+                        calls,
+                    },
+                    &mut self.work,
+                )?;
+                bindings.insert(id, 1);
+            }
+            Ok(())
+        }
+
+        fn node(
+            &mut self,
+            node: &'a Node,
+            comp_slots: &[Vec<CompSlot<'a>>],
+            state: &mut VisitState<'a>,
+            collect_owner_cid: Option<usize>,
+        ) -> Result<(), Diagnostic> {
+            self.work.charge(1)?;
+            self.node_visits = self.node_visits.saturating_add(1);
+            match node {
+                Node::Outlet {
+                    bindings, children, ..
+                } => {
+                    for (p, v) in bindings {
+                        self.slot_binding(v, None, &p.name, children, &mut state.slot_calls)?;
+                    }
+                    self.nodes(children, comp_slots, state, collect_owner_cid)?;
+                }
+                Node::If {
+                    condition, yes, no, ..
+                } => {
+                    self.expr(condition, false, false, &mut state.fn_calls);
+                    self.nodes(yes, comp_slots, state, collect_owner_cid)?;
+                    self.nodes(no, comp_slots, state, collect_owner_cid)?;
+                }
+                Node::Each {
+                    items,
+                    key,
+                    children,
+                    ..
+                } => {
+                    self.expr(items, false, false, &mut state.fn_calls);
+                    self.expr(key, false, false, &mut state.fn_calls);
+                    self.nodes(children, comp_slots, state, collect_owner_cid)?;
+                }
+                Node::Element {
+                    tag,
+                    attributes,
+                    children,
+                    ..
+                } => {
+                    self.work.charge(attributes.len())?;
+                    if tag == "slot"
+                        && let Some(owner_cid) = collect_owner_cid
+                    {
+                        let slot_name = attributes
+                            .iter()
+                            .find_map(|attr| match attr {
+                                Attribute::Static { name, value, .. } if name == "name" => {
+                                    Some(value.as_str())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or("children");
+                        let mut binding_calls = Counts::new();
+                        for attr in attributes {
+                            if let Attribute::Dynamic { name, value, .. } = attr {
+                                self.slot_binding(
+                                    value,
+                                    Some(slot_name),
+                                    name,
+                                    children,
+                                    &mut binding_calls,
+                                )?;
+                            }
+                        }
+                        let mut fb_state = VisitState::default();
+                        self.nodes(children, comp_slots, &mut fb_state, Some(owner_cid))?;
+                        state.slots.push(CompSlot {
+                            owner_cid,
+                            name: slot_name,
+                            multiplicity: 1,
+                            binding_calls,
+                            fallback_slot_calls: fb_state.slot_calls,
+                            fallback_fn_calls: fb_state.fn_calls,
+                            fallback_child_uses: fb_state.comp_uses,
+                            fallback_active_slots: fb_state.active_fallbacks,
+                            nested_slots: fb_state.slots,
+                        });
+                        return Ok(());
+                    }
+                    let comp_id = self.comp_index.get(tag.as_str()).copied();
+                    let mut prop_calls = Counts::new();
+                    if let Some(cid) = comp_id {
+                        let entry = state.comp_uses.entry(cid).or_insert(0);
+                        *entry = entry.saturating_add(1).min(MAX_CALL_COUNT);
+                        self.count_omitted_defaults(cid, attributes, &mut prop_calls)?;
+                    }
+                    for attr in attributes {
+                        match attr {
+                            Attribute::Dynamic { name, value, .. } => {
+                                if tag == "slot" {
+                                    self.slot_binding(
+                                        value,
+                                        None,
+                                        name,
+                                        children,
+                                        &mut state.slot_calls,
+                                    )?;
+                                } else if let Some(cid) = comp_id {
+                                    self.work.charge(ast_expr_size(value))?;
+                                    let mut calls = Counts::new();
+                                    self.expr(value, false, false, &mut calls);
+                                    if !calls.is_empty() {
+                                        let id = self.slot_graph.insert(
+                                            SlotCalls::Prop {
+                                                component: &self.program.components[cid],
+                                                prop: name,
+                                                calls,
+                                            },
+                                            &mut self.work,
+                                        )?;
+                                        prop_calls.insert(id, 1);
+                                    }
+                                } else {
+                                    self.expr(value, false, false, &mut state.fn_calls);
+                                }
+                            }
+                            Attribute::Event { arguments, .. } => {
+                                for a in arguments {
+                                    self.expr(a, false, false, &mut state.fn_calls);
+                                }
+                            }
+                            Attribute::Types { .. }
+                            | Attribute::Static { .. }
+                            | Attribute::Bind { .. } => (),
+                        }
+                    }
+                    if let Some(cid) = comp_id {
+                        self.work.charge(children.len())?;
+                        for child in children {
+                            if let Node::Element {
+                                tag,
+                                attributes,
+                                children,
+                                ..
+                            } = child
+                                && tag == "fill"
+                            {
+                                self.work
+                                    .charge(attributes.len().saturating_add(children.len()))?;
+                            }
+                        }
+                        let fills = super::slots::select_fills(children);
+                        let mut callee_calls = self.apply_slots(
+                            &comp_slots[cid],
+                            &fills,
+                            comp_slots,
+                            state,
+                            collect_owner_cid,
+                        )?;
+                        self.work.merge(&mut callee_calls, &prop_calls, 1)?;
+                        if !callee_calls.is_empty() || !self.slot_graph.components[cid].is_empty() {
+                            let id = self.slot_graph.insert(
+                                SlotCalls::Mount {
+                                    site: node,
+                                    component: &self.program.components[cid],
+                                    cid,
+                                    fills,
+                                    children: callee_calls,
+                                },
+                                &mut self.work,
+                            )?;
+                            state.slot_calls.insert(id, 1);
+                        }
+                    } else {
+                        self.nodes(children, comp_slots, state, collect_owner_cid)?;
+                    }
+                }
+                Node::Text { value } => {
+                    self.expr(value, false, false, &mut state.fn_calls);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let n_fns = program.functions.len();
+    let mut fn_all_callees = vec![BTreeSet::new(); n_fns];
+    for (i, f) in program.functions.iter().enumerate() {
+        collect_ast_callees(&f.body, &fn_index, &mut fn_all_callees[i]);
+    }
+
+    // Iterative post-order DFS to detect cycles and compute topological order + call_depth.
+    let mut state = vec![0_u8; n_fns]; // 0=unvisited, 1=visiting, 2=valid, 3=cyclic
+    let mut call_depth = vec![1_usize; n_fns];
+    let mut topo = Vec::with_capacity(n_fns);
+    for root in 0..n_fns {
+        if state[root] != 0 {
+            continue;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((u, done)) = stack.pop() {
+            if done {
+                let mut cyclic = false;
+                let mut max_callee = 0_usize;
+                for &v in &fn_all_callees[u] {
+                    if state[v] != 2 {
+                        cyclic = true;
+                        break;
+                    }
+                    max_callee = max_callee.max(call_depth[v]);
+                }
+                if cyclic {
+                    state[u] = 3;
+                } else {
+                    state[u] = 2;
+                    call_depth[u] = 1 + max_callee;
+                    topo.push(u);
+                }
+                continue;
+            }
+            if state[u] == 2 || state[u] == 3 {
+                continue;
+            }
+            if state[u] == 1 {
+                state[u] = 3;
+                continue;
+            }
+            state[u] = 1;
+            stack.push((u, true));
+            for &v in fn_all_callees[u].iter().rev() {
+                if state[v] == 1 {
+                    state[v] = 3;
+                } else if state[v] == 0 {
+                    stack.push((v, false));
+                }
+            }
+        }
+    }
+
+    // Compute which parameters survive in each function's body iteratively in
+    // topological call-graph order so both formatting-sensitivity analysis and
+    // the size estimator skip discarded arguments passed to inlined helpers
+    // (e.g. `first(x, "<long literal>")`).
+    fn collect_used_ast_names<'a>(
+        e: &'a Expr,
+        fn_index: &BTreeMap<&str, usize>,
+        param_used: &[Vec<bool>],
+        shadowed: &mut BTreeSet<&'a str>,
+        out: &mut BTreeSet<&'a str>,
+    ) {
+        match &e.kind {
+            ExprKind::Name(n) => {
+                if !shadowed.contains(n.as_str()) {
+                    out.insert(n.as_str());
+                }
+            }
+            ExprKind::Call(callee, args) => {
+                if let Some(&v) = fn_index.get(callee.as_str()) {
+                    for (idx, arg) in args.iter().enumerate() {
+                        if param_used[v].get(idx).copied().unwrap_or(true) {
+                            collect_used_ast_names(arg, fn_index, param_used, shadowed, out);
+                        }
+                    }
+                } else {
+                    for arg in args {
+                        collect_used_ast_names(arg, fn_index, param_used, shadowed, out);
+                    }
+                }
+            }
+            ExprKind::Transform {
+                items,
+                binding,
+                body,
+                ..
+            } => {
+                collect_used_ast_names(items, fn_index, param_used, shadowed, out);
+                let added = shadowed.insert(binding.as_str());
+                collect_used_ast_names(body, fn_index, param_used, shadowed, out);
+                if added {
+                    shadowed.remove(binding.as_str());
+                }
+            }
+            ExprKind::PairTransform {
+                items,
+                other,
+                first,
+                second,
+                body,
+                ..
+            } => {
+                collect_used_ast_names(items, fn_index, param_used, shadowed, out);
+                if let Some(other) = other {
+                    collect_used_ast_names(other, fn_index, param_used, shadowed, out);
+                }
+                let a1 = shadowed.insert(first.as_str());
+                let a2 = shadowed.insert(second.as_str());
+                collect_used_ast_names(body, fn_index, param_used, shadowed, out);
+                if a2 {
+                    shadowed.remove(second.as_str());
+                }
+                if a1 {
+                    shadowed.remove(first.as_str());
+                }
+            }
+            ExprKind::Fold {
+                items,
+                initial,
+                accumulator,
+                binding,
+                body,
+            } => {
+                collect_used_ast_names(items, fn_index, param_used, shadowed, out);
+                collect_used_ast_names(initial, fn_index, param_used, shadowed, out);
+                let a1 = shadowed.insert(accumulator.as_str());
+                let a2 = shadowed.insert(binding.as_str());
+                collect_used_ast_names(body, fn_index, param_used, shadowed, out);
+                if a2 {
+                    shadowed.remove(binding.as_str());
+                }
+                if a1 {
+                    shadowed.remove(accumulator.as_str());
+                }
+            }
+            ExprKind::Match { value, arms } => {
+                collect_used_ast_names(value, fn_index, param_used, shadowed, out);
+                for arm in arms {
+                    let added = arm.binding.as_deref().is_some_and(|b| shadowed.insert(b));
+                    collect_used_ast_names(&arm.body, fn_index, param_used, shadowed, out);
+                    if added && let Some(b) = arm.binding.as_deref() {
+                        shadowed.remove(b);
+                    }
+                }
+            }
+            ExprKind::If(a, b, c) => {
+                collect_used_ast_names(a, fn_index, param_used, shadowed, out);
+                collect_used_ast_names(b, fn_index, param_used, shadowed, out);
+                collect_used_ast_names(c, fn_index, param_used, shadowed, out);
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                collect_used_ast_names(a, fn_index, param_used, shadowed, out);
+                collect_used_ast_names(b, fn_index, param_used, shadowed, out);
+            }
+            ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+                collect_used_ast_names(a, fn_index, param_used, shadowed, out);
+            }
+            ExprKind::Variant { value, .. } => {
+                if let Some(value) = value {
+                    collect_used_ast_names(value, fn_index, param_used, shadowed, out);
+                }
+            }
+            ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
+                for (_, v) in fields {
+                    collect_used_ast_names(v, fn_index, param_used, shadowed, out);
+                }
+            }
+            ExprKind::List(items) => {
+                for item in items {
+                    collect_used_ast_names(item, fn_index, param_used, shadowed, out);
+                }
+            }
+            ExprKind::Literal(_) | ExprKind::Data(_, _) => (),
+        }
+    }
+    let mut param_used_ast: Vec<Vec<bool>> = program
+        .functions
+        .iter()
+        .map(|f| vec![true; f.parameters.len()])
+        .collect();
+    for &fid in &topo {
+        let f = &program.functions[fid];
+        let mut shadowed = BTreeSet::new();
+        let mut used = BTreeSet::new();
+        collect_used_ast_names(
+            &f.body,
+            &fn_index,
+            &param_used_ast,
+            &mut shadowed,
+            &mut used,
+        );
+        param_used_ast[fid] = f
+            .parameters
+            .iter()
+            .map(|p| used.contains(p.name.as_str()))
+            .collect();
+    }
+
+    // Compute per-parameter formatting sensitivity iteratively in topological call-graph
+    // order (callees before callers) so deep acyclic chains cannot overflow the stack.
+    let mut param_feeds_fmt: Vec<Vec<bool>> = program
+        .functions
+        .iter()
+        .map(|f| vec![false; f.parameters.len()])
+        .collect();
+    for &fid in &topo {
+        param_feeds_fmt[fid] = super::resolver::ast_param_feeds_formatting_step(
+            program,
+            &program.functions[fid],
+            &fn_index,
+            &param_feeds_fmt,
+            &param_used_ast,
+        );
+    }
+
+    let fn_info = super::resolver::ProgramFunctionInfo {
+        summaries: program
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                let params: Vec<super::resolver::ParamUsage> = (0..f.parameters.len())
+                    .map(|p_idx| super::resolver::ParamUsage {
+                        runtime_used: param_used_ast[i].get(p_idx).copied().unwrap_or(true),
+                        feeds_formatting: param_feeds_fmt[i].get(p_idx).copied().unwrap_or(false),
+                    })
+                    .collect();
+                (f.name.clone(), super::resolver::FunctionSummary { params })
+            })
+            .collect(),
+    };
+
+    let mut visit_ctx = VisitCtx {
+        work: PlannerWork::default(),
+        slot_graph: SlotCallGraph {
+            nodes: Vec::new(),
+            components: Vec::new(),
+        },
+        program,
+        fn_index: &fn_index,
+        param_feeds_fmt: &param_feeds_fmt,
+        param_used: &param_used_ast,
+        comp_index: &comp_index,
+        default_calls: Vec::new(),
+        skip_discarded: !include_all_roots,
+        node_visits: 0,
+    };
+
+    let mut fn_non_fold_calls = vec![BTreeMap::new(); n_fns];
+    for (i, f) in program.functions.iter().enumerate() {
+        visit_ctx.expr(&f.body, false, false, &mut fn_non_fold_calls[i]);
+    }
+
+    fn collect_comp_edges(
+        nodes: &[Node],
+        comp_index: &BTreeMap<&str, usize>,
+        out: &mut BTreeSet<usize>,
+    ) {
+        for node in nodes {
+            match node {
+                Node::Outlet { children, .. } | Node::Each { children, .. } => {
+                    collect_comp_edges(children, comp_index, out);
+                }
+                Node::If { yes, no, .. } => {
+                    collect_comp_edges(yes, comp_index, out);
+                    collect_comp_edges(no, comp_index, out);
+                }
+                Node::Element { tag, children, .. } => {
+                    if let Some(&cid) = comp_index.get(tag.as_str()) {
+                        out.insert(cid);
+                    }
+                    collect_comp_edges(children, comp_index, out);
+                }
+                Node::Text { .. } => (),
+            }
+        }
+    }
+
+    fn ast_expr_size(e: &Expr) -> usize {
+        1 + match &e.kind {
+            ExprKind::Literal(_) | ExprKind::Name(_) | ExprKind::Data(_, _) => 0,
+            ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => ast_expr_size(a),
+            ExprKind::Binary(_, a, b)
+            | ExprKind::Index(a, b)
+            | ExprKind::Transform {
+                items: a, body: b, ..
+            } => ast_expr_size(a) + ast_expr_size(b),
+            ExprKind::If(a, b, c)
+            | ExprKind::Fold {
+                items: a,
+                initial: b,
+                body: c,
+                ..
+            } => ast_expr_size(a) + ast_expr_size(b) + ast_expr_size(c),
+            ExprKind::PairTransform {
+                items, other, body, ..
+            } => {
+                ast_expr_size(items)
+                    + other.as_deref().map_or(0, ast_expr_size)
+                    + ast_expr_size(body)
+            }
+            ExprKind::Variant { value, .. } => value.as_deref().map_or(0, ast_expr_size),
+            ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
+                fields.iter().map(|(_, v)| ast_expr_size(v)).sum()
+            }
+            ExprKind::List(items) | ExprKind::Call(_, items) => {
+                items.iter().map(ast_expr_size).sum()
+            }
+            ExprKind::Match { value, arms } => {
+                ast_expr_size(value) + arms.iter().map(|a| ast_expr_size(&a.body)).sum::<usize>()
+            }
+        }
+    }
+
+    struct EstCtx<'a> {
+        fn_index: &'a BTreeMap<&'a str, usize>,
+        param_used: &'a [Vec<bool>],
+        shared_ids: &'a BTreeSet<usize>,
+        effective_inline_bytes: &'a [usize],
+        effective_shared_bytes: &'a [usize],
+        params: &'a BTreeSet<&'a str>,
+    }
+
+    impl<'a> EstCtx<'a> {
+        fn est(
+            &self,
+            e: &'a Expr,
+            seen_params: &mut BTreeSet<&'a str>,
+            visits: &mut usize,
+        ) -> (usize, usize) {
+            *visits = visits.saturating_add(1);
+            let add_pair = |(a1, a2): (usize, usize), (b1, b2): (usize, usize)| {
+                (a1.saturating_add(b1), a2.saturating_add(b2))
+            };
+            let add_both =
+                |(a1, a2): (usize, usize), k: usize| (a1.saturating_add(k), a2.saturating_add(k));
+            let (inline_raw, shared_raw) = match &e.kind {
+                ExprKind::Literal(crate::ast::Value::Text(s)) => {
+                    let k = s.len().saturating_add(2);
+                    (k, k)
+                }
+                ExprKind::Literal(_) => (4, 4),
+                ExprKind::Name(n) => {
+                    let shared = n.len().saturating_add(10);
+                    let inline = if self.params.contains(n.as_str()) {
+                        // The first use of a formal parameter substitutes the actual argument
+                        // expression, which is also emitted once at a shared $call site (0 extra
+                        // bytes). Subsequent uses reference a Let local (~12 bytes).
+                        if seen_params.insert(n.as_str()) {
+                            0
+                        } else {
+                            12
+                        }
+                    } else {
+                        shared
+                    };
+                    (inline, shared)
+                }
+                ExprKind::Data(s, f) => {
+                    let k = s.len().saturating_add(f.len()).saturating_add(22);
+                    (k, k)
+                }
+                ExprKind::Field(a, f) => {
+                    add_both(self.est(a, seen_params, visits), f.len().saturating_add(4))
+                }
+                ExprKind::Unary(_, a) => add_both(self.est(a, seen_params, visits), 4),
+                ExprKind::Length(a) => add_both(self.est(a, seen_params, visits), 8),
+                ExprKind::Binary(crate::ast::BinaryOp::Add, a, b) => add_both(
+                    add_pair(
+                        self.est(a, seen_params, visits),
+                        self.est(b, seen_params, visits),
+                    ),
+                    8,
+                ),
+                ExprKind::Binary(_, a, b) => add_both(
+                    add_pair(
+                        self.est(a, seen_params, visits),
+                        self.est(b, seen_params, visits),
+                    ),
+                    6,
+                ),
+                ExprKind::Index(a, b) => add_both(
+                    add_pair(
+                        self.est(a, seen_params, visits),
+                        self.est(b, seen_params, visits),
+                    ),
+                    4,
+                ),
+                ExprKind::If(c, y, n) => add_both(
+                    add_pair(
+                        add_pair(
+                            self.est(c, seen_params, visits),
+                            self.est(y, seen_params, visits),
+                        ),
+                        self.est(n, seen_params, visits),
+                    ),
+                    6,
+                ),
+                ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
+                    fields.iter().fold((12_usize, 12_usize), |acc, (k, v)| {
+                        add_pair(
+                            add_both(acc, k.len().saturating_add(4)),
+                            self.est(v, seen_params, visits),
+                        )
+                    })
+                }
+                ExprKind::List(items) => items.iter().fold((10_usize, 10_usize), |acc, v| {
+                    add_pair(add_both(acc, 1), self.est(v, seen_params, visits))
+                }),
+                ExprKind::Variant { variant, value, .. } => add_both(
+                    value
+                        .as_deref()
+                        .map_or((0, 0), |v| self.est(v, seen_params, visits)),
+                    variant.len().saturating_add(26),
+                ),
+                ExprKind::Match { value, arms } => {
+                    let base = add_both(self.est(value, seen_params, visits), 32);
+                    arms.iter().fold(base, |acc, arm| {
+                        add_pair(add_both(acc, 24), self.est(&arm.body, seen_params, visits))
+                    })
+                }
+                ExprKind::Transform { items, body, .. } => add_both(
+                    add_pair(
+                        self.est(items, seen_params, visits),
+                        self.est(body, seen_params, visits),
+                    ),
+                    80,
+                ),
+                ExprKind::PairTransform {
+                    items, other, body, ..
+                } => add_both(
+                    add_pair(
+                        add_pair(
+                            self.est(items, seen_params, visits),
+                            other
+                                .as_deref()
+                                .map_or((0, 0), |o| self.est(o, seen_params, visits)),
+                        ),
+                        self.est(body, seen_params, visits),
+                    ),
+                    160,
+                ),
+                ExprKind::Fold {
+                    items,
+                    initial,
+                    body,
+                    ..
+                } => add_both(
+                    add_pair(
+                        add_pair(
+                            self.est(items, seen_params, visits),
+                            self.est(initial, seen_params, visits),
+                        ),
+                        self.est(body, seen_params, visits),
+                    ),
+                    280,
+                ),
+                ExprKind::Call(callee, args) => {
+                    if let Some(&v) = self.fn_index.get(callee.as_str()) {
+                        let shared = self.shared_ids.contains(&v);
+                        let args_bytes =
+                            args.iter()
+                                .enumerate()
+                                .fold((0_usize, 0_usize), |acc, (i, a)| {
+                                    if self.param_used[v].get(i).copied().unwrap_or(true) {
+                                        let sep = usize::from(shared);
+                                        add_pair(
+                                            add_both(acc, sep),
+                                            self.est(a, seen_params, visits),
+                                        )
+                                    } else {
+                                        acc
+                                    }
+                                });
+                        if shared {
+                            add_both(args_bytes, 14_usize.saturating_add(callee.len()))
+                        } else {
+                            (
+                                self.effective_inline_bytes[v].saturating_add(args_bytes.0),
+                                self.effective_shared_bytes[v].saturating_add(args_bytes.1),
+                            )
+                        }
+                    } else {
+                        let args_bytes = args.iter().fold((0_usize, 0_usize), |acc, a| {
+                            add_pair(add_both(acc, 1), self.est(a, seen_params, visits))
+                        });
+                        add_both(args_bytes, 20_usize.saturating_add(callee.len()))
+                    }
+                }
+            };
+            (inline_raw.min(MAX_EST_BYTES), shared_raw.min(MAX_EST_BYTES))
+        }
+    }
+
+    let fn_eligible_callees: Vec<BTreeSet<usize>> = fn_non_fold_calls
+        .iter()
+        .map(|calls| calls.keys().copied().collect())
+        .collect();
+
+    let eligible_base: Vec<bool> = (0..n_fns)
+        .map(|i| {
+            let f = &program.functions[i];
+            let mut visited_fmt = BTreeSet::from([f.name.clone()]);
+            state[i] == 2
+                && call_depth[i] <= crate::limits::function_depth()
+                && f.type_parameters.is_empty()
+                && !super::resolver::type_contains_ref_or_anchor(program, &f.result)
+                && !super::resolver::type_contains_formatting_option(program, &f.result)
+                && f.parameters.iter().all(|p| {
+                    !super::resolver::type_contains_ref_or_anchor(program, &p.ty)
+                        && !super::resolver::type_contains_formatting_option(program, &p.ty)
+                        && super::resolver::count_parameter_uses(&f.body, &p.name) >= 1
+                })
+                && !ast_calls_anchor_builtin(&f.body)
+                && !super::resolver::ast_calls_formatting(program, &f.body, &mut visited_fmt)
+        })
+        .collect();
+
+    if include_all_roots {
+        // Compile-only sharing for checking all declared functions (including unused
+        // diamond call graphs) without polluting emitted component or actor IR.
+        let mut fn_counts = vec![0_usize; n_fns];
+        for &fid in topo.iter().rev() {
+            let mult = fn_counts[fid].max(1);
+            for (&callee, &count) in &fn_non_fold_calls[fid] {
+                fn_counts[callee] = fn_counts[callee]
+                    .saturating_add(mult.saturating_mul(count))
+                    .min(MAX_CALL_COUNT);
+            }
+        }
+        let order = topo
+            .into_iter()
+            .filter_map(|i| {
+                let f = &program.functions[i];
+                let nontrivial = !fn_all_callees[i].is_empty() || ast_expr_size(&f.body) >= 4;
+                (eligible_base[i] && nontrivial && fn_counts[i] >= 2).then_some((i, call_depth[i]))
+            })
+            .collect();
+        let planner_node_visits = visit_ctx.node_visits;
+        drop(visit_ctx);
+        return Ok(LiveSharedPlan {
+            component_work: Vec::new(),
+            actor_work: Vec::new(),
+            order,
+            per_actor: vec![BTreeSet::new(); program.actors.len()],
+            live_components: BTreeSet::new(),
+            active_components: BTreeSet::new(),
+            active_slot_fallbacks: BTreeSet::new(),
+            fn_eligible_callees,
+            fn_info,
+            estimator_visits: 0,
+            planner_node_visits,
+            prop_fmt_visits: 0,
+        });
+    }
+
+    let n_comps = program.components.len();
+    visit_ctx
+        .slot_graph
+        .components
+        .resize_with(n_comps, Counts::new);
+    visit_ctx.default_calls.resize_with(n_comps, Vec::new);
+    let mut component_work = vec![0; n_comps];
+    let mut comp_edges = vec![BTreeSet::new(); n_comps];
+    for (i, c) in program.components.iter().enumerate() {
+        collect_comp_edges(&c.view, &comp_index, &mut comp_edges[i]);
+    }
+
+    let mut comp_state = vec![0_u8; n_comps];
+    let mut comp_topo = Vec::with_capacity(n_comps);
+    for root in 0..n_comps {
+        if comp_state[root] != 0 {
+            continue;
+        }
+        let mut stack = vec![(root, false)];
+        while let Some((u, done)) = stack.pop() {
+            if done {
+                if comp_edges[u].iter().all(|&v| comp_state[v] == 2) {
+                    comp_state[u] = 2;
+                    comp_topo.push(u);
+                } else {
+                    comp_state[u] = 3;
+                }
+                continue;
+            }
+            if comp_state[u] >= 2 {
+                continue;
+            }
+            if comp_state[u] == 1 {
+                comp_state[u] = 3;
+                continue;
+            }
+            comp_state[u] = 1;
+            stack.push((u, true));
+            for &v in comp_edges[u].iter().rev() {
+                if comp_state[v] == 1 {
+                    comp_state[v] = 3;
+                } else if comp_state[v] == 0 {
+                    stack.push((v, false));
+                }
+            }
+        }
+    }
+
+    let mut comp_fn_calls = vec![BTreeMap::new(); n_comps];
+    let mut comp_child_uses = vec![BTreeMap::new(); n_comps];
+    let mut comp_active_fallbacks = vec![BTreeSet::new(); n_comps];
+    let mut comp_slots: Vec<Vec<CompSlot<'_>>> = (0..n_comps).map(|_| Vec::new()).collect();
+    for &i in &comp_topo {
+        let c = &program.components[i];
+        visit_ctx.work.start(c.span);
+        visit_ctx.work.charge(c.defaults.len())?;
+        let mut defaults = Vec::new();
+        for (prop, expr) in &c.defaults {
+            visit_ctx.work.charge(ast_expr_size(expr))?;
+            let mut calls = BTreeMap::new();
+            visit_ctx.expr(expr, false, false, &mut calls);
+            if !calls.is_empty() {
+                let id = visit_ctx.slot_graph.insert(
+                    SlotCalls::Prop {
+                        component: c,
+                        prop,
+                        calls,
+                    },
+                    &mut visit_ctx.work,
+                )?;
+                defaults.push((prop.as_str(), id));
+            }
+        }
+        visit_ctx.default_calls[i] = defaults;
+        let mut comp_state = VisitState::default();
+        for action in &c.actions {
+            visit_ctx.statements(&action.body, &mut comp_state.fn_calls);
+        }
+        visit_ctx.nodes(&c.view, &comp_slots, &mut comp_state, Some(i))?;
+        component_work[i] = visit_ctx.work.owner;
+        comp_fn_calls[i] = comp_state.fn_calls;
+        comp_child_uses[i] = comp_state.comp_uses;
+        comp_active_fallbacks[i] = comp_state.active_fallbacks;
+        comp_slots[i] = comp_state.slots;
+        visit_ctx.slot_graph.components[i] = comp_state.slot_calls;
+    }
+
+    let mut per_actor = Vec::with_capacity(program.actors.len());
+    let mut live_union = BTreeSet::new();
+    let mut active_components = BTreeSet::new();
+    let mut active_slot_fallbacks = BTreeSet::new();
+    // Compute serialized component reachability from actors independently of
+    // bundle-savings call counts so a mounted component's serialized fallback
+    // children are never pruned out from under it.
+    let mut live_components = BTreeSet::new();
+    {
+        let mut queue = Vec::new();
+        for actor in &program.actors {
+            let mut roots = BTreeSet::new();
+            collect_comp_edges(&actor.view, &comp_index, &mut roots);
+            for cid in roots {
+                if live_components.insert(cid) {
+                    queue.push(cid);
+                }
+            }
+        }
+        while let Some(cid) = queue.pop() {
+            for &child in &comp_edges[cid] {
+                if live_components.insert(child) {
+                    queue.push(child);
+                }
+            }
+        }
+    }
+    let mut estimator_visits = 0_usize;
+
+    let fn_overhead = |fid: usize| -> (usize, usize) {
+        let f = &program.functions[fid];
+        let mut kept_count = 0_usize;
+        let mut kept_param_bytes = 0_usize;
+        for (i, p) in f.parameters.iter().enumerate() {
+            if param_used_ast[fid].get(i).copied().unwrap_or(true) {
+                kept_count += 1;
+                kept_param_bytes = kept_param_bytes.saturating_add(p.name.len() + 9);
+            }
+        }
+        let entry_overhead = 42_usize
+            .saturating_add(f.name.len())
+            .saturating_add(kept_param_bytes);
+        let call_site_overhead = 14_usize
+            .saturating_add(f.name.len())
+            .saturating_add(kept_count);
+        (entry_overhead, call_site_overhead)
+    };
+
+    let mut prop_fmt_visits = 0_usize;
+    let mut actor_work = Vec::with_capacity(program.actors.len());
+    let template_query_count = visit_ctx.slot_graph.nodes.len();
+    for actor in &program.actors {
+        visit_ctx.work.start(actor.span);
+        let mut actor_state = VisitState::default();
+        for use_ in &actor.behavior_uses {
+            for arg in &use_.arguments {
+                visit_ctx.expr(arg, false, false, &mut actor_state.fn_calls);
+            }
+        }
+        for d in &actor.derived {
+            visit_ctx.expr(&d.value, false, false, &mut actor_state.fn_calls);
+        }
+        for r in &actor.resources {
+            visit_ctx.expr(&r.argument, false, false, &mut actor_state.fn_calls);
+            for opt in [&r.when, &r.watch].into_iter().flatten() {
+                visit_ctx.expr(opt, false, false, &mut actor_state.fn_calls);
+            }
+        }
+        for i in &actor.interactions {
+            if let Some((_, _, accept)) = &i.accept {
+                visit_ctx.expr(accept, false, false, &mut actor_state.fn_calls);
+            }
+        }
+        for a in &actor.actions {
+            visit_ctx.statements(&a.body, &mut actor_state.fn_calls);
+        }
+        visit_ctx.nodes(&actor.view, &comp_slots, &mut actor_state, None)?;
+        if !actor_state.slot_calls.is_empty() {
+            let mut fmt = super::resolver::PropFmtCtx::with_work_limit(
+                program,
+                Some(&fn_info),
+                visit_ctx.work.remaining(),
+            );
+            let conditional_calls = visit_ctx
+                .slot_graph
+                .resolve(
+                    &actor_state.slot_calls,
+                    &mut fmt,
+                    &mut visit_ctx.node_visits,
+                )
+                .map_err(|error| error.with_fallback_span(actor.span))?;
+            prop_fmt_visits = prop_fmt_visits.saturating_add(fmt.visits);
+            visit_ctx.work.charge(fmt.work())?;
+            visit_ctx
+                .work
+                .merge(&mut actor_state.fn_calls, &conditional_calls, 1)?;
+        }
+        visit_ctx.slot_graph.nodes.truncate(template_query_count);
+        visit_ctx.work.charge(actor_state.active_fallbacks.len())?;
+        active_slot_fallbacks.extend(actor_state.active_fallbacks);
+
+        if actor_state.fn_calls.is_empty() && actor_state.comp_uses.is_empty() {
+            actor_work.push(visit_ctx.work.owner);
+            per_actor.push(BTreeSet::new());
+            continue;
+        }
+
+        let mut comp_counts = vec![0_usize; n_comps];
+        for (cid, count) in actor_state.comp_uses {
+            comp_counts[cid] = comp_counts[cid].saturating_add(count).min(MAX_CALL_COUNT);
+        }
+        let mut direct_fn_counts = vec![0_usize; n_fns];
+        for (fid, count) in actor_state.fn_calls {
+            direct_fn_counts[fid] = direct_fn_counts[fid]
+                .saturating_add(count)
+                .min(MAX_CALL_COUNT);
+        }
+
+        for &cid in comp_topo.iter().rev() {
+            let mult = comp_counts[cid];
+            if mult == 0 {
+                continue;
+            }
+            visit_ctx.work.charge(
+                comp_active_fallbacks[cid]
+                    .len()
+                    .saturating_add(comp_child_uses[cid].len())
+                    .saturating_add(comp_fn_calls[cid].len()),
+            )?;
+            active_components.insert(cid);
+            active_slot_fallbacks.extend(comp_active_fallbacks[cid].iter().copied());
+            for (&child_c, &count) in &comp_child_uses[cid] {
+                comp_counts[child_c] = comp_counts[child_c]
+                    .saturating_add(mult.saturating_mul(count))
+                    .min(MAX_CALL_COUNT);
+            }
+            for (&fid, &count) in &comp_fn_calls[cid] {
+                direct_fn_counts[fid] = direct_fn_counts[fid]
+                    .saturating_add(mult.saturating_mul(count))
+                    .min(MAX_CALL_COUNT);
+            }
+        }
+        actor_work.push(visit_ctx.work.owner);
+
+        let mut reachable = vec![false; n_fns];
+        let mut expanded_counts = direct_fn_counts.clone();
+        for &fid in topo.iter().rev() {
+            if direct_fn_counts[fid] > 0 {
+                reachable[fid] = true;
+            }
+            if reachable[fid] {
+                for &callee in &fn_all_callees[fid] {
+                    reachable[callee] = true;
+                }
+            }
+            let mult = expanded_counts[fid];
+            if mult == 0 {
+                continue;
+            }
+            for (&callee, &count) in &fn_non_fold_calls[fid] {
+                expanded_counts[callee] = expanded_counts[callee]
+                    .saturating_add(mult.saturating_mul(count))
+                    .min(MAX_CALL_COUNT);
+            }
+        }
+
+        if !reachable.iter().any(|&r| r) {
+            per_actor.push(BTreeSet::new());
+            continue;
+        }
+
+        let mut actor_shared_ids = BTreeSet::new();
+        let mut effective_inline_bytes = vec![0_usize; n_fns];
+        let mut effective_shared_bytes = vec![0_usize; n_fns];
+        for &fid in &topo {
+            if !reachable[fid] {
+                continue;
+            }
+            let f = &program.functions[fid];
+            let params: BTreeSet<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+            let mut seen_params = BTreeSet::new();
+            let (inline_bytes, shared_bytes) = EstCtx {
+                fn_index: &fn_index,
+                param_used: &param_used_ast,
+                shared_ids: &actor_shared_ids,
+                effective_inline_bytes: &effective_inline_bytes,
+                effective_shared_bytes: &effective_shared_bytes,
+                params: &params,
+            }
+            .est(&f.body, &mut seen_params, &mut estimator_visits);
+            effective_inline_bytes[fid] = inline_bytes;
+            effective_shared_bytes[fid] = shared_bytes;
+            let calls = expanded_counts[fid];
+            if !eligible_base[fid] || calls < 2 {
+                continue;
+            }
+            let (entry_overhead, call_site_overhead) = fn_overhead(fid);
+            let inline_cost = calls.saturating_mul(inline_bytes);
+            let shared_cost = entry_overhead
+                .saturating_add(shared_bytes)
+                .saturating_add(calls.saturating_mul(call_site_overhead));
+            if inline_cost > shared_cost {
+                actor_shared_ids.insert(fid);
+            }
+        }
+
+        // Reassess candidate shared functions using the call sites that actually survive
+        // once callers are shared (a shared caller emits its body once rather than per call).
+        let mut surviving_calls = vec![0_usize; n_fns];
+        while !actor_shared_ids.is_empty() {
+            surviving_calls.clone_from(&direct_fn_counts);
+            for &fid in topo.iter().rev() {
+                let mult = if actor_shared_ids.contains(&fid) {
+                    1
+                } else {
+                    surviving_calls[fid]
+                };
+                if mult == 0 {
+                    continue;
+                }
+                for (&callee, &count) in &fn_non_fold_calls[fid] {
+                    surviving_calls[callee] = surviving_calls[callee]
+                        .saturating_add(mult.saturating_mul(count))
+                        .min(MAX_CALL_COUNT);
+                }
+            }
+            let mut changed = false;
+            for &fid in &topo {
+                if !reachable[fid] {
+                    continue;
+                }
+                let f = &program.functions[fid];
+                let params: BTreeSet<&str> = f.parameters.iter().map(|p| p.name.as_str()).collect();
+                let mut seen_params = BTreeSet::new();
+                let (inline_bytes, shared_bytes) = EstCtx {
+                    fn_index: &fn_index,
+                    param_used: &param_used_ast,
+                    shared_ids: &actor_shared_ids,
+                    effective_inline_bytes: &effective_inline_bytes,
+                    effective_shared_bytes: &effective_shared_bytes,
+                    params: &params,
+                }
+                .est(&f.body, &mut seen_params, &mut estimator_visits);
+                effective_inline_bytes[fid] = inline_bytes;
+                effective_shared_bytes[fid] = shared_bytes;
+                if !actor_shared_ids.contains(&fid) {
+                    continue;
+                }
+                let calls = surviving_calls[fid];
+                let (entry_overhead, call_site_overhead) = fn_overhead(fid);
+                let inline_cost = calls.saturating_mul(inline_bytes);
+                let shared_cost = entry_overhead
+                    .saturating_add(shared_bytes)
+                    .saturating_add(calls.saturating_mul(call_site_overhead));
+                if calls < 2 || inline_cost <= shared_cost {
+                    actor_shared_ids.remove(&fid);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut actor_total_savings = 0_usize;
+        for &fid in &actor_shared_ids {
+            let calls = surviving_calls[fid];
+            let inline_bytes = effective_inline_bytes[fid];
+            let shared_bytes = effective_shared_bytes[fid];
+            let (entry_overhead, call_site_overhead) = fn_overhead(fid);
+            let inline_cost = calls.saturating_mul(inline_bytes);
+            let shared_cost = entry_overhead
+                .saturating_add(shared_bytes)
+                .saturating_add(calls.saturating_mul(call_site_overhead));
+            actor_total_savings =
+                actor_total_savings.saturating_add(inline_cost.saturating_sub(shared_cost));
+        }
+
+        if actor_total_savings > ACTOR_WRAPPER_BYTES {
+            let names: BTreeSet<String> = actor_shared_ids
+                .iter()
+                .map(|&fid| program.functions[fid].name.clone())
+                .collect();
+            live_union.extend(actor_shared_ids);
+            per_actor.push(names);
+        } else {
+            per_actor.push(BTreeSet::new());
+        }
+    }
+
+    let planner_node_visits = visit_ctx.node_visits;
+    drop(visit_ctx);
+    let order = topo
+        .into_iter()
+        .filter(|i| live_union.contains(i))
+        .map(|i| (i, call_depth[i]))
+        .collect();
+    Ok(LiveSharedPlan {
+        component_work,
+        actor_work,
+        order,
+        per_actor,
+        live_components,
+        active_components,
+        active_slot_fallbacks: active_slot_fallbacks
+            .into_iter()
+            .map(|(id, name)| (id, name.to_owned()))
+            .collect(),
+        fn_eligible_callees,
+        fn_info,
+        estimator_visits,
+        planner_node_visits,
+        prop_fmt_visits,
+    })
+}
+
+pub(super) type PrecheckedEntry = (
+    Result<(), Diagnostic>,
+    super::resolver::WorkBudget,
+    Vec<Diagnostic>,
+    bool,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn precheck_shared_function(
+    program: &Program,
+    idx: usize,
+    call_depth: usize,
+    ir_name: Option<String>,
+    policy: &super::authority::Authority<'_>,
+    target: &'static super::target::Target,
+    existing: &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    compile_fallback: Option<&BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>>,
+    fn_info: Option<&super::resolver::ProgramFunctionInfo>,
+) -> Option<(super::resolver::SharedFunction, PrecheckedEntry)> {
+    let f = &program.functions[idx];
+    let base = crate::ir::Resolver::in_environment(
+        program,
+        super::environment::Environment::function(f),
+        policy,
+        target,
+    )
+    .ok()?;
+    let mut resolver = base.with_shared_functions(existing);
+    if let Some(fallback) = compile_fallback {
+        resolver = resolver.with_compile_shared_functions(fallback);
+    }
+    if let Some(info) = fn_info {
+        resolver = resolver.with_function_info(info);
+    }
+    for parameter in &f.parameters {
+        resolver.locals.insert(
+            parameter.name.clone(),
+            crate::actions::local(
+                &parameter.name,
+                parameter.ty.clone(),
+                format!("parameter:{}", parameter.name),
+                parameter.span,
+            ),
+        );
+    }
+    resolver.function_stack.push(f.name.clone());
+    let mut body = resolver.expression_expected(&f.body, &f.result).ok()?;
+    if !crate::types::assignable(&body.ty, &f.result) {
+        return None;
+    }
+    let mut param_used = Vec::with_capacity(f.parameters.len());
+    let mut param_control = Vec::with_capacity(f.parameters.len());
+    let mut ir_parameters = Vec::with_capacity(f.parameters.len());
+    let mut param_eval_depth = Vec::with_capacity(f.parameters.len());
+    for p in &f.parameters {
+        if let Some(dep) = body.dependencies.remove(&format!("parameter:{}", p.name)) {
+            param_used.push(true);
+            param_control.push(dep.control);
+            ir_parameters.push(p.clone());
+            param_eval_depth.push(super::resolver::compute_param_eval_depth(
+                &body, &p.name, existing,
+            ));
+        } else {
+            param_used.push(false);
+            param_control.push(false);
+        }
+    }
+    let base_eval_depth = body.evaluation_depth;
+    body.ty = f.result.clone();
+    let emitted_name = ir_name.unwrap_or_else(|| f.name.clone());
+    let shared = super::resolver::SharedFunction {
+        emitted_name: emitted_name.clone(),
+        ir: std::sync::Arc::new(crate::ir::Function {
+            span: f.span,
+            name: emitted_name,
+            parameters: ir_parameters,
+            result: f.result.clone(),
+            body,
+        }),
+        param_used,
+        param_control,
+        base_eval_depth,
+        param_eval_depth,
+        call_depth,
+        collection_feature: resolver.collection_feature,
+        has_default_match: resolver.has_default_match,
+    };
+    let mut fn_budget = super::resolver::WorkBudget::default();
+    let budget_res = fn_budget.retain(&resolver);
+    let fn_warnings = resolver.warnings;
+    let fn_default_match = resolver.has_default_match;
+    Some((
+        shared,
+        (budget_res, fn_budget, fn_warnings, fn_default_match),
+    ))
+}
+
+fn component_references_dropped_scope(
+    nodes: &[crate::ir::Node],
+    dropped: &BTreeSet<usize>,
+) -> bool {
+    use crate::ir::Node as N;
+    nodes.iter().any(|n| match n {
+        N::Scope {
+            definition,
+            children,
+            ..
+        } => {
+            dropped.contains(&definition.0) || component_references_dropped_scope(children, dropped)
+        }
+        N::Element { children, .. } | N::Each { children, .. } | N::Fragment { children, .. } => {
+            component_references_dropped_scope(children, dropped)
+        }
+        N::If { yes, no, .. } => {
+            component_references_dropped_scope(yes, dropped)
+                || component_references_dropped_scope(no, dropped)
+        }
+        N::Slot { fallback, .. } => component_references_dropped_scope(fallback, dropped),
+        N::Text { .. } | N::Host { .. } => false,
+    })
+}
+
+fn component_has_non_live_user_call(
+    component: &crate::ir::Component,
+    live_shared_functions: &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+) -> bool {
+    let mut used = BTreeSet::new();
+    for a in &component.actions {
+        ir_stmt_user_calls(&a.body, &mut used);
+    }
+    ir_node_user_calls(&component.view, &mut used);
+    used.iter()
+        .any(|name| !live_shared_functions.contains_key(*name))
+}
+
+fn ir_expr_user_calls<'a>(e: &'a crate::ir::Expr, out: &mut BTreeSet<&'a str>) {
+    use crate::ir::ExprKind as K;
+    match &e.kind {
+        K::UserCall { name, arguments } => {
+            out.insert(name.as_str());
+            for a in arguments {
+                ir_expr_user_calls(a, out);
+            }
+        }
+        K::Let { bindings, body } => {
+            for (_, v) in bindings {
+                ir_expr_user_calls(v, out);
+            }
+            ir_expr_user_calls(body, out);
+        }
+        K::PairTransform {
+            items, other, body, ..
+        } => {
+            ir_expr_user_calls(items, out);
+            if let Some(other) = other {
+                ir_expr_user_calls(other, out);
+            }
+            ir_expr_user_calls(body, out);
+        }
+        K::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            ir_expr_user_calls(items, out);
+            ir_expr_user_calls(initial, out);
+            ir_expr_user_calls(body, out);
+        }
+        K::Reference { owner, key, .. } => {
+            for sub in [owner.as_deref(), key.as_deref()].into_iter().flatten() {
+                ir_expr_user_calls(sub, out);
+            }
+        }
+        K::Transform { items, body, .. } | K::Binary(_, items, body) => {
+            ir_expr_user_calls(items, out);
+            ir_expr_user_calls(body, out);
+        }
+        K::Match { value, arms } => {
+            ir_expr_user_calls(value, out);
+            for arm in arms {
+                ir_expr_user_calls(&arm.body, out);
+            }
+        }
+        K::Unary(_, a) | K::Length(a) | K::Field(a, _) => ir_expr_user_calls(a, out),
+        K::If(a, b, c) => {
+            ir_expr_user_calls(a, out);
+            ir_expr_user_calls(b, out);
+            ir_expr_user_calls(c, out);
+        }
+        K::Record(fields) => {
+            for (_, v) in fields {
+                ir_expr_user_calls(v, out);
+            }
+        }
+        K::List(items) | K::Call(_, items) => {
+            for v in items {
+                ir_expr_user_calls(v, out);
+            }
+        }
+        K::Literal(_) | K::Source(_) | K::Derived { .. } => (),
+    }
+}
+
+fn ir_stmt_user_calls<'a>(stmts: &'a [crate::ir::Statement], out: &mut BTreeSet<&'a str>) {
+    use crate::ir::Statement as S;
+    for s in stmts {
+        match s {
+            S::Emit {
+                argument,
+                arguments,
+                ..
+            } => {
+                ir_expr_user_calls(argument, out);
+                for a in arguments {
+                    ir_expr_user_calls(a, out);
+                }
+            }
+            S::For { items, body, .. } => {
+                ir_expr_user_calls(items, out);
+                ir_stmt_user_calls(body, out);
+            }
+            S::ResourceCommand { key: Some(key), .. } => ir_expr_user_calls(key, out),
+            S::ResourceCommand { key: None, .. }
+            | S::Refresh(_, _)
+            | S::Cancel(_, _)
+            | S::CancelAction(_, _) => (),
+            S::Invalidate { predicate, .. } => ir_expr_user_calls(predicate, out),
+            S::InvokeUpdate { current, value, .. } | S::Update { current, value, .. } => {
+                ir_expr_user_calls(current, out);
+                ir_expr_user_calls(value, out);
+            }
+            S::Set { value, .. }
+            | S::Invoke {
+                argument: value, ..
+            }
+            | S::Await {
+                argument: value, ..
+            } => ir_expr_user_calls(value, out),
+            S::Match { value, arms, .. } => {
+                ir_expr_user_calls(value, out);
+                for arm in arms {
+                    ir_stmt_user_calls(&arm.body, out);
+                }
+            }
+            S::If {
+                condition, yes, no, ..
+            } => {
+                ir_expr_user_calls(condition, out);
+                ir_stmt_user_calls(yes, out);
+                ir_stmt_user_calls(no, out);
+            }
+        }
+    }
+}
+
+fn ir_node_user_calls<'a>(nodes: &'a [crate::ir::Node], out: &mut BTreeSet<&'a str>) {
+    use crate::ir::Node as N;
+    for n in nodes {
+        match n {
+            N::Fragment { children, .. } => ir_node_user_calls(children, out),
+            N::Host {
+                argument,
+                event,
+                reference,
+                ..
+            } => {
+                ir_expr_user_calls(argument, out);
+                if let Some(a) = &event.activation {
+                    ir_expr_user_calls(&a.argument, out);
+                }
+                if let Some(p) = &event.policy {
+                    for e in p.iter() {
+                        ir_expr_user_calls(e, out);
+                    }
+                }
+                for a in &event.arguments {
+                    ir_expr_user_calls(a, out);
+                }
+                if let Some(r) = reference {
+                    ir_expr_user_calls(r, out);
+                }
+            }
+            N::Slot {
+                arguments,
+                fallback,
+                ..
+            } => {
+                for v in arguments.values() {
+                    ir_expr_user_calls(v, out);
+                }
+                ir_node_user_calls(fallback, out);
+            }
+            N::Scope {
+                props,
+                reference_aliases,
+                children,
+                ..
+            } => {
+                for v in props.values() {
+                    ir_expr_user_calls(v, out);
+                }
+                for alias in reference_aliases {
+                    ir_expr_user_calls(&alias.consumer, out);
+                    ir_expr_user_calls(&alias.exported, out);
+                }
+                ir_node_user_calls(children, out);
+            }
+            N::If {
+                condition, yes, no, ..
+            } => {
+                ir_expr_user_calls(condition, out);
+                ir_node_user_calls(yes, out);
+                ir_node_user_calls(no, out);
+            }
+            N::Each {
+                items,
+                key,
+                children,
+                ..
+            } => {
+                ir_expr_user_calls(items, out);
+                ir_expr_user_calls(key, out);
+                ir_node_user_calls(children, out);
+            }
+            N::Text { value } => ir_expr_user_calls(value, out),
+            N::Element {
+                binding,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                if let Some(b) = binding {
+                    ir_expr_user_calls(&b.value, out);
+                }
+                for ev in events.values() {
+                    if let Some(a) = &ev.activation {
+                        ir_expr_user_calls(&a.argument, out);
+                    }
+                    if let Some(p) = &ev.policy {
+                        for e in p.iter() {
+                            ir_expr_user_calls(e, out);
+                        }
+                    }
+                    for a in &ev.arguments {
+                        ir_expr_user_calls(a, out);
+                    }
+                }
+                for v in dynamic.values() {
+                    ir_expr_user_calls(v, out);
+                }
+                ir_node_user_calls(children, out);
+            }
+        }
+    }
+}
+
+fn retain_reachable_shared_functions(
+    live_variants: &[std::sync::Arc<super::resolver::SharedFunction>],
+    compile_shared: &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    components: &[crate::ir::Component],
+    actors: &[crate::ir::Actor],
+) -> Vec<crate::ir::Function> {
+    if live_variants.is_empty() && compile_shared.is_empty() {
+        return Vec::new();
+    }
+    let mut used: BTreeSet<&str> = BTreeSet::new();
+    for c in components {
+        for a in &c.actions {
+            ir_stmt_user_calls(&a.body, &mut used);
+        }
+        ir_node_user_calls(&c.view, &mut used);
+    }
+    for a in actors {
+        for d in &a.derived {
+            ir_expr_user_calls(&d.value, &mut used);
+        }
+        for i in &a.interactions {
+            ir_expr_user_calls(&i.accept, &mut used);
+            for arg in &i.arguments {
+                ir_expr_user_calls(arg, &mut used);
+            }
+        }
+        for r in &a.resources {
+            ir_expr_user_calls(&r.argument, &mut used);
+            for opt in [&r.when, &r.watch].into_iter().flatten() {
+                ir_expr_user_calls(opt, &mut used);
+            }
+        }
+        for act in &a.actions {
+            ir_stmt_user_calls(&act.body, &mut used);
+        }
+        ir_node_user_calls(&a.view, &mut used);
+    }
+    let live_names: BTreeSet<&str> = live_variants
+        .iter()
+        .map(|shared| shared.emitted_name.as_str())
+        .collect();
+    // Propagate reachability through live variants and any compile-only variants
+    // referenced by retained mounted components (e.g. replaced slot fallbacks).
+    loop {
+        let before = used.len();
+        for shared in live_variants.iter().rev() {
+            if used.contains(shared.emitted_name.as_str()) {
+                ir_expr_user_calls(&shared.ir.body, &mut used);
+            }
+        }
+        for shared in compile_shared.values() {
+            let name = shared.emitted_name.as_str();
+            if !live_names.contains(name) && used.contains(name) {
+                ir_expr_user_calls(&shared.ir.body, &mut used);
+            }
+        }
+        if used.len() == before {
+            break;
+        }
+    }
+    let mut out: Vec<crate::ir::Function> = live_variants
+        .iter()
+        .filter(|shared| used.contains(shared.emitted_name.as_str()))
+        .map(|shared| {
+            let mut f = (*shared.ir).clone();
+            f.name = shared.emitted_name.clone();
+            f
+        })
+        .collect();
+    for shared in compile_shared.values() {
+        let name = shared.emitted_name.as_str();
+        if !live_names.contains(name) && used.contains(name) {
+            let mut f = (*shared.ir).clone();
+            f.name = shared.emitted_name.clone();
+            out.push(f);
+        }
+    }
+    out
+}
+
+fn collect_ir_scope_definitions(nodes: &[crate::ir::Node], out: &mut BTreeSet<usize>) {
+    use crate::ir::Node as N;
+    for n in nodes {
+        match n {
+            N::Scope {
+                definition,
+                children,
+                ..
+            } => {
+                out.insert(definition.0);
+                collect_ir_scope_definitions(children, out);
+            }
+            N::Element { children, .. }
+            | N::Each { children, .. }
+            | N::Fragment { children, .. } => collect_ir_scope_definitions(children, out),
+            N::If { yes, no, .. } => {
+                collect_ir_scope_definitions(yes, out);
+                collect_ir_scope_definitions(no, out);
+            }
+            N::Slot { fallback, .. } => collect_ir_scope_definitions(fallback, out),
+            N::Text { .. } | N::Host { .. } => (),
+        }
+    }
+}
+
+fn verify_ir_references(ir: &crate::ir::Program) -> Result<(), Diagnostic> {
+    let defined_components: BTreeSet<usize> = ir.components.iter().map(|c| c.id.0).collect();
+    let defined_functions: BTreeSet<&str> = ir.functions.iter().map(|f| f.name.as_str()).collect();
+    let mut referenced_scopes = BTreeSet::new();
+    let mut referenced_calls: BTreeSet<&str> = BTreeSet::new();
+
+    for c in &ir.components {
+        collect_ir_scope_definitions(&c.view, &mut referenced_scopes);
+        for a in &c.actions {
+            ir_stmt_user_calls(&a.body, &mut referenced_calls);
+        }
+        ir_node_user_calls(&c.view, &mut referenced_calls);
+    }
+    for a in &ir.actors {
+        collect_ir_scope_definitions(&a.view, &mut referenced_scopes);
+        for d in &a.derived {
+            ir_expr_user_calls(&d.value, &mut referenced_calls);
+        }
+        for i in &a.interactions {
+            ir_expr_user_calls(&i.accept, &mut referenced_calls);
+            for arg in &i.arguments {
+                ir_expr_user_calls(arg, &mut referenced_calls);
+            }
+        }
+        for r in &a.resources {
+            ir_expr_user_calls(&r.argument, &mut referenced_calls);
+            for opt in [&r.when, &r.watch].into_iter().flatten() {
+                ir_expr_user_calls(opt, &mut referenced_calls);
+            }
+        }
+        for act in &a.actions {
+            ir_stmt_user_calls(&act.body, &mut referenced_calls);
+        }
+        ir_node_user_calls(&a.view, &mut referenced_calls);
+    }
+    for f in &ir.functions {
+        ir_expr_user_calls(&f.body, &mut referenced_calls);
+    }
+
+    for def_id in referenced_scopes {
+        if !defined_components.contains(&def_id) {
+            return Err(err(
+                "IR_REFERENCE",
+                format!("serialized IR references missing component definition {def_id}"),
+            ));
+        }
+    }
+    for fn_name in referenced_calls {
+        if !defined_functions.contains(fn_name) {
+            return Err(err(
+                "IR_REFERENCE",
+                format!("serialized IR references missing shared function {fn_name}"),
+            ));
+        }
+    }
+    Ok(())
+}

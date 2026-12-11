@@ -184,26 +184,29 @@ fn uix_editor_commands_dedup_eviction_and_admission() {
 #[test]
 #[ignore = "requires real Chromium and loopback IO"]
 fn uix_editor_session_receipts_and_zero_copy_value_ownership() {
-    let mut artifacts = fixture::compile("<p>Editor ownership</p>", Profile::Uix1).unwrap();
-    let js = artifacts.files.get_mut("app.js").unwrap();
-    *js=js.replacen("try{\n for(const d of Object.values(program.data))","globalThis.editorOwnership={createDocumentEditorSession,createDocumentValueStore,createDocumentEditorModel};\ntry{\n for(const d of Object.values(program.data))",1);
+    let artifacts = fixture::compile("<p>Editor ownership</p>", Profile::Uix1).unwrap();
+    let routines = wodget::values::documents::store_javascript();
     super::run_browser(
         artifacts,
-        r#"
-     const fingerprint=n=>({digest:String(n).repeat(64),bytes:100});let input={session_id:'draft',revision:'1',reset_epoch:'0',ack_sequence:null,ack_incarnation:null,fingerprint:fingerprint(0)};
+        &format!(
+            r#"
+     {routines}
+     const editorOwnership={{createDocumentEditorSession,createDocumentValueStore,createDocumentEditorModel}};
+     const fingerprint=n=>({{digest:String(n).repeat(64),bytes:100}});let input={{session_id:'draft',revision:'1',reset_epoch:'0',ack_sequence:null,ack_incarnation:null,fingerprint:fingerprint(0)}};
      const s=editorOwnership.createDocumentEditorSession(input,'mount-1');s.edited(fingerprint(1));s.published(fingerprint(1));s.edited(fingerprint(2));s.published(fingerprint(2));
-     expect(s.update({...input,revision:'2',ack_sequence:'1',ack_incarnation:'mount-1',fingerprint:fingerprint(1)},'unused')==='acknowledged'&&s.dirty()&&s.sequence()==='2','delayed echo keeps later edit');
-     expect(s.update({...input,revision:'3',fingerprint:fingerprint(3)},'unused')==='conflict','dirty remote replacement conflicts');
-     expect(s.update({...input,revision:'3',ack_sequence:'3',ack_incarnation:'mount-1'},'unused')==='invalid_ack','future ack rejects');
-     expect(s.update({...input,reset_epoch:'1'},'mount-2')==='explicit_reset'&&s.sequence()==='0','reset starts fresh ownership');
-     expect(s.update({...input,reset_epoch:'1',revision:'2',ack_sequence:'1',ack_incarnation:'mount-1'},'unused')==='stale_owner','previous incarnation cannot acknowledge reset');
-     for(let i=0;i<300;i++){s.edited(fingerprint(1));s.published(fingerprint(1));}expect(s.update({...input,reset_epoch:'1',revision:'2',ack_sequence:'1',ack_incarnation:'mount-2',fingerprint:fingerprint(1)},'unused')==='ack_expired','evicted receipt cannot acknowledge reused sequence');
+     expect(s.update({{...input,revision:'2',ack_sequence:'1',ack_incarnation:'mount-1',fingerprint:fingerprint(1)}},'unused')==='acknowledged'&&s.dirty()&&s.sequence()==='2','delayed echo keeps later edit');
+     expect(s.update({{...input,revision:'3',fingerprint:fingerprint(3)}},'unused')==='conflict','dirty remote replacement conflicts');
+     expect(s.update({{...input,revision:'3',ack_sequence:'3',ack_incarnation:'mount-1'}},'unused')==='invalid_ack','future ack rejects');
+     expect(s.update({{...input,reset_epoch:'1'}},'mount-2')==='explicit_reset'&&s.sequence()==='0','reset starts fresh ownership');
+     expect(s.update({{...input,reset_epoch:'1',revision:'2',ack_sequence:'1',ack_incarnation:'mount-1'}},'unused')==='stale_owner','previous incarnation cannot acknowledge reset');
+     for(let i=0;i<300;i++){{s.edited(fingerprint(1));s.published(fingerprint(1));}}expect(s.update({{...input,reset_epoch:'1',revision:'2',ack_sequence:'1',ack_incarnation:'mount-2',fingerprint:fingerprint(1)}},'unused')==='ack_expired','evicted receipt cannot acknowledge reused sequence');
      const store=editorOwnership.createDocumentValueStore(),actor=store.actor(),other=store.actor(),root=store.open(actor),source=store.import(actor,root,'doc_text',JSON.stringify('Editable 😀')),imported=store.parse(actor,root,source,'markdown').document;
      const before=store.usage(actor),local=store.convert(actor,imported,'document_value'),snapshot=store.convert(actor,local,'document');expect(store.equal(actor,imported,snapshot)&&store.usage(actor).bytes===before.bytes&&store.usage(actor).documents===before.documents,'explicit conversions share immutable backing without quota growth');
-     let rejected=false;try{store.convert(other,local,'document');}catch{rejected=true;}expect(rejected,'conversion cannot cross actors');
-     const editor=editorOwnership.createDocumentEditorModel(store.read(actor,local),{allowsExternal:()=>false,allowsRoute:()=>false});const selected={anchor:editor.first(),focus:editor.first()};editor.insertText(selected,'New ');const out=store.open(actor),value=store.editorSnapshot(actor,out,callback=>editor.snapshot(callback));expect(store.check(actor,value,'document_value')===value&&store.read(actor,value).canonical.includes('New Editable'),'closed model snapshot is admitted without reparsing');
+     let rejected=false;try{{store.convert(other,local,'document');}}catch{{rejected=true;}}expect(rejected,'conversion cannot cross actors');
+     const editor=editorOwnership.createDocumentEditorModel(store.read(actor,local),{{allowsExternal:()=>false,allowsRoute:()=>false}});const selected={{anchor:editor.first(),focus:editor.first()}};editor.insertText(selected,'New ');const out=store.open(actor),value=store.editorSnapshot(actor,out,callback=>editor.snapshot(callback));expect(store.check(actor,value,'document_value')===value&&store.read(actor,value).canonical.includes('New Editable'),'closed model snapshot is admitted without reparsing');
      const work=store.reserveWork(actor,4096);expect(store.usage(actor).bytes>=before.bytes+4096,'working model counts toward actor limits');work();store.close(actor,out);store.close(actor,root);expect(store.usage(actor).bytes===0&&store.sessionBytes()===0,'editor roots and working bytes release');store.retire(actor);store.retire(other);
-    "#,
+    "#
+        ),
     );
 }
 

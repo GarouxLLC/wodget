@@ -17,7 +17,7 @@ fn p8_stage_board_checks_grants_and_has_no_ordering_contract() {
     let checked = check::check(&linked.program, &p).unwrap();
     let out = wodget::web::emit(&checked);
     let ir: Value = serde_json::from_str(&out.files["ir.json"]).unwrap();
-    assert_eq!(ir["schema_version"], 38);
+    assert_eq!(ir["schema_version"], 56);
     assert!(
         linked.program.actors[0].resources[0]
             .options

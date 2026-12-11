@@ -13,6 +13,12 @@ fn children<'a, E>(
 ) -> Result<(), E> {
     use ExprKind::*;
     match &e.kind {
+        Let { bindings, body } => {
+            for (_, value) in bindings {
+                visit(value)?;
+            }
+            visit(body)?;
+        }
         PairTransform {
             items, other, body, ..
         } => {
@@ -62,7 +68,11 @@ fn children<'a, E>(
                 visit(value)?;
             }
         }
-        List(values) | Call(_, values) => {
+        List(values)
+        | Call(_, values)
+        | UserCall {
+            arguments: values, ..
+        } => {
             for value in values {
                 visit(value)?;
             }
@@ -73,13 +83,41 @@ fn children<'a, E>(
 }
 
 fn bound<E>(e: &Expr, charge: &mut impl FnMut(usize) -> Result<(), E>) -> Result<bool, E> {
+    let mut active_lets = std::collections::BTreeSet::new();
+    bound_in(e, &mut active_lets, charge)
+}
+
+fn bound_in<'a, E>(
+    e: &'a Expr,
+    active_lets: &mut std::collections::BTreeSet<&'a str>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
     charge(1)?;
     if let ExprKind::Source(SourceRef::Local { name }) = &e.kind {
-        return Ok(name.starts_with("$match") || name.starts_with("$lambda"));
+        return Ok(name.starts_with("$match")
+            || name.starts_with("$lambda")
+            || (name.starts_with("$let") && !active_lets.contains(name.as_str())));
+    }
+    if let ExprKind::Let { bindings, body } = &e.kind {
+        let mut found = false;
+        for (_, value) in bindings {
+            found |= bound_in(value, active_lets, charge)?;
+        }
+        let mut added = Vec::with_capacity(bindings.len());
+        for (name, _) in bindings {
+            if active_lets.insert(name.as_str()) {
+                added.push(name.as_str());
+            }
+        }
+        let body_res = bound_in(body, active_lets, charge);
+        for name in added {
+            active_lets.remove(name);
+        }
+        return Ok(found || body_res?);
     }
     let mut found = false;
     children(e, &mut |child| {
-        found |= bound(child, charge)?;
+        found |= bound_in(child, active_lets, charge)?;
         Ok(())
     })?;
     Ok(found)
@@ -121,7 +159,7 @@ fn activation_capture<E>(
     charge(1)?;
     Ok(match &e.kind {
         ExprKind::Source(SourceRef::Local { name }) => {
-            !name.starts_with("$match") && !name.starts_with("$lambda")
+            !name.starts_with("$match") && !name.starts_with("$lambda") && !name.starts_with("$let")
         }
         ExprKind::Source(SourceRef::Interaction { .. }) => false,
         ExprKind::Source(_) | ExprKind::Derived { .. } => true,
@@ -165,6 +203,13 @@ fn lower_phase(e: &Expr, slot: &mut impl FnMut(&Expr) -> usize, activation: bool
     let mut lower = |e: &Expr| lower_phase(e, slot, activation);
     use ExprKind::*;
     out.kind = match &e.kind {
+        Let { bindings, body } => Let {
+            bindings: bindings
+                .iter()
+                .map(|(name, value)| (name.clone(), lower(value)))
+                .collect(),
+            body: Box::new(lower(body)),
+        },
         PairTransform {
             name,
             items,
@@ -191,7 +236,9 @@ fn lower_phase(e: &Expr, slot: &mut impl FnMut(&Expr) -> usize, activation: bool
         },
         Source(SourceRef::Interaction { .. }) => e.kind.clone(),
         Source(SourceRef::Local { name })
-            if name.starts_with("$match") || name.starts_with("$lambda") =>
+            if name.starts_with("$match")
+                || name.starts_with("$lambda")
+                || name.starts_with("$let") =>
         {
             e.kind.clone()
         }
@@ -239,6 +286,10 @@ fn lower_phase(e: &Expr, slot: &mut impl FnMut(&Expr) -> usize, activation: bool
         Record(fields) => Record(fields.iter().map(|(n, e)| (n.clone(), lower(e))).collect()),
         List(values) => List(values.iter().map(&mut lower).collect()),
         Call(n, values) => Call(n.clone(), values.iter().map(&mut lower).collect()),
+        UserCall { name, arguments } => UserCall {
+            name: name.clone(),
+            arguments: arguments.iter().map(&mut lower).collect(),
+        },
         Literal(_) if activation => e.kind.clone(),
         _ => unreachable!("interaction dependency on leaf"),
     };

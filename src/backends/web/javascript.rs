@@ -5,6 +5,310 @@ use crate::{
     ir::{Actor, Expr, ExprKind, SourceRef},
 };
 use serde_json::{Value as Json, json};
+use std::{cell::RefCell, collections::BTreeMap};
+
+#[derive(Default)]
+struct TypeInterner {
+    entries: Vec<String>,
+    indices: BTreeMap<String, usize>,
+    counts: Vec<usize>,
+    uses_thunk: bool,
+    uses_cat: bool,
+    uses_app: bool,
+    used_fns: std::collections::BTreeSet<String>,
+    fn_lazy_params: BTreeMap<String, Vec<bool>>,
+    active_lazy_params: std::collections::BTreeSet<String>,
+    has_shared: bool,
+    derived_has_call: Vec<bool>,
+}
+
+fn expr_reaches_user_call(e: &Expr, derived_has_call: &[bool]) -> bool {
+    match &e.kind {
+        ExprKind::UserCall { .. } => true,
+        ExprKind::Derived { index, .. } => derived_has_call.get(*index).copied().unwrap_or(false),
+        ExprKind::Let { bindings, body } => {
+            bindings
+                .iter()
+                .any(|(_, v)| expr_reaches_user_call(v, derived_has_call))
+                || expr_reaches_user_call(body, derived_has_call)
+        }
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+            expr_reaches_user_call(a, derived_has_call)
+        }
+        ExprKind::Binary(_, a, b)
+        | ExprKind::Transform {
+            items: a, body: b, ..
+        } => {
+            expr_reaches_user_call(a, derived_has_call)
+                || expr_reaches_user_call(b, derived_has_call)
+        }
+        ExprKind::If(a, b, c)
+        | ExprKind::Fold {
+            items: a,
+            initial: b,
+            body: c,
+            ..
+        } => {
+            expr_reaches_user_call(a, derived_has_call)
+                || expr_reaches_user_call(b, derived_has_call)
+                || expr_reaches_user_call(c, derived_has_call)
+        }
+        ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_reaches_user_call(items, derived_has_call)
+                || other
+                    .as_deref()
+                    .is_some_and(|o| expr_reaches_user_call(o, derived_has_call))
+                || expr_reaches_user_call(body, derived_has_call)
+        }
+        ExprKind::Record(fields) => fields
+            .iter()
+            .any(|(_, v)| expr_reaches_user_call(v, derived_has_call)),
+        ExprKind::List(items) | ExprKind::Call(_, items) => items
+            .iter()
+            .any(|v| expr_reaches_user_call(v, derived_has_call)),
+        ExprKind::Match { value, arms } => {
+            expr_reaches_user_call(value, derived_has_call)
+                || arms
+                    .iter()
+                    .any(|a| expr_reaches_user_call(&a.body, derived_has_call))
+        }
+        ExprKind::Reference { owner, key, .. } => {
+            owner
+                .as_deref()
+                .is_some_and(|o| expr_reaches_user_call(o, derived_has_call))
+                || key
+                    .as_deref()
+                    .is_some_and(|k| expr_reaches_user_call(k, derived_has_call))
+        }
+        ExprKind::Literal(_) | ExprKind::Source(_) => false,
+    }
+}
+
+fn expr_has_user_call(e: &Expr) -> bool {
+    expr_reaches_user_call(e, &[])
+}
+
+fn stmts_have_user_call(stmts: &[crate::ir::Statement]) -> bool {
+    use crate::ir::Statement as S;
+    stmts.iter().any(|s| match s {
+        S::Emit {
+            argument,
+            arguments,
+            ..
+        } => expr_has_user_call(argument) || arguments.iter().any(expr_has_user_call),
+        S::For { items, body, .. } => expr_has_user_call(items) || stmts_have_user_call(body),
+        S::InvokeUpdate { current, value, .. } | S::Update { current, value, .. } => {
+            expr_has_user_call(current) || expr_has_user_call(value)
+        }
+        S::Set { value, .. }
+        | S::Invoke {
+            argument: value, ..
+        }
+        | S::Await {
+            argument: value, ..
+        } => expr_has_user_call(value),
+        S::Match { value, arms, .. } => {
+            expr_has_user_call(value) || arms.iter().any(|a| stmts_have_user_call(&a.body))
+        }
+        S::ResourceCommand { key, .. } => key.as_ref().is_some_and(expr_has_user_call),
+        S::Invalidate { predicate, .. } => expr_has_user_call(predicate),
+        S::If {
+            condition, yes, no, ..
+        } => expr_has_user_call(condition) || stmts_have_user_call(yes) || stmts_have_user_call(no),
+        S::CancelAction(_, _) | S::Cancel(_, _) | S::Refresh(_, _) => false,
+    })
+}
+
+fn slots_have_user_call(slots: &[super::lowering::Slot]) -> bool {
+    use super::lowering::Slot;
+    slots.iter().any(|s| match s {
+        Slot::Value(e) => expr_has_user_call(e),
+        Slot::Scope(_, b) => slots_have_user_call(&b.values),
+        Slot::If(c, y, n) => {
+            expr_has_user_call(c)
+                || slots_have_user_call(&y.values)
+                || slots_have_user_call(&n.values)
+        }
+        Slot::Each(items, _, key, body) => {
+            expr_has_user_call(items)
+                || expr_has_user_call(key)
+                || slots_have_user_call(&body.values)
+        }
+    })
+}
+
+fn actor_has_user_call(a: &Actor, lowered: &super::lowering::LoweredTemplate) -> bool {
+    a.derived.iter().any(|d| expr_has_user_call(&d.value))
+        || a.resources.iter().any(|r| {
+            expr_has_user_call(&r.argument)
+                || r.when.as_ref().is_some_and(expr_has_user_call)
+                || r.watch.as_ref().is_some_and(expr_has_user_call)
+        })
+        || a.interactions.iter().any(|i| expr_has_user_call(&i.accept))
+        || a.actions.iter().any(|act| stmts_have_user_call(&act.body))
+        || slots_have_user_call(&lowered.values)
+        || lowered
+            .events
+            .iter()
+            .any(|e| e.arguments.iter().any(expr_has_user_call))
+}
+
+fn reaches_user_call(e: &Expr) -> bool {
+    ACTOR_TYPES.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|i| i.has_shared && expr_reaches_user_call(e, &i.derived_has_call))
+    })
+}
+
+fn wrap_eval_if(needs_run: bool, code: String) -> String {
+    if needs_run {
+        format!("$run(()=>({code}))")
+    } else {
+        code
+    }
+}
+
+fn top_expr(e: &Expr) -> String {
+    wrap_eval_if(reaches_user_call(e), expr(e))
+}
+
+fn ir_must_eval(e: &Expr, param: &str, fn_lazy_params: &BTreeMap<String, Vec<bool>>) -> bool {
+    match &e.kind {
+        ExprKind::Source(SourceRef::Local { name }) => name == param,
+        ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+            ir_must_eval(a, param, fn_lazy_params)
+        }
+        ExprKind::Binary(BinaryOp::And | BinaryOp::Or, a, _) => {
+            ir_must_eval(a, param, fn_lazy_params)
+        }
+        ExprKind::Binary(_, a, b) => {
+            ir_must_eval(a, param, fn_lazy_params) || ir_must_eval(b, param, fn_lazy_params)
+        }
+        ExprKind::If(c, yes, no) => {
+            ir_must_eval(c, param, fn_lazy_params)
+                || (ir_must_eval(yes, param, fn_lazy_params)
+                    && ir_must_eval(no, param, fn_lazy_params))
+        }
+        ExprKind::Match { value, arms } => {
+            ir_must_eval(value, param, fn_lazy_params)
+                || (!arms.is_empty()
+                    && arms.iter().all(|a| {
+                        a.binding.as_deref() != Some(param)
+                            && ir_must_eval(&a.body, param, fn_lazy_params)
+                    }))
+        }
+        ExprKind::Let { bindings, body } => {
+            bindings
+                .iter()
+                .any(|(n, v)| !n.starts_with("$letlazy") && ir_must_eval(v, param, fn_lazy_params))
+                || (!bindings.iter().any(|(n, _)| n == param)
+                    && ir_must_eval(body, param, fn_lazy_params))
+        }
+        ExprKind::Record(fields) => fields
+            .iter()
+            .any(|(_, v)| ir_must_eval(v, param, fn_lazy_params)),
+        ExprKind::Call(name, items) if name == "value_or" => items
+            .first()
+            .is_some_and(|v| ir_must_eval(v, param, fn_lazy_params)),
+        ExprKind::List(items) | ExprKind::Call(_, items) => {
+            items.iter().any(|v| ir_must_eval(v, param, fn_lazy_params))
+        }
+        ExprKind::Transform { items, .. } => ir_must_eval(items, param, fn_lazy_params),
+        ExprKind::PairTransform { items, other, .. } => {
+            ir_must_eval(items, param, fn_lazy_params)
+                || other
+                    .as_deref()
+                    .is_some_and(|o| ir_must_eval(o, param, fn_lazy_params))
+        }
+        ExprKind::Fold { items, initial, .. } => {
+            ir_must_eval(items, param, fn_lazy_params)
+                || ir_must_eval(initial, param, fn_lazy_params)
+        }
+        ExprKind::UserCall { name, arguments } => {
+            fn_lazy_params.get(name).is_some_and(|lazy_mask| {
+                arguments
+                    .iter()
+                    .zip(lazy_mask)
+                    .any(|(arg, &is_lazy)| !is_lazy && ir_must_eval(arg, param, fn_lazy_params))
+            })
+        }
+        _ => false,
+    }
+}
+
+impl TypeInterner {
+    fn intern(&mut self, ty: &crate::ast::Type) -> String {
+        let raw = serde_json::to_string(ty).expect("checked type");
+        if !raw.starts_with('{') {
+            return raw;
+        }
+        let idx = if let Some(&idx) = self.indices.get(&raw) {
+            idx
+        } else {
+            let idx = self.entries.len();
+            self.entries.push(raw.clone());
+            self.indices.insert(raw, idx);
+            self.counts.push(0);
+            idx
+        };
+        self.counts[idx] += 1;
+        format!("\0T{idx}\0")
+    }
+
+    fn finish(self, code: String) -> (String, String) {
+        let mut table = Vec::new();
+        let mut replacements = Vec::with_capacity(self.entries.len());
+        for (idx, raw) in self.entries.iter().enumerate() {
+            if self.counts[idx] >= 2 {
+                let slot = table.len();
+                table.push(raw.as_str());
+                replacements.push(format!("$t[{slot}]"));
+            } else {
+                replacements.push(raw.clone());
+            }
+        }
+        // JSON string literals escape NUL as `\u0000`, so raw `\0` bytes in
+        // `code` exclusively delimit `\0T{idx}\0` type markers.
+        let mut out = String::with_capacity(code.len());
+        for (part_idx, part) in code.split('\0').enumerate() {
+            if part_idx % 2 == 0 {
+                out.push_str(part);
+            } else {
+                let idx: usize = part
+                    .strip_prefix('T')
+                    .expect("type marker")
+                    .parse()
+                    .expect("type index");
+                out.push_str(&replacements[idx]);
+            }
+        }
+        debug_assert!(!out.contains('\0'));
+        let decl = if table.is_empty() {
+            String::new()
+        } else {
+            format!("const $t=harden([{}]);", table.join(","))
+        };
+        (decl, out)
+    }
+}
+
+thread_local! {
+    static ACTOR_TYPES: RefCell<Option<TypeInterner>> = const { RefCell::new(None) };
+}
+
+fn type_json(ty: &crate::ast::Type) -> String {
+    ACTOR_TYPES.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some(interner) = slot.as_mut() {
+            interner.intern(ty)
+        } else {
+            serde_json::to_string(ty).expect("checked type")
+        }
+    })
+}
 
 fn js(s: &str) -> String {
     serde_json::to_string(s).expect("string serialization")
@@ -51,8 +355,58 @@ fn pair_transform(e: &Expr, fold: bool) -> String {
         expr(items)
     )
 }
+fn emit_let(bindings: &[(String, Expr)], body_js: String) -> String {
+    let params = bindings
+        .iter()
+        .map(|(n, e)| {
+            let v = expr(e);
+            if n.starts_with("$letlazy") {
+                ACTOR_TYPES.with(|cell| {
+                    if let Some(interner) = cell.borrow_mut().as_mut() {
+                        interner.uses_thunk = true;
+                    }
+                });
+                format!(",[{}]:$th(()=>{v})", js(n))
+            } else {
+                format!(",[{}]:{v}", js(n))
+            }
+        })
+        .collect::<String>();
+    format!("((locals)=>{body_js})({{...locals{params}}})")
+}
 fn expr(e: &Expr) -> String {
     match &e.kind {
+        ExprKind::UserCall { name, arguments } => {
+            let lazy_mask = ACTOR_TYPES.with(|cell| {
+                if let Some(interner) = cell.borrow_mut().as_mut() {
+                    interner.used_fns.insert(name.clone());
+                    interner
+                        .fn_lazy_params
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            });
+            let mut args_js = Vec::with_capacity(arguments.len() + 1);
+            args_js.push(format!("$fn[{}]", js(name)));
+            for (i, arg) in arguments.iter().enumerate() {
+                let a = expr(arg);
+                if lazy_mask.get(i) == Some(&true) {
+                    ACTOR_TYPES.with(|cell| {
+                        if let Some(interner) = cell.borrow_mut().as_mut() {
+                            interner.uses_thunk = true;
+                        }
+                    });
+                    args_js.push(format!("$th(()=>{a})"));
+                } else {
+                    args_js.push(a);
+                }
+            }
+            format!("$call({})", args_js.join(","))
+        }
+        ExprKind::Let { bindings, body } => emit_let(bindings, expr(body)),
         ExprKind::PairTransform { .. } => pair_transform(e, false),
         ExprKind::Fold {
             items,
@@ -61,7 +415,7 @@ fn expr(e: &Expr) -> String {
             binding,
             body,
         } => {
-            let ty = serde_json::to_string(&initial.ty).unwrap();
+            let ty = type_json(&initial.ty);
             if numeric_append(initial, accumulator, binding, body) {
                 // Only this exact numeric append body cannot observe an intermediate
                 // accumulator. Scratch storage never escapes to IFC code. Validate
@@ -76,7 +430,8 @@ fn expr(e: &Expr) -> String {
             let next = if fold_result_checked(body, &initial.ty) {
                 "next".to_owned()
             } else {
-                format!("api.foldCheck(next,{ty})")
+                let ty2 = type_json(&initial.ty);
+                format!("api.foldCheck(next,{ty2})")
             };
             format!(
                 "(()=>{{const outer=foldBudget===null;if(outer)foldBudget={{steps:0}};try{{const items={};if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('fold list limit'),{{code:'VALUE_REJECTED'}});let acc=api.foldCheck({},{ty});for(const item of items){{if(++foldBudget.steps>__IFC_LIMIT_fold_steps__)throw Object.assign(Error('fold step limit'),{{code:'VALUE_REJECTED'}});const next=((locals)=>{})({{...locals,[{}]:acc,[{}]:item}});if(!Object.is(next,acc))acc={next};}}return acc;}}finally{{if(outer)foldBudget=null;}}}})()",
@@ -122,7 +477,7 @@ fn expr(e: &Expr) -> String {
                     js(name),
                     expr(body),
                     js(binding),
-                    serde_json::to_string(&body.ty).unwrap(),
+                    type_json(&body.ty),
                     expr(items)
                 );
             }
@@ -183,7 +538,19 @@ fn expr(e: &Expr) -> String {
                 format!("api.state({},token)", js(name))
             }
         }
-        ExprKind::Source(SourceRef::Local { name }) => format!("locals[{}]", js(name)),
+        ExprKind::Source(SourceRef::Local { name }) => {
+            let is_lazy = name.starts_with("$letlazy")
+                || ACTOR_TYPES.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .is_some_and(|interner| interner.active_lazy_params.contains(name))
+                });
+            if is_lazy {
+                format!("locals[{}]()", js(name))
+            } else {
+                format!("locals[{}]", js(name))
+            }
+        }
         ExprKind::Source(SourceRef::Resource { name, member }) => {
             format!("api.resource({},{},token)", js(name), js(member))
         }
@@ -212,7 +579,7 @@ fn expr(e: &Expr) -> String {
                 };
                 return format!(
                     "((items,separator)=>{{if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('join list limit'),{{code:'VALUE_REJECTED'}});{check_items}api.foldCheck(separator,'text');return foldText(items,separator,{});}})({},{})",
-                    serde_json::to_string(&crate::ast::Type::Record(target.into())).unwrap(),
+                    type_json(&crate::ast::Type::Record(target.into())),
                     expr(&args[0]),
                     expr(&args[1])
                 );
@@ -222,7 +589,7 @@ fn expr(e: &Expr) -> String {
                 // larger than ordinary text; JS split would allocate all pieces first.
                 return format!(
                     "((value,separator)=>{{const out=[];const add=piece=>{{if(out.length===__IFC_LIMIT_list_items__)throw Object.assign(Error('split list limit'),{{code:'VALUE_REJECTED'}});out.push(piece);}};if(separator===''){{for(const scalar of value)add(scalar);}}else{{let start=0;for(;;){{const end=value.indexOf(separator,start);if(end<0){{add(value.slice(start));break;}}add(value.slice(start,end));start=end+separator.length;}}}}return api.foldCheck(out,{});}})({},{})",
-                    serde_json::to_string(&e.ty).unwrap(),
+                    type_json(&e.ty),
                     expr(&args[0]),
                     expr(&args[1])
                 );
@@ -236,7 +603,7 @@ fn expr(e: &Expr) -> String {
                         999,
                         format!(
                             "api.foldCheck(items[index]??null,{})",
-                            serde_json::to_string(&crate::ast::Type::Option(item.clone())).unwrap()
+                            type_json(&crate::ast::Type::Option(item.clone()))
                         ),
                     )
                 } else {
@@ -244,7 +611,7 @@ fn expr(e: &Expr) -> String {
                         crate::limits::list_items(),
                         format!(
                             "api.foldCheck(items.slice(index),{})",
-                            serde_json::to_string(&args[0].ty).unwrap()
+                            type_json(&args[0].ty)
                         ),
                     )
                 };
@@ -265,7 +632,7 @@ fn expr(e: &Expr) -> String {
                 };
                 return format!(
                     "((items,separator)=>{{if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('join list limit'),{{code:'VALUE_REJECTED'}});return foldText(items,separator,{});}})({},{})",
-                    serde_json::to_string(item_type).unwrap(),
+                    type_json(item_type),
                     expr(&args[0]),
                     expr(&args[1])
                 );
@@ -277,38 +644,12 @@ fn expr(e: &Expr) -> String {
                     args.iter().map(expr).collect::<Vec<_>>().join(",")
                 );
             }
-            let a = expr(&args[0]);
             if crate::forms::language::BUILTINS.contains(&name.as_str()) {
                 return format!(
                     "api.formOp({},{},{})",
                     js(name),
-                    serde_json::to_string(&args[0].ty).unwrap(),
+                    type_json(&args[0].ty),
                     args.iter().map(expr).collect::<Vec<_>>().join(",")
-                );
-            }
-            if name == "changes" {
-                return format!(
-                    "api.changes({},{a},{})",
-                    serde_json::to_string(&args[0].ty).unwrap(),
-                    expr(&args[1])
-                );
-            }
-            if name == "patch_empty" {
-                return format!("api.patchEmpty({a})");
-            }
-            if let Some(alias) = name.strip_prefix("$parse:") {
-                return format!("api.parseScalar({},{a})", js(alias));
-            }
-            if name == "checked_add" || name == "compare" {
-                return format!(
-                    "api.{}({},{a},{})",
-                    if name == "checked_add" {
-                        "addScalar"
-                    } else {
-                        "compareValue"
-                    },
-                    serde_json::to_string(&args[0].ty).unwrap(),
-                    expr(&args[1])
                 );
             }
             if [
@@ -327,13 +668,39 @@ fn expr(e: &Expr) -> String {
                     "api.pure({},[{}],{})",
                     js(name),
                     args.iter().map(expr).collect::<Vec<_>>().join(","),
-                    serde_json::to_string(&e.ty).unwrap()
+                    type_json(&e.ty)
+                );
+            }
+            let a = expr(&args[0]);
+            if name == "changes" {
+                return format!(
+                    "api.changes({},{a},{})",
+                    type_json(&args[0].ty),
+                    expr(&args[1])
+                );
+            }
+            if name == "patch_empty" {
+                return format!("api.patchEmpty({a})");
+            }
+            if let Some(alias) = name.strip_prefix("$parse:") {
+                return format!("api.parseScalar({},{a})", js(alias));
+            }
+            if name == "checked_add" || name == "compare" {
+                return format!(
+                    "api.{}({},{a},{})",
+                    if name == "checked_add" {
+                        "addScalar"
+                    } else {
+                        "compareValue"
+                    },
+                    type_json(&args[0].ty),
+                    expr(&args[1])
                 );
             }
             match name.as_str() {
                 "value_or" => format!("({a}??{})", expr(&args[1])),
                 "has_value" => format!("({a}!==null)"),
-                "selection_anchor" => format!("api.anchor({}, {}, null)", js(name), expr(&args[0])),
+                "selection_anchor" => format!("api.anchor({}, {a}, null)", js(name)),
                 "range_anchor" | "key_anchor" => {
                     format!("api.anchor({}, {a}, {})", js(name), expr(&args[1]))
                 }
@@ -344,7 +711,7 @@ fn expr(e: &Expr) -> String {
                 ),
                 "document_outline" => format!(
                     "api.foldCheck(api.contentOutline({a}),{})",
-                    serde_json::to_string(&e.ty).unwrap()
+                    type_json(&e.ty)
                 ),
                 "document_value" => format!("api.contentConvert({a},'document_value')"),
                 "document_snapshot" => format!("api.contentConvert({a},'document')"),
@@ -353,7 +720,22 @@ fn expr(e: &Expr) -> String {
                 "flatten" => format!(
                     "((items)=>{{if(items.reduce((n,row)=>n+row.length,0)>__IFC_LIMIT_list_items__)throw Object.assign(Error('flatten exceeds list limit'),{{code:'VALUE_REJECTED'}});return items.flat();}})({a})"
                 ),
-                "append" => format!("[...{a},{}]", expr(&args[1])),
+                "append" => {
+                    let used = ACTOR_TYPES.with(|cell| {
+                        let mut slot = cell.borrow_mut();
+                        if let Some(interner) = slot.as_mut() {
+                            interner.uses_app = true;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if used {
+                        format!("$app({a},{})", expr(&args[1]))
+                    } else {
+                        format!("[...{a},{}]", expr(&args[1]))
+                    }
+                }
                 "round" => format!("Math.round({a})"),
                 "text" => format!("String({a})"),
                 _ => unreachable!(),
@@ -381,6 +763,20 @@ fn expr(e: &Expr) -> String {
                     expr(l),
                     expr(r)
                 );
+            }
+            if matches!(op, BinaryOp::Add) && l.ty == crate::ast::Type::Text {
+                let used = ACTOR_TYPES.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if let Some(interner) = slot.as_mut() {
+                        interner.uses_cat = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if used {
+                    return format!("$cat({},{})", expr(l), expr(r));
+                }
             }
             let op = match op {
                 BinaryOp::Add => "+",
@@ -446,6 +842,7 @@ fn fold_result_checked(body: &Expr, accumulator: &crate::ast::Type) -> bool {
 /// ordinary expression semantics; the complete result is validated per step.
 fn fold_result(e: &Expr) -> String {
     match &e.kind {
+        ExprKind::Let { bindings, body } => emit_let(bindings, fold_result(body)),
         ExprKind::PairTransform { .. } => pair_transform(e, true),
         ExprKind::Call(name, args) if name == "join" => {
             let crate::ast::Type::List(item_type) = &args[0].ty else {
@@ -453,7 +850,7 @@ fn fold_result(e: &Expr) -> String {
             };
             format!(
                 "((items,separator)=>{{if(items.length>__IFC_LIMIT_list_items__)throw Object.assign(Error('join list limit'),{{code:'VALUE_REJECTED'}});return foldText(items,separator,{});}})({},{})",
-                serde_json::to_string(item_type).unwrap(),
+                type_json(item_type),
                 fold_result(&args[0]),
                 expr(&args[1])
             )
@@ -547,6 +944,7 @@ fn fold_selected(e: &Expr, path: &[&str]) -> String {
         return fold_result(e);
     }
     match &e.kind {
+        ExprKind::Let { bindings, body } => emit_let(bindings, fold_selected(body, path)),
         ExprKind::If(c, a, b) => format!(
             "({}?{}:{})",
             expr(c),
@@ -605,8 +1003,8 @@ fn fold_selected(e: &Expr, path: &[&str]) -> String {
     }
 }
 
-// Included only in actors of programs selecting IR 42/43. No ambient API or
-// shared-runtime builtin is introduced; the host supplies validation only.
+// Included only in actors of programs using the fold/collection runtime tier.
+// No ambient API or shared-runtime builtin is introduced; the host supplies validation only.
 const FOLD_HELPERS: &str = r#"let foldBudget=null;
 const foldUtf8=(s,limit)=>{let n=0;for(const c of s){const p=c.codePointAt(0);n+=p<128?1:p<2048?2:p<65536?3:4;if(n>limit)break;}return n;};
 function foldTextBytes(items,separator,bytes,end){
@@ -660,15 +1058,15 @@ fn statements(body: &[crate::ir::Statement]) -> String {
     use crate::ir::Statement as S;
     body.iter()
         .map(|s| match s {
-            S::Emit { binding, argument, arguments, .. } => format!("((output,outer)=>{{const locals={{...outer,[{}]:output}};api.emit(token,{},output,[{}]);}})({},locals);",js(binding),js(binding),arguments.iter().map(expr).collect::<Vec<_>>().join(","),expr(argument)),
-            S::For{binding,items,limit,body, .. }=>format!("{{const sequence=api.iterate(token,{},{}),outer=locals;for(const item of sequence){{api.current(token);const locals={{...outer,[{}]:item}};{} }}d=computed(token);}}",expr(items),limit,js(binding),statements(body)),
+            S::Emit { binding, argument, arguments, .. } => format!("((output,outer)=>{{const locals={{...outer,[{}]:output}};api.emit(token,{},output,{});}})({},locals);",js(binding),js(binding),wrap_eval_if(arguments.iter().any(reaches_user_call), format!("[{}]",arguments.iter().map(expr).collect::<Vec<_>>().join(","))),top_expr(argument)),
+            S::For{binding,items,limit,body, .. }=>format!("{{const sequence=api.iterate(token,{},{}),outer=locals;for(const item of sequence){{api.current(token);const locals={{...outer,[{}]:item}};{} }}d=computed(token);}}",top_expr(items),limit,js(binding),statements(body)),
             S::InvokeUpdate {capability,binding,current,value, .. } => format!(
                 "api.current(token);((locals)=>{{api.invoke(token,{},{});}})({{...locals,[{}]:{}}});d=computed(token);",
-                js(&capability.name),expr(value),js(binding),expr(current)
+                js(&capability.name),top_expr(value),js(binding),top_expr(current)
             ),
             S::Update {scope,path,binding,current,value, .. } => {
                 let setter=if let Some(scope)=scope {format!("api.setScope(token,locals[{}],",js(&format!("$scope{}",scope.0)))}else{"api.set(token,".into()};
-                format!("api.current(token);((locals)=>{{{setter}{},{});}})({{...locals,[{}]:{}}});d=computed(token);",serde_json::to_string(path).unwrap(),expr(value),js(binding),expr(current))
+                format!("api.current(token);((locals)=>{{{setter}{},{});}})({{...locals,[{}]:{}}});d=computed(token);",serde_json::to_string(path).unwrap(),top_expr(value),js(binding),top_expr(current))
             }
             S::Set {
                 scope: Some(scope),
@@ -677,7 +1075,7 @@ fn statements(body: &[crate::ir::Statement]) -> String {
                 "api.setScope(token,locals[{}],{},{});d=computed(token);",
                 js(&format!("$scope{}", scope.0)),
                 serde_json::to_string(path).unwrap(),
-                expr(value)
+                top_expr(value)
             ),
             S::Set {
                 scope: None,
@@ -685,14 +1083,14 @@ fn statements(body: &[crate::ir::Statement]) -> String {
                 value, .. } => format!(
                 "api.set(token,{},{});d=computed(token);",
                 serde_json::to_string(path).unwrap(),
-                expr(value)
+                top_expr(value)
             ),
             S::Invoke {
                 capability,
                 argument, .. } => format!(
                 "api.invoke(token,{},{});d=computed(token);",
                 js(&capability.name),
-                expr(argument)
+                top_expr(argument)
             ),
             S::Await {
                 name,
@@ -706,57 +1104,103 @@ fn statements(body: &[crate::ir::Statement]) -> String {
                     .unwrap_or_default(),
                 if *settled {"settled"} else {"mutate"},
                 js(operation),
-                expr(argument),
+                top_expr(argument),
                 serde_json::to_string(effect).unwrap()
             ),
             S::Match {value,arms, .. } => {
                 let cases=arms.iter().map(|crate::ir::MatchArm { variant: pattern, binding, body, .. }|format!("{}:{{const locals={{...outer{}}};{}break;}}",match_case(pattern),binding.as_ref().map(|n|format!(",[{}]:matched.value",js(n))).unwrap_or_default(),statements(body))).collect::<String>();
-                format!("{{const matched={},outer=locals;switch(matched.tag){{{cases}}}}}",match_value(value))
+                format!("{{const matched={},outer=locals;switch(matched.tag){{{cases}}}}}",wrap_eval_if(reaches_user_call(value), match_value(value)))
             }
             S::CancelAction(name, _) => format!("api.cancelAction(token,{});d=computed(token);",js(name)),
             S::Cancel(name, _) => format!("api.cancel(token,{});d=computed(token);", js(name)),
             S::Refresh(name, _) => format!("api.refresh(token,{});d=computed(token);", js(name)),
-            S::ResourceCommand{command,name,key, .. }=>format!("api.queryCommand(token,{},{},{});d=computed(token);",js(command),js(name),key.as_ref().map(expr).unwrap_or("null".into())),
-            S::Invalidate{query,input,result,predicate,..}=>format!("{{const localsOuter=locals;api.invalidateQuery(token,{},(queryInput,queryResult)=>{{const locals={{...localsOuter,[{}]:queryInput,[{}]:queryResult}};return {};}});}}d=computed(token);",js(query),js(input),js(result),expr(predicate)),
+            S::ResourceCommand{command,name,key, .. }=>format!("api.queryCommand(token,{},{},{});d=computed(token);",js(command),js(name),key.as_ref().map(top_expr).unwrap_or("null".into())),
+            S::Invalidate{query,input,result,predicate,..}=>format!("{{const localsOuter=locals;api.invalidateQuery(token,{},(queryInput,queryResult)=>{{const locals={{...localsOuter,[{}]:queryInput,[{}]:queryResult}};return {};}});}}d=computed(token);",js(query),js(input),js(result),top_expr(predicate)),
             S::If { condition, yes, no, .. } => format!(
                 "if({}){{{}}}else{{{}}}",
-                expr(condition),
+                top_expr(condition),
                 statements(yes),
                 statements(no)
             ),
         })
         .collect()
 }
-fn slot_values(values: &[super::lowering::Slot]) -> String {
-    slot_program(values, false, "")
-}
-fn slot_program(values: &[super::lowering::Slot], lazy: bool, prefix: &str) -> String {
+fn slot_program(values: &[super::lowering::Slot], prefix: &str) -> String {
     use super::lowering::Slot;
     format!(
         "[{}]",
         values
             .iter()
-            .enumerate().map(|(index,s)| {let binding=format!("{prefix}{index}");let code=match s {
-                Slot::Scope(id,b) => format!("((path)=>[path,((locals)=>{})({{...locals,$path:path,[{}]:path}})])(api.scope({},locals.$path+{}))",slot_program(&b.values,lazy,&format!("{binding}/s/")),js(&format!("$scope{}",id.0)),id.0,js(&format!("/c{}",id.0))),
-                Slot::Value(e) => expr(e),
-                Slot::If(c, y, n) => format!(
-                    "({}? [true,{}]:[false,{}])",
-                    expr(c),
-                    slot_program(&y.values,lazy,&format!("{binding}/y/")),
-                    slot_program(&n.values,lazy,&format!("{binding}/n/"))
-                ),
-                Slot::Each(items, name, key, body) => format!(
-                    "{}.map(item=>((locals)=>{{const key={};return [key,((locals)=>{})({{...locals,$path:locals.$path+{}+JSON.stringify(key)}})];}})({{...locals,[{}]:item}}))",
-                    expr(items),
-                    expr(key),
-                    slot_program(&body.values,lazy,&format!("{binding}/e/")),
-                    js(&format!("/e{index}:")),
-                    js(name)
-                ),
-            };let code=format!("api.viewBinding({},()=>({code}))",js(&binding));if lazy{format!("()=>({code})")}else{code}})
+            .enumerate()
+            .map(|(index, s)| {
+                let binding = format!("{prefix}{index}");
+                let code = match s {
+                    Slot::Scope(id, b) => format!(
+                        "((path)=>[path,((locals)=>{})({{...locals,$path:path,[{}]:path}})])(api.scope({},locals.$path+{}))",
+                        slot_program(&b.values, &format!("{binding}/s/")),
+                        js(&format!("$scope{}", id.0)),
+                        id.0,
+                        js(&format!("/c{}", id.0))
+                    ),
+                    Slot::Value(e) => top_expr(e),
+                    Slot::If(c, y, n) => format!(
+                        "({}? [true,{}]:[false,{}])",
+                        top_expr(c),
+                        slot_program(&y.values, &format!("{binding}/y/")),
+                        slot_program(&n.values, &format!("{binding}/n/"))
+                    ),
+                    Slot::Each(items, name, key, body) => format!(
+                        "{}.map(item=>((locals)=>{{const key={};return [key,((locals)=>{})({{...locals,$path:locals.$path+{}+JSON.stringify(key)}})];}})({{...locals,[{}]:item}}))",
+                        top_expr(items),
+                        top_expr(key),
+                        slot_program(&body.values, &format!("{binding}/e/")),
+                        js(&format!("/e{index}:")),
+                        js(name)
+                    ),
+                };
+                format!("$slot({},()=>({code}))", js(&binding))
+            })
             .collect::<Vec<_>>()
             .join(",")
     )
+}
+fn uses_drag_nodes(nodes: &[crate::ir::Node]) -> bool {
+    let drag_attr = |k: &str| {
+        k.starts_with("drag:")
+            || matches!(
+                k,
+                "data-drag-scope"
+                    | "data-drag-source"
+                    | "data-drop-target"
+                    | "data-drag-preview"
+                    | "data-drag-disabled"
+            )
+    };
+    nodes.iter().any(|n| match n {
+        crate::ir::Node::Element {
+            attributes,
+            dynamic,
+            children,
+            ..
+        } => {
+            attributes.keys().any(|k| drag_attr(k))
+                || dynamic.keys().any(|k| drag_attr(k))
+                || uses_drag_nodes(children)
+        }
+        crate::ir::Node::If { yes, no, .. } => uses_drag_nodes(yes) || uses_drag_nodes(no),
+        crate::ir::Node::Each { children, .. }
+        | crate::ir::Node::Scope { children, .. }
+        | crate::ir::Node::Fragment { children, .. } => uses_drag_nodes(children),
+        crate::ir::Node::Slot { fallback, .. } => uses_drag_nodes(fallback),
+        crate::ir::Node::Text { .. } | crate::ir::Node::Host { .. } => false,
+    })
+}
+fn uses_drag(checked: &Checked<'_>) -> bool {
+    checked
+        .ir
+        .actors
+        .iter()
+        .any(|a| !a.interactions.is_empty() || uses_drag_nodes(&a.view))
 }
 fn asynchronous(body: &[crate::ir::Statement]) -> bool {
     body.iter().any(|s| match s {
@@ -769,21 +1213,77 @@ fn asynchronous(body: &[crate::ir::Statement]) -> bool {
         _ => false,
     })
 }
-fn actor_code(a: &Actor, lowered: &super::lowering::LoweredTemplate, folds: bool) -> String {
-    crate::limits::javascript(&actor_code_template(a, lowered, folds))
+fn actor_code(
+    a: &Actor,
+    lowered: &super::lowering::LoweredTemplate,
+    functions: &[crate::ir::Function],
+    folds: bool,
+    complete_values: bool,
+) -> String {
+    crate::limits::javascript(&actor_code_template(
+        a,
+        lowered,
+        functions,
+        folds,
+        complete_values,
+    ))
 }
 fn actor_code_template(
     a: &Actor,
     lowered: &super::lowering::LoweredTemplate,
+    functions: &[crate::ir::Function],
     folds: bool,
+    complete_values: bool,
 ) -> String {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTOR_TYPES.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    let mut fn_lazy_params: BTreeMap<String, Vec<bool>> = BTreeMap::new();
+    for f in functions {
+        let mask = f
+            .parameters
+            .iter()
+            .map(|p| !ir_must_eval(&f.body, &p.name, &fn_lazy_params))
+            .collect();
+        fn_lazy_params.insert(f.name.clone(), mask);
+    }
+    let has_shared = !functions.is_empty() && actor_has_user_call(a, lowered);
+    let mut derived_has_call = vec![false; a.derived.len()];
+    if has_shared {
+        loop {
+            let mut changed = false;
+            for (i, d) in a.derived.iter().enumerate() {
+                if !derived_has_call[i] && expr_reaches_user_call(&d.value, &derived_has_call) {
+                    derived_has_call[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+    ACTOR_TYPES.with(|cell| {
+        *cell.borrow_mut() = Some(TypeInterner {
+            fn_lazy_params,
+            has_shared,
+            derived_has_call,
+            ..TypeInterner::default()
+        });
+    });
+    let _guard = Guard;
     let helpers = if folds { FOLD_HELPERS } else { "" };
-    let interactions=a.interactions.iter().map(|i|format!("[{}]:(source,target)=>{{const locals={{$dragSource:source,$dragTarget:target}};const d=computed(token);return {};}}",js(&i.name),expr(&i.accept))).collect::<Vec<_>>().join(",");
+    let interactions=a.interactions.iter().map(|i|format!("[{}]:(source,target)=>{{const locals={{$dragSource:source,$dragTarget:target}};const d=computed(token);return {};}}",js(&i.name),top_expr(&i.accept))).collect::<Vec<_>>().join(",");
     let values = &lowered.values;
     let events=lowered.events.iter().map(|e|{
         let locals=(0..e.captures).map(|i|format!("[{}]:captures[{i}]",js(&format!("$capture{i}")))).collect::<Vec<_>>().join(",");
         let args=e.arguments.iter().map(expr).collect::<Vec<_>>().join(",");
-        format!("(interaction,captures)=>{{const locals={{{locals}}};const d=computed(token);return harden([{args}]);}}")
+        format!("(interaction,captures)=>{{const locals={{{locals}}};const d=computed(token);return {};}}",wrap_eval_if(e.arguments.iter().any(reaches_user_call), format!("harden([{args}])")))
     }).collect::<Vec<_>>().join(",");
     let actions = a
         .actions
@@ -808,7 +1308,7 @@ fn actor_code_template(
     let definitions = a
         .derived
         .iter()
-        .map(|d| format!("()=>{}", expr(&d.value)))
+        .map(|d| format!("()=>{}", top_expr(&d.value)))
         .collect::<Vec<_>>()
         .join(",");
     let resources = a
@@ -816,20 +1316,126 @@ fn actor_code_template(
         .iter()
         .map(|r| {
             format!(
-                "[{}]:{{enabled:()=>{{const locals={{}};const d=computed(token);return {}; }},inputs:()=>{{const locals={{}};const d=computed(token);return harden([{}, {}]);}}}}",
+                "[{}]:{{enabled:()=>{{const locals={{}};const d=computed(token);return {}; }},inputs:()=>{{const locals={{}};const d=computed(token);return {};}}}}",
                 js(&r.name),
-                r.when.as_ref().map(expr).unwrap_or("true".into()),
-                expr(&r.argument),
-                r.watch.as_ref().map(expr).unwrap_or("null".into())
+                r.when.as_ref().map(top_expr).unwrap_or("true".into()),
+                wrap_eval_if(
+                    reaches_user_call(&r.argument)
+                        || r.watch.as_ref().is_some_and(reaches_user_call),
+                    format!(
+                        "harden([{}, {}])",
+                        expr(&r.argument),
+                        r.watch.as_ref().map(expr).unwrap_or("null".into())
+                    )
+                )
             )
         })
         .collect::<Vec<_>>()
         .join(",");
-    let inspection = slot_program(values, true, "");
-    let values = slot_values(values);
-    format!(
-        "(()=>{{{helpers}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};return harden({{view:()=>{{const locals={{$path:''}};const d=computed(token);return harden({values});}},inspect:()=>{{const locals={{$path:''}};const d=computed(token);return harden({inspection});}},interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});}})()"
-    )
+    let slots = slot_program(values, "");
+    let mut emitted_fns: BTreeMap<String, String> = BTreeMap::new();
+    loop {
+        let pending: Vec<String> = ACTOR_TYPES.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|interner| {
+                    interner
+                        .used_fns
+                        .iter()
+                        .filter(|n| !emitted_fns.contains_key(*n))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        if pending.is_empty() {
+            break;
+        }
+        for name in pending {
+            let f = functions
+                .iter()
+                .find(|f| f.name == name)
+                .expect("checked ir::Function for UserCall");
+            let params = f
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("[{}]:$a[{i}]", js(&p.name)))
+                .collect::<Vec<_>>()
+                .join(",");
+            ACTOR_TYPES.with(|cell| {
+                if let Some(interner) = cell.borrow_mut().as_mut() {
+                    interner.active_lazy_params.clear();
+                    if let Some(mask) = interner.fn_lazy_params.get(&f.name).cloned() {
+                        for (p, is_lazy) in f.parameters.iter().zip(mask) {
+                            if is_lazy {
+                                interner.active_lazy_params.insert(p.name.clone());
+                            }
+                        }
+                    }
+                }
+            });
+            let fn_body = expr(&f.body);
+            ACTOR_TYPES.with(|cell| {
+                if let Some(interner) = cell.borrow_mut().as_mut() {
+                    interner.active_lazy_params.clear();
+                }
+            });
+            emitted_fns.insert(
+                name,
+                format!(
+                    "[{}]:(...$a)=>{{const locals={{{params}}};return {fn_body};}}",
+                    js(&f.name)
+                ),
+            );
+        }
+    }
+    let fns_decl = if emitted_fns.is_empty() {
+        String::new()
+    } else {
+        let entries: Vec<&str> = functions
+            .iter()
+            .filter_map(|f| emitted_fns.get(&f.name).map(String::as_str))
+            .collect();
+        format!(
+            "let $cb=null;const $run=f=>{{const o=$cb===null;if(o)$cb={{n:0}};try{{return f();}}finally{{if(o)$cb=null;}}}};const $call=(f,...a)=>{{const o=$cb===null;if(o)$cb={{n:0}};try{{if(++$cb.n>__IFC_LIMIT_function_steps__)throw Object.assign(Error('function step limit'),{{code:'VALUE_REJECTED'}});return f(...a);}}finally{{if(o)$cb=null;}}}};const $fn=harden({{{}}});",
+            entries.join(",")
+        )
+    };
+    let interner = ACTOR_TYPES
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_default();
+    let mut expr_helpers = String::new();
+    if interner.uses_thunk {
+        expr_helpers.push_str("const $th=f=>{let v,s=0;return()=>s?v:(v=f(),s=1,v)};");
+    }
+    if interner.uses_cat {
+        if complete_values {
+            expr_helpers.push_str(
+                "const $cat=(a,b)=>{if(a.length+b.length>268435440)throw Object.assign(Error('text limit'),{code:'VALUE_REJECTED'});return a+b;};",
+            );
+        } else {
+            expr_helpers.push_str(
+                "const $cat=(a,b)=>{if(a.length+b.length>Math.min(268435440,Math.max(__IFC_LIMIT_value_bytes__,__IFC_LIMIT_text_bytes__,__IFC_LIMIT_named_text_bytes__)*2))throw Object.assign(Error('text limit'),{code:'VALUE_REJECTED'});return a+b;};",
+            );
+        }
+    }
+    if interner.uses_app {
+        if complete_values {
+            expr_helpers.push_str(
+                "const $app=(a,b)=>{if(a.length>1000000)throw Object.assign(Error('list limit'),{code:'VALUE_REJECTED'});return[...a,b];};",
+            );
+        } else {
+            expr_helpers.push_str(
+                "const $app=(a,b)=>{if(a.length>__IFC_LIMIT_value_nodes__)throw Object.assign(Error('list limit'),{code:'VALUE_REJECTED'});return[...a,b];};",
+            );
+        }
+    }
+    let body = format!(
+        "{expr_helpers}{fns_decl}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
+    );
+    let (types_decl, body) = interner.finish(body);
+    format!("(()=>{{{helpers}{types_decl}{body}}})()")
 }
 pub(super) fn emit_mode_at(
     checked: &Checked<'_>,
@@ -877,6 +1483,10 @@ fn emit_environment_scoped(
             .collect();
         data.insert(d.name.clone(), json!({"fields":fields}));
     }
+    let complete_values = checked
+        .neutral
+        .as_ref()
+        .is_some_and(|n| json!(n.value_profile) == json!("complete"));
     let mut actors: Vec<_> = checked.ir
         .actors
         .iter()
@@ -895,7 +1505,7 @@ fn emit_environment_scoped(
             let lowered = super::lowering::lower(&a.view);
             let mut view_bindings = std::collections::BTreeMap::from([("view".to_owned(), a.span)]);
             lowered.diagnostic_bindings("", &mut view_bindings);
-            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":actor_code(a, &lowered, checked.ir.schema_version >= crate::ir::FOLD_SCHEMA_VERSION),"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
+            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":actor_code(a, &lowered, &checked.ir.functions, checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION, complete_values),"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
             config["viewBindings"] = json!(view_bindings);
             if !a.references.is_empty() {
                 config["references"] = json!(a.references.iter().map(|r| json!({"kind":r.kind,"key":r.key})).collect::<Vec<_>>());
@@ -927,13 +1537,30 @@ fn emit_environment_scoped(
     } else {
         String::new()
     };
-    let mut scalars = crate::language::builtins::scalars().clone();
-    if checked.formatting.is_some() {
-        scalars.extend(crate::language::formatting::scalars().clone());
-    }
-    scalars.extend(p.scalars.clone());
-    let config = json!({"nativeAria":{"roles":super::native_aria::roles(),"states":super::native_aria::states()},"features":checked.features,"scalars":scalars,"unions":checked.unions,"providers":checked.deployment.operations,"records":checked.schemas,"data":data,"actors":actors,"policy":{"actors":checked.authority.actors,"capabilities":checked.authority.capabilities,"operations":checked.authority.operations}});
-    let drag = super::drag::emit();
+    let runtime_schemas = super::runtime_schemas::select(checked);
+    let is_uix = checked.features.profile == super::profile::Profile::Uix1;
+    let native_aria = if is_uix {
+        json!({"roles":super::native_aria::roles(),"states":super::native_aria::states()})
+    } else {
+        json!({"roles":{},"states":{}})
+    };
+    let config = json!({"nativeAria":native_aria,"features":checked.features,"scalars":runtime_schemas.scalars,"unions":runtime_schemas.unions,"providers":checked.deployment.operations,"records":runtime_schemas.records,"data":data,"actors":actors,"policy":{"actors":checked.authority.actors,"capabilities":checked.authority.capabilities,"operations":checked.authority.operations}});
+    let has_feature = |name: &str| checked.features.required_features.iter().any(|f| f == name);
+    let has_adapter = |name: &str| {
+        checked.deployment.operations.values().any(|b| {
+            b.transport == crate::providers::Transport::Host && b.adapter.as_deref() == Some(name)
+        })
+    };
+    let has_editor = has_feature("UIX-07.editor");
+    let has_reader_v2 = has_feature("UIX-07.reader.v2");
+    let has_document_offsets = has_editor || has_reader_v2;
+    let has_reader = has_feature("UIX-07.reader") || has_reader_v2 || has_editor;
+    let has_documents = has_feature("UIX-07.values") || has_reader || has_editor;
+    let drag = if uses_drag(checked) {
+        super::drag::emit()
+    } else {
+        "const dragOverlaySlots=new WeakMap();function installDrag(){}function snapshotDragMotion(){return null;}function validateDragPlan(){}function publishDrags(){}function animateDragMotion(){}".into()
+    };
     let mut config = config;
     if let Some(neutral) = &checked.neutral {
         config["valueProfile"] = json!(neutral.value_profile);
@@ -1002,21 +1629,62 @@ fn emit_environment_scoped(
         } else {
             super::host::SOURCE
         },
-        super::host_adapters::SOURCE,
+        if has_adapter("canvas_points") {
+            super::host_adapters::SOURCE
+        } else {
+            "const hostAdapters={};"
+        },
         &navigation,
-        super::timers::SOURCE,
-        super::countdown::SOURCE,
+        if has_adapter("timer_once") {
+            super::timers::SOURCE
+        } else {
+            ""
+        },
+        if has_feature("UIX-06.countdown") {
+            super::countdown::SOURCE
+        } else {
+            ""
+        },
         if embedded.is_some() {
             super::services::EMBEDDED
         } else {
             super::services::SOURCE
         },
-        super::documents::SOURCE,
-        super::document_links::SOURCE,
-        super::document_reader::SOURCE,
-        super::document_editor_dom::SOURCE,
-        super::document_editor_controller::SOURCE,
-        super::document_editor_runtime::SOURCE,
+        if has_documents {
+            super::documents::SOURCE
+        } else {
+            "function documentServiceRequest(){fail('CAP_DENIED');}"
+        },
+        if has_documents {
+            super::document_links::SOURCE
+        } else {
+            "function documentLinkPolicy(){return {allowsExternal:()=>false,allowsRoute:()=>false};}"
+        },
+        if has_reader {
+            super::document_reader::SOURCE
+        } else {
+            "function validateDocumentReaders(){}"
+        },
+        if has_document_offsets {
+            super::document_editor_dom::OFFSETS
+        } else {
+            ""
+        },
+        if has_editor {
+            super::document_editor_dom::SOURCE
+        } else {
+            ""
+        },
+        if has_editor {
+            super::document_editor_controller::SOURCE
+        } else {
+            ""
+        },
+        if has_editor {
+            super::document_editor_runtime::SOURCE
+        } else {
+            "function editorOperation(){return false;}function editorServiceRequest(){fail('CAP_DENIED');}function validateDocumentEditors(){}"
+        },
         super::view_services::SOURCE,
     ]
     .join("\n");
@@ -1025,7 +1693,7 @@ fn emit_environment_scoped(
             "const globalStatus=null,report=()=>{{}};\nconst actors=new Map();let commits=0,scopeId=0,scheduled=false;\n{}\ntry{{\npnActivateSession();root.className=program.layout;\n{}\n{}\n{}\n{}\nreturn Object.freeze({{dispose:pnDispose}});\n}}catch(error){{pnDispose();throw error;}}",
             crate::runtime::provider::LIFETIME,
             crate::render::reconcile::SOURCE,
-            crate::runtime::emit_provider(),
+            crate::runtime::emit_provider(has_documents),
             web_runtime,
             super::bootstrap::EMBEDDED,
         )
@@ -1035,7 +1703,7 @@ fn emit_environment_scoped(
             format_args!(
                 "{}\n{}",
                 crate::render::reconcile::SOURCE,
-                crate::runtime::emit()
+                crate::runtime::emit(has_documents)
             ),
             web_runtime,
             super::bootstrap::SOURCE
@@ -1044,7 +1712,7 @@ fn emit_environment_scoped(
     let runtime = if super::assets::enabled(checked) {
         if embedded.is_some() {
             match asset_urls {
-                Some(urls) => super::assets::extend_inline(runtime, urls),
+                Some(urls) => super::assets::extend_inline(runtime, urls, has_reader, has_editor),
                 None => super::assets::extend_embedded(runtime),
             }
         } else {
@@ -1058,7 +1726,7 @@ fn emit_environment_scoped(
     } else {
         runtime
     };
-    let runtime = if checked.ir.schema_version >= crate::ir::FOLD_SCHEMA_VERSION {
+    let runtime = if checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION {
         runtime.replacen("const apiFor=a=>harden({", r#"const apiFor=a=>harden({
  foldCheck:(value,type)=>harden(typedLocal(a,value,type)),
  foldTextLimits:type=>{if(type==='text')return harden([__IFC_LIMIT_text_bytes__,__IFC_LIMIT_text_bytes__]);const t=type.record&&program.scalars[type.record];if(t?.kind!=='text')fail('TYPE_DENIED');return harden([t.max_utf8_bytes,t.max_utf16_units??t.max_utf8_bytes]);},
@@ -1066,7 +1734,9 @@ fn emit_environment_scoped(
     } else {
         runtime
     };
-    let runtime = if checked.ir.schema_version >= crate::ir::COLLECTION_SCHEMA_VERSION {
+    let runtime = if has_documents
+        && checked.ir.base_schema_version >= crate::ir::COLLECTION_SCHEMA_VERSION
+    {
         runtime.replacen(
             "const apiFor=a=>harden({",
             &format!(
@@ -1098,16 +1768,9 @@ fn emit_environment_scoped(
     {
         super::anchors::extend(
             runtime,
-            checked
-                .features
-                .required_features
-                .iter()
-                .any(|f| f == "UIX-07.reader.v2"),
-            checked
-                .features
-                .required_features
-                .iter()
-                .any(|f| f == "UIX-07.editor.anchors"),
+            has_reader_v2,
+            has_feature("UIX-07.editor.anchors"),
+            has_editor,
         )
     } else {
         runtime

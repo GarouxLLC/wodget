@@ -737,14 +737,52 @@ pub(crate) fn check_bodies(
     super::references::declarations(p)?;
     let authority = super::authority::Authority::from(&policy);
     let mut resolution_work = super::resolver::WorkBudget::default();
-    for f in &p.functions {
+    let compile_plan = super::check::plan_compile_shared_functions(p)?;
+    let mut compile_shared = BTreeMap::new();
+    let mut checked_fns = BTreeSet::new();
+    for &(idx, call_depth) in &compile_plan.order {
+        if crate::check::unique(
+            p.functions[idx].parameters.iter().map(|p| p.name.as_str()),
+            "parameter",
+        )
+        .is_ok()
+            && let Some((shared, (budget_res, fn_budget, fn_warnings, _))) =
+                super::check::precheck_shared_function(
+                    p,
+                    idx,
+                    call_depth,
+                    None,
+                    &authority,
+                    target,
+                    &compile_shared,
+                    Some(&compile_shared),
+                    Some(&compile_plan.fn_info),
+                )
+        {
+            let span = p.functions[idx].span;
+            budget_res.map_err(|error| error.with_fallback_span(span))?;
+            resolution_work
+                .merge_budget(&fn_budget)
+                .map_err(|error| error.with_fallback_span(span))?;
+            warnings.extend(fn_warnings);
+            checked_fns.insert(idx);
+            compile_shared.insert(p.functions[idx].name.clone(), std::sync::Arc::new(shared));
+        }
+    }
+    for (idx, f) in p.functions.iter().enumerate() {
         crate::check::unique(f.parameters.iter().map(|p| p.name.as_str()), "parameter")?;
+        if checked_fns.contains(&idx) {
+            continue;
+        }
         let mut resolver = crate::ir::Resolver::in_environment(
             p,
             super::environment::Environment::function(f),
             &authority,
             target,
-        )?;
+        )?
+        .with_shared_functions(&compile_shared)
+        .with_compile_shared_functions(&compile_shared)
+        .with_function_info(&compile_plan.fn_info);
         for parameter in &f.parameters {
             resolver.locals.insert(
                 parameter.name.clone(),
@@ -772,6 +810,10 @@ pub(crate) fn check_bodies(
         p,
         &authority,
         target,
+        Some(&compile_shared),
+        Some(&compile_shared),
+        None,
+        Some(&compile_plan.fn_info),
         &mut resolution_work,
         &mut warnings,
         &mut false,
@@ -895,7 +937,10 @@ pub(crate) fn check_bodies(
             super::environment::Environment::actor(actor),
             &authority,
             target,
-        )?;
+        )?
+        .with_shared_functions(&compile_shared)
+        .with_compile_shared_functions(&compile_shared)
+        .with_function_info(&compile_plan.fn_info);
         for parameter in &b.parameters {
             resolver.locals.insert(
                 parameter_name(&parameter.name),

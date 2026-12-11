@@ -24,6 +24,54 @@ whole-compiler proof or noninterference claim.
 - **Pinned third-party runtime:** Emitted web bundles include the pinned SES
   `2.3.0` runtime (`vendor/ses-2.3.0.umd.min.js`) and its upstream license
   notices unchanged.
+- **Feature-gated target emission:** Actor `view` and `inspect` paths evaluate a
+  single shared slot program parameterized by laziness, and optional web runtime
+  subsystems (document value store/services, document reader, document editor,
+  drag engine, canvas/timer host adapters, and `web-uix-1` ARIA tables) emit
+  only when admitted by `Checked`, falling back to fail-closed stubs otherwise.
+- **Reachable runtime schemas and interned type descriptors:** Compile-time
+  checking retains every declared record, union, and scalar in `Checked`, while
+  emitted `program` metadata prunes unreachable imported module (`M$...`)
+  schemas and actor code interns repeated structured type descriptors into
+  frozen `$t` tables.
+- **Call-by-value `Let` parameter binding:** Pure `fn` arguments referenced
+  multiple times on non-trivial expressions bind once through `ExprKind::Let`
+  (selecting IR 54/55 when present), preserving exact per-field and control
+  flow-contract precision without exponential expression-tree cloning.
+- **Shared multi-call pure function emission:** Acyclic pure `fn` definitions
+  (excluding reference, anchor, and formatting-option types; helper calls
+  inside formatting option constructors, formatting builtins, and
+  formatting-sensitive wrapper parameters always inline during both planning
+  and resolution so known primitive constants stay visible to formatting
+  validation while unrelated wrapper arguments retain normal sharing and `Let`
+  binding) are selected per actor over reachable bodies only, charging only
+  marginal inlining bytes (so identity helpers always stay inline), reassessing
+  candidate helpers against the call sites that survive after callers are
+  shared, and sharing only when savings beat inline body, call-site, table,
+  and wrapper overhead (or keep diamond call graphs compact). The planner counts
+  prop defaults only at mounts that omit the prop. It follows selected fills
+  through forwarded slots and combines repeated call counts for mounts with
+  equivalent formatting demand. Formatting analysis and its pending planner
+  work use the compiler's per-owner and aggregate composition limits. Distinct
+  per-actor callee-sharing combinations (including shared callees reachable
+  through inlined helpers) lower to deduplicated `ir.functions` variants, each
+  charging its aggregate compiler budget on first construction, so one actor's
+  sharing choices never alter another actor's nested shared-call count. Unused components are type-checked with compile-only
+  sharing so deep helper graphs stay bounded, while serialized `ir.components`
+  transitively prunes any unused component that references compile-only
+  helpers or another pruned component so every retained `Scope.definition` and
+  `UserCall` resolves. Selected live functions lower into `ir.functions` and
+  `ExprKind::UserCall` (selecting IR 56/57 when present) and emit once per
+  referencing actor in a hardened `$fn` table. The dedicated `function_steps`
+  runtime limit (default `100000`, independent of `fold_steps`) bounds shared
+  calls across one top-level expression evaluation that can reach a shared
+  call (directly or via a derived value: a leaf view/inspect slot, branch/loop
+  header, derived definition, event/activation/event-policy evaluator,
+  resource guard/input, interaction guard, or action statement expression) via
+  `$run`, resetting on normal return or thrown error so the next independent
+  evaluation starts with a fresh budget while unrelated expressions omit
+  `$run`. Flow-contract lowering evaluates shared bodies with per-call-site
+  symbolic arguments.
 
 ## Provider-neutral targets (`pn2`)
 
