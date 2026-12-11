@@ -1727,6 +1727,11 @@ lockdown();
 (function () {{
   const approved = {environment};
   const root = document.getElementById('app');
+  // The embedded runtime disposes its mount on pagehide. A cached document
+  // resumes without running this host script again.
+  window.addEventListener('pageshow', function (event) {{
+    if (event.persisted) window.location.reload();
+  }});
   const panel = document.getElementById('preview-panel');
   document.getElementById('preview-close').addEventListener('click', function () {{
     panel.hidden = true;
