@@ -236,6 +236,7 @@ fn package() -> Package {
         instance_scope: InstanceScope::Invocation,
         implementation_digest: hash(),
         source_digest: None,
+        allowed_imports: vec![],
         configuration: Configuration {
             contract_digest: id.clone(),
             schema: Type::Bool,

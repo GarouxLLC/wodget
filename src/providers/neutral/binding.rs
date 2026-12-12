@@ -54,11 +54,39 @@ pub struct Manifest {
     pub trust: Trust,
     pub instance_scope: InstanceScope,
     /// Opaque identity attested by the embedding host for trusted runtime
-    /// callables; source bytes are separately pinned for all source-based modes.
+    /// callables; source bytes (or `.wasm` module bytes for `ConfinedWasm`)
+    /// are separately pinned for all source-based and confined modes.
     pub implementation_digest: String,
     pub source_digest: Option<String>,
+    /// Optional explicit WASM module import allowlist (e.g. `module.name` or
+    /// bounded identifiers). Valid only for `Trust::ConfinedWasm`; defaults to
+    /// empty (`[]`, zero ambient imports) and is omitted from canonical JSON
+    /// when empty so existing non-WASM binding digests remain unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_imports: Vec<String>,
     pub configuration: Configuration,
     pub exports: BTreeMap<String, Export>,
+}
+
+/// Validates a bounded WebAssembly import identifier declared in
+/// `Manifest::allowed_imports` (ASCII alphanumeric and `_./:-` only).
+pub fn wasm_import_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= crate::limits::provider_identifier_bytes()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_./:-".contains(&b))
+}
+
+/// Rejects `allowed_imports` in raw JSON for non-WASM bindings even when set to
+/// an explicit empty array (`[]`), before typed deserialization defaults it.
+pub(crate) fn expect_wasm_fields(tree: &Value) -> Result<()> {
+    if tree.get("allowed_imports").is_some()
+        && tree.get("trust").and_then(Value::as_str) != Some("confined_wasm")
+    {
+        return Err(Error::Schema);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +113,7 @@ pub fn parse(raw: &str, contracts: &BTreeMap<String, CheckedContract>) -> Result
         crate::limits::provider_schema_work(),
     )?;
     super::expect_abi(&value)?;
+    expect_wasm_fields(&value)?;
     validate(
         serde_json::from_value(value).map_err(|_| Error::Schema)?,
         contracts,
@@ -112,7 +141,7 @@ pub fn validate(
     {
         return Err(Error::Identity);
     }
-    if manifest.delivery == Delivery::Bundled || manifest.trust == Trust::ConfinedAdapter {
+    if manifest.delivery == Delivery::Bundled || manifest.trust.requires_source_digest() {
         if !manifest
             .source_digest
             .as_deref()
@@ -123,6 +152,19 @@ pub fn validate(
     } else if manifest.source_digest.is_some() {
         // A function.toString/source hash is not trusted callable attestation.
         return Err(Error::Identity);
+    }
+    if manifest.trust.is_confined_wasm() {
+        if manifest.allowed_imports.len() > crate::limits::provider_declarations() {
+            return Err(Error::Budget);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for import in &manifest.allowed_imports {
+            if !wasm_import_identifier(import) || !seen.insert(import.as_str()) {
+                return Err(Error::Schema);
+            }
+        }
+    } else if !manifest.allowed_imports.is_empty() {
+        return Err(Error::Schema);
     }
     if manifest.exports.is_empty()
         || manifest.exports.len() > crate::limits::provider_declarations()

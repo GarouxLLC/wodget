@@ -94,6 +94,15 @@ struct Identity<'a> {
     operation: &'a str,
     kind: Kind,
 }
+fn trust_label(trust: Trust) -> &'static str {
+    // Exhaustive match forces any new Trust mode through this bridge review.
+    match trust {
+        Trust::TrustedHost => "trusted_host",
+        Trust::ConfinedAdapter => "confined_adapter",
+        Trust::ConfinedWasm => "confined_wasm",
+    }
+}
+
 fn grant(
     symbols: &mut Symbols,
     id: Identity<'_>,
@@ -107,7 +116,7 @@ fn grant(
             id.binding,
             id.binding_digest,
             id.delivery,
-            id.trust,
+            trust_label(id.trust),
         ))?,
         export: symbols.intern(("export", id.export, id.contract, id.operation))?,
         plan: port_identity(symbols, port)?,
@@ -365,5 +374,153 @@ mod tests {
             symbols.intern(("actor", "é")).unwrap(),
             symbols.intern(("actor", "e\u{301}")).unwrap()
         );
+    }
+
+    #[test]
+    fn confined_wasm_and_mixed_trusted_host_pass_verified_effect_plan_checker() {
+        // Pure ConfinedWasm binding
+        let (mut req_wasm, mut pol_wasm) = fixture();
+        req_wasm["operations"][0]["trust"] = "confined_wasm".into();
+        pol_wasm["bindings"]["local.service"]["trust"] = "confined_wasm".into();
+        let checked = run(&req_wasm, &pol_wasm).unwrap();
+        assert_eq!(checked.operations, 1);
+        assert_eq!(checked.effects, 1);
+        assert_eq!(checked.transport_ports, 1);
+        assert_eq!(checked.declared_sha256, checked.approved_sha256);
+
+        // Trust mismatch (requested confined_wasm vs approved trusted_host / confined_adapter) is denied.
+        for wrong in ["trusted_host", "confined_adapter"] {
+            let mut bad_pol = pol_wasm.clone();
+            bad_pol["bindings"]["local.service"]["trust"] = wrong.into();
+            assert_eq!(run(&req_wasm, &bad_pol).err(), Some(Error::Identity));
+        }
+
+        // Mixed ConfinedWasm + TrustedHost (injected JS) in the same app
+        let req_mixed = json!({
+            "schema_version": 2,
+            "operations": [
+                {
+                    "origin": {"file": null, "line": 1, "column": 1},
+                    "sink": 0,
+                    "trigger": "actor_invocation",
+                    "lifetime": "invocation",
+                    "actor": "main",
+                    "capability": "fetch_items",
+                    "binding": "cap.wasm_gateway",
+                    "binding_digest": "a".repeat(64),
+                    "export": "list",
+                    "contract_digest": "b".repeat(64),
+                    "operation": "list",
+                    "kind": "query",
+                    "delivery": "runtime",
+                    "trust": "confined_wasm",
+                    "limits": super::super::contract::Limits::default(),
+                    "ports": {
+                        "wire.request": {
+                            "direction": "egress",
+                            "family": "transport",
+                            "audience": "items-api",
+                            "destination": "https://items.invalid",
+                            "plan_digest": "c".repeat(64)
+                        }
+                    },
+                    "input_sources": [],
+                    "control_sources": []
+                },
+                {
+                    "origin": {"file": null, "line": 2, "column": 1},
+                    "sink": 1,
+                    "trigger": "actor_invocation",
+                    "lifetime": "invocation",
+                    "actor": "main",
+                    "capability": "save_note",
+                    "binding": "cap.js_host",
+                    "binding_digest": "1".repeat(64),
+                    "export": "save",
+                    "contract_digest": "2".repeat(64),
+                    "operation": "save",
+                    "kind": "mutation",
+                    "delivery": "runtime",
+                    "trust": "trusted_host",
+                    "limits": super::super::contract::Limits::default(),
+                    "ports": {
+                        "wire.request": {
+                            "direction": "egress",
+                            "family": "transport",
+                            "audience": "notes-api",
+                            "destination": "https://notes.invalid",
+                            "plan_digest": "3".repeat(64)
+                        }
+                    },
+                    "input_sources": [],
+                    "control_sources": []
+                }
+            ]
+        });
+        let pol_mixed = json!({
+            "schema_version": 2,
+            "actors": {
+                "main": {
+                    "fetch_items": {"binding": "cap.wasm_gateway", "export": "list"},
+                    "save_note": {"binding": "cap.js_host", "export": "save"}
+                }
+            },
+            "bindings": {
+                "cap.wasm_gateway": {
+                    "digest": "a".repeat(64),
+                    "delivery": "runtime",
+                    "trust": "confined_wasm",
+                    "exports": {
+                        "list": {
+                            "contract_digest": "b".repeat(64),
+                            "operation": "list",
+                            "kind": "query",
+                            "limits": super::super::contract::Limits::default(),
+                            "ports": {
+                                "wire.request": {
+                                    "direction": "egress",
+                                    "family": "transport",
+                                    "audience": "items-api",
+                                    "destination": "https://items.invalid",
+                                    "plan_digest": "c".repeat(64)
+                                }
+                            }
+                        }
+                    }
+                },
+                "cap.js_host": {
+                    "digest": "1".repeat(64),
+                    "delivery": "runtime",
+                    "trust": "trusted_host",
+                    "exports": {
+                        "save": {
+                            "contract_digest": "2".repeat(64),
+                            "operation": "save",
+                            "kind": "mutation",
+                            "limits": super::super::contract::Limits::default(),
+                            "ports": {
+                                "wire.request": {
+                                    "direction": "egress",
+                                    "family": "transport",
+                                    "audience": "notes-api",
+                                    "destination": "https://notes.invalid",
+                                    "plan_digest": "3".repeat(64)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mixed_ok = run(&req_mixed, &pol_mixed).unwrap();
+        assert_eq!(mixed_ok.operations, 2);
+        assert_eq!(mixed_ok.effects, 2);
+        assert_eq!(mixed_ok.transport_ports, 2);
+        assert_eq!(mixed_ok.declared_sha256, mixed_ok.approved_sha256);
+
+        // Swapping trust modes between the two bindings fails closed.
+        let mut swapped = pol_mixed.clone();
+        swapped["bindings"]["cap.wasm_gateway"]["trust"] = "trusted_host".into();
+        assert_eq!(run(&req_mixed, &swapped).err(), Some(Error::Identity));
     }
 }

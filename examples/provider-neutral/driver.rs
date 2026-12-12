@@ -99,6 +99,11 @@ pub fn install_host(
                 Trust::ConfinedAdapter => {
                     format!("source:{}", serde_json::to_string(PROVIDER).unwrap())
                 }
+                Trust::ConfinedWasm => {
+                    unreachable!(
+                        "confined_wasm is hosted by the WASM backend, not the SES provider-neutral driver"
+                    )
+                }
             };
             format!(
                 "{}:{{implementation_digest:approved.implementation_digest,{implementation}}}",
