@@ -8,12 +8,13 @@ use crate::value::{ScalarSpec, Value};
 
 pub const ABI_VERSION: u32 = 1;
 pub const WIR_MAGIC: [u8; 4] = *b"WIR1";
-pub const WIR_VERSION: u32 = 1;
+pub const WIR_VERSION_V1: u32 = 1;
+pub const WIR_VERSION: u32 = 2;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 
-pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_VEC_LEN: usize = 8192;
-pub const MAX_STR_BYTES: usize = 1024 * 1024;
+pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_VEC_LEN: usize = 32_768;
+pub const MAX_STR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AST_DEPTH: usize = 128;
 
 // Error status codes (< 0).
@@ -49,6 +50,7 @@ pub const POLICY_PREVENT_DEFAULT: u8 = 1 << 0;
 pub const POLICY_STOP_PROPAGATION: u8 = 1 << 1;
 pub const POLICY_INPUT_BINDING: u8 = 1 << 2;
 pub const POLICY_SUBMIT: u8 = 1 << 3;
+pub const POLICY_TEXTKEYDOWN: u8 = 1 << 4;
 
 // Patch opcodes.
 pub const OP_MOUNT_ROOT: u8 = 0x00;
@@ -64,6 +66,7 @@ pub const OP_REMOVE_NODE: u8 = 0x09;
 pub const OP_SYNC_DIALOG: u8 = 0x0A;
 pub const OP_SYNC_POPOVER: u8 = 0x0B;
 pub const OP_FOCUS_NODE: u8 = 0x0C;
+pub const OP_SYNC_HOST: u8 = 0x0D;
 
 // Effect intent opcodes.
 pub const EFFECT_FETCH: u8 = 0x01;
@@ -77,6 +80,7 @@ pub struct Program {
     pub data_stores: Vec<DataStore>,
     pub functions: Vec<Function>,
     pub actors: Vec<Actor>,
+    pub style_params: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -458,6 +462,7 @@ pub enum Node {
     Scope {
         name: String,
         instance: u32,
+        reference_aliases: Vec<(Expr, Expr)>,
         children: Vec<Node>,
     },
     Slot {
@@ -467,7 +472,8 @@ pub enum Node {
     Host {
         operation: String,
         argument: Expr,
-        event: EventBinding,
+        event: Box<EventBinding>,
+        reference: Option<Box<Expr>>,
         attributes: Vec<(String, String)>,
     },
 }
@@ -489,6 +495,7 @@ pub enum EventPayload {
         repeat: bool,
         composing: bool,
         value: String,
+        time_stamp: f64,
     },
     Pointer {
         mods: u8,
@@ -592,6 +599,12 @@ pub enum PatchOp {
     FocusNode {
         node_id: u32,
         prevent_scroll: bool,
+    },
+    SyncHost {
+        node_id: u32,
+        operation: String,
+        listener_id: u32,
+        arg_json: String,
     },
 }
 
@@ -1032,7 +1045,7 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    pub fn read_node(&mut self, depth: usize) -> Result<Node, i32> {
+    pub fn read_node(&mut self, depth: usize, version: u32) -> Result<Node, i32> {
         if depth > MAX_AST_DEPTH {
             return Err(ERR_LIMIT_EXCEEDED);
         }
@@ -1061,37 +1074,63 @@ impl<'a> Decoder<'a> {
                     let e = d.read_expr(next)?;
                     Ok((name, e))
                 })?,
-                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next, version))?,
             }),
             2 => Ok(Node::If {
                 condition: self.read_expr(next)?,
-                yes: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
-                no: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+                yes: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next, version))?,
+                no: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next, version))?,
             }),
             3 => Ok(Node::Each {
                 items: self.read_expr(next)?,
                 name: self.read_str()?,
                 key: self.read_expr(next)?,
-                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next, version))?,
             }),
             4 => Ok(Node::Fragment {
-                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next, version))?,
             }),
-            5 => Ok(Node::Scope {
-                name: self.read_str()?,
-                instance: self.read_u32()?,
-                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
-            }),
+            5 => {
+                let name = self.read_str()?;
+                let instance = self.read_u32()?;
+                let reference_aliases = if version >= WIR_VERSION {
+                    self.read_vec(MAX_VEC_LEN, |d| {
+                        Ok((d.read_expr(next)?, d.read_expr(next)?))
+                    })?
+                } else {
+                    Vec::new()
+                };
+                let children = self.read_vec(MAX_VEC_LEN, |d| d.read_node(next, version))?;
+                Ok(Node::Scope {
+                    name,
+                    instance,
+                    reference_aliases,
+                    children,
+                })
+            }
             6 => Ok(Node::Slot {
                 name: self.read_str()?,
-                fallback: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+                fallback: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next, version))?,
             }),
-            7 => Ok(Node::Host {
-                operation: self.read_str()?,
-                argument: self.read_expr(next)?,
-                event: self.read_event_binding(next)?,
-                attributes: self.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_str()?)))?,
-            }),
+            7 => {
+                let operation = self.read_str()?;
+                let argument = self.read_expr(next)?;
+                let event = Box::new(self.read_event_binding(next)?);
+                let reference = if version >= WIR_VERSION {
+                    self.read_opt(|d| Ok(Box::new(d.read_expr(next)?)))?
+                } else {
+                    None
+                };
+                let attributes =
+                    self.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_str()?)))?;
+                Ok(Node::Host {
+                    operation,
+                    argument,
+                    event,
+                    reference,
+                    attributes,
+                })
+            }
             _ => Err(ERR_INVALID_TAG),
         }
     }
@@ -1110,7 +1149,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if version != WIR_VERSION {
+    if version != WIR_VERSION_V1 && version != WIR_VERSION {
         return Err(ERR_BAD_MAGIC);
     }
 
@@ -1208,7 +1247,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
                 body: d2.read_vec(MAX_VEC_LEN, |d3| d3.read_stmt(0))?,
             })
         })?;
-        let view = d.read_vec(MAX_VEC_LEN, |d2| d2.read_node(0))?;
+        let view = d.read_vec(MAX_VEC_LEN, |d2| d2.read_node(0, version))?;
         Ok(Actor {
             name,
             reads,
@@ -1223,6 +1262,11 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             view,
         })
     })?;
+    let style_params = if version >= WIR_VERSION {
+        d.read_vec(MAX_VEC_LEN, |d2| Ok((d2.read_str()?, d2.read_str()?)))?
+    } else {
+        Vec::new()
+    };
 
     d.finish()?;
     Ok(Program {
@@ -1231,6 +1275,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         data_stores,
         functions,
         actors,
+        style_params,
     })
 }
 
@@ -1251,14 +1296,28 @@ pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
                         number,
                     }
                 }
-                2 => EventPayload::Key {
-                    key: d.read_str()?,
-                    code: d.read_str()?,
-                    mods: d.read_u8()?,
-                    repeat: d.read_bool()?,
-                    composing: d.read_bool()?,
-                    value: d.read_str()?,
-                },
+                2 => {
+                    let key = d.read_str()?;
+                    let code = d.read_str()?;
+                    let mods = d.read_u8()?;
+                    let repeat = d.read_bool()?;
+                    let composing = d.read_bool()?;
+                    let value = d.read_str()?;
+                    let time_stamp = if d.remaining() >= 8 {
+                        d.read_f64()?
+                    } else {
+                        0.0
+                    };
+                    EventPayload::Key {
+                        key,
+                        code,
+                        mods,
+                        repeat,
+                        composing,
+                        value,
+                        time_stamp,
+                    }
+                }
                 3 => EventPayload::Pointer {
                     mods: d.read_u8()?,
                     x: d.read_f64()?,
@@ -1385,6 +1444,12 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
         OP_FOCUS_NODE => Ok(PatchOp::FocusNode {
             node_id: d.read_u32()?,
             prevent_scroll: d.read_bool()?,
+        }),
+        OP_SYNC_HOST => Ok(PatchOp::SyncHost {
+            node_id: d.read_u32()?,
+            operation: d.read_str()?,
+            listener_id: d.read_u32()?,
+            arg_json: d.read_str()?,
         }),
         _ => Err(ERR_INVALID_TAG),
     })?;
@@ -1930,11 +1995,16 @@ pub mod encode {
                 Node::Scope {
                     name,
                     instance,
+                    reference_aliases,
                     children,
                 } => {
                     self.write_u8(5);
                     self.write_str(name);
                     self.write_u32(*instance);
+                    self.write_vec(reference_aliases, |e, (consumer, exported)| {
+                        e.write_expr(consumer);
+                        e.write_expr(exported);
+                    });
                     self.write_vec(children, Self::write_node);
                 }
                 Node::Slot { name, fallback } => {
@@ -1946,12 +2016,14 @@ pub mod encode {
                     operation,
                     argument,
                     event,
+                    reference,
                     attributes,
                 } => {
                     self.write_u8(7);
                     self.write_str(operation);
                     self.write_expr(argument);
                     self.write_event_binding(event);
+                    self.write_opt(reference, |e, r| e.write_expr(r));
                     self.write_vec(attributes, |e, (k, v)| {
                         e.write_str(k);
                         e.write_str(v);
@@ -2055,6 +2127,10 @@ pub mod encode {
             });
             e.write_vec(&actor.view, Encoder::write_node);
         });
+        e.write_vec(&program.style_params, |e, (k, u)| {
+            e.write_str(k);
+            e.write_str(u);
+        });
         e.into_bytes()
     }
 
@@ -2089,6 +2165,7 @@ pub mod encode {
                         repeat,
                         composing,
                         value,
+                        time_stamp,
                     } => {
                         e.write_u8(2);
                         e.write_str(key);
@@ -2097,6 +2174,7 @@ pub mod encode {
                         e.write_bool(*repeat);
                         e.write_bool(*composing);
                         e.write_str(value);
+                        e.write_f64(*time_stamp);
                     }
                     EventPayload::Pointer {
                         mods,
@@ -2294,6 +2372,18 @@ pub mod encode {
                 e.write_u8(OP_FOCUS_NODE);
                 e.write_u32(*node_id);
                 e.write_bool(*prevent_scroll);
+            }
+            PatchOp::SyncHost {
+                node_id,
+                operation,
+                listener_id,
+                arg_json,
+            } => {
+                e.write_u8(OP_SYNC_HOST);
+                e.write_u32(*node_id);
+                e.write_str(operation);
+                e.write_u32(*listener_id);
+                e.write_str(arg_json);
             }
         });
         e.write_vec(effects, |e, eff| match eff {

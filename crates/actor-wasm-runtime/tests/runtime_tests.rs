@@ -3,9 +3,10 @@ use actor_wasm_runtime::{
         ABI_VERSION, Action, Actor, BinaryOp, CONC_DROP, CursorOptions, DataStore, ERR_BAD_MAGIC,
         ERR_INVALID_TAG, ERR_TRAILING_BYTES, ERR_TRUNCATED, EffectIntent, EventBinding, EventInput,
         EventPayload, Expr, FamilyOptions, FieldBinding, Function, Interaction, LIFE_ACTOR,
-        MatchArm, MatchPattern, Node, OP_MUTATION, OP_QUERY, OperationSpec, POLICY_INPUT_BINDING,
-        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, POLICY_SUBMIT, PatchOp, Program,
-        PropValue, Resource, ResponseFrame, Stmt, decode_program, decode_response_frame,
+        MatchArm, MatchPattern, Node, OP_MUTATION, OP_QUERY, OP_STREAM, OperationSpec,
+        POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, POLICY_SUBMIT,
+        POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue, Resource, ResponseFrame, Stmt,
+        decode_program, decode_response_frame,
         encode::{
             encode_deliver_error, encode_deliver_response, encode_event_input, encode_program,
         },
@@ -64,10 +65,20 @@ fn load_and_mount(program: &Program) -> (Runtime, ResponseFrame) {
 }
 
 fn dispatch(rt: &mut Runtime, event: EventInput) -> ResponseFrame {
+    let (rc, frame) = dispatch_rc(rt, event);
+    assert!(rc >= 0, "dispatch failed with rc={rc}");
+    frame
+}
+
+fn dispatch_rc(rt: &mut Runtime, event: EventInput) -> (i32, ResponseFrame) {
     let bytes = encode_event_input(&event);
     let len = rt.set_input_bytes(&bytes).expect("set input");
-    assert_eq!(rt.dispatch_event_from_input(len), 0);
-    decode_response_frame(rt.output()).expect("decode event frame")
+    let rc = rt.dispatch_event_from_input(len);
+    assert!(rc >= 0, "dispatch failed with rc={rc}");
+    (
+        rc,
+        decode_response_frame(rt.output()).expect("decode event frame"),
+    )
 }
 
 fn deliver_ok(rt: &mut Runtime, effect_id: u32, json: &str) -> ResponseFrame {
@@ -139,6 +150,7 @@ fn wir_roundtrip_and_malformed_rejection() {
             },
         }],
         actors: vec![actor],
+        style_params: vec![("--ui-pane-width".into(), "px".into())],
     };
 
     let encoded = encode_program(&program);
@@ -325,6 +337,7 @@ fn expressions_functions_transforms_fold_and_changes() {
             },
         }],
         actors: vec![actor],
+        style_params: vec![],
     };
 
     let (_rt, frame) = load_and_mount(&program);
@@ -477,6 +490,7 @@ fn resumable_await_continuation_and_concurrency_drop() {
         data_stores: vec![],
         functions: vec![],
         actors: vec![actor],
+        style_params: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -757,6 +771,7 @@ fn resource_family_cursor_append_parent_when_and_invalidate() {
         data_stores: vec![],
         functions: vec![],
         actors: vec![actor],
+        style_params: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1005,6 +1020,7 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
         data_stores: vec![],
         functions: vec![],
         actors: vec![actor],
+        style_params: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1165,6 +1181,7 @@ fn for_loop_with_await_and_scoped_component_references() {
     actor.view.push(Node::Scope {
         name: "Panel".into(),
         instance: 7,
+        reference_aliases: vec![],
         children: vec![
             Node::Element {
                 tag: "button".into(),
@@ -1233,6 +1250,7 @@ fn for_loop_with_await_and_scoped_component_references() {
         data_stores: vec![],
         functions: vec![],
         actors: vec![actor],
+        style_params: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1335,10 +1353,879 @@ fn c_abi_exports_smoke() {
         data_stores: vec![],
         functions: vec![],
         actors: vec![actor],
+        style_params: vec![],
     };
     let bytes = encode_program(&program);
     let ptr = actor_wasm_runtime::actor_input_ptr(bytes.len() as u32);
     assert_ne!(ptr, 0);
     // Write via safe Runtime test path isn't needed for smoke; test dispose cleanly.
     assert_eq!(actor_wasm_runtime::actor_dispose(), 0);
+}
+
+#[test]
+fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
+    // Actor 0 ("shell") watches a persistent `location` stream, writes `workspace.theme` via Invoke,
+    // and renders a `route:navigate` anchor.
+    let mut shell = empty_actor("shell");
+    shell.reads.push("workspace".into());
+    shell.resources.push(Resource {
+        name: "current_route".into(),
+        operation: "location".into(),
+        op_kind: OP_STREAM,
+        query: None,
+        argument: Expr::Record(vec![]),
+        when: None,
+        watch: None,
+        ready: Some("on_route".into()),
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+    shell.state.push(("seen_routes".into(), Value::Num(0.0)));
+    shell.actions.push(Action {
+        name: "on_route".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["loc".into()],
+        body: vec![
+            Stmt::Update {
+                scope: None,
+                path: vec!["seen_routes".into()],
+                binding: "n".into(),
+                current: state_expr(0, "seen_routes"),
+                value: Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(local("n")),
+                    rhs: Box::new(lit_num(1.0)),
+                },
+            },
+            Stmt::Invoke {
+                capability: "set_theme".into(),
+                store: "workspace".into(),
+                field: "theme".into(),
+                argument: Expr::Field {
+                    base: Box::new(local("loc")),
+                    name: "route".into(),
+                },
+            },
+        ],
+    });
+    shell.actions.push(Action {
+        name: "invalidate_companies".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Invalidate {
+            query: "list_companies".into(),
+            input: "inp".into(),
+            result: "res".into(),
+            predicate: lit_bool(true),
+            targets: vec![],
+        }],
+    });
+    shell.view.push(Node::Element {
+        tag: "a".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![(
+            "click".into(),
+            EventBinding {
+                action: "invalidate_companies".into(),
+                arguments: vec![],
+                policy: None,
+            },
+        )],
+        dynamic: vec![(
+            "route:navigate".into(),
+            Expr::Record(vec![("tag".into(), lit_str("Companies"))]),
+        )],
+        children: vec![Node::Text {
+            value: Expr::Call {
+                name: "text".into(),
+                args: vec![state_expr(0, "seen_routes")],
+            },
+        }],
+    });
+
+    // Actor 1 ("company") reads `workspace.theme` and queries `list_companies`.
+    let mut company = empty_actor("company");
+    company.reads.push("workspace".into());
+    company.resources.push(Resource {
+        name: "rows".into(),
+        operation: "list_companies".into(),
+        op_kind: OP_QUERY,
+        query: Some("list_companies".into()),
+        argument: Expr::Record(vec![]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+    company.view.push(Node::Element {
+        tag: "p".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![Node::Text {
+            value: Expr::SrcData {
+                store: "workspace".into(),
+                field: "theme".into(),
+            },
+        }],
+    });
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![DataStore {
+            name: "workspace".into(),
+            fields: vec![("theme".into(), Value::Text("light".into()))],
+        }],
+        functions: vec![],
+        actors: vec![shell, company],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount_frame) = load_and_mount(&program);
+    // Verify route:navigate emits data-route-op + POLICY_PREVENT_DEFAULT on click!
+    assert!(mount_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetAttr { name, value, .. } if name == "data-route-op" && value == "navigate"
+    )));
+    let click_lid = mount_frame
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener {
+                event_name,
+                listener_id,
+                policy_flags,
+                ..
+            } if event_name == "click" => {
+                assert_ne!(policy_flags & POLICY_PREVENT_DEFAULT, 0);
+                Some(*listener_id)
+            }
+            _ => None,
+        })
+        .expect("route anchor click listener");
+
+    // Mount emits both stream `location` (actor 0) and query `list_companies` (actor 1).
+    let loc_eff = mount_frame
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                op_kind,
+                operation,
+                ..
+            } if operation == "location" && *op_kind == OP_STREAM => Some(*effect_id),
+            _ => None,
+        })
+        .expect("stream location effect");
+    let comp_eff = mount_frame
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                ..
+            } if operation == "list_companies" => Some(*effect_id),
+            _ => None,
+        })
+        .expect("company query effect");
+    let _ = deliver_ok(&mut rt, comp_eff, r#"{"items":[]}"#);
+
+    // First stream emission updates shell `seen_routes` -> 1 AND writes shared `workspace.theme` -> "companies" visible in company actor!
+    let r1 = deliver_ok(&mut rt, loc_eff, r#"{"route":"companies"}"#);
+    assert!(
+        r1.patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "companies"))
+    );
+
+    // Second stream emission on the SAME `loc_eff` MUST still be delivered (persistent stream)!
+    let r2 = deliver_ok(&mut rt, loc_eff, r#"{"route":"people"}"#);
+    assert!(
+        r2.patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "2"))
+    );
+    assert!(
+        r2.patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "people"))
+    );
+
+    // Cross-actor Stmt::Invalidate from shell actor forces company actor's `list_companies` to refetch!
+    let inv = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: click_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    assert!(inv.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch {
+            actor_idx: 1,
+            operation,
+            ..
+        } if operation == "list_companies"
+    )));
+}
+
+#[test]
+fn host_view_canvas_points_sync_diff_and_json_event_dispatch() {
+    let mut actor = empty_actor("map");
+    actor
+        .state
+        .push(("selected".into(), Value::Text("nyc".into())));
+    actor.actions.push(Action {
+        name: "pick".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["id".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["selected".into()],
+            value: local("id"),
+        }],
+    });
+    actor.view.push(Node::Host {
+        operation: "canvas_points".into(),
+        argument: Expr::Record(vec![
+            (
+                "points".into(),
+                Expr::List(vec![Expr::Record(vec![
+                    ("id".into(), lit_str("nyc")),
+                    ("label".into(), lit_str("New York")),
+                    ("x".into(), lit_num(25.0)),
+                    ("y".into(), lit_num(40.0)),
+                ])]),
+            ),
+            ("selected".into(), state_expr(0, "selected")),
+        ]),
+        event: Box::new(EventBinding {
+            action: "pick".into(),
+            arguments: vec![Expr::Field {
+                base: Box::new(Expr::SrcInteraction {
+                    event: "host:canvas_points".into(),
+                }),
+                name: "id".into(),
+            }],
+            policy: None,
+        }),
+        reference: None,
+        attributes: vec![("class".into(), "map-stage".into())],
+    });
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount_frame) = load_and_mount(&program);
+    let (host_lid, initial_json) = mount_frame
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SyncHost {
+                operation,
+                listener_id,
+                arg_json,
+                ..
+            } if operation == "canvas_points" => Some((*listener_id, arg_json.clone())),
+            _ => None,
+        })
+        .expect("SyncHost patch on mount");
+    assert!(initial_json.contains(r#""selected":"nyc""#));
+
+    // Dispatch canvas_points selection event via EventPayload::Json!
+    let pick_frame = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: host_lid,
+            payload: EventPayload::Json {
+                json: r#"{"id":"sfo"}"#.into(),
+            },
+        },
+    );
+    assert!(pick_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SyncHost {
+            operation,
+            listener_id,
+            arg_json,
+            ..
+        } if operation == "canvas_points" && *listener_id == host_lid && arg_json.contains(r#""selected":"sfo""#)
+    )));
+
+    // Re-selecting the same point produces NO redundant SyncHost patch!
+    let noop_frame = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: host_lid,
+            payload: EventPayload::Json {
+                json: r#"{"id":"sfo"}"#.into(),
+            },
+        },
+    );
+    assert!(
+        !noop_frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SyncHost { .. }))
+    );
+}
+
+#[test]
+fn dynamic_textkeydown_policy_observe_loop_and_ref_alias_resolution() {
+    let mut actor = empty_actor("combobox");
+    actor.state.push(("query".into(), Value::Text("".into())));
+    actor.state.push(("observed".into(), Value::Num(0.0)));
+    actor.state.push(("last_ts".into(), Value::Num(0.0)));
+    actor.actions.push(Action {
+        name: "reconcile".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["q".into()],
+        body: vec![Stmt::Update {
+            scope: None,
+            path: vec!["observed".into()],
+            binding: "n".into(),
+            current: state_expr(1, "observed"),
+            value: Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(local("n")),
+                rhs: Box::new(lit_num(1.0)),
+            },
+        }],
+    });
+    actor.actions.push(Action {
+        name: "on_key".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["k".into(), "val".into(), "ts".into()],
+        body: vec![
+            Stmt::Set {
+                scope: None,
+                path: vec!["query".into()],
+                value: Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(local("k")),
+                    rhs: Box::new(local("val")),
+                },
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["last_ts".into()],
+                value: local("ts"),
+            },
+            Stmt::Await {
+                settled: false,
+                effect: OP_MUTATION,
+                name: None,
+                operation: "focus_input".into(),
+                argument: Expr::Record(vec![
+                    (
+                        "target".into(),
+                        Expr::Reference {
+                            owner: None,
+                            declaration: 99,
+                            key: None,
+                        },
+                    ),
+                    ("prevent_scroll".into(), lit_bool(true)),
+                ]),
+            },
+        ],
+    });
+    // Scope aliases consumer ref (decl 99) -> exported child ref (decl 0 inside scope 3).
+    actor.view.push(Node::Scope {
+        name: "Combo".into(),
+        instance: 3,
+        reference_aliases: vec![(
+            Expr::Reference {
+                owner: None,
+                declaration: 99,
+                key: None,
+            },
+            Expr::Reference {
+                owner: Some(Box::new(local("$scope3"))),
+                declaration: 0,
+                key: None,
+            },
+        )],
+        children: vec![Node::Element {
+            tag: "div".into(),
+            attributes: vec![("focus-on-mount".into(), "true".into())],
+            binding: None,
+            events: vec![(
+                "observe".into(),
+                EventBinding {
+                    action: "reconcile".into(),
+                    arguments: vec![state_expr(0, "query")],
+                    policy: None,
+                },
+            )],
+            dynamic: vec![
+                ("style:--ui-pane-width".into(), lit_num(280.0)),
+                (
+                    "aria-controls".into(),
+                    Expr::Reference {
+                        owner: None,
+                        declaration: 99,
+                        key: None,
+                    },
+                ),
+            ],
+            children: vec![Node::Element {
+                tag: "input".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![(
+                    "textkeydown".into(),
+                    EventBinding {
+                        action: "on_key".into(),
+                        arguments: vec![
+                            Expr::Field {
+                                base: Box::new(Expr::Field {
+                                    base: Box::new(Expr::SrcInteraction {
+                                        event: "textkeydown".into(),
+                                    }),
+                                    name: "key".into(),
+                                }),
+                                name: "key".into(),
+                            },
+                            Expr::Field {
+                                base: Box::new(Expr::SrcInteraction {
+                                    event: "textkeydown".into(),
+                                }),
+                                name: "value".into(),
+                            },
+                            Expr::Field {
+                                base: Box::new(Expr::Field {
+                                    base: Box::new(Expr::SrcInteraction {
+                                        event: "textkeydown".into(),
+                                    }),
+                                    name: "key".into(),
+                                }),
+                                name: "time_stamp".into(),
+                            },
+                        ],
+                        policy: Some((
+                            Expr::Binary {
+                                op: BinaryOp::Eq,
+                                lhs: Box::new(Expr::Field {
+                                    base: Box::new(Expr::Field {
+                                        base: Box::new(Expr::SrcInteraction {
+                                            event: "textkeydown".into(),
+                                        }),
+                                        name: "key".into(),
+                                    }),
+                                    name: "key".into(),
+                                }),
+                                rhs: Box::new(lit_str("ArrowDown")),
+                            },
+                            lit_bool(false),
+                        )),
+                    },
+                )],
+                dynamic: vec![(
+                    "ref".into(),
+                    Expr::Reference {
+                        owner: Some(Box::new(local("$scope3"))),
+                        declaration: 0,
+                        key: None,
+                    },
+                )],
+                children: vec![],
+            }],
+        }],
+    });
+    actor.view.push(Node::Text {
+        value: Expr::Call {
+            name: "text".into(),
+            args: vec![state_expr(1, "observed")],
+        },
+    });
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![("--ui-pane-width".into(), "px".into())],
+    };
+
+    let (mut rt, mount_frame) = load_and_mount(&program);
+
+    // 1. on:observe ran on mount -> observed == 1!
+    assert!(
+        mount_frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "1"))
+    );
+    // 2. focus-on-mount emitted FocusNode!
+    assert!(mount_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::FocusNode {
+            prevent_scroll: true,
+            ..
+        }
+    )));
+    // 3. style:--ui-pane-width emitted `style="--ui-pane-width:280px"`!
+    assert!(mount_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetAttr { name, value, .. } if name == "style" && value == "--ui-pane-width:280px"
+    )));
+    // 4. Reference alias resolved `aria-controls` (decl 99) to child input's `id` (`wref-0-_c3-0`)!
+    let input_id = mount_frame
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetAttr { name, value, .. } if name == "id" => Some(value.clone()),
+            _ => None,
+        })
+        .expect("input id");
+    let aria_ctrl = mount_frame
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetAttr { name, value, .. } if name == "aria-controls" => Some(value.clone()),
+            _ => None,
+        })
+        .expect("aria-controls");
+    assert_eq!(aria_ctrl, input_id);
+
+    let key_lid = mount_frame
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener {
+                event_name,
+                listener_id,
+                policy_flags,
+                ..
+            } if event_name == "keydown" => {
+                assert_ne!(policy_flags & POLICY_TEXTKEYDOWN, 0);
+                Some(*listener_id)
+            }
+            _ => None,
+        })
+        .expect("keydown listener");
+
+    // 5. Pressing ArrowDown returns rc = POLICY_PREVENT_DEFAULT (1), resolves focus target alias, and triggers observe (observed -> 2)!
+    let (rc_arrow, arrow_frame) = dispatch_rc(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: key_lid,
+            payload: EventPayload::Key {
+                key: "ArrowDown".into(),
+                code: "ArrowDown".into(),
+                mods: 0,
+                repeat: false,
+                composing: false,
+                value: "app".into(),
+                time_stamp: 1234.5,
+            },
+        },
+    );
+    assert_eq!(rc_arrow, i32::from(POLICY_PREVENT_DEFAULT));
+    assert!(arrow_frame.effects.iter().any(|e| matches!(
+        e,
+        EffectIntent::Fetch { operation, body_json, .. }
+            if operation == "focus_input" && body_json.contains(&input_id)
+    )));
+    assert!(
+        arrow_frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "2"))
+    );
+
+    // 6. Pressing 'a' returns rc = 0 (NOT prevented!).
+    let (rc_char, _) = dispatch_rc(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: key_lid,
+            payload: EventPayload::Key {
+                key: "a".into(),
+                code: "KeyA".into(),
+                mods: 0,
+                repeat: false,
+                composing: false,
+                value: "a".into(),
+                time_stamp: 1500.0,
+            },
+        },
+    );
+    assert_eq!(rc_char, 0);
+}
+
+#[test]
+fn form_transitions_substring_count_pair_transform_and_formatting() {
+    let mut actor = empty_actor("forms");
+    let initial_draft = Value::Record(vec![("name".into(), Value::Text("Acme".into()))]);
+    actor.state.push((
+        "editor".into(),
+        Value::Record(vec![
+            ("draft".into(), initial_draft.clone()),
+            ("baseline".into(), initial_draft),
+            ("dirty".into(), Value::Bool(false)),
+            (
+                "dirty_fields".into(),
+                Value::Record(vec![("name".into(), Value::Bool(false))]),
+            ),
+            (
+                "touched".into(),
+                Value::Record(vec![("name".into(), Value::Bool(false))]),
+            ),
+            ("submitted".into(), Value::Bool(false)),
+            ("generation".into(), Value::Num(0.0)),
+            ("baseline_generation".into(), Value::Num(0.0)),
+            ("owner".into(), Value::Num(0.0)),
+            ("epoch".into(), Value::Num(0.0)),
+            (
+                "versions".into(),
+                Value::Record(vec![("name".into(), Value::Num(0.0))]),
+            ),
+            ("accepted".into(), Value::Num(-1.0)),
+            ("server_issues".into(), Value::List(vec![])),
+        ]),
+    ));
+    actor.actions.push(Action {
+        name: "rename".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["editor".into(), "draft".into(), "name".into()],
+            value: lit_str("Beta"),
+        }],
+    });
+    // Test substring(start, count) with start=4, count=3 on "1234567" -> "567" (previously broken!).
+    // Test PairTransform (indexed), format_currency, plural, and form_issues.
+    actor.derived.push((
+        "sub".into(),
+        Expr::Call {
+            name: "substring".into(),
+            args: vec![lit_str("1234567"), lit_num(4.0), lit_num(3.0)],
+        },
+    ));
+    actor.derived.push((
+        "indexed".into(),
+        Expr::Call {
+            name: "join".into(),
+            args: vec![
+                Expr::PairTransform {
+                    name: "indexed".into(),
+                    items: Box::new(Expr::List(vec![lit_str("a"), lit_str("b")])),
+                    other: None,
+                    first: "v".into(),
+                    second: "i".into(),
+                    body: Box::new(Expr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(local("v")),
+                        rhs: Box::new(Expr::Call {
+                            name: "text".into(),
+                            args: vec![local("i")],
+                        }),
+                    }),
+                },
+                lit_str(","),
+            ],
+        },
+    ));
+    actor.derived.push((
+        "money".into(),
+        Expr::Call {
+            name: "format_currency".into(),
+            args: vec![
+                lit_str("1234567.5"),
+                lit_str("USD"),
+                Expr::Record(vec![
+                    ("rounding".into(), lit_str("half_even")),
+                    (
+                        "fraction".into(),
+                        Expr::Record(vec![("kind".into(), lit_str("currency_default"))]),
+                    ),
+                ]),
+            ],
+        },
+    ));
+    actor.view.push(Node::Element {
+        tag: "button".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![(
+            "click".into(),
+            EventBinding {
+                action: "rename".into(),
+                arguments: vec![],
+                policy: None,
+            },
+        )],
+        dynamic: vec![],
+        children: vec![
+            Node::Text {
+                value: Expr::Call {
+                    name: "text".into(),
+                    args: vec![Expr::Field {
+                        base: Box::new(state_expr(0, "editor")),
+                        name: "dirty".into(),
+                    }],
+                },
+            },
+            Node::Text {
+                value: Expr::Derived {
+                    index: 0,
+                    name: "sub".into(),
+                },
+            },
+            Node::Text {
+                value: Expr::Derived {
+                    index: 1,
+                    name: "indexed".into(),
+                },
+            },
+            Node::Text {
+                value: Expr::Derived {
+                    index: 2,
+                    name: "money".into(),
+                },
+            },
+        ],
+    });
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount_frame) = load_and_mount(&program);
+    let texts: Vec<&str> = mount_frame
+        .patches
+        .iter()
+        .filter_map(|p| match p {
+            PatchOp::CreateText { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["false", "567", "a0,b1", "$1,234,567.50"]);
+
+    let btn_lid = mount_frame
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener { listener_id, .. } => Some(*listener_id),
+            _ => None,
+        })
+        .expect("button listener");
+    let after = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: btn_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    // Writing editor.draft.name automatically recomputed editor.dirty = true!
+    assert!(
+        after
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "true"))
+    );
+}
+
+#[test]
+fn wir_v1_backwards_compat_decode() {
+    // Construct a minimal WIR1 v1 binary containing a Scope node (no reference_aliases),
+    // a Host node (no reference), and no trailing style_params section.
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"WIR1");
+    buf.extend_from_slice(&1u32.to_le_bytes()); // WIR version 1
+    // scalars, operations, data_stores, functions = 0 each
+    for _ in 0..4 {
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+    // 1 actor
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    // actor.name = "legacy"
+    buf.extend_from_slice(&6u32.to_le_bytes());
+    buf.extend_from_slice(b"legacy");
+    // reads, uses, state, scope_fields, derived, resources, resource_order, interactions, actions = 0
+    for _ in 0..9 {
+        buf.extend_from_slice(&0u32.to_le_bytes());
+    }
+    // view: 1 Scope node wrapping 1 Host node
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.push(5u8); // Node::Scope
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(b"box");
+    buf.extend_from_slice(&1u32.to_le_bytes()); // instance = 1
+    // (v1 has NO reference_aliases here)
+    // children: 1 Host node
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.push(7u8); // Node::Host
+    buf.extend_from_slice(&3u32.to_le_bytes());
+    buf.extend_from_slice(b"map"); // operation
+    buf.push(0u8); // arg = Expr::Literal(Null)
+    buf.push(0u8); // Value::Null
+    // event: EventBinding { action: "pick", arguments: [], policy: None }
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(b"pick");
+    buf.extend_from_slice(&0u32.to_le_bytes()); // arguments = 0
+    buf.push(0u8); // policy = None
+    // (v1 has NO reference here)
+    buf.extend_from_slice(&0u32.to_le_bytes()); // attributes = 0
+    // (v1 has NO trailing style_params)
+
+    let decoded = decode_program(&buf).expect("v1 program must decode");
+    assert_eq!(decoded.actors.len(), 1);
+    assert!(decoded.style_params.is_empty());
+    match &decoded.actors[0].view[0] {
+        Node::Scope {
+            name,
+            reference_aliases,
+            children,
+            ..
+        } => {
+            assert_eq!(name, "box");
+            assert!(reference_aliases.is_empty());
+            assert!(matches!(
+                &children[0],
+                Node::Host {
+                    operation,
+                    reference: None,
+                    ..
+                } if operation == "map"
+            ));
+        }
+        other => panic!("expected Scope node, got {other:?}"),
+    }
 }

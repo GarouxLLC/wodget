@@ -8,11 +8,12 @@
 use crate::{
     ir_bin::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
-        EventPayload, Expr, MatchArm, MatchPattern, OP_QUERY, Program, Resource, Stmt, UnaryOp,
+        EventPayload, Expr, MatchArm, MatchPattern, OP_QUERY, OP_STREAM, POLICY_PREVENT_DEFAULT,
+        POLICY_STOP_PROPAGATION, Program, Resource, Stmt, UnaryOp,
     },
-    value::{MAX_LIST_ITEMS, Value, parse_json},
+    value::{FlatMap, FlatSet, MAX_LIST_ITEMS, Value, parse_json, push_u64},
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 pub const MAX_EVAL_DEPTH: usize = 128;
 pub const MAX_FN_STEPS: usize = 50_000;
@@ -123,10 +124,10 @@ impl ResourceCell {
 pub struct ResourceRuntime {
     pub root: ResourceCell,
     pub family_order: Vec<String>,
-    pub members: BTreeMap<String, ResourceCell>,
+    pub members: FlatMap<String, ResourceCell>,
     pub invalidation: u32,
     pub force: bool,
-    pub force_keys: BTreeSet<String>,
+    pub force_keys: FlatSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -139,10 +140,11 @@ pub struct ActionRuntime {
 #[derive(Clone, Debug)]
 pub struct ActorRuntime {
     pub state: Vec<Value>,
-    pub state_indices: BTreeMap<String, usize>,
-    pub scope_state: BTreeMap<String, BTreeMap<String, Value>>,
-    pub resources: BTreeMap<String, ResourceRuntime>,
-    pub actions: BTreeMap<String, ActionRuntime>,
+    pub state_indices: FlatMap<String, usize>,
+    pub scope_state: FlatMap<String, FlatMap<String, Value>>,
+    pub resources: FlatMap<String, ResourceRuntime>,
+    pub actions: FlatMap<String, ActionRuntime>,
+    pub ref_aliases: FlatMap<String, String>,
     pub dirty: bool,
 }
 
@@ -179,6 +181,7 @@ pub enum PendingEffect {
         family_key: Option<String>,
         generation: u32,
         append: bool,
+        is_stream: bool,
         input: Value,
     },
     ActionAwait {
@@ -199,10 +202,11 @@ pub struct EvalBudget {
 pub struct Vm {
     pub program: Program,
     pub actors: Vec<ActorRuntime>,
-    pub data_stores: BTreeMap<String, BTreeMap<String, Value>>,
-    pub pending_effects: BTreeMap<u32, PendingEffect>,
+    pub data_stores: FlatMap<String, FlatMap<String, Value>>,
+    pub pending_effects: FlatMap<u32, PendingEffect>,
     pub out_effects: Vec<EffectIntent>,
     pub next_effect_id: u32,
+    pub next_form_owner: u32,
     pub actions_total: u32,
     pub state_commits_total: u32,
     pub effects_emitted_total: u32,
@@ -210,37 +214,44 @@ pub struct Vm {
 
 impl Vm {
     pub fn new(program: Program) -> Self {
-        let mut data_stores = BTreeMap::new();
+        let mut data_stores = FlatMap::new();
         for ds in &program.data_stores {
-            let mut fields = BTreeMap::new();
+            let mut fields = FlatMap::new();
             for (k, v) in &ds.fields {
                 fields.insert(k.clone(), v.clone());
             }
             data_stores.insert(ds.name.clone(), fields);
         }
 
+        let mut next_form_owner: u32 = 1;
         let mut actors = Vec::with_capacity(program.actors.len());
         for actor in &program.actors {
             let mut state = Vec::with_capacity(actor.state.len());
-            let mut state_indices = BTreeMap::new();
+            let mut state_indices = FlatMap::new();
             for (idx, (name, initial)) in actor.state.iter().enumerate() {
                 state_indices.insert(name.clone(), idx);
-                state.push(initial.clone());
+                let mut val = initial.clone();
+                if is_form_record(&val) {
+                    val = init_form_value(val, next_form_owner);
+                    next_form_owner = next_form_owner.wrapping_add(1).max(1);
+                }
+                state.push(val);
             }
-            let mut resources = BTreeMap::new();
+            let mut resources = FlatMap::new();
             for res in &actor.resources {
                 resources.insert(res.name.clone(), ResourceRuntime::default());
             }
-            let mut actions = BTreeMap::new();
+            let mut actions = FlatMap::new();
             for act in &actor.actions {
                 actions.insert(act.name.clone(), ActionRuntime::default());
             }
             actors.push(ActorRuntime {
                 state,
                 state_indices,
-                scope_state: BTreeMap::new(),
+                scope_state: FlatMap::new(),
                 resources,
                 actions,
+                ref_aliases: FlatMap::new(),
                 dirty: true,
             });
         }
@@ -249,13 +260,37 @@ impl Vm {
             program,
             actors,
             data_stores,
-            pending_effects: BTreeMap::new(),
+            pending_effects: FlatMap::new(),
             out_effects: Vec::new(),
             next_effect_id: 1,
+            next_form_owner,
             actions_total: 0,
             state_commits_total: 0,
             effects_emitted_total: 0,
         }
+    }
+
+    pub fn resolve_ref(&self, actor_idx: usize, id: &str) -> String {
+        let Some(actor_rt) = self.actors.get(actor_idx) else {
+            return id.to_owned();
+        };
+        let mut current = id;
+        for _ in 0..16 {
+            if let Some(next) = actor_rt.ref_aliases.get(current) {
+                current = next.as_str();
+            } else {
+                break;
+            }
+        }
+        current.to_owned()
+    }
+
+    pub fn style_unit(&self, var_name: &str) -> &str {
+        self.program
+            .style_params
+            .iter()
+            .find(|(k, _)| k == var_name)
+            .map_or("px", |(_, u)| u.as_str())
     }
 
     pub fn take_effects(&mut self) -> Vec<EffectIntent> {
@@ -274,28 +309,70 @@ impl Vm {
     }
 
     pub fn ensure_scope_initialized(&mut self, actor_idx: usize, use_id: u32, scope_path: &str) {
-        let Some(actor_def) = self.program.actors.get(actor_idx) else {
-            return;
-        };
-        let Some((_, defaults)) = actor_def.scope_fields.iter().find(|(id, _)| *id == use_id)
+        let Some(defaults) = self
+            .program
+            .actors
+            .get(actor_idx)
+            .and_then(|a| a.scope_fields.iter().find(|(id, _)| *id == use_id))
+            .map(|(_, d)| d.clone())
         else {
             return;
         };
         let entry = self.actors[actor_idx]
             .scope_state
-            .entry(scope_path.to_owned())
-            .or_default();
+            .get_or_insert_default(scope_path.to_owned());
         for (name, val) in defaults {
-            entry.entry(name.clone()).or_insert_with(|| val.clone());
+            if !entry.contains_key(&name) {
+                let initialized = if is_form_record(&val) {
+                    let owner = self.next_form_owner;
+                    self.next_form_owner = self.next_form_owner.wrapping_add(1).max(1);
+                    init_form_value(val, owner)
+                } else {
+                    val
+                };
+                entry.insert(name, initialized);
+            }
         }
     }
 
-    pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &BTreeSet<String>) {
+    pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &FlatSet<String>) {
         if let Some(actor_rt) = self.actors.get_mut(actor_idx) {
             actor_rt
                 .scope_state
-                .retain(|path, _| live_paths.contains(path));
+                .retain(|path, _| live_paths.contains(path.as_str()));
         }
+    }
+
+    pub fn eval_event_policy(
+        &self,
+        actor_idx: usize,
+        policy: &(Expr, Expr),
+        locals: &[(String, Value)],
+        interaction: &Value,
+        scope_tag: &str,
+        composing: bool,
+    ) -> u8 {
+        if composing {
+            return 0;
+        }
+        let mut flags = 0u8;
+        if self
+            .eval_expr_fresh(actor_idx, &policy.0, locals, Some(interaction), scope_tag)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            flags |= POLICY_PREVENT_DEFAULT;
+        }
+        if self
+            .eval_expr_fresh(actor_idx, &policy.1, locals, Some(interaction), scope_tag)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            flags |= POLICY_STOP_PROPAGATION;
+        }
+        flags
     }
 
     pub fn eval_expr_fresh(
@@ -357,7 +434,7 @@ impl Vm {
             Expr::Literal(v) => Ok(v.clone()),
             Expr::SrcState { scope, index, name } => {
                 if let Some(use_id) = scope {
-                    let key = format!("$scope{use_id}");
+                    let key = scope_var_name(*use_id);
                     let scope_path = lookup_local(locals, &key)
                         .and_then(Value::as_str)
                         .unwrap_or(scope_tag);
@@ -723,7 +800,7 @@ impl Vm {
             Expr::Let { bindings, body } => {
                 let mut child_locals = locals.to_vec();
                 for (name, val_expr) in bindings {
-                    let val = self.eval_expr(
+                    let res = self.eval_expr(
                         actor_idx,
                         val_expr,
                         &child_locals,
@@ -733,7 +810,12 @@ impl Vm {
                         derived_visiting,
                         budget,
                         depth + 1,
-                    )?;
+                    );
+                    let val = match res {
+                        Ok(v) => v,
+                        Err(_) if name.starts_with("$letlazy") => Value::Null,
+                        Err(e) => return Err(e),
+                    };
                     child_locals.push((name.clone(), val));
                 }
                 self.eval_expr(
@@ -951,7 +1033,7 @@ impl Vm {
                         Ok(Value::List(keyed.into_iter().map(|(_, _, v)| v).collect()))
                     }
                     "distinct_by" => {
-                        let mut seen = BTreeSet::new();
+                        let mut seen = FlatSet::new();
                         let mut out = Vec::new();
                         for item in list {
                             child_locals.push((binding.clone(), item.clone()));
@@ -1157,12 +1239,21 @@ impl Vm {
                             depth + 1,
                         )?
                         .to_display_string(),
-                    None => scope_tag.to_owned(),
+                    None => String::new(),
                 };
-                let key_part = match key {
-                    Some(k) => format!(
-                        "-{}",
-                        self.eval_expr(
+                let mut out = String::with_capacity(24);
+                out.push_str("wref-");
+                push_u64(&mut out, actor_idx as u64);
+                out.push('-');
+                for c in owner_part.chars() {
+                    out.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+                }
+                out.push('-');
+                push_u64(&mut out, u64::from(*declaration));
+                if let Some(k) = key {
+                    out.push('-');
+                    let kv = self
+                        .eval_expr(
                             actor_idx,
                             k,
                             locals,
@@ -1173,17 +1264,10 @@ impl Vm {
                             budget,
                             depth + 1,
                         )?
-                        .to_display_string()
-                    ),
-                    None => String::new(),
-                };
-                let clean_owner: String = owner_part
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                Ok(Value::Text(format!(
-                    "wref-{actor_idx}-{clean_owner}-{declaration}{key_part}"
-                )))
+                        .to_display_string();
+                    out.push_str(&kv);
+                }
+                Ok(Value::Text(out))
             }
         }
     }
@@ -1297,12 +1381,8 @@ impl Vm {
             "substring" => {
                 let s = vals.first().and_then(Value::as_str).unwrap_or("");
                 let start = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                let end = vals.get(2).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                let out: String = if end >= start {
-                    s.chars().skip(start).take(end - start).collect()
-                } else {
-                    String::new()
-                };
+                let count = vals.get(2).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
+                let out: String = s.chars().skip(start).take(count).collect();
                 Ok(Value::Text(out))
             }
             "split" => {
@@ -1443,7 +1523,7 @@ impl Vm {
                     .and_then(|x| b.parse::<i128>().ok().and_then(|y| x.checked_add(y)));
                 Ok(sum.map_or(Value::Null, |v| Value::Text(v.to_string())))
             }
-            "field_issue" => {
+            "field_issue" | "server_issue" => {
                 let field = vals.get(1).cloned().unwrap_or(Value::Null);
                 let code = vals.get(2).cloned().unwrap_or(Value::Text(String::new()));
                 let message = vals.get(3).cloned().unwrap_or(Value::Text(String::new()));
@@ -1462,6 +1542,17 @@ impl Vm {
                     ("message".to_owned(), message),
                 ]))
             }
+            "form_issues" => {
+                let form = vals.first();
+                let mut combined = vals.get(1).and_then(Value::as_list).unwrap_or(&[]).to_vec();
+                if let Some(server) = form
+                    .and_then(|f| f.get_field("server_issues"))
+                    .and_then(Value::as_list)
+                {
+                    combined.extend(server.iter().cloned());
+                }
+                Ok(Value::List(combined))
+            }
             "form_capture" => {
                 let form = vals.first().cloned().unwrap_or(Value::Null);
                 Ok(Value::Record(vec![
@@ -1479,31 +1570,61 @@ impl Vm {
                             .cloned()
                             .unwrap_or(Value::Num(0.0)),
                     ),
+                    (
+                        "owner".to_owned(),
+                        form.get_field("owner").cloned().unwrap_or(Value::Num(0.0)),
+                    ),
+                    (
+                        "epoch".to_owned(),
+                        form.get_field("epoch").cloned().unwrap_or(Value::Num(0.0)),
+                    ),
+                    (
+                        "versions".to_owned(),
+                        form.get_field("versions")
+                            .cloned()
+                            .unwrap_or(Value::Record(Vec::new())),
+                    ),
                 ]))
+            }
+            "form_touch" => {
+                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                if let Some(field) = vals.get(1).and_then(Value::as_str)
+                    && let Value::Record(fields) = &mut form
+                    && let Some((_, touched)) = fields.iter_mut().find(|(k, _)| k == "touched")
+                {
+                    touched.set_field(field, Value::Bool(true));
+                }
+                Ok(form)
             }
             "form_submit" => {
                 let mut form = vals.first().cloned().unwrap_or(Value::Null);
                 form.set_field("submitted", Value::Bool(true));
+                if let Value::Record(fields) = &mut form
+                    && let Some((_, Value::Record(touched))) =
+                        fields.iter_mut().find(|(k, _)| k == "touched")
+                {
+                    for (_, v) in touched.iter_mut() {
+                        *v = Value::Bool(true);
+                    }
+                }
                 Ok(form)
             }
             "form_reset" => {
-                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                let form = vals.first().cloned().unwrap_or(Value::Null);
                 let next = vals.get(1).cloned().unwrap_or(Value::Null);
-                let next_gen = form
-                    .get_field("generation")
+                let owner = form
+                    .get_field("owner")
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.0) as u32;
+                let epoch = form
+                    .get_field("epoch")
                     .and_then(Value::as_num)
                     .unwrap_or(0.0)
                     + 1.0;
-                form.set_field("draft", next.clone());
-                form.set_field("baseline", next);
-                form.set_field("dirty", Value::Bool(false));
-                form.set_field("submitted", Value::Bool(false));
-                form.set_field("generation", Value::Num(next_gen));
-                form.set_field("baseline_generation", Value::Num(next_gen));
-                Ok(form)
+                Ok(make_form_initial(next, owner, epoch))
             }
             "form_refresh" => {
-                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                let form = vals.first().cloned().unwrap_or(Value::Null);
                 let next = vals.get(1).cloned().unwrap_or(Value::Null);
                 let dirty = form
                     .get_field("dirty")
@@ -1511,20 +1632,87 @@ impl Vm {
                     .unwrap_or(false);
                 let locked = vals.get(2).and_then(Value::as_bool).unwrap_or(false);
                 if !dirty && !locked {
-                    form.set_field("draft", next.clone());
-                    form.set_field("baseline", next);
+                    let owner = form
+                        .get_field("owner")
+                        .and_then(Value::as_num)
+                        .unwrap_or(0.0) as u32;
+                    let epoch = form
+                        .get_field("epoch")
+                        .and_then(Value::as_num)
+                        .unwrap_or(0.0)
+                        + 1.0;
+                    Ok(make_form_initial(next, owner, epoch))
+                } else {
+                    Ok(form)
+                }
+            }
+            "form_errors" => {
+                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                let ticket = vals.get(1).unwrap_or(&Value::Null);
+                let issues = vals.get(2).cloned().unwrap_or(Value::List(Vec::new()));
+                if ticket_matches_form(&form, ticket)
+                    && ticket.get_field("generation").and_then(Value::as_num)
+                        == form.get_field("generation").and_then(Value::as_num)
+                {
+                    form.set_field("server_issues", issues);
                 }
                 Ok(form)
             }
             "form_accept" => {
                 let mut form = vals.first().cloned().unwrap_or(Value::Null);
-                let next = vals.get(2).cloned().unwrap_or(Value::Null);
-                form.set_field("draft", next.clone());
-                form.set_field("baseline", next);
-                form.set_field("dirty", Value::Bool(false));
+                let ticket = vals.get(1).unwrap_or(&Value::Null);
+                let canonical = vals.get(2).cloned().unwrap_or(Value::Null);
+                if !ticket_matches_form(&form, ticket) {
+                    return Ok(form);
+                }
+                let mut draft = form
+                    .get_field("draft")
+                    .cloned()
+                    .unwrap_or_else(|| canonical.clone());
+                if let (Value::Record(draft_fields), Value::Record(canon_fields)) =
+                    (&mut draft, &canonical)
+                {
+                    let form_versions = form.get_field("versions");
+                    let ticket_versions = ticket.get_field("versions");
+                    for (k, dv) in draft_fields.iter_mut() {
+                        let fv = form_versions.and_then(|v| v.get_field(k));
+                        let tv = ticket_versions.and_then(|v| v.get_field(k));
+                        if (fv.is_none() || tv.is_none() || fv == tv)
+                            && let Some((_, cv)) = canon_fields.iter().find(|(ck, _)| ck == k)
+                        {
+                            *dv = cv.clone();
+                        }
+                    }
+                }
+                let base_gen = form
+                    .get_field("baseline_generation")
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.0)
+                    + 1.0;
+                let ticket_gen = ticket
+                    .get_field("generation")
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.0);
+                form.set_field("draft", draft);
+                form.set_field("baseline", canonical);
+                form.set_field("baseline_generation", Value::Num(base_gen));
+                form.set_field("accepted", Value::Num(ticket_gen));
                 form.set_field("submitted", Value::Bool(false));
+                form.set_field("server_issues", Value::List(Vec::new()));
+                recompute_form_dirty(&mut form);
                 Ok(form)
             }
+            "format_integer"
+            | "format_decimal"
+            | "format_percent"
+            | "format_currency"
+            | "format_bytes"
+            | "format_date"
+            | "format_time"
+            | "format_instant"
+            | "format_elapsed"
+            | "format_relative_day"
+            | "plural" => eval_format_builtin(name, &vals),
             _ => Ok(Value::Null),
         }
     }
@@ -1638,14 +1826,14 @@ impl Vm {
             let limited: Vec<Value> = inputs.into_iter().take(max_inst).collect();
 
             let mut new_order = Vec::with_capacity(limited.len());
-            let mut key_to_input: BTreeMap<String, Value> = BTreeMap::new();
+            let mut key_to_input: FlatMap<String, Value> = FlatMap::new();
             for inp in limited {
                 let k = inp
                     .get_field(&family.key)
                     .map_or_else(String::new, Value::to_display_string);
-                if let std::collections::btree_map::Entry::Vacant(slot) = key_to_input.entry(k) {
-                    new_order.push(slot.key().clone());
-                    slot.insert(inp);
+                if !key_to_input.contains_key(k.as_str()) {
+                    new_order.push(k.clone());
+                    key_to_input.insert(k, inp);
                 }
             }
 
@@ -1656,7 +1844,7 @@ impl Vm {
                 .map(|rt| {
                     rt.members
                         .keys()
-                        .filter(|k| !key_to_input.contains_key(*k))
+                        .filter(|k| !key_to_input.contains_key(k.as_str()))
                         .cloned()
                         .collect()
                 })
@@ -1665,7 +1853,7 @@ impl Vm {
                 let active_eff = self.actors[actor_idx]
                     .resources
                     .get_mut(res_name)
-                    .and_then(|rt| rt.members.remove(&rk))
+                    .and_then(|rt| rt.members.remove(rk.as_str()))
                     .and_then(|c| c.active_effect);
                 if let Some(eff_id) = active_eff {
                     self.cancel_effect_internal(eff_id);
@@ -1686,21 +1874,18 @@ impl Vm {
 
             let mut any_started = false;
             for k in &new_order {
-                let inp = key_to_input[k].clone();
-                let identity = format!(
-                    "{}|{}|{:?}",
-                    inp.to_canonical_json(),
-                    watch_val.to_canonical_json(),
-                    parent_revisions
-                );
-                let full_key = format!("{identity}|{invalidation}");
-                let force = force_all || force_keys.contains(k);
+                let Some(inp) = key_to_input.get(k.as_str()).cloned() else {
+                    continue;
+                };
+                let identity = build_resource_identity(&inp, &watch_val, &parent_revisions);
+                let full_key = append_invalidation(&identity, invalidation);
+                let force = force_all || force_keys.contains(k.as_str());
                 let need_start = {
                     let rt = self.actors[actor_idx]
                         .resources
                         .get_mut(res_name)
                         .expect("resource runtime exists");
-                    let cell = rt.members.entry(k.clone()).or_default();
+                    let cell = rt.members.get_or_insert_default(k.clone());
                     force || cell.key.as_deref() != Some(full_key.as_str())
                 };
                 if need_start {
@@ -1718,12 +1903,7 @@ impl Vm {
             self.recompute_family_summary(actor_idx, res_name, any_started);
             any_started
         } else {
-            let identity = format!(
-                "{}|{}|{:?}",
-                arg_val.to_canonical_json(),
-                watch_val.to_canonical_json(),
-                parent_revisions
-            );
+            let identity = build_resource_identity(&arg_val, &watch_val, &parent_revisions);
             let (force, invalidation) = {
                 let rt = self.actors[actor_idx]
                     .resources
@@ -1732,7 +1912,7 @@ impl Vm {
                 let f = std::mem::take(&mut rt.force);
                 (f, rt.invalidation)
             };
-            let full_key = format!("{identity}|{invalidation}");
+            let full_key = append_invalidation(&identity, invalidation);
             let unchanged = !force
                 && self.actors[actor_idx]
                     .resources
@@ -1762,7 +1942,7 @@ impl Vm {
                 .get_mut(&res_def.name)
                 .expect("resource runtime exists");
             let cell = match &family_key {
-                Some(k) => rt.members.entry(k.clone()).or_default(),
+                Some(k) => rt.members.get_or_insert_default(k.clone()),
                 None => &mut rt.root,
             };
             cell.active_effect.take()
@@ -1779,7 +1959,7 @@ impl Vm {
                 .get_mut(&res_def.name)
                 .expect("resource runtime exists");
             let cell = match &family_key {
-                Some(k) => rt.members.entry(k.clone()).or_default(),
+                Some(k) => rt.members.get_or_insert_default(k.clone()),
                 None => &mut rt.root,
             };
             let identity_changed = cell.identity.as_deref() != Some(identity.as_str());
@@ -1805,6 +1985,7 @@ impl Vm {
             cell.generation
         };
 
+        let is_stream = res_def.op_kind == OP_STREAM;
         self.pending_effects.insert(
             effect_id,
             PendingEffect::ResourceQuery {
@@ -1813,6 +1994,7 @@ impl Vm {
                 family_key,
                 generation,
                 append: false,
+                is_stream,
                 input,
             },
         );
@@ -1897,6 +2079,7 @@ impl Vm {
                 family_key,
                 generation,
                 append: true,
+                is_stream: false,
                 input: next_req,
             },
         );
@@ -2050,7 +2233,7 @@ impl Vm {
         if let Some(use_id) = action_def.scope
             && let Some(first_arg) = args.first()
         {
-            locals.push((format!("$scope{use_id}"), first_arg.clone()));
+            locals.push((scope_var_name(use_id), first_arg.clone()));
         }
 
         let exec = ActionExecution {
@@ -2252,9 +2435,16 @@ impl Vm {
                 operation,
                 argument,
             } => {
-                let arg_val = self
+                let mut arg_val = self
                     .eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
                     .unwrap_or(Value::Null);
+                // Resolve ElementRef aliases for host mutations targeting a mounted element (focus/scroll_to).
+                if let Some(target_id) = arg_val.get_field("target").and_then(Value::as_str)
+                    && target_id.starts_with("wref-")
+                {
+                    let resolved = self.resolve_ref(actor_idx, target_id);
+                    arg_val.set_field("target", Value::Text(resolved));
+                }
                 let effect_id = self.alloc_effect_id();
                 let body_json = arg_val.to_json_string();
                 let suspended = ActionExecution {
@@ -2337,68 +2527,86 @@ impl Vm {
                 input,
                 result,
                 predicate,
-                ..
+                targets,
             } => {
-                let matching: Vec<(String, bool)> = self.program.actors[actor_idx]
-                    .resources
-                    .iter()
-                    .filter(|r| r.query.as_deref() == Some(query.as_str()))
-                    .map(|r| (r.name.clone(), r.family.is_some()))
-                    .collect();
+                for target_actor in 0..self.actors.len() {
+                    let matching: Vec<(String, bool)> = self.program.actors[target_actor]
+                        .resources
+                        .iter()
+                        .filter(|r| {
+                            let matches_query =
+                                r.query.as_deref() == Some(query.as_str()) || r.operation == query;
+                            let matches_target = targets.is_empty()
+                                || target_actor != actor_idx
+                                || targets.iter().any(|t| t == &r.name);
+                            matches_query && matches_target
+                        })
+                        .map(|r| (r.name.clone(), r.family.is_some()))
+                        .collect();
 
-                for (res_name, is_family) in matching {
-                    if is_family {
-                        let cells: Vec<(String, Value, Value)> = self.actors[actor_idx]
-                            .resources
-                            .get(&res_name)
-                            .map(|rt| {
-                                rt.members
-                                    .iter()
-                                    .map(|(k, c)| (k.clone(), c.input.clone(), c.data.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let mut to_force = Vec::new();
-                        for (k, inp, data) in cells {
-                            let mut pred_locals = exec.locals.clone();
-                            pred_locals.push((input.clone(), inp));
-                            pred_locals.push((result.clone(), data));
-                            let hit = self
-                                .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
-                                .ok()
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if hit {
-                                to_force.push(k);
+                    let mut actor_invalidated = false;
+                    for (res_name, is_family) in matching {
+                        if is_family {
+                            let cells: Vec<(String, Value, Value)> = self.actors[target_actor]
+                                .resources
+                                .get(&res_name)
+                                .map(|rt| {
+                                    rt.members
+                                        .iter()
+                                        .map(|(k, c)| (k.clone(), c.input.clone(), c.data.clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut to_force = Vec::new();
+                            for (k, inp, data) in cells {
+                                let mut pred_locals = exec.locals.clone();
+                                pred_locals.push((input.clone(), inp));
+                                pred_locals.push((result.clone(), data));
+                                let hit = self
+                                    .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
+                                    .ok()
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if hit {
+                                    to_force.push(k);
+                                }
                             }
-                        }
-                        if let Some(rt) = self.actors[actor_idx].resources.get_mut(&res_name) {
-                            for k in to_force {
-                                rt.force_keys.insert(k);
-                            }
-                        }
-                    } else {
-                        let cell_pair = self.actors[actor_idx]
-                            .resources
-                            .get(&res_name)
-                            .map(|rt| (rt.root.input.clone(), rt.root.data.clone()));
-                        if let Some((inp, data)) = cell_pair {
-                            let mut pred_locals = exec.locals.clone();
-                            pred_locals.push((input.clone(), inp));
-                            pred_locals.push((result.clone(), data));
-                            let hit = self
-                                .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
-                                .ok()
-                                .and_then(|v| v.as_bool())
-                                .unwrap_or(false);
-                            if hit
+                            if !to_force.is_empty()
                                 && let Some(rt) =
-                                    self.actors[actor_idx].resources.get_mut(&res_name)
+                                    self.actors[target_actor].resources.get_mut(&res_name)
                             {
-                                rt.force = true;
-                                rt.root.key = None;
+                                for k in to_force {
+                                    rt.force_keys.insert(k);
+                                }
+                                actor_invalidated = true;
+                            }
+                        } else {
+                            let cell_pair = self.actors[target_actor]
+                                .resources
+                                .get(&res_name)
+                                .map(|rt| (rt.root.input.clone(), rt.root.data.clone()));
+                            if let Some((inp, data)) = cell_pair {
+                                let mut pred_locals = exec.locals.clone();
+                                pred_locals.push((input.clone(), inp));
+                                pred_locals.push((result.clone(), data));
+                                let hit = self
+                                    .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
+                                    .ok()
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if hit
+                                    && let Some(rt) =
+                                        self.actors[target_actor].resources.get_mut(&res_name)
+                                {
+                                    rt.force = true;
+                                    rt.root.key = None;
+                                    actor_invalidated = true;
+                                }
                             }
                         }
+                    }
+                    if actor_invalidated {
+                        self.actors[target_actor].dirty = true;
                     }
                 }
                 self.actors[actor_idx].dirty = true;
@@ -2476,24 +2684,23 @@ impl Vm {
             return;
         };
         if let Some(use_id) = scope {
-            let key = format!("$scope{use_id}");
+            let key = scope_var_name(use_id);
             let Some(scope_path) = lookup_local(locals, &key).and_then(Value::as_str) else {
                 return;
             };
             let entry = self.actors[actor_idx]
                 .scope_state
-                .entry(scope_path.to_owned())
-                .or_default();
+                .get_or_insert_default(scope_path.to_owned());
             if path.len() == 1 {
                 entry.insert(root_field.clone(), val);
             } else if let Some(existing) = entry.get_mut(root_field) {
-                set_nested_field(existing, &path[1..], val);
+                assign_nested_with_form(existing, &path[1..], val);
             }
         } else if let Some(&idx) = self.actors[actor_idx].state_indices.get(root_field) {
             if path.len() == 1 {
                 self.actors[actor_idx].state[idx] = val;
             } else {
-                set_nested_field(&mut self.actors[actor_idx].state[idx], &path[1..], val);
+                assign_nested_with_form(&mut self.actors[actor_idx].state[idx], &path[1..], val);
             }
         } else {
             return;
@@ -2504,12 +2711,14 @@ impl Vm {
 
     fn write_data_store(&mut self, store: &str, field: &str, val: Value) {
         self.data_stores
-            .entry(store.to_owned())
-            .or_default()
+            .get_or_insert_default(store.to_owned())
             .insert(field.to_owned(), val);
         self.state_commits_total = self.state_commits_total.saturating_add(1);
-        for actor in &mut self.actors {
-            actor.dirty = true;
+        for (idx, actor) in self.actors.iter_mut().enumerate() {
+            let reads = &self.program.actors[idx].reads;
+            if reads.is_empty() || reads.iter().any(|r| r == store) {
+                actor.dirty = true;
+            }
         }
     }
 
@@ -2538,8 +2747,23 @@ impl Vm {
 
     pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
         let parsed = parse_json(json_str)?;
-        let Some(pending) = self.pending_effects.remove(&effect_id) else {
-            return Ok(()); // Stale or already cancelled.
+        let is_stream = matches!(
+            self.pending_effects.get(&effect_id),
+            Some(PendingEffect::ResourceQuery {
+                is_stream: true,
+                ..
+            })
+        );
+        let pending = if is_stream {
+            match self.pending_effects.get(&effect_id).cloned() {
+                Some(p) => p,
+                None => return Ok(()),
+            }
+        } else {
+            match self.pending_effects.remove(&effect_id) {
+                Some(p) => p,
+                None => return Ok(()), // Stale or already cancelled.
+            }
         };
         match pending {
             PendingEffect::ResourceQuery {
@@ -2548,6 +2772,7 @@ impl Vm {
                 family_key,
                 generation,
                 append,
+                is_stream,
                 ..
             } => {
                 self.complete_resource_query(
@@ -2556,6 +2781,7 @@ impl Vm {
                     family_key.as_deref(),
                     generation,
                     append,
+                    is_stream,
                     parsed,
                 );
             }
@@ -2683,6 +2909,7 @@ impl Vm {
         self.flush_all_resources();
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn complete_resource_query(
         &mut self,
         actor_idx: usize,
@@ -2690,6 +2917,7 @@ impl Vm {
         family_key: Option<&str>,
         generation: u32,
         append: bool,
+        is_stream: bool,
         page: Value,
     ) {
         let Some(res_def) = self.program.actors[actor_idx]
@@ -2750,7 +2978,9 @@ impl Vm {
             cell.status = "ready".to_owned();
             cell.error = None;
             cell.failure_code = None;
-            cell.active_effect = None;
+            if !is_stream {
+                cell.active_effect = None;
+            }
             cell.revision = cell.revision.wrapping_add(1);
         }
 
@@ -2775,7 +3005,7 @@ impl Vm {
             return;
         };
         let resp_tag = response.get_field("tag").and_then(Value::as_str);
-        let mut invalidated_ops: BTreeSet<String> = BTreeSet::new();
+        let mut invalidated_ops: FlatSet<String> = FlatSet::new();
         for (targets, when_tag) in &op_spec.invalidates {
             let matches = match when_tag {
                 Some(expected) => resp_tag == Some(expected.as_str()),
@@ -2794,7 +3024,7 @@ impl Vm {
             let names: Vec<String> = self.program.actors[actor_idx]
                 .resources
                 .iter()
-                .filter(|r| invalidated_ops.contains(&r.operation))
+                .filter(|r| invalidated_ops.contains(r.operation.as_str()))
                 .map(|r| r.name.clone())
                 .collect();
             for name in names {
@@ -2850,6 +3080,10 @@ impl Vm {
 }
 
 pub fn event_payload_to_value(payload: &EventPayload) -> Value {
+    event_payload_to_value_for(payload, false)
+}
+
+pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) -> Value {
     match payload {
         EventPayload::None { mods } => mods_record(*mods),
         EventPayload::Input {
@@ -2868,17 +3102,28 @@ pub fn event_payload_to_value(payload: &EventPayload) -> Value {
             repeat,
             composing,
             value,
-        } => Value::Record(vec![
-            ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
-            ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
-            ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
-            ("meta".to_owned(), Value::Bool(mods & 8 != 0)),
-            ("key".to_owned(), Value::Text(key.clone())),
-            ("code".to_owned(), Value::Text(code.clone())),
-            ("repeat".to_owned(), Value::Bool(*repeat)),
-            ("composing".to_owned(), Value::Bool(*composing)),
-            ("value".to_owned(), Value::Text(value.clone())),
-        ]),
+            time_stamp,
+        } => {
+            let key_rec = Value::Record(vec![
+                ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
+                ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
+                ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
+                ("meta".to_owned(), Value::Bool(mods & 8 != 0)),
+                ("key".to_owned(), Value::Text(key.clone())),
+                ("code".to_owned(), Value::Text(code.clone())),
+                ("repeat".to_owned(), Value::Bool(*repeat)),
+                ("composing".to_owned(), Value::Bool(*composing)),
+                ("time_stamp".to_owned(), Value::Num(*time_stamp)),
+            ]);
+            if is_textkeydown {
+                Value::Record(vec![
+                    ("key".to_owned(), key_rec),
+                    ("value".to_owned(), Value::Text(value.clone())),
+                ])
+            } else {
+                key_rec
+            }
+        }
         EventPayload::Pointer {
             mods,
             x,
@@ -3070,7 +3315,7 @@ fn merge_cursor_page(
 
     let max_items = (cursor.max_items as usize).min(MAX_LIST_ITEMS);
     let mut merged: Vec<Value> = Vec::with_capacity(existing.len() + incoming.len());
-    let mut key_to_pos: BTreeMap<String, usize> = BTreeMap::new();
+    let mut key_to_pos: FlatMap<String, usize> = FlatMap::new();
 
     for row in existing {
         if merged.len() >= max_items {
@@ -3105,4 +3350,444 @@ fn merge_cursor_page(
 
 pub fn default_op_kind() -> u8 {
     OP_QUERY
+}
+
+fn scope_var_name(use_id: u32) -> String {
+    let mut s = String::with_capacity(12);
+    s.push_str("$scope");
+    push_u64(&mut s, u64::from(use_id));
+    s
+}
+
+fn build_resource_identity(arg: &Value, watch: &Value, parent_revs: &[u32]) -> String {
+    let mut s = arg.to_canonical_json();
+    s.push('|');
+    s.push_str(&watch.to_canonical_json());
+    s.push('|');
+    for (i, &rev) in parent_revs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        push_u64(&mut s, u64::from(rev));
+    }
+    s
+}
+
+fn append_invalidation(identity: &str, inv: u32) -> String {
+    let mut s = String::with_capacity(identity.len() + 12);
+    s.push_str(identity);
+    s.push('|');
+    push_u64(&mut s, u64::from(inv));
+    s
+}
+
+fn is_form_record(v: &Value) -> bool {
+    v.get_field("draft").is_some()
+        && v.get_field("baseline").is_some()
+        && v.get_field("dirty_fields").is_some()
+        && v.get_field("versions").is_some()
+}
+
+fn init_form_value(mut form: Value, owner: u32) -> Value {
+    form.set_field("owner", Value::Num(f64::from(owner)));
+    if form.get_field("epoch").is_none() {
+        form.set_field("epoch", Value::Num(0.0));
+    }
+    if form.get_field("accepted").is_none() {
+        form.set_field("accepted", Value::Num(-1.0));
+    }
+    if form.get_field("server_issues").is_none() {
+        form.set_field("server_issues", Value::List(Vec::new()));
+    }
+    form
+}
+
+fn make_form_initial(draft: Value, owner: u32, epoch: f64) -> Value {
+    let mut flags = Vec::new();
+    let mut versions = Vec::new();
+    if let Value::Record(fields) = &draft {
+        for (k, _) in fields {
+            flags.push((k.clone(), Value::Bool(false)));
+            versions.push((k.clone(), Value::Num(0.0)));
+        }
+    }
+    Value::Record(vec![
+        ("draft".to_owned(), draft.clone()),
+        ("baseline".to_owned(), draft),
+        ("dirty".to_owned(), Value::Bool(false)),
+        ("dirty_fields".to_owned(), Value::Record(flags.clone())),
+        ("touched".to_owned(), Value::Record(flags)),
+        ("submitted".to_owned(), Value::Bool(false)),
+        ("generation".to_owned(), Value::Num(0.0)),
+        ("baseline_generation".to_owned(), Value::Num(0.0)),
+        ("owner".to_owned(), Value::Num(f64::from(owner))),
+        ("epoch".to_owned(), Value::Num(epoch)),
+        ("versions".to_owned(), Value::Record(versions)),
+        ("accepted".to_owned(), Value::Num(-1.0)),
+        ("server_issues".to_owned(), Value::List(Vec::new())),
+    ])
+}
+
+fn ticket_matches_form(form: &Value, ticket: &Value) -> bool {
+    let f_owner = form.get_field("owner").and_then(Value::as_num);
+    let t_owner = ticket.get_field("owner").and_then(Value::as_num);
+    let f_epoch = form.get_field("epoch").and_then(Value::as_num);
+    let t_epoch = ticket.get_field("epoch").and_then(Value::as_num);
+    let f_accepted = form
+        .get_field("accepted")
+        .and_then(Value::as_num)
+        .unwrap_or(-1.0);
+    let t_gen = ticket
+        .get_field("generation")
+        .and_then(Value::as_num)
+        .unwrap_or(-1.0);
+    f_owner == t_owner && f_epoch == t_epoch && t_gen > f_accepted
+}
+
+fn recompute_form_dirty(form: &mut Value) {
+    let mut dirty_fields = Vec::new();
+    let mut any_dirty = false;
+    if let Some(Value::Record(draft_fields)) = form.get_field("draft") {
+        let baseline = form.get_field("baseline");
+        for (k, dv) in draft_fields {
+            let bv = baseline.and_then(|b| b.get_field(k));
+            let is_dirty = bv.is_none_or(|b| dv.to_canonical_json() != b.to_canonical_json());
+            if is_dirty {
+                any_dirty = true;
+            }
+            dirty_fields.push((k.clone(), Value::Bool(is_dirty)));
+        }
+    }
+    form.set_field("dirty_fields", Value::Record(dirty_fields));
+    form.set_field("dirty", Value::Bool(any_dirty));
+}
+
+fn assign_nested_with_form(target: &mut Value, path: &[String], val: Value) {
+    if is_form_record(target)
+        && path.first().map(String::as_str) == Some("draft")
+        && let Some(field) = path.get(1)
+    {
+        set_nested_field(target, path, val);
+        let next_gen = target
+            .get_field("generation")
+            .and_then(Value::as_num)
+            .unwrap_or(0.0)
+            + 1.0;
+        target.set_field("generation", Value::Num(next_gen));
+        if let Value::Record(fields) = target
+            && let Some((_, versions)) = fields.iter_mut().find(|(k, _)| k == "versions")
+        {
+            versions.set_field(field, Value::Num(next_gen));
+        }
+        target.set_field("server_issues", Value::List(Vec::new()));
+        recompute_form_dirty(target);
+    } else {
+        set_nested_field(target, path, val);
+    }
+}
+
+fn group_digits(digits: &str, grouping: &str) -> String {
+    if grouping != "grouped" || digits.len() <= 3 {
+        return digits.to_owned();
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let rem = digits.len() % 3;
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (i == rem || (i > rem && (i - rem).is_multiple_of(3))) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_decimal_str(
+    raw: &str,
+    min_frac: usize,
+    max_frac: usize,
+    rounding: &str,
+    grouping: &str,
+    percent: bool,
+) -> Result<String, String> {
+    let neg = raw.starts_with('-');
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let (whole_s, frac_s) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut digits = String::with_capacity(whole_s.len() + frac_s.len());
+    digits.push_str(whole_s);
+    digits.push_str(frac_s);
+    let mut n: i128 = digits.parse().map_err(|_| "invalid_input".to_owned())?;
+    let mut scale = frac_s.len();
+    if percent {
+        if scale >= 2 {
+            scale -= 2;
+        } else {
+            n *= 10_i128.pow((2 - scale) as u32);
+            scale = 0;
+        }
+    }
+    if scale > max_frac {
+        let diff = (scale - max_frac) as u32;
+        let power = 10_i128.pow(diff);
+        let r = n % power;
+        let mut q = n / power;
+        if rounding == "exact" && r != 0 {
+            return Err("invalid_input".to_owned());
+        }
+        if (rounding == "half_up" && r * 2 >= power)
+            || (rounding == "half_even" && (r * 2 > power || (r * 2 == power && q % 2 == 1)))
+        {
+            q += 1;
+        }
+        n = q;
+        scale = max_frac;
+    }
+    let mut text = n.to_string();
+    while text.len() <= scale {
+        text.insert(0, '0');
+    }
+    let (whole, mut frac) = if scale > 0 {
+        let split = text.len() - scale;
+        (text[..split].to_owned(), text[split..].to_owned())
+    } else {
+        (text, String::new())
+    };
+    while frac.len() > min_frac && frac.ends_with('0') {
+        frac.pop();
+    }
+    while frac.len() < min_frac {
+        frac.push('0');
+    }
+    let mut out = String::new();
+    if neg && n != 0 {
+        out.push('-');
+    }
+    out.push_str(&group_digits(&whole, grouping));
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(&frac);
+    }
+    if percent {
+        out.push('%');
+    }
+    Ok(out)
+}
+
+fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    match name {
+        "plural" => {
+            let n = vals
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i128>().ok())
+                .unwrap_or(0);
+            let singular = vals.get(1).and_then(Value::as_str).unwrap_or("");
+            let plural = vals.get(2).and_then(Value::as_str).unwrap_or("");
+            Ok(Value::Text(
+                if n == 1 { singular } else { plural }.to_owned(),
+            ))
+        }
+        "format_integer" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
+            let grouping = vals.get(1).and_then(Value::as_str).unwrap_or("plain");
+            let n = raw
+                .parse::<i128>()
+                .map_err(|_| "invalid_input".to_owned())?;
+            let sign = if n < 0 { "-" } else { "" };
+            let mag = n.unsigned_abs().to_string();
+            Ok(Value::Text(format!(
+                "{sign}{}",
+                group_digits(&mag, grouping)
+            )))
+        }
+        "format_decimal" | "format_percent" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
+            let opts = vals.get(1).unwrap_or(&Value::Null);
+            let min_f = opts
+                .get_field("min_fraction")
+                .and_then(Value::as_num)
+                .unwrap_or(0.0) as usize;
+            let max_f = opts
+                .get_field("max_fraction")
+                .and_then(Value::as_num)
+                .unwrap_or(2.0) as usize;
+            let rounding = opts
+                .get_field("rounding")
+                .and_then(Value::as_str)
+                .unwrap_or("half_even");
+            let grouping = opts
+                .get_field("grouping")
+                .and_then(Value::as_str)
+                .unwrap_or("plain");
+            let s = format_decimal_str(
+                raw,
+                min_f,
+                max_f,
+                rounding,
+                grouping,
+                name == "format_percent",
+            )?;
+            Ok(Value::Text(s))
+        }
+        "format_currency" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
+            let code = vals.get(1).and_then(Value::as_str).unwrap_or("USD");
+            let opts = vals.get(2).unwrap_or(&Value::Null);
+            let rounding = opts
+                .get_field("rounding")
+                .and_then(Value::as_str)
+                .unwrap_or("half_even");
+            let digits = opts
+                .get_field("fraction")
+                .and_then(|f| {
+                    if f.get_field("kind").and_then(Value::as_str) == Some("digits") {
+                        f.get_field("value")
+                            .and_then(Value::as_num)
+                            .map(|v| v as usize)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(if code == "JPY" { 0 } else { 2 });
+            let num = format_decimal_str(raw, digits, digits, rounding, "grouped", false)?;
+            let (sign, rest) = match num.strip_prefix('-') {
+                Some(r) => ("-", r),
+                None => ("", num.as_str()),
+            };
+            let prefix = if code == "USD" {
+                "$".to_owned()
+            } else {
+                format!("{code} ")
+            };
+            Ok(Value::Text(format!("{sign}{prefix}{rest}")))
+        }
+        "format_bytes" => {
+            let n = vals
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u128>().ok())
+                .unwrap_or(0);
+            let units = vals.get(1).and_then(Value::as_str).unwrap_or("binary");
+            let (step, names): (u128, [&str; 5]) = if units == "decimal" {
+                (1000, ["B", "kB", "MB", "GB", "TB"])
+            } else {
+                (1024, ["B", "KiB", "MiB", "GiB", "TiB"])
+            };
+            if n < step {
+                return Ok(Value::Text(format!("{n} B")));
+            }
+            let mut power = step;
+            let mut unit = 1usize;
+            while unit < 4 && n >= power * step {
+                power *= step;
+                unit += 1;
+            }
+            let round = |p: u128| {
+                let q = (n * 10) / p;
+                let r = (n * 10) % p;
+                q + u128::from(r * 2 > p || (r * 2 == p && q % 2 == 1))
+            };
+            let mut tenths = round(power);
+            if unit < 4 && tenths >= step * 10 {
+                power *= step;
+                unit += 1;
+                tenths = round(power);
+            }
+            Ok(Value::Text(format!(
+                "{}.{} {}",
+                tenths / 10,
+                tenths % 10,
+                names[unit]
+            )))
+        }
+        "format_date" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let style = vals.get(1).and_then(Value::as_str).unwrap_or("iso");
+            if raw.len() < 10 {
+                return Ok(Value::Text(raw.to_owned()));
+            }
+            let year = &raw[..4];
+            let month: usize = raw[5..7].parse().unwrap_or(1).clamp(1, 12);
+            let day: usize = raw[8..10].parse().unwrap_or(1);
+            let out = match style {
+                "iso" => raw[..10].to_owned(),
+                "short" => format!("{month}/{day}/{year}"),
+                "medium" => format!("{} {day}, {year}", &MONTHS[month - 1][..3]),
+                _ => format!("{} {day}, {year}", MONTHS[month - 1]),
+            };
+            Ok(Value::Text(out))
+        }
+        "format_time" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let style = vals.get(2).and_then(Value::as_str).unwrap_or("short");
+            if raw.len() < 19 {
+                return Ok(Value::Text(raw.to_owned()));
+            }
+            let hour: usize = raw[11..13].parse().unwrap_or(0);
+            let min = &raw[14..16];
+            let sec = &raw[17..19];
+            let out = match style {
+                "h24" => format!("{hour:02}:{min}"),
+                "seconds" => format!(
+                    "{}:{min}:{sec} {}",
+                    if hour.is_multiple_of(12) {
+                        12
+                    } else {
+                        hour % 12
+                    },
+                    if hour < 12 { "AM" } else { "PM" }
+                ),
+                _ => format!(
+                    "{}:{min} {}",
+                    if hour.is_multiple_of(12) {
+                        12
+                    } else {
+                        hour % 12
+                    },
+                    if hour < 12 { "AM" } else { "PM" }
+                ),
+            };
+            Ok(Value::Text(out))
+        }
+        "format_instant" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let zone = vals
+                .get(1)
+                .cloned()
+                .unwrap_or(Value::Text("utc".to_owned()));
+            let dstyle = vals
+                .get(2)
+                .cloned()
+                .unwrap_or(Value::Text("medium".to_owned()));
+            let tstyle = vals
+                .get(3)
+                .cloned()
+                .unwrap_or(Value::Text("short".to_owned()));
+            let d = eval_format_builtin("format_date", &[Value::Text(raw.to_owned()), dstyle])?;
+            let t =
+                eval_format_builtin("format_time", &[Value::Text(raw.to_owned()), zone, tstyle])?;
+            Ok(Value::Text(format!(
+                "{}, {}",
+                d.to_display_string(),
+                t.to_display_string()
+            )))
+        }
+        _ => Ok(Value::Text(
+            vals.first()
+                .map_or_else(String::new, Value::to_display_string),
+        )),
+    }
 }

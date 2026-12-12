@@ -4,15 +4,15 @@
 use crate::{
     ir_bin::{
         EventBinding, EventInput, EventPayload, Expr, FieldBinding, Node, POLICY_INPUT_BINDING,
-        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, POLICY_SUBMIT, PatchOp, PropValue,
+        POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, PropValue,
     },
-    value::Value,
-    vm::{EvalBudget, Vm, event_payload_to_value},
+    value::{FlatMap, FlatSet, Value, push_u64},
+    vm::{EvalBudget, Vm, event_payload_to_value, event_payload_to_value_for},
 };
-use std::collections::{BTreeMap, BTreeSet};
 
 pub const FIRST_VDOM_NODE_ID: u32 = 1024;
 pub const MAX_VDOM_NODES: usize = 65_536;
+pub const MAX_OBSERVE_PASSES: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropKey {
@@ -33,6 +33,7 @@ pub enum ListenerKind {
         binding: Box<EventBinding>,
         locals: Vec<(String, Value)>,
         scope_tag: String,
+        is_textkeydown: bool,
     },
     FieldBind {
         actor_idx: usize,
@@ -66,14 +67,32 @@ struct PendingDrag {
 }
 
 #[derive(Clone, Debug)]
+struct PendingObserve {
+    actor_idx: usize,
+    action: String,
+    args: Vec<Value>,
+    snapshot: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingHost {
+    operation: String,
+    arg_json: String,
+    event: ListenerKind,
+}
+
+#[derive(Clone, Debug)]
 struct DesiredElement {
     tag: String,
     is_svg: bool,
-    attrs: BTreeMap<String, String>,
-    props: BTreeMap<PropKey, PropValue>,
+    attrs: FlatMap<String, String>,
+    props: FlatMap<PropKey, PropValue>,
     listeners: Vec<PendingListener>,
     dialog_open: Option<bool>,
     popover_open: Option<bool>,
+    focus_on_mount: bool,
+    observe: Option<PendingObserve>,
+    host: Option<PendingHost>,
     drag: Option<PendingDrag>,
     children: Vec<DesiredNode>,
 }
@@ -108,11 +127,13 @@ enum LiveNode {
         node_id: u32,
         tag: String,
         is_svg: bool,
-        attrs: BTreeMap<String, String>,
-        props: BTreeMap<PropKey, PropValue>,
-        listeners: BTreeMap<String, (u32, u8)>,
+        attrs: FlatMap<String, String>,
+        props: FlatMap<PropKey, PropValue>,
+        listeners: FlatMap<String, (u32, u8)>,
         dialog_open: Option<bool>,
         popover_open: Option<bool>,
+        observe_snapshot: Option<String>,
+        host: Option<(String, u32, String)>,
         children: Vec<LiveNode>,
     },
     If {
@@ -165,9 +186,10 @@ pub struct VdomEngine {
     next_listener_id: u32,
     pub live_node_count: u32,
     pub renders_total: u32,
-    pub listeners: BTreeMap<u32, ListenerKind>,
-    pub drag_sources: BTreeMap<u32, DragEndpoint>,
-    pub drag_targets: BTreeMap<u32, DragEndpoint>,
+    pub listeners: FlatMap<u32, ListenerKind>,
+    pub drag_sources: FlatMap<u32, DragEndpoint>,
+    pub drag_targets: FlatMap<u32, DragEndpoint>,
+    pending_observations: Vec<(usize, String, Vec<Value>)>,
 }
 
 impl VdomEngine {
@@ -178,9 +200,10 @@ impl VdomEngine {
             next_listener_id: 1,
             live_node_count: 0,
             renders_total: 0,
-            listeners: BTreeMap::new(),
-            drag_sources: BTreeMap::new(),
-            drag_targets: BTreeMap::new(),
+            listeners: FlatMap::new(),
+            drag_sources: FlatMap::new(),
+            drag_targets: FlatMap::new(),
+            pending_observations: Vec::new(),
         }
     }
 
@@ -209,6 +232,7 @@ impl VdomEngine {
             });
             self.render_actor(vm, actor_idx, &mut patches);
         }
+        self.drain_observations(vm, &mut patches);
         patches
     }
 
@@ -219,7 +243,32 @@ impl VdomEngine {
                 self.render_actor(vm, actor_idx, &mut patches);
             }
         }
+        self.drain_observations(vm, &mut patches);
         patches
+    }
+
+    fn drain_observations(&mut self, vm: &mut Vm, patches: &mut Vec<PatchOp>) {
+        for _ in 0..MAX_OBSERVE_PASSES {
+            if self.pending_observations.is_empty() {
+                break;
+            }
+            let queued = std::mem::take(&mut self.pending_observations);
+            for (actor_idx, action, args) in queued {
+                vm.dispatch_action(actor_idx, &action, args);
+            }
+            vm.flush_all_resources();
+            let mut any_rendered = false;
+            for actor_idx in 0..vm.actors.len() {
+                if vm.actors[actor_idx].dirty {
+                    self.render_actor(vm, actor_idx, patches);
+                    any_rendered = true;
+                }
+            }
+            if !any_rendered {
+                break;
+            }
+        }
+        self.pending_observations.clear();
     }
 
     fn render_actor(&mut self, vm: &mut Vm, actor_idx: usize, patches: &mut Vec<PatchOp>) {
@@ -231,10 +280,11 @@ impl VdomEngine {
         let mut derived_cache = vec![None; derived_len];
         let mut derived_visiting = vec![false; derived_len];
         let mut budget = EvalBudget::default();
-        let mut live_scopes = BTreeSet::new();
+        let mut live_scopes = FlatSet::new();
+        let mut ref_aliases = FlatMap::new();
         let mut locals = vec![("$path".to_owned(), Value::Text(String::new()))];
 
-        let desired = eval_nodes(
+        let mut desired = eval_nodes(
             vm,
             actor_idx,
             &view_nodes,
@@ -246,8 +296,13 @@ impl VdomEngine {
             &mut derived_visiting,
             &mut budget,
             &mut live_scopes,
+            &mut ref_aliases,
         );
         vm.prune_dead_scopes(actor_idx, &live_scopes);
+        if !ref_aliases.is_empty() {
+            apply_ref_aliases(&mut desired, &ref_aliases);
+        }
+        vm.actors[actor_idx].ref_aliases = ref_aliases;
 
         let root_id = (actor_idx as u32) + 1;
         let old_tree = std::mem::take(&mut self.actor_trees[actor_idx]);
@@ -255,7 +310,12 @@ impl VdomEngine {
         self.actor_trees[actor_idx] = new_tree;
     }
 
-    pub fn dispatch_event(&mut self, vm: &mut Vm, input: EventInput) -> Result<Vec<PatchOp>, i32> {
+    pub fn dispatch_event(
+        &mut self,
+        vm: &mut Vm,
+        input: EventInput,
+    ) -> Result<(u8, Vec<PatchOp>), i32> {
+        let mut policy_flags = 0u8;
         match input {
             EventInput::DomEvent {
                 listener_id,
@@ -263,7 +323,7 @@ impl VdomEngine {
             } => {
                 let Some(listener) = self.listeners.get(&listener_id).cloned() else {
                     // Stale listener from a concurrently removed node: safe no-op.
-                    return Ok(Vec::new());
+                    return Ok((0, Vec::new()));
                 };
                 match listener {
                     ListenerKind::FieldBind {
@@ -274,7 +334,7 @@ impl VdomEngine {
                         locals,
                     } => {
                         let new_val = match (&payload, property.as_str()) {
-                            (EventPayload::Input { value, .. }, "value") => {
+                            (EventPayload::Input { value, .. }, "value" | "selected") => {
                                 Value::Text(value.clone())
                             }
                             (EventPayload::Input { checked, .. }, "checked") => {
@@ -290,8 +350,26 @@ impl VdomEngine {
                         binding,
                         locals,
                         scope_tag,
+                        is_textkeydown,
                     } => {
-                        let interaction = event_payload_to_value(&payload);
+                        let composing = matches!(
+                            &payload,
+                            EventPayload::Key {
+                                composing: true,
+                                ..
+                            }
+                        );
+                        let interaction = event_payload_to_value_for(&payload, is_textkeydown);
+                        if let Some(policy) = &binding.policy {
+                            policy_flags = vm.eval_event_policy(
+                                actor_idx,
+                                policy,
+                                &locals,
+                                &interaction,
+                                &scope_tag,
+                                composing,
+                            );
+                        }
                         let mut evaluated = Vec::with_capacity(binding.arguments.len());
                         for arg_expr in &binding.arguments {
                             let val = vm
@@ -318,19 +396,19 @@ impl VdomEngine {
                     self.drag_sources.get(&source_node_id).cloned(),
                     self.drag_targets.get(&target_node_id).cloned(),
                 ) else {
-                    return Ok(Vec::new());
+                    return Ok((0, Vec::new()));
                 };
                 if src.disabled
                     || dst.disabled
                     || src.actor_idx != dst.actor_idx
                     || src.interaction != dst.interaction
                 {
-                    return Ok(Vec::new());
+                    return Ok((0, Vec::new()));
                 }
                 vm.dispatch_drag_drop(src.actor_idx, &src.interaction, src.value, dst.value);
             }
         }
-        Ok(self.render_dirty(vm))
+        Ok((policy_flags, self.render_dirty(vm)))
     }
 
     fn mount_node(
@@ -363,6 +441,9 @@ impl VdomEngine {
                     listeners,
                     dialog_open,
                     popover_open,
+                    focus_on_mount,
+                    observe,
+                    host,
                     drag,
                     children,
                 } = *el;
@@ -385,7 +466,7 @@ impl VdomEngine {
                         prop: prop.clone(),
                     });
                 }
-                let mut live_listeners = BTreeMap::new();
+                let mut live_listeners = FlatMap::new();
                 for pl in listeners {
                     let lid = self.alloc_listener_id();
                     self.listeners.insert(lid, pl.kind);
@@ -420,6 +501,32 @@ impl VdomEngine {
                 if let Some(open) = popover_open {
                     patches.push(PatchOp::SyncPopover { node_id, open });
                 }
+                if focus_on_mount {
+                    patches.push(PatchOp::FocusNode {
+                        node_id,
+                        prevent_scroll: true,
+                    });
+                }
+                let live_host = if let Some(h) = host {
+                    let lid = self.alloc_listener_id();
+                    self.listeners.insert(lid, h.event);
+                    patches.push(PatchOp::SyncHost {
+                        node_id,
+                        operation: h.operation.clone(),
+                        listener_id: lid,
+                        arg_json: h.arg_json.clone(),
+                    });
+                    Some((h.operation, lid, h.arg_json))
+                } else {
+                    None
+                };
+                let observe_snapshot = if let Some(obs) = observe {
+                    self.pending_observations
+                        .push((obs.actor_idx, obs.action, obs.args));
+                    Some(obs.snapshot)
+                } else {
+                    None
+                };
                 LiveNode::Element {
                     node_id,
                     tag,
@@ -429,6 +536,8 @@ impl VdomEngine {
                     listeners: live_listeners,
                     dialog_open,
                     popover_open,
+                    observe_snapshot,
+                    host: live_host,
                     children: live_children,
                 }
             }
@@ -480,12 +589,16 @@ impl VdomEngine {
             LiveNode::Element {
                 node_id,
                 listeners,
+                host,
                 children,
                 ..
             } => {
                 // Clean up nested metadata before removing the root element.
                 self.cleanup_subtree_metadata(&children);
                 for (_, (lid, _)) in listeners {
+                    self.listeners.remove(&lid);
+                }
+                if let Some((_, lid, _)) = host {
                     self.listeners.remove(&lid);
                 }
                 self.drag_sources.remove(&node_id);
@@ -517,11 +630,15 @@ impl VdomEngine {
                 LiveNode::Element {
                     node_id,
                     listeners,
+                    host,
                     children,
                     ..
                 } => {
                     self.cleanup_subtree_metadata(children);
                     for (lid, _) in listeners.values() {
+                        self.listeners.remove(lid);
+                    }
+                    if let Some((_, lid, _)) = host {
                         self.listeners.remove(lid);
                     }
                     self.drag_sources.remove(node_id);
@@ -616,6 +733,8 @@ impl VdomEngine {
                     listeners: mut old_listeners,
                     dialog_open: old_dialog,
                     popover_open: old_popover,
+                    observe_snapshot: old_observe,
+                    host: old_host,
                     children: old_children,
                 },
                 DesiredNode::Element(el),
@@ -628,6 +747,9 @@ impl VdomEngine {
                     listeners: new_listeners,
                     dialog_open: new_dialog,
                     popover_open: new_popover,
+                    focus_on_mount: _,
+                    observe: new_observe,
+                    host: new_host,
                     drag: new_drag,
                     children: new_children,
                 } = *el;
@@ -680,9 +802,9 @@ impl VdomEngine {
                 }
 
                 // Diff listeners in-place (keeps existing listener_id & avoids DOM churn!).
-                let mut live_listeners = BTreeMap::new();
+                let mut live_listeners = FlatMap::new();
                 for pl in new_listeners {
-                    if let Some((lid, old_flags)) = old_listeners.remove(&pl.event_name) {
+                    if let Some((lid, old_flags)) = old_listeners.remove(pl.event_name.as_str()) {
                         self.listeners.insert(lid, pl.kind);
                         if old_flags != pl.policy_flags {
                             patches.push(PatchOp::SetEventListener {
@@ -745,6 +867,47 @@ impl VdomEngine {
                     patches.push(PatchOp::SyncPopover { node_id, open });
                 }
 
+                let live_host = match (old_host, new_host) {
+                    (Some((old_op, lid, old_json)), Some(nh)) => {
+                        self.listeners.insert(lid, nh.event);
+                        if old_op != nh.operation || old_json != nh.arg_json {
+                            patches.push(PatchOp::SyncHost {
+                                node_id,
+                                operation: nh.operation.clone(),
+                                listener_id: lid,
+                                arg_json: nh.arg_json.clone(),
+                            });
+                        }
+                        Some((nh.operation, lid, nh.arg_json))
+                    }
+                    (None, Some(nh)) => {
+                        let lid = self.alloc_listener_id();
+                        self.listeners.insert(lid, nh.event);
+                        patches.push(PatchOp::SyncHost {
+                            node_id,
+                            operation: nh.operation.clone(),
+                            listener_id: lid,
+                            arg_json: nh.arg_json.clone(),
+                        });
+                        Some((nh.operation, lid, nh.arg_json))
+                    }
+                    (Some((_, lid, _)), None) => {
+                        self.listeners.remove(&lid);
+                        None
+                    }
+                    (None, None) => None,
+                };
+
+                let observe_snapshot = if let Some(obs) = new_observe {
+                    if old_observe.as_deref() != Some(obs.snapshot.as_str()) {
+                        self.pending_observations
+                            .push((obs.actor_idx, obs.action, obs.args));
+                    }
+                    Some(obs.snapshot)
+                } else {
+                    None
+                };
+
                 LiveNode::Element {
                     node_id,
                     tag: new_tag,
@@ -754,6 +917,8 @@ impl VdomEngine {
                     listeners: live_listeners,
                     dialog_open: new_dialog,
                     popover_open: new_popover,
+                    observe_snapshot,
+                    host: live_host,
                     children: live_children,
                 }
             }
@@ -796,9 +961,11 @@ impl VdomEngine {
             }
             (LiveNode::Each { rows: old_rows }, DesiredNode::Each { rows: new_rows }) => {
                 // Keyed list diff!
-                let new_key_set: BTreeSet<&str> =
-                    new_rows.iter().map(|(k, _)| k.as_str()).collect();
-                let mut old_map: BTreeMap<String, (usize, Vec<LiveNode>)> = BTreeMap::new();
+                let mut new_key_set: FlatSet<&str> = FlatSet::new();
+                for (k, _) in &new_rows {
+                    new_key_set.insert(k.as_str());
+                }
+                let mut old_map: FlatMap<String, (usize, Vec<LiveNode>)> = FlatMap::new();
                 for (old_idx, (k, nodes)) in old_rows.into_iter().enumerate() {
                     if new_key_set.contains(k.as_str()) {
                         old_map.insert(k, (old_idx, nodes));
@@ -817,7 +984,7 @@ impl VdomEngine {
                 let mut min_old_idx_right = usize::MAX;
 
                 for (key, desired_row) in new_rows.into_iter().rev() {
-                    let live_row = if let Some((old_idx, old_row)) = old_map.remove(&key) {
+                    let live_row = if let Some((old_idx, old_row)) = old_map.remove(key.as_str()) {
                         let patched =
                             self.diff_children(parent_id, old_row, desired_row, anchor, patches);
                         if old_idx > min_old_idx_right {
@@ -870,7 +1037,8 @@ fn eval_nodes(
     derived_cache: &mut [Option<Value>],
     derived_visiting: &mut [bool],
     budget: &mut EvalBudget,
-    live_scopes: &mut BTreeSet<String>,
+    live_scopes: &mut FlatSet<String>,
+    ref_aliases: &mut FlatMap<String, String>,
 ) -> Vec<DesiredNode> {
     let mut out = Vec::with_capacity(nodes.len());
     for (idx, node) in nodes.iter().enumerate() {
@@ -887,6 +1055,7 @@ fn eval_nodes(
             derived_visiting,
             budget,
             live_scopes,
+            ref_aliases,
         ));
     }
     out
@@ -905,7 +1074,8 @@ fn eval_node(
     derived_cache: &mut [Option<Value>],
     derived_visiting: &mut [bool],
     budget: &mut EvalBudget,
-    live_scopes: &mut BTreeSet<String>,
+    live_scopes: &mut FlatSet<String>,
+    ref_aliases: &mut FlatMap<String, String>,
 ) -> DesiredNode {
     match node {
         Node::Text { value } => {
@@ -947,10 +1117,13 @@ fn eval_node(
                             | "use"
                     ));
 
-            let mut attrs = BTreeMap::new();
-            let mut props = BTreeMap::new();
+            let mut attrs = FlatMap::new();
+            let mut props = FlatMap::new();
             let mut dialog_open = None;
             let mut popover_open = None;
+            let mut focus_on_mount = false;
+            let mut is_nav_link = false;
+            let mut style_vars: Vec<String> = Vec::new();
             let mut local_drag_disabled = drag_disabled;
             let mut drag_surface: Option<String> = None;
             let mut drag_source_inter: Option<String> = None;
@@ -978,6 +1151,19 @@ fn eval_node(
                     }
                     "drag:animate" => {
                         attrs.insert("data-drag-animate".to_owned(), v.clone());
+                    }
+                    "focus-on-mount" => {
+                        if v == "true" {
+                            focus_on_mount = true;
+                        }
+                        attrs.insert("data-focus-on-mount".to_owned(), v.clone());
+                    }
+                    "autofocus" => {
+                        focus_on_mount = true;
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                    "anchor" => {
+                        attrs.insert("data-anchor".to_owned(), v.clone());
                     }
                     _ => {
                         attrs.insert(k.clone(), v.clone());
@@ -1101,17 +1287,52 @@ fn eval_node(
                         };
                         props.insert(PropKey::Value, PropValue::Value(s));
                     }
-                    "for" | "aria-controls" | "aria-describedby" | "aria-labelledby" => {
+                    "for"
+                    | "aria-controls"
+                    | "aria-describedby"
+                    | "aria-labelledby"
+                    | "aria-activedescendant" => {
                         let formatted = format_ref_attr(&val);
                         if !formatted.is_empty() {
                             attrs.insert(k.clone(), formatted);
                         }
                     }
-                    other if other.starts_with("route:") || other.starts_with("external:") => {
-                        // Ignore specialized navigation attrs or map href if string.
+                    "anchor" => {
+                        let formatted = format_ref_attr(&val);
+                        if !formatted.is_empty() {
+                            attrs.insert("data-anchor".to_owned(), formatted);
+                        }
+                    }
+                    "focus-fallback" => {
+                        let formatted = format_ref_attr(&val);
+                        if !formatted.is_empty() {
+                            attrs.insert("data-focus-fallback".to_owned(), formatted);
+                        }
+                    }
+                    other if other.starts_with("route:") => {
+                        is_nav_link = true;
+                        let op_name = &other["route:".len()..];
+                        attrs.insert("data-route-op".to_owned(), op_name.to_owned());
+                        attrs.insert("data-route-arg".to_owned(), val.to_json_string());
+                        attrs.insert_if_absent("href".to_owned(), || "#".to_owned());
+                    }
+                    other if other.starts_with("external:") => {
+                        is_nav_link = true;
+                        let op_name = &other["external:".len()..];
+                        attrs.insert("data-external-op".to_owned(), op_name.to_owned());
                         if let Value::Text(href) = val {
                             attrs.insert("href".to_owned(), href);
                         }
+                    }
+                    other if other.starts_with("style:--") => {
+                        let var_name = &other["style:".len()..];
+                        let unit = vm.style_unit(var_name);
+                        let mut decl = String::with_capacity(var_name.len() + 16);
+                        decl.push_str(var_name);
+                        decl.push(':');
+                        decl.push_str(&val.to_display_string());
+                        decl.push_str(unit);
+                        style_vars.push(decl);
                     }
                     _ => {
                         if !val.is_null() {
@@ -1121,54 +1342,103 @@ fn eval_node(
                 }
             }
 
+            if !style_vars.is_empty() {
+                let joined = style_vars.join(";");
+                if let Some(existing) = attrs.get_mut("style") {
+                    if !existing.ends_with(';') && !existing.is_empty() {
+                        existing.push(';');
+                    }
+                    existing.push_str(&joined);
+                } else {
+                    attrs.insert("style".to_owned(), joined);
+                }
+            }
+
             let mut pending_listeners = Vec::new();
-            let mut explicit_events = BTreeSet::new();
+            let mut explicit_events = FlatSet::new();
+            let mut pending_observe = None;
 
             for (ev_name, ev_binding) in events {
+                if ev_name == "observe" {
+                    let mut obs_args = Vec::with_capacity(ev_binding.arguments.len());
+                    for arg_expr in &ev_binding.arguments {
+                        let v = vm
+                            .eval_expr(
+                                actor_idx,
+                                arg_expr,
+                                locals,
+                                None,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                0,
+                            )
+                            .unwrap_or(Value::Null);
+                        obs_args.push(v);
+                    }
+                    let snapshot = Value::List(obs_args.clone()).to_canonical_json();
+                    pending_observe = Some(PendingObserve {
+                        actor_idx,
+                        action: ev_binding.action.clone(),
+                        args: obs_args,
+                        snapshot,
+                    });
+                    continue;
+                }
                 explicit_events.insert(ev_name.clone());
                 let mut flags = 0u8;
                 if ev_name == "submit" {
                     flags |= POLICY_SUBMIT | POLICY_PREVENT_DEFAULT;
                 }
+                if is_nav_link && ev_name == "click" {
+                    flags |= POLICY_PREVENT_DEFAULT;
+                }
+                let is_textkeydown = ev_name == "textkeydown";
+                if is_textkeydown {
+                    flags |= POLICY_TEXTKEYDOWN;
+                }
                 if let Some((prevent_expr, stop_expr)) = &ev_binding.policy {
-                    if vm
-                        .eval_expr(
-                            actor_idx,
-                            prevent_expr,
-                            locals,
-                            None,
-                            scope_tag,
-                            derived_cache,
-                            derived_visiting,
-                            budget,
-                            0,
-                        )
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
+                    if !expr_uses_interaction(prevent_expr)
+                        && vm
+                            .eval_expr(
+                                actor_idx,
+                                prevent_expr,
+                                locals,
+                                None,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                0,
+                            )
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
                     {
                         flags |= POLICY_PREVENT_DEFAULT;
                     }
-                    if vm
-                        .eval_expr(
-                            actor_idx,
-                            stop_expr,
-                            locals,
-                            None,
-                            scope_tag,
-                            derived_cache,
-                            derived_visiting,
-                            budget,
-                            0,
-                        )
-                        .ok()
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
+                    if !expr_uses_interaction(stop_expr)
+                        && vm
+                            .eval_expr(
+                                actor_idx,
+                                stop_expr,
+                                locals,
+                                None,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                0,
+                            )
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
                     {
-                        flags |= POLICY_STOP_PROPAGATION;
+                        flags |= crate::ir_bin::POLICY_STOP_PROPAGATION;
                     }
                 }
-                let dom_ev = if ev_name == "textkeydown" {
+                let dom_ev = if is_textkeydown {
                     "keydown".to_owned()
                 } else {
                     ev_name.clone()
@@ -1181,6 +1451,7 @@ fn eval_node(
                         binding: Box::new(ev_binding.clone()),
                         locals: locals.clone(),
                         scope_tag: scope_tag.to_owned(),
+                        is_textkeydown,
                     },
                 });
             }
@@ -1204,10 +1475,7 @@ fn eval_node(
                         0,
                     )
                     .unwrap_or(Value::Null);
-                let target_scope = match value {
-                    Expr::SrcState { scope, .. } => *scope,
-                    _ => None,
-                };
+                let target_scope = expr_state_scope(value);
                 if property == "checked" {
                     props.insert(
                         PropKey::Checked,
@@ -1257,9 +1525,7 @@ fn eval_node(
                     if effective_disabled { "false" } else { "true" }.to_owned(),
                 );
                 if let Some(label) = &drag_label {
-                    attrs
-                        .entry("data-drag-label".to_owned())
-                        .or_insert_with(|| label.clone());
+                    attrs.insert_if_absent("data-drag-label".to_owned(), || label.clone());
                 }
                 Some(PendingDrag {
                     is_source: true,
@@ -1299,6 +1565,7 @@ fn eval_node(
                 derived_visiting,
                 budget,
                 live_scopes,
+                ref_aliases,
             );
 
             DesiredNode::Element(Box::new(DesiredElement {
@@ -1309,6 +1576,9 @@ fn eval_node(
                 listeners: pending_listeners,
                 dialog_open,
                 popover_open,
+                focus_on_mount,
+                observe: pending_observe,
+                host: None,
                 drag,
                 children: child_desired,
             }))
@@ -1342,6 +1612,7 @@ fn eval_node(
                 derived_visiting,
                 budget,
                 live_scopes,
+                ref_aliases,
             );
             DesiredNode::If { taken, children }
         }
@@ -1366,7 +1637,7 @@ fn eval_node(
                 .unwrap_or(Value::List(Vec::new()));
             let list = list_val.as_list().unwrap_or(&[]);
             let mut rows = Vec::with_capacity(list.len());
-            let mut seen_keys = BTreeSet::new();
+            let mut seen_keys = FlatSet::new();
             let base_path = locals
                 .iter()
                 .rev()
@@ -1395,7 +1666,12 @@ fn eval_node(
                     locals.truncate(saved);
                     continue;
                 }
-                let row_path = format!("{base_path}/e{sibling_idx}:{key_val}");
+                let mut row_path = String::with_capacity(base_path.len() + key_val.len() + 8);
+                row_path.push_str(&base_path);
+                row_path.push_str("/e");
+                push_u64(&mut row_path, sibling_idx as u64);
+                row_path.push(':');
+                row_path.push_str(&key_val);
                 locals.push(("$path".to_owned(), Value::Text(row_path.clone())));
                 let row_children = eval_nodes(
                     vm,
@@ -1409,6 +1685,7 @@ fn eval_node(
                     derived_visiting,
                     budget,
                     live_scopes,
+                    ref_aliases,
                 );
                 locals.truncate(saved);
                 rows.push((key_val, row_children));
@@ -1428,10 +1705,14 @@ fn eval_node(
                 derived_visiting,
                 budget,
                 live_scopes,
+                ref_aliases,
             ),
         },
         Node::Scope {
-            instance, children, ..
+            instance,
+            reference_aliases,
+            children,
+            ..
         } => {
             let base_path = locals
                 .iter()
@@ -1440,13 +1721,59 @@ fn eval_node(
                 .and_then(|(_, v)| v.as_str())
                 .unwrap_or("")
                 .to_owned();
-            let scope_path = format!("{base_path}/c{instance}");
+            let mut scope_path = String::with_capacity(base_path.len() + 10);
+            scope_path.push_str(&base_path);
+            scope_path.push_str("/c");
+            push_u64(&mut scope_path, u64::from(*instance));
             live_scopes.insert(scope_path.clone());
             vm.ensure_scope_initialized(actor_idx, *instance, &scope_path);
 
             let saved = locals.len();
+            let mut evaluated_consumers = Vec::with_capacity(reference_aliases.len());
+            for (consumer_expr, _) in reference_aliases {
+                let c = vm
+                    .eval_expr(
+                        actor_idx,
+                        consumer_expr,
+                        locals,
+                        None,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        0,
+                    )
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                evaluated_consumers.push(c);
+            }
             locals.push(("$path".to_owned(), Value::Text(scope_path.clone())));
-            locals.push((format!("$scope{instance}"), Value::Text(scope_path.clone())));
+            let mut scope_var = String::with_capacity(12);
+            scope_var.push_str("$scope");
+            push_u64(&mut scope_var, u64::from(*instance));
+            locals.push((scope_var, Value::Text(scope_path.clone())));
+            for (c, (_, exported_expr)) in evaluated_consumers.into_iter().zip(reference_aliases) {
+                let e = vm
+                    .eval_expr(
+                        actor_idx,
+                        exported_expr,
+                        locals,
+                        None,
+                        &scope_path,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        0,
+                    )
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                if let (Some(c_id), Some(e_id)) = (c, e)
+                    && !c_id.is_empty()
+                    && !e_id.is_empty()
+                {
+                    ref_aliases.insert(c_id, e_id);
+                }
+            }
             let rendered = eval_nodes(
                 vm,
                 actor_idx,
@@ -1459,6 +1786,7 @@ fn eval_node(
                 derived_visiting,
                 budget,
                 live_scopes,
+                ref_aliases,
             );
             locals.truncate(saved);
             DesiredNode::Group { children: rendered }
@@ -1476,29 +1804,129 @@ fn eval_node(
                 derived_visiting,
                 budget,
                 live_scopes,
+                ref_aliases,
             ),
         },
         Node::Host {
             operation,
+            argument,
+            event,
+            reference,
             attributes,
-            ..
         } => {
-            let mut attrs = BTreeMap::new();
+            let mut attrs = FlatMap::new();
             attrs.insert("data-host".to_owned(), operation.clone());
             for (k, v) in attributes {
                 attrs.insert(k.clone(), v.clone());
             }
+            if let Some(ref_expr) = reference {
+                let ref_val = vm
+                    .eval_expr(
+                        actor_idx,
+                        ref_expr,
+                        locals,
+                        None,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        0,
+                    )
+                    .unwrap_or(Value::Null);
+                if let Value::Text(id) = ref_val
+                    && !id.is_empty()
+                {
+                    attrs.insert("id".to_owned(), id);
+                }
+            }
+            let arg_val = vm
+                .eval_expr(
+                    actor_idx,
+                    argument,
+                    locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                )
+                .unwrap_or(Value::Null);
+            let arg_json = arg_val.to_json_string();
             DesiredNode::Element(Box::new(DesiredElement {
                 tag: "div".to_owned(),
                 is_svg: false,
                 attrs,
-                props: BTreeMap::new(),
+                props: FlatMap::new(),
                 listeners: Vec::new(),
                 dialog_open: None,
                 popover_open: None,
+                focus_on_mount: false,
+                observe: None,
+                host: Some(PendingHost {
+                    operation: operation.clone(),
+                    arg_json,
+                    event: ListenerKind::Action {
+                        actor_idx,
+                        binding: event.clone(),
+                        locals: locals.clone(),
+                        scope_tag: scope_tag.to_owned(),
+                        is_textkeydown: false,
+                    },
+                }),
                 drag: None,
                 children: Vec::new(),
             }))
+        }
+    }
+}
+
+fn resolve_alias<'a>(id: &'a str, aliases: &'a FlatMap<String, String>) -> &'a str {
+    let mut current = id;
+    for _ in 0..16 {
+        if let Some(next) = aliases.get(current) {
+            current = next.as_str();
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn apply_ref_aliases(nodes: &mut [DesiredNode], aliases: &FlatMap<String, String>) {
+    const REL_ATTRS: [&str; 7] = [
+        "for",
+        "aria-controls",
+        "aria-describedby",
+        "aria-labelledby",
+        "aria-activedescendant",
+        "data-anchor",
+        "data-focus-fallback",
+    ];
+    for node in nodes {
+        match node {
+            DesiredNode::Element(el) => {
+                for key in REL_ATTRS {
+                    if let Some(val) = el.attrs.get_mut(key) {
+                        let resolved = val
+                            .split_whitespace()
+                            .map(|tok| resolve_alias(tok, aliases))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        *val = resolved;
+                    }
+                }
+                apply_ref_aliases(&mut el.children, aliases);
+            }
+            DesiredNode::If { children, .. } | DesiredNode::Group { children } => {
+                apply_ref_aliases(children, aliases);
+            }
+            DesiredNode::Each { rows } => {
+                for (_, row) in rows {
+                    apply_ref_aliases(row, aliases);
+                }
+            }
+            DesiredNode::Text { .. } => {}
         }
     }
 }
@@ -1516,5 +1944,69 @@ fn format_ref_attr(val: &Value) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         other => other.to_display_string(),
+    }
+}
+
+fn expr_state_scope(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::SrcState { scope, .. } => *scope,
+        Expr::Field { base, .. } => expr_state_scope(base),
+        _ => None,
+    }
+}
+
+fn expr_uses_interaction(expr: &Expr) -> bool {
+    match expr {
+        Expr::SrcInteraction { .. } => true,
+        Expr::Literal(_)
+        | Expr::SrcState { .. }
+        | Expr::SrcLocal { .. }
+        | Expr::SrcResource { .. }
+        | Expr::SrcAction { .. }
+        | Expr::SrcData { .. }
+        | Expr::Derived { .. } => false,
+        Expr::Unary { val, .. } | Expr::Length(val) | Expr::Field { base: val, .. } => {
+            expr_uses_interaction(val)
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Transform {
+            items: lhs,
+            body: rhs,
+            ..
+        } => expr_uses_interaction(lhs) || expr_uses_interaction(rhs),
+        Expr::If { cond, yes, no } => {
+            expr_uses_interaction(cond) || expr_uses_interaction(yes) || expr_uses_interaction(no)
+        }
+        Expr::Record(fields) => fields.iter().any(|(_, v)| expr_uses_interaction(v)),
+        Expr::List(items) | Expr::Call { args: items, .. } | Expr::UserCall { args: items, .. } => {
+            items.iter().any(expr_uses_interaction)
+        }
+        Expr::Let { bindings, body } => {
+            bindings.iter().any(|(_, v)| expr_uses_interaction(v)) || expr_uses_interaction(body)
+        }
+        Expr::Match { value, arms, .. } => {
+            expr_uses_interaction(value) || arms.iter().any(|a| expr_uses_interaction(&a.body))
+        }
+        Expr::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_uses_interaction(items)
+                || other.as_deref().is_some_and(expr_uses_interaction)
+                || expr_uses_interaction(body)
+        }
+        Expr::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            expr_uses_interaction(items)
+                || expr_uses_interaction(initial)
+                || expr_uses_interaction(body)
+        }
+        Expr::Reference { owner, key, .. } => {
+            owner.as_deref().is_some_and(expr_uses_interaction)
+                || key.as_deref().is_some_and(expr_uses_interaction)
+        }
     }
 }

@@ -1,7 +1,215 @@
 //! Bounded runtime value representation, scalar validation/normalization,
 //! structural comparison, and panic-free RFC 8259 JSON codec.
 
-use std::cmp::Ordering;
+use std::{borrow::Borrow, cmp::Ordering};
+
+/// Compact sorted-vector map replacing `BTreeMap` to eliminate per-type B-tree
+/// monomorphization bloat in WASM while preserving `O(log n)` lookups and
+/// deterministic key order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatMap<K, V>(Vec<(K, V)>);
+
+impl<K, V> Default for FlatMap<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: Ord, V> FlatMap<K, V> {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.0
+            .binary_search_by(|(k, _)| k.borrow().cmp(key))
+            .ok()
+            .map(|i| &self.0[i].1)
+    }
+
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        self.0
+            .binary_search_by(|(k, _)| k.borrow().cmp(key))
+            .ok()
+            .map(|i| &mut self.0[i].1)
+    }
+
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.0
+            .binary_search_by(|(k, _)| k.borrow().cmp(key))
+            .is_ok()
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if let Some((last_k, _)) = self.0.last()
+            && *last_k < key
+        {
+            self.0.push((key, value));
+            return None;
+        }
+        match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, value)),
+            Err(i) => {
+                self.0.insert(i, (key, value));
+                None
+            }
+        }
+    }
+
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        self.0
+            .binary_search_by(|(k, _)| k.borrow().cmp(key))
+            .ok()
+            .map(|i| self.0.remove(i).1)
+    }
+
+    pub fn get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        match self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            Ok(i) => &mut self.0[i].1,
+            Err(i) => {
+                self.0.insert(i, (key, V::default()));
+                &mut self.0[i].1
+            }
+        }
+    }
+
+    pub fn insert_if_absent(&mut self, key: K, value: impl FnOnce() -> V) {
+        if let Err(i) = self.0.binary_search_by(|(k, _)| k.cmp(&key)) {
+            self.0.insert(i, (key, value()));
+        }
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        self.0.retain_mut(|(k, v)| f(k, v));
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.0.iter().map(|(k, v)| (k, v))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.0.iter().map(|(k, _)| k)
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.0.iter().map(|(_, v)| v)
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.0.iter_mut().map(|(_, v)| v)
+    }
+}
+
+impl<K, V> IntoIterator for FlatMap<K, V> {
+    type Item = (K, V);
+    type IntoIter = std::vec::IntoIter<(K, V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+impl<'a, K, V> IntoIterator for &'a FlatMap<K, V> {
+    type Item = &'a (K, V);
+    type IntoIter = std::slice::Iter<'a, (K, V)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+/// Compact sorted-vector set replacing `BTreeSet` for minimal WASM footprint.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlatSet<K>(Vec<K>);
+
+impl<K> Default for FlatSet<K> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: Ord> FlatSet<K> {
+    pub const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.0.binary_search_by(|k| k.borrow().cmp(key)).is_ok()
+    }
+
+    pub fn insert(&mut self, key: K) -> bool {
+        if let Some(last) = self.0.last()
+            && *last < key
+        {
+            self.0.push(key);
+            return true;
+        }
+        match self.0.binary_search(&key) {
+            Ok(_) => false,
+            Err(i) => {
+                self.0.insert(i, key);
+                true
+            }
+        }
+    }
+}
+
+/// Fast decimal formatting without `core::fmt` overhead.
+pub fn push_u64(out: &mut String, mut n: u64) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+pub fn push_i64(out: &mut String, n: i64) {
+    if n < 0 {
+        out.push('-');
+    }
+    push_u64(out, n.unsigned_abs());
+}
 
 pub const MAX_JSON_DEPTH: usize = 64;
 pub const MAX_JSON_NODES: usize = 100_000;
@@ -234,12 +442,15 @@ pub fn format_js_number(n: f64) -> String {
         };
     }
     if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
-        return format!("{}", n as i64);
+        let mut s = String::new();
+        push_i64(&mut s, n as i64);
+        return s;
     }
     format!("{n}")
 }
 
 fn write_json_str(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -251,8 +462,10 @@ fn write_json_str(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                out.push_str(&format!("\\u{code:04x}"));
+                let code = c as usize;
+                out.push_str("\\u00");
+                out.push(HEX[(code >> 4) & 0xF] as char);
+                out.push(HEX[code & 0xF] as char);
             }
             c => out.push(c),
         }

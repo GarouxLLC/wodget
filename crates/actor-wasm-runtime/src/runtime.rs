@@ -108,12 +108,12 @@ impl Runtime {
         if !session.mounted {
             return ERR_UNINITIALIZED;
         }
-        let patches = match session.vdom.dispatch_event(&mut session.vm, event) {
+        let (policy_flags, patches) = match session.vdom.dispatch_event(&mut session.vm, event) {
             Ok(p) => p,
             Err(code) => return code,
         };
         self.write_frame(patches);
-        0
+        i32::from(policy_flags)
     }
 
     pub fn deliver_response_from_input(&mut self, len: usize) -> i32 {
