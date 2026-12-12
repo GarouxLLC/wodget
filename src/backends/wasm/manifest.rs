@@ -4,7 +4,7 @@
 use crate::{
     Diagnostic,
     ast::OperationKind,
-    backends::wasm::ir_encode::WIR_VERSION,
+    backends::wasm::{dom_shell::DomShellFeatures, ir_encode::WIR_VERSION},
     backends::web::{ApplicationBase, navigation, profile::Profile},
     check::{Checked, Policy},
     providers::{
@@ -152,6 +152,9 @@ pub struct WasmManifest {
     pub base_path: String,
     pub actor_count: usize,
     pub wir_version: u32,
+    pub runtime_profile: String,
+    pub needs_doc_engine: bool,
+    pub dom_shell_features: DomShellFeatures,
     pub ses_required: bool,
     pub artifacts: BTreeMap<String, ArtifactDigest>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -568,6 +571,7 @@ pub fn derive_broker(
 pub fn build_manifest(
     checked: &Checked<'_>,
     derived: &DerivedBroker,
+    dom_shell_features: DomShellFeatures,
     artifacts: BTreeMap<String, ArtifactDigest>,
     runtime: RuntimeRefs,
     base: &ApplicationBase,
@@ -634,6 +638,9 @@ pub fn build_manifest(
         base_path: base.as_str().to_owned(),
         actor_count: checked.ir.actors.len(),
         wir_version: WIR_VERSION,
+        runtime_profile: dom_shell_features.runtime_profile().to_owned(),
+        needs_doc_engine: dom_shell_features.needs_doc_engine(),
+        dom_shell_features,
         ses_required: false,
         artifacts,
         assets,

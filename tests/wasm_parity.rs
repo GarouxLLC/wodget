@@ -547,7 +547,14 @@ fn all_26_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
             String::from_utf8_lossy(&output.stderr)
         );
         let manifest = assert_clean_wasm_bundle_dir(name, &out_dir);
+        let app_shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
         for host_op in manifest.host_ops.values() {
+            let needle = format!("'{}'", host_op.adapter);
+            assert!(
+                app_shell.contains(&needle),
+                "{name}: tree-shaken dom-shell.mjs missing handler for declared adapter `{}`",
+                host_op.adapter
+            );
             covered.insert(host_op.adapter.clone());
         }
     }
@@ -589,12 +596,26 @@ fn all_26_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
     );
     assert_eq!(covered.len(), 26);
 
-    let shell = &svc_bundle.dom_shell_mjs;
+    // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
+    let svc_shell = &svc_bundle.dom_shell_mjs;
+    for host_op in svc_manifest.host_ops.values() {
+        let needle = format!("'{}'", host_op.adapter);
+        assert!(
+            svc_shell.contains(&needle),
+            "services dom-shell.mjs missing declared adapter `{}`",
+            host_op.adapter
+        );
+    }
+    assert!(!svc_shell.contains("'document_editor'"));
+    assert!(!svc_shell.contains("'canvas_points'"));
+
+    // Verify full `dom_shell::emit_all()` contains all 26 HostAdapter handlers.
+    let full_shell = wodget::wasm::dom_shell::emit_all();
     for adapter in HostAdapter::ALL {
         let needle = format!("'{}'", adapter.name());
         assert!(
-            shell.contains(&needle),
-            "dom-shell.mjs missing handler reference for HostAdapter `{}`",
+            full_shell.contains(&needle),
+            "dom_shell::emit_all() missing handler reference for HostAdapter `{}`",
             adapter.name()
         );
     }

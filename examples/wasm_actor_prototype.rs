@@ -14,8 +14,6 @@
 mod compiler;
 #[path = "wasm-actor-prototype/gzip.rs"]
 mod gzip;
-#[path = "wasm-actor-prototype/ir_encoder.rs"]
-mod ir_encoder;
 #[path = "wasm-actor-prototype/server.rs"]
 mod server;
 #[path = "wasm-actor-prototype/site_app.rs"]

@@ -8,7 +8,8 @@ use crate::{
     artifacts::{Artifacts, digest, portable_path},
     backends::{
         wasm::{
-            dom_shell, ir_encode,
+            dom_shell::{self, DomShellFeatures},
+            ir_encode,
             manifest::{ArtifactDigest, RuntimeRefs, WasmManifest, build_manifest, derive_broker},
         },
         web::{ApplicationBase, html, styles::animations},
@@ -98,10 +99,20 @@ impl WasmBundle {
         Ok(())
     }
 
-    /// Attaches prebuilt `actor_wasm_runtime.wasm` and `fetch_broker_wasm.wasm`
-    /// from `runtime_dir` (if present) and updates `manifest.json` digests.
+    /// Attaches prebuilt actor runtime (`actor_wasm_runtime_core.wasm` for `"core"`
+    /// bundles when available, otherwise `actor_wasm_runtime.wasm`) and
+    /// `fetch_broker_wasm.wasm` from `runtime_dir` (if present) and updates
+    /// `manifest.json` digests.
     pub fn attach_runtime_dir(&mut self, runtime_dir: &Path) -> io::Result<()> {
-        for filename in ["actor_wasm_runtime.wasm", "fetch_broker_wasm.wasm"] {
+        let actor_filename = if !self.manifest.needs_doc_engine
+            && runtime_dir.join("actor_wasm_runtime_core.wasm").is_file()
+        {
+            self.manifest.runtime.actor_wasm = "./actor_wasm_runtime_core.wasm".to_owned();
+            "actor_wasm_runtime_core.wasm"
+        } else {
+            "actor_wasm_runtime.wasm"
+        };
+        for filename in [actor_filename, "fetch_broker_wasm.wasm"] {
             let src = runtime_dir.join(filename);
             if src.is_file() {
                 let bytes = fs::read(&src)?;
@@ -290,12 +301,12 @@ fn emit_bundle_scoped(
     if options.embed {
         crate::backends::web::embed::admit_shared_document(checked)?;
     }
+    let derived = derive_broker(checked, policy)?;
+    let dom_shell_features = DomShellFeatures::from_checked(checked, &derived);
     let app_wir = ir_encode::encode_checked(checked)?;
     let app_css = emit_css(checked);
-    let dom_shell_mjs = dom_shell::emit();
+    let dom_shell_mjs = dom_shell::emit_for(dom_shell_features);
     let index_html = (!options.embed).then(|| emit_index_html(checked, &options.base));
-
-    let derived = derive_broker(checked, policy)?;
 
     let mut artifacts_map = BTreeMap::new();
     artifacts_map.insert(
@@ -394,6 +405,7 @@ fn emit_bundle_scoped(
     let manifest = build_manifest(
         checked,
         &derived,
+        dom_shell_features,
         artifacts_map,
         runtime,
         &options.base,

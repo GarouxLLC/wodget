@@ -1,11 +1,13 @@
 //! First-class WebAssembly compilation target for Wodget.
 //!
-//! Compiles checked Wodget programs directly into deterministic `WIR1` v2
-//! binary IR (`app.wir`), compiled styles (`app.css`), an ultra-thin ES module
-//! DOM shell (`dom-shell.mjs`) with dual injected WASM & JS capability support,
-//! optional standalone `index.html` (`script-src 'self' 'wasm-unsafe-eval'`),
-//! and `manifest.json` with SHA-256 digests, verified `fetch-boundary-checked`
-//! broker plans, capability bindings, and flow-contract evidence.
+//! Compiles checked Wodget programs directly into deterministic `WIR1` v4
+//! binary IR (`app.wir` with deduplicated `StringTable`), compiled styles
+//! (`app.css`), a modular feature-gated ES module DOM shell (`dom-shell.mjs`)
+//! with dual injected WASM & JS capability support, optional standalone
+//! `index.html` (`script-src 'self' 'wasm-unsafe-eval'`), and `manifest.json`
+//! with SHA-256 digests, verified `fetch-boundary-checked` broker plans,
+//! capability bindings, runtime profile (`core` vs `full`), and flow-contract
+//! evidence.
 //!
 //! Emits ZERO `app.js` and ZERO `ses.js`.
 
@@ -15,7 +17,8 @@ pub mod ir_encode;
 pub mod manifest;
 
 pub use bundle::{WasmBundle, WasmEmitOptions, emit_bundle, emit_css, emit_index_html};
-pub use ir_encode::{WIR_MAGIC, WIR_VERSION, encode_checked, encode_wir};
+pub use dom_shell::DomShellFeatures;
+pub use ir_encode::{WIR_MAGIC, WIR_VERSION, encode_checked, encode_program, encode_wir};
 pub use manifest::{
     ArtifactDigest, CapabilityBindingEntry, CapabilityManifest, DerivedBroker,
     FlowContractManifest, HostOpConfig, MANIFEST_SCHEMA_VERSION, RouteRule, RuntimeRefs,

@@ -1,6 +1,7 @@
 //! Direct typed encoder from checked Wodget IR (`crate::ir::Program`),
 //! `crate::ast::Program`, and policy/authority metadata into the compact
-//! deterministic `WIR1` v2 binary format executed by `actor_wasm_runtime.wasm`.
+//! deterministic `WIR1` v4 binary format (with deduplicated `StringTable`)
+//! executed by `actor_wasm_runtime.wasm` and `actor_wasm_runtime_core.wasm`.
 //!
 //! No `ir.json` serialization or `serde_json` round-trip is performed.
 
@@ -11,13 +12,16 @@ use crate::{
     ir,
     values::Scalar,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Four-byte magic prefix for Wodget binary IR modules.
 pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 
 /// Current `WIR1` binary format version (matches `crates/actor-wasm-runtime`).
-pub const WIR_VERSION: u32 = 3;
+pub const WIR_VERSION: u32 = 4;
+
+/// Maximum number of deduplicated entries in a `WIR1` v4 `StringTable`.
+pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 
 fn wir_err(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("WASM_IR_ENCODE", message, 0, 0)
@@ -74,12 +78,16 @@ fn lifetime_code(mode: Lifetime) -> u8 {
 
 struct BinWriter {
     buf: Vec<u8>,
+    strings: Vec<String>,
+    string_index: HashMap<String, u32>,
 }
 
 impl BinWriter {
     fn new() -> Self {
         Self {
             buf: Vec::with_capacity(4096),
+            strings: Vec::with_capacity(256),
+            string_index: HashMap::with_capacity(256),
         }
     }
 
@@ -113,9 +121,26 @@ impl BinWriter {
         Ok(())
     }
 
+    fn intern(&mut self, s: &str) -> Result<u32, Diagnostic> {
+        if let Some(&idx) = self.string_index.get(s) {
+            return Ok(idx);
+        }
+        if self.strings.len() >= MAX_STRING_TABLE_LEN {
+            return Err(wir_err(format!(
+                "WIR1 v4 string table exceeded limit of {MAX_STRING_TABLE_LEN} entries"
+            )));
+        }
+        let idx = u32::try_from(self.strings.len())
+            .map_err(|_| wir_err("u32 overflow encoding string table index"))?;
+        let owned = s.to_owned();
+        self.strings.push(owned.clone());
+        self.string_index.insert(owned, idx);
+        Ok(idx)
+    }
+
     fn str(&mut self, s: &str) -> Result<(), Diagnostic> {
-        self.usize_u32(s.len())?;
-        self.buf.extend_from_slice(s.as_bytes());
+        let idx = self.intern(s)?;
+        self.u32(idx);
         Ok(())
     }
 
@@ -148,8 +173,22 @@ impl BinWriter {
         Ok(())
     }
 
-    fn finish(self) -> Vec<u8> {
-        self.buf
+    fn finish_v4(self) -> Result<Vec<u8>, Diagnostic> {
+        let table_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
+        let mut out = Vec::with_capacity(12 + table_bytes + self.buf.len());
+        out.extend_from_slice(WIR_MAGIC);
+        out.extend_from_slice(&WIR_VERSION.to_le_bytes());
+        let count = u32::try_from(self.strings.len())
+            .map_err(|_| wir_err("u32 overflow encoding string table length"))?;
+        out.extend_from_slice(&count.to_le_bytes());
+        for s in &self.strings {
+            let len = u32::try_from(s.len())
+                .map_err(|_| wir_err(format!("u32 overflow encoding string length {}", s.len())))?;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(s.as_bytes());
+        }
+        out.extend_from_slice(&self.buf);
+        Ok(out)
     }
 }
 
@@ -720,8 +759,6 @@ fn encode_wir_inner<'a>(
     operations: impl ExactSizeIterator<Item = (&'a str, OperationKind, &'a [Invalidation])>,
 ) -> Result<Vec<u8>, Diagnostic> {
     let mut w = BinWriter::new();
-    w.buf.extend_from_slice(WIR_MAGIC);
-    w.u32(WIR_VERSION);
 
     // 1. scalars: Vec<(str, ScalarSpec)>
     w.usize_u32(ir_program.scalars.len())?;
@@ -865,11 +902,11 @@ fn encode_wir_inner<'a>(
         w.str(unit)?;
     }
 
-    Ok(w.finish())
+    w.finish_v4()
 }
 
 /// Encodes directly from typed `crate::ir::Program`, `crate::ast::Program`, and
-/// `crate::check::Policy` into `WIR1` v2 bytes.
+/// `crate::check::Policy` into `WIR1` v4 bytes.
 pub fn encode_wir(
     ir_program: &ir::Program,
     program: &ast::Program,
@@ -885,7 +922,7 @@ pub fn encode_wir(
     )
 }
 
-/// Encodes directly from a checker-issued [`Checked`] program into `WIR1` v2 bytes.
+/// Encodes directly from a checker-issued [`Checked`] program into `WIR1` v4 bytes.
 pub fn encode_checked(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
     encode_wir_inner(
         &checked.ir,
@@ -896,4 +933,12 @@ pub fn encode_checked(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
             .iter()
             .map(|(name, op)| (name.as_str(), op.kind, op.invalidates.as_slice())),
     )
+}
+
+/// Encodes a checker-issued [`Checked`] program into `WIR1` v4 bytes.
+///
+/// Canonical single-source-of-truth entry point shared by the first-class WASM
+/// backend and showcase/prototype tooling.
+pub fn encode_program(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
+    encode_checked(checked)
 }

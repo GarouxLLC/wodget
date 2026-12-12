@@ -2,15 +2,16 @@
 //! (`source_files::load` / `modules::link`, `Policy::from_json`, `compile_profile_at`)
 //! in BOTH modes:
 //!
-//! - **Two-WASM-Module Actor mode** (`/apps/<id>/`): extracts checked `ir.json` +
-//!   `app.css` + font/media assets, encodes `ir.json` into compact binary IR (`.wir`),
-//!   and DISCARDS `app.js` and `ses.js` completely (`0 B` actor JS, `0 B` SES).
+//! - **Two-WASM-Module Actor mode** (`/apps/<id>/`): checks the program directly
+//!   and encodes typed IR into compact `WIR1` v4 binary IR (`.wir`) via
+//!   `wodget::wasm::encode_program`, plus `app.css` + font/media assets, with
+//!   ZERO `app.js` and ZERO `ses.js`.
 //! - **Classic JS+SES mode** (`/classic/<id>/`): retains the exact standard `wodget`
 //!   compiled `index.html` + `app.js` + `ses.js` + `app.css` + assets so Chromium
 //!   load-time and bundle-size benchmarks are 100% apples-to-apples from the same
 //!   loopback Rust server.
 
-use crate::{gzip, ir_encoder, site_app};
+use crate::{gzip, site_app};
 use fetch_boundary_checked::{
     dispatch::{FieldRule, Plan},
     effect_plan::{Effect, Grant, Policy as BrokerPolicy, Verdict, check_plan},
@@ -641,8 +642,6 @@ fn compile_single_wasm_app(repo_root: &Path, spec: WasmAppSpec) -> Result<Compil
         (linked, policy)
     };
 
-    let wasm_base = ApplicationBase::parse(spec.base_path)
-        .map_err(|e| format!("invalid base path {}: {e}", spec.base_path))?;
     let classic_base = ApplicationBase::parse(spec.classic_base_path)
         .map_err(|e| format!("invalid classic base path {}: {e}", spec.classic_base_path))?;
 
@@ -651,26 +650,14 @@ fn compile_single_wasm_app(repo_root: &Path, spec: WasmAppSpec) -> Result<Compil
     let actor_count = linked.program.actors.len();
 
     // 1. Compile for Two-WASM-Module Actor mode (`/apps/<id>/`):
-    //    extract `ir.json` + `app.css` + assets, encode `.wir`, DISCARD `app.js` & `ses.js`!
-    let wasm_artifacts = linked
-        .compile_profile_at(&policy, false, spec.profile, &wasm_base)
-        .map_err(|e| format!("failed to compile {} (WASM mode): {e}", spec.id))?;
-
-    let ir_json = wasm_artifacts
-        .files
-        .get("ir.json")
-        .ok_or_else(|| format!("{}: missing ir.json artifact", spec.id))?;
-    let app_css = wasm_artifacts
-        .files
-        .get("app.css")
-        .ok_or_else(|| format!("{}: missing app.css artifact", spec.id))?
-        .as_bytes()
-        .to_vec();
-    let binary_files: BTreeMap<String, Vec<u8>> = wasm_artifacts
-        .binary_files
-        .into_iter()
-        .map(|(k, v)| (k, v.bytes().to_vec()))
-        .collect();
+    //    check once and call the single first-class `wodget::wasm::encode_program`
+    //    (`WIR1` v4 with StringTable) directly — zero `ir.json`, zero `app.js`, zero `ses.js`!
+    let checked = linked
+        .check_profile(&policy, spec.profile)
+        .map_err(|e| format!("failed to check {} (WASM mode): {e}", spec.id))?;
+    let app_wir = wodget::wasm::encode_program(&checked)
+        .map_err(|e| format!("failed to encode {} WIR: {e}", spec.id))?;
+    let app_css = wodget::wasm::emit_css(&checked).into_bytes();
 
     // 2. Compile for Classic JS+SES mode (`/classic/<id>/`) so Chromium benchmarks
     //    serve the exact unmodified `wodget` classic bundle from the same server!
@@ -710,11 +697,10 @@ fn compile_single_wasm_app(repo_root: &Path, spec: WasmAppSpec) -> Result<Compil
         .into_iter()
         .map(|(k, v)| (k, v.bytes().to_vec()))
         .collect();
+    let binary_files = classic_binary_files.clone();
 
     let baseline_app_js_bytes = classic_app_js.len();
     let baseline_ses_js_bytes = classic_ses_js.len();
-
-    let app_wir = ir_encoder::encode_wir(ir_json, &linked.program, &policy)?;
 
     let sizes = BundleSizes {
         classic_app_js_raw: classic_app_js.len(),

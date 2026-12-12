@@ -347,28 +347,45 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             "{name}: ses.js must not be emitted"
         );
 
-        // Valid WIR1 v2 binary IR.
+        // Valid WIR1 v4 binary IR.
         let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
         assert!(wir.len() > 32, "{name}: app.wir too small");
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
         assert_eq!(
             u32::from_le_bytes(wir[4..8].try_into().unwrap()),
             WIR_VERSION,
-            "{name}: expected WIR v2"
+            "{name}: expected WIR v{WIR_VERSION}"
         );
 
         // Compiled CSS present.
         let css = fs::read_to_string(out_dir.join("app.css")).expect("app.css");
         assert!(!css.is_empty(), "{name}: app.css empty");
 
+        // manifest.json SHA-256 digests match files on disk.
+        let manifest_text =
+            fs::read_to_string(out_dir.join("manifest.json")).expect("manifest.json");
+        let manifest: WasmManifest =
+            serde_json::from_str(&manifest_text).expect("valid WasmManifest");
+        assert_eq!(manifest.schema_version, 1);
+        assert_eq!(manifest.target, "wasm-standalone");
+        assert_eq!(manifest.wir_version, WIR_VERSION);
+        assert!(!manifest.ses_required);
+
         // Clean ES module dom-shell.mjs without eval/Function/innerHTML/SES.
         let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
         let shell_code = strip_js_comments(&shell);
         assert!(shell_code.contains("export async function mount("));
-        assert!(shell_code.contains("data-drag-over"));
-        assert!(shell_code.contains("data-dragging"));
-        assert!(shell_code.contains("lab-drag-overlay"));
-        assert!(shell_code.contains("setPointerCapture"));
+        if manifest.dom_shell_features.has_drag {
+            assert!(shell_code.contains("data-drag-over"));
+            assert!(shell_code.contains("data-dragging"));
+            assert!(shell_code.contains("lab-drag-overlay"));
+            assert!(shell_code.contains("setPointerCapture"));
+        } else {
+            assert!(
+                !shell_code.contains("lab-drag-overlay"),
+                "{name}: tree-shaken dom-shell.mjs must omit unused drag overlay code"
+            );
+        }
         for forbidden in [
             "eval(",
             "new Function",
@@ -408,15 +425,6 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             "{name}: index.html must load dom-shell.mjs"
         );
 
-        // manifest.json SHA-256 digests match files on disk.
-        let manifest_text =
-            fs::read_to_string(out_dir.join("manifest.json")).expect("manifest.json");
-        let manifest: WasmManifest =
-            serde_json::from_str(&manifest_text).expect("valid WasmManifest");
-        assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.target, "wasm-standalone");
-        assert_eq!(manifest.wir_version, WIR_VERSION);
-        assert!(!manifest.ses_required);
         for (rel, digest_entry) in &manifest.artifacts {
             let disk_bytes = fs::read(out_dir.join(rel))
                 .unwrap_or_else(|e| panic!("{name}: missing manifest artifact {rel}: {e}"));
@@ -464,6 +472,172 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             "non-deterministic WASM embed output for {file}"
         );
     }
+
+    let _ = fs::remove_dir_all(&out_base);
+}
+
+#[test]
+fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
+    let out_base = unique_temp_dir("tree-shake-wir-v4");
+
+    let compile_app = |name: &str, src: &str, pol: &str, profile: Option<&str>, use_root: bool| {
+        let out_dir = out_base.join(name);
+        let mut cmd = ProcessCommand::new(&wodget_bin);
+        cmd.current_dir(&repo_root);
+        if let Some(p) = profile {
+            cmd.arg(format!("--profile={p}"));
+        }
+        if use_root {
+            cmd.arg("--root").arg(&repo_root);
+        }
+        cmd.arg("compile-wasm")
+            .arg(repo_root.join(src))
+            .arg(repo_root.join(pol))
+            .arg(&out_dir);
+        let output = cmd.output().expect("run compile-wasm");
+        assert!(
+            output.status.success(),
+            "{name}: compile-wasm failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
+        let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
+        let manifest: WasmManifest =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap())
+                .expect("valid WasmManifest");
+        (wir, shell, manifest)
+    };
+
+    let (ui_wir, ui_shell, ui_manifest) = compile_app(
+        "ui-controls",
+        "examples/ui-controls/app.wodget",
+        "examples/ui-controls/policy.json",
+        Some("web-uix-1"),
+        true,
+    );
+    let (map_wir, map_shell, map_manifest) = compile_app(
+        "interactive-map",
+        "examples/wasm-actor-prototype/apps/interactive-map/app.wodget",
+        "examples/wasm-actor-prototype/apps/interactive-map/policy.json",
+        None,
+        false,
+    );
+    let (board_wir, board_shell, board_manifest) = compile_app(
+        "crm-board",
+        "examples/crm-board/app.wodget",
+        "examples/crm-board/policy.json",
+        None,
+        false,
+    );
+    let (crm_wir, crm_shell, crm_manifest) = compile_app(
+        "crm",
+        "examples/crm/app.wodget",
+        "examples/crm/policy.json",
+        None,
+        false,
+    );
+    let (pr_wir, pr_shell, pr_manifest) = compile_app(
+        "plan-review",
+        "examples/plan-review/app.wodget",
+        "examples/plan-review/policy.json",
+        Some("web-uix-1"),
+        true,
+    );
+
+    // 1. WIR1 v4 magic, version == 4, non-empty StringTable, and smaller .wir size on CRM.
+    assert_eq!(WIR_VERSION, 4);
+    for (name, wir) in [
+        ("ui-controls", &ui_wir),
+        ("interactive-map", &map_wir),
+        ("crm-board", &board_wir),
+        ("crm", &crm_wir),
+        ("plan-review", &pr_wir),
+    ] {
+        assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
+        assert_eq!(
+            u32::from_le_bytes(wir[4..8].try_into().unwrap()),
+            4,
+            "{name}: expected WIR1 v4"
+        );
+        let str_count = u32::from_le_bytes(wir[8..12].try_into().unwrap());
+        assert!(str_count > 0, "{name}: expected non-empty v4 StringTable");
+    }
+    // WIR1 v3 baseline for crm was 380,758 B; v4 StringTable interning cuts it dramatically.
+    assert!(
+        crm_wir.len() < 260_000,
+        "expected WIR1 v4 StringTable to shrink crm .wir well below v3 (380,758 B), got {} B",
+        crm_wir.len()
+    );
+
+    // 2. Runtime profile (`core` vs `full` / `needs_doc_engine`).
+    for (name, m) in [
+        ("ui-controls", &ui_manifest),
+        ("interactive-map", &map_manifest),
+        ("crm-board", &board_manifest),
+        ("crm", &crm_manifest),
+    ] {
+        assert!(
+            !m.needs_doc_engine,
+            "{name}: needs_doc_engine must be false"
+        );
+        assert_eq!(
+            m.runtime_profile, "core",
+            "{name}: runtime_profile must be core"
+        );
+    }
+    assert!(pr_manifest.needs_doc_engine);
+    assert_eq!(pr_manifest.runtime_profile, "full");
+
+    // 3. Tree-shaking assertions on emitted `dom-shell.mjs`.
+    let full_shell = wodget::wasm::dom_shell::emit_all();
+    assert!(
+        ui_shell.len() < full_shell.len() / 3,
+        "ui-controls dom-shell.mjs ({} B) should be <1/3 of full shell ({} B)",
+        ui_shell.len(),
+        full_shell.len()
+    );
+    assert!(
+        ui_shell.len() < pr_shell.len() / 2,
+        "ui-controls dom-shell.mjs ({} B) should be much smaller than plan-review ({} B)",
+        ui_shell.len(),
+        pr_shell.len()
+    );
+    for omitted in [
+        "document_editor",
+        "document_reader",
+        "canvas_points",
+        "lab-drag-overlay",
+        "history_watch",
+        "verifyWasmCapability",
+        "runJsCapability",
+    ] {
+        assert!(
+            !ui_shell.contains(omitted),
+            "ui-controls dom-shell.mjs must omit `{omitted}`"
+        );
+    }
+
+    assert!(map_manifest.dom_shell_features.has_canvas);
+    assert!(map_shell.contains("canvas_points"));
+    assert!(!map_shell.contains("document_editor"));
+    assert!(!map_shell.contains("lab-drag-overlay"));
+
+    assert!(board_manifest.dom_shell_features.has_drag);
+    assert!(board_shell.contains("lab-drag-overlay"));
+    assert!(!board_shell.contains("document_editor"));
+    assert!(!board_shell.contains("canvas_points"));
+
+    assert!(crm_manifest.dom_shell_features.has_history);
+    assert!(crm_shell.contains("history_watch"));
+    assert!(!crm_shell.contains("document_editor"));
+    assert!(!crm_shell.contains("canvas_points"));
+
+    assert!(pr_manifest.dom_shell_features.has_documents);
+    assert!(pr_shell.contains("document_reader_v2"));
+    assert!(!pr_shell.contains("canvas_points"));
+    assert!(!pr_shell.contains("lab-drag-overlay"));
 
     let _ = fs::remove_dir_all(&out_base);
 }
@@ -1199,11 +1373,12 @@ async function runSecuritySuite() {{
 }}
 
 async function mountDragBoard() {{
+  const {{ mount: mountDrag }} = await import('/drag/dom-shell.mjs');
   const el = document.createElement('div');
   el.id = 'drag-board-host';
   el.style.cssText = 'position:fixed;left:20px;top:20px;width:600px;background:#fff;z-index:9999;border:1px solid #ccc;';
   document.body.appendChild(el);
-  const h = await mount(el, {{
+  const h = await mountDrag(el, {{
     config: '/drag/manifest.json',
     wir: '/drag/app.wir',
     actorWasm: '/runtime/actor_wasm_runtime.wasm',
@@ -1265,6 +1440,13 @@ document.documentElement.dataset.ready = 'true';
     static_files.insert(
         "/drag/app.wir".to_owned(),
         ("application/octet-stream", drag_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/drag/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            drag_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
     );
     static_files.insert(
         "/drag/manifest.json".to_owned(),
@@ -1554,11 +1736,13 @@ document.documentElement.dataset.ready = 'true';
         )?;
 
         println!(
-            "WASM_TARGET_CDP_PASS: wasmCapCalls={} jsCapCalls={} dispatches={} blockedAttacks={} unauthorizedHits=0 appJsBytes=0 sesJsBytes=0 dragHighlight=PASS",
+            "WASM_TARGET_CDP_PASS: wasmCapCalls={} jsCapCalls={} dispatches={} blockedAttacks={} unauthorizedHits=0 appJsBytes=0 sesJsBytes=0 actorMemBytes={} brokerMemBytes={} dragHighlight=PASS",
             after_stats["wasmCapCalls"],
             after_stats["jsCapCalls"],
             after_stats["dispatches"],
-            after_stats["blockedAttacks"]
+            after_stats["blockedAttacks"],
+            after_stats["actorMemoryBytes"],
+            after_stats["brokerMemoryBytes"]
         );
         Ok(())
     })();

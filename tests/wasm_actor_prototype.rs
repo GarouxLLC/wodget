@@ -16,8 +16,6 @@
 mod compiler;
 #[path = "../examples/wasm-actor-prototype/gzip.rs"]
 mod gzip;
-#[path = "../examples/wasm-actor-prototype/ir_encoder.rs"]
-mod ir_encoder;
 #[path = "../examples/wasm-actor-prototype/server.rs"]
 mod server;
 #[path = "../examples/wasm-actor-prototype/site_app.rs"]
@@ -81,12 +79,12 @@ fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
         );
         assert_eq!(
             &app.app_wir[..4],
-            ir_encoder::WIR_MAGIC,
+            wodget::wasm::WIR_MAGIC,
             "{}: bad WIR1 magic",
             app.spec.id
         );
         let version = u32::from_le_bytes(app.app_wir[4..8].try_into().unwrap());
-        assert_eq!(version, ir_encoder::WIR_VERSION);
+        assert_eq!(version, wodget::wasm::WIR_VERSION);
 
         let html = String::from_utf8_lossy(&app.index_html);
         assert!(html.contains("/dom-shell.js"));

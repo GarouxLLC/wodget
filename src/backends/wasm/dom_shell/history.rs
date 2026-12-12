@@ -1,0 +1,154 @@
+//! History, route URL formatting, and navigation-guard adapters (`has_history`).
+
+pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
+  let guardSeq = 0;
+  const historyWatchers = new Map();
+  const navGuards = new Set();
+
+  // ---- Route URL parsing & formatting for history_* ----
+  function routeSpecs(cfg) {
+    if (!cfg || !cfg.routes) return [];
+    const entries = Object.entries(cfg.routes).map(([tag, spec]) => {
+      const segs = spec.path === '/' ? [] : spec.path.slice(1).split('/');
+      const literals = segs.filter((s) => !s.startsWith(':')).length;
+      return { tag, spec, segs, literals };
+    });
+    entries.sort((a, b) => b.literals - a.literals);
+    return entries;
+  }
+
+  function parseRouteUrl(cfg, pathname, search) {
+    const base = config.base_path || '/';
+    const trimBase = base.endsWith('/') ? base.slice(0, -1) : base;
+    let rel = pathname.startsWith(trimBase) ? pathname.slice(trimBase.length) : pathname;
+    if (!rel || rel === '/index.html') rel = '/';
+    if (!rel.startsWith('/')) rel = '/' + rel;
+    if (rel.length > 1 && rel.endsWith('/')) rel = rel.slice(0, -1);
+    const parts = rel === '/' ? [] : rel.slice(1).split('/').map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
+    const params = new URLSearchParams(search || '');
+    for (const { tag, spec, segs } of routeSpecs(cfg)) {
+      if (segs.length !== parts.length) continue;
+      const payload = {};
+      let ok = true;
+      for (let i = 0; i < segs.length; i++) {
+        if (segs[i].startsWith(':')) payload[segs[i].slice(1)] = parts[i];
+        else if (segs[i] !== parts[i]) { ok = false; break; }
+      }
+      if (!ok) continue;
+      const qSpec = spec.query || {};
+      for (const [qk, field] of Object.entries(qSpec)) payload[field] = params.has(qk) ? params.get(qk) : null;
+      const hasFields = Object.keys(payload).length > 0;
+      return { route: { tag, value: hasFields ? payload : null } };
+    }
+    if (cfg && cfg.fallback) return { route: { tag: cfg.fallback, value: null } };
+    return { route: null };
+  }
+
+  function formatRouteUrl(cfg, route) {
+    const base = config.base_path || '/';
+    const trimBase = base.endsWith('/') ? base.slice(0, -1) : base;
+    const spec = cfg && cfg.routes && route && cfg.routes[route.tag];
+    if (!spec) return base;
+    const val = (route && route.value) || {};
+    const path = spec.path === '/'
+      ? '/'
+      : '/' + spec.path.slice(1).split('/').map((s) => s.startsWith(':') ? encodeURIComponent(String(val[s.slice(1)] ?? '')) : s).join('/');
+    const q = new URLSearchParams();
+    for (const [qk, field] of Object.entries(spec.query || {})) {
+      if (val[field] !== null && val[field] !== undefined && val[field] !== '') q.set(qk, String(val[field]));
+    }
+    const qs = q.toString();
+    return trimBase + path + (qs ? `?${qs}` : '');
+  }
+
+  const historyApi = hostEnv.history || {
+    location: () => ({ pathname: location.pathname, search: location.search }),
+    pushState: (url) => history.pushState(null, '', url),
+    replaceState: (url) => history.replaceState(null, '', url),
+  };
+
+  function notifyHistoryWatchers() {
+    const loc = historyApi.location();
+    for (const [id, watcher] of Array.from(historyWatchers.entries())) {
+      deliverJson(id, parseRouteUrl(watcher.cfg, loc.pathname, loc.search));
+    }
+  }
+
+  async function allowNavigation() {
+    for (const g of Array.from(navGuards)) {
+      if (!(await g.ask())) return false;
+    }
+    return true;
+  }
+
+  function syncRouteHref(el) {
+    const op = el.dataset.routeOp;
+    const arg = el.dataset.routeArg;
+    const hostOp = op && config.host_ops && config.host_ops[op];
+    if (hostOp && arg) {
+      try { el.setAttribute('href', formatRouteUrl(hostOp.configuration, JSON.parse(arg))); } catch {}
+    }
+    if (!el._routeClickBound && op) {
+      el._routeClickBound = true;
+      el.addEventListener('click', (e) => {
+        if (listeners.has(`${el._wid}:click`)) return;
+        e.preventDefault();
+        stats.syncPreventCount += 1;
+        const hOp = config.host_ops && config.host_ops[el.dataset.routeOp];
+        if (!hOp || !el.dataset.routeArg) return;
+        void (async () => {
+          if (!(await allowNavigation())) return;
+          const url = formatRouteUrl(hOp.configuration, JSON.parse(el.dataset.routeArg));
+          if (hOp.adapter === 'history_replace') historyApi.replaceState(url);
+          else historyApi.pushState(url);
+          notifyHistoryWatchers();
+        })();
+      });
+    }
+  }
+"#;
+
+pub(super) const ALLOW_NAV_STUB: &str = r#"
+  async function allowNavigation() { return true; }
+"#;
+
+pub(super) const HOST_VIEW_NAVIGATION_GUARD: &str = r#"
+    if (adapter === 'navigation_guard') {
+      let cur = { dirty: false, answer: 0, allow: false }, pending = null;
+      const g = {
+        ask() {
+          if (!cur.dirty) return Promise.resolve(true);
+          if (pending) return Promise.resolve(false);
+          return new Promise((resolve) => {
+            const id = ++guardSeq; pending = { id, resolve };
+            queueMicrotask(() => { if (pending && pending.id === id) dispatchJsonEvent(getLid(), { id }); });
+          });
+        },
+      };
+      navGuards.add(g);
+      return {
+        update(v) { cur = v || cur; if (pending && cur.answer === pending.id) { const p = pending; pending = null; p.resolve(!!cur.allow); } },
+        dispose() { navGuards.delete(g); if (pending) { const p = pending; pending = null; p.resolve(false); } },
+      };
+    }
+"#;
+
+pub(super) const HOST_OP_HISTORY: &str = r#"
+    if (adapter === 'history_watch') {
+      historyWatchers.set(ef.id, { op: ef.op, cfg });
+      const loc = historyApi.location();
+      deliverJson(ef.id, parseRouteUrl(cfg, loc.pathname, loc.search));
+      return;
+    }
+    if (adapter === 'history_push' || adapter === 'history_replace') {
+      if (!(await allowNavigation())) { deliverError(ef.id, 'cancelled', 'navigation blocked'); return; }
+      const url = formatRouteUrl(cfg, arg);
+      if (adapter === 'history_replace') historyApi.replaceState(url);
+      else historyApi.pushState(url);
+      const loc = historyApi.location();
+      const next = parseRouteUrl(cfg, loc.pathname, loc.search);
+      notifyHistoryWatchers();
+      deliverJson(ef.id, next);
+      return;
+    }
+"#;
