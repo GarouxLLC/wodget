@@ -12,6 +12,7 @@
 
 use std::sync::Mutex;
 
+#[cfg(feature = "doc-engine")]
 #[forbid(unsafe_code)]
 pub mod doc_engine;
 #[forbid(unsafe_code)]

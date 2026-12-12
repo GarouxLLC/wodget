@@ -10,11 +10,13 @@ pub const ABI_VERSION: u32 = 1;
 pub const WIR_MAGIC: [u8; 4] = *b"WIR1";
 pub const WIR_VERSION_V1: u32 = 1;
 pub const WIR_VERSION_V2: u32 = 2;
-pub const WIR_VERSION: u32 = 3;
+pub const WIR_VERSION_V3: u32 = 3;
+pub const WIR_VERSION: u32 = 4;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_VEC_LEN: usize = 32_768;
+pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 pub const MAX_STR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AST_DEPTH: usize = 128;
 
@@ -650,11 +652,16 @@ pub struct ResponseFrame {
 pub struct Decoder<'a> {
     bytes: &'a [u8],
     pos: usize,
+    string_table: Option<Vec<String>>,
 }
 
 impl<'a> Decoder<'a> {
     pub fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            string_table: None,
+        }
     }
 
     pub fn finish(self) -> Result<(), i32> {
@@ -729,7 +736,7 @@ impl<'a> Decoder<'a> {
         Ok(n)
     }
 
-    pub fn read_str(&mut self) -> Result<String, i32> {
+    pub fn read_inline_str(&mut self) -> Result<String, i32> {
         let len = usize::try_from(self.read_u32()?).map_err(|_| ERR_LIMIT_EXCEEDED)?;
         if len > MAX_STR_BYTES {
             return Err(ERR_LIMIT_EXCEEDED);
@@ -742,6 +749,15 @@ impl<'a> Decoder<'a> {
         let s = std::str::from_utf8(slice).map_err(|_| ERR_INVALID_TAG)?;
         self.pos = end;
         Ok(s.to_owned())
+    }
+
+    pub fn read_str(&mut self) -> Result<String, i32> {
+        if self.string_table.is_some() {
+            let idx = usize::try_from(self.read_u32()?).map_err(|_| ERR_INVALID_TAG)?;
+            let table = self.string_table.as_ref().expect("checked");
+            return table.get(idx).cloned().ok_or(ERR_INVALID_TAG);
+        }
+        self.read_inline_str()
     }
 
     pub fn read_opt<T>(
@@ -802,10 +818,10 @@ impl<'a> Decoder<'a> {
             1 => Ok(Value::Bool(self.read_bool()?)),
             2 => Ok(Value::Num(self.read_f64()?)),
             3 => Ok(Value::Text(self.read_str()?)),
-            4 => Ok(Value::List(
+            4 => Ok(Value::list(
                 self.read_vec(MAX_VEC_LEN, |d| d.read_value(depth + 1))?,
             )),
-            5 => Ok(Value::Record(self.read_vec(MAX_VEC_LEN, |d| {
+            5 => Ok(Value::record(self.read_vec(MAX_VEC_LEN, |d| {
                 let k = d.read_str()?;
                 let v = d.read_value(depth + 1)?;
                 Ok((k, v))
@@ -1041,7 +1057,7 @@ impl<'a> Decoder<'a> {
             let stop = d.read_expr(depth)?;
             Ok((prevent, stop))
         })?;
-        let activation = if version >= WIR_VERSION {
+        let activation = if version >= WIR_VERSION_V3 {
             self.read_opt(|d| {
                 let operation = d.read_str()?;
                 let argument = d.read_expr(depth)?;
@@ -1162,8 +1178,20 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if version != WIR_VERSION_V1 && version != WIR_VERSION_V2 && version != WIR_VERSION {
+    if version != WIR_VERSION_V1
+        && version != WIR_VERSION_V2
+        && version != WIR_VERSION_V3
+        && version != WIR_VERSION
+    {
         return Err(ERR_BAD_MAGIC);
+    }
+    if version >= WIR_VERSION {
+        let count = d.read_count(MAX_STRING_TABLE_LEN)?;
+        let mut table = Vec::with_capacity(count.min(d.remaining() / 4));
+        for _ in 0..count {
+            table.push(d.read_inline_str()?);
+        }
+        d.string_table = Some(table);
     }
 
     let scalars = d.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_scalar()?)))?;
@@ -1503,15 +1531,27 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
 /// Deterministic binary encoders for `.wir` programs, events, responses, and frames.
 pub mod encode {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[derive(Default)]
     pub struct Encoder {
         buf: Vec<u8>,
+        string_table: Option<(Vec<String>, BTreeMap<String, usize>)>,
     }
 
     impl Encoder {
         pub fn new() -> Self {
-            Self { buf: Vec::new() }
+            Self {
+                buf: Vec::new(),
+                string_table: None,
+            }
+        }
+
+        pub fn with_string_table() -> Self {
+            Self {
+                buf: Vec::new(),
+                string_table: Some((Vec::new(), BTreeMap::new())),
+            }
         }
 
         pub fn into_bytes(self) -> Vec<u8> {
@@ -1542,10 +1582,27 @@ pub mod encode {
             self.buf.extend_from_slice(&v.to_le_bytes());
         }
 
-        pub fn write_str(&mut self, s: &str) {
+        pub fn write_inline_str(&mut self, s: &str) {
             let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
             self.write_u32(len);
             self.buf.extend_from_slice(s.as_bytes());
+        }
+
+        pub fn write_str(&mut self, s: &str) {
+            if let Some((table, index)) = &mut self.string_table {
+                let id = if let Some(&existing) = index.get(s) {
+                    existing
+                } else {
+                    let next = table.len();
+                    table.push(s.to_owned());
+                    index.insert(s.to_owned(), next);
+                    next
+                };
+                let id_u32 = u32::try_from(id).unwrap_or(u32::MAX);
+                self.buf.extend_from_slice(&id_u32.to_le_bytes());
+                return;
+            }
+            self.write_inline_str(s);
         }
 
         pub fn write_opt<T>(&mut self, opt: &Option<T>, f: impl FnOnce(&mut Self, &T)) {
@@ -2050,10 +2107,7 @@ pub mod encode {
         }
     }
 
-    pub fn encode_program(program: &Program) -> Vec<u8> {
-        let mut e = Encoder::new();
-        e.buf.extend_from_slice(&WIR_MAGIC);
-        e.write_u32(WIR_VERSION);
+    fn write_program_body(e: &mut Encoder, program: &Program) {
         e.write_vec(&program.scalars, |e, (k, s)| {
             e.write_str(k);
             e.write_scalar(s);
@@ -2148,6 +2202,26 @@ pub mod encode {
             e.write_str(k);
             e.write_str(u);
         });
+    }
+
+    pub fn encode_program(program: &Program) -> Vec<u8> {
+        let mut body = Encoder::with_string_table();
+        write_program_body(&mut body, program);
+        let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
+
+        let mut out = Encoder::new();
+        out.buf.extend_from_slice(&WIR_MAGIC);
+        out.write_u32(WIR_VERSION);
+        out.write_vec(&table, |e, s| e.write_inline_str(s));
+        out.buf.extend_from_slice(&body.buf);
+        out.into_bytes()
+    }
+
+    pub fn encode_program_v3(program: &Program) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.buf.extend_from_slice(&WIR_MAGIC);
+        e.write_u32(WIR_VERSION_V3);
+        write_program_body(&mut e, program);
         e.into_bytes()
     }
 

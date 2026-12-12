@@ -1,7 +1,7 @@
 //! Bounded runtime value representation, scalar validation/normalization,
 //! structural comparison, and panic-free RFC 8259 JSON codec.
 
-use std::{borrow::Borrow, cmp::Ordering};
+use std::{borrow::Borrow, cmp::Ordering, collections::BTreeMap, sync::Arc};
 
 /// Compact sorted-vector map replacing `BTreeMap` to eliminate per-type B-tree
 /// monomorphization bloat in WASM while preserving `O(log n)` lookups and
@@ -18,6 +18,12 @@ impl<K, V> Default for FlatMap<K, V> {
 impl<K: Ord, V> FlatMap<K, V> {
     pub const fn new() -> Self {
         Self(Vec::new())
+    }
+
+    pub fn from_unsorted(mut entries: Vec<(K, V)>) -> Self {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        entries.dedup_by(|a, b| a.0 == b.0);
+        Self(entries)
     }
 
     pub fn len(&self) -> usize {
@@ -158,6 +164,12 @@ impl<K: Ord> FlatSet<K> {
         Self(Vec::new())
     }
 
+    pub fn from_unsorted(mut entries: Vec<K>) -> Self {
+        entries.sort_unstable();
+        entries.dedup();
+        Self(entries)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -183,6 +195,178 @@ impl<K: Ord> FlatSet<K> {
                 true
             }
         }
+    }
+}
+
+/// `O(log n)` deterministic ordered map backed by `BTreeMap<K, usize>` + a slot slab.
+///
+/// Shares a single `BTreeMap<K, usize>` monomorphization across all value types `V`
+/// for a given key type `K`, avoiding per-type B-tree code bloat in WASM while
+/// guaranteeing `O(log n)` insert/lookup/remove with zero `O(n²)` scaling cliffs.
+#[derive(Clone, Debug)]
+pub struct IndexedMap<K, V> {
+    index: BTreeMap<K, usize>,
+    slots: Vec<Option<V>>,
+    free: Vec<usize>,
+}
+
+impl<K, V> Default for IndexedMap<K, V> {
+    fn default() -> Self {
+        Self {
+            index: BTreeMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+}
+
+impl<K: Ord, V> IndexedMap<K, V> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.index.clear();
+        self.slots.clear();
+        self.free.clear();
+    }
+
+    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let &slot = self.index.get(key)?;
+        self.slots.get(slot).and_then(Option::as_ref)
+    }
+
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let &slot = self.index.get(key)?;
+        self.slots.get_mut(slot).and_then(Option::as_mut)
+    }
+
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.index.contains_key(key)
+    }
+
+    fn alloc_slot(&mut self, value: V) -> usize {
+        if let Some(slot) = self.free.pop() {
+            self.slots[slot] = Some(value);
+            slot
+        } else {
+            let slot = self.slots.len();
+            self.slots.push(Some(value));
+            slot
+        }
+    }
+
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> {
+        if let Some(&slot) = self.index.get(&key) {
+            return self.slots[slot].replace(value);
+        }
+        let slot = self.alloc_slot(value);
+        self.index.insert(key, slot);
+        None
+    }
+
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        let slot = self.index.remove(key)?;
+        self.free.push(slot);
+        self.slots[slot].take()
+    }
+
+    pub fn get_or_insert_default(&mut self, key: K) -> &mut V
+    where
+        V: Default,
+    {
+        let slot = if let Some(&s) = self.index.get(&key) {
+            s
+        } else {
+            let s = self.alloc_slot(V::default());
+            self.index.insert(key, s);
+            s
+        };
+        self.slots[slot].as_mut().expect("occupied slot")
+    }
+
+    pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool) {
+        let slots = &mut self.slots;
+        let free = &mut self.free;
+        self.index.retain(|k, &mut slot| {
+            let keep = slots[slot].as_mut().is_some_and(|v| f(k, v));
+            if !keep {
+                slots[slot] = None;
+                free.push(slot);
+            }
+            keep
+        });
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.index
+            .iter()
+            .filter_map(|(k, &slot)| self.slots[slot].as_ref().map(|v| (k, v)))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &K> {
+        self.index.keys()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.index
+            .values()
+            .filter_map(|&slot| self.slots[slot].as_ref())
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.slots.iter_mut().filter_map(Option::as_mut)
+    }
+}
+
+/// `O(log n)` deterministic ordered set reusing `BTreeMap<K, usize>` monomorphization.
+#[derive(Clone, Debug)]
+pub struct IndexedSet<K>(BTreeMap<K, usize>);
+
+impl<K> Default for IndexedSet<K> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl<K: Ord> IndexedSet<K> {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn contains<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.0.contains_key(key)
+    }
+
+    pub fn insert(&mut self, key: K) -> bool {
+        self.0.insert(key, 0).is_none()
     }
 }
 
@@ -223,17 +407,21 @@ pub enum Value {
     Bool(bool),
     Num(f64),
     Text(String),
-    List(Vec<Value>),
-    Record(Vec<(String, Value)>),
+    List(Arc<Vec<Value>>),
+    Record(Arc<Vec<(String, Value)>>),
 }
 
 impl Value {
+    pub fn list(items: Vec<Value>) -> Self {
+        Self::List(Arc::new(items))
+    }
+
     pub fn record(fields: Vec<(String, Value)>) -> Self {
-        Self::Record(fields)
+        Self::Record(Arc::new(fields))
     }
 
     pub fn variant(tag: impl Into<String>, value: Value) -> Self {
-        Self::Record(vec![
+        Self::record(vec![
             ("tag".to_owned(), Self::Text(tag.into())),
             ("value".to_owned(), value),
         ])
@@ -277,6 +465,7 @@ impl Value {
     pub fn set_field(&mut self, name: &str, value: Value) -> bool {
         match self {
             Self::Record(fields) => {
+                let fields = Arc::make_mut(fields);
                 if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == name) {
                     *slot = value;
                 } else {
@@ -285,6 +474,13 @@ impl Value {
                 true
             }
             _ => false,
+        }
+    }
+
+    pub fn record_mut(&mut self) -> Option<&mut Vec<(String, Value)>> {
+        match self {
+            Self::Record(fields) => Some(Arc::make_mut(fields)),
+            _ => None,
         }
     }
 
@@ -330,12 +526,16 @@ impl Value {
             (Self::Num(a), Self::Num(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
             (Self::List(a), Self::List(b)) => {
-                a.len() == b.len()
-                    && a.iter()
-                        .zip(b.iter())
-                        .all(|(x, y)| x.structural_eq_depth(y, depth + 1))
+                Arc::ptr_eq(a, b)
+                    || (a.len() == b.len()
+                        && a.iter()
+                            .zip(b.iter())
+                            .all(|(x, y)| x.structural_eq_depth(y, depth + 1)))
             }
             (Self::Record(a), Self::Record(b)) => {
+                if Arc::ptr_eq(a, b) {
+                    return true;
+                }
                 // Opaque host-managed document / doc_text handles compare by kind + digest (or handle id)
                 // in O(1) without copying large text payloads into WASM linear memory.
                 if let (Some(ha), Some(hb)) = (
@@ -978,7 +1178,7 @@ impl<'a> JsonParser<'a> {
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Value::List(items));
+            return Ok(Value::list(items));
         }
         loop {
             if items.len() >= MAX_LIST_ITEMS {
@@ -988,7 +1188,7 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b']') => return Ok(Value::List(items)),
+                Some(b']') => return Ok(Value::list(items)),
                 _ => return Err("expected ',' or ']' in json array"),
             }
         }
@@ -1000,7 +1200,7 @@ impl<'a> JsonParser<'a> {
         let mut fields: Vec<(String, Value)> = Vec::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Value::Record(fields));
+            return Ok(Value::record(fields));
         }
         loop {
             if fields.len() >= MAX_RECORD_FIELDS {
@@ -1021,7 +1221,7 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b'}') => return Ok(Value::Record(fields)),
+                Some(b'}') => return Ok(Value::record(fields)),
                 _ => return Err("expected ',' or '}' in json object"),
             }
         }

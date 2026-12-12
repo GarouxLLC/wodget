@@ -222,16 +222,16 @@ fn expressions_functions_transforms_fold_and_changes() {
     let mut actor = empty_actor("calc");
     actor.state.push((
         "rows".into(),
-        Value::List(vec![
-            Value::Record(vec![
+        Value::list(vec![
+            Value::record(vec![
                 ("id".into(), Value::Text("b".into())),
                 ("n".into(), Value::Num(20.0)),
             ]),
-            Value::Record(vec![
+            Value::record(vec![
                 ("id".into(), Value::Text("a".into())),
                 ("n".into(), Value::Num(10.0)),
             ]),
-            Value::Record(vec![
+            Value::record(vec![
                 ("id".into(), Value::Text("a".into())),
                 ("n".into(), Value::Num(99.0)),
             ]),
@@ -600,7 +600,7 @@ fn resource_family_cursor_append_parent_when_and_invalidate() {
     let mut actor = empty_actor("crm");
     actor.state.push((
         "stages".into(),
-        Value::List(vec![Value::Text("new".into()), Value::Text("won".into())]),
+        Value::list(vec![Value::Text("new".into()), Value::Text("won".into())]),
     ));
     actor.resources.push(Resource {
         name: "columns".into(),
@@ -890,7 +890,7 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
     actor.state.push(("search".into(), Value::Text("a".into())));
     actor.state.push((
         "items".into(),
-        Value::List(vec![
+        Value::list(vec![
             Value::Text("k1".into()),
             Value::Text("k2".into()),
             Value::Text("k3".into()),
@@ -1994,20 +1994,20 @@ fn dynamic_textkeydown_policy_observe_loop_and_ref_alias_resolution() {
 #[test]
 fn form_transitions_substring_count_pair_transform_and_formatting() {
     let mut actor = empty_actor("forms");
-    let initial_draft = Value::Record(vec![("name".into(), Value::Text("Acme".into()))]);
+    let initial_draft = Value::record(vec![("name".into(), Value::Text("Acme".into()))]);
     actor.state.push((
         "editor".into(),
-        Value::Record(vec![
+        Value::record(vec![
             ("draft".into(), initial_draft.clone()),
             ("baseline".into(), initial_draft),
             ("dirty".into(), Value::Bool(false)),
             (
                 "dirty_fields".into(),
-                Value::Record(vec![("name".into(), Value::Bool(false))]),
+                Value::record(vec![("name".into(), Value::Bool(false))]),
             ),
             (
                 "touched".into(),
-                Value::Record(vec![("name".into(), Value::Bool(false))]),
+                Value::record(vec![("name".into(), Value::Bool(false))]),
             ),
             ("submitted".into(), Value::Bool(false)),
             ("generation".into(), Value::Num(0.0)),
@@ -2016,10 +2016,10 @@ fn form_transitions_substring_count_pair_transform_and_formatting() {
             ("epoch".into(), Value::Num(0.0)),
             (
                 "versions".into(),
-                Value::Record(vec![("name".into(), Value::Num(0.0))]),
+                Value::record(vec![("name".into(), Value::Num(0.0))]),
             ),
             ("accepted".into(), Value::Num(-1.0)),
-            ("server_issues".into(), Value::List(vec![])),
+            ("server_issues".into(), Value::list(vec![])),
         ]),
     ));
     actor.actions.push(Action {
@@ -2244,14 +2244,14 @@ fn wir_v1_backwards_compat_decode() {
 #[test]
 fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
     let mut actor = empty_actor("docs");
-    let handle_a = Value::Record(vec![
+    let handle_a = Value::record(vec![
         ("$doc_handle".into(), Value::Num(101.0)),
         ("$doc_kind".into(), Value::Text("doc_text".into())),
         ("length".into(), Value::Num(250_000.0)),
         ("digest".into(), Value::Text("sha256:abc".into())),
         (
             "outline".into(),
-            Value::List(vec![Value::Record(vec![
+            Value::list(vec![Value::record(vec![
                 ("node".into(), Value::Text("h1".into())),
                 ("level".into(), Value::Num(1.0)),
                 ("text".into(), Value::Text("Overview".into())),
@@ -2259,17 +2259,17 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
         ),
         (
             "nodes".into(),
-            Value::Record(vec![
+            Value::record(vec![
                 (
                     "p1".into(),
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("start".into(), Value::Num(0.0)),
                         ("length".into(), Value::Num(20.0)),
                     ]),
                 ),
                 (
                     "p2".into(),
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("start".into(), Value::Num(21.0)),
                         ("length".into(), Value::Num(15.0)),
                     ]),
@@ -2277,7 +2277,7 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
             ]),
         ),
     ]);
-    let handle_b_same_digest = Value::Record(vec![
+    let handle_b_same_digest = Value::record(vec![
         ("$doc_handle".into(), Value::Num(202.0)),
         ("$doc_kind".into(), Value::Text("doc_text".into())),
         ("length".into(), Value::Num(250_000.0)),
@@ -2880,4 +2880,537 @@ fn drag_drop_supports_dual_source_target_nodes_for_pointer_and_keyboard() {
         p,
         PatchOp::SetText { text, .. } if text == "item-a->item-b"
     )));
+}
+
+#[test]
+fn keyed_each_1000_row_reorder_and_update_scales_linearly() {
+    use std::time::Instant;
+
+    const ROW_COUNT: usize = 1_000;
+    let initial_rows: Vec<Value> = (0..ROW_COUNT)
+        .map(|i| {
+            Value::record(vec![
+                ("id".to_owned(), Value::Text(format!("row-{i:04}"))),
+                ("label".to_owned(), Value::Text(format!("Item {i}"))),
+                ("rank".to_owned(), Value::Num(i as f64)),
+            ])
+        })
+        .collect();
+
+    let mut actor = empty_actor("table");
+    actor.state = vec![
+        ("rows".to_owned(), Value::list(initial_rows)),
+        ("selected".to_owned(), Value::Text(String::new())),
+        ("rev".to_owned(), Value::Num(0.0)),
+    ];
+    actor.actions = vec![
+        Action {
+            name: "reverse_and_bump".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["rows".to_owned()],
+                    value: Expr::Call {
+                        name: "reverse".to_owned(),
+                        args: vec![state_expr(0, "rows")],
+                    },
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["rev".to_owned()],
+                    value: Expr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(state_expr(2, "rev")),
+                        rhs: Box::new(lit_num(1.0)),
+                    },
+                },
+            ],
+        },
+        Action {
+            name: "select".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec!["id".to_owned()],
+            body: vec![Stmt::Set {
+                scope: None,
+                path: vec!["selected".to_owned()],
+                value: local("id"),
+            }],
+        },
+    ];
+    actor.view = vec![
+        Node::Element {
+            tag: "button".to_owned(),
+            attributes: vec![("id".to_owned(), "reorder-btn".to_owned())],
+            binding: None,
+            events: vec![(
+                "click".to_owned(),
+                EventBinding {
+                    action: "reverse_and_bump".to_owned(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: state_expr(1, "selected"),
+            }],
+        },
+        Node::Element {
+            tag: "ul".to_owned(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Each {
+                items: state_expr(0, "rows"),
+                name: "row".to_owned(),
+                key: Expr::Field {
+                    base: Box::new(local("row")),
+                    name: "id".to_owned(),
+                },
+                children: vec![Node::Element {
+                    tag: "li".to_owned(),
+                    attributes: vec![("class".to_owned(), "row".to_owned())],
+                    binding: None,
+                    events: vec![
+                        (
+                            "click".to_owned(),
+                            EventBinding {
+                                action: "select".to_owned(),
+                                arguments: vec![Expr::Field {
+                                    base: Box::new(local("row")),
+                                    name: "id".to_owned(),
+                                }],
+                                policy: None,
+                                activation: None,
+                            },
+                        ),
+                        (
+                            "mouseenter".to_owned(),
+                            EventBinding {
+                                action: "select".to_owned(),
+                                arguments: vec![Expr::Field {
+                                    base: Box::new(local("row")),
+                                    name: "label".to_owned(),
+                                }],
+                                policy: None,
+                                activation: None,
+                            },
+                        ),
+                    ],
+                    dynamic: vec![(
+                        "data-key".to_owned(),
+                        Expr::Field {
+                            base: Box::new(local("row")),
+                            name: "id".to_owned(),
+                        },
+                    )],
+                    children: vec![Node::Text {
+                        value: Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(Expr::Field {
+                                base: Box::new(local("row")),
+                                name: "label".to_owned(),
+                            }),
+                            rhs: Box::new(Expr::Binary {
+                                op: BinaryOp::Add,
+                                lhs: Box::new(lit_str("#")),
+                                rhs: Box::new(state_expr(2, "rev")),
+                            }),
+                        },
+                    }],
+                }],
+            }],
+        },
+    ];
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let t_mount = Instant::now();
+    let (mut rt, mount) = load_and_mount(&program);
+    let mount_ms = t_mount.elapsed().as_millis();
+
+    let created_rows = mount
+        .patches
+        .iter()
+        .filter(|p| matches!(p, PatchOp::CreateElement { tag, .. } if tag == "li"))
+        .count();
+    assert_eq!(created_rows, ROW_COUNT);
+
+    // Find the reorder button listener and one row click listener (row 500).
+    let reorder_listener = mount
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener {
+                event_name,
+                listener_id,
+                ..
+            } if event_name == "click" => Some(*listener_id),
+            _ => None,
+        })
+        .expect("reorder button click listener");
+
+    let row_click_listeners: Vec<u32> = mount
+        .patches
+        .iter()
+        .filter_map(|p| match p {
+            PatchOp::SetEventListener {
+                event_name,
+                listener_id,
+                ..
+            } if event_name == "click" && *listener_id != reorder_listener => Some(*listener_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(row_click_listeners.len(), ROW_COUNT);
+
+    // Reverse all 1,000 rows AND update every row's text (`#0` -> `#1`).
+    let t_reorder = Instant::now();
+    let reorder = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: reorder_listener,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    let reorder_ms = t_reorder.elapsed().as_millis();
+
+    // Zero DOM elements destroyed or recreated — pure keyed move + text update!
+    let recreated = reorder
+        .patches
+        .iter()
+        .filter(|p| {
+            matches!(
+                p,
+                PatchOp::CreateElement { .. } | PatchOp::RemoveNode { .. }
+            )
+        })
+        .count();
+    assert_eq!(recreated, 0, "keyed reorder must reuse all 1,000 rows");
+
+    let moved_ops = reorder
+        .patches
+        .iter()
+        .filter(|p| matches!(p, PatchOp::InsertChild { .. }))
+        .count();
+    assert_eq!(
+        moved_ops,
+        ROW_COUNT - 1,
+        "reversing 1,000 rows should emit exactly 999 InsertChild moves"
+    );
+
+    let text_updates = reorder
+        .patches
+        .iter()
+        .filter(|p| matches!(p, PatchOp::SetText { .. }))
+        .count();
+    assert_eq!(text_updates, ROW_COUNT);
+
+    // Clicking a moved row still invokes `select` with its exact captured `row.id`!
+    let pick = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: row_click_listeners[500],
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    assert!(pick.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "row-0500"
+    )));
+
+    // Guard against O(n^2) scaling cliffs (even in unoptimized debug builds).
+    assert!(
+        mount_ms < 2_000 && reorder_ms < 2_000,
+        "1,000-row scaling regression: mount={mount_ms}ms, reorder={reorder_ms}ms"
+    );
+}
+
+#[test]
+fn wir_v4_string_table_roundtrip_shrinks_and_rejects_oob_index() {
+    use actor_wasm_runtime::ir_bin::{
+        WIR_MAGIC, WIR_VERSION, WIR_VERSION_V3, encode::encode_program_v3,
+    };
+
+    let mut actor = empty_actor("repeated_strings");
+    actor.state = vec![("status".to_owned(), Value::Text("active".to_owned()))];
+    for _ in 0..40 {
+        actor.view.push(Node::Element {
+            tag: "section".to_owned(),
+            attributes: vec![
+                ("class".to_owned(), "dashboard-card-container".to_owned()),
+                ("data-surface".to_owned(), "primary-workspace".to_owned()),
+            ],
+            binding: None,
+            events: vec![],
+            dynamic: vec![("data-status".to_owned(), state_expr(0, "status"))],
+            children: vec![Node::Text {
+                value: state_expr(0, "status"),
+            }],
+        });
+    }
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![("--gap".to_owned(), "px".to_owned())],
+    };
+
+    let v3_bytes = encode_program_v3(&program);
+    let v4_bytes = encode_program(&program);
+
+    assert_eq!(&v3_bytes[..4], &WIR_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(v3_bytes[4..8].try_into().unwrap()),
+        WIR_VERSION_V3
+    );
+    assert_eq!(&v4_bytes[..4], &WIR_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(v4_bytes[4..8].try_into().unwrap()),
+        WIR_VERSION
+    );
+    assert!(
+        v4_bytes.len() < v3_bytes.len(),
+        "WIR1 v4 string table ({} B) should be strictly smaller than v3 ({} B)",
+        v4_bytes.len(),
+        v3_bytes.len()
+    );
+
+    let decoded_v3 = decode_program(&v3_bytes).expect("decode v3");
+    let decoded_v4 = decode_program(&v4_bytes).expect("decode v4");
+    assert_eq!(decoded_v3, program);
+    assert_eq!(decoded_v4, program);
+
+    // Malformed v4 with an out-of-bounds string table index must fail cleanly with ERR_INVALID_TAG.
+    let mut bad = Vec::new();
+    bad.extend_from_slice(&WIR_MAGIC);
+    bad.extend_from_slice(&WIR_VERSION.to_le_bytes());
+    bad.extend_from_slice(&0u32.to_le_bytes()); // string_table count = 0
+    bad.extend_from_slice(&1u32.to_le_bytes()); // scalars count = 1
+    bad.extend_from_slice(&99u32.to_le_bytes()); // OOB string table index 99
+    bad.push(0u8); // ScalarSpec::Json
+    assert_eq!(decode_program(&bad), Err(ERR_INVALID_TAG));
+}
+
+#[test]
+fn cross_commit_derived_memoization_and_revision_invalidation() {
+    use actor_wasm_runtime::{vdom::VdomEngine, vm::Vm};
+
+    let mut actor_a = empty_actor("alpha");
+    actor_a.reads = vec!["shared".to_owned()];
+    actor_a.state = vec![("n".to_owned(), Value::Num(10.0))];
+    actor_a.derived = vec![(
+        "sum".to_owned(),
+        Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(state_expr(0, "n")),
+            rhs: Box::new(Expr::SrcData {
+                store: "shared".to_owned(),
+                field: "bonus".to_owned(),
+            }),
+        },
+    )];
+    actor_a.actions = vec![
+        Action {
+            name: "noop".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![],
+        },
+        Action {
+            name: "inc".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Set {
+                scope: None,
+                path: vec!["n".to_owned()],
+                value: Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(state_expr(0, "n")),
+                    rhs: Box::new(lit_num(5.0)),
+                },
+            }],
+        },
+    ];
+    actor_a.view = vec![
+        Node::Text {
+            value: Expr::Derived {
+                index: 0,
+                name: "sum".to_owned(),
+            },
+        },
+        Node::Text {
+            value: Expr::Derived {
+                index: 0,
+                name: "sum".to_owned(),
+            },
+        },
+    ];
+
+    let mut actor_b = empty_actor("beta");
+    actor_b.state = vec![("tick".to_owned(), Value::Num(0.0))];
+    actor_b.actions = vec![
+        Action {
+            name: "bump_local".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Set {
+                scope: None,
+                path: vec!["tick".to_owned()],
+                value: Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(state_expr(0, "tick")),
+                    rhs: Box::new(lit_num(1.0)),
+                },
+            }],
+        },
+        Action {
+            name: "bump_store".to_owned(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Invoke {
+                capability: "cap".to_owned(),
+                store: "shared".to_owned(),
+                field: "bonus".to_owned(),
+                argument: lit_num(100.0),
+            }],
+        },
+    ];
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![("bonus".to_owned(), Value::Num(2.0))],
+        }],
+        functions: vec![],
+        actors: vec![actor_a, actor_b],
+        style_params: vec![],
+    };
+
+    let mut vm = Vm::new(program);
+    let mut vdom = VdomEngine::new(2);
+    let mount_patches = vdom.mount_all(&mut vm);
+    assert!(mount_patches.iter().any(|p| matches!(
+        p,
+        PatchOp::CreateText { text, .. } if text == "12"
+    )));
+    assert_eq!(
+        vm.actors[0].derived_evals_total, 1,
+        "two uses of same derived during mount should evaluate once"
+    );
+
+    // 1. Mutating unrelated actor_b must not invalidate actor_a's derived cache.
+    vm.dispatch_action(1, "bump_local", vec![]);
+    let _ = vdom.render_dirty(&mut vm);
+    assert_eq!(
+        vm.eval_expr_fresh(
+            0,
+            &Expr::Derived {
+                index: 0,
+                name: "sum".to_owned()
+            },
+            &[],
+            None,
+            ""
+        )
+        .unwrap(),
+        Value::Num(12.0)
+    );
+    assert_eq!(vm.actors[0].derived_evals_total, 1);
+
+    // 2. Running a non-mutating action on actor_a (whose derived does not read SrcAction)
+    // still reuses the cached derived across the re-render!
+    vm.dispatch_action(0, "noop", vec![]);
+    let _ = vdom.render_dirty(&mut vm);
+    assert_eq!(vm.actors[0].derived_evals_total, 1);
+
+    // 3. Mutating actor_a state invalidates actor_a's revision and recomputes derived once.
+    vm.dispatch_action(0, "inc", vec![]);
+    let p_inc = vdom.render_dirty(&mut vm);
+    assert!(p_inc.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "17"
+    )));
+    assert_eq!(vm.actors[0].derived_evals_total, 2);
+
+    // 4. Mutating shared DataStore bumps global_revision and invalidates actor_a's derived cache.
+    vm.dispatch_action(1, "bump_store", vec![]);
+    let p_store = vdom.render_dirty(&mut vm);
+    assert!(p_store.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "115"
+    )));
+    assert_eq!(vm.actors[0].derived_evals_total, 3);
+}
+
+#[test]
+fn flat_map_and_set_from_unsorted_deduplicates_and_sorts() {
+    use actor_wasm_runtime::value::{FlatMap, FlatSet};
+
+    let map = FlatMap::from_unsorted(vec![
+        ("zebra", 3),
+        ("alpha", 1),
+        ("middle", 2),
+        ("alpha", 99),
+    ]);
+    assert_eq!(map.len(), 3);
+    let keys: Vec<&str> = map.keys().copied().collect();
+    assert_eq!(keys, vec!["alpha", "middle", "zebra"]);
+    assert_eq!(map.get("middle"), Some(&2));
+    assert_eq!(map.get("zebra"), Some(&3));
+
+    let set = FlatSet::from_unsorted(vec![5u32, 1, 3, 1, 5, 2]);
+    assert!(set.contains(&1));
+    assert!(set.contains(&2));
+    assert!(set.contains(&3));
+    assert!(set.contains(&5));
+    assert!(!set.contains(&4));
+}
+
+#[cfg(not(feature = "doc-engine"))]
+#[test]
+fn core_profile_doc_call_returns_clean_disabled_error() {
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![empty_actor("core_only")],
+        style_params: vec![],
+    };
+    let (mut rt, _mount) = load_and_mount(&program);
+    let req = br#"{"op":"document_parse","text":"hi","format":"plain"}"#;
+    let len = rt.set_input_bytes(req).expect("set input");
+    assert_eq!(rt.doc_call_from_input(len), 0);
+    assert_eq!(
+        std::str::from_utf8(rt.output()).unwrap(),
+        r#"{"ok":false,"error":"doc_engine_disabled"}"#
+    );
 }

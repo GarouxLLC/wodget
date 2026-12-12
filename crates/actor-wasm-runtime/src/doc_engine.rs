@@ -11,8 +11,8 @@
 //!   `editor_state`), including block/inline/table/task commands, undo/redo history,
 //!   caret pending marks, echo/ownership session receipts, and request deduplication.
 
-use crate::value::{FlatMap, FlatSet, Value, parse_json, push_u64};
-use std::collections::VecDeque;
+use crate::value::{FlatMap, FlatSet, IndexedMap, IndexedSet, Value, parse_json, push_u64};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 // ---- Bounded Limits (matching Wodget defaults) ----
@@ -207,7 +207,7 @@ impl LinkPolicy {
                 };
                 let mut query = Vec::new();
                 if let Some(Value::Record(qf)) = r.get_field("query") {
-                    for (qk, qv) in qf {
+                    for (qk, qv) in qf.iter() {
                         if let Some(field) = qv.as_str() {
                             query.push((qk.clone(), field.to_owned()));
                         }
@@ -602,15 +602,15 @@ fn validate_link(
             let normalized_params: Vec<Value> = sorted
                 .into_iter()
                 .map(|(k, pv)| {
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("name".to_owned(), Value::Text(k)),
                         ("value".to_owned(), Value::Text(pv)),
                     ])
                 })
                 .collect();
-            let next_val = Value::Record(vec![
+            let next_val = Value::record(vec![
                 ("name".to_owned(), Value::Text(name)),
-                ("parameters".to_owned(), Value::List(normalized_params)),
+                ("parameters".to_owned(), Value::list(normalized_params)),
             ]);
             v.set_field("value", next_val);
             Ok(())
@@ -768,7 +768,7 @@ fn decode_wire_node(
                 let t = m.get_field("tag").and_then(Value::as_str).unwrap_or("");
                 MARK_ORDER.iter().position(|&k| k == t).unwrap_or(5)
             });
-            p.set_field("marks", Value::List(marks));
+            p.set_field("marks", Value::list(marks));
         }
         "image" => {
             check_exact_fields(&p, &["resource_key", "alt", "caption"])?;
@@ -847,7 +847,7 @@ pub fn decode_wire_value(
     for item in input {
         nodes.push(decode_wire_node(item, policy, &mut budget, enforce_policy)?);
     }
-    let mut index: FlatMap<String, usize> = FlatMap::new();
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
     for (i, n) in nodes.iter().enumerate() {
         if index.insert(n.id.clone(), i).is_some() {
             return Err(DocError::InvalidInput);
@@ -897,7 +897,7 @@ pub fn decode_wire_value(
     }
 
     // Merge adjacent identical-mark text nodes in preorder.
-    let mut removed: FlatSet<usize> = FlatSet::new();
+    let mut removed = vec![false; nodes.len()];
     for &i in &order {
         let mut children: Vec<String> = Vec::new();
         for id in nodes[i].children.clone() {
@@ -929,7 +929,7 @@ pub fn decode_wire_value(
                     nodes[previous]
                         .payload
                         .set_field("text", Value::Text(combined));
-                    removed.insert(current);
+                    removed[current] = true;
                     continue;
                 }
             }
@@ -938,7 +938,7 @@ pub fn decode_wire_value(
         if nodes[i].payload.get_field("children").is_some() {
             nodes[i].payload.set_field(
                 "children",
-                Value::List(children.into_iter().map(Value::Text).collect()),
+                Value::list(children.into_iter().map(Value::Text).collect()),
             );
         }
     }
@@ -954,11 +954,11 @@ pub fn decode_wire_value(
         };
         nodes[root_index]
             .payload
-            .set_field("children", Value::List(vec![Value::Text(id.clone())]));
+            .set_field("children", Value::list(vec![Value::Text(id.clone())]));
         nodes.push(WireNodeRaw {
             id,
             kind: "paragraph".to_owned(),
-            payload: Value::Record(vec![("children".to_owned(), Value::List(Vec::new()))]),
+            payload: Value::record(vec![("children".to_owned(), Value::list(Vec::new()))]),
             children: Vec::new(),
         });
         order.push(nodes.len() - 1);
@@ -966,15 +966,15 @@ pub fn decode_wire_value(
 
     let mut normalized_nodes = Vec::with_capacity(order.len());
     for i in order {
-        if removed.contains(&i) {
+        if removed.get(i).copied().unwrap_or(false) {
             continue;
         }
         let n = &nodes[i];
-        normalized_nodes.push(Value::Record(vec![
+        normalized_nodes.push(Value::record(vec![
             ("id".to_owned(), Value::Text(n.id.clone())),
             (
                 "content".to_owned(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("tag".to_owned(), Value::Text(n.kind.clone())),
                     ("value".to_owned(), n.payload.clone()),
                 ]),
@@ -985,10 +985,10 @@ pub fn decode_wire_value(
     if count > DOC_NODES {
         return Err(DocError::LimitExceeded);
     }
-    let normalized = Value::Record(vec![
+    let normalized = Value::record(vec![
         ("version".to_owned(), Value::Num(1.0)),
         ("root".to_owned(), Value::Text(root)),
-        ("nodes".to_owned(), Value::List(normalized_nodes)),
+        ("nodes".to_owned(), Value::list(normalized_nodes)),
     ]);
     let canonical = normalized.to_json_string();
     if canonical.len() > DOC_WIRE_BYTES {
@@ -1063,7 +1063,7 @@ pub struct ParseWarning {
 
 impl ParseWarning {
     pub fn to_value(&self) -> Value {
-        Value::Record(vec![
+        Value::record(vec![
             (
                 "code".to_owned(),
                 Value::Text(self.code.as_str().to_owned()),
@@ -1337,7 +1337,7 @@ impl MdBuilder<'_> {
             let plist: Vec<Value> = params
                 .into_iter()
                 .map(|(k, v)| {
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("name".to_owned(), Value::Text(k)),
                         ("value".to_owned(), Value::Text(v)),
                     ])
@@ -1345,15 +1345,15 @@ impl MdBuilder<'_> {
                 .collect();
             Some(Value::variant(
                 "Route",
-                Value::Record(vec![
+                Value::record(vec![
                     ("name".to_owned(), Value::Text(name)),
-                    ("parameters".to_owned(), Value::List(plist)),
+                    ("parameters".to_owned(), Value::list(plist)),
                 ]),
             ))
         } else if self.policy.allows_external(href) {
             Some(Value::variant(
                 "External",
-                Value::Record(vec![("href".to_owned(), Value::Text(href.to_owned()))]),
+                Value::record(vec![("href".to_owned(), Value::Text(href.to_owned()))]),
             ))
         } else {
             None
@@ -1381,11 +1381,11 @@ impl MdBuilder<'_> {
         let mut id = String::with_capacity(8);
         id.push('n');
         push_u64(&mut id, self.nodes.len() as u64);
-        self.nodes.push(Value::Record(vec![
+        self.nodes.push(Value::record(vec![
             ("id".to_owned(), Value::Text(id.clone())),
             (
                 "content".to_owned(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("tag".to_owned(), Value::Text(kind.to_owned())),
                     ("value".to_owned(), value),
                 ]),
@@ -1401,9 +1401,9 @@ impl MdBuilder<'_> {
         }
         self.add(
             "text",
-            Value::Record(vec![
+            Value::record(vec![
                 ("text".to_owned(), Value::Text(text.to_owned())),
-                ("marks".to_owned(), Value::List(marks.to_vec())),
+                ("marks".to_owned(), Value::list(marks.to_vec())),
             ]),
         )
     }
@@ -1416,7 +1416,7 @@ impl MdBuilder<'_> {
         };
         self.add(
             "paragraph",
-            Value::Record(vec![("children".to_owned(), Value::List(children))]),
+            Value::record(vec![("children".to_owned(), Value::list(children))]),
         )
     }
 
@@ -1475,7 +1475,7 @@ impl MdBuilder<'_> {
                             }
                             out.push(self.add(
                                 "reference",
-                                Value::Record(vec![
+                                Value::record(vec![
                                     ("reference_key".to_owned(), Value::Text(key)),
                                     ("label".to_owned(), Value::Text(label)),
                                 ]),
@@ -1515,7 +1515,7 @@ impl MdBuilder<'_> {
                         if dest.len() <= DOC_KEY_BYTES {
                             out.push(self.add(
                                 "image",
-                                Value::Record(vec![
+                                Value::record(vec![
                                     ("resource_key".to_owned(), Value::Text(dest)),
                                     ("alt".to_owned(), Value::Text(label)),
                                     ("caption".to_owned(), Value::Null),
@@ -1668,7 +1668,7 @@ impl MdBuilder<'_> {
                     .join("\n");
                 blocks.push(self.add(
                     "code_block",
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("text".to_owned(), Value::Text(text)),
                         (
                             "language".to_owned(),
@@ -1688,10 +1688,10 @@ impl MdBuilder<'_> {
                 )?;
                 blocks.push(self.add(
                     "heading",
-                    Value::Record(vec![
+                    Value::record(vec![
                         (
                             "children".to_owned(),
-                            Value::List(children.into_iter().map(Value::Text).collect()),
+                            Value::list(children.into_iter().map(Value::Text).collect()),
                         ),
                         ("level".to_owned(), Value::Num(level as f64)),
                     ]),
@@ -1725,9 +1725,9 @@ impl MdBuilder<'_> {
                 let children = self.blocks(&inner, parent_depth + 1)?;
                 blocks.push(self.add(
                     "blockquote",
-                    Value::Record(vec![(
+                    Value::record(vec![(
                         "children".to_owned(),
-                        Value::List(children.into_iter().map(Value::Text).collect()),
+                        Value::list(children.into_iter().map(Value::Text).collect()),
                     )]),
                 )?);
                 continue;
@@ -1766,14 +1766,14 @@ impl MdBuilder<'_> {
                     if children.is_empty() {
                         children.push(self.add(
                             "paragraph",
-                            Value::Record(vec![("children".to_owned(), Value::List(Vec::new()))]),
+                            Value::record(vec![("children".to_owned(), Value::list(Vec::new()))]),
                         )?);
                     }
-                    let ch_val = Value::List(children.into_iter().map(Value::Text).collect());
+                    let ch_val = Value::list(children.into_iter().map(Value::Text).collect());
                     let (item_kind, payload) = if let Some(checked) = marker.checked {
                         (
                             "task_item",
-                            Value::Record(vec![
+                            Value::record(vec![
                                 ("children".to_owned(), ch_val),
                                 ("checked".to_owned(), Value::Bool(checked)),
                             ]),
@@ -1781,19 +1781,19 @@ impl MdBuilder<'_> {
                     } else {
                         (
                             "list_item",
-                            Value::Record(vec![("children".to_owned(), ch_val)]),
+                            Value::record(vec![("children".to_owned(), ch_val)]),
                         )
                     };
                     items.push(self.add(item_kind, payload)?);
                 }
-                let ch_val = Value::List(items.into_iter().map(Value::Text).collect());
+                let ch_val = Value::list(items.into_iter().map(Value::Text).collect());
                 let payload = if first.kind == "ordered_list" {
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("children".to_owned(), ch_val),
                         ("start".to_owned(), Value::Num(first.start as f64)),
                     ])
                 } else {
-                    Value::Record(vec![("children".to_owned(), ch_val)])
+                    Value::record(vec![("children".to_owned(), ch_val)])
                 };
                 blocks.push(self.add(first.kind, payload)?);
                 continue;
@@ -1837,32 +1837,32 @@ impl MdBuilder<'_> {
                             let inlines = self.inline(&cell, &locations, &[], true)?;
                             let p = self.add(
                                 "paragraph",
-                                Value::Record(vec![(
+                                Value::record(vec![(
                                     "children".to_owned(),
-                                    Value::List(inlines.into_iter().map(Value::Text).collect()),
+                                    Value::list(inlines.into_iter().map(Value::Text).collect()),
                                 )]),
                             )?;
                             children.push(self.add(
                                 "table_cell",
-                                Value::Record(vec![
-                                    ("children".to_owned(), Value::List(vec![Value::Text(p)])),
+                                Value::record(vec![
+                                    ("children".to_owned(), Value::list(vec![Value::Text(p)])),
                                     ("header".to_owned(), Value::Bool(r == 0)),
                                 ]),
                             )?);
                         }
                         rows.push(self.add(
                             "table_row",
-                            Value::Record(vec![(
+                            Value::record(vec![(
                                 "children".to_owned(),
-                                Value::List(children.into_iter().map(Value::Text).collect()),
+                                Value::list(children.into_iter().map(Value::Text).collect()),
                             )]),
                         )?);
                     }
                     blocks.push(self.add(
                         "table",
-                        Value::Record(vec![(
+                        Value::record(vec![(
                             "children".to_owned(),
-                            Value::List(rows.into_iter().map(Value::Text).collect()),
+                            Value::list(rows.into_iter().map(Value::Text).collect()),
                         )]),
                     )?);
                 }
@@ -1874,7 +1874,7 @@ impl MdBuilder<'_> {
                 let children = vec![Value::Text(self.text(s, &[])?)];
                 blocks.push(self.add(
                     "paragraph",
-                    Value::Record(vec![("children".to_owned(), Value::List(children))]),
+                    Value::record(vec![("children".to_owned(), Value::list(children))]),
                 )?);
                 at += 1;
                 continue;
@@ -1916,9 +1916,9 @@ impl MdBuilder<'_> {
             if !inlines.is_empty() {
                 blocks.push(self.add(
                     "paragraph",
-                    Value::Record(vec![(
+                    Value::record(vec![(
                         "children".to_owned(),
-                        Value::List(inlines.into_iter().map(Value::Text).collect()),
+                        Value::list(inlines.into_iter().map(Value::Text).collect()),
                     )]),
                 )?);
             }
@@ -2095,7 +2095,7 @@ pub fn parse_markdown(
             let inlines = vec![Value::Text(builder.text(&line.text, &[])?)];
             ch.push(builder.add(
                 "paragraph",
-                Value::Record(vec![("children".to_owned(), Value::List(inlines))]),
+                Value::record(vec![("children".to_owned(), Value::list(inlines))]),
             )?);
         }
         ch
@@ -2104,15 +2104,15 @@ pub fn parse_markdown(
     };
     let root = builder.add(
         "document",
-        Value::Record(vec![(
+        Value::record(vec![(
             "children".to_owned(),
-            Value::List(children.into_iter().map(Value::Text).collect()),
+            Value::list(children.into_iter().map(Value::Text).collect()),
         )]),
     )?;
-    let raw = Value::Record(vec![
+    let raw = Value::record(vec![
         ("version".to_owned(), Value::Num(1.0)),
         ("root".to_owned(), Value::Text(root)),
-        ("nodes".to_owned(), Value::List(builder.nodes)),
+        ("nodes".to_owned(), Value::list(builder.nodes)),
     ]);
     let doc = decode_wire_value(&raw, policy, true)?;
     let omitted_warnings = builder.warning_count.saturating_sub(builder.warnings.len());
@@ -2639,15 +2639,16 @@ pub fn export_markdown(
             }
         }
     }
-    let mut map: FlatMap<&str, &Value> = FlatMap::new();
+    let mut entries: Vec<(&str, &Value)> = Vec::with_capacity(nodes_arr.len());
     for node in nodes_arr {
         let id = node
             .get_field("id")
             .and_then(Value::as_str)
             .ok_or(DocError::InvalidInput)?;
         let content = node.get_field("content").ok_or(DocError::InvalidInput)?;
-        map.insert(id, content);
+        entries.push((id, content));
     }
+    let map = FlatMap::from_unsorted(entries);
     let root = doc
         .normalized
         .get_field("root")
@@ -2681,28 +2682,29 @@ pub struct IndexLeaf {
 pub struct DocIndex {
     pub leaves: Vec<IndexLeaf>,
     pub separators: Vec<usize>,
-    pub offsets: FlatMap<String, usize>,
-    pub lengths: FlatMap<String, usize>,
-    pub all: FlatSet<String>,
-    pub node_map: FlatMap<String, Value>,
+    pub offsets: BTreeMap<String, usize>,
+    pub lengths: BTreeMap<String, usize>,
+    pub all: IndexedSet<String>,
+    pub node_map: IndexedMap<String, Value>,
 }
 
 pub fn extract_outline(wire: &Value) -> Value {
     let Some(root) = wire.get_field("root").and_then(Value::as_str) else {
-        return Value::List(Vec::new());
+        return Value::list(Vec::new());
     };
     let Some(nodes_arr) = wire.get_field("nodes").and_then(Value::as_list) else {
-        return Value::List(Vec::new());
+        return Value::list(Vec::new());
     };
-    let mut map: FlatMap<&str, &Value> = FlatMap::new();
+    let mut entries: Vec<(&str, &Value)> = Vec::with_capacity(nodes_arr.len());
     for n in nodes_arr {
         if let (Some(id), Some(content)) = (
             n.get_field("id").and_then(Value::as_str),
             n.get_field("content"),
         ) {
-            map.insert(id, content);
+            entries.push((id, content));
         }
     }
+    let map = FlatMap::from_unsorted(entries);
     let collect_text = |start_id: &str| -> String {
         let mut out = String::new();
         let mut todo = vec![start_id];
@@ -2752,7 +2754,7 @@ pub fn extract_outline(wire: &Value) -> Value {
                 .and_then(|v| v.get_field("level"))
                 .and_then(Value::as_num)
                 .unwrap_or(1.0);
-            out.push(Value::Record(vec![
+            out.push(Value::record(vec![
                 ("node".to_owned(), Value::Text(id.to_owned())),
                 ("level".to_owned(), Value::Num(level)),
                 ("text".to_owned(), Value::Text(collect_text(id))),
@@ -2769,13 +2771,13 @@ pub fn extract_outline(wire: &Value) -> Value {
             }
         }
     }
-    Value::List(out)
+    Value::list(out)
 }
 
 pub fn build_doc_index(wire: &Value) -> Option<DocIndex> {
     let root = wire.get_field("root").and_then(Value::as_str)?;
     let nodes_arr = wire.get_field("nodes").and_then(Value::as_list)?;
-    let mut node_map: FlatMap<String, Value> = FlatMap::new();
+    let mut node_map: IndexedMap<String, Value> = IndexedMap::new();
     for n in nodes_arr {
         if let (Some(id), Some(content)) = (
             n.get_field("id").and_then(Value::as_str),
@@ -2787,9 +2789,9 @@ pub fn build_doc_index(wire: &Value) -> Option<DocIndex> {
     let mut idx = DocIndex {
         leaves: Vec::new(),
         separators: Vec::new(),
-        offsets: FlatMap::new(),
-        lengths: FlatMap::new(),
-        all: FlatSet::new(),
+        offsets: BTreeMap::new(),
+        lengths: BTreeMap::new(),
+        all: IndexedSet::new(),
         node_map,
     };
     let mut size = 0usize;
@@ -3021,7 +3023,7 @@ impl Position {
     }
 
     fn to_value(&self) -> Value {
-        Value::Record(vec![
+        Value::record(vec![
             ("id".to_owned(), Value::Text(self.id.clone())),
             ("offset".to_owned(), Value::Num(self.offset as f64)),
         ])
@@ -3043,7 +3045,7 @@ impl Selection {
     }
 
     fn to_value(&self) -> Value {
-        Value::Record(vec![
+        Value::record(vec![
             ("anchor".to_owned(), self.anchor.to_value()),
             ("focus".to_owned(), self.focus.to_value()),
         ])
@@ -3102,7 +3104,7 @@ impl EditorNode {
         if is_container_kind(&self.kind) {
             attrs.set_field(
                 "children",
-                Value::List(
+                Value::list(
                     self.children
                         .iter()
                         .map(|c| Value::Text(c.id.clone()))
@@ -3110,11 +3112,11 @@ impl EditorNode {
                 ),
             );
         }
-        Value::Record(vec![
+        Value::record(vec![
             ("id".to_owned(), Value::Text(self.id.clone())),
             (
                 "content".to_owned(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("tag".to_owned(), Value::Text(self.kind.clone())),
                     ("value".to_owned(), attrs),
                 ]),
@@ -3307,11 +3309,11 @@ fn replace_at(
     EditorNode::make(root.id.clone(), &root.kind, root.attrs.clone(), children)
 }
 
-fn index_paths(root: &Arc<EditorNode>) -> Result<FlatMap<String, Vec<usize>>, DocError> {
+fn index_paths(root: &Arc<EditorNode>) -> Result<IndexedMap<String, Vec<usize>>, DocError> {
     fn walk(
         node: &Arc<EditorNode>,
         path: &mut Vec<usize>,
-        out: &mut FlatMap<String, Vec<usize>>,
+        out: &mut IndexedMap<String, Vec<usize>>,
     ) -> Result<(), DocError> {
         if out.insert(node.id.clone(), path.clone()).is_some() {
             return Err(DocError::InvalidInput);
@@ -3323,7 +3325,7 @@ fn index_paths(root: &Arc<EditorNode>) -> Result<FlatMap<String, Vec<usize>>, Do
         }
         Ok(())
     }
-    let mut out = FlatMap::new();
+    let mut out = IndexedMap::new();
     walk(root, &mut Vec::new(), &mut out)?;
     Ok(out)
 }
@@ -3397,7 +3399,7 @@ pub enum TableCmd {
 #[derive(Clone, Debug)]
 pub struct EditorModel {
     root: Arc<EditorNode>,
-    paths: Arc<FlatMap<String, Vec<usize>>>,
+    paths: Arc<IndexedMap<String, Vec<usize>>>,
     next_id: u64,
 }
 
@@ -3415,15 +3417,16 @@ impl EditorModel {
             .get_field("nodes")
             .and_then(Value::as_list)
             .ok_or(DocError::InvalidInput)?;
-        let mut map: FlatMap<&str, &Value> = FlatMap::new();
+        let mut entries: Vec<(&str, &Value)> = Vec::with_capacity(nodes_arr.len());
         for n in nodes_arr {
             let id = n
                 .get_field("id")
                 .and_then(Value::as_str)
                 .ok_or(DocError::InvalidInput)?;
             let content = n.get_field("content").ok_or(DocError::InvalidInput)?;
-            map.insert(id, content);
+            entries.push((id, content));
         }
+        let map = FlatMap::from_unsorted(entries);
         fn build(id: &str, map: &FlatMap<&str, &Value>) -> Result<Arc<EditorNode>, DocError> {
             let content = *map.get(id).ok_or(DocError::InvalidInput)?;
             let kind = content
@@ -3441,7 +3444,7 @@ impl EditorModel {
                     children.push(build(cs, map)?);
                 }
             }
-            if let Value::Record(fields) = &mut attrs {
+            if let Some(fields) = attrs.record_mut() {
                 fields.retain(|(k, _)| k != "children");
             }
             EditorNode::make(id.to_owned(), kind, attrs, children)
@@ -3481,10 +3484,10 @@ impl EditorModel {
             }
         }
         walk(&self.root, &mut nodes);
-        Value::Record(vec![
+        Value::record(vec![
             ("version".to_owned(), Value::Num(1.0)),
             ("root".to_owned(), Value::Text(self.root.id.clone())),
-            ("nodes".to_owned(), Value::List(nodes)),
+            ("nodes".to_owned(), Value::list(nodes)),
         ])
     }
 
@@ -3578,11 +3581,11 @@ impl EditorModel {
             root = EditorNode::make(
                 root.id.clone(),
                 "document",
-                Value::Record(Vec::new()),
+                Value::record(Vec::new()),
                 vec![EditorNode::make(
                     id,
                     "paragraph",
-                    Value::Record(Vec::new()),
+                    Value::record(Vec::new()),
                     Vec::new(),
                 )?],
             )?;
@@ -3595,10 +3598,10 @@ impl EditorModel {
             }
         }
         walk(&root, &mut nodes);
-        let normalized = Value::Record(vec![
+        let normalized = Value::record(vec![
             ("version".to_owned(), Value::Num(1.0)),
             ("root".to_owned(), Value::Text(root.id.clone())),
-            ("nodes".to_owned(), Value::List(nodes)),
+            ("nodes".to_owned(), Value::list(nodes)),
         ]);
         WireDoc::from_editor(normalized, root.stats.units)
     }
@@ -3930,7 +3933,7 @@ impl EditorModel {
             && node
                 .attrs
                 .get_field("marks")
-                .is_some_and(|m| m.structural_eq(&Value::List(marks.to_vec())))
+                .is_some_and(|m| m.structural_eq(&Value::list(marks.to_vec())))
         {
             return self.replace_text(sel, text);
         }
@@ -3940,9 +3943,9 @@ impl EditorModel {
             Some(EditorNode::make(
                 self.fresh(),
                 "text",
-                Value::Record(vec![
+                Value::record(vec![
                     ("text".to_owned(), Value::Text(text.to_owned())),
-                    ("marks".to_owned(), Value::List(marks.to_vec())),
+                    ("marks".to_owned(), Value::list(marks.to_vec())),
                 ]),
                 Vec::new(),
             )?)
@@ -3961,14 +3964,14 @@ impl EditorModel {
                 .and_then(|p| node_at(&self.root, p).ok())
                 .and_then(|n| n.attrs.get_field("marks"))
                 .cloned()
-                .unwrap_or_else(|| Value::List(Vec::new()));
+                .unwrap_or_else(|| Value::list(Vec::new()));
             let inserted = if text.is_empty() {
                 None
             } else {
                 Some(EditorNode::make(
                     self.fresh(),
                     "text",
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("text".to_owned(), Value::Text(text.to_owned())),
                         ("marks".to_owned(), marks),
                     ]),
@@ -3993,9 +3996,9 @@ impl EditorModel {
                 Some(EditorNode::make(
                     self.fresh(),
                     "text",
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("text".to_owned(), Value::Text(text.to_owned())),
-                        ("marks".to_owned(), Value::List(Vec::new())),
+                        ("marks".to_owned(), Value::list(Vec::new())),
                     ]),
                     Vec::new(),
                 )?)
@@ -4078,9 +4081,9 @@ impl EditorModel {
         let text_node = EditorNode::make(
             id.clone(),
             "text",
-            Value::Record(vec![
+            Value::record(vec![
                 ("text".to_owned(), Value::Text(text.to_owned())),
-                ("marks".to_owned(), Value::List(Vec::new())),
+                ("marks".to_owned(), Value::list(Vec::new())),
             ]),
             Vec::new(),
         )?;
@@ -4135,12 +4138,12 @@ impl EditorModel {
         }
         let node = node_at(&self.root, &path)?.clone();
         let attrs = if kind == "heading" {
-            Value::Record(vec![(
+            Value::record(vec![(
                 "level".to_owned(),
                 Value::Num(f64::from(level.unwrap())),
             )])
         } else {
-            Value::Record(Vec::new())
+            Value::record(Vec::new())
         };
         let changed = node.kind != kind || !node.attrs.structural_eq(&attrs);
         let replacement = EditorNode::make(node.id.clone(), kind, attrs, node.children.clone())?;
@@ -4215,7 +4218,7 @@ impl EditorModel {
             }
         }
         let left = EditorNode::make(block.id.clone(), &block.kind, block.attrs.clone(), left)?;
-        let right = EditorNode::make(self.fresh(), "paragraph", Value::Record(Vec::new()), right)?;
+        let right = EditorNode::make(self.fresh(), "paragraph", Value::record(Vec::new()), right)?;
         let caret = inline_position(&right, 0)?;
         let i = path[path.len() - 1];
         let (replace_path, replacement) =
@@ -4228,9 +4231,9 @@ impl EditorModel {
                 b.extend_from_slice(&parent.children[i + 1..]);
                 let a = EditorNode::make(parent.id.clone(), &parent.kind, parent.attrs.clone(), a)?;
                 let b_attrs = if parent.kind == "task_item" {
-                    Value::Record(vec![("checked".to_owned(), Value::Bool(false))])
+                    Value::record(vec![("checked".to_owned(), Value::Bool(false))])
                 } else {
-                    Value::Record(Vec::new())
+                    Value::record(Vec::new())
                 };
                 let b = EditorNode::make(self.fresh(), &parent.kind, b_attrs, b)?;
                 let list = node_at(&self.root, list_path)?.clone();
@@ -4297,7 +4300,7 @@ impl EditorModel {
         replacement.push(EditorNode::make(
             block.id.clone(),
             "paragraph",
-            Value::Record(Vec::new()),
+            Value::record(Vec::new()),
             Vec::new(),
         )?);
         if at_index + 1 < container.children.len() {
@@ -4402,17 +4405,17 @@ impl EditorModel {
                             "list_item"
                         },
                         if kind == "task_list" {
-                            Value::Record(vec![("checked".to_owned(), Value::Bool(false))])
+                            Value::record(vec![("checked".to_owned(), Value::Bool(false))])
                         } else {
-                            Value::Record(Vec::new())
+                            Value::record(Vec::new())
                         },
                         item.children.clone(),
                     )?);
                 }
                 let attrs = if kind == "ordered_list" {
-                    Value::Record(vec![("start".to_owned(), Value::Num(1.0))])
+                    Value::record(vec![("start".to_owned(), Value::Num(1.0))])
                 } else {
-                    Value::Record(Vec::new())
+                    Value::record(Vec::new())
                 };
                 siblings[idx] = EditorNode::make(container.id.clone(), kind, attrs, items)?;
             }
@@ -4438,17 +4441,17 @@ impl EditorModel {
                         "list_item"
                     },
                     if kind == "task_list" {
-                        Value::Record(vec![("checked".to_owned(), Value::Bool(false))])
+                        Value::record(vec![("checked".to_owned(), Value::Bool(false))])
                     } else {
-                        Value::Record(Vec::new())
+                        Value::record(Vec::new())
                     },
                     vec![block],
                 )?]
             };
             let attrs = if kind == "ordered_list" {
-                Value::Record(vec![("start".to_owned(), Value::Num(1.0))])
+                Value::record(vec![("start".to_owned(), Value::Num(1.0))])
             } else {
-                Value::Record(Vec::new())
+                Value::record(Vec::new())
             };
             (
                 path.clone(),
@@ -4519,7 +4522,7 @@ impl EditorModel {
             .and_then(Value::as_list)
             .unwrap_or(&[]);
         let new_marks = apply_mark_to_list(old_marks, tag, checked_val.as_ref());
-        if Value::List(new_marks.clone()).structural_eq(&Value::List(old_marks.to_vec())) {
+        if Value::list(new_marks.clone()).structural_eq(&Value::list(old_marks.to_vec())) {
             return Ok(EditChange {
                 selection: sel.clone(),
                 changed: false,
@@ -4531,9 +4534,9 @@ impl EditorModel {
             runs.push(EditorNode::make(
                 node.id.clone(),
                 "text",
-                Value::Record(vec![
+                Value::record(vec![
                     ("text".to_owned(), Value::Text(text[..start].to_owned())),
-                    ("marks".to_owned(), Value::List(old_marks.to_vec())),
+                    ("marks".to_owned(), Value::list(old_marks.to_vec())),
                 ]),
                 Vec::new(),
             )?);
@@ -4546,9 +4549,9 @@ impl EditorModel {
         runs.push(EditorNode::make(
             middle.clone(),
             "text",
-            Value::Record(vec![
+            Value::record(vec![
                 ("text".to_owned(), Value::Text(text[start..end].to_owned())),
-                ("marks".to_owned(), Value::List(new_marks)),
+                ("marks".to_owned(), Value::list(new_marks)),
             ]),
             Vec::new(),
         )?);
@@ -4556,9 +4559,9 @@ impl EditorModel {
             runs.push(EditorNode::make(
                 self.fresh(),
                 "text",
-                Value::Record(vec![
+                Value::record(vec![
                     ("text".to_owned(), Value::Text(text[end..].to_owned())),
-                    ("marks".to_owned(), Value::List(old_marks.to_vec())),
+                    ("marks".to_owned(), Value::list(old_marks.to_vec())),
                 ]),
                 Vec::new(),
             )?);
@@ -4613,7 +4616,7 @@ impl EditorModel {
         } else {
             (&a, &b, &sel.anchor, &sel.focus)
         };
-        let mut selected: FlatMap<String, (usize, usize)> = FlatMap::new();
+        let mut selected: IndexedMap<String, (usize, usize)> = IndexedMap::new();
         for (id, path) in self.paths.iter() {
             if path < start || path > end {
                 continue;
@@ -4639,14 +4642,14 @@ impl EditorModel {
                 selected.insert(id.clone(), (from, to));
             }
         }
-        let mut mapped: FlatMap<String, (Position, Position)> = FlatMap::new();
+        let mut mapped: IndexedMap<String, (Position, Position)> = IndexedMap::new();
         fn walk(
             model: &mut EditorModel,
             node: &Arc<EditorNode>,
-            selected: &FlatMap<String, (usize, usize)>,
+            selected: &IndexedMap<String, (usize, usize)>,
             tag: &str,
             checked_val: Option<&Value>,
-            mapped: &mut FlatMap<String, (Position, Position)>,
+            mapped: &mut IndexedMap<String, (Position, Position)>,
         ) -> Result<Vec<Arc<EditorNode>>, DocError> {
             if let Some(&(from, to)) = selected.get(node.id.as_str()) {
                 let text = node
@@ -4666,7 +4669,7 @@ impl EditorModel {
                     .and_then(Value::as_list)
                     .unwrap_or(&[]);
                 let new_marks = apply_mark_to_list(old_marks, tag, checked_val);
-                if Value::List(new_marks.clone()).structural_eq(&Value::List(old_marks.to_vec())) {
+                if Value::list(new_marks.clone()).structural_eq(&Value::list(old_marks.to_vec())) {
                     mapped.insert(
                         node.id.clone(),
                         (
@@ -4687,9 +4690,9 @@ impl EditorModel {
                     out.push(EditorNode::make(
                         node.id.clone(),
                         "text",
-                        Value::Record(vec![
+                        Value::record(vec![
                             ("text".to_owned(), Value::Text(text[..start].to_owned())),
-                            ("marks".to_owned(), Value::List(old_marks.to_vec())),
+                            ("marks".to_owned(), Value::list(old_marks.to_vec())),
                         ]),
                         Vec::new(),
                     )?);
@@ -4702,9 +4705,9 @@ impl EditorModel {
                 out.push(EditorNode::make(
                     middle.clone(),
                     "text",
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("text".to_owned(), Value::Text(text[start..end].to_owned())),
-                        ("marks".to_owned(), Value::List(new_marks)),
+                        ("marks".to_owned(), Value::list(new_marks)),
                     ]),
                     Vec::new(),
                 )?);
@@ -4712,9 +4715,9 @@ impl EditorModel {
                     out.push(EditorNode::make(
                         model.fresh(),
                         "text",
-                        Value::Record(vec![
+                        Value::record(vec![
                             ("text".to_owned(), Value::Text(text[end..].to_owned())),
-                            ("marks".to_owned(), Value::List(old_marks.to_vec())),
+                            ("marks".to_owned(), Value::list(old_marks.to_vec())),
                         ]),
                         Vec::new(),
                     )?);
@@ -4903,7 +4906,7 @@ impl EditorModel {
         let node = EditorNode::make(
             self.fresh(),
             "image",
-            Value::Record(vec![
+            Value::record(vec![
                 ("resource_key".to_owned(), Value::Text(key.to_owned())),
                 ("alt".to_owned(), Value::Text(alt.to_owned())),
                 ("caption".to_owned(), Value::Null),
@@ -4925,7 +4928,7 @@ impl EditorModel {
         let node = EditorNode::make(
             self.fresh(),
             "reference",
-            Value::Record(vec![
+            Value::record(vec![
                 ("reference_key".to_owned(), Value::Text(key.to_owned())),
                 ("label".to_owned(), Value::Text(label.to_owned())),
             ]),
@@ -4938,13 +4941,13 @@ impl EditorModel {
         let p = EditorNode::make(
             self.fresh(),
             "paragraph",
-            Value::Record(Vec::new()),
+            Value::record(Vec::new()),
             Vec::new(),
         )?;
         EditorNode::make(
             self.fresh(),
             "table_cell",
-            Value::Record(vec![("header".to_owned(), Value::Bool(header))]),
+            Value::record(vec![("header".to_owned(), Value::Bool(header))]),
             vec![p],
         )
     }
@@ -4954,7 +4957,7 @@ impl EditorModel {
         for _ in 0..cols {
             cells.push(self.empty_cell(header)?);
         }
-        EditorNode::make(self.fresh(), "table_row", Value::Record(Vec::new()), cells)
+        EditorNode::make(self.fresh(), "table_row", Value::record(Vec::new()), cells)
     }
 
     pub fn insert_table(
@@ -4980,7 +4983,7 @@ impl EditorModel {
         for r in 0..rows {
             children.push(self.empty_row(columns, r == 0)?);
         }
-        let table = EditorNode::make(self.fresh(), "table", Value::Record(Vec::new()), children)?;
+        let table = EditorNode::make(self.fresh(), "table", Value::record(Vec::new()), children)?;
         let caret = first_leaf_pos(&table.children[usize::from(rows > 1)].children[0]);
         let parent_path = &path[..path.len() - 1];
         let parent = node_at(&self.root, parent_path)?.clone();
@@ -5035,7 +5038,7 @@ impl EditorModel {
             EditorNode::make(
                 self.fresh(),
                 "paragraph",
-                Value::Record(Vec::new()),
+                Value::record(Vec::new()),
                 Vec::new(),
             )?
         } else {
@@ -5064,7 +5067,7 @@ impl EditorModel {
                         *r = EditorNode::make(
                             r.id.clone(),
                             "table_row",
-                            Value::Record(Vec::new()),
+                            Value::record(Vec::new()),
                             cells,
                         )?;
                     }
@@ -5081,19 +5084,19 @@ impl EditorModel {
                         cells.push(EditorNode::make(
                             c.id.clone(),
                             "table_cell",
-                            Value::Record(vec![("header".to_owned(), Value::Bool(want_header))]),
+                            Value::record(vec![("header".to_owned(), Value::Bool(want_header))]),
                             c.children.clone(),
                         )?);
                     }
                     *r = EditorNode::make(
                         r.id.clone(),
                         "table_row",
-                        Value::Record(Vec::new()),
+                        Value::record(Vec::new()),
                         cells,
                     )?;
                 }
             }
-            EditorNode::make(table.id.clone(), "table", Value::Record(Vec::new()), rows)?
+            EditorNode::make(table.id.clone(), "table", Value::record(Vec::new()), rows)?
         };
         let caret = if remove {
             first_leaf_pos(&replacement)
@@ -5367,8 +5370,8 @@ impl MountedEditor {
         let link_active = marks
             .iter()
             .any(|m| m.get_field("tag").and_then(Value::as_str) == Some("link"));
-        Value::Record(vec![
-            ("marks".to_owned(), Value::List(mark_names)),
+        Value::record(vec![
+            ("marks".to_owned(), Value::list(mark_names)),
             ("link_active".to_owned(), Value::Bool(link_active)),
             ("block_kind".to_owned(), Value::Text(info.block_kind)),
             ("in_table".to_owned(), Value::Bool(info.in_table)),
@@ -5386,7 +5389,7 @@ impl MountedEditor {
     }
 
     fn envelope(&self, tag: &str, value: Value) -> Value {
-        Value::Record(vec![
+        Value::record(vec![
             (
                 "session_id".to_owned(),
                 Value::Text(self.session.session.clone()),
@@ -5410,7 +5413,7 @@ impl MountedEditor {
     fn reset_envelope(&self, reason: &str) -> Value {
         self.envelope(
             "reset",
-            Value::Record(vec![
+            Value::record(vec![
                 (
                     "reset_epoch".to_owned(),
                     Value::Text(self.session.reset_epoch.to_string()),
@@ -5427,7 +5430,7 @@ impl MountedEditor {
     fn rejected_envelope(&self, reason: &str) -> Value {
         self.envelope(
             "rejected",
-            Value::Record(vec![("reason".to_owned(), Value::Text(reason.to_owned()))]),
+            Value::record(vec![("reason".to_owned(), Value::Text(reason.to_owned()))]),
         )
     }
 
@@ -5680,7 +5683,7 @@ fn parse_u64_field(v: Option<&Value>) -> Option<u64> {
 fn problem_reply(code: &str, retry: &str, message: &str) -> Value {
     Value::variant(
         "Error",
-        Value::Record(vec![
+        Value::record(vec![
             ("code".to_owned(), Value::Text(code.to_owned())),
             ("retry".to_owned(), Value::Text(retry.to_owned())),
             ("message".to_owned(), Value::Text(message.to_owned())),
@@ -5696,9 +5699,9 @@ fn problem_reply(code: &str, retry: &str, message: &str) -> Value {
 pub struct DocEngine {
     next_handle: u64,
     next_attachment_gen: u64,
-    docs: FlatMap<u64, (usize, WireDoc)>,
-    texts: FlatMap<u64, (usize, String, String)>, // handle -> (actor_idx, text, digest_hex)
-    editors: FlatMap<String, MountedEditor>,
+    docs: IndexedMap<u64, (usize, WireDoc)>,
+    texts: IndexedMap<u64, (usize, String, String)>, // handle -> (actor_idx, text, digest_hex)
+    editors: IndexedMap<String, MountedEditor>,
 }
 
 impl DocEngine {
@@ -5706,9 +5709,9 @@ impl DocEngine {
         Self {
             next_handle: 1,
             next_attachment_gen: 1,
-            docs: FlatMap::new(),
-            texts: FlatMap::new(),
-            editors: FlatMap::new(),
+            docs: IndexedMap::new(),
+            texts: IndexedMap::new(),
+            editors: IndexedMap::new(),
         }
     }
 
@@ -5735,7 +5738,7 @@ impl DocEngine {
         let digest = doc.digest_hex.clone();
         let node_count = doc.node_count;
         self.docs.insert(id, (actor_idx, doc));
-        Value::Record(vec![
+        Value::record(vec![
             ("$doc_handle".to_owned(), Value::Num(id as f64)),
             ("$doc_kind".to_owned(), Value::Text(kind.to_owned())),
             ("digest".to_owned(), Value::Text(digest)),
@@ -5754,7 +5757,7 @@ impl DocEngine {
         let digest = sha256_hex(text.as_bytes());
         let len = text.chars().count();
         self.texts.insert(id, (actor_idx, text, digest.clone()));
-        Value::Record(vec![
+        Value::record(vec![
             ("$doc_handle".to_owned(), Value::Num(id as f64)),
             ("$doc_kind".to_owned(), Value::Text("doc_text".to_owned())),
             ("digest".to_owned(), Value::Text(digest)),
@@ -5811,7 +5814,7 @@ impl DocEngine {
             if let Some(o) = val.get_field("outline") {
                 return o.clone();
             }
-            return Value::List(Vec::new());
+            return Value::list(Vec::new());
         }
         if val.get_field("root").is_some()
             && val.get_field("nodes").and_then(Value::as_list).is_some()
@@ -5820,7 +5823,7 @@ impl DocEngine {
         }
         val.get_field("outline")
             .cloned()
-            .unwrap_or_else(|| Value::List(Vec::new()))
+            .unwrap_or_else(|| Value::list(Vec::new()))
     }
 
     /// Builtin `document_range_valid(doc, revision, range)` — works on `$doc_handle`,
@@ -5863,7 +5866,7 @@ impl DocEngine {
             "editor_command" => self.op_editor_command(&req),
             "editor_state" => self.op_editor_state(&req),
             "editor_dispose" => self.op_editor_dispose(&req),
-            _ => Value::Record(vec![
+            _ => Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 (
                     "error".to_owned(),
@@ -5895,10 +5898,10 @@ impl DocEngine {
             let parsed = parse_markdown(&source, fmt, references, &policy)?;
             let handle = self.store_doc(actor_idx, "document", parsed.doc);
             let warnings =
-                Value::List(parsed.warnings.iter().map(ParseWarning::to_value).collect());
+                Value::list(parsed.warnings.iter().map(ParseWarning::to_value).collect());
             Ok(Value::variant(
                 "Ok",
-                Value::Record(vec![
+                Value::record(vec![
                     ("document".to_owned(), handle),
                     ("warnings".to_owned(), warnings),
                     (
@@ -5921,7 +5924,7 @@ impl DocEngine {
             };
             problem_reply(code, "never", msg)
         });
-        Value::Record(vec![("reply".to_owned(), reply)])
+        Value::record(vec![("reply".to_owned(), reply)])
     }
 
     fn op_document_export(&mut self, req: &Value) -> Value {
@@ -5944,10 +5947,10 @@ impl DocEngine {
             let doc = self.resolve_doc(doc_val, &policy, false)?;
             let exported = export_markdown(&doc, fmt, references, &policy)?;
             let handle = self.store_text(actor_idx, exported.clone());
-            let reply = Value::variant("Ok", Value::Record(vec![("text".to_owned(), handle)]));
+            let reply = Value::variant("Ok", Value::record(vec![("text".to_owned(), handle)]));
             Ok((reply, exported))
         })() {
-            Ok((reply, raw_text)) => Value::Record(vec![
+            Ok((reply, raw_text)) => Value::record(vec![
                 ("reply".to_owned(), reply),
                 ("raw_text".to_owned(), Value::Text(raw_text)),
             ]),
@@ -5962,7 +5965,7 @@ impl DocEngine {
                 } else {
                     "Document could not be converted."
                 };
-                Value::Record(vec![(
+                Value::record(vec![(
                     "reply".to_owned(),
                     problem_reply(code, "never", msg),
                 )])
@@ -5979,7 +5982,7 @@ impl DocEngine {
                     .get_field("$doc_kind")
                     .and_then(Value::as_str)
                     .unwrap_or("document");
-                return Value::Record(vec![
+                return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(true)),
                     ("kind".to_owned(), Value::Text(kind.to_owned())),
                     ("wire".to_owned(), doc.normalized.clone()),
@@ -5988,33 +5991,33 @@ impl DocEngine {
                 ]);
             }
             if let Some((_, text, digest)) = self.texts.get(&id) {
-                return Value::Record(vec![
+                return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(true)),
                     ("kind".to_owned(), Value::Text("doc_text".to_owned())),
                     ("text".to_owned(), Value::Text(text.clone())),
                     ("digest".to_owned(), Value::Text(digest.clone())),
                 ]);
             }
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("error".to_owned(), Value::Text("stale_handle".to_owned())),
             ]);
         }
         if let Some(s) = val.as_str() {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(true)),
                 ("kind".to_owned(), Value::Text("doc_text".to_owned())),
                 ("text".to_owned(), Value::Text(s.to_owned())),
             ]);
         }
         if val.get_field("root").is_some() && val.get_field("nodes").is_some() {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(true)),
                 ("kind".to_owned(), Value::Text("document".to_owned())),
                 ("wire".to_owned(), val.clone()),
             ]);
         }
-        Value::Record(vec![
+        Value::record(vec![
             ("ok".to_owned(), Value::Bool(false)),
             ("error".to_owned(), Value::Text("invalid_input".to_owned())),
         ])
@@ -6027,7 +6030,7 @@ impl DocEngine {
         let doc = match self.resolve_doc(doc_val, &policy, enforce_links) {
             Ok(d) => d,
             Err(_) => {
-                return Value::Record(vec![
+                return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(false)),
                     (
                         "error".to_owned(),
@@ -6037,13 +6040,13 @@ impl DocEngine {
             }
         };
         let Some(idx) = build_doc_index(&doc.normalized) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("error".to_owned(), Value::Text("index_failed".to_owned())),
             ]);
         };
         let outline = extract_outline(&doc.normalized);
-        let leaves = Value::List(
+        let leaves = Value::list(
             idx.leaves
                 .iter()
                 .map(|l| {
@@ -6061,11 +6064,11 @@ impl DocEngine {
                     if l.empty {
                         fields.push(("empty".to_owned(), Value::Bool(true)));
                     }
-                    Value::Record(fields)
+                    Value::record(fields)
                 })
                 .collect(),
         );
-        let separators = Value::List(
+        let separators = Value::list(
             idx.separators
                 .iter()
                 .map(|&s| Value::Num(s as f64))
@@ -6077,7 +6080,7 @@ impl DocEngine {
             .unwrap_or("");
         let mut out_decs = Vec::new();
         if let Some(decs) = req.get_field("decorations").and_then(Value::as_list) {
-            let mut seen_keys = FlatSet::new();
+            let mut seen_keys = IndexedSet::new();
             for d in decs {
                 let Some(key) = d.get_field("key").and_then(Value::as_str) else {
                     continue;
@@ -6093,7 +6096,7 @@ impl DocEngine {
                     continue;
                 };
                 if let Some((start, end)) = range_bounds(&idx, rev, range) {
-                    out_decs.push(Value::Record(vec![
+                    out_decs.push(Value::record(vec![
                         ("key".to_owned(), Value::Text(key.to_owned())),
                         ("class".to_owned(), Value::Text(class.to_owned())),
                         ("range".to_owned(), range.clone()),
@@ -6119,7 +6122,7 @@ impl DocEngine {
                 !sc_req.is_empty() && sc_rev == rev && idx.all.contains(sc_node)
             });
 
-        Value::Record(vec![
+        Value::record(vec![
             ("ok".to_owned(), Value::Bool(true)),
             ("wire".to_owned(), doc.normalized),
             ("node_count".to_owned(), Value::Num(doc.node_count as f64)),
@@ -6127,7 +6130,7 @@ impl DocEngine {
             ("outline".to_owned(), outline),
             ("leaves".to_owned(), leaves),
             ("separators".to_owned(), separators),
-            ("decorations".to_owned(), Value::List(out_decs)),
+            ("decorations".to_owned(), Value::list(out_decs)),
             ("scroll_valid".to_owned(), Value::Bool(scroll_valid)),
         ])
     }
@@ -6142,13 +6145,13 @@ impl DocEngine {
         let start = req.get_field("start").cloned().unwrap_or(Value::Null);
         let end = req.get_field("end").cloned().unwrap_or(Value::Null);
         let Ok(doc) = self.resolve_doc(doc_val, &policy, false) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("valid".to_owned(), Value::Bool(false)),
             ]);
         };
         let Some(idx) = build_doc_index(&doc.normalized) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("valid".to_owned(), Value::Bool(false)),
             ]);
@@ -6162,7 +6165,7 @@ impl DocEngine {
         let (a_abs, b_abs) = match (pos_abs(&start), pos_abs(&end)) {
             (Some(a), Some(b)) => (a, b),
             _ => {
-                return Value::Record(vec![
+                return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(true)),
                     ("valid".to_owned(), Value::Bool(false)),
                 ]);
@@ -6173,19 +6176,19 @@ impl DocEngine {
         } else {
             (end, start)
         };
-        let range = Value::Record(vec![
+        let range = Value::record(vec![
             ("revision".to_owned(), Value::Text(rev.to_owned())),
             ("start".to_owned(), norm_start),
             ("end".to_owned(), norm_end),
         ]);
         let Some((s_off, e_off)) = range_bounds(&idx, rev, &range) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(true)),
                 ("valid".to_owned(), Value::Bool(false)),
             ]);
         };
         let text = range_text(&idx, s_off, e_off);
-        Value::Record(vec![
+        Value::record(vec![
             ("ok".to_owned(), Value::Bool(true)),
             ("valid".to_owned(), Value::Bool(true)),
             ("range".to_owned(), range),
@@ -6209,10 +6212,10 @@ impl DocEngine {
             .unwrap_or(0.0) as u32;
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let Some(input) = req.get_field("input") else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("error".to_owned(), Value::Text("missing_input".to_owned())),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         let session_id = input
@@ -6237,10 +6240,10 @@ impl DocEngine {
                 .get(editor_id.as_str())
                 .map(|ed| vec![ed.rejected_envelope("schema")])
                 .unwrap_or_default();
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("error".to_owned(), Value::Text("invalid_ack".to_owned())),
-                ("events".to_owned(), Value::List(events)),
+                ("events".to_owned(), Value::list(events)),
             ]);
         }
         let ack = match (ack_inc.as_deref(), ack_seq) {
@@ -6251,13 +6254,13 @@ impl DocEngine {
         let doc = match self.resolve_doc(doc_val, &policy, false) {
             Ok(d) => d,
             Err(_) => {
-                return Value::Record(vec![
+                return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(false)),
                     (
                         "error".to_owned(),
                         Value::Text("invalid_document".to_owned()),
                     ),
-                    ("events".to_owned(), Value::List(Vec::new())),
+                    ("events".to_owned(), Value::list(Vec::new())),
                 ]);
             }
         };
@@ -6326,7 +6329,7 @@ impl DocEngine {
                 SessionUpdate::Conflict => {
                     events.push(ed.envelope(
                         "conflict",
-                        Value::Record(vec![
+                        Value::record(vec![
                             (
                                 "incoming_revision".to_owned(),
                                 Value::Text(revision.to_string()),
@@ -6346,7 +6349,7 @@ impl DocEngine {
                     };
                     events.push(ed.envelope(
                         "ack_rejected",
-                        Value::Record(vec![
+                        Value::record(vec![
                             ("reason".to_owned(), Value::Text(reason.to_owned())),
                             (
                                 "latest_sequence".to_owned(),
@@ -6371,24 +6374,24 @@ impl DocEngine {
                     "incarnation".to_owned(),
                     Value::Text(ed.session.incarnation.clone()),
                 ),
-                ("events".to_owned(), Value::List(events)),
+                ("events".to_owned(), Value::list(events)),
             ];
             if action == "present" {
                 fields.push(("wire".to_owned(), ed.model.wire()));
                 fields.push(("selection".to_owned(), ed.selected.to_value()));
             }
-            return Value::Record(fields);
+            return Value::record(fields);
         }
 
         // Initial mount!
         let Ok(model) = EditorModel::from_wire_doc(&doc) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 (
                     "error".to_owned(),
                     Value::Text("invalid_document".to_owned()),
                 ),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         let attach = self.next_attachment_gen.to_string();
@@ -6396,13 +6399,13 @@ impl DocEngine {
         let inc = format!("editor:{attach}:1");
         let Ok(session) = EditorSession::new(session_id, inc.clone(), revision, reset_epoch, fp)
         else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 (
                     "error".to_owned(),
                     Value::Text("invalid_session".to_owned()),
                 ),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         let first = model.first_position();
@@ -6432,14 +6435,14 @@ impl DocEngine {
         let sel_val = ed.selected.to_value();
         let events = vec![ed.reset_envelope("initial"), ed.selection_envelope()];
         self.editors.insert(editor_id, ed);
-        Value::Record(vec![
+        Value::record(vec![
             ("ok".to_owned(), Value::Bool(true)),
             ("action".to_owned(), Value::Text("present".to_owned())),
             ("wire".to_owned(), wire),
             ("selection".to_owned(), sel_val),
             ("editable".to_owned(), Value::Bool(editable)),
             ("incarnation".to_owned(), Value::Text(inc)),
-            ("events".to_owned(), Value::List(events)),
+            ("events".to_owned(), Value::list(events)),
         ])
     }
 
@@ -6461,7 +6464,7 @@ impl DocEngine {
         ed.dirty_snapshot = false;
         let ev = ed.envelope(
             "changed",
-            Value::Record(vec![
+            Value::record(vec![
                 (
                     "session_id".to_owned(),
                     Value::Text(ed.session.session.clone()),
@@ -6484,10 +6487,10 @@ impl DocEngine {
             .unwrap_or("")
             .to_owned();
         let Some(cmd) = req.get_field("command") else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("changed".to_owned(), Value::Bool(false)),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         let cmd_tag = cmd
@@ -6503,10 +6506,10 @@ impl DocEngine {
 
         let outcome = {
             let Some(ed) = self.editors.get_mut(editor_id.as_str()) else {
-                return Value::Record(vec![
+                return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(false)),
                     ("changed".to_owned(), Value::Bool(false)),
-                    ("events".to_owned(), Value::List(Vec::new())),
+                    ("events".to_owned(), Value::list(Vec::new())),
                 ]);
             };
             ed.execute_command(&cmd_tag, &cmd_val, sel)
@@ -6523,10 +6526,10 @@ impl DocEngine {
                         };
                         if ed.session.edited(placeholder_fp).is_err() {
                             events.push(ed.rejected_envelope("limit"));
-                            return Value::Record(vec![
+                            return Value::record(vec![
                                 ("ok".to_owned(), Value::Bool(false)),
                                 ("changed".to_owned(), Value::Bool(false)),
-                                ("events".to_owned(), Value::List(events)),
+                                ("events".to_owned(), Value::list(events)),
                             ]);
                         }
                         ed.dirty_snapshot = true;
@@ -6534,7 +6537,7 @@ impl DocEngine {
                     if history_reset && let Some(ed) = self.editors.get(editor_id.as_str()) {
                         events.push(ed.envelope(
                             "history_reset",
-                            Value::Record(vec![(
+                            Value::record(vec![(
                                 "reason".to_owned(),
                                 Value::Text("history_budget".to_owned()),
                             )]),
@@ -6547,7 +6550,7 @@ impl DocEngine {
                 let ed = self.editors.get(editor_id.as_str()).expect("editor exists");
                 events.push(ed.selection_envelope());
                 let text_patch = match &change.text_patch {
-                    Some((id, text)) => Value::Record(vec![
+                    Some((id, text)) => Value::record(vec![
                         ("id".to_owned(), Value::Text(id.clone())),
                         ("text".to_owned(), Value::Text(text.clone())),
                     ]),
@@ -6558,13 +6561,13 @@ impl DocEngine {
                 } else {
                     Value::Null
                 };
-                Value::Record(vec![
+                Value::record(vec![
                     ("ok".to_owned(), Value::Bool(true)),
                     ("changed".to_owned(), Value::Bool(change.changed)),
                     ("text_patch".to_owned(), text_patch),
                     ("wire".to_owned(), wire),
                     ("selection".to_owned(), change.selection.to_value()),
-                    ("events".to_owned(), Value::List(events)),
+                    ("events".to_owned(), Value::list(events)),
                 ])
             }
             Err(err) => {
@@ -6573,10 +6576,10 @@ impl DocEngine {
                     .get(editor_id.as_str())
                     .map(|ed| vec![ed.rejected_envelope(err.rejection_reason())])
                     .unwrap_or_default();
-                Value::Record(vec![
+                Value::record(vec![
                     ("ok".to_owned(), Value::Bool(false)),
                     ("changed".to_owned(), Value::Bool(false)),
-                    ("events".to_owned(), Value::List(events)),
+                    ("events".to_owned(), Value::list(events)),
                 ])
             }
         }
@@ -6588,9 +6591,9 @@ impl DocEngine {
             .and_then(Value::as_str)
             .unwrap_or("");
         let Some(ed) = self.editors.get_mut(editor_id) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         if let Some(sel_val) = req.get_field("selection")
@@ -6602,14 +6605,14 @@ impl DocEngine {
                 ed.pending_marks = None;
             }
             let ev = ed.selection_envelope();
-            return Value::Record(vec![
+            return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(true)),
-                ("events".to_owned(), Value::List(vec![ev])),
+                ("events".to_owned(), Value::list(vec![ev])),
             ]);
         }
-        Value::Record(vec![
+        Value::record(vec![
             ("ok".to_owned(), Value::Bool(false)),
-            ("events".to_owned(), Value::List(Vec::new())),
+            ("events".to_owned(), Value::list(Vec::new())),
         ])
     }
 
@@ -6627,9 +6630,9 @@ impl DocEngine {
         if dirty && let Ok(Some(ev)) = self.emit_changed_snapshot(&editor_id) {
             events.push(ev);
         }
-        Value::Record(vec![
+        Value::record(vec![
             ("ok".to_owned(), Value::Bool(true)),
-            ("events".to_owned(), Value::List(events)),
+            ("events".to_owned(), Value::list(events)),
         ])
     }
 
@@ -6649,12 +6652,12 @@ impl DocEngine {
 
     fn op_editor_state(&mut self, req: &Value) -> Value {
         let Some(arg) = req.get_field("arg") else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 (
                     "reply".to_owned(),
                     problem_reply("invalid_input", "never", "Missing editor state argument."),
                 ),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         let target = arg
@@ -6666,12 +6669,12 @@ impl DocEngine {
             .and_then(Value::as_str)
             .unwrap_or("");
         let Some(key) = self.find_editor_key(target) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 (
                     "reply".to_owned(),
                     problem_reply("stale_handle", "never", "The editor is not mounted."),
                 ),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         let mut events = Vec::new();
@@ -6680,12 +6683,12 @@ impl DocEngine {
             .get(key.as_str())
             .is_some_and(|e| e.session.session != session_id)
         {
-            return Value::Record(vec![
+            return Value::record(vec![
                 (
                     "reply".to_owned(),
                     problem_reply("stale_owner", "never", "The editor session has changed."),
                 ),
-                ("events".to_owned(), Value::List(events)),
+                ("events".to_owned(), Value::list(events)),
             ]);
         }
         if self
@@ -6699,7 +6702,7 @@ impl DocEngine {
         let ed = self.editors.get(key.as_str()).expect("editor exists");
         let reply = Value::variant(
             "Ok",
-            Value::Record(vec![
+            Value::record(vec![
                 (
                     "incarnation".to_owned(),
                     Value::Text(ed.session.incarnation.clone()),
@@ -6711,23 +6714,23 @@ impl DocEngine {
                 ("state".to_owned(), ed.toolbar_state()),
             ]),
         );
-        Value::Record(vec![
+        Value::record(vec![
             ("reply".to_owned(), reply),
             ("editor_id".to_owned(), Value::Text(ed.editor_id.clone())),
             ("node_id".to_owned(), Value::Num(f64::from(ed.node_id))),
-            ("events".to_owned(), Value::List(events)),
+            ("events".to_owned(), Value::list(events)),
         ])
     }
 
     fn op_editor_command(&mut self, req: &Value) -> Value {
         let Some(arg) = req.get_field("arg") else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 (
                     "reply".to_owned(),
                     problem_reply("invalid_input", "never", "Missing command argument."),
                 ),
                 ("changed".to_owned(), Value::Bool(false)),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         let target = arg
@@ -6758,13 +6761,13 @@ impl DocEngine {
         let cmd_val = cmd.get_field("value").cloned().unwrap_or(Value::Null);
 
         let Some(key) = self.find_editor_key(target) else {
-            return Value::Record(vec![
+            return Value::record(vec![
                 (
                     "reply".to_owned(),
                     problem_reply("stale_handle", "never", "The editor is not mounted."),
                 ),
                 ("changed".to_owned(), Value::Bool(false)),
-                ("events".to_owned(), Value::List(Vec::new())),
+                ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
         if let Some(lp) = req.get_field("link_policy")
@@ -6772,7 +6775,7 @@ impl DocEngine {
         {
             ed.link_policy = LinkPolicy::from_value(Some(lp));
         }
-        let fp_input = Value::List(vec![
+        let fp_input = Value::list(vec![
             arg.get_field("expected_sequence")
                 .cloned()
                 .unwrap_or(Value::Null),
@@ -6786,13 +6789,13 @@ impl DocEngine {
         {
             let ed = self.editors.get_mut(key.as_str()).expect("editor exists");
             if ed.session.session != session_id || ed.session.incarnation != incarnation {
-                return Value::Record(vec![
+                return Value::record(vec![
                     (
                         "reply".to_owned(),
                         problem_reply("stale_owner", "never", "The editor session has changed."),
                     ),
                     ("changed".to_owned(), Value::Bool(false)),
-                    ("events".to_owned(), Value::List(Vec::new())),
+                    ("events".to_owned(), Value::list(Vec::new())),
                 ]);
             }
             if let Some((_, prior_fp, prior_reply)) =
@@ -6800,7 +6803,7 @@ impl DocEngine {
             {
                 if prior_fp != &req_fp {
                     let ev = ed.rejected_envelope("stale_command");
-                    return Value::Record(vec![
+                    return Value::record(vec![
                         (
                             "reply".to_owned(),
                             problem_reply(
@@ -6810,15 +6813,15 @@ impl DocEngine {
                             ),
                         ),
                         ("changed".to_owned(), Value::Bool(false)),
-                        ("events".to_owned(), Value::List(vec![ev])),
+                        ("events".to_owned(), Value::list(vec![ev])),
                     ]);
                 }
-                return Value::Record(vec![
+                return Value::record(vec![
                     ("reply".to_owned(), prior_reply.clone()),
                     ("editor_id".to_owned(), Value::Text(ed.editor_id.clone())),
                     ("node_id".to_owned(), Value::Num(f64::from(ed.node_id))),
                     ("changed".to_owned(), Value::Bool(false)),
-                    ("events".to_owned(), Value::List(Vec::new())),
+                    ("events".to_owned(), Value::list(Vec::new())),
                 ]);
             }
             if ed.dedup.len() >= EDITOR_DEDUP_ENTRIES {
@@ -6827,7 +6830,7 @@ impl DocEngine {
             }
             if dedup_epoch != Some(ed.dedup_epoch) || expected_seq != Some(ed.session.sequence) {
                 let ev = ed.rejected_envelope("stale_command");
-                return Value::Record(vec![
+                return Value::record(vec![
                     (
                         "reply".to_owned(),
                         problem_reply(
@@ -6837,7 +6840,7 @@ impl DocEngine {
                         ),
                     ),
                     ("changed".to_owned(), Value::Bool(false)),
-                    ("events".to_owned(), Value::List(vec![ev])),
+                    ("events".to_owned(), Value::list(vec![ev])),
                 ]);
             }
         }
@@ -6861,7 +6864,7 @@ impl DocEngine {
                     if history_reset && let Some(ed) = self.editors.get(key.as_str()) {
                         events.push(ed.envelope(
                             "history_reset",
-                            Value::Record(vec![(
+                            Value::record(vec![(
                                 "reason".to_owned(),
                                 Value::Text("history_budget".to_owned()),
                             )]),
@@ -6875,7 +6878,7 @@ impl DocEngine {
                 events.push(ed.selection_envelope());
                 let reply = Value::variant(
                     "Ok",
-                    Value::Record(vec![
+                    Value::record(vec![
                         (
                             "sequence".to_owned(),
                             Value::Text(ed.session.sequence.to_string()),
@@ -6891,7 +6894,7 @@ impl DocEngine {
                     ed.dedup.push((request_id, req_fp, reply.clone()));
                 }
                 let text_patch = match &change.text_patch {
-                    Some((id, text)) => Value::Record(vec![
+                    Some((id, text)) => Value::record(vec![
                         ("id".to_owned(), Value::Text(id.clone())),
                         ("text".to_owned(), Value::Text(text.clone())),
                     ]),
@@ -6902,7 +6905,7 @@ impl DocEngine {
                 } else {
                     Value::Null
                 };
-                Value::Record(vec![
+                Value::record(vec![
                     ("reply".to_owned(), reply),
                     ("editor_id".to_owned(), Value::Text(ed.editor_id.clone())),
                     ("node_id".to_owned(), Value::Num(f64::from(ed.node_id))),
@@ -6910,7 +6913,7 @@ impl DocEngine {
                     ("text_patch".to_owned(), text_patch),
                     ("wire".to_owned(), wire),
                     ("selection".to_owned(), change.selection.to_value()),
-                    ("events".to_owned(), Value::List(events)),
+                    ("events".to_owned(), Value::list(events)),
                 ])
             }
             Err(err) => {
@@ -6926,14 +6929,14 @@ impl DocEngine {
                 if !request_id.is_empty() {
                     ed.dedup.push((request_id, req_fp, reply.clone()));
                 }
-                Value::Record(vec![
+                Value::record(vec![
                     ("reply".to_owned(), reply),
                     ("editor_id".to_owned(), Value::Text(ed.editor_id.clone())),
                     ("node_id".to_owned(), Value::Num(f64::from(ed.node_id))),
                     ("changed".to_owned(), Value::Bool(false)),
                     ("text_patch".to_owned(), Value::Null),
                     ("wire".to_owned(), Value::Null),
-                    ("events".to_owned(), Value::List(events)),
+                    ("events".to_owned(), Value::list(events)),
                 ])
             }
         }
@@ -6945,7 +6948,7 @@ impl DocEngine {
             .and_then(Value::as_str)
             .unwrap_or("");
         self.editors.remove(editor_id);
-        Value::Record(vec![("ok".to_owned(), Value::Bool(true))])
+        Value::record(vec![("ok".to_owned(), Value::Bool(true))])
     }
 }
 

@@ -7,9 +7,10 @@ use crate::{
         POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp,
         PropValue,
     },
-    value::{FlatMap, FlatSet, Value, push_u64},
+    value::{FlatMap, FlatSet, IndexedMap, IndexedSet, Value, push_u64},
     vm::{EvalBudget, Vm, event_payload_to_value, event_payload_to_value_for},
 };
+use std::sync::Arc;
 
 pub const FIRST_VDOM_NODE_ID: u32 = 1024;
 pub const MAX_VDOM_NODES: usize = 65_536;
@@ -32,7 +33,7 @@ pub enum ListenerKind {
     Action {
         actor_idx: usize,
         binding: Box<EventBinding>,
-        locals: Vec<(String, Value)>,
+        locals: Arc<[(String, Value)]>,
         scope_tag: String,
         is_textkeydown: bool,
     },
@@ -41,7 +42,7 @@ pub enum ListenerKind {
         scope: Option<u32>,
         property: String,
         path: Vec<String>,
-        locals: Vec<(String, Value)>,
+        locals: Arc<[(String, Value)]>,
     },
 }
 
@@ -187,9 +188,9 @@ pub struct VdomEngine {
     next_listener_id: u32,
     pub live_node_count: u32,
     pub renders_total: u32,
-    pub listeners: FlatMap<u32, ListenerKind>,
-    pub drag_sources: FlatMap<u32, DragEndpoint>,
-    pub drag_targets: FlatMap<u32, DragEndpoint>,
+    pub listeners: IndexedMap<u32, ListenerKind>,
+    pub drag_sources: IndexedMap<u32, DragEndpoint>,
+    pub drag_targets: IndexedMap<u32, DragEndpoint>,
     pending_observations: Vec<(usize, String, Vec<Value>)>,
 }
 
@@ -201,9 +202,9 @@ impl VdomEngine {
             next_listener_id: 1,
             live_node_count: 0,
             renders_total: 0,
-            listeners: FlatMap::new(),
-            drag_sources: FlatMap::new(),
-            drag_targets: FlatMap::new(),
+            listeners: IndexedMap::new(),
+            drag_sources: IndexedMap::new(),
+            drag_targets: IndexedMap::new(),
             pending_observations: Vec::new(),
         }
     }
@@ -276,20 +277,21 @@ impl VdomEngine {
         self.renders_total = self.renders_total.saturating_add(1);
         vm.actors[actor_idx].dirty = false;
 
-        let view_nodes = vm.program.actors[actor_idx].view.clone();
-        let derived_len = vm.program.actors[actor_idx].derived.len();
-        let mut derived_cache = vec![None; derived_len];
-        let mut derived_visiting = vec![false; derived_len];
+        let program = Arc::clone(&vm.program);
+        let view_nodes = &program.actors[actor_idx].view;
+        let (mut derived_cache, mut derived_visiting) = vm.take_derived_cache(actor_idx);
         let mut budget = EvalBudget::default();
-        let mut live_scopes = FlatSet::new();
-        let mut ref_aliases = FlatMap::new();
+        let mut live_scopes = IndexedSet::new();
+        let mut ref_aliases = IndexedMap::new();
         let mut locals = vec![("$path".to_owned(), Value::Text(String::new()))];
+        let mut locals_snap: Option<Arc<[(String, Value)]>> = None;
 
         let mut desired = eval_nodes(
             vm,
             actor_idx,
-            &view_nodes,
+            view_nodes,
             &mut locals,
+            &mut locals_snap,
             "",
             false,
             false,
@@ -299,6 +301,10 @@ impl VdomEngine {
             &mut live_scopes,
             &mut ref_aliases,
         );
+        vm.restore_derived_cache(actor_idx, derived_cache, derived_visiting);
+        vm.actors[actor_idx].derived_evals_total = vm.actors[actor_idx]
+            .derived_evals_total
+            .saturating_add(budget.derived_evals);
         vm.prune_dead_scopes(actor_idx, &live_scopes);
         if !ref_aliases.is_empty() {
             apply_ref_aliases(&mut desired, &ref_aliases);
@@ -975,21 +981,20 @@ impl VdomEngine {
                 }
             }
             (LiveNode::Each { rows: old_rows }, DesiredNode::Each { rows: new_rows }) => {
-                // Keyed list diff!
-                let mut new_key_set: FlatSet<&str> = FlatSet::new();
-                for (k, _) in &new_rows {
-                    new_key_set.insert(k.as_str());
-                }
-                let mut old_map: FlatMap<String, (usize, Vec<LiveNode>)> = FlatMap::new();
+                // Keyed list diff (O(n log n) via FlatSet/FlatMap::from_unsorted + Option::take)!
+                let new_key_set =
+                    FlatSet::from_unsorted(new_rows.iter().map(|(k, _)| k.as_str()).collect());
+                let mut old_entries = Vec::with_capacity(old_rows.len());
                 for (old_idx, (k, nodes)) in old_rows.into_iter().enumerate() {
                     if new_key_set.contains(k.as_str()) {
-                        old_map.insert(k, (old_idx, nodes));
+                        old_entries.push((k, Some((old_idx, nodes))));
                     } else {
                         for c in nodes {
                             self.remove_node(c, patches);
                         }
                     }
                 }
+                let mut old_map = FlatMap::from_unsorted(old_entries);
 
                 // Walk new_rows right-to-left maintaining exact DOM `anchor` and
                 // tracking minimum `old_idx` seen to the right so out-of-order rows
@@ -999,7 +1004,9 @@ impl VdomEngine {
                 let mut min_old_idx_right = usize::MAX;
 
                 for (key, desired_row) in new_rows.into_iter().rev() {
-                    let live_row = if let Some((old_idx, old_row)) = old_map.remove(key.as_str()) {
+                    let live_row = if let Some((old_idx, old_row)) =
+                        old_map.get_mut(key.as_str()).and_then(Option::take)
+                    {
                         let patched =
                             self.diff_children(parent_id, old_row, desired_row, anchor, patches);
                         if old_idx > min_old_idx_right {
@@ -1040,20 +1047,28 @@ impl VdomEngine {
     }
 }
 
+fn snapshot_locals(
+    locals: &[(String, Value)],
+    cache: &mut Option<Arc<[(String, Value)]>>,
+) -> Arc<[(String, Value)]> {
+    Arc::clone(cache.get_or_insert_with(|| Arc::from(locals)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_nodes(
     vm: &mut Vm,
     actor_idx: usize,
     nodes: &[Node],
     locals: &mut Vec<(String, Value)>,
+    locals_snap: &mut Option<Arc<[(String, Value)]>>,
     scope_tag: &str,
     in_svg: bool,
     drag_disabled: bool,
     derived_cache: &mut [Option<Value>],
     derived_visiting: &mut [bool],
     budget: &mut EvalBudget,
-    live_scopes: &mut FlatSet<String>,
-    ref_aliases: &mut FlatMap<String, String>,
+    live_scopes: &mut IndexedSet<String>,
+    ref_aliases: &mut IndexedMap<String, String>,
 ) -> Vec<DesiredNode> {
     let mut out = Vec::with_capacity(nodes.len());
     for (idx, node) in nodes.iter().enumerate() {
@@ -1063,6 +1078,7 @@ fn eval_nodes(
             node,
             idx,
             locals,
+            locals_snap,
             scope_tag,
             in_svg,
             drag_disabled,
@@ -1083,14 +1099,15 @@ fn eval_node(
     node: &Node,
     sibling_idx: usize,
     locals: &mut Vec<(String, Value)>,
+    locals_snap: &mut Option<Arc<[(String, Value)]>>,
     scope_tag: &str,
     in_svg: bool,
     drag_disabled: bool,
     derived_cache: &mut [Option<Value>],
     derived_visiting: &mut [bool],
     budget: &mut EvalBudget,
-    live_scopes: &mut FlatSet<String>,
-    ref_aliases: &mut FlatMap<String, String>,
+    live_scopes: &mut IndexedSet<String>,
+    ref_aliases: &mut IndexedMap<String, String>,
 ) -> DesiredNode {
     match node {
         Node::Text { value } => {
@@ -1400,7 +1417,7 @@ fn eval_node(
                             .unwrap_or(Value::Null);
                         obs_args.push(v);
                     }
-                    let snapshot = Value::List(obs_args.clone()).to_canonical_json();
+                    let snapshot = Value::list(obs_args.clone()).to_canonical_json();
                     pending_observe = Some(PendingObserve {
                         actor_idx,
                         action: ev_binding.action.clone(),
@@ -1475,7 +1492,7 @@ fn eval_node(
                     kind: ListenerKind::Action {
                         actor_idx,
                         binding: Box::new(ev_binding.clone()),
-                        locals: locals.clone(),
+                        locals: snapshot_locals(locals, locals_snap),
                         scope_tag: scope_tag.to_owned(),
                         is_textkeydown,
                     },
@@ -1516,7 +1533,7 @@ fn eval_node(
                                 scope: target_scope,
                                 property: property.clone(),
                                 path: path.clone(),
-                                locals: locals.clone(),
+                                locals: snapshot_locals(locals, locals_snap),
                             },
                         });
                     }
@@ -1537,7 +1554,7 @@ fn eval_node(
                                 scope: target_scope,
                                 property: property.clone(),
                                 path: path.clone(),
-                                locals: locals.clone(),
+                                locals: snapshot_locals(locals, locals_snap),
                             },
                         });
                     }
@@ -1585,6 +1602,7 @@ fn eval_node(
                 actor_idx,
                 children,
                 locals,
+                locals_snap,
                 scope_tag,
                 is_svg,
                 local_drag_disabled,
@@ -1632,6 +1650,7 @@ fn eval_node(
                 actor_idx,
                 branch,
                 locals,
+                locals_snap,
                 scope_tag,
                 in_svg,
                 drag_disabled,
@@ -1661,10 +1680,10 @@ fn eval_node(
                     budget,
                     0,
                 )
-                .unwrap_or(Value::List(Vec::new()));
+                .unwrap_or_else(|_| Value::list(Vec::new()));
             let list = list_val.as_list().unwrap_or(&[]);
             let mut rows = Vec::with_capacity(list.len());
-            let mut seen_keys = FlatSet::new();
+            let mut seen_keys = IndexedSet::new();
             let base_path = locals
                 .iter()
                 .rev()
@@ -1700,11 +1719,13 @@ fn eval_node(
                 row_path.push(':');
                 row_path.push_str(&key_val);
                 locals.push(("$path".to_owned(), Value::Text(row_path.clone())));
+                let mut row_snap: Option<Arc<[(String, Value)]>> = None;
                 let row_children = eval_nodes(
                     vm,
                     actor_idx,
                     children,
                     locals,
+                    &mut row_snap,
                     &row_path,
                     in_svg,
                     drag_disabled,
@@ -1725,6 +1746,7 @@ fn eval_node(
                 actor_idx,
                 children,
                 locals,
+                locals_snap,
                 scope_tag,
                 in_svg,
                 drag_disabled,
@@ -1801,11 +1823,13 @@ fn eval_node(
                     ref_aliases.insert(c_id, e_id);
                 }
             }
+            let mut scope_snap: Option<Arc<[(String, Value)]>> = None;
             let rendered = eval_nodes(
                 vm,
                 actor_idx,
                 children,
                 locals,
+                &mut scope_snap,
                 &scope_path,
                 in_svg,
                 drag_disabled,
@@ -1824,6 +1848,7 @@ fn eval_node(
                 actor_idx,
                 fallback,
                 locals,
+                locals_snap,
                 scope_tag,
                 in_svg,
                 drag_disabled,
@@ -1896,7 +1921,7 @@ fn eval_node(
                     event: ListenerKind::Action {
                         actor_idx,
                         binding: event.clone(),
-                        locals: locals.clone(),
+                        locals: snapshot_locals(locals, locals_snap),
                         scope_tag: scope_tag.to_owned(),
                         is_textkeydown: false,
                     },
@@ -1908,7 +1933,7 @@ fn eval_node(
     }
 }
 
-fn resolve_alias<'a>(id: &'a str, aliases: &'a FlatMap<String, String>) -> &'a str {
+fn resolve_alias<'a>(id: &'a str, aliases: &'a IndexedMap<String, String>) -> &'a str {
     let mut current = id;
     for _ in 0..16 {
         if let Some(next) = aliases.get(current) {
@@ -1920,7 +1945,7 @@ fn resolve_alias<'a>(id: &'a str, aliases: &'a FlatMap<String, String>) -> &'a s
     current
 }
 
-fn apply_ref_aliases(nodes: &mut [DesiredNode], aliases: &FlatMap<String, String>) {
+fn apply_ref_aliases(nodes: &mut [DesiredNode], aliases: &IndexedMap<String, String>) {
     const REL_ATTRS: [&str; 7] = [
         "for",
         "aria-controls",

@@ -193,18 +193,28 @@ impl Runtime {
         if len > self.input.len() {
             return ERR_BAD_INPUT_LEN;
         }
-        let Ok(raw_json) = std::str::from_utf8(&self.input[..len]) else {
+        let Ok(_raw_json) = std::str::from_utf8(&self.input[..len]) else {
             return ERR_JSON_PARSE;
         };
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
-        match session.vm.docs.handle_call_json(raw_json) {
-            Ok(resp) => {
-                self.output = resp.into_bytes();
-                0
+        #[cfg(feature = "doc-engine")]
+        {
+            match session.vm.docs.handle_call_json(_raw_json) {
+                Ok(resp) => {
+                    session.vm.bump_global_revision();
+                    self.output = resp.into_bytes();
+                    0
+                }
+                Err(code) => code,
             }
-            Err(code) => code,
+        }
+        #[cfg(not(feature = "doc-engine"))]
+        {
+            let _ = session;
+            self.output = br#"{"ok":false,"error":"doc_engine_disabled"}"#.to_vec();
+            0
         }
     }
 

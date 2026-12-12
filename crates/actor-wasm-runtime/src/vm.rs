@@ -5,16 +5,22 @@
 //! action concurrency policies, resource queries/families/cursors/invalidations,
 //! and emits structured `EffectIntent`s to the host.
 
+#[cfg(feature = "doc-engine")]
+use crate::doc_engine::DocEngine;
 use crate::{
-    doc_engine::DocEngine,
     ir_bin::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
         EventPayload, Expr, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
         POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, UnaryOp,
     },
-    value::{FlatMap, FlatSet, MAX_LIST_ITEMS, Value, parse_json, push_u64},
+    value::{
+        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, Value, parse_json, push_u64,
+    },
 };
-use std::collections::VecDeque;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
 
 pub const MAX_EVAL_DEPTH: usize = 128;
 pub const MAX_FN_STEPS: usize = 50_000;
@@ -81,7 +87,7 @@ impl ResourceCell {
     pub fn entry_value(&self, key: &str) -> Value {
         let initial_loading = self.pending && self.data.is_null();
         let refreshing = self.pending && !self.data.is_null() && !self.appending;
-        Value::Record(vec![
+        Value::record(vec![
             ("key".to_owned(), Value::Text(key.to_owned())),
             ("data".to_owned(), self.data.clone()),
             ("settled".to_owned(), self.snapshot()),
@@ -125,10 +131,10 @@ impl ResourceCell {
 pub struct ResourceRuntime {
     pub root: ResourceCell,
     pub family_order: Vec<String>,
-    pub members: FlatMap<String, ResourceCell>,
+    pub members: IndexedMap<String, ResourceCell>,
     pub invalidation: u32,
     pub force: bool,
-    pub force_keys: FlatSet<String>,
+    pub force_keys: IndexedSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -142,11 +148,17 @@ pub struct ActionRuntime {
 pub struct ActorRuntime {
     pub state: Vec<Value>,
     pub state_indices: FlatMap<String, usize>,
-    pub scope_state: FlatMap<String, FlatMap<String, Value>>,
+    pub scope_state: IndexedMap<String, FlatMap<String, Value>>,
     pub resources: FlatMap<String, ResourceRuntime>,
     pub actions: FlatMap<String, ActionRuntime>,
-    pub ref_aliases: FlatMap<String, String>,
+    pub ref_aliases: IndexedMap<String, String>,
     pub dirty: bool,
+    pub revision: u64,
+    pub derived_reads_actions: bool,
+    pub derived_cache_rev: (u64, u64),
+    pub derived_cache: Vec<Option<Value>>,
+    pub derived_visiting: Vec<bool>,
+    pub derived_evals_total: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -206,19 +218,22 @@ pub enum PendingEffect {
 pub struct EvalBudget {
     pub fn_steps: usize,
     pub fold_steps: usize,
+    pub derived_evals: u64,
 }
 
 pub struct Vm {
-    pub program: Program,
+    pub program: Arc<Program>,
     pub actors: Vec<ActorRuntime>,
     pub data_stores: FlatMap<String, FlatMap<String, Value>>,
-    pub pending_effects: FlatMap<u32, PendingEffect>,
+    pub pending_effects: IndexedMap<u32, PendingEffect>,
     pub out_effects: Vec<EffectIntent>,
     pub next_effect_id: u32,
     pub next_form_owner: u32,
     pub actions_total: u32,
     pub state_commits_total: u32,
     pub effects_emitted_total: u32,
+    pub global_revision: u64,
+    #[cfg(feature = "doc-engine")]
     pub docs: DocEngine,
 }
 
@@ -255,29 +270,94 @@ impl Vm {
             for act in &actor.actions {
                 actions.insert(act.name.clone(), ActionRuntime::default());
             }
+            let derived_len = actor.derived.len();
+            let derived_reads_actions = actor
+                .derived
+                .iter()
+                .any(|(_, expr)| expr_reads_actions(expr));
             actors.push(ActorRuntime {
                 state,
                 state_indices,
-                scope_state: FlatMap::new(),
+                scope_state: IndexedMap::new(),
                 resources,
                 actions,
-                ref_aliases: FlatMap::new(),
+                ref_aliases: IndexedMap::new(),
                 dirty: true,
+                revision: 1,
+                derived_reads_actions,
+                derived_cache_rev: (0, 0),
+                derived_cache: vec![None; derived_len],
+                derived_visiting: vec![false; derived_len],
+                derived_evals_total: 0,
             });
         }
 
         Self {
-            program,
+            program: Arc::new(program),
             actors,
             data_stores,
-            pending_effects: FlatMap::new(),
+            pending_effects: IndexedMap::new(),
             out_effects: Vec::new(),
             next_effect_id: 1,
             next_form_owner,
             actions_total: 0,
             state_commits_total: 0,
             effects_emitted_total: 0,
+            global_revision: 1,
+            #[cfg(feature = "doc-engine")]
             docs: DocEngine::new(),
+        }
+    }
+
+    pub fn bump_global_revision(&mut self) {
+        self.global_revision = self.global_revision.wrapping_add(1).max(1);
+    }
+
+    fn mark_actor_mutated(&mut self, actor_idx: usize) {
+        let actor = &mut self.actors[actor_idx];
+        actor.dirty = true;
+        actor.revision = actor.revision.wrapping_add(1).max(1);
+    }
+
+    fn mark_actor_action_changed(&mut self, actor_idx: usize) {
+        let actor = &mut self.actors[actor_idx];
+        actor.dirty = true;
+        if actor.derived_reads_actions {
+            actor.revision = actor.revision.wrapping_add(1).max(1);
+        }
+    }
+
+    pub fn take_derived_cache(&mut self, actor_idx: usize) -> (Vec<Option<Value>>, Vec<bool>) {
+        let expected_len = self
+            .program
+            .actors
+            .get(actor_idx)
+            .map_or(0, |a| a.derived.len());
+        let Some(actor) = self.actors.get_mut(actor_idx) else {
+            return (vec![None; expected_len], vec![false; expected_len]);
+        };
+        let target_rev = (actor.revision, self.global_revision);
+        let mut cache = std::mem::take(&mut actor.derived_cache);
+        let mut visiting = std::mem::take(&mut actor.derived_visiting);
+        if actor.derived_cache_rev != target_rev || cache.len() != expected_len {
+            cache.clear();
+            cache.resize(expected_len, None);
+            actor.derived_cache_rev = target_rev;
+        }
+        visiting.clear();
+        visiting.resize(expected_len, false);
+        (cache, visiting)
+    }
+
+    pub fn restore_derived_cache(
+        &mut self,
+        actor_idx: usize,
+        cache: Vec<Option<Value>>,
+        visiting: Vec<bool>,
+    ) {
+        if let Some(actor) = self.actors.get_mut(actor_idx) {
+            actor.derived_cache = cache;
+            actor.derived_visiting = visiting;
         }
     }
 
@@ -320,42 +400,51 @@ impl Vm {
     }
 
     pub fn ensure_scope_initialized(&mut self, actor_idx: usize, use_id: u32, scope_path: &str) {
-        let Some(defaults) = self
-            .program
+        let program = Arc::clone(&self.program);
+        let Some((_, defaults)) = program
             .actors
             .get(actor_idx)
             .and_then(|a| a.scope_fields.iter().find(|(id, _)| *id == use_id))
-            .map(|(_, d)| d.clone())
         else {
             return;
         };
+        let mut mutated = false;
         let entry = self.actors[actor_idx]
             .scope_state
             .get_or_insert_default(scope_path.to_owned());
         for (name, val) in defaults {
-            if !entry.contains_key(&name) {
-                let initialized = if is_form_record(&val) {
+            if !entry.contains_key(name.as_str()) {
+                let initialized = if is_form_record(val) {
                     let owner = self.next_form_owner;
                     self.next_form_owner = self.next_form_owner.wrapping_add(1).max(1);
-                    init_form_value(val, owner)
+                    init_form_value(val.clone(), owner)
                 } else {
-                    val
+                    val.clone()
                 };
-                entry.insert(name, initialized);
+                entry.insert(name.clone(), initialized);
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.actors[actor_idx].revision =
+                self.actors[actor_idx].revision.wrapping_add(1).max(1);
+        }
+    }
+
+    pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &IndexedSet<String>) {
+        if let Some(actor_rt) = self.actors.get_mut(actor_idx) {
+            let before = actor_rt.scope_state.len();
+            actor_rt
+                .scope_state
+                .retain(|path, _| live_paths.contains(path.as_str()));
+            if actor_rt.scope_state.len() != before {
+                actor_rt.revision = actor_rt.revision.wrapping_add(1).max(1);
             }
         }
     }
 
-    pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &FlatSet<String>) {
-        if let Some(actor_rt) = self.actors.get_mut(actor_idx) {
-            actor_rt
-                .scope_state
-                .retain(|path, _| live_paths.contains(path.as_str()));
-        }
-    }
-
     pub fn eval_event_policy(
-        &self,
+        &mut self,
         actor_idx: usize,
         policy: &(Expr, Expr),
         locals: &[(String, Value)],
@@ -387,22 +476,16 @@ impl Vm {
     }
 
     pub fn eval_expr_fresh(
-        &self,
+        &mut self,
         actor_idx: usize,
         expr: &Expr,
         locals: &[(String, Value)],
         interaction: Option<&Value>,
         scope_tag: &str,
     ) -> Result<Value, String> {
-        let derived_len = self
-            .program
-            .actors
-            .get(actor_idx)
-            .map_or(0, |a| a.derived.len());
-        let mut derived_cache = vec![None; derived_len];
-        let mut derived_visiting = vec![false; derived_len];
+        let (mut derived_cache, mut derived_visiting) = self.take_derived_cache(actor_idx);
         let mut budget = EvalBudget::default();
-        self.eval_expr(
+        let res = self.eval_expr(
             actor_idx,
             expr,
             locals,
@@ -412,7 +495,14 @@ impl Vm {
             &mut derived_visiting,
             &mut budget,
             0,
-        )
+        );
+        self.restore_derived_cache(actor_idx, derived_cache, derived_visiting);
+        if let Some(actor) = self.actors.get_mut(actor_idx) {
+            actor.derived_evals_total = actor
+                .derived_evals_total
+                .saturating_add(budget.derived_evals);
+        }
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -497,7 +587,7 @@ impl Vm {
                         .iter()
                         .filter_map(|k| res_rt.members.get(k).map(|cell| cell.entry_value(k)))
                         .collect();
-                    Ok(Value::List(entries))
+                    Ok(Value::list(entries))
                 } else {
                     Ok(res_rt.root.member_value(member))
                 }
@@ -538,6 +628,7 @@ impl Vm {
                 if let Some(flag) = derived_visiting.get_mut(idx) {
                     *flag = true;
                 }
+                budget.derived_evals = budget.derived_evals.saturating_add(1);
                 let val = self.eval_expr(
                     actor_idx,
                     &actor_def.derived[idx].1,
@@ -727,7 +818,7 @@ impl Vm {
                     )?;
                     out.push((k.clone(), v));
                 }
-                Ok(Value::Record(out))
+                Ok(Value::record(out))
             }
             Expr::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -745,7 +836,7 @@ impl Vm {
                     )?;
                     out.push(v);
                 }
-                Ok(Value::List(out))
+                Ok(Value::list(out))
             }
             Expr::Field { base, name } => {
                 let b = self.eval_expr(
@@ -933,7 +1024,7 @@ impl Vm {
                             child_locals.pop();
                             out.push(v);
                         }
-                        Ok(Value::List(out))
+                        Ok(Value::list(out))
                     }
                     "filter" => {
                         let mut out = Vec::new();
@@ -955,7 +1046,7 @@ impl Vm {
                                 out.push(item.clone());
                             }
                         }
-                        Ok(Value::List(out))
+                        Ok(Value::list(out))
                     }
                     "find" => {
                         for item in list {
@@ -1044,10 +1135,10 @@ impl Vm {
                             let ord = if desc { ord.reverse() } else { ord };
                             ord.then_with(|| a.1.cmp(&b.1))
                         });
-                        Ok(Value::List(keyed.into_iter().map(|(_, _, v)| v).collect()))
+                        Ok(Value::list(keyed.into_iter().map(|(_, _, v)| v).collect()))
                     }
                     "distinct_by" => {
-                        let mut seen = FlatSet::new();
+                        let mut seen = IndexedSet::new();
                         let mut out = Vec::new();
                         for item in list {
                             child_locals.push((binding.clone(), item.clone()));
@@ -1068,7 +1159,7 @@ impl Vm {
                                 out.push(item.clone());
                             }
                         }
-                        Ok(Value::List(out))
+                        Ok(Value::list(out))
                     }
                     "take_while" | "drop_while" => {
                         let mut split_idx = 0usize;
@@ -1096,7 +1187,7 @@ impl Vm {
                         } else {
                             &list[split_idx..]
                         };
-                        Ok(Value::List(slice.to_vec()))
+                        Ok(Value::list(slice.to_vec()))
                     }
                     other => Err(format!("unknown transform {other}")),
                 }
@@ -1173,7 +1264,7 @@ impl Vm {
                     child_locals.pop();
                     out.push(v);
                 }
-                Ok(Value::List(out))
+                Ok(Value::list(out))
             }
             Expr::Fold {
                 items,
@@ -1413,7 +1504,7 @@ impl Vm {
                         .map(|p| Value::Text(p.to_owned()))
                         .collect()
                 };
-                Ok(Value::List(parts))
+                Ok(Value::list(parts))
             }
             "join" => {
                 let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
@@ -1441,7 +1532,7 @@ impl Vm {
                     .unwrap_or(&[])
                     .to_vec();
                 items.reverse();
-                Ok(Value::List(items))
+                Ok(Value::list(items))
             }
             "flatten" => {
                 let outer = vals.first().and_then(Value::as_list).unwrap_or(&[]);
@@ -1454,7 +1545,7 @@ impl Vm {
                         out.extend(inner.iter().cloned());
                     }
                 }
-                Ok(Value::List(out))
+                Ok(Value::list(out))
             }
             "append" => {
                 let mut items = vals
@@ -1468,17 +1559,17 @@ impl Vm {
                 if let Some(elem) = vals.get(1) {
                     items.push(elem.clone());
                 }
-                Ok(Value::List(items))
+                Ok(Value::list(items))
             }
             "take" => {
                 let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
                 let n = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                Ok(Value::List(items.iter().take(n).cloned().collect()))
+                Ok(Value::list(items.iter().take(n).cloned().collect()))
             }
             "drop" => {
                 let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
                 let n = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
-                Ok(Value::List(items.iter().skip(n).cloned().collect()))
+                Ok(Value::list(items.iter().skip(n).cloned().collect()))
             }
             "item_at" => {
                 let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
@@ -1493,23 +1584,23 @@ impl Vm {
                 let size = vals.get(1).and_then(Value::as_num).unwrap_or(1.0).max(1.0) as usize;
                 let chunks = items
                     .chunks(size)
-                    .map(|c| Value::List(c.to_vec()))
+                    .map(|c| Value::list(c.to_vec()))
                     .collect();
-                Ok(Value::List(chunks))
+                Ok(Value::list(chunks))
             }
             "changes" => {
                 let before = vals.first().ok_or("changes missing before")?;
                 let edited = vals.get(1).ok_or("changes missing edited")?;
                 let mut diff = Vec::new();
                 if let Value::Record(edited_fields) = edited {
-                    for (k, v) in edited_fields {
+                    for (k, v) in edited_fields.iter() {
                         let prev = before.get_field(k);
                         if prev.is_none_or(|p| !p.structural_eq(v)) {
                             diff.push((k.clone(), v.clone()));
                         }
                     }
                 }
-                Ok(Value::Record(diff))
+                Ok(Value::record(diff))
             }
             "patch_empty" => {
                 let empty = match vals.first() {
@@ -1541,7 +1632,7 @@ impl Vm {
                 let field = vals.get(1).cloned().unwrap_or(Value::Null);
                 let code = vals.get(2).cloned().unwrap_or(Value::Text(String::new()));
                 let message = vals.get(3).cloned().unwrap_or(Value::Text(String::new()));
-                Ok(Value::Record(vec![
+                Ok(Value::record(vec![
                     ("field".to_owned(), field),
                     ("code".to_owned(), code),
                     ("message".to_owned(), message),
@@ -1550,7 +1641,7 @@ impl Vm {
             "form_issue" => {
                 let code = vals.get(1).cloned().unwrap_or(Value::Text(String::new()));
                 let message = vals.get(2).cloned().unwrap_or(Value::Text(String::new()));
-                Ok(Value::Record(vec![
+                Ok(Value::record(vec![
                     ("field".to_owned(), Value::Null),
                     ("code".to_owned(), code),
                     ("message".to_owned(), message),
@@ -1565,11 +1656,11 @@ impl Vm {
                 {
                     combined.extend(server.iter().cloned());
                 }
-                Ok(Value::List(combined))
+                Ok(Value::list(combined))
             }
             "form_capture" => {
                 let form = vals.first().cloned().unwrap_or(Value::Null);
-                Ok(Value::Record(vec![
+                Ok(Value::record(vec![
                     (
                         "draft".to_owned(),
                         form.get_field("draft").cloned().unwrap_or(Value::Null),
@@ -1596,14 +1687,14 @@ impl Vm {
                         "versions".to_owned(),
                         form.get_field("versions")
                             .cloned()
-                            .unwrap_or(Value::Record(Vec::new())),
+                            .unwrap_or_else(|| Value::record(Vec::new())),
                     ),
                 ]))
             }
             "form_touch" => {
                 let mut form = vals.first().cloned().unwrap_or(Value::Null);
                 if let Some(field) = vals.get(1).and_then(Value::as_str)
-                    && let Value::Record(fields) = &mut form
+                    && let Some(fields) = form.record_mut()
                     && let Some((_, touched)) = fields.iter_mut().find(|(k, _)| k == "touched")
                 {
                     touched.set_field(field, Value::Bool(true));
@@ -1613,9 +1704,9 @@ impl Vm {
             "form_submit" => {
                 let mut form = vals.first().cloned().unwrap_or(Value::Null);
                 form.set_field("submitted", Value::Bool(true));
-                if let Value::Record(fields) = &mut form
-                    && let Some((_, Value::Record(touched))) =
-                        fields.iter_mut().find(|(k, _)| k == "touched")
+                if let Some(fields) = form.record_mut()
+                    && let Some((_, touched_val)) = fields.iter_mut().find(|(k, _)| k == "touched")
+                    && let Some(touched) = touched_val.record_mut()
                 {
                     for (_, v) in touched.iter_mut() {
                         *v = Value::Bool(true);
@@ -1663,7 +1754,10 @@ impl Vm {
             "form_errors" => {
                 let mut form = vals.first().cloned().unwrap_or(Value::Null);
                 let ticket = vals.get(1).unwrap_or(&Value::Null);
-                let issues = vals.get(2).cloned().unwrap_or(Value::List(Vec::new()));
+                let issues = vals
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| Value::list(Vec::new()));
                 if ticket_matches_form(&form, ticket)
                     && ticket.get_field("generation").and_then(Value::as_num)
                         == form.get_field("generation").and_then(Value::as_num)
@@ -1683,8 +1777,8 @@ impl Vm {
                     .get_field("draft")
                     .cloned()
                     .unwrap_or_else(|| canonical.clone());
-                if let (Value::Record(draft_fields), Value::Record(canon_fields)) =
-                    (&mut draft, &canonical)
+                if let (Some(draft_fields), Value::Record(canon_fields)) =
+                    (draft.record_mut(), &canonical)
                 {
                     let form_versions = form.get_field("versions");
                     let ticket_versions = ticket.get_field("versions");
@@ -1712,7 +1806,7 @@ impl Vm {
                 form.set_field("baseline_generation", Value::Num(base_gen));
                 form.set_field("accepted", Value::Num(ticket_gen));
                 form.set_field("submitted", Value::Bool(false));
-                form.set_field("server_issues", Value::List(Vec::new()));
+                form.set_field("server_issues", Value::list(Vec::new()));
                 recompute_form_dirty(&mut form);
                 Ok(form)
             }
@@ -1731,16 +1825,37 @@ impl Vm {
                 Ok(v)
             }
             "document_outline" => {
-                let doc = vals.first().unwrap_or(&Value::Null);
-                Ok(self.docs.eval_outline(doc))
+                #[cfg(feature = "doc-engine")]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    Ok(self.docs.eval_outline(doc))
+                }
+                #[cfg(not(feature = "doc-engine"))]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    Ok(doc
+                        .get_field("outline")
+                        .cloned()
+                        .unwrap_or_else(|| Value::list(Vec::new())))
+                }
             }
             "document_range_valid" => {
-                let doc = vals.first().unwrap_or(&Value::Null);
-                let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
-                let range = vals.get(2).unwrap_or(&Value::Null);
-                Ok(Value::Bool(
-                    self.docs.eval_range_valid(doc, revision, range),
-                ))
+                #[cfg(feature = "doc-engine")]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
+                    let range = vals.get(2).unwrap_or(&Value::Null);
+                    Ok(Value::Bool(
+                        self.docs.eval_range_valid(doc, revision, range),
+                    ))
+                }
+                #[cfg(not(feature = "doc-engine"))]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
+                    let range = vals.get(2).unwrap_or(&Value::Null);
+                    Ok(Value::Bool(handle_range_valid(doc, revision, range)))
+                }
             }
             "selection_anchor" => {
                 let target = vals
@@ -1748,7 +1863,7 @@ impl Vm {
                     .and_then(Value::as_str)
                     .map(|id| self.resolve_ref(actor_idx, id))
                     .unwrap_or_default();
-                Ok(Value::Record(vec![
+                Ok(Value::record(vec![
                     (
                         "kind".to_owned(),
                         Value::Text("selection_anchor".to_owned()),
@@ -1763,7 +1878,7 @@ impl Vm {
                     .map(|id| self.resolve_ref(actor_idx, id))
                     .unwrap_or_default();
                 let range = vals.get(1).cloned().unwrap_or(Value::Null);
-                Ok(Value::Record(vec![
+                Ok(Value::record(vec![
                     ("kind".to_owned(), Value::Text("range_anchor".to_owned())),
                     ("target".to_owned(), Value::Text(target)),
                     ("range".to_owned(), range),
@@ -1776,7 +1891,7 @@ impl Vm {
                     .map(|id| self.resolve_ref(actor_idx, id))
                     .unwrap_or_default();
                 let key = vals.get(1).cloned().unwrap_or(Value::Null);
-                Ok(Value::Record(vec![
+                Ok(Value::record(vec![
                     ("kind".to_owned(), Value::Text("key_anchor".to_owned())),
                     ("target".to_owned(), Value::Text(target)),
                     ("key".to_owned(), key),
@@ -1805,18 +1920,17 @@ impl Vm {
     }
 
     pub fn flush_actor_resources(&mut self, actor_idx: usize) {
+        let program = Arc::clone(&self.program);
+        let a = &program.actors[actor_idx];
+        let order: Vec<&str> = if a.resource_order.is_empty() {
+            a.resources.iter().map(|r| r.name.as_str()).collect()
+        } else {
+            a.resource_order.iter().map(String::as_str).collect()
+        };
         for _ in 0..MAX_RESOURCE_FLUSH_PASSES {
-            let order: Vec<String> = {
-                let a = &self.program.actors[actor_idx];
-                if a.resource_order.is_empty() {
-                    a.resources.iter().map(|r| r.name.clone()).collect()
-                } else {
-                    a.resource_order.clone()
-                }
-            };
             let mut changed_any = false;
-            for res_name in order {
-                if self.reconcile_resource(actor_idx, &res_name) {
+            for &res_name in &order {
+                if self.reconcile_resource(actor_idx, res_name) {
                     changed_any = true;
                 }
             }
@@ -1827,11 +1941,11 @@ impl Vm {
     }
 
     fn reconcile_resource(&mut self, actor_idx: usize, res_name: &str) -> bool {
-        let Some(res_def) = self.program.actors[actor_idx]
+        let program = Arc::clone(&self.program);
+        let Some(res_def) = program.actors[actor_idx]
             .resources
             .iter()
             .find(|r| r.name == res_name)
-            .cloned()
         else {
             return false;
         };
@@ -1883,7 +1997,7 @@ impl Vm {
                 rt.root.failure_code = None;
                 rt.root.revision = rt.root.revision.wrapping_add(1);
             }
-            self.actors[actor_idx].dirty = true;
+            self.mark_actor_mutated(actor_idx);
             return true;
         }
 
@@ -1903,17 +2017,17 @@ impl Vm {
                 _ => return false,
             };
             let max_inst = family.max_instances as usize;
-            let limited: Vec<Value> = inputs.into_iter().take(max_inst).collect();
+            let limited = &inputs[..inputs.len().min(max_inst)];
 
             let mut new_order = Vec::with_capacity(limited.len());
-            let mut key_to_input: FlatMap<String, Value> = FlatMap::new();
+            let mut key_to_input: IndexedMap<String, Value> = IndexedMap::new();
             for inp in limited {
                 let k = inp
                     .get_field(&family.key)
                     .map_or_else(String::new, Value::to_display_string);
                 if !key_to_input.contains_key(k.as_str()) {
                     new_order.push(k.clone());
-                    key_to_input.insert(k, inp);
+                    key_to_input.insert(k, inp.clone());
                 }
             }
 
@@ -1971,7 +2085,7 @@ impl Vm {
                 if need_start {
                     self.start_cell_query(
                         actor_idx,
-                        &res_def,
+                        res_def,
                         Some(k.clone()),
                         inp,
                         identity,
@@ -2002,7 +2116,7 @@ impl Vm {
             if unchanged {
                 return false;
             }
-            self.start_cell_query(actor_idx, &res_def, None, arg_val, identity, full_key);
+            self.start_cell_query(actor_idx, res_def, None, arg_val, identity, full_key);
             true
         }
     }
@@ -2085,15 +2199,15 @@ impl Vm {
             operation: res_def.operation.clone(),
             body_json,
         });
-        self.actors[actor_idx].dirty = true;
+        self.mark_actor_mutated(actor_idx);
     }
 
     fn append_resource(&mut self, actor_idx: usize, res_name: &str, family_key: Option<String>) {
-        let Some(res_def) = self.program.actors[actor_idx]
+        let program = Arc::clone(&self.program);
+        let Some(res_def) = program.actors[actor_idx]
             .resources
             .iter()
             .find(|r| r.name == res_name)
-            .cloned()
         else {
             return;
         };
@@ -2167,10 +2281,10 @@ impl Vm {
             effect_id,
             actor_idx: actor_idx as u32,
             op_kind: res_def.op_kind,
-            operation: res_def.operation,
+            operation: res_def.operation.clone(),
             body_json,
         });
-        self.actors[actor_idx].dirty = true;
+        self.mark_actor_mutated(actor_idx);
     }
 
     fn retire_resource(&mut self, actor_idx: usize, res_name: &str) {
@@ -2192,6 +2306,7 @@ impl Vm {
         for id in to_cancel {
             self.cancel_effect_internal(id);
         }
+        self.actors[actor_idx].revision = self.actors[actor_idx].revision.wrapping_add(1).max(1);
     }
 
     fn cancel_effect_internal(&mut self, effect_id: u32) {
@@ -2235,7 +2350,7 @@ impl Vm {
             }
         }
         if changed {
-            self.actors[actor_idx].dirty = true;
+            self.mark_actor_mutated(actor_idx);
         }
     }
 
@@ -2253,12 +2368,11 @@ impl Vm {
         if emit_depth > MAX_EMIT_DEPTH {
             return;
         }
-        let Some(action_def) = self
-            .program
+        let program = Arc::clone(&self.program);
+        let Some(action_def) = program
             .actors
             .get(actor_idx)
             .and_then(|a| a.actions.iter().find(|act| act.name == action_name))
-            .cloned()
         else {
             return;
         };
@@ -2287,7 +2401,7 @@ impl Vm {
             }
         }
 
-        self.start_action_now(actor_idx, &action_def, args, emit_depth);
+        self.start_action_now(actor_idx, action_def, args, emit_depth);
     }
 
     fn start_action_now(
@@ -2302,7 +2416,7 @@ impl Vm {
             rt.active_count = rt.active_count.saturating_add(1);
             rt.error = None;
         }
-        self.actors[actor_idx].dirty = true;
+        self.mark_actor_action_changed(actor_idx);
 
         let mut locals = Vec::with_capacity(action_def.params.len());
         for (i, param) in action_def.params.iter().enumerate() {
@@ -2402,7 +2516,7 @@ impl Vm {
             } else {
                 None
             };
-        self.actors[actor_idx].dirty = true;
+        self.mark_actor_action_changed(actor_idx);
 
         // Deliver any emitted component outputs.
         for (target_action, target_args) in exec.emitted {
@@ -2496,7 +2610,7 @@ impl Vm {
                     self.eval_expr_fresh(actor_idx, &items, &exec.locals, None, "")
                 {
                     let cap = (limit as usize).min(MAX_LIST_ITEMS);
-                    let bounded: Vec<Value> = list.into_iter().take(cap).collect();
+                    let bounded: Vec<Value> = list.iter().take(cap).cloned().collect();
                     let saved = exec.locals.len();
                     exec.frames.push(ExecFrame::ForLoop {
                         binding,
@@ -2561,7 +2675,7 @@ impl Vm {
                     rt.force = true;
                     rt.root.key = None;
                 }
-                self.actors[actor_idx].dirty = true;
+                self.mark_actor_mutated(actor_idx);
                 false
             }
             Stmt::Cancel { name } => {
@@ -2570,7 +2684,7 @@ impl Vm {
                     rt.root.status = "cancelled".to_owned();
                     rt.root.pending = false;
                 }
-                self.actors[actor_idx].dirty = true;
+                self.mark_actor_mutated(actor_idx);
                 false
             }
             Stmt::CancelAction { name } => {
@@ -2596,7 +2710,7 @@ impl Vm {
                                 }
                             }
                         }
-                        self.actors[actor_idx].dirty = true;
+                        self.mark_actor_mutated(actor_idx);
                     }
                     "append" => {
                         self.append_resource(actor_idx, &name, key_val);
@@ -2689,10 +2803,10 @@ impl Vm {
                         }
                     }
                     if actor_invalidated {
-                        self.actors[target_actor].dirty = true;
+                        self.mark_actor_mutated(target_actor);
                     }
                 }
-                self.actors[actor_idx].dirty = true;
+                self.mark_actor_mutated(actor_idx);
                 false
             }
             Stmt::Invoke {
@@ -2789,7 +2903,7 @@ impl Vm {
             return;
         }
         self.state_commits_total = self.state_commits_total.saturating_add(1);
-        self.actors[actor_idx].dirty = true;
+        self.mark_actor_mutated(actor_idx);
     }
 
     fn write_data_store(&mut self, store: &str, field: &str, val: Value) {
@@ -2797,6 +2911,7 @@ impl Vm {
             .get_or_insert_default(store.to_owned())
             .insert(field.to_owned(), val);
         self.state_commits_total = self.state_commits_total.saturating_add(1);
+        self.bump_global_revision();
         for (idx, actor) in self.actors.iter_mut().enumerate() {
             let reads = &self.program.actors[idx].reads;
             if reads.is_empty() || reads.iter().any(|r| r == store) {
@@ -2825,7 +2940,7 @@ impl Vm {
                 rt.active_count = rt.active_count.saturating_sub(1);
             }
         }
-        self.actors[actor_idx].dirty = true;
+        self.mark_actor_action_changed(actor_idx);
     }
 
     pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
@@ -3010,7 +3125,7 @@ impl Vm {
             if family_key.is_some() {
                 self.recompute_family_summary(actor_idx, &resource_name, true);
             }
-            self.actors[actor_idx].dirty = true;
+            self.mark_actor_mutated(actor_idx);
             self.flush_all_resources();
         }
     }
@@ -3066,7 +3181,7 @@ impl Vm {
                     if family_key.is_some() {
                         self.recompute_family_summary(actor_idx, &resource_name, true);
                     }
-                    self.actors[actor_idx].dirty = true;
+                    self.mark_actor_mutated(actor_idx);
                 }
             }
             PendingEffect::ActionAwait {
@@ -3084,7 +3199,7 @@ impl Vm {
                     {
                         Value::variant(
                             "Unknown",
-                            Value::Record(vec![(
+                            Value::record(vec![(
                                 "id".to_owned(),
                                 Value::Text(format!("effect-{effect_id}")),
                             )]),
@@ -3108,7 +3223,7 @@ impl Vm {
                             message.to_owned()
                         });
                     }
-                    self.actors[actor_idx].dirty = true;
+                    self.mark_actor_action_changed(actor_idx);
                 }
             }
             PendingEffect::Activation {
@@ -3126,7 +3241,7 @@ impl Vm {
                 {
                     Value::variant(
                         "Unknown",
-                        Value::Record(vec![(
+                        Value::record(vec![(
                             "id".to_owned(),
                             Value::Text(format!("effect-{effect_id}")),
                         )]),
@@ -3165,11 +3280,11 @@ impl Vm {
         is_stream: bool,
         page: Value,
     ) {
-        let Some(res_def) = self.program.actors[actor_idx]
+        let program = Arc::clone(&self.program);
+        let Some(res_def) = program.actors[actor_idx]
             .resources
             .iter()
             .find(|r| r.name == res_name)
-            .cloned()
         else {
             return;
         };
@@ -3238,7 +3353,7 @@ impl Vm {
         if family_key.is_some() {
             self.recompute_family_summary(actor_idx, res_name, true);
         }
-        self.actors[actor_idx].dirty = true;
+        self.mark_actor_mutated(actor_idx);
 
         if let Some(ready_action) = &res_def.ready {
             self.dispatch_action(actor_idx, ready_action, vec![final_data]);
@@ -3246,13 +3361,8 @@ impl Vm {
     }
 
     fn trigger_op_invalidations(&mut self, operation: &str, response: &Value) {
-        let Some(op_spec) = self
-            .program
-            .operations
-            .iter()
-            .find(|op| op.name == operation)
-            .cloned()
-        else {
+        let program = Arc::clone(&self.program);
+        let Some(op_spec) = program.operations.iter().find(|op| op.name == operation) else {
             return;
         };
         let resp_tag = response.get_field("tag").and_then(Value::as_str);
@@ -3272,18 +3382,18 @@ impl Vm {
             return;
         }
         for actor_idx in 0..self.actors.len() {
-            let names: Vec<String> = self.program.actors[actor_idx]
-                .resources
-                .iter()
-                .filter(|r| invalidated_ops.contains(r.operation.as_str()))
-                .map(|r| r.name.clone())
-                .collect();
-            for name in names {
-                if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
-                    rt.invalidation = rt.invalidation.wrapping_add(1);
-                    rt.force = true;
+            let mut mutated = false;
+            for r in &program.actors[actor_idx].resources {
+                if invalidated_ops.contains(r.operation.as_str()) {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&r.name) {
+                        rt.invalidation = rt.invalidation.wrapping_add(1);
+                        rt.force = true;
+                    }
+                    mutated = true;
                 }
-                self.actors[actor_idx].dirty = true;
+            }
+            if mutated {
+                self.mark_actor_mutated(actor_idx);
             }
         }
     }
@@ -3295,12 +3405,11 @@ impl Vm {
         source_val: Value,
         target_val: Value,
     ) -> bool {
-        let Some(inter) = self
-            .program
+        let program = Arc::clone(&self.program);
+        let Some(inter) = program
             .actors
             .get(actor_idx)
             .and_then(|a| a.interactions.iter().find(|i| i.name == interaction_name))
-            .cloned()
         else {
             return false;
         };
@@ -3322,6 +3431,7 @@ impl Vm {
     }
 
     pub fn dispose_all(&mut self) {
+        #[cfg(feature = "doc-engine")]
         self.docs.clear();
         let ids: Vec<u32> = self.pending_effects.keys().copied().collect();
         self.pending_effects.clear();
@@ -3342,7 +3452,7 @@ pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) 
             value,
             checked,
             number,
-        } => Value::Record(vec![
+        } => Value::record(vec![
             ("value".to_owned(), Value::Text(value.clone())),
             ("checked".to_owned(), Value::Bool(*checked)),
             ("number".to_owned(), number.map_or(Value::Null, Value::Num)),
@@ -3356,7 +3466,7 @@ pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) 
             value,
             time_stamp,
         } => {
-            let key_rec = Value::Record(vec![
+            let key_rec = Value::record(vec![
                 ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
                 ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
                 ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
@@ -3368,7 +3478,7 @@ pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) 
                 ("time_stamp".to_owned(), Value::Num(*time_stamp)),
             ]);
             if is_textkeydown {
-                Value::Record(vec![
+                Value::record(vec![
                     ("key".to_owned(), key_rec),
                     ("value".to_owned(), Value::Text(value.clone())),
                 ])
@@ -3383,7 +3493,7 @@ pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) 
             button,
             buttons,
             pointer_id,
-        } => Value::Record(vec![
+        } => Value::record(vec![
             ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
             ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
             ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
@@ -3395,17 +3505,17 @@ pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) 
             ("pointer_id".to_owned(), Value::Num(*pointer_id as f64)),
         ]),
         EventPayload::Toggle { open } => {
-            Value::Record(vec![("open".to_owned(), Value::Bool(*open))])
+            Value::record(vec![("open".to_owned(), Value::Bool(*open))])
         }
         EventPayload::Cancel { reason } => {
-            Value::Record(vec![("reason".to_owned(), Value::Text(reason.clone()))])
+            Value::record(vec![("reason".to_owned(), Value::Text(reason.clone()))])
         }
         EventPayload::Json { json } => parse_json(json).unwrap_or(Value::Null),
     }
 }
 
 fn mods_record(mods: u8) -> Value {
-    Value::Record(vec![
+    Value::record(vec![
         ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
         ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
         ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
@@ -3426,7 +3536,7 @@ fn set_nested_field(target: &mut Value, path: &[String], val: Value) {
         target.set_field(&path[0], val);
         return;
     }
-    if let Value::Record(fields) = target
+    if let Some(fields) = target.record_mut()
         && let Some((_, next)) = fields.iter_mut().find(|(k, _)| k == &path[0])
     {
         set_nested_field(next, &path[1..], val);
@@ -3528,7 +3638,7 @@ fn host_problem(code: Option<&str>) -> Value {
     } else {
         "safe"
     };
-    Value::Record(vec![
+    Value::record(vec![
         ("code".to_owned(), Value::Text(normalized.to_owned())),
         ("retry".to_owned(), Value::Text(retry.to_owned())),
     ])
@@ -3567,7 +3677,7 @@ fn merge_cursor_page(
 
     let max_items = (cursor.max_items as usize).min(MAX_LIST_ITEMS);
     let mut merged: Vec<Value> = Vec::with_capacity(existing.len() + incoming.len());
-    let mut key_to_pos: FlatMap<String, usize> = FlatMap::new();
+    let mut key_to_pos: BTreeMap<String, usize> = BTreeMap::new();
 
     for row in existing {
         if merged.len() >= max_items {
@@ -3592,11 +3702,12 @@ fn merge_cursor_page(
     }
 
     let mut out_page = page.clone();
-    out_page.set_field(&cursor.items, Value::List(merged.clone()));
+    let merged_len = merged.len();
+    out_page.set_field(&cursor.items, Value::list(merged));
 
     let pages = if append { cell.pages + 1 } else { 1 };
     let complete = !more || next.is_none();
-    let capped = more && (pages >= cursor.max_pages || merged.len() >= max_items);
+    let capped = more && (pages >= cursor.max_pages || merged_len >= max_items);
     (out_page, pages, next, complete, capped)
 }
 
@@ -3649,7 +3760,7 @@ fn init_form_value(mut form: Value, owner: u32) -> Value {
         form.set_field("accepted", Value::Num(-1.0));
     }
     if form.get_field("server_issues").is_none() {
-        form.set_field("server_issues", Value::List(Vec::new()));
+        form.set_field("server_issues", Value::list(Vec::new()));
     }
     form
 }
@@ -3658,25 +3769,25 @@ fn make_form_initial(draft: Value, owner: u32, epoch: f64) -> Value {
     let mut flags = Vec::new();
     let mut versions = Vec::new();
     if let Value::Record(fields) = &draft {
-        for (k, _) in fields {
+        for (k, _) in fields.iter() {
             flags.push((k.clone(), Value::Bool(false)));
             versions.push((k.clone(), Value::Num(0.0)));
         }
     }
-    Value::Record(vec![
+    Value::record(vec![
         ("draft".to_owned(), draft.clone()),
         ("baseline".to_owned(), draft),
         ("dirty".to_owned(), Value::Bool(false)),
-        ("dirty_fields".to_owned(), Value::Record(flags.clone())),
-        ("touched".to_owned(), Value::Record(flags)),
+        ("dirty_fields".to_owned(), Value::record(flags.clone())),
+        ("touched".to_owned(), Value::record(flags)),
         ("submitted".to_owned(), Value::Bool(false)),
         ("generation".to_owned(), Value::Num(0.0)),
         ("baseline_generation".to_owned(), Value::Num(0.0)),
         ("owner".to_owned(), Value::Num(f64::from(owner))),
         ("epoch".to_owned(), Value::Num(epoch)),
-        ("versions".to_owned(), Value::Record(versions)),
+        ("versions".to_owned(), Value::record(versions)),
         ("accepted".to_owned(), Value::Num(-1.0)),
-        ("server_issues".to_owned(), Value::List(Vec::new())),
+        ("server_issues".to_owned(), Value::list(Vec::new())),
     ])
 }
 
@@ -3701,7 +3812,7 @@ fn recompute_form_dirty(form: &mut Value) {
     let mut any_dirty = false;
     if let Some(Value::Record(draft_fields)) = form.get_field("draft") {
         let baseline = form.get_field("baseline");
-        for (k, dv) in draft_fields {
+        for (k, dv) in draft_fields.iter() {
             let bv = baseline.and_then(|b| b.get_field(k));
             let is_dirty = bv.is_none_or(|b| dv.to_canonical_json() != b.to_canonical_json());
             if is_dirty {
@@ -3710,7 +3821,7 @@ fn recompute_form_dirty(form: &mut Value) {
             dirty_fields.push((k.clone(), Value::Bool(is_dirty)));
         }
     }
-    form.set_field("dirty_fields", Value::Record(dirty_fields));
+    form.set_field("dirty_fields", Value::record(dirty_fields));
     form.set_field("dirty", Value::Bool(any_dirty));
 }
 
@@ -3726,15 +3837,123 @@ fn assign_nested_with_form(target: &mut Value, path: &[String], val: Value) {
             .unwrap_or(0.0)
             + 1.0;
         target.set_field("generation", Value::Num(next_gen));
-        if let Value::Record(fields) = target
+        if let Some(fields) = target.record_mut()
             && let Some((_, versions)) = fields.iter_mut().find(|(k, _)| k == "versions")
         {
             versions.set_field(field, Value::Num(next_gen));
         }
-        target.set_field("server_issues", Value::List(Vec::new()));
+        target.set_field("server_issues", Value::list(Vec::new()));
         recompute_form_dirty(target);
     } else {
         set_nested_field(target, path, val);
+    }
+}
+
+#[cfg(not(feature = "doc-engine"))]
+fn handle_range_valid(doc: &Value, revision: &str, range: &Value) -> bool {
+    if revision.is_empty() || range.get_field("revision").and_then(Value::as_str) != Some(revision)
+    {
+        return false;
+    }
+    let (Some(start), Some(end)) = (range.get_field("start"), range.get_field("end")) else {
+        return false;
+    };
+    let (Some(start_node), Some(end_node)) = (
+        start.get_field("node").and_then(Value::as_str),
+        end.get_field("node").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let (Some(start_off), Some(end_off)) = (
+        start.get_field("offset").and_then(Value::as_num),
+        end.get_field("offset").and_then(Value::as_num),
+    ) else {
+        return false;
+    };
+    if start_node.is_empty()
+        || end_node.is_empty()
+        || !start_off.is_finite()
+        || !end_off.is_finite()
+        || start_off < 0.0
+        || end_off < 0.0
+        || start_off.fract() != 0.0
+        || end_off.fract() != 0.0
+    {
+        return false;
+    }
+    if let Some(nodes) = doc.get_field("nodes") {
+        let (Some(sn), Some(en)) = (nodes.get_field(start_node), nodes.get_field(end_node)) else {
+            return false;
+        };
+        let (Some(s_base), Some(s_len), Some(e_base), Some(e_len)) = (
+            sn.get_field("start").and_then(Value::as_num),
+            sn.get_field("length").and_then(Value::as_num),
+            en.get_field("start").and_then(Value::as_num),
+            en.get_field("length").and_then(Value::as_num),
+        ) else {
+            return false;
+        };
+        if start_off > s_len || end_off > e_len {
+            return false;
+        }
+        return s_base + start_off < e_base + end_off;
+    }
+    if start_node == end_node {
+        start_off < end_off
+    } else {
+        true
+    }
+}
+
+fn expr_reads_actions(expr: &Expr) -> bool {
+    match expr {
+        Expr::SrcAction { .. } => true,
+        Expr::Literal(_)
+        | Expr::SrcState { .. }
+        | Expr::SrcLocal { .. }
+        | Expr::SrcResource { .. }
+        | Expr::SrcData { .. }
+        | Expr::SrcInteraction { .. }
+        | Expr::Derived { .. } => false,
+        Expr::Unary { val, .. } | Expr::Length(val) | Expr::Field { base: val, .. } => {
+            expr_reads_actions(val)
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Transform {
+            items: lhs,
+            body: rhs,
+            ..
+        } => expr_reads_actions(lhs) || expr_reads_actions(rhs),
+        Expr::If { cond, yes, no } => {
+            expr_reads_actions(cond) || expr_reads_actions(yes) || expr_reads_actions(no)
+        }
+        Expr::Record(fields) => fields.iter().any(|(_, v)| expr_reads_actions(v)),
+        Expr::List(items) | Expr::Call { args: items, .. } | Expr::UserCall { args: items, .. } => {
+            items.iter().any(expr_reads_actions)
+        }
+        Expr::Let { bindings, body } => {
+            bindings.iter().any(|(_, v)| expr_reads_actions(v)) || expr_reads_actions(body)
+        }
+        Expr::Match { value, arms, .. } => {
+            expr_reads_actions(value) || arms.iter().any(|a| expr_reads_actions(&a.body))
+        }
+        Expr::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_reads_actions(items)
+                || other.as_deref().is_some_and(expr_reads_actions)
+                || expr_reads_actions(body)
+        }
+        Expr::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => expr_reads_actions(items) || expr_reads_actions(initial) || expr_reads_actions(body),
+        Expr::Reference { owner, key, .. } => {
+            owner.as_deref().is_some_and(expr_reads_actions)
+                || key.as_deref().is_some_and(expr_reads_actions)
+        }
     }
 }
 

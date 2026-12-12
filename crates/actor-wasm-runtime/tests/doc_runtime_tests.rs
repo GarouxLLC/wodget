@@ -1,3 +1,5 @@
+#![cfg(feature = "doc-engine")]
+
 use actor_wasm_runtime::{
     doc_engine::{
         DocFormat, LinkPolicy, RouteRuleSpec, export_markdown, parse_markdown, sha256_hex,
@@ -175,7 +177,7 @@ fn doc_call_parse_export_and_handle_roundtrip() {
 
     let parse_resp = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_parse".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             (
@@ -203,7 +205,7 @@ fn doc_call_parse_export_and_handle_roundtrip() {
     // Export using the opaque handle -> returns doc_text handle + raw_text.
     let export_resp = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_export".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("document".into(), doc_handle),
@@ -228,7 +230,7 @@ fn doc_call_parse_export_and_handle_roundtrip() {
     // Reparse from the doc_text handle directly -> identical digest!
     let reparse_resp = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_parse".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("source".into(), text_handle),
@@ -258,13 +260,13 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     };
     let (mut rt, _) = load_and_mount(&prog);
 
-    let link_policy = Value::Record(vec![(
+    let link_policy = Value::record(vec![(
         "external_hosts".into(),
-        Value::List(vec![Value::Text("example.test".into())]),
+        Value::list(vec![Value::Text("example.test".into())]),
     )]);
     let parsed = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_parse".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             (
@@ -287,7 +289,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     // 1. Initial editor_sync mounts session and returns wire + reset(initial) + selection.
     let sync1 = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_sync".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
@@ -295,7 +297,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
             ("link_policy".into(), link_policy.clone()),
             (
                 "input".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("session_id".into(), Value::Text("draft-1".into())),
                     ("revision".into(), Value::Text("0".into())),
                     ("ack_sequence".into(), Value::Null),
@@ -348,29 +350,29 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     // 2. Type text via editor_input -> emits text_patch fast path + changed snapshot handle!
     let typed = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
             (
                 "command".into(),
                 Value::variant(
                     "insert_text",
-                    Value::Record(vec![("text".into(), Value::Text("!".into()))]),
+                    Value::record(vec![("text".into(), Value::Text("!".into()))]),
                 ),
             ),
             (
                 "selection".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     (
                         "anchor".into(),
-                        Value::Record(vec![
+                        Value::record(vec![
                             ("id".into(), Value::Text(hello_id.clone())),
                             ("offset".into(), Value::Num(11.0)),
                         ]),
                     ),
                     (
                         "focus".into(),
-                        Value::Record(vec![
+                        Value::record(vec![
                             ("id".into(), Value::Text(hello_id.clone())),
                             ("offset".into(), Value::Num(11.0)),
                         ]),
@@ -408,14 +410,14 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     // 3. Echo acknowledgement via editor_sync -> action == "noop" (does not replace DOM!).
     let ack_sync = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_sync".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
             ("node_id".into(), Value::Num(1050.0)),
             (
                 "input".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("session_id".into(), Value::Text("draft-1".into())),
                     ("revision".into(), Value::Text("1".into())),
                     ("ack_sequence".into(), Value::Text("1".into())),
@@ -435,22 +437,22 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     // 4. Select "world" and run editor_command toggle_strong + test request_id dedup!
     let _ = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_selection".into())),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
             (
                 "selection".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     (
                         "anchor".into(),
-                        Value::Record(vec![
+                        Value::record(vec![
                             ("id".into(), Value::Text(hello_id.clone())),
                             ("offset".into(), Value::Num(6.0)),
                         ]),
                     ),
                     (
                         "focus".into(),
-                        Value::Record(vec![
+                        Value::record(vec![
                             ("id".into(), Value::Text(hello_id)),
                             ("offset".into(), Value::Num(11.0)),
                         ]),
@@ -462,12 +464,12 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
 
     let st = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_state".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             (
                 "arg".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("target".into(), Value::Text("wref-0--0".into())),
                     ("session_id".into(), Value::Text("draft-1".into())),
                 ]),
@@ -491,13 +493,13 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         .to_owned();
     assert_eq!(seq_str, "1");
 
-    let bold_cmd_req = Value::Record(vec![
+    let bold_cmd_req = Value::record(vec![
         ("op".into(), Value::Text("editor_command".into())),
         ("actor_idx".into(), Value::Num(0.0)),
         ("link_policy".into(), link_policy),
         (
             "arg".into(),
-            Value::Record(vec![
+            Value::record(vec![
                 ("target".into(), Value::Text("wref-0--0".into())),
                 ("session_id".into(), Value::Text("draft-1".into())),
                 ("incarnation".into(), Value::Text(incarnation.clone())),
@@ -534,14 +536,14 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     // 5. Toggle task checkbox via editor_input -> exports `- [x] Ship feature`!
     let toggled = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
             (
                 "command".into(),
                 Value::variant(
                     "toggle_task",
-                    Value::Record(vec![("id".into(), Value::Text(task_id))]),
+                    Value::record(vec![("id".into(), Value::Text(task_id))]),
                 ),
             ),
         ]),
@@ -569,7 +571,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
 
     let exported = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_export".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("document".into(), latest_doc),
@@ -587,12 +589,12 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     // 6. Undo task toggle via editor_command -> returns to `- [ ] Ship feature`!
     let undo_res = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_command".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             (
                 "arg".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("target".into(), Value::Text("wref-0--0".into())),
                     ("session_id".into(), Value::Text("draft-1".into())),
                     ("incarnation".into(), Value::Text(incarnation)),
@@ -626,7 +628,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         .clone();
     let exported2 = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_export".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("document".into(), undone_doc),
@@ -644,7 +646,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
 
     let disposed = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_dispose".into())),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
         ]),
@@ -828,18 +830,18 @@ fn reader_v2_outline_range_valid_decorations_and_events_on_real_wire_doc() {
         .expect("reader host listener");
 
     // reader_prepare validates decorations & scroll targets inside WASM!
-    let range = Value::Record(vec![
+    let range = Value::record(vec![
         ("revision".into(), Value::Text("1".into())),
         (
             "start".into(),
-            Value::Record(vec![
+            Value::record(vec![
                 ("node".into(), Value::Text(body_text_id.clone())),
                 ("offset".into(), Value::Num(0.0)),
             ]),
         ),
         (
             "end".into(),
-            Value::Record(vec![
+            Value::record(vec![
                 ("node".into(), Value::Text(body_text_id.clone())),
                 ("offset".into(), Value::Num(6.0)),
             ]),
@@ -847,14 +849,14 @@ fn reader_v2_outline_range_valid_decorations_and_events_on_real_wire_doc() {
     ]);
     let prep = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("reader_prepare".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("document".into(), wire_val.clone()),
             ("revision".into(), Value::Text("1".into())),
             (
                 "decorations".into(),
-                Value::List(vec![Value::Record(vec![
+                Value::list(vec![Value::record(vec![
                     ("key".into(), Value::Text("ann-1".into())),
                     ("class".into(), Value::Text("review-highlight".into())),
                     ("range".into(), range),
@@ -862,7 +864,7 @@ fn reader_v2_outline_range_valid_decorations_and_events_on_real_wire_doc() {
             ),
             (
                 "scroll".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("revision".into(), Value::Text("1".into())),
                     ("node".into(), Value::Text(heading1_id)),
                     ("request".into(), Value::Text("1".into())),
@@ -882,21 +884,21 @@ fn reader_v2_outline_range_valid_decorations_and_events_on_real_wire_doc() {
     // reader_range_text handles reversed anchor/focus cleanly!
     let rtxt = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("reader_range_text".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("document".into(), wire_val),
             ("revision".into(), Value::Text("1".into())),
             (
                 "start".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("node".into(), Value::Text(body_text_id.clone())),
                     ("offset".into(), Value::Num(6.0)),
                 ]),
             ),
             (
                 "end".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("node".into(), Value::Text(body_text_id)),
                     ("offset".into(), Value::Num(0.0)),
                 ]),
@@ -1135,7 +1137,7 @@ fn wir_v3_activation_effect_and_v2_backwards_compat() {
 #[test]
 fn ndjson_stream_incremental_items_and_clean_eof() {
     let mut actor = empty_actor("streamer");
-    actor.state.push(("items".into(), Value::List(vec![])));
+    actor.state.push(("items".into(), Value::list(vec![])));
     actor.resources.push(Resource {
         name: "feed".into(),
         operation: "events_stream".into(),
@@ -1291,13 +1293,13 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     };
     let (mut rt, _) = load_and_mount(&prog);
 
-    let link_policy = Value::Record(vec![(
+    let link_policy = Value::record(vec![(
         "external_hosts".into(),
-        Value::List(vec![Value::Text("example.test".into())]),
+        Value::list(vec![Value::Text("example.test".into())]),
     )]);
     let parsed = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_parse".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("source".into(), Value::Text("Intro".into())),
@@ -1316,7 +1318,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
 
     let sync = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_sync".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("ed-1".into())),
@@ -1324,7 +1326,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
             ("link_policy".into(), link_policy.clone()),
             (
                 "input".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("session_id".into(), Value::Text("s1".into())),
                     ("revision".into(), Value::Text("0".into())),
                     ("ack_sequence".into(), Value::Null),
@@ -1346,7 +1348,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     // Collapsed caret pending mark: toggle_strong then insert_text -> produces bold text!
     let _ = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
             ("editor_id".into(), Value::Text("ed-1".into())),
             (
@@ -1358,14 +1360,14 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     );
     let typed = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
             ("editor_id".into(), Value::Text("ed-1".into())),
             (
                 "command".into(),
                 Value::variant(
                     "insert_text",
-                    Value::Record(vec![("text".into(), Value::Text("Bold ".into()))]),
+                    Value::record(vec![("text".into(), Value::Text("Bold ".into()))]),
                 ),
             ),
             ("selection".into(), sel),
@@ -1379,14 +1381,14 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
             "c1",
             Value::variant(
                 "heading",
-                Value::Record(vec![("level".into(), Value::Text("2".into()))]),
+                Value::record(vec![("level".into(), Value::Text("2".into()))]),
             ),
         ),
         (
             "c2",
             Value::variant(
                 "insert_table",
-                Value::Record(vec![
+                Value::record(vec![
                     ("rows".into(), Value::Text("2".into())),
                     ("columns".into(), Value::Text("2".into())),
                 ]),
@@ -1404,7 +1406,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
             "c11",
             Value::variant(
                 "insert_image",
-                Value::Record(vec![
+                Value::record(vec![
                     ("resource_key".into(), Value::Text("img-1".into())),
                     ("alt".into(), Value::Text("Alt".into())),
                     ("caption".into(), Value::Null),
@@ -1415,7 +1417,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
             "c12",
             Value::variant(
                 "insert_reference",
-                Value::Record(vec![
+                Value::record(vec![
                     ("reference_key".into(), Value::Text("ref:1".into())),
                     ("label".into(), Value::Text("Ref 1".into())),
                 ]),
@@ -1424,13 +1426,13 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     ]) {
         let r = doc_call(
             &mut rt,
-            &Value::Record(vec![
+            &Value::record(vec![
                 ("op".into(), Value::Text("editor_command".into())),
                 ("actor_idx".into(), Value::Num(0.0)),
                 ("link_policy".into(), link_policy.clone()),
                 (
                     "arg".into(),
-                    Value::Record(vec![
+                    Value::record(vec![
                         ("target".into(), Value::Text("ed-1".into())),
                         ("session_id".into(), Value::Text("s1".into())),
                         ("incarnation".into(), Value::Text(inc.clone())),
@@ -1453,7 +1455,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     // External revision change while dirty triggers conflict event!
     let other_doc = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("document_parse".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("source".into(), Value::Text("External change".into())),
@@ -1469,14 +1471,14 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     .clone();
     let conflict_sync = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_sync".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("ed-1".into())),
             ("node_id".into(), Value::Num(1055.0)),
             (
                 "input".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("session_id".into(), Value::Text("s1".into())),
                     ("revision".into(), Value::Text("5".into())),
                     ("ack_sequence".into(), Value::Null),
@@ -1505,14 +1507,14 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     // Readonly mode rejects edits with rejected(readonly)!
     let ro = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
             ("editor_id".into(), Value::Text("ed-1".into())),
             (
                 "command".into(),
                 Value::variant(
                     "insert_text",
-                    Value::Record(vec![("text".into(), Value::Text("nope".into()))]),
+                    Value::record(vec![("text".into(), Value::Text("nope".into()))]),
                 ),
             ),
         ]),
@@ -1531,14 +1533,14 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     // Explicit reset increments reset_epoch and mints a fresh incarnation!
     let reset_sync = doc_call(
         &mut rt,
-        &Value::Record(vec![
+        &Value::record(vec![
             ("op".into(), Value::Text("editor_sync".into())),
             ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("ed-1".into())),
             ("node_id".into(), Value::Num(1055.0)),
             (
                 "input".into(),
-                Value::Record(vec![
+                Value::record(vec![
                     ("session_id".into(), Value::Text("s1".into())),
                     ("revision".into(), Value::Text("6".into())),
                     ("ack_sequence".into(), Value::Null),

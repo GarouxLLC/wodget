@@ -10,6 +10,10 @@ description = "Zero-dependency WebAssembly runtime for compiled Wodget actors (s
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["doc-engine"]
+doc-engine = []
+
 [dependencies]
 
 [profile.dev]
