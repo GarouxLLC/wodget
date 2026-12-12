@@ -1,0 +1,318 @@
+/* Host telemetry HUD stylesheet for the Two-WASM-Module Actor Showcase.
+   Strictly scoped to `lab-actor-*` classes and `--lab-actor-*` custom properties. */
+
+:root {
+  --lab-actor-bar-h: 46px;
+  --lab-actor-bg: #0b1120;
+  --lab-actor-surface: rgba(11, 17, 32, 0.95);
+  --lab-actor-border: rgba(148, 163, 184, 0.22);
+  --lab-actor-text: #f1f5f9;
+  --lab-actor-muted: #94a3b8;
+  --lab-actor-emerald: #10b981;
+  --lab-actor-emerald-bg: rgba(16, 185, 129, 0.16);
+  --lab-actor-rose: #f43f5e;
+  --lab-actor-rose-bg: rgba(244, 63, 94, 0.18);
+  --lab-actor-sky: #38bdf8;
+  --lab-actor-violet: #a78bfa;
+  --lab-actor-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --lab-actor-sans: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+
+body.lab-actor-body {
+  padding-top: var(--lab-actor-bar-h) !important;
+}
+
+.lab-actor-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--lab-actor-bar-h);
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 12px;
+  background: var(--lab-actor-bg);
+  color: var(--lab-actor-text);
+  border-bottom: 1px solid var(--lab-actor-border);
+  box-shadow: 0 2px 12px rgba(2, 6, 23, 0.35);
+  font-family: var(--lab-actor-sans);
+  font-size: 11.5px;
+  line-height: 1.2;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.lab-actor-bar * {
+  box-sizing: border-box;
+}
+
+.lab-actor-left,
+.lab-actor-metrics,
+.lab-actor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.lab-actor-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  color: var(--lab-actor-text);
+  white-space: nowrap;
+  padding-right: 4px;
+}
+
+.lab-actor-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--lab-actor-emerald);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
+  flex-shrink: 0;
+}
+
+.lab-actor-dot-error {
+  background: var(--lab-actor-rose);
+  box-shadow: 0 0 0 3px rgba(244, 63, 94, 0.28);
+}
+
+.lab-actor-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid var(--lab-actor-border);
+  border-radius: 7px;
+  padding: 2px;
+}
+
+.lab-actor-tab {
+  color: var(--lab-actor-muted) !important;
+  text-decoration: none !important;
+  padding: 4px 8px !important;
+  border-radius: 5px !important;
+  font-weight: 500;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.lab-actor-tab:hover {
+  color: var(--lab-actor-text) !important;
+  background: rgba(148, 163, 184, 0.14) !important;
+}
+
+.lab-actor-tab-active {
+  color: #ffffff !important;
+  background: #2563eb !important;
+  font-weight: 600;
+}
+
+.lab-actor-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--lab-actor-border);
+  background: rgba(30, 41, 59, 0.72);
+  white-space: nowrap;
+  font-size: 10.5px;
+}
+
+.lab-actor-pill-label {
+  color: var(--lab-actor-muted);
+}
+
+.lab-actor-pill-val {
+  font-family: var(--lab-actor-mono);
+  font-weight: 700;
+  color: var(--lab-actor-text);
+}
+
+.lab-actor-pill-zero .lab-actor-pill-val {
+  color: var(--lab-actor-emerald);
+}
+
+.lab-actor-pill-wasm .lab-actor-pill-val {
+  color: var(--lab-actor-violet);
+}
+
+.lab-actor-pill-patch .lab-actor-pill-val {
+  color: var(--lab-actor-sky);
+}
+
+.lab-actor-pill-blocked .lab-actor-pill-val {
+  color: var(--lab-actor-rose);
+}
+
+.lab-actor-btn {
+  appearance: none;
+  border: 1px solid var(--lab-actor-border) !important;
+  border-radius: 6px !important;
+  padding: 4px 7px !important;
+  background: rgba(30, 41, 59, 0.9) !important;
+  color: var(--lab-actor-text) !important;
+  font-family: var(--lab-actor-sans);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.25;
+}
+
+.lab-actor-btn:hover {
+  background: rgba(51, 65, 85, 0.95) !important;
+}
+
+.lab-actor-btn-attack {
+  border-color: rgba(244, 63, 94, 0.45) !important;
+  background: rgba(244, 63, 94, 0.14) !important;
+  color: #fda4af !important;
+}
+
+.lab-actor-btn-attack:hover {
+  background: rgba(244, 63, 94, 0.26) !important;
+  color: #ffffff !important;
+}
+
+.lab-actor-drawer {
+  position: fixed;
+  right: 12px;
+  bottom: 10px;
+  width: 390px;
+  max-width: calc(100vw - 24px);
+  z-index: 2147482999;
+  background: var(--lab-actor-surface);
+  color: var(--lab-actor-text);
+  border: 1px solid var(--lab-actor-border);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.48);
+  font-family: var(--lab-actor-sans);
+  font-size: 11px;
+  backdrop-filter: blur(8px);
+  overflow: hidden;
+}
+
+.lab-actor-drawer.lab-actor-collapsed {
+  display: none;
+}
+
+.lab-actor-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--lab-actor-border);
+  background: rgba(30, 41, 59, 0.72);
+}
+
+.lab-actor-drawer-title {
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.lab-actor-drawer-meta {
+  font-family: var(--lab-actor-mono);
+  font-size: 10px;
+  color: var(--lab-actor-muted);
+}
+
+.lab-actor-planes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--lab-actor-border);
+  font-family: var(--lab-actor-mono);
+  font-size: 10px;
+}
+
+.lab-actor-plane {
+  background: rgba(30, 41, 59, 0.55);
+  border: 1px solid var(--lab-actor-border);
+  border-radius: 6px;
+  padding: 5px 7px;
+}
+
+.lab-actor-plane-k {
+  color: var(--lab-actor-muted);
+  font-size: 9.5px;
+}
+
+.lab-actor-plane-v {
+  color: var(--lab-actor-text);
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.lab-actor-log {
+  list-style: none;
+  margin: 0;
+  padding: 5px 8px;
+  max-height: 115px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lab-actor-log-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(30, 41, 59, 0.55);
+  font-family: var(--lab-actor-mono);
+  font-size: 10px;
+}
+
+.lab-actor-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-size: 9.5px;
+  flex-shrink: 0;
+}
+
+.lab-actor-badge-dispatch {
+  background: var(--lab-actor-emerald-bg);
+  color: var(--lab-actor-emerald);
+}
+
+.lab-actor-badge-denied {
+  background: var(--lab-actor-rose-bg);
+  color: #fda4af;
+}
+
+.lab-actor-log-path {
+  color: var(--lab-actor-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.lab-actor-log-us {
+  color: var(--lab-actor-muted);
+  flex-shrink: 0;
+}
+
+/* Visual cue when keyboard-dragging a card in CRM Board */
+[data-drag-active="true"] {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+[data-drag-target-active="true"] {
+  outline: 2px dashed #10b981;
+  outline-offset: -2px;
+}
