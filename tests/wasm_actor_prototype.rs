@@ -1124,8 +1124,8 @@ fn real_chromium_two_wasm_modules_run_real_wodget_apps_with_zero_actor_js() {
         )?;
         wait_until(
             &mut cdp,
-            "Boolean(document.querySelector('#app .detail-name')?.textContent.trim())",
-            "interactive-map canvas_points click did not keep a valid selection",
+            "document.querySelector('#app .detail-name')?.textContent.includes('Bayou Station')",
+            "interactive-map canvas_points click did not change selection from Glacier Relay to Bayou Station",
         )?;
         assert_eq!(
             cdp.eval_promise(

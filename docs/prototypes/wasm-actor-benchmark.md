@@ -29,7 +29,7 @@ The shared runtime is downloaded **once** and cached across all apps on an origi
 
 | Shared Artifact | Raw Bytes | Gzip (`gzip.rs`) | Notes |
 |---|---:|---:|---|
-| `actor_wasm_runtime.wasm` | 352,443 B (344.2 KB) | 156,472 B *(130,884 B std gz)* | `opt-level = "z"`, LTO, `strip = true`, `panic = "abort"` (down **-49.1%** from 692 KB prior to VM upgrade) |
+| `actor_wasm_runtime.wasm` | 352,443 B (344.2 KB) | 156,472 B *(130,884 B std gz)* | `opt-level = "z"`, LTO, `strip = true`, `panic = "abort"` (down **-17.5%** raw / **-7.9%** std gz from `427,434 B` / `142,082 B` at `6933c10`, despite multi-actor + host-view VM expansion) |
 | `fetch_broker_wasm.wasm` | 65,094 B (63.6 KB) | 29,727 B | Compiled directly from Verus-checked `crates/fetch-boundary-checked/` |
 | `dom-shell.js` (724 lines) | 46,400 B (45.3 KB) | 16,398 B | Thin DOM patcher + host adapters + telemetry HUD (`0 B` actor JS, `0 B` `ses.js`) |
 | **Total Shared Runtime** | **463,937 B (453.1 KB)** | **202,597 B (197.8 KB)** | Amortized to **0 B** on cached navigations |
@@ -60,7 +60,7 @@ Every app ships **`0 B` compiled actor JS** and **`0 B` `ses.js`** in WASM-Actor
 **Key size takeaways**:
 1. **Smaller raw footprint even on cold first load across all 11 apps** (`-4.7%` on single-view `p5-company` up to **`-50.0%`** on the 11-actor CRM workspace and **`-44.2%`** on `wodget.dev`).
 2. **Even on cold gzip**, the largest app (`crm`) is already **-11.4% smaller** (`275.5 KB` vs. `311.1 KB`) despite fixed-Huffman gzip penalizing WASM bytecode more than JS text; with standard dynamic-Huffman or Brotli on the shared WASM modules, cold compressed parity improves by another ~30 KB.
-3. **Warm marginal per-app payload drops 76.9%–97.9%**: a complete UI component example compiles to **10.6–38.8 KB raw (3.3–6.7 KB gz)** of `.wir + app.css`, and the full 11-actor, 39-route CRM workspace compiles to **380.4 KB raw (68.3 KB gz)** of `.wir` vs. **1.29 MB raw** of Classic `app.js` + `ses.js`.
+3. **Warm marginal per-app payload drops 76.9%–97.9%**: a complete UI component example compiles to **10.6–38.8 KB raw (3.3–6.7 KB gz)** of `.wir + app.css`, and the full 11-actor, 39-route CRM workspace compiles to **380.4 KB raw (68.3 KB gz)** of `.wir` vs. **1,706,761 B (1.63 MiB) raw** of Classic `app.js + ses.js` (`~1.28 MB` `app.js` + `~430 KB` `ses.js`).
 
 ---
 
