@@ -9,7 +9,8 @@ use crate::value::{ScalarSpec, Value};
 pub const ABI_VERSION: u32 = 1;
 pub const WIR_MAGIC: [u8; 4] = *b"WIR1";
 pub const WIR_VERSION_V1: u32 = 1;
-pub const WIR_VERSION: u32 = 2;
+pub const WIR_VERSION_V2: u32 = 2;
+pub const WIR_VERSION: u32 = 3;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -431,6 +432,7 @@ pub struct EventBinding {
     pub action: String,
     pub arguments: Vec<Expr>,
     pub policy: Option<(Expr, Expr)>,
+    pub activation: Option<(String, Expr)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1031,7 +1033,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn read_event_binding(&mut self, depth: usize) -> Result<EventBinding, i32> {
+    fn read_event_binding(&mut self, depth: usize, version: u32) -> Result<EventBinding, i32> {
         let action = self.read_str()?;
         let arguments = self.read_vec(MAX_VEC_LEN, |d| d.read_expr(depth))?;
         let policy = self.read_opt(|d| {
@@ -1039,10 +1041,20 @@ impl<'a> Decoder<'a> {
             let stop = d.read_expr(depth)?;
             Ok((prevent, stop))
         })?;
+        let activation = if version >= WIR_VERSION {
+            self.read_opt(|d| {
+                let operation = d.read_str()?;
+                let argument = d.read_expr(depth)?;
+                Ok((operation, argument))
+            })?
+        } else {
+            None
+        };
         Ok(EventBinding {
             action,
             arguments,
             policy,
+            activation,
         })
     }
 
@@ -1067,7 +1079,7 @@ impl<'a> Decoder<'a> {
                 })?,
                 events: self.read_vec(MAX_VEC_LEN, |d| {
                     let ev = d.read_str()?;
-                    let b = d.read_event_binding(next)?;
+                    let b = d.read_event_binding(next, version)?;
                     Ok((ev, b))
                 })?,
                 dynamic: self.read_vec(MAX_VEC_LEN, |d| {
@@ -1094,7 +1106,7 @@ impl<'a> Decoder<'a> {
             5 => {
                 let name = self.read_str()?;
                 let instance = self.read_u32()?;
-                let reference_aliases = if version >= WIR_VERSION {
+                let reference_aliases = if version >= WIR_VERSION_V2 {
                     self.read_vec(MAX_VEC_LEN, |d| {
                         Ok((d.read_expr(next)?, d.read_expr(next)?))
                     })?
@@ -1116,8 +1128,8 @@ impl<'a> Decoder<'a> {
             7 => {
                 let operation = self.read_str()?;
                 let argument = self.read_expr(next)?;
-                let event = Box::new(self.read_event_binding(next)?);
-                let reference = if version >= WIR_VERSION {
+                let event = Box::new(self.read_event_binding(next, version)?);
+                let reference = if version >= WIR_VERSION_V2 {
                     self.read_opt(|d| Ok(Box::new(d.read_expr(next)?)))?
                 } else {
                     None
@@ -1150,7 +1162,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if version != WIR_VERSION_V1 && version != WIR_VERSION {
+    if version != WIR_VERSION_V1 && version != WIR_VERSION_V2 && version != WIR_VERSION {
         return Err(ERR_BAD_MAGIC);
     }
 
@@ -1263,7 +1275,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             view,
         })
     })?;
-    let style_params = if version >= WIR_VERSION {
+    let style_params = if version >= WIR_VERSION_V2 {
         d.read_vec(MAX_VEC_LEN, |d2| Ok((d2.read_str()?, d2.read_str()?)))?
     } else {
         Vec::new()
@@ -1933,6 +1945,10 @@ pub mod encode {
             self.write_opt(&b.policy, |e, (p, s)| {
                 e.write_expr(p);
                 e.write_expr(s);
+            });
+            self.write_opt(&b.activation, |e, (op, arg)| {
+                e.write_str(op);
+                e.write_expr(arg);
             });
         }
 

@@ -13,6 +13,8 @@
 use std::sync::Mutex;
 
 #[forbid(unsafe_code)]
+pub mod doc_engine;
+#[forbid(unsafe_code)]
 pub mod ir_bin;
 #[forbid(unsafe_code)]
 pub mod runtime;
@@ -109,6 +111,19 @@ pub extern "C" fn actor_deliver_error(len: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_cancel(effect_id: u32) -> i32 {
     with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.cancel_effect(effect_id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_stream_complete(effect_id: u32) -> i32 {
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.stream_complete(effect_id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_doc_call(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.doc_call_from_input(len))
 }
 
 #[unsafe(no_mangle)]

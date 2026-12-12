@@ -6,10 +6,11 @@
 //! and emits structured `EffectIntent`s to the host.
 
 use crate::{
+    doc_engine::DocEngine,
     ir_bin::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
-        EventPayload, Expr, MatchArm, MatchPattern, OP_QUERY, OP_STREAM, POLICY_PREVENT_DEFAULT,
-        POLICY_STOP_PROPAGATION, Program, Resource, Stmt, UnaryOp,
+        EventPayload, Expr, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
+        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, UnaryOp,
     },
     value::{FlatMap, FlatSet, MAX_LIST_ITEMS, Value, parse_json, push_u64},
 };
@@ -72,7 +73,7 @@ impl ResourceCell {
         match self.status.as_str() {
             "cancelled" => Value::variant("Cancelled", Value::Null),
             "error" => Value::variant("Failed", host_problem(self.failure_code.as_deref())),
-            "ready" => Value::variant("Ready", self.data.clone()),
+            "ready" | "streaming" => Value::variant("Ready", self.data.clone()),
             _ => Value::variant("Pending", Value::Null),
         }
     }
@@ -191,6 +192,14 @@ pub enum PendingEffect {
         bind_name: Option<String>,
         operation: String,
     },
+    Activation {
+        actor_idx: usize,
+        action: String,
+        arguments: Vec<Expr>,
+        locals: Vec<(String, Value)>,
+        scope_tag: String,
+        operation: String,
+    },
 }
 
 #[derive(Default)]
@@ -210,6 +219,7 @@ pub struct Vm {
     pub actions_total: u32,
     pub state_commits_total: u32,
     pub effects_emitted_total: u32,
+    pub docs: DocEngine,
 }
 
 impl Vm {
@@ -267,6 +277,7 @@ impl Vm {
             actions_total: 0,
             state_commits_total: 0,
             effects_emitted_total: 0,
+            docs: DocEngine::new(),
         }
     }
 
@@ -1720,18 +1731,16 @@ impl Vm {
                 Ok(v)
             }
             "document_outline" => {
-                let outline = vals
-                    .first()
-                    .and_then(|v| v.get_field("outline"))
-                    .cloned()
-                    .unwrap_or_else(|| Value::List(Vec::new()));
-                Ok(outline)
+                let doc = vals.first().unwrap_or(&Value::Null);
+                Ok(self.docs.eval_outline(doc))
             }
             "document_range_valid" => {
                 let doc = vals.first().unwrap_or(&Value::Null);
                 let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
                 let range = vals.get(2).unwrap_or(&Value::Null);
-                Ok(Value::Bool(eval_document_range_valid(doc, revision, range)))
+                Ok(Value::Bool(
+                    self.docs.eval_range_valid(doc, revision, range),
+                ))
             }
             "selection_anchor" => {
                 let target = vals
@@ -1840,7 +1849,7 @@ impl Vm {
             self.actors[actor_idx]
                 .resources
                 .get(p)
-                .is_some_and(|pr| pr.root.status == "ready")
+                .is_some_and(|pr| pr.root.status == "ready" || pr.root.status == "streaming")
         });
 
         let parent_revisions: Vec<u32> = res_def
@@ -2878,9 +2887,132 @@ impl Vm {
                 self.actors[actor_idx].dirty = true;
                 self.resume_execution(execution, 0);
             }
+            PendingEffect::Activation {
+                actor_idx,
+                action,
+                arguments,
+                locals,
+                scope_tag,
+                operation,
+            } => {
+                self.trigger_op_invalidations(&operation, &parsed);
+                let interaction = Value::variant("Returned", parsed);
+                let mut evaluated = Vec::with_capacity(arguments.len());
+                for arg_expr in &arguments {
+                    let val = self
+                        .eval_expr_fresh(
+                            actor_idx,
+                            arg_expr,
+                            &locals,
+                            Some(&interaction),
+                            &scope_tag,
+                        )
+                        .unwrap_or(Value::Null);
+                    evaluated.push(val);
+                }
+                self.actors[actor_idx].dirty = true;
+                self.dispatch_action(actor_idx, &action, evaluated);
+            }
         }
         self.flush_all_resources();
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_activation_effect(
+        &mut self,
+        actor_idx: usize,
+        operation: &str,
+        arg_expr: &Expr,
+        action: &str,
+        arguments: &[Expr],
+        locals: &[(String, Value)],
+        scope_tag: &str,
+    ) {
+        let mut arg_val = self
+            .eval_expr_fresh(actor_idx, arg_expr, locals, None, scope_tag)
+            .unwrap_or(Value::Null);
+        for ref_field in ["target", "editor", "reader"] {
+            if let Some(target_id) = arg_val.get_field(ref_field).and_then(Value::as_str)
+                && target_id.starts_with("wref-")
+            {
+                let resolved = self.resolve_ref(actor_idx, target_id);
+                arg_val.set_field(ref_field, Value::Text(resolved));
+            }
+        }
+        let effect_id = self.alloc_effect_id();
+        let body_json = arg_val.to_json_string();
+        self.pending_effects.insert(
+            effect_id,
+            PendingEffect::Activation {
+                actor_idx,
+                action: action.to_owned(),
+                arguments: arguments.to_vec(),
+                locals: locals.to_vec(),
+                scope_tag: scope_tag.to_owned(),
+                operation: operation.to_owned(),
+            },
+        );
+        self.push_effect(EffectIntent::Fetch {
+            effect_id,
+            actor_idx: actor_idx as u32,
+            op_kind: OP_MUTATION,
+            operation: operation.to_owned(),
+            body_json,
+        });
+    }
+
+    pub fn complete_stream(&mut self, effect_id: u32) {
+        let is_stream = matches!(
+            self.pending_effects.get(&effect_id),
+            Some(PendingEffect::ResourceQuery {
+                is_stream: true,
+                ..
+            })
+        );
+        if !is_stream {
+            return;
+        }
+        let Some(PendingEffect::ResourceQuery {
+            actor_idx,
+            resource_name,
+            family_key,
+            generation,
+            ..
+        }) = self.pending_effects.remove(&effect_id)
+        else {
+            return;
+        };
+        let matched = {
+            let Some(rt) = self.actors[actor_idx].resources.get_mut(&resource_name) else {
+                return;
+            };
+            let cell = match &family_key {
+                Some(k) => match rt.members.get_mut(k) {
+                    Some(c) => c,
+                    None => return,
+                },
+                None => &mut rt.root,
+            };
+            if cell.generation != generation {
+                false
+            } else {
+                cell.pending = false;
+                cell.appending = false;
+                cell.complete = true;
+                cell.status = "ready".to_owned();
+                cell.active_effect = None;
+                cell.revision = cell.revision.wrapping_add(1);
+                true
+            }
+        };
+        if matched {
+            if family_key.is_some() {
+                self.recompute_family_summary(actor_idx, &resource_name, true);
+            }
+            self.actors[actor_idx].dirty = true;
+            self.flush_all_resources();
+        }
     }
 
     pub fn deliver_error(&mut self, effect_id: u32, code: &str, message: &str) {
@@ -2979,6 +3111,45 @@ impl Vm {
                     self.actors[actor_idx].dirty = true;
                 }
             }
+            PendingEffect::Activation {
+                actor_idx,
+                action,
+                arguments,
+                locals,
+                scope_tag,
+                ..
+            } => {
+                let interaction = if code.eq_ignore_ascii_case("cancelled") {
+                    Value::variant("Cancelled", Value::Null)
+                } else if code.eq_ignore_ascii_case("unknown")
+                    || code.eq_ignore_ascii_case("unknown_completion")
+                {
+                    Value::variant(
+                        "Unknown",
+                        Value::Record(vec![(
+                            "id".to_owned(),
+                            Value::Text(format!("effect-{effect_id}")),
+                        )]),
+                    )
+                } else {
+                    Value::variant("Failed", host_problem(Some(code)))
+                };
+                let mut evaluated = Vec::with_capacity(arguments.len());
+                for arg_expr in &arguments {
+                    let val = self
+                        .eval_expr_fresh(
+                            actor_idx,
+                            arg_expr,
+                            &locals,
+                            Some(&interaction),
+                            &scope_tag,
+                        )
+                        .unwrap_or(Value::Null);
+                    evaluated.push(val);
+                }
+                self.actors[actor_idx].dirty = true;
+                self.dispatch_action(actor_idx, &action, evaluated);
+            }
         }
         self.flush_all_resources();
     }
@@ -3045,16 +3216,22 @@ impl Vm {
                 cell.seen_cursors.push(nc.clone());
             }
             cell.next_cursor = next_cursor;
-            cell.complete = complete;
-            cell.capped = capped;
-            cell.pending = false;
-            cell.appending = false;
-            cell.status = "ready".to_owned();
-            cell.error = None;
-            cell.failure_code = None;
-            if !is_stream {
+            if is_stream {
+                cell.complete = false;
+                cell.capped = false;
+                cell.pending = true;
+                cell.appending = false;
+                cell.status = "streaming".to_owned();
+            } else {
+                cell.complete = complete;
+                cell.capped = capped;
+                cell.pending = false;
+                cell.appending = false;
+                cell.status = "ready".to_owned();
                 cell.active_effect = None;
             }
+            cell.error = None;
+            cell.failure_code = None;
             cell.revision = cell.revision.wrapping_add(1);
         }
 
@@ -3145,6 +3322,7 @@ impl Vm {
     }
 
     pub fn dispose_all(&mut self) {
+        self.docs.clear();
         let ids: Vec<u32> = self.pending_effects.keys().copied().collect();
         self.pending_effects.clear();
         for id in ids {
@@ -3863,60 +4041,5 @@ fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
             vals.first()
                 .map_or_else(String::new, Value::to_display_string),
         )),
-    }
-}
-
-fn eval_document_range_valid(doc: &Value, revision: &str, range: &Value) -> bool {
-    if revision.is_empty() || range.get_field("revision").and_then(Value::as_str) != Some(revision)
-    {
-        return false;
-    }
-    let (Some(start), Some(end)) = (range.get_field("start"), range.get_field("end")) else {
-        return false;
-    };
-    let (Some(start_node), Some(end_node)) = (
-        start.get_field("node").and_then(Value::as_str),
-        end.get_field("node").and_then(Value::as_str),
-    ) else {
-        return false;
-    };
-    let (Some(start_off), Some(end_off)) = (
-        start.get_field("offset").and_then(Value::as_num),
-        end.get_field("offset").and_then(Value::as_num),
-    ) else {
-        return false;
-    };
-    if start_node.is_empty()
-        || end_node.is_empty()
-        || !start_off.is_finite()
-        || !end_off.is_finite()
-        || start_off < 0.0
-        || end_off < 0.0
-        || start_off.fract() != 0.0
-        || end_off.fract() != 0.0
-    {
-        return false;
-    }
-    if let Some(nodes) = doc.get_field("nodes") {
-        let (Some(sn), Some(en)) = (nodes.get_field(start_node), nodes.get_field(end_node)) else {
-            return false;
-        };
-        let (Some(s_base), Some(s_len), Some(e_base), Some(e_len)) = (
-            sn.get_field("start").and_then(Value::as_num),
-            sn.get_field("length").and_then(Value::as_num),
-            en.get_field("start").and_then(Value::as_num),
-            en.get_field("length").and_then(Value::as_num),
-        ) else {
-            return false;
-        };
-        if start_off > s_len || end_off > e_len {
-            return false;
-        }
-        return s_base + start_off < e_base + end_off;
-    }
-    if start_node == end_node {
-        start_off < end_off
-    } else {
-        true
     }
 }

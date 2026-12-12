@@ -353,39 +353,51 @@ impl VdomEngine {
                         scope_tag,
                         is_textkeydown,
                     } => {
-                        let composing = matches!(
-                            &payload,
-                            EventPayload::Key {
-                                composing: true,
-                                ..
-                            }
-                        );
-                        let interaction = event_payload_to_value_for(&payload, is_textkeydown);
-                        if let Some(policy) = &binding.policy {
-                            policy_flags = vm.eval_event_policy(
+                        if let Some((op_name, arg_expr)) = &binding.activation {
+                            vm.start_activation_effect(
                                 actor_idx,
-                                policy,
+                                op_name,
+                                arg_expr,
+                                &binding.action,
+                                &binding.arguments,
                                 &locals,
-                                &interaction,
                                 &scope_tag,
-                                composing,
                             );
-                        }
-                        let mut evaluated = Vec::with_capacity(binding.arguments.len());
-                        for arg_expr in &binding.arguments {
-                            let val = vm
-                                .eval_expr_fresh(
+                        } else {
+                            let composing = matches!(
+                                &payload,
+                                EventPayload::Key {
+                                    composing: true,
+                                    ..
+                                }
+                            );
+                            let interaction = event_payload_to_value_for(&payload, is_textkeydown);
+                            if let Some(policy) = &binding.policy {
+                                policy_flags = vm.eval_event_policy(
                                     actor_idx,
-                                    arg_expr,
+                                    policy,
                                     &locals,
-                                    Some(&interaction),
+                                    &interaction,
                                     &scope_tag,
-                                )
-                                .unwrap_or(Value::Null);
-                            evaluated.push(val);
+                                    composing,
+                                );
+                            }
+                            let mut evaluated = Vec::with_capacity(binding.arguments.len());
+                            for arg_expr in &binding.arguments {
+                                let val = vm
+                                    .eval_expr_fresh(
+                                        actor_idx,
+                                        arg_expr,
+                                        &locals,
+                                        Some(&interaction),
+                                        &scope_tag,
+                                    )
+                                    .unwrap_or(Value::Null);
+                                evaluated.push(val);
+                            }
+                            vm.dispatch_action(actor_idx, &binding.action, evaluated);
+                            vm.flush_all_resources();
                         }
-                        vm.dispatch_action(actor_idx, &binding.action, evaluated);
-                        vm.flush_all_resources();
                     }
                 }
             }

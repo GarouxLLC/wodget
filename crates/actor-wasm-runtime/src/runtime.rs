@@ -174,6 +174,40 @@ impl Runtime {
         0
     }
 
+    pub fn stream_complete(&mut self, effect_id: u32) -> i32 {
+        self.output.clear();
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted {
+            return ERR_UNINITIALIZED;
+        }
+        session.vm.complete_stream(effect_id);
+        let patches = session.vdom.render_dirty(&mut session.vm);
+        self.write_frame(patches);
+        0
+    }
+
+    pub fn doc_call_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let Ok(raw_json) = std::str::from_utf8(&self.input[..len]) else {
+            return ERR_JSON_PARSE;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        match session.vm.docs.handle_call_json(raw_json) {
+            Ok(resp) => {
+                self.output = resp.into_bytes();
+                0
+            }
+            Err(code) => code,
+        }
+    }
+
     pub fn dispose(&mut self) -> i32 {
         self.output.clear();
         if let Some(mut session) = self.session.take() {
