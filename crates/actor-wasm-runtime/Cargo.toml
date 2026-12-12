@@ -1,0 +1,29 @@
+[package]
+name = "actor-wasm-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+description = "Zero-dependency WebAssembly runtime for compiled Wodget actors (state, derived, actions, resources, and binary VDOM diffing)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = 0
+strip = "symbols"

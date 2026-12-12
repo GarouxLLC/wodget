@@ -1,0 +1,2336 @@
+//! Compact, deterministic, bounded binary IR (`WIR1`) and wire codecs for
+//! `actor-wasm-runtime`.
+//!
+//! All integers are little-endian (`u8`, `u16`, `u32`, `i32`, `f64`).
+//! Every decode path is panic-free and bounded by explicit depth/count limits.
+
+use crate::value::{ScalarSpec, Value};
+
+pub const ABI_VERSION: u32 = 1;
+pub const WIR_MAGIC: [u8; 4] = *b"WIR1";
+pub const WIR_VERSION: u32 = 1;
+pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
+
+pub const MAX_INPUT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_VEC_LEN: usize = 8192;
+pub const MAX_STR_BYTES: usize = 1024 * 1024;
+pub const MAX_AST_DEPTH: usize = 128;
+
+// Error status codes (< 0).
+pub const ERR_UNINITIALIZED: i32 = -1;
+pub const ERR_BAD_INPUT_LEN: i32 = -2;
+pub const ERR_TRUNCATED: i32 = -3;
+pub const ERR_INVALID_TAG: i32 = -4;
+pub const ERR_TRAILING_BYTES: i32 = -5;
+pub const ERR_LIMIT_EXCEEDED: i32 = -6;
+pub const ERR_REENTRANT: i32 = -7;
+pub const ERR_BAD_MAGIC: i32 = -8;
+pub const ERR_JSON_PARSE: i32 = -9;
+pub const ERR_RUNTIME: i32 = -10;
+
+// Operation kind codes.
+pub const OP_QUERY: u8 = 0;
+pub const OP_MUTATION: u8 = 1;
+pub const OP_STREAM: u8 = 2;
+pub const OP_VIEW: u8 = 3;
+
+// Concurrency modes.
+pub const CONC_DROP: u8 = 0;
+pub const CONC_LATEST: u8 = 1;
+pub const CONC_QUEUE: u8 = 2;
+pub const CONC_PARALLEL: u8 = 3;
+
+// Lifetime modes.
+pub const LIFE_SCOPE: u8 = 0;
+pub const LIFE_ACTOR: u8 = 1;
+
+// Event policy bitflags for SetEventListener.
+pub const POLICY_PREVENT_DEFAULT: u8 = 1 << 0;
+pub const POLICY_STOP_PROPAGATION: u8 = 1 << 1;
+pub const POLICY_INPUT_BINDING: u8 = 1 << 2;
+pub const POLICY_SUBMIT: u8 = 1 << 3;
+
+// Patch opcodes.
+pub const OP_MOUNT_ROOT: u8 = 0x00;
+pub const OP_CREATE_ELEMENT: u8 = 0x01;
+pub const OP_CREATE_TEXT: u8 = 0x02;
+pub const OP_SET_TEXT: u8 = 0x03;
+pub const OP_SET_ATTR: u8 = 0x04;
+pub const OP_REMOVE_ATTR: u8 = 0x05;
+pub const OP_SET_PROP: u8 = 0x06;
+pub const OP_SET_EVENT_LISTENER: u8 = 0x07;
+pub const OP_INSERT_CHILD: u8 = 0x08;
+pub const OP_REMOVE_NODE: u8 = 0x09;
+pub const OP_SYNC_DIALOG: u8 = 0x0A;
+pub const OP_SYNC_POPOVER: u8 = 0x0B;
+pub const OP_FOCUS_NODE: u8 = 0x0C;
+
+// Effect intent opcodes.
+pub const EFFECT_FETCH: u8 = 0x01;
+pub const EFFECT_CANCEL: u8 = 0x02;
+pub const EFFECT_TIMER: u8 = 0x03;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub scalars: Vec<(String, ScalarSpec)>,
+    pub operations: Vec<OperationSpec>,
+    pub data_stores: Vec<DataStore>,
+    pub functions: Vec<Function>,
+    pub actors: Vec<Actor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationSpec {
+    pub name: String,
+    pub kind: u8,
+    pub invalidates: Vec<(Vec<String>, Option<String>)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataStore {
+    pub name: String,
+    pub fields: Vec<(String, Value)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Function {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Actor {
+    pub name: String,
+    pub reads: Vec<String>,
+    pub uses: Vec<String>,
+    pub state: Vec<(String, Value)>,
+    pub scope_fields: Vec<(u32, Vec<(String, Value)>)>,
+    pub derived: Vec<(String, Expr)>,
+    pub resources: Vec<Resource>,
+    pub resource_order: Vec<String>,
+    pub interactions: Vec<Interaction>,
+    pub actions: Vec<Action>,
+    pub view: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Resource {
+    pub name: String,
+    pub operation: String,
+    pub op_kind: u8,
+    pub query: Option<String>,
+    pub argument: Expr,
+    pub when: Option<Expr>,
+    pub watch: Option<Expr>,
+    pub ready: Option<String>,
+    pub family: Option<FamilyOptions>,
+    pub cursor: Option<CursorOptions>,
+    pub cache: Option<CacheOptions>,
+    pub data_parents: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FamilyOptions {
+    pub key: String,
+    pub max_instances: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorOptions {
+    pub revision: Option<String>,
+    pub input: String,
+    pub items: String,
+    pub key: String,
+    pub next: String,
+    pub more: String,
+    pub max_pages: u32,
+    pub max_items: u32,
+    pub max_bytes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheOptions {
+    pub entries: u32,
+    pub max_bytes: u32,
+    pub stale_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Interaction {
+    pub name: String,
+    pub action: String,
+    pub accept: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Action {
+    pub name: String,
+    pub scope: Option<u32>,
+    pub concurrency: u8,
+    pub lifetime: u8,
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatchPattern {
+    Named(String),
+    Default,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MatchArm<T> {
+    pub pattern: MatchPattern,
+    pub binding: Option<String>,
+    pub body: T,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3,
+    Eq = 4,
+    Neq = 5,
+    Lt = 6,
+    Lte = 7,
+    Gt = 8,
+    Gte = 9,
+    And = 10,
+    Or = 11,
+}
+
+impl BinaryOp {
+    pub fn from_u8(v: u8) -> Result<Self, i32> {
+        match v {
+            0 => Ok(Self::Add),
+            1 => Ok(Self::Sub),
+            2 => Ok(Self::Mul),
+            3 => Ok(Self::Div),
+            4 => Ok(Self::Eq),
+            5 => Ok(Self::Neq),
+            6 => Ok(Self::Lt),
+            7 => Ok(Self::Lte),
+            8 => Ok(Self::Gt),
+            9 => Ok(Self::Gte),
+            10 => Ok(Self::And),
+            11 => Ok(Self::Or),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not = 0,
+    Neg = 1,
+}
+
+impl UnaryOp {
+    pub fn from_u8(v: u8) -> Result<Self, i32> {
+        match v {
+            0 => Ok(Self::Not),
+            1 => Ok(Self::Neg),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Expr {
+    Literal(Value),
+    SrcState {
+        scope: Option<u32>,
+        index: u32,
+        name: String,
+    },
+    SrcLocal {
+        name: String,
+    },
+    SrcResource {
+        name: String,
+        member: String,
+    },
+    SrcAction {
+        name: String,
+        member: String,
+    },
+    SrcData {
+        store: String,
+        field: String,
+    },
+    SrcInteraction {
+        event: String,
+    },
+    Derived {
+        index: u32,
+        name: String,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Unary {
+        op: UnaryOp,
+        val: Box<Expr>,
+    },
+    If {
+        cond: Box<Expr>,
+        yes: Box<Expr>,
+        no: Box<Expr>,
+    },
+    Length(Box<Expr>),
+    Record(Vec<(String, Expr)>),
+    List(Vec<Expr>),
+    Field {
+        base: Box<Expr>,
+        name: String,
+    },
+    Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    UserCall {
+        name: String,
+        args: Vec<Expr>,
+    },
+    Let {
+        bindings: Vec<(String, Expr)>,
+        body: Box<Expr>,
+    },
+    Match {
+        is_option: bool,
+        value: Box<Expr>,
+        arms: Vec<MatchArm<Expr>>,
+    },
+    Transform {
+        name: String,
+        items: Box<Expr>,
+        binding: String,
+        body: Box<Expr>,
+    },
+    PairTransform {
+        name: String,
+        items: Box<Expr>,
+        other: Option<Box<Expr>>,
+        first: String,
+        second: String,
+        body: Box<Expr>,
+    },
+    Fold {
+        items: Box<Expr>,
+        initial: Box<Expr>,
+        accumulator: String,
+        binding: String,
+        body: Box<Expr>,
+    },
+    Reference {
+        owner: Option<Box<Expr>>,
+        declaration: u32,
+        key: Option<Box<Expr>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Stmt {
+    Set {
+        scope: Option<u32>,
+        path: Vec<String>,
+        value: Expr,
+    },
+    Update {
+        scope: Option<u32>,
+        path: Vec<String>,
+        binding: String,
+        current: Expr,
+        value: Expr,
+    },
+    If {
+        cond: Expr,
+        yes: Vec<Stmt>,
+        no: Vec<Stmt>,
+    },
+    Match {
+        is_option: bool,
+        value: Expr,
+        arms: Vec<MatchArm<Vec<Stmt>>>,
+    },
+    For {
+        binding: String,
+        items: Expr,
+        limit: u32,
+        body: Vec<Stmt>,
+    },
+    Await {
+        settled: bool,
+        effect: u8,
+        name: Option<String>,
+        operation: String,
+        argument: Expr,
+    },
+    Refresh {
+        name: String,
+    },
+    Cancel {
+        name: String,
+    },
+    CancelAction {
+        name: String,
+    },
+    ResourceCommand {
+        command: String,
+        name: String,
+        key: Option<Expr>,
+    },
+    Invalidate {
+        query: String,
+        input: String,
+        result: String,
+        predicate: Expr,
+        targets: Vec<String>,
+    },
+    Invoke {
+        capability: String,
+        store: String,
+        field: String,
+        argument: Expr,
+    },
+    InvokeUpdate {
+        capability: String,
+        store: String,
+        field: String,
+        binding: String,
+        current: Expr,
+        value: Expr,
+    },
+    Emit {
+        binding: String,
+        target: Option<String>,
+        argument: Expr,
+        arguments: Vec<Expr>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldBinding {
+    pub property: String,
+    pub path: Vec<String>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EventBinding {
+    pub action: String,
+    pub arguments: Vec<Expr>,
+    pub policy: Option<(Expr, Expr)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Node {
+    Text {
+        value: Expr,
+    },
+    Element {
+        tag: String,
+        attributes: Vec<(String, String)>,
+        binding: Option<FieldBinding>,
+        events: Vec<(String, EventBinding)>,
+        dynamic: Vec<(String, Expr)>,
+        children: Vec<Node>,
+    },
+    If {
+        condition: Expr,
+        yes: Vec<Node>,
+        no: Vec<Node>,
+    },
+    Each {
+        items: Expr,
+        name: String,
+        key: Expr,
+        children: Vec<Node>,
+    },
+    Fragment {
+        children: Vec<Node>,
+    },
+    Scope {
+        name: String,
+        instance: u32,
+        children: Vec<Node>,
+    },
+    Slot {
+        name: String,
+        fallback: Vec<Node>,
+    },
+    Host {
+        operation: String,
+        argument: Expr,
+        event: EventBinding,
+        attributes: Vec<(String, String)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventPayload {
+    None {
+        mods: u8,
+    },
+    Input {
+        value: String,
+        checked: bool,
+        number: Option<f64>,
+    },
+    Key {
+        key: String,
+        code: String,
+        mods: u8,
+        repeat: bool,
+        composing: bool,
+        value: String,
+    },
+    Pointer {
+        mods: u8,
+        x: f64,
+        y: f64,
+        button: i32,
+        buttons: u32,
+        pointer_id: i32,
+    },
+    Toggle {
+        open: bool,
+    },
+    Cancel {
+        reason: String,
+    },
+    Json {
+        json: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EventInput {
+    DomEvent {
+        listener_id: u32,
+        payload: EventPayload,
+    },
+    DragDrop {
+        source_node_id: u32,
+        target_node_id: u32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PropValue {
+    Value(String),
+    Checked(bool),
+    Disabled(bool),
+    Hidden(bool),
+    Inert(bool),
+    ReadOnly(bool),
+    Required(bool),
+    Open(bool),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PatchOp {
+    MountRoot {
+        root_id: u32,
+        actor_idx: u32,
+        actor_name: String,
+    },
+    CreateElement {
+        node_id: u32,
+        tag: String,
+        is_svg: bool,
+    },
+    CreateText {
+        node_id: u32,
+        text: String,
+    },
+    SetText {
+        node_id: u32,
+        text: String,
+    },
+    SetAttr {
+        node_id: u32,
+        name: String,
+        value: String,
+    },
+    RemoveAttr {
+        node_id: u32,
+        name: String,
+    },
+    SetProp {
+        node_id: u32,
+        prop: PropValue,
+    },
+    SetEventListener {
+        node_id: u32,
+        event_name: String,
+        listener_id: u32,
+        policy_flags: u8,
+    },
+    InsertChild {
+        parent_id: u32,
+        child_id: u32,
+        before_id: u32,
+    },
+    RemoveNode {
+        node_id: u32,
+    },
+    SyncDialog {
+        node_id: u32,
+        open: bool,
+        modal: bool,
+    },
+    SyncPopover {
+        node_id: u32,
+        open: bool,
+    },
+    FocusNode {
+        node_id: u32,
+        prevent_scroll: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EffectIntent {
+    Fetch {
+        effect_id: u32,
+        actor_idx: u32,
+        op_kind: u8,
+        operation: String,
+        body_json: String,
+    },
+    Cancel {
+        effect_id: u32,
+    },
+    Timer {
+        effect_id: u32,
+        delay_ms: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TelemetryStats {
+    pub vdom_nodes_live: u32,
+    pub patches_emitted: u32,
+    pub effects_emitted: u32,
+    pub active_effects: u32,
+    pub actions_total: u32,
+    pub renders_total: u32,
+    pub state_commits_total: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResponseFrame {
+    pub patches: Vec<PatchOp>,
+    pub effects: Vec<EffectIntent>,
+    pub telemetry: TelemetryStats,
+}
+
+pub struct Decoder<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Decoder<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub fn finish(self) -> Result<(), i32> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(ERR_TRAILING_BYTES)
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    pub fn read_u8(&mut self) -> Result<u8, i32> {
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(ERR_TRUNCATED);
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    pub fn read_bool(&mut self) -> Result<bool, i32> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    pub fn read_u16(&mut self) -> Result<u16, i32> {
+        let end = self.pos.checked_add(2).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let arr: [u8; 2] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
+        self.pos = end;
+        Ok(u16::from_le_bytes(arr))
+    }
+
+    pub fn read_u32(&mut self) -> Result<u32, i32> {
+        let end = self.pos.checked_add(4).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let arr: [u8; 4] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
+        self.pos = end;
+        Ok(u32::from_le_bytes(arr))
+    }
+
+    pub fn read_i32(&mut self) -> Result<i32, i32> {
+        let end = self.pos.checked_add(4).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let arr: [u8; 4] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
+        self.pos = end;
+        Ok(i32::from_le_bytes(arr))
+    }
+
+    pub fn read_f64(&mut self) -> Result<f64, i32> {
+        let end = self.pos.checked_add(8).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let arr: [u8; 8] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
+        self.pos = end;
+        let v = f64::from_le_bytes(arr);
+        if !v.is_finite() {
+            return Err(ERR_INVALID_TAG);
+        }
+        Ok(v)
+    }
+
+    pub fn read_count(&mut self, max: usize) -> Result<usize, i32> {
+        let n = usize::try_from(self.read_u32()?).map_err(|_| ERR_LIMIT_EXCEEDED)?;
+        if n > max {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        Ok(n)
+    }
+
+    pub fn read_str(&mut self) -> Result<String, i32> {
+        let len = usize::try_from(self.read_u32()?).map_err(|_| ERR_LIMIT_EXCEEDED)?;
+        if len > MAX_STR_BYTES {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        if len > self.remaining() {
+            return Err(ERR_TRUNCATED);
+        }
+        let end = self.pos.checked_add(len).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let s = std::str::from_utf8(slice).map_err(|_| ERR_INVALID_TAG)?;
+        self.pos = end;
+        Ok(s.to_owned())
+    }
+
+    pub fn read_opt<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, i32>,
+    ) -> Result<Option<T>, i32> {
+        if self.read_bool()? {
+            Ok(Some(f(self)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn read_vec<T>(
+        &mut self,
+        max: usize,
+        mut f: impl FnMut(&mut Self) -> Result<T, i32>,
+    ) -> Result<Vec<T>, i32> {
+        let len = self.read_count(max)?;
+        let mut out = Vec::with_capacity(len.min(self.remaining()));
+        for _ in 0..len {
+            out.push(f(self)?);
+        }
+        Ok(out)
+    }
+
+    pub fn read_scalar(&mut self) -> Result<ScalarSpec, i32> {
+        match self.read_u8()? {
+            0 => Ok(ScalarSpec::Json),
+            1 => Ok(ScalarSpec::Text {
+                max_utf8_bytes: self.read_u32()?,
+                max_utf16_units: self.read_opt(Self::read_u32)?,
+            }),
+            2 => Ok(ScalarSpec::Integer {
+                bits: self.read_u8()?,
+                signed: self.read_bool()?,
+            }),
+            3 => Ok(ScalarSpec::Decimal {
+                precision: self.read_u16()?,
+                scale: self.read_u16()?,
+            }),
+            4 => Ok(ScalarSpec::Date),
+            5 => Ok(ScalarSpec::Instant),
+            6 => Ok(ScalarSpec::Uuid),
+            7 => Ok(ScalarSpec::Enum {
+                values: self.read_vec(MAX_VEC_LEN, Self::read_str)?,
+            }),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    pub fn read_value(&mut self, depth: usize) -> Result<Value, i32> {
+        if depth > MAX_AST_DEPTH {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        match self.read_u8()? {
+            0 => Ok(Value::Null),
+            1 => Ok(Value::Bool(self.read_bool()?)),
+            2 => Ok(Value::Num(self.read_f64()?)),
+            3 => Ok(Value::Text(self.read_str()?)),
+            4 => Ok(Value::List(
+                self.read_vec(MAX_VEC_LEN, |d| d.read_value(depth + 1))?,
+            )),
+            5 => Ok(Value::Record(self.read_vec(MAX_VEC_LEN, |d| {
+                let k = d.read_str()?;
+                let v = d.read_value(depth + 1)?;
+                Ok((k, v))
+            })?)),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    fn read_match_arm<T>(
+        &mut self,
+        mut f: impl FnMut(&mut Self) -> Result<T, i32>,
+    ) -> Result<MatchArm<T>, i32> {
+        let is_default = self.read_bool()?;
+        let pattern = if is_default {
+            MatchPattern::Default
+        } else {
+            MatchPattern::Named(self.read_str()?)
+        };
+        let binding = self.read_opt(Self::read_str)?;
+        let body = f(self)?;
+        Ok(MatchArm {
+            pattern,
+            binding,
+            body,
+        })
+    }
+
+    pub fn read_expr(&mut self, depth: usize) -> Result<Expr, i32> {
+        if depth > MAX_AST_DEPTH {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        let next = depth + 1;
+        match self.read_u8()? {
+            0 => Ok(Expr::Literal(self.read_value(next)?)),
+            1 => Ok(Expr::SrcState {
+                scope: self.read_opt(Self::read_u32)?,
+                index: self.read_u32()?,
+                name: self.read_str()?,
+            }),
+            2 => Ok(Expr::SrcLocal {
+                name: self.read_str()?,
+            }),
+            3 => Ok(Expr::SrcResource {
+                name: self.read_str()?,
+                member: self.read_str()?,
+            }),
+            4 => Ok(Expr::SrcAction {
+                name: self.read_str()?,
+                member: self.read_str()?,
+            }),
+            5 => Ok(Expr::SrcData {
+                store: self.read_str()?,
+                field: self.read_str()?,
+            }),
+            6 => Ok(Expr::SrcInteraction {
+                event: self.read_str()?,
+            }),
+            7 => Ok(Expr::Derived {
+                index: self.read_u32()?,
+                name: self.read_str()?,
+            }),
+            8 => Ok(Expr::Binary {
+                op: BinaryOp::from_u8(self.read_u8()?)?,
+                lhs: Box::new(self.read_expr(next)?),
+                rhs: Box::new(self.read_expr(next)?),
+            }),
+            9 => Ok(Expr::Unary {
+                op: UnaryOp::from_u8(self.read_u8()?)?,
+                val: Box::new(self.read_expr(next)?),
+            }),
+            10 => Ok(Expr::If {
+                cond: Box::new(self.read_expr(next)?),
+                yes: Box::new(self.read_expr(next)?),
+                no: Box::new(self.read_expr(next)?),
+            }),
+            11 => Ok(Expr::Length(Box::new(self.read_expr(next)?))),
+            12 => Ok(Expr::Record(self.read_vec(MAX_VEC_LEN, |d| {
+                let k = d.read_str()?;
+                let v = d.read_expr(next)?;
+                Ok((k, v))
+            })?)),
+            13 => Ok(Expr::List(
+                self.read_vec(MAX_VEC_LEN, |d| d.read_expr(next))?,
+            )),
+            14 => Ok(Expr::Field {
+                base: Box::new(self.read_expr(next)?),
+                name: self.read_str()?,
+            }),
+            15 => Ok(Expr::Call {
+                name: self.read_str()?,
+                args: self.read_vec(MAX_VEC_LEN, |d| d.read_expr(next))?,
+            }),
+            16 => Ok(Expr::UserCall {
+                name: self.read_str()?,
+                args: self.read_vec(MAX_VEC_LEN, |d| d.read_expr(next))?,
+            }),
+            17 => Ok(Expr::Let {
+                bindings: self.read_vec(MAX_VEC_LEN, |d| {
+                    let n = d.read_str()?;
+                    let v = d.read_expr(next)?;
+                    Ok((n, v))
+                })?,
+                body: Box::new(self.read_expr(next)?),
+            }),
+            18 => Ok(Expr::Match {
+                is_option: self.read_bool()?,
+                value: Box::new(self.read_expr(next)?),
+                arms: self.read_vec(MAX_VEC_LEN, |d| d.read_match_arm(|d2| d2.read_expr(next)))?,
+            }),
+            19 => Ok(Expr::Transform {
+                name: self.read_str()?,
+                items: Box::new(self.read_expr(next)?),
+                binding: self.read_str()?,
+                body: Box::new(self.read_expr(next)?),
+            }),
+            20 => Ok(Expr::PairTransform {
+                name: self.read_str()?,
+                items: Box::new(self.read_expr(next)?),
+                other: self.read_opt(|d| d.read_expr(next).map(Box::new))?,
+                first: self.read_str()?,
+                second: self.read_str()?,
+                body: Box::new(self.read_expr(next)?),
+            }),
+            21 => Ok(Expr::Fold {
+                items: Box::new(self.read_expr(next)?),
+                initial: Box::new(self.read_expr(next)?),
+                accumulator: self.read_str()?,
+                binding: self.read_str()?,
+                body: Box::new(self.read_expr(next)?),
+            }),
+            22 => Ok(Expr::Reference {
+                owner: self.read_opt(|d| d.read_expr(next).map(Box::new))?,
+                declaration: self.read_u32()?,
+                key: self.read_opt(|d| d.read_expr(next).map(Box::new))?,
+            }),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    pub fn read_stmt(&mut self, depth: usize) -> Result<Stmt, i32> {
+        if depth > MAX_AST_DEPTH {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        let next = depth + 1;
+        match self.read_u8()? {
+            0 => Ok(Stmt::Set {
+                scope: self.read_opt(Self::read_u32)?,
+                path: self.read_vec(MAX_VEC_LEN, Self::read_str)?,
+                value: self.read_expr(next)?,
+            }),
+            1 => Ok(Stmt::Update {
+                scope: self.read_opt(Self::read_u32)?,
+                path: self.read_vec(MAX_VEC_LEN, Self::read_str)?,
+                binding: self.read_str()?,
+                current: self.read_expr(next)?,
+                value: self.read_expr(next)?,
+            }),
+            2 => Ok(Stmt::If {
+                cond: self.read_expr(next)?,
+                yes: self.read_vec(MAX_VEC_LEN, |d| d.read_stmt(next))?,
+                no: self.read_vec(MAX_VEC_LEN, |d| d.read_stmt(next))?,
+            }),
+            3 => Ok(Stmt::Match {
+                is_option: self.read_bool()?,
+                value: self.read_expr(next)?,
+                arms: self.read_vec(MAX_VEC_LEN, |d| {
+                    d.read_match_arm(|d2| d2.read_vec(MAX_VEC_LEN, |d3| d3.read_stmt(next)))
+                })?,
+            }),
+            4 => Ok(Stmt::For {
+                binding: self.read_str()?,
+                items: self.read_expr(next)?,
+                limit: self.read_u32()?,
+                body: self.read_vec(MAX_VEC_LEN, |d| d.read_stmt(next))?,
+            }),
+            5 => Ok(Stmt::Await {
+                settled: self.read_bool()?,
+                effect: self.read_u8()?,
+                name: self.read_opt(Self::read_str)?,
+                operation: self.read_str()?,
+                argument: self.read_expr(next)?,
+            }),
+            6 => Ok(Stmt::Refresh {
+                name: self.read_str()?,
+            }),
+            7 => Ok(Stmt::Cancel {
+                name: self.read_str()?,
+            }),
+            8 => Ok(Stmt::CancelAction {
+                name: self.read_str()?,
+            }),
+            9 => Ok(Stmt::ResourceCommand {
+                command: self.read_str()?,
+                name: self.read_str()?,
+                key: self.read_opt(|d| d.read_expr(next))?,
+            }),
+            10 => Ok(Stmt::Invalidate {
+                query: self.read_str()?,
+                input: self.read_str()?,
+                result: self.read_str()?,
+                predicate: self.read_expr(next)?,
+                targets: self.read_vec(MAX_VEC_LEN, Self::read_str)?,
+            }),
+            11 => Ok(Stmt::Invoke {
+                capability: self.read_str()?,
+                store: self.read_str()?,
+                field: self.read_str()?,
+                argument: self.read_expr(next)?,
+            }),
+            12 => Ok(Stmt::InvokeUpdate {
+                capability: self.read_str()?,
+                store: self.read_str()?,
+                field: self.read_str()?,
+                binding: self.read_str()?,
+                current: self.read_expr(next)?,
+                value: self.read_expr(next)?,
+            }),
+            13 => Ok(Stmt::Emit {
+                binding: self.read_str()?,
+                target: self.read_opt(Self::read_str)?,
+                argument: self.read_expr(next)?,
+                arguments: self.read_vec(MAX_VEC_LEN, |d| d.read_expr(next))?,
+            }),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
+    fn read_event_binding(&mut self, depth: usize) -> Result<EventBinding, i32> {
+        let action = self.read_str()?;
+        let arguments = self.read_vec(MAX_VEC_LEN, |d| d.read_expr(depth))?;
+        let policy = self.read_opt(|d| {
+            let prevent = d.read_expr(depth)?;
+            let stop = d.read_expr(depth)?;
+            Ok((prevent, stop))
+        })?;
+        Ok(EventBinding {
+            action,
+            arguments,
+            policy,
+        })
+    }
+
+    pub fn read_node(&mut self, depth: usize) -> Result<Node, i32> {
+        if depth > MAX_AST_DEPTH {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        let next = depth + 1;
+        match self.read_u8()? {
+            0 => Ok(Node::Text {
+                value: self.read_expr(next)?,
+            }),
+            1 => Ok(Node::Element {
+                tag: self.read_str()?,
+                attributes: self.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_str()?)))?,
+                binding: self.read_opt(|d| {
+                    Ok(FieldBinding {
+                        property: d.read_str()?,
+                        path: d.read_vec(MAX_VEC_LEN, Self::read_str)?,
+                        value: d.read_expr(next)?,
+                    })
+                })?,
+                events: self.read_vec(MAX_VEC_LEN, |d| {
+                    let ev = d.read_str()?;
+                    let b = d.read_event_binding(next)?;
+                    Ok((ev, b))
+                })?,
+                dynamic: self.read_vec(MAX_VEC_LEN, |d| {
+                    let name = d.read_str()?;
+                    let e = d.read_expr(next)?;
+                    Ok((name, e))
+                })?,
+                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+            }),
+            2 => Ok(Node::If {
+                condition: self.read_expr(next)?,
+                yes: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+                no: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+            }),
+            3 => Ok(Node::Each {
+                items: self.read_expr(next)?,
+                name: self.read_str()?,
+                key: self.read_expr(next)?,
+                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+            }),
+            4 => Ok(Node::Fragment {
+                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+            }),
+            5 => Ok(Node::Scope {
+                name: self.read_str()?,
+                instance: self.read_u32()?,
+                children: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+            }),
+            6 => Ok(Node::Slot {
+                name: self.read_str()?,
+                fallback: self.read_vec(MAX_VEC_LEN, |d| d.read_node(next))?,
+            }),
+            7 => Ok(Node::Host {
+                operation: self.read_str()?,
+                argument: self.read_expr(next)?,
+                event: self.read_event_binding(next)?,
+                attributes: self.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_str()?)))?,
+            }),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+}
+
+pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    let mut d = Decoder::new(bytes);
+    let m0 = d.read_u8()?;
+    let m1 = d.read_u8()?;
+    let m2 = d.read_u8()?;
+    let m3 = d.read_u8()?;
+    if [m0, m1, m2, m3] != WIR_MAGIC {
+        return Err(ERR_BAD_MAGIC);
+    }
+    let version = d.read_u32()?;
+    if version != WIR_VERSION {
+        return Err(ERR_BAD_MAGIC);
+    }
+
+    let scalars = d.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_scalar()?)))?;
+    let operations = d.read_vec(MAX_VEC_LEN, |d| {
+        Ok(OperationSpec {
+            name: d.read_str()?,
+            kind: d.read_u8()?,
+            invalidates: d.read_vec(MAX_VEC_LEN, |d2| {
+                Ok((
+                    d2.read_vec(MAX_VEC_LEN, Decoder::read_str)?,
+                    d2.read_opt(Decoder::read_str)?,
+                ))
+            })?,
+        })
+    })?;
+    let data_stores = d.read_vec(MAX_VEC_LEN, |d| {
+        Ok(DataStore {
+            name: d.read_str()?,
+            fields: d.read_vec(MAX_VEC_LEN, |d2| Ok((d2.read_str()?, d2.read_value(0)?)))?,
+        })
+    })?;
+    let functions = d.read_vec(MAX_VEC_LEN, |d| {
+        Ok(Function {
+            name: d.read_str()?,
+            params: d.read_vec(MAX_VEC_LEN, Decoder::read_str)?,
+            body: d.read_expr(0)?,
+        })
+    })?;
+    let actors = d.read_vec(MAX_VEC_LEN, |d| {
+        let name = d.read_str()?;
+        let reads = d.read_vec(MAX_VEC_LEN, Decoder::read_str)?;
+        let uses = d.read_vec(MAX_VEC_LEN, Decoder::read_str)?;
+        let state = d.read_vec(MAX_VEC_LEN, |d2| Ok((d2.read_str()?, d2.read_value(0)?)))?;
+        let scope_fields = d.read_vec(MAX_VEC_LEN, |d2| {
+            let use_id = d2.read_u32()?;
+            let fields = d2.read_vec(MAX_VEC_LEN, |d3| Ok((d3.read_str()?, d3.read_value(0)?)))?;
+            Ok((use_id, fields))
+        })?;
+        let derived = d.read_vec(MAX_VEC_LEN, |d2| Ok((d2.read_str()?, d2.read_expr(0)?)))?;
+        let resources = d.read_vec(MAX_VEC_LEN, |d2| {
+            Ok(Resource {
+                name: d2.read_str()?,
+                operation: d2.read_str()?,
+                op_kind: d2.read_u8()?,
+                query: d2.read_opt(Decoder::read_str)?,
+                argument: d2.read_expr(0)?,
+                when: d2.read_opt(|d3| d3.read_expr(0))?,
+                watch: d2.read_opt(|d3| d3.read_expr(0))?,
+                ready: d2.read_opt(Decoder::read_str)?,
+                family: d2.read_opt(|d3| {
+                    Ok(FamilyOptions {
+                        key: d3.read_str()?,
+                        max_instances: d3.read_u32()?,
+                    })
+                })?,
+                cursor: d2.read_opt(|d3| {
+                    Ok(CursorOptions {
+                        revision: d3.read_opt(Decoder::read_str)?,
+                        input: d3.read_str()?,
+                        items: d3.read_str()?,
+                        key: d3.read_str()?,
+                        next: d3.read_str()?,
+                        more: d3.read_str()?,
+                        max_pages: d3.read_u32()?,
+                        max_items: d3.read_u32()?,
+                        max_bytes: d3.read_u32()?,
+                    })
+                })?,
+                cache: d2.read_opt(|d3| {
+                    Ok(CacheOptions {
+                        entries: d3.read_u32()?,
+                        max_bytes: d3.read_u32()?,
+                        stale_ms: d3.read_u32()?,
+                    })
+                })?,
+                data_parents: d2.read_vec(MAX_VEC_LEN, Decoder::read_str)?,
+            })
+        })?;
+        let resource_order = d.read_vec(MAX_VEC_LEN, Decoder::read_str)?;
+        let interactions = d.read_vec(MAX_VEC_LEN, |d2| {
+            Ok(Interaction {
+                name: d2.read_str()?,
+                action: d2.read_str()?,
+                accept: d2.read_expr(0)?,
+            })
+        })?;
+        let actions = d.read_vec(MAX_VEC_LEN, |d2| {
+            Ok(Action {
+                name: d2.read_str()?,
+                scope: d2.read_opt(Decoder::read_u32)?,
+                concurrency: d2.read_u8()?,
+                lifetime: d2.read_u8()?,
+                params: d2.read_vec(MAX_VEC_LEN, Decoder::read_str)?,
+                body: d2.read_vec(MAX_VEC_LEN, |d3| d3.read_stmt(0))?,
+            })
+        })?;
+        let view = d.read_vec(MAX_VEC_LEN, |d2| d2.read_node(0))?;
+        Ok(Actor {
+            name,
+            reads,
+            uses,
+            state,
+            scope_fields,
+            derived,
+            resources,
+            resource_order,
+            interactions,
+            actions,
+            view,
+        })
+    })?;
+
+    d.finish()?;
+    Ok(Program {
+        scalars,
+        operations,
+        data_stores,
+        functions,
+        actors,
+    })
+}
+
+pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
+    let mut d = Decoder::new(bytes);
+    let event = match d.read_u8()? {
+        0 => {
+            let listener_id = d.read_u32()?;
+            let payload = match d.read_u8()? {
+                0 => EventPayload::None { mods: d.read_u8()? },
+                1 => {
+                    let value = d.read_str()?;
+                    let checked = d.read_bool()?;
+                    let number = d.read_opt(Decoder::read_f64)?;
+                    EventPayload::Input {
+                        value,
+                        checked,
+                        number,
+                    }
+                }
+                2 => EventPayload::Key {
+                    key: d.read_str()?,
+                    code: d.read_str()?,
+                    mods: d.read_u8()?,
+                    repeat: d.read_bool()?,
+                    composing: d.read_bool()?,
+                    value: d.read_str()?,
+                },
+                3 => EventPayload::Pointer {
+                    mods: d.read_u8()?,
+                    x: d.read_f64()?,
+                    y: d.read_f64()?,
+                    button: d.read_i32()?,
+                    buttons: d.read_u32()?,
+                    pointer_id: d.read_i32()?,
+                },
+                4 => EventPayload::Toggle {
+                    open: d.read_bool()?,
+                },
+                5 => EventPayload::Cancel {
+                    reason: d.read_str()?,
+                },
+                6 => EventPayload::Json {
+                    json: d.read_str()?,
+                },
+                _ => return Err(ERR_INVALID_TAG),
+            };
+            EventInput::DomEvent {
+                listener_id,
+                payload,
+            }
+        }
+        1 => EventInput::DragDrop {
+            source_node_id: d.read_u32()?,
+            target_node_id: d.read_u32()?,
+        },
+        _ => return Err(ERR_INVALID_TAG),
+    };
+    d.finish()?;
+    Ok(event)
+}
+
+pub fn decode_deliver_response(bytes: &[u8]) -> Result<(u32, String), i32> {
+    let mut d = Decoder::new(bytes);
+    let effect_id = d.read_u32()?;
+    let json = d.read_str()?;
+    d.finish()?;
+    Ok((effect_id, json))
+}
+
+pub fn decode_deliver_error(bytes: &[u8]) -> Result<(u32, String, String), i32> {
+    let mut d = Decoder::new(bytes);
+    let effect_id = d.read_u32()?;
+    let code = d.read_str()?;
+    let message = d.read_str()?;
+    d.finish()?;
+    Ok((effect_id, code, message))
+}
+
+pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
+    let mut d = Decoder::new(bytes);
+    let magic = d.read_u32()?;
+    if magic != FRAME_MAGIC {
+        return Err(ERR_BAD_MAGIC);
+    }
+    let patches = d.read_vec(MAX_VEC_LEN * 8, |d| match d.read_u8()? {
+        OP_MOUNT_ROOT => Ok(PatchOp::MountRoot {
+            root_id: d.read_u32()?,
+            actor_idx: d.read_u32()?,
+            actor_name: d.read_str()?,
+        }),
+        OP_CREATE_ELEMENT => Ok(PatchOp::CreateElement {
+            node_id: d.read_u32()?,
+            tag: d.read_str()?,
+            is_svg: d.read_bool()?,
+        }),
+        OP_CREATE_TEXT => Ok(PatchOp::CreateText {
+            node_id: d.read_u32()?,
+            text: d.read_str()?,
+        }),
+        OP_SET_TEXT => Ok(PatchOp::SetText {
+            node_id: d.read_u32()?,
+            text: d.read_str()?,
+        }),
+        OP_SET_ATTR => Ok(PatchOp::SetAttr {
+            node_id: d.read_u32()?,
+            name: d.read_str()?,
+            value: d.read_str()?,
+        }),
+        OP_REMOVE_ATTR => Ok(PatchOp::RemoveAttr {
+            node_id: d.read_u32()?,
+            name: d.read_str()?,
+        }),
+        OP_SET_PROP => {
+            let node_id = d.read_u32()?;
+            let prop = match d.read_u8()? {
+                0 => PropValue::Value(d.read_str()?),
+                1 => PropValue::Checked(d.read_bool()?),
+                2 => PropValue::Disabled(d.read_bool()?),
+                3 => PropValue::Hidden(d.read_bool()?),
+                4 => PropValue::Inert(d.read_bool()?),
+                5 => PropValue::ReadOnly(d.read_bool()?),
+                6 => PropValue::Required(d.read_bool()?),
+                7 => PropValue::Open(d.read_bool()?),
+                _ => return Err(ERR_INVALID_TAG),
+            };
+            Ok(PatchOp::SetProp { node_id, prop })
+        }
+        OP_SET_EVENT_LISTENER => Ok(PatchOp::SetEventListener {
+            node_id: d.read_u32()?,
+            event_name: d.read_str()?,
+            listener_id: d.read_u32()?,
+            policy_flags: d.read_u8()?,
+        }),
+        OP_INSERT_CHILD => Ok(PatchOp::InsertChild {
+            parent_id: d.read_u32()?,
+            child_id: d.read_u32()?,
+            before_id: d.read_u32()?,
+        }),
+        OP_REMOVE_NODE => Ok(PatchOp::RemoveNode {
+            node_id: d.read_u32()?,
+        }),
+        OP_SYNC_DIALOG => Ok(PatchOp::SyncDialog {
+            node_id: d.read_u32()?,
+            open: d.read_bool()?,
+            modal: d.read_bool()?,
+        }),
+        OP_SYNC_POPOVER => Ok(PatchOp::SyncPopover {
+            node_id: d.read_u32()?,
+            open: d.read_bool()?,
+        }),
+        OP_FOCUS_NODE => Ok(PatchOp::FocusNode {
+            node_id: d.read_u32()?,
+            prevent_scroll: d.read_bool()?,
+        }),
+        _ => Err(ERR_INVALID_TAG),
+    })?;
+    let effects = d.read_vec(MAX_VEC_LEN, |d| match d.read_u8()? {
+        EFFECT_FETCH => Ok(EffectIntent::Fetch {
+            effect_id: d.read_u32()?,
+            actor_idx: d.read_u32()?,
+            op_kind: d.read_u8()?,
+            operation: d.read_str()?,
+            body_json: d.read_str()?,
+        }),
+        EFFECT_CANCEL => Ok(EffectIntent::Cancel {
+            effect_id: d.read_u32()?,
+        }),
+        EFFECT_TIMER => Ok(EffectIntent::Timer {
+            effect_id: d.read_u32()?,
+            delay_ms: d.read_u32()?,
+        }),
+        _ => Err(ERR_INVALID_TAG),
+    })?;
+    let telemetry = TelemetryStats {
+        vdom_nodes_live: d.read_u32()?,
+        patches_emitted: d.read_u32()?,
+        effects_emitted: d.read_u32()?,
+        active_effects: d.read_u32()?,
+        actions_total: d.read_u32()?,
+        renders_total: d.read_u32()?,
+        state_commits_total: d.read_u32()?,
+    };
+    d.finish()?;
+    Ok(ResponseFrame {
+        patches,
+        effects,
+        telemetry,
+    })
+}
+
+/// Deterministic binary encoders for `.wir` programs, events, responses, and frames.
+pub mod encode {
+    use super::*;
+
+    #[derive(Default)]
+    pub struct Encoder {
+        buf: Vec<u8>,
+    }
+
+    impl Encoder {
+        pub fn new() -> Self {
+            Self { buf: Vec::new() }
+        }
+
+        pub fn into_bytes(self) -> Vec<u8> {
+            self.buf
+        }
+
+        pub fn write_u8(&mut self, v: u8) {
+            self.buf.push(v);
+        }
+
+        pub fn write_bool(&mut self, v: bool) {
+            self.buf.push(u8::from(v));
+        }
+
+        pub fn write_u16(&mut self, v: u16) {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        pub fn write_u32(&mut self, v: u32) {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        pub fn write_i32(&mut self, v: i32) {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        pub fn write_f64(&mut self, v: f64) {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+
+        pub fn write_str(&mut self, s: &str) {
+            let len = u32::try_from(s.len()).unwrap_or(u32::MAX);
+            self.write_u32(len);
+            self.buf.extend_from_slice(s.as_bytes());
+        }
+
+        pub fn write_opt<T>(&mut self, opt: &Option<T>, f: impl FnOnce(&mut Self, &T)) {
+            match opt {
+                None => self.write_bool(false),
+                Some(v) => {
+                    self.write_bool(true);
+                    f(self, v);
+                }
+            }
+        }
+
+        pub fn write_vec<T>(&mut self, items: &[T], mut f: impl FnMut(&mut Self, &T)) {
+            let len = u32::try_from(items.len()).unwrap_or(u32::MAX);
+            self.write_u32(len);
+            for item in items {
+                f(self, item);
+            }
+        }
+
+        pub fn write_scalar(&mut self, s: &ScalarSpec) {
+            match s {
+                ScalarSpec::Json => self.write_u8(0),
+                ScalarSpec::Text {
+                    max_utf8_bytes,
+                    max_utf16_units,
+                } => {
+                    self.write_u8(1);
+                    self.write_u32(*max_utf8_bytes);
+                    self.write_opt(max_utf16_units, |e, &v| e.write_u32(v));
+                }
+                ScalarSpec::Integer { bits, signed } => {
+                    self.write_u8(2);
+                    self.write_u8(*bits);
+                    self.write_bool(*signed);
+                }
+                ScalarSpec::Decimal { precision, scale } => {
+                    self.write_u8(3);
+                    self.write_u16(*precision);
+                    self.write_u16(*scale);
+                }
+                ScalarSpec::Date => self.write_u8(4),
+                ScalarSpec::Instant => self.write_u8(5),
+                ScalarSpec::Uuid => self.write_u8(6),
+                ScalarSpec::Enum { values } => {
+                    self.write_u8(7);
+                    self.write_vec(values, |e, s| e.write_str(s));
+                }
+            }
+        }
+
+        pub fn write_value(&mut self, v: &Value) {
+            match v {
+                Value::Null => self.write_u8(0),
+                Value::Bool(b) => {
+                    self.write_u8(1);
+                    self.write_bool(*b);
+                }
+                Value::Num(n) => {
+                    self.write_u8(2);
+                    self.write_f64(*n);
+                }
+                Value::Text(s) => {
+                    self.write_u8(3);
+                    self.write_str(s);
+                }
+                Value::List(items) => {
+                    self.write_u8(4);
+                    self.write_vec(items, Self::write_value);
+                }
+                Value::Record(fields) => {
+                    self.write_u8(5);
+                    self.write_vec(fields, |e, (k, val)| {
+                        e.write_str(k);
+                        e.write_value(val);
+                    });
+                }
+            }
+        }
+
+        fn write_match_arm<T>(&mut self, arm: &MatchArm<T>, f: impl FnOnce(&mut Self, &T)) {
+            match &arm.pattern {
+                MatchPattern::Default => self.write_bool(true),
+                MatchPattern::Named(tag) => {
+                    self.write_bool(false);
+                    self.write_str(tag);
+                }
+            }
+            self.write_opt(&arm.binding, |e, b| e.write_str(b));
+            f(self, &arm.body);
+        }
+
+        pub fn write_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Literal(v) => {
+                    self.write_u8(0);
+                    self.write_value(v);
+                }
+                Expr::SrcState { scope, index, name } => {
+                    self.write_u8(1);
+                    self.write_opt(scope, |e, &v| e.write_u32(v));
+                    self.write_u32(*index);
+                    self.write_str(name);
+                }
+                Expr::SrcLocal { name } => {
+                    self.write_u8(2);
+                    self.write_str(name);
+                }
+                Expr::SrcResource { name, member } => {
+                    self.write_u8(3);
+                    self.write_str(name);
+                    self.write_str(member);
+                }
+                Expr::SrcAction { name, member } => {
+                    self.write_u8(4);
+                    self.write_str(name);
+                    self.write_str(member);
+                }
+                Expr::SrcData { store, field } => {
+                    self.write_u8(5);
+                    self.write_str(store);
+                    self.write_str(field);
+                }
+                Expr::SrcInteraction { event } => {
+                    self.write_u8(6);
+                    self.write_str(event);
+                }
+                Expr::Derived { index, name } => {
+                    self.write_u8(7);
+                    self.write_u32(*index);
+                    self.write_str(name);
+                }
+                Expr::Binary { op, lhs, rhs } => {
+                    self.write_u8(8);
+                    self.write_u8(*op as u8);
+                    self.write_expr(lhs);
+                    self.write_expr(rhs);
+                }
+                Expr::Unary { op, val } => {
+                    self.write_u8(9);
+                    self.write_u8(*op as u8);
+                    self.write_expr(val);
+                }
+                Expr::If { cond, yes, no } => {
+                    self.write_u8(10);
+                    self.write_expr(cond);
+                    self.write_expr(yes);
+                    self.write_expr(no);
+                }
+                Expr::Length(inner) => {
+                    self.write_u8(11);
+                    self.write_expr(inner);
+                }
+                Expr::Record(fields) => {
+                    self.write_u8(12);
+                    self.write_vec(fields, |e, (k, v)| {
+                        e.write_str(k);
+                        e.write_expr(v);
+                    });
+                }
+                Expr::List(items) => {
+                    self.write_u8(13);
+                    self.write_vec(items, Self::write_expr);
+                }
+                Expr::Field { base, name } => {
+                    self.write_u8(14);
+                    self.write_expr(base);
+                    self.write_str(name);
+                }
+                Expr::Call { name, args } => {
+                    self.write_u8(15);
+                    self.write_str(name);
+                    self.write_vec(args, Self::write_expr);
+                }
+                Expr::UserCall { name, args } => {
+                    self.write_u8(16);
+                    self.write_str(name);
+                    self.write_vec(args, Self::write_expr);
+                }
+                Expr::Let { bindings, body } => {
+                    self.write_u8(17);
+                    self.write_vec(bindings, |e, (n, v)| {
+                        e.write_str(n);
+                        e.write_expr(v);
+                    });
+                    self.write_expr(body);
+                }
+                Expr::Match {
+                    is_option,
+                    value,
+                    arms,
+                } => {
+                    self.write_u8(18);
+                    self.write_bool(*is_option);
+                    self.write_expr(value);
+                    self.write_vec(arms, |e, arm| e.write_match_arm(arm, Self::write_expr));
+                }
+                Expr::Transform {
+                    name,
+                    items,
+                    binding,
+                    body,
+                } => {
+                    self.write_u8(19);
+                    self.write_str(name);
+                    self.write_expr(items);
+                    self.write_str(binding);
+                    self.write_expr(body);
+                }
+                Expr::PairTransform {
+                    name,
+                    items,
+                    other,
+                    first,
+                    second,
+                    body,
+                } => {
+                    self.write_u8(20);
+                    self.write_str(name);
+                    self.write_expr(items);
+                    self.write_opt(other, |e, o| e.write_expr(o));
+                    self.write_str(first);
+                    self.write_str(second);
+                    self.write_expr(body);
+                }
+                Expr::Fold {
+                    items,
+                    initial,
+                    accumulator,
+                    binding,
+                    body,
+                } => {
+                    self.write_u8(21);
+                    self.write_expr(items);
+                    self.write_expr(initial);
+                    self.write_str(accumulator);
+                    self.write_str(binding);
+                    self.write_expr(body);
+                }
+                Expr::Reference {
+                    owner,
+                    declaration,
+                    key,
+                } => {
+                    self.write_u8(22);
+                    self.write_opt(owner, |e, o| e.write_expr(o));
+                    self.write_u32(*declaration);
+                    self.write_opt(key, |e, k| e.write_expr(k));
+                }
+            }
+        }
+
+        pub fn write_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Set { scope, path, value } => {
+                    self.write_u8(0);
+                    self.write_opt(scope, |e, &v| e.write_u32(v));
+                    self.write_vec(path, |e, s| e.write_str(s));
+                    self.write_expr(value);
+                }
+                Stmt::Update {
+                    scope,
+                    path,
+                    binding,
+                    current,
+                    value,
+                } => {
+                    self.write_u8(1);
+                    self.write_opt(scope, |e, &v| e.write_u32(v));
+                    self.write_vec(path, |e, s| e.write_str(s));
+                    self.write_str(binding);
+                    self.write_expr(current);
+                    self.write_expr(value);
+                }
+                Stmt::If { cond, yes, no } => {
+                    self.write_u8(2);
+                    self.write_expr(cond);
+                    self.write_vec(yes, Self::write_stmt);
+                    self.write_vec(no, Self::write_stmt);
+                }
+                Stmt::Match {
+                    is_option,
+                    value,
+                    arms,
+                } => {
+                    self.write_u8(3);
+                    self.write_bool(*is_option);
+                    self.write_expr(value);
+                    self.write_vec(arms, |e, arm| {
+                        e.write_match_arm(arm, |e2, stmts| e2.write_vec(stmts, Self::write_stmt));
+                    });
+                }
+                Stmt::For {
+                    binding,
+                    items,
+                    limit,
+                    body,
+                } => {
+                    self.write_u8(4);
+                    self.write_str(binding);
+                    self.write_expr(items);
+                    self.write_u32(*limit);
+                    self.write_vec(body, Self::write_stmt);
+                }
+                Stmt::Await {
+                    settled,
+                    effect,
+                    name,
+                    operation,
+                    argument,
+                } => {
+                    self.write_u8(5);
+                    self.write_bool(*settled);
+                    self.write_u8(*effect);
+                    self.write_opt(name, |e, n| e.write_str(n));
+                    self.write_str(operation);
+                    self.write_expr(argument);
+                }
+                Stmt::Refresh { name } => {
+                    self.write_u8(6);
+                    self.write_str(name);
+                }
+                Stmt::Cancel { name } => {
+                    self.write_u8(7);
+                    self.write_str(name);
+                }
+                Stmt::CancelAction { name } => {
+                    self.write_u8(8);
+                    self.write_str(name);
+                }
+                Stmt::ResourceCommand { command, name, key } => {
+                    self.write_u8(9);
+                    self.write_str(command);
+                    self.write_str(name);
+                    self.write_opt(key, Self::write_expr);
+                }
+                Stmt::Invalidate {
+                    query,
+                    input,
+                    result,
+                    predicate,
+                    targets,
+                } => {
+                    self.write_u8(10);
+                    self.write_str(query);
+                    self.write_str(input);
+                    self.write_str(result);
+                    self.write_expr(predicate);
+                    self.write_vec(targets, |e, s| e.write_str(s));
+                }
+                Stmt::Invoke {
+                    capability,
+                    store,
+                    field,
+                    argument,
+                } => {
+                    self.write_u8(11);
+                    self.write_str(capability);
+                    self.write_str(store);
+                    self.write_str(field);
+                    self.write_expr(argument);
+                }
+                Stmt::InvokeUpdate {
+                    capability,
+                    store,
+                    field,
+                    binding,
+                    current,
+                    value,
+                } => {
+                    self.write_u8(12);
+                    self.write_str(capability);
+                    self.write_str(store);
+                    self.write_str(field);
+                    self.write_str(binding);
+                    self.write_expr(current);
+                    self.write_expr(value);
+                }
+                Stmt::Emit {
+                    binding,
+                    target,
+                    argument,
+                    arguments,
+                } => {
+                    self.write_u8(13);
+                    self.write_str(binding);
+                    self.write_opt(target, |e, s| e.write_str(s));
+                    self.write_expr(argument);
+                    self.write_vec(arguments, Self::write_expr);
+                }
+            }
+        }
+
+        fn write_event_binding(&mut self, b: &EventBinding) {
+            self.write_str(&b.action);
+            self.write_vec(&b.arguments, Self::write_expr);
+            self.write_opt(&b.policy, |e, (p, s)| {
+                e.write_expr(p);
+                e.write_expr(s);
+            });
+        }
+
+        pub fn write_node(&mut self, node: &Node) {
+            match node {
+                Node::Text { value } => {
+                    self.write_u8(0);
+                    self.write_expr(value);
+                }
+                Node::Element {
+                    tag,
+                    attributes,
+                    binding,
+                    events,
+                    dynamic,
+                    children,
+                } => {
+                    self.write_u8(1);
+                    self.write_str(tag);
+                    self.write_vec(attributes, |e, (k, v)| {
+                        e.write_str(k);
+                        e.write_str(v);
+                    });
+                    self.write_opt(binding, |e, b| {
+                        e.write_str(&b.property);
+                        e.write_vec(&b.path, |e2, s| e2.write_str(s));
+                        e.write_expr(&b.value);
+                    });
+                    self.write_vec(events, |e, (ev, b)| {
+                        e.write_str(ev);
+                        e.write_event_binding(b);
+                    });
+                    self.write_vec(dynamic, |e, (k, v)| {
+                        e.write_str(k);
+                        e.write_expr(v);
+                    });
+                    self.write_vec(children, Self::write_node);
+                }
+                Node::If { condition, yes, no } => {
+                    self.write_u8(2);
+                    self.write_expr(condition);
+                    self.write_vec(yes, Self::write_node);
+                    self.write_vec(no, Self::write_node);
+                }
+                Node::Each {
+                    items,
+                    name,
+                    key,
+                    children,
+                } => {
+                    self.write_u8(3);
+                    self.write_expr(items);
+                    self.write_str(name);
+                    self.write_expr(key);
+                    self.write_vec(children, Self::write_node);
+                }
+                Node::Fragment { children } => {
+                    self.write_u8(4);
+                    self.write_vec(children, Self::write_node);
+                }
+                Node::Scope {
+                    name,
+                    instance,
+                    children,
+                } => {
+                    self.write_u8(5);
+                    self.write_str(name);
+                    self.write_u32(*instance);
+                    self.write_vec(children, Self::write_node);
+                }
+                Node::Slot { name, fallback } => {
+                    self.write_u8(6);
+                    self.write_str(name);
+                    self.write_vec(fallback, Self::write_node);
+                }
+                Node::Host {
+                    operation,
+                    argument,
+                    event,
+                    attributes,
+                } => {
+                    self.write_u8(7);
+                    self.write_str(operation);
+                    self.write_expr(argument);
+                    self.write_event_binding(event);
+                    self.write_vec(attributes, |e, (k, v)| {
+                        e.write_str(k);
+                        e.write_str(v);
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn encode_program(program: &Program) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.buf.extend_from_slice(&WIR_MAGIC);
+        e.write_u32(WIR_VERSION);
+        e.write_vec(&program.scalars, |e, (k, s)| {
+            e.write_str(k);
+            e.write_scalar(s);
+        });
+        e.write_vec(&program.operations, |e, op| {
+            e.write_str(&op.name);
+            e.write_u8(op.kind);
+            e.write_vec(&op.invalidates, |e2, (queries, when)| {
+                e2.write_vec(queries, |e3, s| e3.write_str(s));
+                e2.write_opt(when, |e3, w| e3.write_str(w));
+            });
+        });
+        e.write_vec(&program.data_stores, |e, store| {
+            e.write_str(&store.name);
+            e.write_vec(&store.fields, |e2, (k, v)| {
+                e2.write_str(k);
+                e2.write_value(v);
+            });
+        });
+        e.write_vec(&program.functions, |e, func| {
+            e.write_str(&func.name);
+            e.write_vec(&func.params, |e2, p| e2.write_str(p));
+            e.write_expr(&func.body);
+        });
+        e.write_vec(&program.actors, |e, actor| {
+            e.write_str(&actor.name);
+            e.write_vec(&actor.reads, |e2, s| e2.write_str(s));
+            e.write_vec(&actor.uses, |e2, s| e2.write_str(s));
+            e.write_vec(&actor.state, |e2, (k, v)| {
+                e2.write_str(k);
+                e2.write_value(v);
+            });
+            e.write_vec(&actor.scope_fields, |e2, (id, fields)| {
+                e2.write_u32(*id);
+                e2.write_vec(fields, |e3, (k, v)| {
+                    e3.write_str(k);
+                    e3.write_value(v);
+                });
+            });
+            e.write_vec(&actor.derived, |e2, (k, expr)| {
+                e2.write_str(k);
+                e2.write_expr(expr);
+            });
+            e.write_vec(&actor.resources, |e2, r| {
+                e2.write_str(&r.name);
+                e2.write_str(&r.operation);
+                e2.write_u8(r.op_kind);
+                e2.write_opt(&r.query, |e3, q| e3.write_str(q));
+                e2.write_expr(&r.argument);
+                e2.write_opt(&r.when, Encoder::write_expr);
+                e2.write_opt(&r.watch, Encoder::write_expr);
+                e2.write_opt(&r.ready, |e3, s| e3.write_str(s));
+                e2.write_opt(&r.family, |e3, f| {
+                    e3.write_str(&f.key);
+                    e3.write_u32(f.max_instances);
+                });
+                e2.write_opt(&r.cursor, |e3, c| {
+                    e3.write_opt(&c.revision, |e4, s| e4.write_str(s));
+                    e3.write_str(&c.input);
+                    e3.write_str(&c.items);
+                    e3.write_str(&c.key);
+                    e3.write_str(&c.next);
+                    e3.write_str(&c.more);
+                    e3.write_u32(c.max_pages);
+                    e3.write_u32(c.max_items);
+                    e3.write_u32(c.max_bytes);
+                });
+                e2.write_opt(&r.cache, |e3, c| {
+                    e3.write_u32(c.entries);
+                    e3.write_u32(c.max_bytes);
+                    e3.write_u32(c.stale_ms);
+                });
+                e2.write_vec(&r.data_parents, |e3, s| e3.write_str(s));
+            });
+            e.write_vec(&actor.resource_order, |e2, s| e2.write_str(s));
+            e.write_vec(&actor.interactions, |e2, i| {
+                e2.write_str(&i.name);
+                e2.write_str(&i.action);
+                e2.write_expr(&i.accept);
+            });
+            e.write_vec(&actor.actions, |e2, a| {
+                e2.write_str(&a.name);
+                e2.write_opt(&a.scope, |e3, &s| e3.write_u32(s));
+                e2.write_u8(a.concurrency);
+                e2.write_u8(a.lifetime);
+                e2.write_vec(&a.params, |e3, p| e3.write_str(p));
+                e2.write_vec(&a.body, Encoder::write_stmt);
+            });
+            e.write_vec(&actor.view, Encoder::write_node);
+        });
+        e.into_bytes()
+    }
+
+    pub fn encode_event_input(event: &EventInput) -> Vec<u8> {
+        let mut e = Encoder::new();
+        match event {
+            EventInput::DomEvent {
+                listener_id,
+                payload,
+            } => {
+                e.write_u8(0);
+                e.write_u32(*listener_id);
+                match payload {
+                    EventPayload::None { mods } => {
+                        e.write_u8(0);
+                        e.write_u8(*mods);
+                    }
+                    EventPayload::Input {
+                        value,
+                        checked,
+                        number,
+                    } => {
+                        e.write_u8(1);
+                        e.write_str(value);
+                        e.write_bool(*checked);
+                        e.write_opt(number, |enc, &n| enc.write_f64(n));
+                    }
+                    EventPayload::Key {
+                        key,
+                        code,
+                        mods,
+                        repeat,
+                        composing,
+                        value,
+                    } => {
+                        e.write_u8(2);
+                        e.write_str(key);
+                        e.write_str(code);
+                        e.write_u8(*mods);
+                        e.write_bool(*repeat);
+                        e.write_bool(*composing);
+                        e.write_str(value);
+                    }
+                    EventPayload::Pointer {
+                        mods,
+                        x,
+                        y,
+                        button,
+                        buttons,
+                        pointer_id,
+                    } => {
+                        e.write_u8(3);
+                        e.write_u8(*mods);
+                        e.write_f64(*x);
+                        e.write_f64(*y);
+                        e.write_i32(*button);
+                        e.write_u32(*buttons);
+                        e.write_i32(*pointer_id);
+                    }
+                    EventPayload::Toggle { open } => {
+                        e.write_u8(4);
+                        e.write_bool(*open);
+                    }
+                    EventPayload::Cancel { reason } => {
+                        e.write_u8(5);
+                        e.write_str(reason);
+                    }
+                    EventPayload::Json { json } => {
+                        e.write_u8(6);
+                        e.write_str(json);
+                    }
+                }
+            }
+            EventInput::DragDrop {
+                source_node_id,
+                target_node_id,
+            } => {
+                e.write_u8(1);
+                e.write_u32(*source_node_id);
+                e.write_u32(*target_node_id);
+            }
+        }
+        e.into_bytes()
+    }
+
+    pub fn encode_deliver_response(effect_id: u32, json: &str) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.write_u32(effect_id);
+        e.write_str(json);
+        e.into_bytes()
+    }
+
+    pub fn encode_deliver_error(effect_id: u32, code: &str, message: &str) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.write_u32(effect_id);
+        e.write_str(code);
+        e.write_str(message);
+        e.into_bytes()
+    }
+
+    pub fn encode_response_frame(
+        patches: &[PatchOp],
+        effects: &[EffectIntent],
+        telemetry: TelemetryStats,
+    ) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.write_u32(FRAME_MAGIC);
+        e.write_vec(patches, |e, patch| match patch {
+            PatchOp::MountRoot {
+                root_id,
+                actor_idx,
+                actor_name,
+            } => {
+                e.write_u8(OP_MOUNT_ROOT);
+                e.write_u32(*root_id);
+                e.write_u32(*actor_idx);
+                e.write_str(actor_name);
+            }
+            PatchOp::CreateElement {
+                node_id,
+                tag,
+                is_svg,
+            } => {
+                e.write_u8(OP_CREATE_ELEMENT);
+                e.write_u32(*node_id);
+                e.write_str(tag);
+                e.write_bool(*is_svg);
+            }
+            PatchOp::CreateText { node_id, text } => {
+                e.write_u8(OP_CREATE_TEXT);
+                e.write_u32(*node_id);
+                e.write_str(text);
+            }
+            PatchOp::SetText { node_id, text } => {
+                e.write_u8(OP_SET_TEXT);
+                e.write_u32(*node_id);
+                e.write_str(text);
+            }
+            PatchOp::SetAttr {
+                node_id,
+                name,
+                value,
+            } => {
+                e.write_u8(OP_SET_ATTR);
+                e.write_u32(*node_id);
+                e.write_str(name);
+                e.write_str(value);
+            }
+            PatchOp::RemoveAttr { node_id, name } => {
+                e.write_u8(OP_REMOVE_ATTR);
+                e.write_u32(*node_id);
+                e.write_str(name);
+            }
+            PatchOp::SetProp { node_id, prop } => {
+                e.write_u8(OP_SET_PROP);
+                e.write_u32(*node_id);
+                match prop {
+                    PropValue::Value(v) => {
+                        e.write_u8(0);
+                        e.write_str(v);
+                    }
+                    PropValue::Checked(b) => {
+                        e.write_u8(1);
+                        e.write_bool(*b);
+                    }
+                    PropValue::Disabled(b) => {
+                        e.write_u8(2);
+                        e.write_bool(*b);
+                    }
+                    PropValue::Hidden(b) => {
+                        e.write_u8(3);
+                        e.write_bool(*b);
+                    }
+                    PropValue::Inert(b) => {
+                        e.write_u8(4);
+                        e.write_bool(*b);
+                    }
+                    PropValue::ReadOnly(b) => {
+                        e.write_u8(5);
+                        e.write_bool(*b);
+                    }
+                    PropValue::Required(b) => {
+                        e.write_u8(6);
+                        e.write_bool(*b);
+                    }
+                    PropValue::Open(b) => {
+                        e.write_u8(7);
+                        e.write_bool(*b);
+                    }
+                }
+            }
+            PatchOp::SetEventListener {
+                node_id,
+                event_name,
+                listener_id,
+                policy_flags,
+            } => {
+                e.write_u8(OP_SET_EVENT_LISTENER);
+                e.write_u32(*node_id);
+                e.write_str(event_name);
+                e.write_u32(*listener_id);
+                e.write_u8(*policy_flags);
+            }
+            PatchOp::InsertChild {
+                parent_id,
+                child_id,
+                before_id,
+            } => {
+                e.write_u8(OP_INSERT_CHILD);
+                e.write_u32(*parent_id);
+                e.write_u32(*child_id);
+                e.write_u32(*before_id);
+            }
+            PatchOp::RemoveNode { node_id } => {
+                e.write_u8(OP_REMOVE_NODE);
+                e.write_u32(*node_id);
+            }
+            PatchOp::SyncDialog {
+                node_id,
+                open,
+                modal,
+            } => {
+                e.write_u8(OP_SYNC_DIALOG);
+                e.write_u32(*node_id);
+                e.write_bool(*open);
+                e.write_bool(*modal);
+            }
+            PatchOp::SyncPopover { node_id, open } => {
+                e.write_u8(OP_SYNC_POPOVER);
+                e.write_u32(*node_id);
+                e.write_bool(*open);
+            }
+            PatchOp::FocusNode {
+                node_id,
+                prevent_scroll,
+            } => {
+                e.write_u8(OP_FOCUS_NODE);
+                e.write_u32(*node_id);
+                e.write_bool(*prevent_scroll);
+            }
+        });
+        e.write_vec(effects, |e, eff| match eff {
+            EffectIntent::Fetch {
+                effect_id,
+                actor_idx,
+                op_kind,
+                operation,
+                body_json,
+            } => {
+                e.write_u8(EFFECT_FETCH);
+                e.write_u32(*effect_id);
+                e.write_u32(*actor_idx);
+                e.write_u8(*op_kind);
+                e.write_str(operation);
+                e.write_str(body_json);
+            }
+            EffectIntent::Cancel { effect_id } => {
+                e.write_u8(EFFECT_CANCEL);
+                e.write_u32(*effect_id);
+            }
+            EffectIntent::Timer {
+                effect_id,
+                delay_ms,
+            } => {
+                e.write_u8(EFFECT_TIMER);
+                e.write_u32(*effect_id);
+                e.write_u32(*delay_ms);
+            }
+        });
+        e.write_u32(telemetry.vdom_nodes_live);
+        e.write_u32(telemetry.patches_emitted);
+        e.write_u32(telemetry.effects_emitted);
+        e.write_u32(telemetry.active_effects);
+        e.write_u32(telemetry.actions_total);
+        e.write_u32(telemetry.renders_total);
+        e.write_u32(telemetry.state_commits_total);
+        e.into_bytes()
+    }
+}

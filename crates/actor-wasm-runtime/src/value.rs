@@ -1,0 +1,775 @@
+//! Bounded runtime value representation, scalar validation/normalization,
+//! structural comparison, and panic-free RFC 8259 JSON codec.
+
+use std::cmp::Ordering;
+
+pub const MAX_JSON_DEPTH: usize = 64;
+pub const MAX_JSON_NODES: usize = 100_000;
+pub const MAX_STR_BYTES: usize = 1_048_576;
+pub const MAX_LIST_ITEMS: usize = 8192;
+pub const MAX_RECORD_FIELDS: usize = 512;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Text(String),
+    List(Vec<Value>),
+    Record(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub fn record(fields: Vec<(String, Value)>) -> Self {
+        Self::Record(fields)
+    }
+
+    pub fn variant(tag: impl Into<String>, value: Value) -> Self {
+        Self::Record(vec![
+            ("tag".to_owned(), Self::Text(tag.into())),
+            ("value".to_owned(), value),
+        ])
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn as_num(&self) -> Option<f64> {
+        match self {
+            Self::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_list(&self) -> Option<&[Value]> {
+        match self {
+            Self::List(items) => Some(items.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn get_field(&self, name: &str) -> Option<&Value> {
+        match self {
+            Self::Record(fields) => fields.iter().find(|(k, _)| k == name).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn set_field(&mut self, name: &str, value: Value) -> bool {
+        match self {
+            Self::Record(fields) => {
+                if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == name) {
+                    *slot = value;
+                } else {
+                    fields.push((name.to_owned(), value));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    /// Formats a value identically to JS `String(v)` for text interpolation and `text(v)`.
+    pub fn to_display_string(&self) -> String {
+        match self {
+            Self::Null => "null".to_owned(),
+            Self::Bool(true) => "true".to_owned(),
+            Self::Bool(false) => "false".to_owned(),
+            Self::Num(n) => format_js_number(*n),
+            Self::Text(s) => s.clone(),
+            Self::List(items) => items
+                .iter()
+                .map(Self::to_display_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            Self::Record(_) => "[object Object]".to_owned(),
+        }
+    }
+
+    /// Deep structural equality (order-independent for Record keys, IEEE numeric match).
+    pub fn structural_eq(&self, other: &Self) -> bool {
+        self.structural_eq_depth(other, 0)
+    }
+
+    fn structural_eq_depth(&self, other: &Self, depth: usize) -> bool {
+        if depth > MAX_JSON_DEPTH {
+            return false;
+        }
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Num(a), Self::Num(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::List(a), Self::List(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.structural_eq_depth(y, depth + 1))
+            }
+            (Self::Record(a), Self::Record(b)) => {
+                if a.len() != b.len() {
+                    return false;
+                }
+                a.iter().all(|(k, v)| {
+                    b.iter()
+                        .find(|(bk, _)| bk == k)
+                        .is_some_and(|(_, bv)| v.structural_eq_depth(bv, depth + 1))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// Deterministic ordering for `sort_by`, `sort_desc_by`, and `compare`.
+    pub fn cmp_order(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Null, Self::Null) => Ordering::Equal,
+            (Self::Null, _) => Ordering::Less,
+            (_, Self::Null) => Ordering::Greater,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::Num(a), Self::Num(b)) => a.total_cmp(b),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            _ => self.to_json_string().cmp(&other.to_json_string()),
+        }
+    }
+
+    /// Canonical deterministic JSON string (record keys sorted for stable cache/identity keys).
+    pub fn to_canonical_json(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out, true, 0);
+        out
+    }
+
+    /// Standard JSON string preserving field order.
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_json(&mut out, false, 0);
+        out
+    }
+
+    fn write_json(&self, out: &mut String, sort_keys: bool, depth: usize) {
+        if depth > MAX_JSON_DEPTH {
+            out.push_str("null");
+            return;
+        }
+        match self {
+            Self::Null => out.push_str("null"),
+            Self::Bool(true) => out.push_str("true"),
+            Self::Bool(false) => out.push_str("false"),
+            Self::Num(n) => {
+                if n.is_finite() {
+                    out.push_str(&format_js_number(*n));
+                } else {
+                    out.push_str("null");
+                }
+            }
+            Self::Text(s) => write_json_str(out, s),
+            Self::List(items) => {
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    item.write_json(out, sort_keys, depth + 1);
+                }
+                out.push(']');
+            }
+            Self::Record(fields) => {
+                out.push('{');
+                if sort_keys {
+                    let mut indices: Vec<usize> = (0..fields.len()).collect();
+                    indices.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
+                    for (pos, idx) in indices.into_iter().enumerate() {
+                        if pos > 0 {
+                            out.push(',');
+                        }
+                        let (k, v) = &fields[idx];
+                        write_json_str(out, k);
+                        out.push(':');
+                        v.write_json(out, sort_keys, depth + 1);
+                    }
+                } else {
+                    for (idx, (k, v)) in fields.iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        write_json_str(out, k);
+                        out.push(':');
+                        v.write_json(out, sort_keys, depth + 1);
+                    }
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+pub fn format_js_number(n: f64) -> String {
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    if n.is_nan() {
+        return "NaN".to_owned();
+    }
+    if n.is_infinite() {
+        return if n.is_sign_positive() {
+            "Infinity".to_owned()
+        } else {
+            "-Infinity".to_owned()
+        };
+    }
+    if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 {
+        return format!("{}", n as i64);
+    }
+    format!("{n}")
+}
+
+fn write_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let code = c as u32;
+                out.push_str(&format!("\\u{code:04x}"));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Scalar specifications mirroring `wodget::values::Scalar`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScalarSpec {
+    Json,
+    Text {
+        max_utf8_bytes: u32,
+        max_utf16_units: Option<u32>,
+    },
+    Integer {
+        bits: u8,
+        signed: bool,
+    },
+    Decimal {
+        precision: u16,
+        scale: u16,
+    },
+    Date,
+    Instant,
+    Uuid,
+    Enum {
+        values: Vec<String>,
+    },
+}
+
+impl ScalarSpec {
+    pub fn normalize(&self, s: &str) -> Option<String> {
+        match self {
+            Self::Json => parse_json(s).ok().map(|_| s.to_owned()),
+            Self::Text {
+                max_utf8_bytes,
+                max_utf16_units,
+            } => {
+                let bytes_ok = s.len() <= (*max_utf8_bytes as usize);
+                let utf16_ok = max_utf16_units
+                    .is_none_or(|limit| s.encode_utf16().count() <= (limit as usize));
+                (bytes_ok && utf16_ok).then(|| s.to_owned())
+            }
+            Self::Integer { bits, signed } => {
+                let n = parse_exact_integer(s)?;
+                let (min, max) = match (*bits, *signed) {
+                    (8, true) => (i8::MIN as i128, i8::MAX as i128),
+                    (8, false) => (0, u8::MAX as i128),
+                    (16, true) => (i16::MIN as i128, i16::MAX as i128),
+                    (16, false) => (0, u16::MAX as i128),
+                    (32, true) => (i32::MIN as i128, i32::MAX as i128),
+                    (32, false) => (0, u32::MAX as i128),
+                    (64, true) => (i64::MIN as i128, i64::MAX as i128),
+                    (64, false) => (0, u64::MAX as i128),
+                    _ => return None,
+                };
+                (n >= min && n <= max).then(|| n.to_string())
+            }
+            Self::Decimal { precision, scale } => normalize_decimal(s, *precision, *scale),
+            Self::Date => validate_date(s).then(|| s.to_owned()),
+            Self::Instant => normalize_instant(s),
+            Self::Uuid => {
+                let valid = s.len() == 36
+                    && s.bytes().enumerate().all(|(i, c)| {
+                        if matches!(i, 8 | 13 | 18 | 23) {
+                            c == b'-'
+                        } else {
+                            c.is_ascii_hexdigit()
+                        }
+                    });
+                valid.then(|| s.to_ascii_lowercase())
+            }
+            Self::Enum { values } => values.iter().find(|v| v.as_str() == s).cloned(),
+        }
+    }
+
+    pub fn checked_add(&self, a: &str, b: &str) -> Option<String> {
+        let a = self.normalize(a)?;
+        let b = self.normalize(b)?;
+        match self {
+            Self::Integer { .. } => {
+                let sum = parse_exact_integer(&a)?.checked_add(parse_exact_integer(&b)?)?;
+                self.normalize(&sum.to_string())
+            }
+            Self::Decimal { precision, scale } => {
+                let va = parse_decimal_i128(&a, *precision, *scale)?;
+                let vb = parse_decimal_i128(&b, *precision, *scale)?;
+                let sum = va.checked_add(vb)?;
+                let formatted = format_decimal_i128(sum, *scale);
+                self.normalize(&formatted)
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_exact_integer(s: &str) -> Option<i128> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty()
+        || digits.len() > 38
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<i128>().ok()
+}
+
+fn parse_decimal_i128(s: &str, precision: u16, scale: u16) -> Option<i128> {
+    let (whole, frac) = if scale == 0 {
+        (s, "")
+    } else {
+        s.split_once('.')?
+    };
+    let digits = whole.strip_prefix('-').unwrap_or(whole);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || frac.len() != usize::from(scale)
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut mag = String::with_capacity(digits.len() + frac.len());
+    mag.push_str(digits);
+    mag.push_str(frac);
+    let trimmed = mag.trim_start_matches('0');
+    if trimmed.len() > usize::from(precision) {
+        return None;
+    }
+    let mut combined = String::with_capacity(whole.len() + frac.len());
+    combined.push_str(whole);
+    combined.push_str(frac);
+    combined.parse::<i128>().ok()
+}
+
+fn format_decimal_i128(n: i128, scale: u16) -> String {
+    if scale == 0 {
+        return n.to_string();
+    }
+    let neg = n < 0;
+    let mag = n.unsigned_abs().to_string();
+    let scale_usize = usize::from(scale);
+    let padded = if mag.len() <= scale_usize {
+        format!("{}{mag}", "0".repeat(scale_usize + 1 - mag.len()))
+    } else {
+        mag
+    };
+    let split = padded.len() - scale_usize;
+    format!(
+        "{}{}.{}",
+        if neg { "-" } else { "" },
+        &padded[..split],
+        &padded[split..]
+    )
+}
+
+fn normalize_decimal(s: &str, precision: u16, scale: u16) -> Option<String> {
+    if precision <= 38 {
+        let val = parse_decimal_i128(s, precision, scale)?;
+        return Some(format_decimal_i128(val, scale));
+    }
+    let (whole, frac) = if scale == 0 {
+        (s, "")
+    } else {
+        s.split_once('.')?
+    };
+    let digits = whole.strip_prefix('-').unwrap_or(whole);
+    if digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+        || frac.len() != usize::from(scale)
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let total_sig = format!("{digits}{frac}");
+    if total_sig.trim_start_matches('0').len() > usize::from(precision) {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn leap_year(y: i64) -> bool {
+    y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+}
+
+fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 => {
+            if leap_year(y) {
+                29
+            } else {
+                28
+            }
+        }
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => 0,
+    }
+}
+
+fn validate_date(s: &str) -> bool {
+    if s.len() != 10 {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    if !bytes
+        .iter()
+        .enumerate()
+        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let (Ok(y), Ok(m), Ok(d)) = (
+        s[..4].parse::<i64>(),
+        s[5..7].parse::<i64>(),
+        s[8..10].parse::<i64>(),
+    ) else {
+        return false;
+    };
+    y >= 1 && (1..=12).contains(&m) && d >= 1 && d <= month_days(y, m)
+}
+
+fn normalize_instant(s: &str) -> Option<String> {
+    if !(20..=35).contains(&s.len()) || !s.is_ascii() {
+        return None;
+    }
+    if !validate_date(&s[..10]) {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let h: i64 = s[11..13].parse().ok()?;
+    let min: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    if h > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let tail = &s[19..];
+    if let Some(frac) = tail.strip_suffix('Z')
+        && (frac.is_empty()
+            || (frac.starts_with('.')
+                && frac.len() > 1
+                && frac.len() <= 10
+                && frac[1..].bytes().all(|b| b.is_ascii_digit())))
+    {
+        return Some(s.to_owned());
+    }
+    None
+}
+
+/// Panic-free, bounded RFC 8259 JSON parser into `Value`.
+pub fn parse_json(input: &str) -> Result<Value, &'static str> {
+    if input.len() > MAX_STR_BYTES {
+        return Err("json exceeds size limit");
+    }
+    let mut parser = JsonParser {
+        bytes: input.as_bytes(),
+        pos: 0,
+        nodes: 0,
+    };
+    parser.skip_ws();
+    let val = parser.parse_value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing characters after json");
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    nodes: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let b = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn bump_node(&mut self) -> Result<(), &'static str> {
+        self.nodes += 1;
+        if self.nodes > MAX_JSON_NODES {
+            return Err("json node limit exceeded");
+        }
+        Ok(())
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<Value, &'static str> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("json depth exceeded");
+        }
+        self.bump_node()?;
+        self.skip_ws();
+        match self.peek().ok_or("unexpected eof")? {
+            b'n' => self.parse_literal(b"null").map(|()| Value::Null),
+            b't' => self.parse_literal(b"true").map(|()| Value::Bool(true)),
+            b'f' => self.parse_literal(b"false").map(|()| Value::Bool(false)),
+            b'"' => self.parse_string().map(Value::Text),
+            b'[' => self.parse_array(depth + 1),
+            b'{' => self.parse_object(depth + 1),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err("invalid json token"),
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8]) -> Result<(), &'static str> {
+        let end = self.pos.checked_add(lit.len()).ok_or("unexpected eof")?;
+        if self.bytes.get(self.pos..end) == Some(lit) {
+            self.pos = end;
+            Ok(())
+        } else {
+            Err("invalid json literal")
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<Value, &'static str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid json number"),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid json fraction");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("invalid json exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad utf8")?;
+        let n: f64 = slice.parse().map_err(|_| "bad float")?;
+        if !n.is_finite() {
+            return Err("non-finite json number");
+        }
+        Ok(Value::Num(n))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, &'static str> {
+        let mut acc: u16 = 0;
+        for _ in 0..4 {
+            let b = self.next().ok_or("truncated unicode escape")?;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("invalid hex escape"),
+            };
+            acc = (acc << 4) | digit;
+        }
+        Ok(acc)
+    }
+
+    fn parse_string(&mut self) -> Result<String, &'static str> {
+        if self.next() != Some(b'"') {
+            return Err("expected quote");
+        }
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.next().ok_or("truncated escape")?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                                return Err("unpaired high surrogate");
+                            }
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate");
+                            }
+                            let cp = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            let ch = char::from_u32(cp).ok_or("invalid surrogate pair")?;
+                            out.push(ch);
+                        } else if (0xDC00..=0xDFFF).contains(&code) {
+                            return Err("unexpected low surrogate");
+                        } else {
+                            let ch = char::from_u32(u32::from(code)).ok_or("invalid scalar")?;
+                            out.push(ch);
+                        }
+                    }
+                    _ => return Err("unknown escape"),
+                }
+            } else if b < 0x20 {
+                return Err("unescaped control char");
+            } else {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c == b'"' || c == b'\\' || c < 0x20 {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let seg = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| "invalid utf8 in json string")?;
+                out.push_str(seg);
+            }
+            if out.len() > MAX_STR_BYTES {
+                return Err("json string too large");
+            }
+        }
+        Err("unterminated json string")
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<Value, &'static str> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(Value::List(items));
+        }
+        loop {
+            if items.len() >= MAX_LIST_ITEMS {
+                return Err("json array limit exceeded");
+            }
+            items.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.next() {
+                Some(b',') => continue,
+                Some(b']') => return Ok(Value::List(items)),
+                _ => return Err("expected ',' or ']' in json array"),
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<Value, &'static str> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut fields: Vec<(String, Value)> = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(Value::Record(fields));
+        }
+        loop {
+            if fields.len() >= MAX_RECORD_FIELDS {
+                return Err("json object limit exceeded");
+            }
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.next() != Some(b':') {
+                return Err("expected ':' in json object");
+            }
+            let val = self.parse_value(depth)?;
+            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == &key) {
+                *slot = val;
+            } else {
+                fields.push((key, val));
+            }
+            self.skip_ws();
+            match self.next() {
+                Some(b',') => continue,
+                Some(b'}') => return Ok(Value::Record(fields)),
+                _ => return Err("expected ',' or '}' in json object"),
+            }
+        }
+    }
+}

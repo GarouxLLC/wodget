@@ -1,0 +1,212 @@
+//! Linear-memory session orchestrator combining the `Vm` and `VdomEngine`
+//! behind panic-free, bounded byte-slice entry points.
+
+use crate::{
+    ir_bin::{
+        ERR_BAD_INPUT_LEN, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES,
+        PatchOp, TelemetryStats, decode_deliver_error, decode_deliver_response, decode_event_input,
+        decode_program, encode::encode_response_frame,
+    },
+    vdom::VdomEngine,
+    vm::Vm,
+};
+
+struct LoadedSession {
+    vm: Vm,
+    vdom: VdomEngine,
+    mounted: bool,
+}
+
+pub struct Runtime {
+    input: Vec<u8>,
+    output: Vec<u8>,
+    session: Option<LoadedSession>,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Runtime {
+    pub const fn new() -> Self {
+        Self {
+            input: Vec::new(),
+            output: Vec::new(),
+            session: None,
+        }
+    }
+
+    pub fn reserve_input(&mut self, len: usize) -> Option<*mut u8> {
+        if len > MAX_INPUT_BYTES {
+            return None;
+        }
+        if self.input.len() < len {
+            self.input.resize(len, 0);
+        }
+        Some(self.input.as_mut_ptr())
+    }
+
+    pub fn output(&self) -> &[u8] {
+        &self.output
+    }
+
+    pub fn set_input_bytes(&mut self, bytes: &[u8]) -> Result<usize, i32> {
+        if bytes.len() > MAX_INPUT_BYTES {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        self.input.clear();
+        self.input.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    pub fn load_program_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let program = match decode_program(&self.input[..len]) {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        let actor_count = program.actors.len();
+        let vm = Vm::new(program);
+        let vdom = VdomEngine::new(actor_count);
+        self.session = Some(LoadedSession {
+            vm,
+            vdom,
+            mounted: false,
+        });
+        i32::try_from(actor_count).unwrap_or(i32::MAX)
+    }
+
+    pub fn mount(&mut self) -> i32 {
+        self.output.clear();
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        session.vm.flush_all_resources();
+        let patches = session.vdom.mount_all(&mut session.vm);
+        session.mounted = true;
+        self.write_frame(patches);
+        0
+    }
+
+    pub fn dispatch_event_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let event = match decode_event_input(&self.input[..len]) {
+            Ok(ev) => ev,
+            Err(code) => return code,
+        };
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted {
+            return ERR_UNINITIALIZED;
+        }
+        let patches = match session.vdom.dispatch_event(&mut session.vm, event) {
+            Ok(p) => p,
+            Err(code) => return code,
+        };
+        self.write_frame(patches);
+        0
+    }
+
+    pub fn deliver_response_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let (effect_id, json) = match decode_deliver_response(&self.input[..len]) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted {
+            return ERR_UNINITIALIZED;
+        }
+        if session.vm.deliver_response(effect_id, &json).is_err() {
+            return ERR_JSON_PARSE;
+        }
+        let patches = session.vdom.render_dirty(&mut session.vm);
+        self.write_frame(patches);
+        0
+    }
+
+    pub fn deliver_error_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let (effect_id, code, message) = match decode_deliver_error(&self.input[..len]) {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted {
+            return ERR_UNINITIALIZED;
+        }
+        session.vm.deliver_error(effect_id, &code, &message);
+        let patches = session.vdom.render_dirty(&mut session.vm);
+        self.write_frame(patches);
+        0
+    }
+
+    pub fn cancel_effect(&mut self, effect_id: u32) -> i32 {
+        self.output.clear();
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted {
+            return ERR_UNINITIALIZED;
+        }
+        session.vm.deliver_error(effect_id, "cancelled", "");
+        let patches = session.vdom.render_dirty(&mut session.vm);
+        self.write_frame(patches);
+        0
+    }
+
+    pub fn dispose(&mut self) -> i32 {
+        self.output.clear();
+        if let Some(mut session) = self.session.take() {
+            session.vm.dispose_all();
+            let effects = session.vm.take_effects();
+            let telemetry = TelemetryStats {
+                vdom_nodes_live: 0,
+                patches_emitted: 0,
+                effects_emitted: u32::try_from(effects.len()).unwrap_or(u32::MAX),
+                active_effects: 0,
+                actions_total: session.vm.actions_total,
+                renders_total: session.vdom.renders_total,
+                state_commits_total: session.vm.state_commits_total,
+            };
+            self.output = encode_response_frame(&[], &effects, telemetry);
+        }
+        0
+    }
+
+    fn write_frame(&mut self, patches: Vec<PatchOp>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let effects = session.vm.take_effects();
+        let telemetry = TelemetryStats {
+            vdom_nodes_live: session.vdom.live_node_count,
+            patches_emitted: u32::try_from(patches.len()).unwrap_or(u32::MAX),
+            effects_emitted: u32::try_from(effects.len()).unwrap_or(u32::MAX),
+            active_effects: u32::try_from(session.vm.pending_effects.len()).unwrap_or(u32::MAX),
+            actions_total: session.vm.actions_total,
+            renders_total: session.vdom.renders_total,
+            state_commits_total: session.vm.state_commits_total,
+        };
+        self.output = encode_response_frame(&patches, &effects, telemetry);
+    }
+}

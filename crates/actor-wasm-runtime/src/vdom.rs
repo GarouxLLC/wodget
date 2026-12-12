@@ -1,0 +1,1520 @@
+//! Deterministic Virtual-DOM renderer & keyed differ emitting flat binary
+//! `PatchOp` commands. WASM never touches the browser DOM directly.
+
+use crate::{
+    ir_bin::{
+        EventBinding, EventInput, EventPayload, Expr, FieldBinding, Node, POLICY_INPUT_BINDING,
+        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, POLICY_SUBMIT, PatchOp, PropValue,
+    },
+    value::Value,
+    vm::{EvalBudget, Vm, event_payload_to_value},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const FIRST_VDOM_NODE_ID: u32 = 1024;
+pub const MAX_VDOM_NODES: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PropKey {
+    Value,
+    Checked,
+    Disabled,
+    Hidden,
+    Inert,
+    ReadOnly,
+    Required,
+    Open,
+}
+
+#[derive(Clone, Debug)]
+pub enum ListenerKind {
+    Action {
+        actor_idx: usize,
+        binding: Box<EventBinding>,
+        locals: Vec<(String, Value)>,
+        scope_tag: String,
+    },
+    FieldBind {
+        actor_idx: usize,
+        scope: Option<u32>,
+        property: String,
+        path: Vec<String>,
+        locals: Vec<(String, Value)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct DragEndpoint {
+    pub actor_idx: usize,
+    pub interaction: String,
+    pub key: String,
+    pub value: Value,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PendingListener {
+    event_name: String,
+    policy_flags: u8,
+    kind: ListenerKind,
+}
+
+#[derive(Clone, Debug)]
+struct PendingDrag {
+    is_source: bool,
+    endpoint: DragEndpoint,
+}
+
+#[derive(Clone, Debug)]
+struct DesiredElement {
+    tag: String,
+    is_svg: bool,
+    attrs: BTreeMap<String, String>,
+    props: BTreeMap<PropKey, PropValue>,
+    listeners: Vec<PendingListener>,
+    dialog_open: Option<bool>,
+    popover_open: Option<bool>,
+    drag: Option<PendingDrag>,
+    children: Vec<DesiredNode>,
+}
+
+/// Pure desired VDOM tree evaluated from an actor's `ir::Node` tree.
+#[derive(Clone, Debug)]
+enum DesiredNode {
+    Text {
+        text: String,
+    },
+    Element(Box<DesiredElement>),
+    If {
+        taken: bool,
+        children: Vec<DesiredNode>,
+    },
+    Each {
+        rows: Vec<(String, Vec<DesiredNode>)>,
+    },
+    Group {
+        children: Vec<DesiredNode>,
+    },
+}
+
+/// Mounted VDOM tree with allocated DOM `node_id`s and `listener_id`s.
+#[derive(Clone, Debug)]
+enum LiveNode {
+    Text {
+        node_id: u32,
+        text: String,
+    },
+    Element {
+        node_id: u32,
+        tag: String,
+        is_svg: bool,
+        attrs: BTreeMap<String, String>,
+        props: BTreeMap<PropKey, PropValue>,
+        listeners: BTreeMap<String, (u32, u8)>,
+        dialog_open: Option<bool>,
+        popover_open: Option<bool>,
+        children: Vec<LiveNode>,
+    },
+    If {
+        taken: bool,
+        children: Vec<LiveNode>,
+    },
+    Each {
+        rows: Vec<(String, Vec<LiveNode>)>,
+    },
+    Group {
+        children: Vec<LiveNode>,
+    },
+}
+
+impl LiveNode {
+    fn first_dom_id(&self) -> Option<u32> {
+        match self {
+            Self::Text { node_id, .. } | Self::Element { node_id, .. } => Some(*node_id),
+            Self::If { children, .. } | Self::Group { children } => first_dom_id_slice(children),
+            Self::Each { rows } => rows.iter().find_map(|(_, nodes)| first_dom_id_slice(nodes)),
+        }
+    }
+
+    fn collect_top_dom_ids(&self, out: &mut Vec<u32>) {
+        match self {
+            Self::Text { node_id, .. } | Self::Element { node_id, .. } => out.push(*node_id),
+            Self::If { children, .. } | Self::Group { children } => {
+                for c in children {
+                    c.collect_top_dom_ids(out);
+                }
+            }
+            Self::Each { rows } => {
+                for (_, nodes) in rows {
+                    for c in nodes {
+                        c.collect_top_dom_ids(out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn first_dom_id_slice(nodes: &[LiveNode]) -> Option<u32> {
+    nodes.iter().find_map(LiveNode::first_dom_id)
+}
+
+pub struct VdomEngine {
+    actor_trees: Vec<Vec<LiveNode>>,
+    next_node_id: u32,
+    next_listener_id: u32,
+    pub live_node_count: u32,
+    pub renders_total: u32,
+    pub listeners: BTreeMap<u32, ListenerKind>,
+    pub drag_sources: BTreeMap<u32, DragEndpoint>,
+    pub drag_targets: BTreeMap<u32, DragEndpoint>,
+}
+
+impl VdomEngine {
+    pub fn new(actor_count: usize) -> Self {
+        Self {
+            actor_trees: vec![Vec::new(); actor_count],
+            next_node_id: FIRST_VDOM_NODE_ID,
+            next_listener_id: 1,
+            live_node_count: 0,
+            renders_total: 0,
+            listeners: BTreeMap::new(),
+            drag_sources: BTreeMap::new(),
+            drag_targets: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_node_id(&mut self) -> u32 {
+        let id = self.next_node_id;
+        self.next_node_id = self.next_node_id.wrapping_add(1).max(FIRST_VDOM_NODE_ID);
+        self.live_node_count = self.live_node_count.saturating_add(1);
+        id
+    }
+
+    fn alloc_listener_id(&mut self) -> u32 {
+        let id = self.next_listener_id;
+        self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
+        id
+    }
+
+    pub fn mount_all(&mut self, vm: &mut Vm) -> Vec<PatchOp> {
+        let mut patches = Vec::new();
+        for actor_idx in 0..vm.actors.len() {
+            let root_id = (actor_idx as u32) + 1;
+            let actor_name = vm.program.actors[actor_idx].name.clone();
+            patches.push(PatchOp::MountRoot {
+                root_id,
+                actor_idx: actor_idx as u32,
+                actor_name,
+            });
+            self.render_actor(vm, actor_idx, &mut patches);
+        }
+        patches
+    }
+
+    pub fn render_dirty(&mut self, vm: &mut Vm) -> Vec<PatchOp> {
+        let mut patches = Vec::new();
+        for actor_idx in 0..vm.actors.len() {
+            if vm.actors[actor_idx].dirty {
+                self.render_actor(vm, actor_idx, &mut patches);
+            }
+        }
+        patches
+    }
+
+    fn render_actor(&mut self, vm: &mut Vm, actor_idx: usize, patches: &mut Vec<PatchOp>) {
+        self.renders_total = self.renders_total.saturating_add(1);
+        vm.actors[actor_idx].dirty = false;
+
+        let view_nodes = vm.program.actors[actor_idx].view.clone();
+        let derived_len = vm.program.actors[actor_idx].derived.len();
+        let mut derived_cache = vec![None; derived_len];
+        let mut derived_visiting = vec![false; derived_len];
+        let mut budget = EvalBudget::default();
+        let mut live_scopes = BTreeSet::new();
+        let mut locals = vec![("$path".to_owned(), Value::Text(String::new()))];
+
+        let desired = eval_nodes(
+            vm,
+            actor_idx,
+            &view_nodes,
+            &mut locals,
+            "",
+            false,
+            false,
+            &mut derived_cache,
+            &mut derived_visiting,
+            &mut budget,
+            &mut live_scopes,
+        );
+        vm.prune_dead_scopes(actor_idx, &live_scopes);
+
+        let root_id = (actor_idx as u32) + 1;
+        let old_tree = std::mem::take(&mut self.actor_trees[actor_idx]);
+        let new_tree = self.diff_children(root_id, old_tree, desired, 0, patches);
+        self.actor_trees[actor_idx] = new_tree;
+    }
+
+    pub fn dispatch_event(&mut self, vm: &mut Vm, input: EventInput) -> Result<Vec<PatchOp>, i32> {
+        match input {
+            EventInput::DomEvent {
+                listener_id,
+                payload,
+            } => {
+                let Some(listener) = self.listeners.get(&listener_id).cloned() else {
+                    // Stale listener from a concurrently removed node: safe no-op.
+                    return Ok(Vec::new());
+                };
+                match listener {
+                    ListenerKind::FieldBind {
+                        actor_idx,
+                        scope,
+                        property,
+                        path,
+                        locals,
+                    } => {
+                        let new_val = match (&payload, property.as_str()) {
+                            (EventPayload::Input { value, .. }, "value") => {
+                                Value::Text(value.clone())
+                            }
+                            (EventPayload::Input { checked, .. }, "checked") => {
+                                Value::Bool(*checked)
+                            }
+                            _ => event_payload_to_value(&payload),
+                        };
+                        vm.assign_state_path(actor_idx, scope, &locals, &path, new_val);
+                        vm.flush_all_resources();
+                    }
+                    ListenerKind::Action {
+                        actor_idx,
+                        binding,
+                        locals,
+                        scope_tag,
+                    } => {
+                        let interaction = event_payload_to_value(&payload);
+                        let mut evaluated = Vec::with_capacity(binding.arguments.len());
+                        for arg_expr in &binding.arguments {
+                            let val = vm
+                                .eval_expr_fresh(
+                                    actor_idx,
+                                    arg_expr,
+                                    &locals,
+                                    Some(&interaction),
+                                    &scope_tag,
+                                )
+                                .unwrap_or(Value::Null);
+                            evaluated.push(val);
+                        }
+                        vm.dispatch_action(actor_idx, &binding.action, evaluated);
+                        vm.flush_all_resources();
+                    }
+                }
+            }
+            EventInput::DragDrop {
+                source_node_id,
+                target_node_id,
+            } => {
+                let (Some(src), Some(dst)) = (
+                    self.drag_sources.get(&source_node_id).cloned(),
+                    self.drag_targets.get(&target_node_id).cloned(),
+                ) else {
+                    return Ok(Vec::new());
+                };
+                if src.disabled
+                    || dst.disabled
+                    || src.actor_idx != dst.actor_idx
+                    || src.interaction != dst.interaction
+                {
+                    return Ok(Vec::new());
+                }
+                vm.dispatch_drag_drop(src.actor_idx, &src.interaction, src.value, dst.value);
+            }
+        }
+        Ok(self.render_dirty(vm))
+    }
+
+    fn mount_node(
+        &mut self,
+        parent_id: u32,
+        desired: DesiredNode,
+        before_id: u32,
+        patches: &mut Vec<PatchOp>,
+    ) -> LiveNode {
+        match desired {
+            DesiredNode::Text { text } => {
+                let node_id = self.alloc_node_id();
+                patches.push(PatchOp::CreateText {
+                    node_id,
+                    text: text.clone(),
+                });
+                patches.push(PatchOp::InsertChild {
+                    parent_id,
+                    child_id: node_id,
+                    before_id,
+                });
+                LiveNode::Text { node_id, text }
+            }
+            DesiredNode::Element(el) => {
+                let DesiredElement {
+                    tag,
+                    is_svg,
+                    attrs,
+                    props,
+                    listeners,
+                    dialog_open,
+                    popover_open,
+                    drag,
+                    children,
+                } = *el;
+                let node_id = self.alloc_node_id();
+                patches.push(PatchOp::CreateElement {
+                    node_id,
+                    tag: tag.clone(),
+                    is_svg,
+                });
+                for (name, value) in &attrs {
+                    patches.push(PatchOp::SetAttr {
+                        node_id,
+                        name: name.clone(),
+                        value: value.clone(),
+                    });
+                }
+                for prop in props.values() {
+                    patches.push(PatchOp::SetProp {
+                        node_id,
+                        prop: prop.clone(),
+                    });
+                }
+                let mut live_listeners = BTreeMap::new();
+                for pl in listeners {
+                    let lid = self.alloc_listener_id();
+                    self.listeners.insert(lid, pl.kind);
+                    patches.push(PatchOp::SetEventListener {
+                        node_id,
+                        event_name: pl.event_name.clone(),
+                        listener_id: lid,
+                        policy_flags: pl.policy_flags,
+                    });
+                    live_listeners.insert(pl.event_name, (lid, pl.policy_flags));
+                }
+                if let Some(d) = drag {
+                    if d.is_source {
+                        self.drag_sources.insert(node_id, d.endpoint);
+                    } else {
+                        self.drag_targets.insert(node_id, d.endpoint);
+                    }
+                }
+                let live_children = self.mount_children(node_id, children, 0, patches);
+                patches.push(PatchOp::InsertChild {
+                    parent_id,
+                    child_id: node_id,
+                    before_id,
+                });
+                if let Some(open) = dialog_open {
+                    patches.push(PatchOp::SyncDialog {
+                        node_id,
+                        open,
+                        modal: true,
+                    });
+                }
+                if let Some(open) = popover_open {
+                    patches.push(PatchOp::SyncPopover { node_id, open });
+                }
+                LiveNode::Element {
+                    node_id,
+                    tag,
+                    is_svg,
+                    attrs,
+                    props,
+                    listeners: live_listeners,
+                    dialog_open,
+                    popover_open,
+                    children: live_children,
+                }
+            }
+            DesiredNode::If { taken, children } => {
+                let live_children = self.mount_children(parent_id, children, before_id, patches);
+                LiveNode::If {
+                    taken,
+                    children: live_children,
+                }
+            }
+            DesiredNode::Group { children } => {
+                let live_children = self.mount_children(parent_id, children, before_id, patches);
+                LiveNode::Group {
+                    children: live_children,
+                }
+            }
+            DesiredNode::Each { rows } => {
+                let mut live_rows = Vec::with_capacity(rows.len());
+                for (key, nodes) in rows {
+                    let live = self.mount_children(parent_id, nodes, before_id, patches);
+                    live_rows.push((key, live));
+                }
+                LiveNode::Each { rows: live_rows }
+            }
+        }
+    }
+
+    fn mount_children(
+        &mut self,
+        parent_id: u32,
+        desired: Vec<DesiredNode>,
+        after_id: u32,
+        patches: &mut Vec<PatchOp>,
+    ) -> Vec<LiveNode> {
+        let mut live_nodes = Vec::with_capacity(desired.len());
+        for node in desired {
+            let live = self.mount_node(parent_id, node, after_id, patches);
+            live_nodes.push(live);
+        }
+        live_nodes
+    }
+
+    fn remove_node(&mut self, node: LiveNode, patches: &mut Vec<PatchOp>) {
+        match node {
+            LiveNode::Text { node_id, .. } => {
+                self.live_node_count = self.live_node_count.saturating_sub(1);
+                patches.push(PatchOp::RemoveNode { node_id });
+            }
+            LiveNode::Element {
+                node_id,
+                listeners,
+                children,
+                ..
+            } => {
+                // Clean up nested metadata before removing the root element.
+                self.cleanup_subtree_metadata(&children);
+                for (_, (lid, _)) in listeners {
+                    self.listeners.remove(&lid);
+                }
+                self.drag_sources.remove(&node_id);
+                self.drag_targets.remove(&node_id);
+                self.live_node_count = self.live_node_count.saturating_sub(1);
+                patches.push(PatchOp::RemoveNode { node_id });
+            }
+            LiveNode::If { children, .. } | LiveNode::Group { children } => {
+                for c in children {
+                    self.remove_node(c, patches);
+                }
+            }
+            LiveNode::Each { rows } => {
+                for (_, nodes) in rows {
+                    for c in nodes {
+                        self.remove_node(c, patches);
+                    }
+                }
+            }
+        }
+    }
+
+    fn cleanup_subtree_metadata(&mut self, nodes: &[LiveNode]) {
+        for node in nodes {
+            match node {
+                LiveNode::Text { .. } => {
+                    self.live_node_count = self.live_node_count.saturating_sub(1);
+                }
+                LiveNode::Element {
+                    node_id,
+                    listeners,
+                    children,
+                    ..
+                } => {
+                    self.cleanup_subtree_metadata(children);
+                    for (lid, _) in listeners.values() {
+                        self.listeners.remove(lid);
+                    }
+                    self.drag_sources.remove(node_id);
+                    self.drag_targets.remove(node_id);
+                    self.live_node_count = self.live_node_count.saturating_sub(1);
+                }
+                LiveNode::If { children, .. } | LiveNode::Group { children } => {
+                    self.cleanup_subtree_metadata(children);
+                }
+                LiveNode::Each { rows } => {
+                    for (_, row_nodes) in rows {
+                        self.cleanup_subtree_metadata(row_nodes);
+                    }
+                }
+            }
+        }
+    }
+
+    fn diff_children(
+        &mut self,
+        parent_id: u32,
+        old_nodes: Vec<LiveNode>,
+        new_nodes: Vec<DesiredNode>,
+        after_id: u32,
+        patches: &mut Vec<PatchOp>,
+    ) -> Vec<LiveNode> {
+        let old_len = old_nodes.len();
+        let new_len = new_nodes.len();
+        let common = old_len.min(new_len);
+
+        let mut old_iter = old_nodes.into_iter();
+        let mut old_common: Vec<LiveNode> = old_iter.by_ref().take(common).collect();
+        for extra in old_iter {
+            self.remove_node(extra, patches);
+        }
+
+        let mut new_iter = new_nodes.into_iter();
+        let new_common: Vec<DesiredNode> = new_iter.by_ref().take(common).collect();
+        let new_tail: Vec<DesiredNode> = new_iter.collect();
+
+        let live_tail = self.mount_children(parent_id, new_tail, after_id, patches);
+        let mut anchor = first_dom_id_slice(&live_tail).unwrap_or(after_id);
+
+        let mut rev_head = Vec::with_capacity(common);
+        for new_node in new_common.into_iter().rev() {
+            let old_node = old_common.pop().expect("common len matches");
+            let live = self.diff_node(parent_id, old_node, new_node, anchor, patches);
+            if let Some(first) = live.first_dom_id() {
+                anchor = first;
+            }
+            rev_head.push(live);
+        }
+        rev_head.reverse();
+        rev_head.extend(live_tail);
+        rev_head
+    }
+
+    fn diff_node(
+        &mut self,
+        parent_id: u32,
+        old: LiveNode,
+        new: DesiredNode,
+        after_id: u32,
+        patches: &mut Vec<PatchOp>,
+    ) -> LiveNode {
+        match (old, new) {
+            (
+                LiveNode::Text {
+                    node_id,
+                    text: old_text,
+                },
+                DesiredNode::Text { text: new_text },
+            ) => {
+                if old_text != new_text {
+                    patches.push(PatchOp::SetText {
+                        node_id,
+                        text: new_text.clone(),
+                    });
+                }
+                LiveNode::Text {
+                    node_id,
+                    text: new_text,
+                }
+            }
+            (
+                LiveNode::Element {
+                    node_id,
+                    tag: old_tag,
+                    is_svg: old_svg,
+                    attrs: old_attrs,
+                    props: old_props,
+                    listeners: mut old_listeners,
+                    dialog_open: old_dialog,
+                    popover_open: old_popover,
+                    children: old_children,
+                },
+                DesiredNode::Element(el),
+            ) if old_tag == el.tag && old_svg == el.is_svg => {
+                let DesiredElement {
+                    tag: new_tag,
+                    is_svg: new_svg,
+                    attrs: new_attrs,
+                    props: new_props,
+                    listeners: new_listeners,
+                    dialog_open: new_dialog,
+                    popover_open: new_popover,
+                    drag: new_drag,
+                    children: new_children,
+                } = *el;
+                // Diff attributes.
+                for k in old_attrs.keys() {
+                    if !new_attrs.contains_key(k) {
+                        patches.push(PatchOp::RemoveAttr {
+                            node_id,
+                            name: k.clone(),
+                        });
+                    }
+                }
+                for (k, v) in &new_attrs {
+                    if old_attrs.get(k) != Some(v) {
+                        patches.push(PatchOp::SetAttr {
+                            node_id,
+                            name: k.clone(),
+                            value: v.clone(),
+                        });
+                    }
+                }
+
+                // Diff props.
+                for (k, v) in &new_props {
+                    if old_props.get(k) != Some(v) {
+                        patches.push(PatchOp::SetProp {
+                            node_id,
+                            prop: v.clone(),
+                        });
+                    }
+                }
+                // Reset removed boolean props to false.
+                for k in old_props.keys() {
+                    if !new_props.contains_key(k) {
+                        let reset = match k {
+                            PropKey::Value => PropValue::Value(String::new()),
+                            PropKey::Checked => PropValue::Checked(false),
+                            PropKey::Disabled => PropValue::Disabled(false),
+                            PropKey::Hidden => PropValue::Hidden(false),
+                            PropKey::Inert => PropValue::Inert(false),
+                            PropKey::ReadOnly => PropValue::ReadOnly(false),
+                            PropKey::Required => PropValue::Required(false),
+                            PropKey::Open => PropValue::Open(false),
+                        };
+                        patches.push(PatchOp::SetProp {
+                            node_id,
+                            prop: reset,
+                        });
+                    }
+                }
+
+                // Diff listeners in-place (keeps existing listener_id & avoids DOM churn!).
+                let mut live_listeners = BTreeMap::new();
+                for pl in new_listeners {
+                    if let Some((lid, old_flags)) = old_listeners.remove(&pl.event_name) {
+                        self.listeners.insert(lid, pl.kind);
+                        if old_flags != pl.policy_flags {
+                            patches.push(PatchOp::SetEventListener {
+                                node_id,
+                                event_name: pl.event_name.clone(),
+                                listener_id: lid,
+                                policy_flags: pl.policy_flags,
+                            });
+                        }
+                        live_listeners.insert(pl.event_name, (lid, pl.policy_flags));
+                    } else {
+                        let lid = self.alloc_listener_id();
+                        self.listeners.insert(lid, pl.kind);
+                        patches.push(PatchOp::SetEventListener {
+                            node_id,
+                            event_name: pl.event_name.clone(),
+                            listener_id: lid,
+                            policy_flags: pl.policy_flags,
+                        });
+                        live_listeners.insert(pl.event_name, (lid, pl.policy_flags));
+                    }
+                }
+                for (removed_ev, (lid, _)) in old_listeners {
+                    self.listeners.remove(&lid);
+                    patches.push(PatchOp::SetEventListener {
+                        node_id,
+                        event_name: removed_ev,
+                        listener_id: 0,
+                        policy_flags: 0,
+                    });
+                }
+
+                // Update drag endpoint in WASM memory.
+                self.drag_sources.remove(&node_id);
+                self.drag_targets.remove(&node_id);
+                if let Some(d) = new_drag {
+                    if d.is_source {
+                        self.drag_sources.insert(node_id, d.endpoint);
+                    } else {
+                        self.drag_targets.insert(node_id, d.endpoint);
+                    }
+                }
+
+                // Diff children inside this element.
+                let live_children =
+                    self.diff_children(node_id, old_children, new_children, 0, patches);
+
+                if new_dialog != old_dialog
+                    && let Some(open) = new_dialog
+                {
+                    patches.push(PatchOp::SyncDialog {
+                        node_id,
+                        open,
+                        modal: true,
+                    });
+                }
+                if new_popover != old_popover
+                    && let Some(open) = new_popover
+                {
+                    patches.push(PatchOp::SyncPopover { node_id, open });
+                }
+
+                LiveNode::Element {
+                    node_id,
+                    tag: new_tag,
+                    is_svg: new_svg,
+                    attrs: new_attrs,
+                    props: new_props,
+                    listeners: live_listeners,
+                    dialog_open: new_dialog,
+                    popover_open: new_popover,
+                    children: live_children,
+                }
+            }
+            (
+                LiveNode::If {
+                    taken: old_taken,
+                    children: old_children,
+                },
+                DesiredNode::If {
+                    taken: new_taken,
+                    children: new_children,
+                },
+            ) => {
+                let live_children = if old_taken == new_taken {
+                    self.diff_children(parent_id, old_children, new_children, after_id, patches)
+                } else {
+                    for c in old_children {
+                        self.remove_node(c, patches);
+                    }
+                    self.mount_children(parent_id, new_children, after_id, patches)
+                };
+                LiveNode::If {
+                    taken: new_taken,
+                    children: live_children,
+                }
+            }
+            (
+                LiveNode::Group {
+                    children: old_children,
+                },
+                DesiredNode::Group {
+                    children: new_children,
+                },
+            ) => {
+                let live_children =
+                    self.diff_children(parent_id, old_children, new_children, after_id, patches);
+                LiveNode::Group {
+                    children: live_children,
+                }
+            }
+            (LiveNode::Each { rows: old_rows }, DesiredNode::Each { rows: new_rows }) => {
+                // Keyed list diff!
+                let new_key_set: BTreeSet<&str> =
+                    new_rows.iter().map(|(k, _)| k.as_str()).collect();
+                let mut old_map: BTreeMap<String, (usize, Vec<LiveNode>)> = BTreeMap::new();
+                for (old_idx, (k, nodes)) in old_rows.into_iter().enumerate() {
+                    if new_key_set.contains(k.as_str()) {
+                        old_map.insert(k, (old_idx, nodes));
+                    } else {
+                        for c in nodes {
+                            self.remove_node(c, patches);
+                        }
+                    }
+                }
+
+                // Walk new_rows right-to-left maintaining exact DOM `anchor` and
+                // tracking minimum `old_idx` seen to the right so out-of-order rows
+                // are moved in-place via `InsertChild` without recreating DOM nodes.
+                let mut rev_live_rows = Vec::with_capacity(new_rows.len());
+                let mut anchor = after_id;
+                let mut min_old_idx_right = usize::MAX;
+
+                for (key, desired_row) in new_rows.into_iter().rev() {
+                    let live_row = if let Some((old_idx, old_row)) = old_map.remove(&key) {
+                        let patched =
+                            self.diff_children(parent_id, old_row, desired_row, anchor, patches);
+                        if old_idx > min_old_idx_right {
+                            // Row moved relative to its right neighbor: relocate top-level DOM nodes!
+                            let mut dom_ids = Vec::new();
+                            for n in &patched {
+                                n.collect_top_dom_ids(&mut dom_ids);
+                            }
+                            for dom_id in dom_ids {
+                                patches.push(PatchOp::InsertChild {
+                                    parent_id,
+                                    child_id: dom_id,
+                                    before_id: anchor,
+                                });
+                            }
+                        } else {
+                            min_old_idx_right = old_idx;
+                        }
+                        patched
+                    } else {
+                        self.mount_children(parent_id, desired_row, anchor, patches)
+                    };
+                    if let Some(first) = first_dom_id_slice(&live_row) {
+                        anchor = first;
+                    }
+                    rev_live_rows.push((key, live_row));
+                }
+                rev_live_rows.reverse();
+                LiveNode::Each {
+                    rows: rev_live_rows,
+                }
+            }
+            (old_other, new_other) => {
+                self.remove_node(old_other, patches);
+                self.mount_node(parent_id, new_other, after_id, patches)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_nodes(
+    vm: &mut Vm,
+    actor_idx: usize,
+    nodes: &[Node],
+    locals: &mut Vec<(String, Value)>,
+    scope_tag: &str,
+    in_svg: bool,
+    drag_disabled: bool,
+    derived_cache: &mut [Option<Value>],
+    derived_visiting: &mut [bool],
+    budget: &mut EvalBudget,
+    live_scopes: &mut BTreeSet<String>,
+) -> Vec<DesiredNode> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for (idx, node) in nodes.iter().enumerate() {
+        out.push(eval_node(
+            vm,
+            actor_idx,
+            node,
+            idx,
+            locals,
+            scope_tag,
+            in_svg,
+            drag_disabled,
+            derived_cache,
+            derived_visiting,
+            budget,
+            live_scopes,
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_node(
+    vm: &mut Vm,
+    actor_idx: usize,
+    node: &Node,
+    sibling_idx: usize,
+    locals: &mut Vec<(String, Value)>,
+    scope_tag: &str,
+    in_svg: bool,
+    drag_disabled: bool,
+    derived_cache: &mut [Option<Value>],
+    derived_visiting: &mut [bool],
+    budget: &mut EvalBudget,
+    live_scopes: &mut BTreeSet<String>,
+) -> DesiredNode {
+    match node {
+        Node::Text { value } => {
+            let text = vm
+                .eval_expr(
+                    actor_idx,
+                    value,
+                    locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                )
+                .map_or_else(|_| String::new(), |v| v.to_display_string());
+            DesiredNode::Text { text }
+        }
+        Node::Element {
+            tag,
+            attributes,
+            binding,
+            events,
+            dynamic,
+            children,
+        } => {
+            let is_svg = tag == "svg"
+                || (in_svg
+                    && matches!(
+                        tag.as_str(),
+                        "g" | "circle"
+                            | "rect"
+                            | "line"
+                            | "path"
+                            | "text"
+                            | "polyline"
+                            | "polygon"
+                            | "defs"
+                            | "use"
+                    ));
+
+            let mut attrs = BTreeMap::new();
+            let mut props = BTreeMap::new();
+            let mut dialog_open = None;
+            let mut popover_open = None;
+            let mut local_drag_disabled = drag_disabled;
+            let mut drag_surface: Option<String> = None;
+            let mut drag_source_inter: Option<String> = None;
+            let mut drag_target_inter: Option<String> = None;
+            let mut drag_key: Option<String> = None;
+            let mut drag_value: Option<Value> = None;
+            let mut drag_label: Option<String> = None;
+
+            for (k, v) in attributes {
+                match k.as_str() {
+                    "drag:surface" => {
+                        drag_surface = Some(v.clone());
+                        attrs.insert("data-drag-surface".to_owned(), v.clone());
+                    }
+                    "drag:source" => {
+                        drag_source_inter = Some(v.clone());
+                        attrs.insert("data-drag-source".to_owned(), v.clone());
+                    }
+                    "drag:target" => {
+                        drag_target_inter = Some(v.clone());
+                        attrs.insert("data-drag-target".to_owned(), v.clone());
+                    }
+                    "drag:preview" => {
+                        attrs.insert("data-drag-preview".to_owned(), v.clone());
+                    }
+                    "drag:animate" => {
+                        attrs.insert("data-drag-animate".to_owned(), v.clone());
+                    }
+                    _ => {
+                        attrs.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            let mut is_disabled = false;
+
+            for (k, expr) in dynamic {
+                let val = vm
+                    .eval_expr(
+                        actor_idx,
+                        expr,
+                        locals,
+                        None,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        0,
+                    )
+                    .unwrap_or(Value::Null);
+
+                match k.as_str() {
+                    "drag:disabled" => {
+                        let d = val.as_bool().unwrap_or(false);
+                        local_drag_disabled = local_drag_disabled || d;
+                        attrs.insert(
+                            "data-drag-disabled".to_owned(),
+                            if d { "true" } else { "false" }.to_owned(),
+                        );
+                    }
+                    "drag:key" => {
+                        let s = val.to_display_string();
+                        attrs.insert("data-drag-key".to_owned(), s.clone());
+                        drag_key = Some(s);
+                    }
+                    "drag:label" => {
+                        let s = val.to_display_string();
+                        attrs.insert("data-drag-label".to_owned(), s.clone());
+                        drag_label = Some(s);
+                    }
+                    "drag:value" => {
+                        drag_value = Some(val);
+                    }
+                    "drag:surface" => {
+                        let s = val.to_display_string();
+                        drag_surface = Some(s.clone());
+                        attrs.insert("data-drag-surface".to_owned(), s);
+                    }
+                    "drag:source" => {
+                        let s = val.to_display_string();
+                        drag_source_inter = Some(s.clone());
+                        attrs.insert("data-drag-source".to_owned(), s);
+                    }
+                    "drag:target" => {
+                        let s = val.to_display_string();
+                        drag_target_inter = Some(s.clone());
+                        attrs.insert("data-drag-target".to_owned(), s);
+                    }
+                    "ref" => {
+                        if let Value::Text(id) = val
+                            && !id.is_empty()
+                        {
+                            attrs.insert("id".to_owned(), id);
+                        }
+                    }
+                    "disabled" => {
+                        let b = val.as_bool().unwrap_or(false);
+                        is_disabled = b;
+                        props.insert(PropKey::Disabled, PropValue::Disabled(b));
+                    }
+                    "checked" => {
+                        props.insert(
+                            PropKey::Checked,
+                            PropValue::Checked(val.as_bool().unwrap_or(false)),
+                        );
+                    }
+                    "hidden" => {
+                        props.insert(
+                            PropKey::Hidden,
+                            PropValue::Hidden(val.as_bool().unwrap_or(false)),
+                        );
+                    }
+                    "inert" => {
+                        props.insert(
+                            PropKey::Inert,
+                            PropValue::Inert(val.as_bool().unwrap_or(false)),
+                        );
+                    }
+                    "readonly" => {
+                        props.insert(
+                            PropKey::ReadOnly,
+                            PropValue::ReadOnly(val.as_bool().unwrap_or(false)),
+                        );
+                    }
+                    "required" => {
+                        props.insert(
+                            PropKey::Required,
+                            PropValue::Required(val.as_bool().unwrap_or(false)),
+                        );
+                    }
+                    "open" if tag == "dialog" => {
+                        dialog_open = Some(val.as_bool().unwrap_or(false));
+                    }
+                    "open" if tag == "details" => {
+                        props.insert(
+                            PropKey::Open,
+                            PropValue::Open(val.as_bool().unwrap_or(false)),
+                        );
+                    }
+                    "popover" => {
+                        popover_open = Some(val.as_bool().unwrap_or(false));
+                    }
+                    "value" if matches!(tag.as_str(), "input" | "textarea" | "select") => {
+                        let s = if val.is_null() {
+                            String::new()
+                        } else {
+                            val.to_display_string()
+                        };
+                        props.insert(PropKey::Value, PropValue::Value(s));
+                    }
+                    "for" | "aria-controls" | "aria-describedby" | "aria-labelledby" => {
+                        let formatted = format_ref_attr(&val);
+                        if !formatted.is_empty() {
+                            attrs.insert(k.clone(), formatted);
+                        }
+                    }
+                    other if other.starts_with("route:") || other.starts_with("external:") => {
+                        // Ignore specialized navigation attrs or map href if string.
+                        if let Value::Text(href) = val {
+                            attrs.insert("href".to_owned(), href);
+                        }
+                    }
+                    _ => {
+                        if !val.is_null() {
+                            attrs.insert(k.clone(), val.to_display_string());
+                        }
+                    }
+                }
+            }
+
+            let mut pending_listeners = Vec::new();
+            let mut explicit_events = BTreeSet::new();
+
+            for (ev_name, ev_binding) in events {
+                explicit_events.insert(ev_name.clone());
+                let mut flags = 0u8;
+                if ev_name == "submit" {
+                    flags |= POLICY_SUBMIT | POLICY_PREVENT_DEFAULT;
+                }
+                if let Some((prevent_expr, stop_expr)) = &ev_binding.policy {
+                    if vm
+                        .eval_expr(
+                            actor_idx,
+                            prevent_expr,
+                            locals,
+                            None,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            0,
+                        )
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        flags |= POLICY_PREVENT_DEFAULT;
+                    }
+                    if vm
+                        .eval_expr(
+                            actor_idx,
+                            stop_expr,
+                            locals,
+                            None,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            0,
+                        )
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        flags |= POLICY_STOP_PROPAGATION;
+                    }
+                }
+                let dom_ev = if ev_name == "textkeydown" {
+                    "keydown".to_owned()
+                } else {
+                    ev_name.clone()
+                };
+                pending_listeners.push(PendingListener {
+                    event_name: dom_ev,
+                    policy_flags: flags,
+                    kind: ListenerKind::Action {
+                        actor_idx,
+                        binding: Box::new(ev_binding.clone()),
+                        locals: locals.clone(),
+                        scope_tag: scope_tag.to_owned(),
+                    },
+                });
+            }
+
+            if let Some(FieldBinding {
+                property,
+                path,
+                value,
+            }) = binding
+            {
+                let cur_val = vm
+                    .eval_expr(
+                        actor_idx,
+                        value,
+                        locals,
+                        None,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        0,
+                    )
+                    .unwrap_or(Value::Null);
+                let target_scope = match value {
+                    Expr::SrcState { scope, .. } => *scope,
+                    _ => None,
+                };
+                if property == "checked" {
+                    props.insert(
+                        PropKey::Checked,
+                        PropValue::Checked(cur_val.as_bool().unwrap_or(false)),
+                    );
+                    if !explicit_events.contains("change") {
+                        pending_listeners.push(PendingListener {
+                            event_name: "change".to_owned(),
+                            policy_flags: POLICY_INPUT_BINDING,
+                            kind: ListenerKind::FieldBind {
+                                actor_idx,
+                                scope: target_scope,
+                                property: property.clone(),
+                                path: path.clone(),
+                                locals: locals.clone(),
+                            },
+                        });
+                    }
+                } else {
+                    let s = if cur_val.is_null() {
+                        String::new()
+                    } else {
+                        cur_val.to_display_string()
+                    };
+                    props.insert(PropKey::Value, PropValue::Value(s));
+                    let bind_ev = if tag == "select" { "change" } else { "input" };
+                    if !explicit_events.contains(bind_ev) {
+                        pending_listeners.push(PendingListener {
+                            event_name: bind_ev.to_owned(),
+                            policy_flags: POLICY_INPUT_BINDING,
+                            kind: ListenerKind::FieldBind {
+                                actor_idx,
+                                scope: target_scope,
+                                property: property.clone(),
+                                path: path.clone(),
+                                locals: locals.clone(),
+                            },
+                        });
+                    }
+                }
+            }
+
+            let drag = if let Some(inter) = drag_source_inter {
+                let effective_disabled = local_drag_disabled || is_disabled;
+                attrs.insert(
+                    "draggable".to_owned(),
+                    if effective_disabled { "false" } else { "true" }.to_owned(),
+                );
+                if let Some(label) = &drag_label {
+                    attrs
+                        .entry("data-drag-label".to_owned())
+                        .or_insert_with(|| label.clone());
+                }
+                Some(PendingDrag {
+                    is_source: true,
+                    endpoint: DragEndpoint {
+                        actor_idx,
+                        interaction: inter,
+                        key: drag_key.unwrap_or_default(),
+                        value: drag_value.unwrap_or(Value::Null),
+                        disabled: effective_disabled,
+                    },
+                })
+            } else if let Some(inter) = drag_target_inter {
+                let _ = drag_surface;
+                Some(PendingDrag {
+                    is_source: false,
+                    endpoint: DragEndpoint {
+                        actor_idx,
+                        interaction: inter,
+                        key: drag_key.unwrap_or_default(),
+                        value: drag_value.unwrap_or(Value::Null),
+                        disabled: local_drag_disabled,
+                    },
+                })
+            } else {
+                None
+            };
+
+            let child_desired = eval_nodes(
+                vm,
+                actor_idx,
+                children,
+                locals,
+                scope_tag,
+                is_svg,
+                local_drag_disabled,
+                derived_cache,
+                derived_visiting,
+                budget,
+                live_scopes,
+            );
+
+            DesiredNode::Element(Box::new(DesiredElement {
+                tag: tag.clone(),
+                is_svg,
+                attrs,
+                props,
+                listeners: pending_listeners,
+                dialog_open,
+                popover_open,
+                drag,
+                children: child_desired,
+            }))
+        }
+        Node::If { condition, yes, no } => {
+            let taken = vm
+                .eval_expr(
+                    actor_idx,
+                    condition,
+                    locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                )
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let branch = if taken { yes } else { no };
+            let children = eval_nodes(
+                vm,
+                actor_idx,
+                branch,
+                locals,
+                scope_tag,
+                in_svg,
+                drag_disabled,
+                derived_cache,
+                derived_visiting,
+                budget,
+                live_scopes,
+            );
+            DesiredNode::If { taken, children }
+        }
+        Node::Each {
+            items,
+            name,
+            key,
+            children,
+        } => {
+            let list_val = vm
+                .eval_expr(
+                    actor_idx,
+                    items,
+                    locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                )
+                .unwrap_or(Value::List(Vec::new()));
+            let list = list_val.as_list().unwrap_or(&[]);
+            let mut rows = Vec::with_capacity(list.len());
+            let mut seen_keys = BTreeSet::new();
+            let base_path = locals
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "$path")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+
+            for item in list {
+                let saved = locals.len();
+                locals.push((name.clone(), item.clone()));
+                let key_val = vm
+                    .eval_expr(
+                        actor_idx,
+                        key,
+                        locals,
+                        None,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        0,
+                    )
+                    .map_or_else(|_| String::new(), |v| v.to_display_string());
+                if !seen_keys.insert(key_val.clone()) {
+                    locals.truncate(saved);
+                    continue;
+                }
+                let row_path = format!("{base_path}/e{sibling_idx}:{key_val}");
+                locals.push(("$path".to_owned(), Value::Text(row_path.clone())));
+                let row_children = eval_nodes(
+                    vm,
+                    actor_idx,
+                    children,
+                    locals,
+                    &row_path,
+                    in_svg,
+                    drag_disabled,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    live_scopes,
+                );
+                locals.truncate(saved);
+                rows.push((key_val, row_children));
+            }
+            DesiredNode::Each { rows }
+        }
+        Node::Fragment { children } => DesiredNode::Group {
+            children: eval_nodes(
+                vm,
+                actor_idx,
+                children,
+                locals,
+                scope_tag,
+                in_svg,
+                drag_disabled,
+                derived_cache,
+                derived_visiting,
+                budget,
+                live_scopes,
+            ),
+        },
+        Node::Scope {
+            instance, children, ..
+        } => {
+            let base_path = locals
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "$path")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let scope_path = format!("{base_path}/c{instance}");
+            live_scopes.insert(scope_path.clone());
+            vm.ensure_scope_initialized(actor_idx, *instance, &scope_path);
+
+            let saved = locals.len();
+            locals.push(("$path".to_owned(), Value::Text(scope_path.clone())));
+            locals.push((format!("$scope{instance}"), Value::Text(scope_path.clone())));
+            let rendered = eval_nodes(
+                vm,
+                actor_idx,
+                children,
+                locals,
+                &scope_path,
+                in_svg,
+                drag_disabled,
+                derived_cache,
+                derived_visiting,
+                budget,
+                live_scopes,
+            );
+            locals.truncate(saved);
+            DesiredNode::Group { children: rendered }
+        }
+        Node::Slot { fallback, .. } => DesiredNode::Group {
+            children: eval_nodes(
+                vm,
+                actor_idx,
+                fallback,
+                locals,
+                scope_tag,
+                in_svg,
+                drag_disabled,
+                derived_cache,
+                derived_visiting,
+                budget,
+                live_scopes,
+            ),
+        },
+        Node::Host {
+            operation,
+            attributes,
+            ..
+        } => {
+            let mut attrs = BTreeMap::new();
+            attrs.insert("data-host".to_owned(), operation.clone());
+            for (k, v) in attributes {
+                attrs.insert(k.clone(), v.clone());
+            }
+            DesiredNode::Element(Box::new(DesiredElement {
+                tag: "div".to_owned(),
+                is_svg: false,
+                attrs,
+                props: BTreeMap::new(),
+                listeners: Vec::new(),
+                dialog_open: None,
+                popover_open: None,
+                drag: None,
+                children: Vec::new(),
+            }))
+        }
+    }
+}
+
+fn format_ref_attr(val: &Value) -> String {
+    match val {
+        Value::Null => String::new(),
+        Value::Text(s) => s.clone(),
+        Value::List(items) => items
+            .iter()
+            .filter_map(|v| match v {
+                Value::Text(s) if !s.is_empty() => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        other => other.to_display_string(),
+    }
+}
