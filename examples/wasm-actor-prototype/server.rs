@@ -1,21 +1,30 @@
-//! Loopback HTTP server for the Two-WASM-Module Actor Showcase.
+//! Loopback HTTP server for the Two-WASM-Module Actor Showcase & Head-to-Head
+//! Classic JS+SES Benchmark Suite.
 //!
-//! Serves ONLY:
-//! - `/actor_wasm_runtime.wasm` (compiled Wodget actor VM + VDOM differ)
-//! - `/fetch_broker_wasm.wasm` (Verus-verified `O(1)` fetch security monitor)
-//! - `/dom-shell.js` (ultra-thin binary DOM patch applier + event shell)
-//! - `/hud.css` (telemetry HUD stylesheet)
-//! - `/apps/<id>/` (`index.html`, `app.css`, `app.wir`, `config.json`) — ZERO `app.js` and ZERO `ses.js`!
+//! Serves BOTH modes from one loopback Rust server for 100% apples-to-apples
+//! Chromium load-time & bundle-size benchmarks:
+//! - `/apps/<id>/` — Two-WASM-Module Actor mode (`actor_wasm_runtime.wasm` +
+//!   `fetch_broker_wasm.wasm` + `dom-shell.js` + `app.wir` + `app.css`;
+//!   **strictly 403 Forbidden for `app.js` and `ses.js`**!)
+//! - `/classic/<id>/` — Classic JS+SES mode (unmodified `wodget` compiled
+//!   `index.html` + `app.js` + `ses.js` + `app.css` + assets)
 //! - `/demo-api/...` backed by Wodget's real local synthetic `Fixture` store
+//! - `/site-api/{compile_program,run_program,describe_contract}` backed by real
+//!   `wodget` compiler APIs for `wodget.dev` (`site/app/app.wodget`)
 //!
 //! Records every API/non-static HTTP request so tests can prove zero unauthorized
 //! requests ever escape `fetch_broker_wasm.wasm`.
 
-use crate::compiler::{CompiledWasmApp, DOM_SHELL_JS, HUD_CSS};
+use crate::{
+    compiler::{CompiledWasmApp, DOM_SHELL_JS, HUD_CSS},
+    site_app,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -38,6 +47,7 @@ pub struct RecordedRequest {
 
 pub struct ActorShowcaseServer {
     pub addr: SocketAddr,
+    router: Arc<ActorShowcaseRouter>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     stop: Arc<AtomicBool>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -47,16 +57,46 @@ pub struct ActorShowcaseRouter {
     apps: Vec<CompiledWasmApp>,
     actor_wasm_bytes: Vec<u8>,
     broker_wasm_bytes: Vec<u8>,
+    site_fonts: BTreeMap<String, Vec<u8>>,
     allowed_paths: BTreeSet<String>,
     fixture: Mutex<Fixture>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
 }
 
+fn load_site_fonts(repo_root: Option<&Path>) -> BTreeMap<String, Vec<u8>> {
+    let mut map = BTreeMap::new();
+    let Some(root) = repo_root else {
+        return map;
+    };
+    for name in [
+        "Outfit-Regular.ttf",
+        "Outfit-Medium.ttf",
+        "Outfit-SemiBold.ttf",
+        "OFL.txt",
+    ] {
+        let p = root.join("examples/components/assets").join(name);
+        if let Ok(bytes) = fs::read(p) {
+            map.insert(name.to_owned(), bytes);
+        }
+    }
+    map
+}
+
 impl ActorShowcaseRouter {
+    #[allow(dead_code)]
     pub fn new(
         apps: Vec<CompiledWasmApp>,
         actor_wasm_bytes: Vec<u8>,
         broker_wasm_bytes: Vec<u8>,
+    ) -> Self {
+        Self::with_repo_root(apps, actor_wasm_bytes, broker_wasm_bytes, None)
+    }
+
+    pub fn with_repo_root(
+        apps: Vec<CompiledWasmApp>,
+        actor_wasm_bytes: Vec<u8>,
+        broker_wasm_bytes: Vec<u8>,
+        repo_root: Option<&Path>,
     ) -> Self {
         let mut allowed_paths = BTreeSet::new();
         for app in &apps {
@@ -68,10 +108,16 @@ impl ActorShowcaseRouter {
             apps,
             actor_wasm_bytes,
             broker_wasm_bytes,
+            site_fonts: load_site_fonts(repo_root),
             allowed_paths,
             fixture: Mutex::new(Fixture::default()),
             requests: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_fixture(&self) {
+        *self.fixture.lock().unwrap() = Fixture::default();
     }
 
     #[allow(dead_code)]
@@ -93,29 +139,41 @@ impl ActorShowcaseRouter {
 }
 
 impl ActorShowcaseServer {
+    #[allow(dead_code)]
     pub fn start(
         addr: SocketAddr,
         apps: Vec<CompiledWasmApp>,
         actor_wasm_bytes: Vec<u8>,
         broker_wasm_bytes: Vec<u8>,
     ) -> io::Result<Self> {
+        Self::start_with_repo_root(addr, apps, actor_wasm_bytes, broker_wasm_bytes, None)
+    }
+
+    pub fn start_with_repo_root(
+        addr: SocketAddr,
+        apps: Vec<CompiledWasmApp>,
+        actor_wasm_bytes: Vec<u8>,
+        broker_wasm_bytes: Vec<u8>,
+        repo_root: Option<&Path>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind(addr)?;
         listener.set_nonblocking(true)?;
         let bound = listener.local_addr()?;
 
-        let router = Arc::new(ActorShowcaseRouter::new(
+        let router = Arc::new(ActorShowcaseRouter::with_repo_root(
             apps,
             actor_wasm_bytes,
             broker_wasm_bytes,
+            repo_root,
         ));
         let requests = router.requests.clone();
 
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(32);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(64);
         let rx = Arc::new(Mutex::new(rx));
 
         let mut workers = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..8 {
             let rx = rx.clone();
             let state = router.clone();
             workers.push(thread::spawn(move || {
@@ -150,6 +208,7 @@ impl ActorShowcaseServer {
 
         Ok(Self {
             addr: bound,
+            router,
             requests,
             stop,
             workers,
@@ -158,6 +217,11 @@ impl ActorShowcaseServer {
 
     pub fn origin(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_fixture(&self) {
+        self.router.reset_fixture();
     }
 
     #[allow(dead_code)]
@@ -252,7 +316,7 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<ParsedRequest>
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_owned();
             if key == "content-length" {
-                content_length = val.parse().unwrap_or(0).min(2_000_000);
+                content_length = val.parse().unwrap_or(0).min(4_000_000);
             }
             headers.insert(key, val);
         }
@@ -308,6 +372,44 @@ fn parse_raw_request(raw: &[u8]) -> Option<ParsedRequest> {
     })
 }
 
+fn content_type_for_path(path: &str) -> &'static str {
+    if path.ends_with(".ttf") {
+        "font/ttf"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
+    } else if path.ends_with(".woff") {
+        "font/woff"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+fn is_safe_spa_subpath(subpath: &str) -> bool {
+    let clean = subpath.trim_start_matches('/');
+    if clean.is_empty() {
+        return true;
+    }
+    if clean.contains('.') || clean.contains("..") {
+        return false;
+    }
+    clean.split('/').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    })
+}
+
 fn format_response(
     status: &str,
     content_type: &str,
@@ -337,7 +439,7 @@ fn build_http_response(req: &ParsedRequest, state: &ActorShowcaseRouter) -> Vec<
         let first_base = state
             .apps
             .first()
-            .map_or("/apps/crm-board/", |a| a.spec.base_path);
+            .map_or("/apps/crm/", |a| a.spec.base_path);
         return format_response(
             "302 Found",
             "text/plain; charset=utf-8",
@@ -385,14 +487,43 @@ fn build_http_response(req: &ParsedRequest, state: &ActorShowcaseRouter) -> Vec<
                     head_only,
                 );
             }
+            "/site-assets/host.css" => {
+                return format_response(
+                    "200 OK",
+                    "text/css; charset=utf-8",
+                    site_app::SITE_HOST_CSS.as_bytes(),
+                    &[],
+                    head_only,
+                );
+            }
+            "/site-assets/chrome.css" => {
+                return format_response(
+                    "200 OK",
+                    "text/css; charset=utf-8",
+                    site_app::SITE_CHROME_CSS.as_bytes(),
+                    &[],
+                    head_only,
+                );
+            }
             "/favicon.ico" => {
                 return format_response("204 No Content", "image/x-icon", b"", &[], head_only);
             }
             _ => {}
         }
-    }
 
-    if req.method == "GET" || head_only {
+        if let Some(font_name) = req.path.strip_prefix("/site-assets/fonts/")
+            && let Some(bytes) = state.site_fonts.get(font_name)
+        {
+            return format_response(
+                "200 OK",
+                content_type_for_path(font_name),
+                bytes,
+                &[],
+                head_only,
+            );
+        }
+
+        // 1. Two-WASM-Module Actor routes (`/apps/<id>/...`) — strictly ZERO app.js / ses.js!
         for app in &state.apps {
             let trimmed = app.spec.base_path.trim_end_matches('/');
             if req.path == trimmed {
@@ -446,7 +577,106 @@ fn build_http_response(req: &ParsedRequest, state: &ActorShowcaseRouter) -> Vec<
                             head_only,
                         );
                     }
-                    _ => {}
+                    _ => {
+                        let rel = subpath.trim_start_matches('/');
+                        if let Some(bytes) = app.binary_files.get(rel) {
+                            return format_response(
+                                "200 OK",
+                                content_type_for_path(rel),
+                                bytes,
+                                &[],
+                                head_only,
+                            );
+                        }
+                        if app.spec.has_spa_routes && is_safe_spa_subpath(subpath) {
+                            return format_response(
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                &app.index_html,
+                                &[],
+                                head_only,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Classic JS+SES routes (`/classic/<id>/...`) for apples-to-apples benchmarking!
+        for app in &state.apps {
+            let trimmed = app.spec.classic_base_path.trim_end_matches('/');
+            if req.path == trimmed {
+                return format_response(
+                    "302 Found",
+                    "text/plain; charset=utf-8",
+                    b"Redirecting...",
+                    &[("Location", app.spec.classic_base_path)],
+                    head_only,
+                );
+            }
+            if let Some(subpath) = req
+                .path
+                .strip_prefix(trimmed)
+                .filter(|rest| rest.starts_with('/'))
+            {
+                match subpath {
+                    "/" | "/index.html" => {
+                        return format_response(
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            &app.classic_index_html,
+                            &[],
+                            head_only,
+                        );
+                    }
+                    "/app.js" => {
+                        return format_response(
+                            "200 OK",
+                            "text/javascript; charset=utf-8",
+                            &app.classic_app_js,
+                            &[],
+                            head_only,
+                        );
+                    }
+                    "/ses.js" => {
+                        return format_response(
+                            "200 OK",
+                            "text/javascript; charset=utf-8",
+                            &app.classic_ses_js,
+                            &[],
+                            head_only,
+                        );
+                    }
+                    "/app.css" => {
+                        return format_response(
+                            "200 OK",
+                            "text/css; charset=utf-8",
+                            &app.classic_app_css,
+                            &[],
+                            head_only,
+                        );
+                    }
+                    _ => {
+                        let rel = subpath.trim_start_matches('/');
+                        if let Some(bytes) = app.classic_binary_files.get(rel) {
+                            return format_response(
+                                "200 OK",
+                                content_type_for_path(rel),
+                                bytes,
+                                &[],
+                                head_only,
+                            );
+                        }
+                        if app.spec.has_spa_routes && is_safe_spa_subpath(subpath) {
+                            return format_response(
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                &app.classic_index_html,
+                                &[],
+                                head_only,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -474,6 +704,33 @@ fn build_http_response(req: &ParsedRequest, state: &ActorShowcaseRouter) -> Vec<
         });
         return format_response(
             &status_line,
+            "application/json; charset=utf-8",
+            &body_bytes,
+            &[],
+            false,
+        );
+    }
+
+    if req.method == "POST" && req.path.starts_with("/site-api/") && is_authorized_path {
+        let value = match req.path.as_str() {
+            "/site-api/compile_program" | "/site-api/run_program" => {
+                site_app::handle_compile_program(&req.body)
+            }
+            "/site-api/describe_contract" => site_app::handle_describe_contract(&req.body),
+            _ => serde_json::json!({ "error": "unknown_site_api" }),
+        };
+        let body_bytes = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+        state.requests.lock().unwrap().push(RecordedRequest {
+            method: req.method.clone(),
+            path: req.path.clone(),
+            query: req.query.clone(),
+            headers: req.headers.clone(),
+            body_len: req.body.len(),
+            status: 200,
+            authorized_path: true,
+        });
+        return format_response(
+            "200 OK",
             "application/json; charset=utf-8",
             &body_bytes,
             &[],

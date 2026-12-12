@@ -11,7 +11,7 @@ use wodget::{
 };
 
 pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
-pub const WIR_VERSION: u32 = 1;
+pub const WIR_VERSION: u32 = 2;
 
 fn op_kind_code(kind: OperationKind) -> u8 {
     match kind {
@@ -456,6 +456,12 @@ struct IrEvent {
 }
 
 #[derive(Deserialize)]
+struct IrReferenceAlias {
+    consumer: IrExpr,
+    exported: IrExpr,
+}
+
+#[derive(Deserialize)]
 enum IrNode {
     Text {
         value: IrExpr,
@@ -495,6 +501,8 @@ enum IrNode {
         name: String,
         instance: usize,
         #[serde(default)]
+        reference_aliases: Vec<IrReferenceAlias>,
+        #[serde(default)]
         children: Vec<IrNode>,
     },
     Slot {
@@ -506,6 +514,8 @@ enum IrNode {
         operation: String,
         argument: IrExpr,
         event: Box<IrEvent>,
+        #[serde(default)]
+        reference: Option<IrExpr>,
         #[serde(default)]
         attributes: BTreeMap<String, String>,
     },
@@ -1003,11 +1013,16 @@ fn encode_node(w: &mut BinWriter, node: &IrNode) -> Result<(), String> {
         IrNode::Scope {
             name,
             instance,
+            reference_aliases,
             children,
         } => {
             w.u8(5);
             w.str(name)?;
             w.usize_u32(*instance)?;
+            w.slice(reference_aliases, |w, alias| {
+                encode_expr(w, &alias.consumer)?;
+                encode_expr(w, &alias.exported)
+            })?;
             w.slice(children, encode_node)
         }
         IrNode::Slot { name, fallback } => {
@@ -1019,12 +1034,14 @@ fn encode_node(w: &mut BinWriter, node: &IrNode) -> Result<(), String> {
             operation,
             argument,
             event,
+            reference,
             attributes,
         } => {
             w.u8(7);
             w.str(operation)?;
             encode_expr(w, argument)?;
             encode_event_body(w, event)?;
+            w.opt(reference.as_ref(), encode_expr)?;
             w.usize_u32(attributes.len())?;
             for (k, v) in attributes {
                 w.str(k)?;
@@ -1202,6 +1219,19 @@ pub fn encode_wir(
         // view: Vec<Node>
         w.slice(&actor.view, encode_node)
     })?;
+
+    // 6. style_params: Vec<(str, str)> (WIR v2 trailing section)
+    let style_params: BTreeMap<&str, &str> = program
+        .styles
+        .iter()
+        .filter_map(|s| s.parameter.as_ref())
+        .map(|p| (p.name.as_str(), p.unit.as_str()))
+        .collect();
+    w.usize_u32(style_params.len())?;
+    for (name, unit) in style_params {
+        w.str(name)?;
+        w.str(unit)?;
+    }
 
     Ok(w.finish())
 }

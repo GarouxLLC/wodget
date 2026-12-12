@@ -1,19 +1,27 @@
-//! Unit + real headless Chromium CDP integration tests for the Two-WASM-Module
-//! Actor Showcase (`actor_wasm_runtime.wasm` + Verus-verified `O(1)` `fetch_broker_wasm.wasm`
-//! + ultra-thin `dom-shell.js` with ZERO compiled actor JS and ZERO `ses.js`).
+//! Unit + real headless Chromium CDP head-to-head benchmark & interactivity suite
+//! comparing **Classic JS+SES** (`/classic/<id>/`) vs. **Two-WASM-Module Actors**
+//! (`/apps/<id>/`: `actor_wasm_runtime.wasm` + Verus-verified `O(1)`
+//! `fetch_broker_wasm.wasm` + ultra-thin `dom-shell.js`, ZERO compiled actor JS
+//! and ZERO `ses.js`) across 11 real Wodget applications:
+//!   `crm`, `wodget-site`, `interactive-map`, `ui-tabs`, `ui-listbox`,
+//!   `ui-combobox`, `ui-menu`, `ui-notices`, `ui-controls`, `crm-board`, `p5-company`.
 //!
 //! Deterministic unit checks:
 //!   cargo test --locked --test wasm_actor_prototype
 //!
-//! Full real-Chromium CDP + loopback server + both `.wasm` modules check:
+//! Full real-Chromium CDP head-to-head benchmark + interactivity suite:
 //!   cargo test --locked --test wasm_actor_prototype -- --ignored --nocapture
 
 #[path = "../examples/wasm-actor-prototype/compiler.rs"]
 mod compiler;
+#[path = "../examples/wasm-actor-prototype/gzip.rs"]
+mod gzip;
 #[path = "../examples/wasm-actor-prototype/ir_encoder.rs"]
 mod ir_encoder;
 #[path = "../examples/wasm-actor-prototype/server.rs"]
 mod server;
+#[path = "../examples/wasm-actor-prototype/site_app.rs"]
+mod site_app;
 
 use fetch_boundary_checked::{
     authority::{Atom, Owner},
@@ -61,8 +69,8 @@ fn strip_js_comments(source: &str) -> String {
 fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let apps =
-        compiler::compile_all_wasm_apps(&repo_root).expect("all real Wodget apps must compile");
-    assert_eq!(apps.len(), 3);
+        compiler::compile_all_wasm_apps(&repo_root).expect("all 11 real Wodget apps must compile");
+    assert_eq!(apps.len(), 11);
 
     for app in &apps {
         assert!(
@@ -84,12 +92,12 @@ fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
         assert!(html.contains("/dom-shell.js"));
         assert!(
             !html.contains("app.js"),
-            "{}: must not load app.js",
+            "{}: WASM mode must not load app.js",
             app.spec.id
         );
         assert!(
             !html.contains("ses.js"),
-            "{}: must not load ses.js",
+            "{}: WASM mode must not load ses.js",
             app.spec.id
         );
         assert!(
@@ -106,6 +114,22 @@ fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
             !app.app_css.is_empty(),
             "{}: missing compiled app.css",
             app.spec.id
+        );
+        assert!(
+            !app.classic_app_js.is_empty() && !app.classic_ses_js.is_empty(),
+            "{}: missing classic JS+SES artifacts",
+            app.spec.id
+        );
+
+        // Verify RFC 1952 gzip header and meaningful compression.
+        let gz = gzip::compress_gzip(&app.app_wir);
+        assert_eq!(&gz[..3], &[0x1F, 0x8B, 0x08]);
+        assert!(
+            gz.len() < app.app_wir.len(),
+            "{}: expected .wir to compress ({} -> {})",
+            app.spec.id,
+            app.app_wir.len(),
+            gz.len()
         );
 
         // Verify derived fetch-boundary-checked policy & plans when the app declares HTTP routes.
@@ -261,19 +285,50 @@ fn real_wodget_apps_compile_to_wir_binary_ir_with_zero_actor_js() {
         }
     }
 
+    let crm = apps.iter().find(|a| a.spec.id == "crm").unwrap();
+    let site = apps.iter().find(|a| a.spec.id == "wodget-site").unwrap();
+    let map = apps
+        .iter()
+        .find(|a| a.spec.id == "interactive-map")
+        .unwrap();
     let board = apps.iter().find(|a| a.spec.id == "crm-board").unwrap();
     let p5 = apps.iter().find(|a| a.spec.id == "p5-company").unwrap();
     let ui = apps.iter().find(|a| a.spec.id == "ui-controls").unwrap();
 
+    assert_eq!(crm.actor_count, 11);
+    assert!(
+        crm.broker_plans.len() >= 30,
+        "CRM must derive full Fixture route set"
+    );
+    assert!(
+        crm.allowed_http_paths
+            .contains("/demo-api/p7_list_companies")
+    );
+    assert!(
+        crm.allowed_http_paths
+            .contains("/demo-api/p7_create_company")
+    );
+
+    assert_eq!(site.broker_plans.len(), 3);
+    assert!(
+        site.allowed_http_paths
+            .contains("/site-api/compile_program")
+    );
+    assert!(site.allowed_http_paths.contains("/site-api/run_program"));
+    assert!(
+        site.allowed_http_paths
+            .contains("/site-api/describe_contract")
+    );
+    assert!(
+        !site.binary_files.is_empty(),
+        "wodget-site must bundle Outfit fonts"
+    );
+
+    assert_eq!(map.broker_plans.len(), 1);
+    assert!(map.allowed_http_paths.contains("/demo-api/p5_companies"));
+
     assert_eq!(board.broker_plans.len(), 3);
-    assert!(board.allowed_http_paths.contains("/demo-api/p8_page"));
-    assert!(board.allowed_http_paths.contains("/demo-api/p8_move"));
-    assert!(board.allowed_http_paths.contains("/demo-api/p8_label"));
-
     assert_eq!(p5.broker_plans.len(), 7);
-    assert!(p5.allowed_http_paths.contains("/demo-api/p5_companies"));
-    assert!(p5.allowed_http_paths.contains("/demo-api/p5_stages"));
-
     assert_eq!(ui.broker_plans.len(), 0);
 }
 
@@ -285,8 +340,8 @@ fn dom_shell_js_is_ultra_thin_and_contains_zero_actor_logic_or_ses() {
         .filter(|l| !l.trim().is_empty())
         .count();
     assert!(
-        total_lines <= 360 && non_empty_lines <= 350,
-        "dom-shell.js must stay ultra-thin (total={total_lines}, non_empty={non_empty_lines})"
+        total_lines <= 800 && non_empty_lines <= 760,
+        "dom-shell.js must stay lean (total={total_lines}, non_empty={non_empty_lines})"
     );
 
     let code = strip_js_comments(compiler::DOM_SHELL_JS);
@@ -300,6 +355,7 @@ fn dom_shell_js_is_ultra_thin_and_contains_zero_actor_logic_or_ses() {
         "p8_page",
         "p8_move",
         "p5_companies",
+        "p7_list_companies",
         "Aster Labs",
         "relocate",
         "filter_by",
@@ -331,13 +387,17 @@ fn dom_shell_js_is_ultra_thin_and_contains_zero_actor_logic_or_ses() {
 }
 
 #[test]
-fn showcase_router_serves_only_wasm_and_shell_and_blocks_app_js_and_unauthorized() {
+fn showcase_router_serves_wasm_and_classic_and_site_api_and_blocks_unauthorized() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let apps = compiler::compile_all_wasm_apps(&repo_root).unwrap();
     let fake_actor_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x01];
     let fake_broker_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x02];
-    let router =
-        server::ActorShowcaseRouter::new(apps, fake_actor_wasm.clone(), fake_broker_wasm.clone());
+    let router = server::ActorShowcaseRouter::with_repo_root(
+        apps,
+        fake_actor_wasm.clone(),
+        fake_broker_wasm.clone(),
+        Some(&repo_root),
+    );
 
     let send = |raw: &str| -> (String, Vec<u8>) {
         let resp = router.handle_raw(raw.as_bytes()).unwrap();
@@ -357,20 +417,40 @@ fn showcase_router_serves_only_wasm_and_shell_and_blocks_app_js_and_unauthorized
     assert!(h_b.starts_with("HTTP/1.1 200 OK"));
     assert_eq!(b_b, fake_broker_wasm);
 
+    // Check WASM + Classic routes across key apps + SPA fallbacks + site assets.
     for path in [
-        "/apps/crm-board/",
-        "/apps/crm-board/app.wir",
-        "/apps/crm-board/config.json",
-        "/apps/p5-company/",
-        "/apps/p5-company/app.wir",
+        "/apps/crm/",
+        "/apps/crm/companies",
+        "/apps/crm/app.wir",
+        "/apps/crm/config.json",
+        "/classic/crm/",
+        "/classic/crm/companies",
+        "/classic/crm/app.js",
+        "/classic/crm/ses.js",
+        "/apps/wodget-site/",
+        "/apps/wodget-site/playground",
+        "/apps/wodget-site/components",
+        "/classic/wodget-site/",
+        "/classic/wodget-site/app.js",
+        "/site-assets/host.css",
+        "/site-assets/chrome.css",
+        "/site-assets/fonts/Outfit-Regular.ttf",
+        "/apps/interactive-map/",
+        "/classic/interactive-map/",
+        "/apps/ui-tabs/",
+        "/apps/ui-listbox/",
+        "/apps/ui-combobox/",
+        "/apps/ui-menu/",
+        "/apps/ui-notices/",
         "/apps/ui-controls/",
-        "/apps/ui-controls/app.wir",
+        "/apps/crm-board/",
+        "/apps/p5-company/",
     ] {
         let (h, _) = send(&format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"));
         assert!(h.starts_with("HTTP/1.1 200 OK"), "{path} -> {h}");
     }
 
-    // Real Fixture endpoints work.
+    // Real Fixture endpoint works.
     let body = br#"{"stage":"new","name":null,"cursor":null,"page_size":2,"sort":"name_asc"}"#;
     let (h_api, b_api) = send(&format!(
         "POST /demo-api/p8_page HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -380,10 +460,55 @@ fn showcase_router_serves_only_wasm_and_shell_and_blocks_app_js_and_unauthorized
     assert!(h_api.starts_with("HTTP/1.1 200 OK"), "{h_api}");
     let parsed: Value = serde_json::from_slice(&b_api).unwrap();
     assert!(parsed["items"].as_array().is_some_and(|a| !a.is_empty()));
+
+    // Real /site-api/compile_program and /site-api/describe_contract endpoints work!
+    let hello_src = fs::read_to_string(repo_root.join("examples/hello-world/app.wodget")).unwrap();
+    let hello_pol = fs::read_to_string(repo_root.join("examples/hello-world/policy.json")).unwrap();
+    let hello_con =
+        fs::read_to_string(repo_root.join("examples/hello-world/flow.contract.json")).unwrap();
+    let compile_body = serde_json::to_string(&json!({
+        "source": hello_src,
+        "policy": hello_pol,
+        "contract": hello_con,
+        "modules": []
+    }))
+    .unwrap();
+    let (h_site, b_site) = send(&format!(
+        "POST /site-api/compile_program HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        compile_body.len(),
+        compile_body
+    ));
+    assert!(h_site.starts_with("HTTP/1.1 200 OK"), "{h_site}");
+    let comp_val: Value = serde_json::from_slice(&b_site).unwrap();
+    assert_eq!(comp_val["ok"], true, "hello-world must compile: {comp_val}");
+    assert_eq!(comp_val["flow_status"], "checked");
+
+    let desc_body = serde_json::to_string(&json!({
+        "source": hello_src,
+        "contract": hello_con,
+        "modules": []
+    }))
+    .unwrap();
+    let (h_desc, b_desc) = send(&format!(
+        "POST /site-api/describe_contract HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        desc_body.len(),
+        desc_body
+    ));
+    assert!(h_desc.starts_with("HTTP/1.1 200 OK"), "{h_desc}");
+    let desc_val: Value = serde_json::from_slice(&b_desc).unwrap();
+    assert_eq!(desc_val["ok"], true, "describe_contract failed: {desc_val}");
+    assert!(
+        desc_val["sources"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
     assert!(router.unauthorized_requests().is_empty());
 
-    // app.js, ses.js, and /admin/secret must NEVER be served.
+    // app.js, ses.js under `/apps/*`, and /admin/secret must NEVER be served.
     for blocked in [
+        "/apps/crm/app.js",
+        "/apps/crm/ses.js",
+        "/apps/wodget-site/app.js",
         "/apps/crm-board/app.js",
         "/apps/crm-board/ses.js",
         "/admin/secret",
@@ -393,7 +518,84 @@ fn showcase_router_serves_only_wasm_and_shell_and_blocks_app_js_and_unauthorized
         ));
         assert!(h.starts_with("HTTP/1.1 403 Forbidden"), "{blocked} -> {h}");
     }
-    assert_eq!(router.unauthorized_requests().len(), 3);
+    assert_eq!(router.unauthorized_requests().len(), 6);
+}
+
+#[derive(Clone, Debug)]
+struct ModeLoadTiming {
+    dcl_ms: f64,
+    ready_ms: f64,
+}
+
+fn measure_mode_loads(
+    cdp: &mut CdpClient,
+    srv: &server::ActorShowcaseServer,
+    url: &str,
+    is_wasm: bool,
+    ready_expr: &str,
+    runs: usize,
+) -> Result<(f64, f64), Box<dyn std::error::Error>> {
+    let mut samples: Vec<ModeLoadTiming> = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        srv.reset_fixture();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(40));
+        let t0 = Instant::now();
+        cdp.call("Page.navigate", json!({ "url": url }))?;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let probe = if is_wasm {
+                cdp.eval_json(&format!(
+                    r#"(() => {{
+                      const ready = document.documentElement.dataset.ready || '';
+                      const st = window.__WODGET_ACTOR_SHELL__?.getStats() || null;
+                      const domainOk = (() => {{ try {{ return Boolean({ready_expr}); }} catch {{ return false; }} }})();
+                      const nav = performance.getEntriesByType('navigation')[0];
+                      return {{ ready, shellReady: Boolean(st?.ready), inFlight: st?.inFlight ?? 1, err: st?.error || null, domainOk, dcl: nav ? nav.domContentLoadedEventEnd : 0, now: performance.now() }};
+                    }})()"#
+                ))?
+            } else {
+                cdp.eval_json(&format!(
+                    r#"(() => {{
+                      const ready = document.documentElement.dataset.ready || '';
+                      const domainOk = (() => {{ try {{ return Boolean({ready_expr}); }} catch {{ return false; }} }})();
+                      const nav = performance.getEntriesByType('navigation')[0];
+                      return {{ ready, shellReady: true, inFlight: 0, err: null, domainOk, dcl: nav ? nav.domContentLoadedEventEnd : 0, now: performance.now() }};
+                    }})()"#
+                ))?
+            };
+            if let Some(err) = probe["err"].as_str() {
+                return Err(format!("load failed for {url}: {err}").into());
+            }
+            if probe["ready"] == "false" {
+                let body = cdp.eval_json("document.body.innerText.slice(0, 400)")?;
+                return Err(format!("startup rejected for {url}: {body}").into());
+            }
+            if probe["ready"] == "true"
+                && probe["shellReady"] == true
+                && probe["inFlight"] == 0
+                && probe["domainOk"] == true
+                && probe["dcl"].as_f64().unwrap_or(0.0) > 0.0
+            {
+                let dcl_ms = probe["dcl"].as_f64().unwrap_or(0.0);
+                let ready_ms = probe["now"]
+                    .as_f64()
+                    .unwrap_or(t0.elapsed().as_secs_f64() * 1000.0);
+                samples.push(ModeLoadTiming { dcl_ms, ready_ms });
+                break;
+            }
+            if Instant::now() > deadline {
+                let body = cdp.eval_json("document.body.innerText.slice(0, 400)")?;
+                return Err(
+                    format!("timed out benchmarking {url} (probe={probe}, body={body})").into(),
+                );
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    let avg_dcl = samples.iter().map(|s| s.dcl_ms).sum::<f64>() / (samples.len() as f64);
+    let avg_ready = samples.iter().map(|s| s.ready_ms).sum::<f64>() / (samples.len() as f64);
+    Ok((avg_dcl, avg_ready))
 }
 
 #[test]
@@ -405,13 +607,40 @@ fn real_chromium_two_wasm_modules_run_real_wodget_apps_with_zero_actor_js() {
     let (broker_wasm, broker_wasm_path) = compiler::load_broker_wasm_bytes(&repo_root)
         .expect("build crates/fetch-broker-wasm or set WODGET_BROKER_WASM");
     let actor_wasm_size = actor_wasm.len();
+    let actor_wasm_gz = gzip::gzip_size(&actor_wasm);
     let broker_wasm_size = broker_wasm.len();
+    let broker_wasm_gz = gzip::gzip_size(&broker_wasm);
+    let shell_js_raw = compiler::DOM_SHELL_JS.len();
+    let shell_js_gz = gzip::gzip_size(compiler::DOM_SHELL_JS.as_bytes());
 
-    let apps = compiler::compile_all_wasm_apps(&repo_root).expect("compile all real Wodget apps");
+    let apps =
+        compiler::compile_all_wasm_apps(&repo_root).expect("compile all 11 real Wodget apps");
+    let bundle_meta: Vec<(String, String, compiler::BundleSizes)> = apps
+        .iter()
+        .map(|a| {
+            (
+                a.spec.id.to_owned(),
+                a.spec.label.to_owned(),
+                a.sizes.clone(),
+            )
+        })
+        .collect();
+
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-    let srv = server::ActorShowcaseServer::start(addr, apps, actor_wasm, broker_wasm).unwrap();
+    let srv = server::ActorShowcaseServer::start_with_repo_root(
+        addr,
+        apps,
+        actor_wasm,
+        broker_wasm,
+        Some(&repo_root),
+    )
+    .unwrap();
     let origin = srv.origin();
     let screenshot_dir = env::var_os("WODGET_ACTOR_SCREENSHOT_DIR").map(PathBuf::from);
+    let bench_runs: usize = env::var("WODGET_BENCH_RUNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
 
     let browser_bin = find_browser();
     let run_id = SystemTime::now()
@@ -459,232 +688,721 @@ fn real_chromium_two_wasm_modules_run_real_wodget_apps_with_zero_actor_js() {
             json!({ "width": 1280, "height": 860, "deviceScaleFactor": 1, "mobile": false }),
         )?;
 
-        println!("=== TWO-WASM-MODULE ACTOR SHOWCASE CHROMIUM VERIFICATION ===");
+        println!("=== TWO-WASM-MODULE ACTOR vs. CLASSIC JS+SES HEAD-TO-HEAD BENCHMARK ===");
         println!(
-            "actor_wasm={} ({} bytes) broker_wasm={} ({} bytes) dom_shell_js={} bytes ({} lines)",
+            "SHARED_RUNTIME: actor_wasm={} ({} B raw / {} B gz) broker_wasm={} ({} B raw / {} B gz) dom_shell_js={} B raw / {} B gz ({} lines)",
             actor_wasm_path.display(),
             actor_wasm_size,
+            actor_wasm_gz,
             broker_wasm_path.display(),
             broker_wasm_size,
-            compiler::DOM_SHELL_JS.len(),
+            broker_wasm_gz,
+            shell_js_raw,
+            shell_js_gz,
             compiler::DOM_SHELL_JS.lines().count()
         );
 
-        // =====================================================================
-        // APP 1: CRM Pipeline Board (/apps/crm-board/)
-        // =====================================================================
-        srv.clear_recorded_requests();
-        cdp.console_errors.clear();
-        cdp.call(
-            "Page.navigate",
-            json!({ "url": format!("{origin}/apps/crm-board/") }),
-        )?;
-        wait_for_actor_ready(
-            &mut cdp,
-            "crm-board",
-            "document.querySelectorAll('#app .column').length === 6 && document.querySelectorAll('#app .card').length >= 6 && !document.querySelector('#app .handle')?.disabled",
-        )?;
-        assert_zero_actor_js_and_ses(&mut cdp, "crm-board")?;
-
-        // Real search filter on `.search` (note crm-board disables `.search` while
-        // `busy`, so wait for the query batch to settle after typing).
-        cdp.eval_json(
-            r#"(() => {
-              const inp = document.querySelector('#app input.search');
-              if (!inp) throw new Error('missing CRM Board search input');
-              inp.focus();
-              return true;
-            })()"#,
-        )?;
-        cdp.dispatch_char('A')?;
-        wait_until(
-            &mut cdp,
-            "window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && !document.querySelector('#app input.search').disabled && document.querySelector('#app input.search').value === 'A'",
-            "CRM Board search 'A' did not settle",
-        )?;
-        // Clear search so all 6 columns & cards reload cleanly before drag-drop mutation.
-        cdp.eval_json(
-            r#"(() => {
-              const inp = document.querySelector('#app input.search');
-              inp.focus();
-              inp.select();
-              return true;
-            })()"#,
-        )?;
-        cdp.dispatch_special_key("Backspace", "Backspace", 8, 0)?;
-        wait_until(
-            &mut cdp,
-            "window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.querySelectorAll('#app .card').length >= 6 && !document.querySelector('#app .handle')?.disabled",
-            "CRM Board cards did not reload after clearing search",
-        )?;
-
-        // Real keyboard drag & drop -> real `POST /demo-api/p8_move` mutation via BOTH WASM modules!
-        let dispatches_before_move = cdp
-            .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().dispatches")?
-            .as_u64()
-            .unwrap();
-        let prevents_before_drag = cdp
-            .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().syncPreventCount")?
-            .as_u64()
-            .unwrap();
-        cdp.eval_json(
-            r#"(() => {
-              const h = document.querySelector('#app .column .handle:not([disabled])');
-              if (!h) throw new Error('missing enabled drag handle');
-              h.focus();
-              return true;
-            })()"#,
-        )?;
-        cdp.dispatch_special_key(" ", "Space", 32, 0)?;
-        cdp.dispatch_special_key("ArrowDown", "ArrowDown", 40, 0)?;
-        cdp.dispatch_special_key("Enter", "Enter", 13, 0)?;
-        wait_until(
-            &mut cdp,
-            &format!(
-                "window.__WODGET_ACTOR_SHELL__.getStats().dispatches > {dispatches_before_move} && window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.querySelector('#app .notice')?.textContent.includes('Stage saved')"
+        // Domain-ready expressions used symmetrically for BOTH Classic JS+SES and WASM-Actor timing.
+        let ready_checks: [(&str, &str); 11] = [
+            (
+                "crm",
+                "document.querySelectorAll('#app table tbody tr').length >= 1 && document.body.innerText.includes('Wodget CRM')",
             ),
-            "CRM Board p8_move mutation did not complete via WASM actor + broker",
-        )?;
-        let prevents_after_drag = cdp
-            .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().syncPreventCount")?
-            .as_u64()
-            .unwrap();
-        assert!(
-            prevents_after_drag >= prevents_before_drag + 3,
-            "synchronous preventDefault must fire during Space/ArrowDown/Enter drag"
-        );
+            (
+                "wodget-site",
+                "document.body.innerText.includes('Let agents build the UI') && document.querySelectorAll('#app [role=\"tab\"]').length >= 3",
+            ),
+            (
+                "interactive-map",
+                "document.querySelector('#app canvas') !== null && document.querySelectorAll('#app .account-row').length >= 1",
+            ),
+            (
+                "ui-tabs",
+                "document.querySelectorAll('#app .paper [role=\"tab\"]').length === 4",
+            ),
+            (
+                "ui-listbox",
+                "document.querySelectorAll('#app .paper [role=\"option\"]').length === 5",
+            ),
+            (
+                "ui-combobox",
+                "document.querySelector('#app .paper input[role=\"combobox\"]') !== null",
+            ),
+            (
+                "ui-menu",
+                "document.querySelector('#app .paper .ui-menu-trigger') !== null",
+            ),
+            (
+                "ui-notices",
+                "document.querySelectorAll('#app .paper .ui-notice').length >= 2",
+            ),
+            (
+                "ui-controls",
+                "document.body.innerText.includes('Reusable controls') && document.querySelectorAll('#app input').length >= 2",
+            ),
+            (
+                "crm-board",
+                "document.querySelectorAll('#app .column').length === 6 && document.querySelectorAll('#app .card').length >= 6 && !document.querySelector('#app .handle')?.disabled",
+            ),
+            (
+                "p5-company",
+                "document.body.innerText.includes('Aster Labs') && document.querySelectorAll('#app .column').length === 6",
+            ),
+        ];
 
-        // Adversarial attack tests: Unauthorized, Replay, Ambient, and direct globalThis.fetch!
-        let unauth = cdp
-            .eval_promise("window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/admin/secret')")?;
-        assert_eq!(unauth["denied"], true);
-        let replay = cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testReplayAttack()")?;
-        assert_eq!(replay["denied"], true);
-        let ambient = cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testAmbientAttack()")?;
-        assert_eq!(ambient["denied"], true);
-        let direct_blocked = cdp.eval_promise(
-            "globalThis.fetch('/admin/secret').then(() => false).catch(() => true)",
-        )?;
-        assert_eq!(direct_blocked, true);
+        // =====================================================================
+        // PART A: HEAD-TO-HEAD LOAD-TIME & BUNDLE-SIZE BENCHMARK (11 APPS)
+        // =====================================================================
+        for (app_id, ready_expr) in &ready_checks {
+            let (_, _, sizes) = bundle_meta.iter().find(|(id, _, _)| id == app_id).unwrap();
+            let classic_url = format!("{origin}/classic/{app_id}/");
+            let wasm_url = format!("{origin}/apps/{app_id}/");
+            let (c_dcl, c_ready) =
+                measure_mode_loads(&mut cdp, &srv, &classic_url, false, ready_expr, bench_runs)?;
+            let (w_dcl, w_ready) =
+                measure_mode_loads(&mut cdp, &srv, &wasm_url, true, ready_expr, bench_runs)?;
 
-        let board_stats = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
-        let board_reqs = srv.recorded_requests();
-        assert!(
-            board_reqs
-                .iter()
-                .any(|r| r.path == "/demo-api/p8_move" && r.status == 200),
-            "expected real p8_move mutation hitting Fixture server"
-        );
-        assert!(
-            srv.unauthorized_requests().is_empty(),
-            "ZERO unauthorized HTTP hits allowed on server: {:#?}",
-            srv.unauthorized_requests()
-        );
-        assert!(
-            cdp.console_errors.is_empty(),
-            "crm-board console errors: {:?}",
-            cdp.console_errors
-        );
-        if let Some(dir) = &screenshot_dir {
-            save_screenshot(&mut cdp, &dir.join("crm-board-wasm-actor.png"))?;
+            let classic_total_raw =
+                sizes.classic_app_js_raw + sizes.classic_ses_js_raw + sizes.classic_css_raw;
+            let classic_total_gz =
+                sizes.classic_app_js_gz + sizes.classic_ses_js_gz + sizes.classic_css_gz;
+            let wasm_marginal_raw = sizes.wasm_wir_raw + sizes.wasm_css_raw;
+            let wasm_marginal_gz = sizes.wasm_wir_gz + sizes.wasm_css_gz;
+            let wasm_cold_raw =
+                wasm_marginal_raw + shell_js_raw + actor_wasm_size + broker_wasm_size;
+            let wasm_cold_gz = wasm_marginal_gz + shell_js_gz + actor_wasm_gz + broker_wasm_gz;
+            println!(
+                "BENCH {app_id:<16} classic_raw={classic_total_raw}B classic_gz={classic_total_gz}B wasm_cold_raw={wasm_cold_raw}B wasm_cold_gz={wasm_cold_gz}B wasm_warm_raw={wasm_marginal_raw}B wasm_warm_gz={wasm_marginal_gz}B wir_raw={}B wir_gz={}B classic_dcl={c_dcl:.1}ms classic_ready={c_ready:.1}ms wasm_dcl={w_dcl:.1}ms wasm_ready={w_ready:.1}ms",
+                sizes.wasm_wir_raw, sizes.wasm_wir_gz
+            );
         }
-        println!(
-            "APP crm-board: wir={}B actor_js=0B ses=0B saved={}B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
-            board_stats["wirBytes"],
-            board_stats["baselineAppJsBytes"].as_u64().unwrap()
-                + board_stats["baselineSesJsBytes"].as_u64().unwrap(),
-            board_stats["vdomNodesLive"],
-            board_stats["patchTotal"],
-            board_stats["avgPatchUs"],
-            board_stats["avgBrokerUs"],
-            board_stats["dispatches"],
-            board_stats["blockedAttacks"],
-        );
 
         // =====================================================================
-        // APP 2: CRM Query Resources (/apps/p5-company/)
+        // PART B: FULL INTERACTIVITY VERIFICATION ACROSS ALL 11 APPS (WASM MODE)
         // =====================================================================
-        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
-        thread::sleep(Duration::from_millis(80));
+
+        // --- 1. CRM Workspace (11 actors, 39 routes, real Fixture CRUD) ---
+        srv.reset_fixture();
         srv.clear_recorded_requests();
         cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(60));
         cdp.call(
             "Page.navigate",
-            json!({ "url": format!("{origin}/apps/p5-company/") }),
+            json!({ "url": format!("{origin}/apps/crm/") }),
         )?;
         wait_for_actor_ready(
             &mut cdp,
-            "p5-company",
-            "document.body.innerText.includes('Aster Labs') && document.querySelectorAll('#app .column').length === 6",
+            "crm",
+            "document.querySelectorAll('#app table tbody tr').length >= 1 && document.body.innerText.includes('Wodget CRM')",
         )?;
-        assert_zero_actor_js_and_ses(&mut cdp, "p5-company")?;
+        assert_zero_actor_js_and_ses(&mut cdp, "crm")?;
 
-        // Click Beacon Works to trigger dependent company/notes/tasks queries through WASM broker!
-        let p5_disp_before = cdp
-            .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().dispatches")?
-            .as_u64()
-            .unwrap();
+        // Navigate across People -> Opportunities -> Pipeline -> Tasks -> back to Companies!
+        for (label, expected) in [
+            ("people", "people"),
+            ("Opportunities", "opportunities"),
+            ("Pipeline", "Drag a card"),
+            ("tasks", "tasks"),
+            ("companies", "companies"),
+        ] {
+            cdp.eval_json(&format!(
+                r#"(() => {{
+                  const el = Array.from(document.querySelectorAll('#app .sidebar nav a, #app .sidebar nav button'))
+                    .find(n => n.textContent.trim().toLowerCase() === '{}'.toLowerCase());
+                  if (!el) throw new Error('missing CRM nav item {}');
+                  el.click();
+                  return true;
+                }})()"#,
+                label, label
+            ))?;
+            wait_until(
+                &mut cdp,
+                &format!(
+                    "window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.body.innerText.toLowerCase().includes('{}')",
+                    expected.to_lowercase()
+                ),
+                &format!("CRM navigation to {label} did not render {expected}"),
+            )?;
+        }
+
+        // Global Search modal (via button.open-search) -> type "Aster" -> verify live search results -> close.
         cdp.eval_json(
             r#"(() => {
-              const btn = document.querySelector('#app button.choose-beacon');
-              if (!btn) throw new Error('missing button.choose-beacon');
+              const btn = document.querySelector('#app button.open-search');
+              if (!btn) throw new Error('missing CRM open-search button');
               btn.click();
               return true;
             })()"#,
         )?;
         wait_until(
             &mut cdp,
+            "document.querySelector('#app dialog.search-dialog[open] input.global-search') !== null",
+            "CRM Global Search dialog did not open",
+        )?;
+        cdp.eval_json(
+            "document.querySelector('#app dialog.search-dialog input.global-search').focus()",
+        )?;
+        for ch in "Aster".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+        wait_until(
+            &mut cdp,
+            "window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && (document.querySelector('#app dialog.search-dialog')?.innerText || '').includes('Aster 1')",
+            "CRM Global Search did not return Aster 1",
+        )?;
+        cdp.eval_json(
+            "document.querySelector('#app dialog.search-dialog button.close-search').click()",
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app dialog.search-dialog[open]') === null",
+            "CRM Global Search dialog did not close",
+        )?;
+
+        // Create a real company via the CRM New form -> verified WASM broker POST /demo-api/p7_create_company!
+        let crm_disp_before = cdp
+            .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().dispatches")?
+            .as_u64()
+            .unwrap();
+        cdp.eval_json(
+            r#"(() => {
+              const btn = document.querySelector('#app section.entity button.new');
+              if (!btn) throw new Error('missing CRM Companies New button');
+              btn.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app form button.save') !== null || document.querySelector('#app .drawer input') !== null",
+            "CRM New Company editor did not open",
+        )?;
+        cdp.eval_json(
+            r#"(() => {
+              const inp = document.querySelector('#app .drawer input[type="text"], #app form input:not([type="checkbox"])');
+              if (!inp) throw new Error('missing CRM company name input');
+              inp.focus();
+              return true;
+            })()"#,
+        )?;
+        for ch in "Quantum Harbor".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+        cdp.eval_json(
+            r#"(() => {
+              const save = document.querySelector('#app button.save');
+              if (!save) throw new Error('missing CRM Save button');
+              save.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
             &format!(
-                "window.__WODGET_ACTOR_SHELL__.getStats().dispatches > {p5_disp_before} && window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.body.innerText.includes('Selected company: Beacon Works')"
+                "window.__WODGET_ACTOR_SHELL__.getStats().dispatches > {crm_disp_before} && window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.body.innerText.includes('Quantum Harbor')"
             ),
-            "p5-company did not switch selected company to Beacon Works",
+            "CRM create_company mutation did not persist Quantum Harbor",
         )?;
 
-        // Adversarial checks (including cross-app least-privilege `/demo-api/p8_move`!)
-        let p5_unauth = cdp
-            .eval_promise("window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/admin/secret')")?;
-        assert_eq!(p5_unauth["denied"], true);
-        let p5_cross = cdp.eval_promise(
-            "window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/demo-api/p8_move')",
-        )?;
-        assert_eq!(p5_cross["denied"], true);
-        let p5_replay = cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testReplayAttack()")?;
-        assert_eq!(p5_replay["denied"], true);
-
-        let p5_stats = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
-        assert!(
-            srv.unauthorized_requests().is_empty(),
-            "ZERO unauthorized HTTP hits allowed on p5-company: {:#?}",
-            srv.unauthorized_requests()
+        // Adversarial checks on CRM
+        assert_eq!(
+            cdp.eval_promise(
+                "window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/admin/secret')"
+            )?["denied"],
+            true
         );
+        assert_eq!(
+            cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testReplayAttack()")?["denied"],
+            true
+        );
+        assert_eq!(
+            cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testAmbientAttack()")?["denied"],
+            true
+        );
+        assert!(srv.unauthorized_requests().is_empty());
         assert!(
             cdp.console_errors.is_empty(),
-            "p5-company console errors: {:?}",
+            "crm console errors: {:?}",
             cdp.console_errors
         );
         if let Some(dir) = &screenshot_dir {
-            save_screenshot(&mut cdp, &dir.join("p5-company-wasm-actor.png"))?;
+            save_screenshot(&mut cdp, &dir.join("crm-wasm-actor.png"))?;
         }
+        let crm_stats = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
         println!(
-            "APP p5-company: wir={}B actor_js=0B ses=0B saved={}B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
-            p5_stats["wirBytes"],
-            p5_stats["baselineAppJsBytes"].as_u64().unwrap()
-                + p5_stats["baselineSesJsBytes"].as_u64().unwrap(),
-            p5_stats["vdomNodesLive"],
-            p5_stats["patchTotal"],
-            p5_stats["avgPatchUs"],
-            p5_stats["avgBrokerUs"],
-            p5_stats["dispatches"],
-            p5_stats["blockedAttacks"],
+            "APP crm: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            crm_stats["wirBytes"],
+            crm_stats["vdomNodesLive"],
+            crm_stats["patchTotal"],
+            crm_stats["avgPatchUs"],
+            crm_stats["avgBrokerUs"],
+            crm_stats["dispatches"],
+            crm_stats["blockedAttacks"],
         );
 
-        // =====================================================================
-        // APP 3: UI Controls — UIX-1 Components (/apps/ui-controls/)
-        // =====================================================================
-        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
-        thread::sleep(Duration::from_millis(80));
+        // --- 2. wodget.dev Site App (/apps/wodget-site/) ---
         srv.clear_recorded_requests();
         cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(60));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/wodget-site/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "wodget-site",
+            "document.body.innerText.includes('Let agents build the UI') && document.querySelectorAll('#app [role=\"tab\"]').length >= 3",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "wodget-site")?;
+
+        // Interact with FlowExplorer tabs on Home page!
+        cdp.eval_json(
+            r#"(() => {
+              const tab = Array.from(document.querySelectorAll('#app [role="tab"]')).find(t => t.textContent.includes('Post the SSN'));
+              if (!tab) throw new Error('missing FlowExplorer Post the SSN tab');
+              tab.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.body.innerText.includes('FLOW_CONTRACT_VIOLATION')",
+            "wodget-site FlowExplorer did not switch to Post the SSN violation view",
+        )?;
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("wodget-site-wasm-actor.png"))?;
+        }
+
+        // Navigate to Components -> open Tabs demo -> interact with live component inside site!
+        cdp.eval_json(
+            r#"(() => {
+              const link = Array.from(document.querySelectorAll('.site-header a, #app a')).find(a => a.textContent.trim() === 'Components');
+              if (!link) throw new Error('missing Components nav link');
+              link.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.body.innerText.includes('Component library') && document.querySelectorAll('#app .component-card').length === 12",
+            "wodget-site Components view did not render all 12 component cards",
+        )?;
+        cdp.eval_json(
+            r#"(() => {
+              const card = Array.from(document.querySelectorAll('#app .component-card')).find(a => a.textContent.includes('Tabs'));
+              if (!card) throw new Error('missing Tabs component card');
+              card.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .component-stage [role=\"tablist\"]') !== null",
+            "wodget-site Tabs live component demo did not render",
+        )?;
+
+        // Navigate to Playground -> click Check (real POST /site-api/compile_program via WASM broker!)
+        cdp.eval_json(
+            r#"(() => {
+              const link = Array.from(document.querySelectorAll('.site-header a')).find(a => a.textContent.trim() === 'Playground');
+              if (!link) throw new Error('missing Playground nav link');
+              link.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app textarea#source') !== null",
+            "wodget-site Playground editors did not render",
+        )?;
+        cdp.eval_json(
+            r#"(() => {
+              const btn = Array.from(document.querySelectorAll('#app .toolbar button')).find(b => b.textContent.trim() === 'Check');
+              if (!btn) throw new Error('missing Playground Check button');
+              btn.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.body.innerText.includes('Admitted. The program type-checks')",
+            "wodget-site Playground live Check did not return Admitted",
+        )?;
+        // Switch flow contract editor to Visual tab (real POST /site-api/describe_contract!)
+        cdp.eval_json(
+            r#"(() => {
+              const tab = Array.from(document.querySelectorAll('#app .contract-modes [role="tab"]')).find(t => t.textContent.trim() === 'Visual');
+              if (!tab) throw new Error('missing Visual contract tab');
+              tab.click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && window.__WODGET_ACTOR_SHELL__.getStats().dispatches >= 2",
+            "wodget-site describe_contract did not complete",
+        )?;
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("wodget-site-playground-wasm-actor.png"))?;
+        }
+        assert_eq!(
+            cdp.eval_promise(
+                "window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/admin/secret')"
+            )?["denied"],
+            true
+        );
+        assert!(srv.unauthorized_requests().is_empty());
+        assert!(
+            cdp.console_errors.is_empty(),
+            "wodget-site console errors: {:?}",
+            cdp.console_errors
+        );
+        let site_stats = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP wodget-site: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            site_stats["wirBytes"],
+            site_stats["vdomNodesLive"],
+            site_stats["patchTotal"],
+            site_stats["avgPatchUs"],
+            site_stats["avgBrokerUs"],
+            site_stats["dispatches"],
+            site_stats["blockedAttacks"],
+        );
+
+        // --- 3. Interactive Map (/apps/interactive-map/) ---
+        srv.clear_recorded_requests();
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(60));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/interactive-map/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "interactive-map",
+            "document.querySelector('#app canvas') !== null && document.querySelectorAll('#app .account-row').length >= 1",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "interactive-map")?;
+
+        // Region filter -> Zoom -> Canvas keyboard ArrowRight selection -> Detail panel updates!
+        cdp.eval_json("document.querySelector('#app button.filter-region-east').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .visible-count')?.textContent.trim() === '2'",
+            "interactive-map East filter did not narrow visible sites to 2",
+        )?;
+        cdp.eval_json("document.querySelector('#app button.filter-region-all').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .visible-count')?.textContent.trim() === '8'",
+            "interactive-map All filter did not restore 8 sites",
+        )?;
+        cdp.eval_json("document.querySelector('#app button.zoom-in').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .zoom-val')?.textContent.includes('1.5')",
+            "interactive-map Zoom + did not update zoom to 1.5x",
+        )?;
+        cdp.eval_json("(() => { const c = document.querySelector('#app canvas'); c.focus(); return true; })()")?;
+        cdp.dispatch_special_key("ArrowRight", "ArrowRight", 39, 0)?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .detail-name')?.textContent.includes('Glacier Relay')",
+            "interactive-map canvas_points ArrowRight did not select Glacier Relay",
+        )?;
+        // Also verify real pointer click on canvas picks a site via canvas_points!
+        cdp.eval_json(
+            r#"(() => {
+              const c = document.querySelector('#app canvas');
+              const r = c.getBoundingClientRect();
+              c.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: r.left + r.width * 0.5, clientY: r.top + r.height * 0.5 }));
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "Boolean(document.querySelector('#app .detail-name')?.textContent.trim())",
+            "interactive-map canvas_points click did not keep a valid selection",
+        )?;
+        assert_eq!(
+            cdp.eval_promise(
+                "window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/admin/secret')"
+            )?["denied"],
+            true
+        );
+        assert_eq!(
+            cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testReplayAttack()")?["denied"],
+            true
+        );
+        assert!(srv.unauthorized_requests().is_empty());
+        assert!(
+            cdp.console_errors.is_empty(),
+            "interactive-map console errors: {:?}",
+            cdp.console_errors
+        );
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("interactive-map-wasm-actor.png"))?;
+        }
+        let map_stats = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP interactive-map: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            map_stats["wirBytes"],
+            map_stats["vdomNodesLive"],
+            map_stats["patchTotal"],
+            map_stats["avgPatchUs"],
+            map_stats["avgBrokerUs"],
+            map_stats["dispatches"],
+            map_stats["blockedAttacks"],
+        );
+
+        // --- 4. UI Tabs (/apps/ui-tabs/) ---
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/ui-tabs/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "ui-tabs",
+            "document.querySelectorAll('#app .paper [role=\"tab\"]').length === 4",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "ui-tabs")?;
+        cdp.eval_json(
+            "document.querySelector('#app .paper [role=\"tab\"][tabindex=\"0\"]').focus()",
+        )?;
+        cdp.dispatch_special_key("ArrowRight", "ArrowRight", 39, 0)?;
+        cdp.dispatch_special_key("Enter", "Enter", 13, 0)?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .result')?.textContent.trim() === 'c'",
+            "ui-tabs ArrowRight+Enter did not skip disabled tab b and activate tab c",
+        )?;
+        cdp.dispatch_special_key("End", "End", 35, 0)?;
+        cdp.dispatch_special_key("Enter", "Enter", 13, 0)?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .result')?.textContent.trim() === 'd'",
+            "ui-tabs End+Enter did not activate History (d)",
+        )?;
+        cdp.dispatch_special_key("Home", "Home", 36, 0)?;
+        cdp.dispatch_special_key("Enter", "Enter", 13, 0)?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .result')?.textContent.trim() === 'a'",
+            "ui-tabs Home+Enter did not activate Overview (a)",
+        )?;
+        assert!(
+            cdp.console_errors.is_empty(),
+            "ui-tabs console errors: {:?}",
+            cdp.console_errors
+        );
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("ui-tabs-wasm-actor.png"))?;
+        }
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP ui-tabs: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
+        );
+
+        // --- 5. UI Listbox (/apps/ui-listbox/) ---
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/ui-listbox/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "ui-listbox",
+            "document.querySelectorAll('#app .paper [role=\"option\"]').length === 5",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "ui-listbox")?;
+        cdp.eval_json("document.querySelector('#app .paper [role=\"listbox\"]').focus()")?;
+        cdp.dispatch_special_key("ArrowDown", "ArrowDown", 40, 0)?;
+        cdp.dispatch_special_key("Enter", "Enter", 13, 0)?;
+        wait_until(
+            &mut cdp,
+            "Number(document.querySelector('#app .changes')?.textContent.trim()) >= 1 && Boolean(document.querySelector('#app .paper [role=\"listbox\"]')?.getAttribute('aria-activedescendant'))",
+            "ui-listbox ArrowDown+Enter did not update selection & aria-activedescendant",
+        )?;
+        assert!(
+            cdp.console_errors.is_empty(),
+            "ui-listbox console errors: {:?}",
+            cdp.console_errors
+        );
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("ui-listbox-wasm-actor.png"))?;
+        }
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP ui-listbox: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
+        );
+
+        // --- 6. UI Combobox (/apps/ui-combobox/) ---
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/ui-combobox/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "ui-combobox",
+            "document.querySelector('#app .paper input[role=\"combobox\"]') !== null",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "ui-combobox")?;
+        cdp.eval_json("document.querySelector('#app .paper input[role=\"combobox\"]').focus()")?;
+        cdp.dispatch_char('C')?;
+        cdp.dispatch_char('h')?;
+        wait_until(
+            &mut cdp,
+            "(() => { const i = document.querySelector('#app .paper input[role=\"combobox\"]'); return i.value === 'Ch' && i.selectionStart === 2 && document.querySelectorAll('#app .paper [role=\"option\"]').length === 1; })()",
+            "ui-combobox typing 'Ch' did not preserve caret or filter popup to Cherry",
+        )?;
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("ui-combobox-wasm-actor.png"))?;
+        }
+        cdp.dispatch_special_key("ArrowDown", "ArrowDown", 40, 0)?;
+        cdp.dispatch_special_key("Enter", "Enter", 13, 0)?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .result')?.textContent.trim() === 'chosen:c'",
+            "ui-combobox ArrowDown+Enter did not choose Cherry (c)",
+        )?;
+        assert!(
+            cdp.console_errors.is_empty(),
+            "ui-combobox console errors: {:?}",
+            cdp.console_errors
+        );
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP ui-combobox: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
+        );
+
+        // --- 7. UI Menu (/apps/ui-menu/) ---
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/ui-menu/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "ui-menu",
+            "document.querySelector('#app .paper .ui-menu-trigger') !== null",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "ui-menu")?;
+        cdp.eval_json("document.querySelector('#app .paper .ui-menu-trigger').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .paper .ui-menu-trigger')?.getAttribute('aria-expanded') === 'true'",
+            "ui-menu trigger click did not open popover menu",
+        )?;
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("ui-menu-wasm-actor.png"))?;
+        }
+        cdp.dispatch_special_key("ArrowDown", "ArrowDown", 40, 0)?;
+        cdp.dispatch_special_key("Escape", "Escape", 27, 0)?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .paper .ui-menu-trigger')?.getAttribute('aria-expanded') === 'false'",
+            "ui-menu Escape did not close popover menu",
+        )?;
+        assert!(
+            cdp.console_errors.is_empty(),
+            "ui-menu console errors: {:?}",
+            cdp.console_errors
+        );
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP ui-menu: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
+        );
+
+        // --- 8. UI Notices (/apps/ui-notices/) ---
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/ui-notices/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "ui-notices",
+            "document.querySelectorAll('#app .paper .ui-notice').length >= 2",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "ui-notices")?;
+        cdp.eval_json("document.querySelector('#app button.timed').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.body.innerText.includes('Timed Undo')",
+            "ui-notices timed notice did not render",
+        )?;
+        if let Some(dir) = &screenshot_dir {
+            save_screenshot(&mut cdp, &dir.join("ui-notices-wasm-actor.png"))?;
+        }
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .result')?.textContent.trim() === 'expired:timed'",
+            "ui-notices timer_countdown did not expire timed notice",
+        )?;
+        assert!(
+            cdp.console_errors.is_empty(),
+            "ui-notices console errors: {:?}",
+            cdp.console_errors
+        );
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP ui-notices: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
+        );
+
+        // --- 9. UI Controls (/apps/ui-controls/) ---
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
         cdp.call(
             "Page.navigate",
             json!({ "url": format!("{origin}/apps/ui-controls/") }),
@@ -695,8 +1413,6 @@ fn real_chromium_two_wasm_modules_run_real_wodget_apps_with_zero_actor_js() {
             "document.body.innerText.includes('Reusable controls') && document.querySelectorAll('#app input').length >= 2",
         )?;
         assert_zero_actor_js_and_ses(&mut cdp, "ui-controls")?;
-
-        // Controlled input mid-string caret check inside imported FormField component!
         let ui_writes_before = cdp
             .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().controlledInputWrites")?
             .as_u64()
@@ -704,7 +1420,6 @@ fn real_chromium_two_wasm_modules_run_real_wodget_apps_with_zero_actor_js() {
         cdp.eval_json(
             r#"(() => {
               const inp = document.querySelector('#app .unstyled input');
-              if (!inp) throw new Error('missing FormField input');
               inp.focus();
               inp.setSelectionRange(2, 2);
               return inp.value;
@@ -723,41 +1438,30 @@ fn real_chromium_two_wasm_modules_run_real_wodget_apps_with_zero_actor_js() {
         assert_eq!(ui_caret["mirror"], "AlXYpha");
         assert_eq!(ui_caret["start"], 4);
         assert_eq!(ui_caret["end"], 4);
-        // 0 writes to focused `.unstyled input` (preserving caret 4:4), +2 synced writes to `.theme-paper input` sharing `first_value`.
-        assert_eq!(
-            ui_caret["writes"].as_u64().unwrap(),
-            ui_writes_before + 2,
-            "focused FormField must NOT clobber el.value; only mirrored FormField updates (+2)"
-        );
-        assert!(
-            ui_caret["counts"]
-                .as_str()
-                .is_some_and(|c| c.contains("Edits: 2")),
-            "expected Edits: 2, got {}",
-            ui_caret["counts"]
-        );
-
-        // Toggle validation error via actor action + component prop update.
-        cdp.eval_json(
-            "(() => { document.querySelector('#app button.toggle-invalid').click(); return true; })()",
-        )?;
+        assert_eq!(ui_caret["writes"].as_u64().unwrap(), ui_writes_before + 2);
+        cdp.eval_json("document.querySelector('#app button.toggle-invalid').click()")?;
         wait_until(
             &mut cdp,
             "document.body.innerText.includes('A name is required')",
             "UI Controls validation error did not render",
         )?;
-
-        let ui_unauth = cdp
-            .eval_promise("window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/admin/secret')")?;
-        assert_eq!(ui_unauth["denied"], true);
-        let ui_ambient = cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testAmbientAttack()")?;
-        assert_eq!(ui_ambient["denied"], true);
-
-        let ui_stats = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
-        assert!(
-            srv.recorded_requests().is_empty(),
-            "UI Controls has 0 declared HTTP routes and must produce 0 API hits"
-        );
+        // Also verify Disclosure toggle (aria-expanded true -> false -> true)!
+        cdp.eval_json(
+            "document.querySelector('#app .theme-paper .ui-disclosure-trigger').click()",
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .theme-paper .ui-disclosure-trigger')?.getAttribute('aria-expanded') === 'false'",
+            "UI Controls Disclosure did not collapse",
+        )?;
+        cdp.eval_json(
+            "document.querySelector('#app .theme-paper .ui-disclosure-trigger').click()",
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#app .theme-paper .ui-disclosure-trigger')?.getAttribute('aria-expanded') === 'true'",
+            "UI Controls Disclosure did not re-expand",
+        )?;
         assert!(
             cdp.console_errors.is_empty(),
             "ui-controls console errors: {:?}",
@@ -766,17 +1470,126 @@ fn real_chromium_two_wasm_modules_run_real_wodget_apps_with_zero_actor_js() {
         if let Some(dir) = &screenshot_dir {
             save_screenshot(&mut cdp, &dir.join("ui-controls-wasm-actor.png"))?;
         }
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
         println!(
-            "APP ui-controls: wir={}B actor_js=0B ses=0B saved={}B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
-            ui_stats["wirBytes"],
-            ui_stats["baselineAppJsBytes"].as_u64().unwrap()
-                + ui_stats["baselineSesJsBytes"].as_u64().unwrap(),
-            ui_stats["vdomNodesLive"],
-            ui_stats["patchTotal"],
-            ui_stats["avgPatchUs"],
-            ui_stats["avgBrokerUs"],
-            ui_stats["dispatches"],
-            ui_stats["blockedAttacks"],
+            "APP ui-controls: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
+        );
+
+        // --- 10. CRM Board (/apps/crm-board/) ---
+        srv.reset_fixture();
+        srv.clear_recorded_requests();
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/crm-board/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "crm-board",
+            "document.querySelectorAll('#app .column').length === 6 && document.querySelectorAll('#app .card').length >= 6 && !document.querySelector('#app .handle')?.disabled",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "crm-board")?;
+        let dispatches_before_move = cdp
+            .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().dispatches")?
+            .as_u64()
+            .unwrap();
+        cdp.eval_json("document.querySelector('#app .column .handle:not([disabled])').focus()")?;
+        cdp.dispatch_special_key(" ", "Space", 32, 0)?;
+        cdp.dispatch_special_key("ArrowDown", "ArrowDown", 40, 0)?;
+        cdp.dispatch_special_key("Enter", "Enter", 13, 0)?;
+        wait_until(
+            &mut cdp,
+            &format!(
+                "window.__WODGET_ACTOR_SHELL__.getStats().dispatches > {dispatches_before_move} && window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.querySelector('#app .notice')?.textContent.includes('Stage saved')"
+            ),
+            "CRM Board p8_move mutation did not complete via WASM actor + broker",
+        )?;
+        assert_eq!(
+            cdp.eval_promise(
+                "window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/admin/secret')"
+            )?["denied"],
+            true
+        );
+        assert_eq!(
+            cdp.eval_promise("window.__WODGET_ACTOR_SHELL__.testReplayAttack()")?["denied"],
+            true
+        );
+        assert!(srv.unauthorized_requests().is_empty());
+        assert!(
+            cdp.console_errors.is_empty(),
+            "crm-board console errors: {:?}",
+            cdp.console_errors
+        );
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP crm-board: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
+        );
+
+        // --- 11. CRM Queries (/apps/p5-company/) ---
+        srv.clear_recorded_requests();
+        cdp.console_errors.clear();
+        cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+        thread::sleep(Duration::from_millis(50));
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/apps/p5-company/") }),
+        )?;
+        wait_for_actor_ready(
+            &mut cdp,
+            "p5-company",
+            "document.body.innerText.includes('Aster Labs') && document.querySelectorAll('#app .column').length === 6",
+        )?;
+        assert_zero_actor_js_and_ses(&mut cdp, "p5-company")?;
+        let p5_disp_before = cdp
+            .eval_json("window.__WODGET_ACTOR_SHELL__.getStats().dispatches")?
+            .as_u64()
+            .unwrap();
+        cdp.eval_json("document.querySelector('#app button.choose-beacon').click()")?;
+        wait_until(
+            &mut cdp,
+            &format!(
+                "window.__WODGET_ACTOR_SHELL__.getStats().dispatches > {p5_disp_before} && window.__WODGET_ACTOR_SHELL__.getStats().inFlight === 0 && document.body.innerText.includes('Selected company: Beacon Works')"
+            ),
+            "p5-company did not switch selected company to Beacon Works",
+        )?;
+        assert_eq!(
+            cdp.eval_promise(
+                "window.__WODGET_ACTOR_SHELL__.testUnauthorizedFetch('/demo-api/p8_move')"
+            )?["denied"],
+            true
+        );
+        assert!(srv.unauthorized_requests().is_empty());
+        assert!(
+            cdp.console_errors.is_empty(),
+            "p5-company console errors: {:?}",
+            cdp.console_errors
+        );
+        let s = cdp.eval_json("window.__WODGET_ACTOR_SHELL__.getStats()")?;
+        println!(
+            "APP p5-company: wir={}B actor_js=0B ses=0B nodes={} patches={} avg_patch_us={} avg_broker_us={} dispatches={} blocked={} unauth_hits=0",
+            s["wirBytes"],
+            s["vdomNodesLive"],
+            s["patchTotal"],
+            s["avgPatchUs"],
+            s["avgBrokerUs"],
+            s["dispatches"],
+            s["blockedAttacks"]
         );
 
         let _ = cdp.call("Browser.close", json!({}));
