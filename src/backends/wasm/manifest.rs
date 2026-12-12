@@ -7,7 +7,13 @@ use crate::{
     backends::wasm::ir_encode::WIR_VERSION,
     backends::web::{ApplicationBase, navigation, profile::Profile},
     check::{Checked, Policy},
-    providers::Transport,
+    providers::{
+        Transport,
+        neutral::{
+            abi::Trust,
+            fetch_profile::{Execution, WasmClassification, classify_wasm_trusts},
+        },
+    },
 };
 use fetch_boundary_checked::{
     dispatch::{FieldRule, Plan},
@@ -147,6 +153,7 @@ pub struct WasmManifest {
     pub ses_required: bool,
     pub artifacts: BTreeMap<String, ArtifactDigest>,
     pub runtime: RuntimeRefs,
+    pub fetch_profile: WasmClassification,
     pub flow_contract: FlowContractManifest,
     pub capabilities: CapabilityManifest,
     pub op_to_slot: BTreeMap<String, usize>,
@@ -505,21 +512,15 @@ pub fn derive_broker(
             && let Some(checked_binding) = neutral.bindings.get(&binding_name)
         {
             let manifest = checked_binding.manifest();
-            // Serialize trust via serde so Trust::ConfinedWasm ("confined_wasm")
-            // flows through seamlessly alongside TrustedHost and ConfinedAdapter.
-            if let Ok(serde_json::Value::String(t)) = serde_json::to_value(manifest.trust) {
-                trust = t;
+            trust = match manifest.trust {
+                Trust::TrustedHost => "trusted_host",
+                Trust::ConfinedAdapter => "confined_adapter",
+                Trust::ConfinedWasm => "confined_wasm",
             }
+            .to_owned();
             source_digest = manifest.source_digest.clone();
             binding_digest = Some(checked_binding.digest().to_owned());
-            if let Ok(val) = serde_json::to_value(manifest)
-                && let Some(arr) = val.get("allowed_imports").and_then(|v| v.as_array())
-            {
-                allowed_imports = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-            }
+            allowed_imports = manifest.allowed_imports.clone();
         }
 
         cap_entries.push(CapabilityBindingEntry {
@@ -570,6 +571,35 @@ pub fn build_manifest(
         rule_count: report.rules.len(),
     };
 
+    let execution = if embed {
+        Execution::WasmEmbed
+    } else {
+        Execution::WasmStandalone
+    };
+    let provider_trusts: Vec<Trust> = checked
+        .neutral
+        .as_ref()
+        .map(|n| n.bindings.values().map(|b| b.manifest().trust).collect())
+        .unwrap_or_default();
+    let mut host_adapters = Vec::new();
+    let mut has_legacy_transport = false;
+    for binding in checked.deployment.operations.values() {
+        match binding.transport {
+            Transport::Neutral => (),
+            Transport::Host => host_adapters.push(binding.adapter.as_deref()),
+            Transport::Wire | Transport::Json | Transport::Ndjson => {
+                has_legacy_transport = true;
+            }
+        }
+    }
+    let fetch_profile = classify_wasm_trusts(
+        execution,
+        provider_trusts,
+        host_adapters,
+        has_legacy_transport,
+    )
+    .expect("wasm execution mode");
+
     WasmManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         target: if embed {
@@ -586,6 +616,7 @@ pub fn build_manifest(
         ses_required: false,
         artifacts,
         runtime,
+        fetch_profile,
         flow_contract,
         capabilities: derived.capabilities.clone(),
         op_to_slot: derived.op_to_slot.clone(),

@@ -7,6 +7,31 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (FG-01..04, FM-01..03, conditional FM-JS) are tracked separately under verification/.",
     "obligations":  [
                         {
+                            "id":  "LAB-048",
+                            "level":  "C1",
+                            "paths":  [
+                                          "docs/contracts.md",
+                                          "docs/wasm-target.md",
+                                          "src/backends/wasm/mod.rs",
+                                          "src/backends/wasm/bundle.rs",
+                                          "src/backends/wasm/dom_shell.rs",
+                                          "src/backends/wasm/ir_encode.rs",
+                                          "src/backends/wasm/manifest.rs",
+                                          "src/providers/neutral/abi.rs",
+                                          "src/providers/neutral/admission.rs",
+                                          "src/providers/neutral/binding.rs",
+                                          "src/providers/neutral/fetch_effects.rs",
+                                          "src/providers/neutral/fetch_profile.rs",
+                                          "crates/actor-wasm-runtime/src/lib.rs",
+                                          "crates/gateway-capability-wasm/src/lib.rs",
+                                          "crates/gateway-capability-wasm/src/engine.rs",
+                                          "crates/gateway-capability-wasm/src/plan.rs",
+                                          "crates/gateway-capability-wasm/src/json.rs",
+                                          "tests/pn_wasm_admission.rs",
+                                          "tests/wasm_target.rs"
+                                      ]
+                        },
+                        {
                             "id":  "LAB-047",
                             "level":  "C1",
                             "paths":  [

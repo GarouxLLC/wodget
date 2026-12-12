@@ -254,6 +254,46 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/bundle.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/bundle.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/ir_encode.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/ir_encode.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/manifest.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/manifest.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/mod.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/mod.rs"
+        )),
+    ),
+    (
         "src/backends/web/activation.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

@@ -40,7 +40,7 @@
     patchUs: [], brokerUs: [], telemetry: [0, 0, 0, 0, 0, 0, 0], logs: [],
     timing: { bootStartMs: 0, fetchDoneMs: 0, wasmInstMs: 0, mountMs: 0, bootDoneMs: 0 },
   };
-  let actorEx = null, brokerEx = null, apiSlot = 0, lastDisp = null, hud = null, dragSrc = 0, dragTgts = [], dragIdx = -1, guardSeq = 0;
+  let actorEx = null, brokerEx = null, apiSlot = 0, lastDisp = null, hud = null, dragSession = null, guardSeq = 0;
   const nodes = new Map(), listeners = new Map(), inFlightCtrl = new Map(), timers = new Map(), hostViews = new Map(), historyWatchers = new Map(), navGuards = new Set();
   const avg = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : 0);
   const mk = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt !== undefined) e.textContent = txt; return e; };
@@ -164,39 +164,94 @@
     }
   }
 
-  // ---- Drag & drop helpers ----
-  function setDragHighlight(srcId, tgtId) {
-    for (const n of nodes.values()) if (n.nodeType === 1) { n.removeAttribute('data-drag-active'); n.removeAttribute('data-drag-target-active'); }
-    if (nodes.get(srcId)) nodes.get(srcId).setAttribute('data-drag-active', 'true');
-    if (nodes.get(tgtId)) nodes.get(tgtId).setAttribute('data-drag-target-active', 'true');
+  // ---- Classic-Parity Pointer & Keyboard Drag & Drop (Preview + Column Highlight) ----
+  const dragStyle = (el, vals) => { for (const [k, v] of Object.entries(vals)) el.style.setProperty(k, v, 'important'); };
+  function makeSafeDragClone(srcEl) {
+    const orig = (srcEl.closest && srcEl.closest('[data-drag-preview]')) || srcEl;
+    if (orig.matches('canvas,video,audio,iframe,object') || orig.querySelector('canvas,video,audio,iframe,object')) {
+      const fb = mk('div', 'lab-drag-fallback', srcEl.getAttribute('aria-label') || srcEl.textContent || 'Item');
+      dragStyle(fb, { background: '#fff', color: '#222', padding: '8px', border: '1px solid #888' }); fb.inert = true; fb.setAttribute('aria-hidden', 'true'); return fb;
+    }
+    const clone = orig.cloneNode(true), os = [orig, ...orig.querySelectorAll('*')], cs = [clone, ...clone.querySelectorAll('*')];
+    clone.inert = true;
+    for (let i = 0; i < cs.length; i++) {
+      const el = cs[i], o = os[i]; if (!o) continue;
+      const st = getComputedStyle(o); for (const n of st) el.style.setProperty(n, st.getPropertyValue(n));
+      el.style.animation = 'none'; el.style.transition = 'none'; el.style.setProperty('pointer-events', 'none', 'important');
+      for (const a of Array.from(el.attributes)) if (/^(id|for|autofocus|aria-|data-|on)/.test(a.name)) el.removeAttribute(a.name);
+      if (el.matches('input,textarea,select,button')) el.disabled = true;
+      el.setAttribute('tabindex', '-1');
+    }
+    clone.setAttribute('aria-hidden', 'true'); return clone;
   }
-  function dispatchDragDrop(srcId, tgtId) {
-    setDragHighlight(0, 0); dragSrc = 0; dragTgts = []; dragIdx = -1;
-    const w = new BW(16); w.u8(1); w.u32(srcId); w.u32(tgtId);
-    const r = callWasm(actorEx, 'actor', 'actor_dispatch_event', w.out());
-    S.eventCount += 1; S.patchUs.push(r.us); if (r.rc >= 0) applyFrame(r.out);
+  function setDragOver(s, tgt) { if (s.targetEl === tgt) return; if (s.targetEl) s.targetEl.removeAttribute('data-drag-over'); s.targetEl = tgt || null; if (s.targetEl) s.targetEl.setAttribute('data-drag-over', 'true'); }
+  function hitDragTarget(s, x, y) {
+    const surf = s.surfaceEl || document, srcCol = s.sourceEl.closest('[data-drag-target]');
+    const ok = (el) => el && el.hasAttribute && el.hasAttribute('data-drag-target') && el !== srcCol && el.getAttribute('data-drag-disabled') !== 'true';
+    for (let cur = document.elementFromPoint(x, y); cur && (surf === document || surf.contains(cur)); cur = cur.parentElement) if (ok(cur)) return cur;
+    for (const el of surf.querySelectorAll('[data-drag-target]')) { if (!ok(el)) continue; const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return el; }
+    return null;
   }
+  function cancelDrag() {
+    if (!dragSession) return;
+    const s = dragSession; dragSession = null;
+    if (s.abort) s.abort.abort(); if (s.previewEl) s.previewEl.remove(); if (s.overlayHost) s.overlayHost.remove();
+    for (const n of nodes.values()) if (n.nodeType === 1) { n.removeAttribute('data-dragging'); n.removeAttribute('data-drag-over'); }
+  }
+  function activateDrag(s) {
+    if (s.active) return; s.active = true; s.sourceEl.setAttribute('data-dragging', 'true');
+    const host = mk('div', 'lab-drag-layer'); host.setAttribute('aria-hidden', 'false');
+    dragStyle(host, { all: 'initial', display: 'contents', visibility: 'visible', opacity: '1', 'pointer-events': 'none' });
+    const shadow = host.attachShadow({ mode: 'open' }); document.body.appendChild(host); s.overlayHost = host;
+    if (!s.keyboard) {
+      const orig = (s.sourceEl.closest && s.sourceEl.closest('[data-drag-preview]')) || s.sourceEl, clone = makeSafeDragClone(s.sourceEl);
+      clone.classList.add('lab-drag-overlay');
+      dragStyle(clone, { position: 'fixed', 'z-index': '2147483647', 'pointer-events': 'none', opacity: '.9', 'box-shadow': '0 8px 24px #0003', margin: '0' });
+      clone.style.width = `${orig.getBoundingClientRect().width}px`; clone.style.left = `${s.x + 12}px`; clone.style.top = `${s.y + 12}px`;
+      shadow.appendChild(clone); s.previewEl = clone;
+    }
+  }
+  function dispatchDragDrop(srcId, tgtId) { cancelDrag(); const w = new BW(16); w.u8(1); w.u32(srcId); w.u32(tgtId); const r = callWasm(actorEx, 'actor', 'actor_dispatch_event', w.out()); S.eventCount += 1; S.patchUs.push(r.us); if (r.rc >= 0) applyFrame(r.out); }
   function bindDrag(el, id) {
     if (el._dragBound) return; el._dragBound = true;
-    el.addEventListener('dragstart', (e) => {
-      if (!el.hasAttribute('data-drag-source') || el.disabled) return;
-      dragSrc = id; if (e.dataTransfer) { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', String(id)); }
+    el.addEventListener('dragstart', (e) => { if (el.hasAttribute('data-drag-source') && !el.disabled) e.preventDefault(); });
+    el.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || !e.isPrimary || !el.hasAttribute('data-drag-source') || el.disabled) return;
+      const surf = el.closest('[data-drag-surface]') || document; if (surf !== document && surf.getAttribute('data-drag-disabled') === 'true') return;
+      cancelDrag(); const abort = new AbortController(), sig = { signal: abort.signal };
+      const s = { srcId: id, sourceEl: el, surfaceEl: surf, keyboard: false, active: false, pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, x: e.clientX, y: e.clientY, targetEl: null, targets: [], targetIdx: -1, previewEl: null, overlayHost: null, abort };
+      dragSession = s; try { el.setPointerCapture(e.pointerId); } catch {}
+      window.addEventListener('blur', () => { if (dragSession === s) cancelDrag(); }, sig);
+      el.addEventListener('pointermove', (mv) => {
+        if (dragSession !== s || mv.pointerId !== s.pointerId) return;
+        s.x = mv.clientX; s.y = mv.clientY;
+        if (!s.active && Math.hypot(s.x - s.startX, s.y - s.startY) >= 5) activateDrag(s);
+        if (s.active) { mv.preventDefault(); if (s.previewEl) { s.previewEl.style.left = `${s.x + 12}px`; s.previewEl.style.top = `${s.y + 12}px`; } setDragOver(s, hitDragTarget(s, s.x, s.y)); }
+      }, sig);
+      el.addEventListener('pointerup', (up) => {
+        if (dragSession !== s || up.pointerId !== s.pointerId) return;
+        if (!s.active) { cancelDrag(); return; }
+        const hit = hitDragTarget(s, up.clientX, up.clientY) || s.targetEl;
+        if (hit && hit._wid) dispatchDragDrop(s.srcId, hit._wid); else cancelDrag();
+      }, sig);
+      el.addEventListener('pointercancel', (ce) => { if (dragSession === s && ce.pointerId === s.pointerId) cancelDrag(); }, sig);
+      el.addEventListener('lostpointercapture', (le) => { if (dragSession === s && le.pointerId === s.pointerId) cancelDrag(); }, sig);
     });
-    el.addEventListener('dragover', (e) => { if (dragSrc && el.hasAttribute('data-drag-target')) { e.preventDefault(); S.syncPreventCount += 1; } });
-    el.addEventListener('drop', (e) => { if (dragSrc && el.hasAttribute('data-drag-target')) { e.preventDefault(); S.syncPreventCount += 1; dispatchDragDrop(dragSrc, id); } });
     el.addEventListener('keydown', (e) => {
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
-      if ((e.key === ' ' || e.code === 'Space') && !dragSrc) {
-        e.preventDefault(); S.syncPreventCount += 1; dragSrc = id;
-        const surf = el.closest('[data-drag-surface]') || document, col = el.closest('[data-drag-target]');
-        dragTgts = Array.from(surf.querySelectorAll('[data-drag-target]')).map((n) => n._wid).filter(Boolean);
-        dragIdx = col ? Math.max(0, dragTgts.indexOf(col._wid)) : 0;
-        setDragHighlight(dragSrc, dragTgts[dragIdx] || 0);
-      } else if (dragSrc === id && /^(Arrow(Down|Right|Up|Left)|Enter|Escape)$/.test(e.key)) {
+      if ((e.key === ' ' || e.code === 'Space') && !dragSession) {
+        const surf = el.closest('[data-drag-surface]') || document, srcCol = el.closest('[data-drag-target]');
+        if (surf !== document && surf.getAttribute('data-drag-disabled') === 'true') return;
         e.preventDefault(); S.syncPreventCount += 1;
-        if (e.key === 'Escape') { dragSrc = 0; dragTgts = []; dragIdx = -1; setDragHighlight(0, 0); }
-        else if (e.key === 'Enter') { if (dragTgts[dragIdx]) dispatchDragDrop(dragSrc, dragTgts[dragIdx]); }
-        else if (dragTgts.length) { dragIdx = (dragIdx + ((e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : -1) + dragTgts.length) % dragTgts.length; setDragHighlight(dragSrc, dragTgts[dragIdx]); }
+        const tgts = Array.from(surf.querySelectorAll('[data-drag-target]')).filter((n) => n._wid && n !== srcCol);
+        if (!tgts.length) return;
+        const s = { srcId: id, sourceEl: el, surfaceEl: surf, keyboard: true, active: false, pointerId: -1, startX: 0, startY: 0, x: 0, y: 0, targetEl: null, targets: tgts, targetIdx: 0, previewEl: null, overlayHost: null, abort: new AbortController() };
+        dragSession = s; activateDrag(s); setDragOver(s, tgts[0]);
+      } else if (dragSession && dragSession.keyboard && dragSession.srcId === id && /^(Arrow(Down|Right|Up|Left)|Enter| |Escape)$/.test(e.key)) {
+        e.preventDefault(); S.syncPreventCount += 1;
+        if (e.key === 'Escape') cancelDrag();
+        else if (e.key === 'Enter' || e.key === ' ') { const t = dragSession.targetEl || dragSession.targets[dragSession.targetIdx]; if (t && t._wid) dispatchDragDrop(dragSession.srcId, t._wid); else cancelDrag(); }
+        else if (dragSession.targets.length) { dragSession.targetIdx = (dragSession.targetIdx + ((e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : -1) + dragSession.targets.length) % dragSession.targets.length; setDragOver(dragSession, dragSession.targets[dragSession.targetIdx]); }
       }
     });
   }

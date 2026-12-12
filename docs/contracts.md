@@ -102,13 +102,51 @@ dynamic actor/provider evaluator; trusted host code is not confined. An
 `execution.profile.json` artifact identifies `pn2.embed.static.v1`, which hosts
 must authenticate alongside the complete bundle before mounting.
 
+## First-class WebAssembly target (`pn3.embed.wasm.confined.v1`)
+
+The WebAssembly backend (`compile-wasm`, `compile-wasm-embed`, `--target=wasm`,
+`src/backends/wasm/`) compiles checked Wodget programs directly into
+deterministic `WIR1` v2 binary IR (`app.wir`), compiled styles (`app.css`), an
+ultra-thin ES module DOM shell (`dom-shell.mjs`), `manifest.json`,
+`flow-contract.evidence.json`, and an optional standalone `index.html` with CSP
+`script-src 'self' 'wasm-unsafe-eval'`, emitting **zero** `app.js` and **zero**
+`ses.js`:
+
+- **Two-WASM-module isolation:** Actor execution runs in
+  `actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core, C1 unproved) with
+  only no-op WASI preview1 shims and zero `fetch`/DOM/`window` imports; network
+  mediation runs in a separate `fetch_broker_wasm.wasm` instance compiled from
+  the unmodified Verus-verified `O(1)` `Machine::step` in
+  `crates/fetch-boundary-checked/` (`FM-01..03`).
+- **`Trust::ConfinedWasm` and dual injected capabilities:** Provider-neutral
+  admission admits `trust: "confined_wasm"` bindings with mandatory
+  `source_digest` (SHA-256 of `.wasm` bytes) and optional `allowed_imports`
+  allowlists (rejected on non-WASM bindings) through the unmodified verified
+  `effect_plan::check_plan`. At runtime `dom-shell.mjs` supports intermixed
+  injected WASM capabilities (`kind: "wasm"`, pre-instantiation SHA-256 digest
+  and `WebAssembly.Module.imports` checks, fresh per-invocation instantiation,
+  State-Machine ABI v1 such as `crates/gateway-capability-wasm/`) and injected
+  JS capabilities (`kind: "js"`, deeply frozen args, one-shot brokered
+  `ctx.transport.fetch`, and `broker_check_data` return checks).
+- **Closed applicability and claim hygiene:** Pure `confined_wasm` (or
+  zero-external-provider) WASM bundles with fetch-free host adapters and no
+  legacy transports classify as `applicable_conditional` under
+  `pn3.embed.wasm.confined.v1` (`ses_required: false`), conditional on explicit
+  unproved premises `W-A1..W-A4` (analogous to `F-A1..F-A6` for SES). Mixing
+  `trusted_host` JS capabilities classifies honestly as `ineligible`
+  (`trusted_provider`) for unconditional fetch-impossibility; `confined_adapter`
+  in WASM or `confined_wasm` in SES classifies as `ineligible`
+  (`incompatible_trust`). No whole-compiler, IR-lowering, JS-refinement,
+  noninterference, or production-security claim follows from this target.
+
 ## Host and server duties
 
 - Emitted bundles contain trusted compiler output and C1 test scope, not an
   arbitrary-JavaScript sandbox.
 - External services and backends retain server-side authorization,
   authentication, session issuance, and input validation.
-- See [provider-neutral building](provider-neutral-building.md),
+- See [the WebAssembly target guide](wasm-target.md),
+  [provider-neutral building](provider-neutral-building.md),
   [actor/capability boundary inventory](actor-capability-boundary-inventory.md),
   [flow-contract analysis](flow-contract-analysis.md), and
   [the release ledger](releases/README.md) for detailed limits and verification
