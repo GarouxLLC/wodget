@@ -1,0 +1,1040 @@
+use std::sync::Mutex;
+
+use fetch_boundary_checked::{
+    authority::{Atom, Handle, Owner},
+    dispatch::{Current, Field, FieldRule, Invocation, Lookup, Plan, Request},
+    effect_plan::{Effect, Grant, Policy},
+    mediation::{Command, Frame, Observation},
+};
+use fetch_broker_wasm::{
+    Broker, broker_abi_version, broker_admit_dispatch, broker_check_data, broker_check_plan,
+    broker_execute_trace, broker_frame_count, broker_init, broker_input_ptr, broker_output_len,
+    broker_output_ptr, broker_reset, broker_step, wire,
+};
+
+static FFI_LOCK: Mutex<()> = Mutex::new(());
+
+fn grant(kind: u8) -> Grant {
+    Grant {
+        actor: 10,
+        capability: 20,
+        binding: 30,
+        export: 40,
+        plan: 0,
+        kind,
+    }
+}
+
+fn policy(g: Grant) -> Policy {
+    Policy {
+        declared: vec![g],
+        approved: vec![g],
+    }
+}
+
+fn actor(generation: usize) -> Owner {
+    Owner::Actor {
+        actor: 10,
+        instance: 1,
+        generation,
+    }
+}
+
+fn adapter(g: Grant, generation: usize, invocation: usize) -> Owner {
+    Owner::Adapter {
+        grant: g,
+        instance: 1,
+        generation,
+        invocation,
+    }
+}
+
+fn post_plan() -> Plan {
+    Plan {
+        origin: 90,
+        method: 1, // POST
+        credentials: 0,
+        request_bytes: 100,
+        fields: vec![
+            FieldRule {
+                name: 1,
+                channel: 0,
+                max_bytes: 30,
+                fixed: None,
+            },
+            FieldRule {
+                name: 2,
+                channel: 2,
+                max_bytes: 10,
+                fixed: Some(b"json".to_vec()),
+            },
+        ],
+    }
+}
+
+fn get_plan() -> Plan {
+    let mut p = post_plan();
+    p.method = 0; // GET
+    p
+}
+
+fn post_request() -> Request {
+    Request {
+        origin: 90,
+        method: 1,
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"item".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 2,
+                value: b"json".to_vec(),
+            },
+        ],
+        has_body: true,
+        body: b"{}".to_vec(),
+    }
+}
+
+fn get_request() -> Request {
+    Request {
+        origin: 90,
+        method: 0,
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"item".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 2,
+                value: b"json".to_vec(),
+            },
+        ],
+        has_body: false,
+        body: Vec::new(),
+    }
+}
+
+fn frame(caller: Owner, command: Command) -> Frame {
+    Frame { caller, command }
+}
+
+fn enter(generation: usize) -> Frame {
+    frame(actor(generation), Command::Enter)
+}
+
+fn call(g: Grant, generation: usize, api: usize) -> Frame {
+    frame(
+        actor(generation),
+        Command::Call {
+            api,
+            grant: g,
+            declared_slot: 0,
+            approved_slot: 0,
+            arguments: vec![Atom::Data],
+        },
+    )
+}
+
+fn issue_req(
+    g: Grant,
+    generation: usize,
+    invocation: usize,
+    handle: usize,
+    request: Request,
+) -> Frame {
+    frame(
+        adapter(g, generation, invocation),
+        Command::Issue {
+            handle,
+            invocation,
+            declared_slot: 0,
+            approved_slot: 0,
+            request,
+        },
+    )
+}
+
+fn step_frame(broker: &mut Broker, f: &Frame) -> (i32, Observation) {
+    let mut buf = Vec::new();
+    wire::encode_frame(&mut buf, f);
+    let rc = broker.step_bytes(&buf);
+    let obs = wire::decode_observation(broker.output()).expect("valid observation output");
+    assert_eq!(rc, i32::from(wire::observation_tag(obs)));
+    (rc, obs)
+}
+
+fn init_broker(g: Grant, plans: &[Plan], work_limit: usize) -> Broker {
+    let mut broker = Broker::new();
+    let bytes = wire::encode_init(1, 1, work_limit, &policy(g), plans);
+    assert_eq!(broker.init_bytes(&bytes), 0);
+    broker
+}
+
+#[test]
+fn valid_query_mutation_and_stream_traces_via_wire_abi() {
+    for kind in 0..=2u8 {
+        let g = grant(kind);
+        let plan = if kind == 0 { get_plan() } else { post_plan() };
+        let req = if kind == 0 {
+            get_request()
+        } else {
+            post_request()
+        };
+        let mut broker = init_broker(g, &[plan], 1_000_000);
+
+        let check_bytes = wire::encode_check_plan(
+            4,
+            &[
+                Effect::Pure,
+                Effect::Invoke {
+                    grant: g,
+                    declared_slot: 0,
+                    approved_slot: 0,
+                },
+            ],
+        );
+        assert_eq!(
+            broker.check_plan_bytes(&check_bytes),
+            wire::VERDICT_ACCEPTED
+        );
+
+        let (rc, obs) = step_frame(&mut broker, &enter(1));
+        assert_eq!(rc, i32::from(wire::OBS_VALUE));
+        assert_eq!(obs, Observation::Value { slot: 0 });
+
+        let (rc, obs) = step_frame(&mut broker, &call(g, 1, 0));
+        assert_eq!(rc, i32::from(wire::OBS_OPENED));
+        let Observation::Opened { call: inv, slot } = obs else {
+            panic!("expected Opened, got {obs:?}");
+        };
+        assert_eq!(inv.invocation, 0);
+        assert_eq!(slot, 1);
+
+        let (rc, obs) = step_frame(&mut broker, &issue_req(g, 1, 0, 1, req));
+        assert_eq!(rc, i32::from(wire::OBS_DISPATCH));
+        assert!(matches!(
+            obs,
+            Observation::Dispatch {
+                instance: 1,
+                generation: 1,
+                alive: true,
+                ..
+            }
+        ));
+
+        if kind == 2 {
+            for _ in 0..3 {
+                let (rc, obs) = step_frame(
+                    &mut broker,
+                    &frame(
+                        adapter(g, 1, 0),
+                        Command::Deliver {
+                            invocation: 0,
+                            value: vec![Atom::Data],
+                        },
+                    ),
+                );
+                assert_eq!(rc, i32::from(wire::OBS_DELIVERED));
+                assert_eq!(obs, Observation::Delivered { invocation: 0 });
+            }
+        }
+
+        let (rc, obs) = step_frame(
+            &mut broker,
+            &frame(
+                adapter(g, 1, 0),
+                Command::Return {
+                    invocation: 0,
+                    value: vec![Atom::Data],
+                },
+            ),
+        );
+        assert_eq!(rc, i32::from(wire::OBS_RETURNED));
+        assert_eq!(obs, Observation::Returned { invocation: 0 });
+    }
+}
+
+#[test]
+fn one_shot_replay_rejected_and_retry_needs_fresh_invocation() {
+    let g = grant(1);
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+
+    assert_eq!(
+        step_frame(&mut broker, &enter(1)).0,
+        i32::from(wire::OBS_VALUE)
+    );
+    assert_eq!(
+        step_frame(&mut broker, &call(g, 1, 0)).0,
+        i32::from(wire::OBS_OPENED)
+    );
+    // First dispatch succeeds.
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, post_request())).0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+    // One-shot replay on the same invocation is denied.
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, post_request())).1,
+        Observation::Denied
+    );
+    // Fresh invocation opens invocation 1 with transport slot 2 and dispatches.
+    let (_, obs) = step_frame(&mut broker, &call(g, 1, 0));
+    let Observation::Opened { call: inv, slot } = obs else {
+        panic!("expected Opened, got {obs:?}");
+    };
+    assert_eq!(inv.invocation, 1);
+    assert_eq!(slot, 2);
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 1, 2, post_request())).0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}
+
+#[test]
+fn wrong_actor_wrong_grant_and_forged_invocation_rejected() {
+    let g = grant(0);
+    let other_actor_grant = Grant { actor: 11, ..g };
+    let both = Policy {
+        declared: vec![g, other_actor_grant],
+        approved: vec![g, other_actor_grant],
+    };
+    let mut broker = Broker::new();
+    let init = wire::encode_init(1, 1, 1_000_000, &both, &[get_plan()]);
+    assert_eq!(broker.init_bytes(&init), 0);
+
+    assert_eq!(
+        step_frame(&mut broker, &enter(1)).0,
+        i32::from(wire::OBS_VALUE)
+    );
+
+    // Independently approved other actor's grant is rejected when called by actor 10.
+    let wrong_actor_call = frame(
+        actor(1),
+        Command::Call {
+            api: 0,
+            grant: other_actor_grant,
+            declared_slot: 1,
+            approved_slot: 1,
+            arguments: vec![Atom::Data],
+        },
+    );
+    assert_eq!(
+        step_frame(&mut broker, &wrong_actor_call).1,
+        Observation::Denied
+    );
+
+    // Every single grant field mutation rejected in both check_plan and Call.
+    for field in 0..6 {
+        let mut mutated = g;
+        match field {
+            0 => mutated.actor += 1,
+            1 => mutated.capability += 1,
+            2 => mutated.binding += 1,
+            3 => mutated.export += 1,
+            4 => mutated.plan += 1,
+            _ => mutated.kind = 1,
+        }
+        let cp = wire::encode_check_plan(
+            4,
+            &[Effect::Invoke {
+                grant: mutated,
+                declared_slot: 0,
+                approved_slot: 0,
+            }],
+        );
+        assert_eq!(broker.check_plan_bytes(&cp), wire::VERDICT_DENIED);
+
+        let bad_call = frame(
+            actor(1),
+            Command::Call {
+                api: 0,
+                grant: mutated,
+                declared_slot: 0,
+                approved_slot: 0,
+                arguments: vec![Atom::Data],
+            },
+        );
+        assert_eq!(step_frame(&mut broker, &bad_call).1, Observation::Denied);
+    }
+
+    // Open a legitimate invocation 0 (slot 1).
+    assert_eq!(
+        step_frame(&mut broker, &call(g, 1, 0)).0,
+        i32::from(wire::OBS_OPENED)
+    );
+
+    // Forged invocation IDs, wrong handle slot, wrong caller identity all rejected.
+    let forged_cases = [
+        issue_req(g, 1, 99, 1, get_request()), // non-existent invocation
+        issue_req(g, 1, 0, 0, get_request()),  // actor API slot instead of transport slot
+        frame(
+            actor(1),
+            Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: 0,
+                approved_slot: 0,
+                request: get_request(),
+            },
+        ),
+        frame(
+            Owner::Host,
+            Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: 0,
+                approved_slot: 0,
+                request: get_request(),
+            },
+        ),
+        frame(
+            Owner::Adapter {
+                grant: g,
+                instance: 2,
+                generation: 1,
+                invocation: 0,
+            },
+            Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: 0,
+                approved_slot: 0,
+                request: get_request(),
+            },
+        ),
+    ];
+    for forged in &forged_cases {
+        assert_eq!(step_frame(&mut broker, forged).1, Observation::Denied);
+    }
+
+    // Rejections did not corrupt the valid owner: real dispatch still succeeds.
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, get_request())).0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}
+
+#[test]
+fn post_cancel_post_dispose_and_post_generation_replacement_rejected() {
+    let g = grant(1);
+
+    // Post-cancel before issue blocks dispatch and return.
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &frame(Owner::Host, Command::Cancel { invocation: 0 })
+        )
+        .1,
+        Observation::Cancelled { invocation: 0 }
+    );
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, post_request())).1,
+        Observation::Denied
+    );
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &frame(
+                adapter(g, 1, 0),
+                Command::Return {
+                    invocation: 0,
+                    value: vec![Atom::Data],
+                },
+            ),
+        )
+        .1,
+        Observation::Denied
+    );
+
+    // Post-dispose blocks issue, enter, call, and replace-generation.
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+    assert_eq!(
+        step_frame(&mut broker, &frame(Owner::Host, Command::Dispose)).1,
+        Observation::Disposed
+    );
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, post_request())).1,
+        Observation::Denied
+    );
+    assert_eq!(step_frame(&mut broker, &enter(1)).1, Observation::Denied);
+    assert_eq!(
+        step_frame(&mut broker, &frame(Owner::Host, Command::ReplaceGeneration)).1,
+        Observation::Denied
+    );
+
+    // Post-generation-replacement blocks old slot/invocation and requires fresh generation 2 enter+call.
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+    assert_eq!(
+        step_frame(&mut broker, &frame(Owner::Host, Command::ReplaceGeneration)).1,
+        Observation::Replaced
+    );
+    // Old invocation 0 (gen 1) cannot dispatch.
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, post_request())).1,
+        Observation::Denied
+    );
+    // Old API slot 0 cannot be used by gen 2 actor.
+    assert_eq!(
+        step_frame(&mut broker, &call(g, 2, 0)).1,
+        Observation::Denied
+    );
+    // Fresh gen 2 enter (slot 2) + call (inv 1, slot 3) + issue succeeds.
+    assert_eq!(
+        step_frame(&mut broker, &enter(2)).1,
+        Observation::Value { slot: 2 }
+    );
+    assert_eq!(
+        step_frame(&mut broker, &call(g, 2, 2)).0,
+        i32::from(wire::OBS_OPENED)
+    );
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 2, 1, 3, post_request())).0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}
+
+#[test]
+fn get_with_body_and_disallowed_path_header_and_shape_rejected() {
+    let g_get = grant(0);
+    let mut broker = init_broker(g_get, &[get_plan()], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g_get, 1, 0));
+
+    // GET with non-empty body rejected.
+    let mut bad_get = get_request();
+    bad_get.has_body = true;
+    bad_get.body = b"{}".to_vec();
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g_get, 1, 0, 1, bad_get)).1,
+        Observation::Denied
+    );
+
+    // GET even with empty present body rejected.
+    let mut bad_empty_get = get_request();
+    bad_empty_get.has_body = true;
+    bad_empty_get.body = Vec::new();
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g_get, 1, 0, 1, bad_empty_get)).1,
+        Observation::Denied
+    );
+
+    // Disallowed path/header/field/bounds mutations all rejected.
+    let g_post = grant(1);
+    let mut broker = init_broker(g_post, &[post_plan()], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g_post, 1, 0));
+
+    for mutation in 0..13 {
+        let mut r = post_request();
+        match mutation {
+            0 => r.fields[0].value = b"..".to_vec(),   // path traversal
+            1 => r.fields[0].value = b".".to_vec(),    // dot segment
+            2 => r.fields[0].value = b"a/b".to_vec(),  // slash in path segment
+            3 => r.fields[0].value = b"a\\b".to_vec(), // backslash in path segment
+            4 => r.fields[0].value = b"%2f".to_vec(),  // percent encoding in path
+            5 => r.fields[0].value = b"bad\x00byte".to_vec(), // control byte
+            6 => r.fields[1].value = b"text/plain".to_vec(), // disallowed fixed header
+            7 => r.fields.push(Field {
+                name: 99,
+                channel: 2,
+                value: b"x".to_vec(),
+            }), // extra header
+            8 => {
+                r.fields.pop();
+            } // missing required header
+            9 => r.fields.swap(0, 1),                  // reordered fields
+            10 => r.origin = 999,                      // wrong origin
+            11 => r.body = vec![b'a'; 101],            // oversized body
+            _ => r.fields[0].channel = 3,              // host credential channel
+        }
+        assert_eq!(
+            step_frame(&mut broker, &issue_req(g_post, 1, 0, 1, r)).1,
+            Observation::Denied,
+            "mutation {mutation} must be denied"
+        );
+    }
+
+    // Valid request still succeeds after all denials.
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g_post, 1, 0, 1, post_request())).0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}
+
+#[test]
+fn ambient_authority_and_callable_in_args_return_deliver_rejected() {
+    let g = grant(2);
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+
+    // Effect plan rejects Ambient and Unknown.
+    for effect in [Effect::Ambient, Effect::Unknown] {
+        let bytes = wire::encode_check_plan(4, &[effect]);
+        assert_eq!(broker.check_plan_bytes(&bytes), wire::VERDICT_DENIED);
+    }
+
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+
+    // Ambient commands from both actor and adapter are denied.
+    assert_eq!(
+        step_frame(&mut broker, &frame(actor(1), Command::Ambient)).1,
+        Observation::Denied
+    );
+    assert_eq!(
+        step_frame(&mut broker, &frame(adapter(g, 1, 0), Command::Ambient)).1,
+        Observation::Denied
+    );
+
+    // Every callable handle rejected in Call args, Return, Deliver, and check_data.
+    for handle in [
+        Handle::NativeFetch,
+        Handle::BrowserGlobal,
+        Handle::Evaluator,
+        Handle::ActorApi {
+            actor: 10,
+            instance: 1,
+            generation: 1,
+        },
+        Handle::Transport {
+            grant: g,
+            instance: 1,
+            generation: 1,
+            invocation: 0,
+        },
+    ] {
+        let data_bytes = wire::encode_check_data(16, &[Atom::Data, Atom::Callable(handle)]);
+        assert_eq!(broker.check_data_bytes(&data_bytes), 0);
+
+        let bad_call = frame(
+            actor(1),
+            Command::Call {
+                api: 0,
+                grant: g,
+                declared_slot: 0,
+                approved_slot: 0,
+                arguments: vec![Atom::Callable(handle)],
+            },
+        );
+        assert_eq!(step_frame(&mut broker, &bad_call).1, Observation::Denied);
+
+        let bad_deliver = frame(
+            adapter(g, 1, 0),
+            Command::Deliver {
+                invocation: 0,
+                value: vec![Atom::Callable(handle)],
+            },
+        );
+        assert_eq!(step_frame(&mut broker, &bad_deliver).1, Observation::Denied);
+
+        let bad_return = frame(
+            adapter(g, 1, 0),
+            Command::Return {
+                invocation: 0,
+                value: vec![Atom::Callable(handle)],
+            },
+        );
+        assert_eq!(step_frame(&mut broker, &bad_return).1, Observation::Denied);
+    }
+
+    // Pure data check passes.
+    let ok_data = wire::encode_check_data(16, &[Atom::Data, Atom::Data]);
+    assert_eq!(broker.check_data_bytes(&ok_data), 1);
+}
+
+#[test]
+fn budget_exhaustion_and_capture_ownership_match_verified_machine() {
+    let g = grant(0);
+    // Effect plan exhaustion never certifies a prefix.
+    let mut broker = init_broker(g, &[get_plan()], 1_000_000);
+    let effects = vec![
+        Effect::Pure,
+        Effect::Invoke {
+            grant: g,
+            declared_slot: 0,
+            approved_slot: 0,
+        },
+    ];
+    assert_eq!(
+        broker.check_plan_bytes(&wire::encode_check_plan(1, &effects)),
+        wire::VERDICT_INCOMPLETE
+    );
+
+    // Trace exhaustion stops and never dispatches later frames.
+    let mut small = init_broker(g, &[get_plan()], 20);
+    assert_eq!(
+        step_frame(&mut small, &enter(1)).0,
+        i32::from(wire::OBS_VALUE)
+    );
+    assert_eq!(
+        step_frame(&mut small, &call(g, 1, 0)).0,
+        i32::from(wire::OBS_OPENED)
+    );
+    assert_eq!(
+        step_frame(
+            &mut small,
+            &frame(
+                adapter(g, 1, 0),
+                Command::Capture {
+                    sources: vec![1; 100],
+                },
+            ),
+        )
+        .1,
+        Observation::Incomplete
+    );
+    assert_eq!(
+        step_frame(&mut small, &issue_req(g, 1, 0, 1, get_request())).1,
+        Observation::Incomplete
+    );
+
+    // Closure/alias capture preserves owner and retirement.
+    let mut cap = init_broker(g, &[get_plan()], 1_000_000);
+    step_frame(&mut cap, &enter(1));
+    assert_eq!(
+        step_frame(
+            &mut cap,
+            &frame(
+                actor(1),
+                Command::Capture {
+                    sources: vec![0, 0]
+                }
+            ),
+        )
+        .1,
+        Observation::Value { slot: 1 }
+    );
+    step_frame(&mut cap, &call(g, 1, 1));
+    // Actor cannot capture adapter's slot 2.
+    assert_eq!(
+        step_frame(
+            &mut cap,
+            &frame(actor(1), Command::Capture { sources: vec![2] })
+        )
+        .1,
+        Observation::Denied
+    );
+    // Adapter captures its own slot 2 into slot 3, dispatches once, and cannot reuse after cancel.
+    assert_eq!(
+        step_frame(
+            &mut cap,
+            &frame(
+                adapter(g, 1, 0),
+                Command::Capture {
+                    sources: vec![2, 2]
+                }
+            ),
+        )
+        .1,
+        Observation::Value { slot: 3 }
+    );
+    assert_eq!(
+        step_frame(&mut cap, &issue_req(g, 1, 0, 3, get_request())).0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+    step_frame(
+        &mut cap,
+        &frame(Owner::Host, Command::Cancel { invocation: 0 }),
+    );
+    assert_eq!(
+        step_frame(&mut cap, &issue_req(g, 1, 0, 3, get_request())).1,
+        Observation::Denied
+    );
+}
+
+#[test]
+fn direct_admit_dispatch_and_execute_trace_work_over_wire() {
+    let g = grant(1);
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+
+    let inv = Invocation {
+        grant: g,
+        instance: 1,
+        generation: 1,
+        invocation: 0,
+        created_step: 1,
+        live: true,
+        issued: false,
+    };
+    let ok_payload = wire::encode_admit_dispatch(
+        inv,
+        Current {
+            instance: 1,
+            generation: 1,
+            alive: true,
+        },
+        Lookup {
+            declared_slot: 0,
+            approved_slot: 0,
+        },
+        10_000,
+        &post_request(),
+    );
+    assert_eq!(broker.admit_dispatch_bytes(&ok_payload), 1);
+
+    // Out-of-bounds plan index returns 0 (denied) without panicking.
+    let mut bad_inv = inv;
+    bad_inv.grant.plan = 99;
+    let bad_plan_payload = wire::encode_admit_dispatch(
+        bad_inv,
+        Current {
+            instance: 1,
+            generation: 1,
+            alive: true,
+        },
+        Lookup {
+            declared_slot: 0,
+            approved_slot: 0,
+        },
+        10_000,
+        &post_request(),
+    );
+    assert_eq!(broker.admit_dispatch_bytes(&bad_plan_payload), 0);
+
+    // Batch stateless execute_trace.
+    let trace = wire::encode_execute_trace(
+        1_000_000,
+        &[
+            enter(1),
+            call(g, 1, 0),
+            issue_req(g, 1, 0, 1, post_request()),
+        ],
+    );
+    assert_eq!(broker.execute_trace_bytes(&trace), 3);
+    let mut dec = wire::Decoder::new(broker.output());
+    assert!(dec.read_bool().unwrap());
+    assert_eq!(dec.read_u32().unwrap(), 3);
+    assert_eq!(
+        dec.read_observation().unwrap(),
+        Observation::Value { slot: 0 }
+    );
+    assert!(matches!(
+        dec.read_observation().unwrap(),
+        Observation::Opened { slot: 1, .. }
+    ));
+    assert!(matches!(
+        dec.read_observation().unwrap(),
+        Observation::Dispatch { .. }
+    ));
+    dec.finish().unwrap();
+}
+
+#[test]
+fn malformed_wire_inputs_never_panic_and_return_explicit_errors() {
+    let mut broker = Broker::new();
+    // Calls before init return ERR_UNINITIALIZED.
+    assert_eq!(broker.reset(), wire::ERR_UNINITIALIZED);
+    assert_eq!(broker.step_bytes(&[0]), wire::ERR_UNINITIALIZED);
+    assert_eq!(broker.check_plan_bytes(&[0]), wire::ERR_UNINITIALIZED);
+    assert_eq!(broker.admit_dispatch_bytes(&[0]), wire::ERR_UNINITIALIZED);
+    assert_eq!(broker.execute_trace_bytes(&[0]), wire::ERR_UNINITIALIZED);
+
+    // Truncated, invalid tag, huge count, trailing bytes on init.
+    assert_eq!(broker.init_bytes(&[]), wire::ERR_TRUNCATED);
+    assert_eq!(broker.init_bytes(&[0; 12]), wire::ERR_TRUNCATED);
+    // Huge declared_len = u32::MAX must fail with ERR_LIMIT_EXCEEDED without allocating.
+    let mut huge = Vec::new();
+    huge.extend_from_slice(&1u32.to_le_bytes()); // instance
+    huge.extend_from_slice(&1u32.to_le_bytes()); // generation
+    huge.extend_from_slice(&1000u32.to_le_bytes()); // work_limit
+    huge.extend_from_slice(&u32::MAX.to_le_bytes()); // declared_len
+    assert_eq!(broker.init_bytes(&huge), wire::ERR_LIMIT_EXCEEDED);
+
+    let g = grant(0);
+    let mut valid_init = wire::encode_init(1, 1, 1_000_000, &policy(g), &[get_plan()]);
+    valid_init.push(0xAA);
+    assert_eq!(broker.init_bytes(&valid_init), wire::ERR_TRAILING_BYTES);
+    valid_init.pop();
+    assert_eq!(broker.init_bytes(&valid_init), 0);
+
+    // Invalid tags and booleans on step/check_plan/check_data.
+    assert_eq!(broker.step_bytes(&[]), wire::ERR_TRUNCATED);
+    assert_eq!(broker.step_bytes(&[99]), wire::ERR_INVALID_TAG); // bad owner tag
+    assert_eq!(broker.step_bytes(&[0, 99]), wire::ERR_INVALID_TAG); // Host + bad command tag
+    assert_eq!(broker.step_bytes(&[0, 7, 1]), wire::ERR_TRAILING_BYTES); // Host + Dispose + extra byte
+
+    assert_eq!(
+        broker.check_plan_bytes(&[4, 0, 0, 0, 1, 0, 0, 0, 99]),
+        wire::ERR_INVALID_TAG
+    );
+    assert_eq!(
+        broker.check_data_bytes(&[4, 0, 0, 0, 1, 0, 0, 0, 99]),
+        wire::ERR_INVALID_TAG
+    );
+    assert_eq!(
+        broker.check_data_bytes(&[4, 0, 0, 0, 1, 0, 0, 0, 1, 99]),
+        wire::ERR_INVALID_TAG
+    );
+
+    // Oversized input reservation rejected cleanly.
+    assert!(broker.reserve_input(wire::MAX_INPUT_BYTES + 1).is_none());
+    assert_eq!(
+        broker.init_from_input(wire::MAX_INPUT_BYTES + 1),
+        wire::ERR_BAD_INPUT_LEN
+    );
+    assert_eq!(broker.frame_count(), 0);
+}
+
+#[test]
+fn extern_c_ffi_exports_roundtrip_end_to_end() {
+    let _guard = FFI_LOCK.lock().unwrap();
+    assert_eq!(broker_abi_version(), wire::ABI_VERSION);
+    assert_eq!(broker_input_ptr((wire::MAX_INPUT_BYTES + 1) as u32), 0);
+
+    // Exercise out-of-bounds lengths safely.
+    assert_eq!(broker_init(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(broker_step(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(broker_check_plan(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(broker_check_data(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(broker_admit_dispatch(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(broker_execute_trace(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+
+    let write_input = |data: &[u8]| -> u32 {
+        let len = u32::try_from(data.len()).unwrap();
+        let ptr = broker_input_ptr(len);
+        assert_ne!(ptr, 0);
+        // SAFETY: `broker_input_ptr(len)` reserves at least `len` writable bytes in the
+        // global broker input buffer while we hold `FFI_LOCK`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+        }
+        len
+    };
+    let read_output = || -> Vec<u8> {
+        let len = broker_output_len() as usize;
+        let ptr = broker_output_ptr();
+        if len == 0 {
+            return Vec::new();
+        }
+        // SAFETY: `broker_output_ptr()` points to `broker_output_len()` valid output bytes
+        // while we hold `FFI_LOCK`.
+        unsafe { std::slice::from_raw_parts(ptr as *const u8, len).to_vec() }
+    };
+
+    let g = grant(1);
+    let init_bytes = wire::encode_init(1, 1, 1_000_000, &policy(g), &[post_plan()]);
+    assert_eq!(broker_init(write_input(&init_bytes)), 0);
+    assert_eq!(broker_frame_count(), 0);
+
+    // check_plan via FFI.
+    let cp = wire::encode_check_plan(
+        4,
+        &[
+            Effect::Pure,
+            Effect::Invoke {
+                grant: g,
+                declared_slot: 0,
+                approved_slot: 0,
+            },
+        ],
+    );
+    assert_eq!(broker_check_plan(write_input(&cp)), wire::VERDICT_ACCEPTED);
+    assert_eq!(read_output(), vec![wire::VERDICT_ACCEPTED as u8]);
+
+    // Step Enter -> 5B Value { slot: 0 }.
+    let mut fbuf = Vec::new();
+    wire::encode_frame(&mut fbuf, &enter(1));
+    assert_eq!(broker_step(write_input(&fbuf)), i32::from(wire::OBS_VALUE));
+    let out = read_output();
+    assert_eq!(out.len(), 5);
+    assert_eq!(
+        wire::decode_observation(&out).unwrap(),
+        Observation::Value { slot: 0 }
+    );
+
+    // Step Call -> 44B Opened { call, slot: 1 }.
+    fbuf.clear();
+    wire::encode_frame(&mut fbuf, &call(g, 1, 0));
+    assert_eq!(broker_step(write_input(&fbuf)), i32::from(wire::OBS_OPENED));
+    let out = read_output();
+    assert_eq!(out.len(), 44);
+    assert!(matches!(
+        wire::decode_observation(&out).unwrap(),
+        Observation::Opened { slot: 1, .. }
+    ));
+
+    // Step Issue -> 49B Dispatch.
+    fbuf.clear();
+    wire::encode_frame(&mut fbuf, &issue_req(g, 1, 0, 1, post_request()));
+    assert_eq!(
+        broker_step(write_input(&fbuf)),
+        i32::from(wire::OBS_DISPATCH)
+    );
+    let out = read_output();
+    assert_eq!(out.len(), 49);
+    assert!(matches!(
+        wire::decode_observation(&out).unwrap(),
+        Observation::Dispatch {
+            instance: 1,
+            generation: 1,
+            alive: true,
+            ..
+        }
+    ));
+    assert_eq!(broker_frame_count(), 3);
+
+    // Step Replay -> 1B Denied.
+    assert_eq!(broker_step(write_input(&fbuf)), i32::from(wire::OBS_DENIED));
+    assert_eq!(read_output(), vec![wire::OBS_DENIED]);
+    assert_eq!(broker_frame_count(), 4);
+
+    // check_data via FFI.
+    let cd_ok = wire::encode_check_data(8, &[Atom::Data]);
+    assert_eq!(broker_check_data(write_input(&cd_ok)), 1);
+    let cd_bad = wire::encode_check_data(8, &[Atom::Callable(Handle::NativeFetch)]);
+    assert_eq!(broker_check_data(write_input(&cd_bad)), 0);
+
+    // admit_dispatch via FFI.
+    let ad = wire::encode_admit_dispatch(
+        Invocation {
+            grant: g,
+            instance: 1,
+            generation: 1,
+            invocation: 0,
+            created_step: 1,
+            live: true,
+            issued: false,
+        },
+        Current {
+            instance: 1,
+            generation: 1,
+            alive: true,
+        },
+        Lookup {
+            declared_slot: 0,
+            approved_slot: 0,
+        },
+        10_000,
+        &post_request(),
+    );
+    assert_eq!(broker_admit_dispatch(write_input(&ad)), 1);
+
+    // execute_trace via FFI.
+    let tr = wire::encode_execute_trace(1_000_000, &[enter(1), call(g, 1, 0)]);
+    assert_eq!(broker_execute_trace(write_input(&tr)), 2);
+
+    // reset clears frames but keeps policy/plans so Enter works again at slot 0.
+    assert_eq!(broker_reset(), 0);
+    assert_eq!(broker_frame_count(), 0);
+    fbuf.clear();
+    wire::encode_frame(&mut fbuf, &enter(1));
+    assert_eq!(broker_step(write_input(&fbuf)), i32::from(wire::OBS_VALUE));
+    assert_eq!(
+        wire::decode_observation(&read_output()).unwrap(),
+        Observation::Value { slot: 0 }
+    );
+}
