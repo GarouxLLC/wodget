@@ -68,12 +68,45 @@ fn run_with_args(
         wodget::web::ApplicationBase::default()
     };
     let mut profile = wodget::web::profile::Profile::Legacy;
-    let requested_profile = args.iter().any(|a| a.starts_with("--target-profile="));
-    if let Some(index) = args.iter().position(|a| a.starts_with("--target-profile=")) {
+    let requested_profile = args
+        .iter()
+        .any(|a| a.starts_with("--target-profile=") || a.starts_with("--profile="));
+    if let Some(index) = args
+        .iter()
+        .position(|a| a.starts_with("--target-profile=") || a.starts_with("--profile="))
+    {
         let option = args.remove(index);
-        profile =
-            wodget::web::profile::Profile::parse(option.trim_start_matches("--target-profile="))?;
+        let raw = option
+            .strip_prefix("--target-profile=")
+            .or_else(|| option.strip_prefix("--profile="))
+            .unwrap_or_default();
+        profile = wodget::web::profile::Profile::parse(raw)?;
     }
+    let mut target_wasm = false;
+    let mut requested_target = false;
+    if let Some(index) = args.iter().position(|a| a.starts_with("--target=")) {
+        requested_target = true;
+        let option = args.remove(index);
+        match option.trim_start_matches("--target=") {
+            "wasm" => target_wasm = true,
+            "web" => target_wasm = false,
+            other => {
+                return Err(format!("unsupported --target={other}; expected web or wasm").into());
+            }
+        }
+    }
+    let mut wasm_embed = false;
+    if let Some(index) = args.iter().position(|a| a == "--embed") {
+        args.remove(index);
+        wasm_embed = true;
+    }
+    let runtime_dir = if let Some(index) = args.iter().position(|a| a.starts_with("--runtime-dir="))
+    {
+        let option = args.remove(index);
+        Some(PathBuf::from(option.trim_start_matches("--runtime-dir=")))
+    } else {
+        None
+    };
     let project_root = if args.first().is_some_and(|a| a == "--root") {
         if args.len() < 3 {
             return Err("--root requires a directory and command".into());
@@ -84,13 +117,44 @@ fn run_with_args(
     } else {
         None
     };
-    if application_base.as_str() != "/"
+    let is_wasm_command = args.first().is_some_and(|command| {
+        command == "compile-wasm"
+            || command == "compile-wasm-embed"
+            || (target_wasm && (command == "compile" || command == "compile-web"))
+    });
+    if (wasm_embed || runtime_dir.is_some()) && !is_wasm_command {
+        return Err("--embed and --runtime-dir apply only to compile-wasm / compile-wasm-embed / --target=wasm".into());
+    }
+    if requested_target
         && !args.first().is_some_and(|command| {
-            ["compile", "compile-web", "compile-web-static"].contains(&command.as_str())
+            [
+                "compile",
+                "compile-web",
+                "compile-wasm",
+                "compile-wasm-embed",
+            ]
+            .contains(&command.as_str())
         })
     {
         return Err(
-            "--application-base applies to compile, compile-web and compile-web-static".into(),
+            "--target applies only to compile, compile-web, compile-wasm and compile-wasm-embed"
+                .into(),
+        );
+    }
+    if application_base.as_str() != "/"
+        && !args.first().is_some_and(|command| {
+            [
+                "compile",
+                "compile-web",
+                "compile-web-static",
+                "compile-wasm",
+                "compile-wasm-embed",
+            ]
+            .contains(&command.as_str())
+        })
+    {
+        return Err(
+            "--application-base applies to compile, compile-web, compile-web-static, compile-wasm and compile-wasm-embed".into(),
         );
     }
     if has_limits
@@ -99,6 +163,8 @@ fn run_with_args(
                 "compile",
                 "compile-web",
                 "compile-web-static",
+                "compile-wasm",
+                "compile-wasm-embed",
                 "check",
                 "ir",
                 "ast",
@@ -117,9 +183,12 @@ fn run_with_args(
         return Err("--limit applies to compiler commands and limits".into());
     }
     // A contract is never accepted and then left unchecked.
-    if flow_contract.is_some() && !args.first().is_some_and(|command| command == "check") {
+    if flow_contract.is_some()
+        && !args.first().is_some_and(|command| command == "check")
+        && !is_wasm_command
+    {
         return Err(
-            "--flow-contract applies only to check; no other command reads a flow contract".into(),
+            "--flow-contract applies only to check, compile-wasm, and compile-wasm-embed; no other command reads a flow contract".into(),
         );
     }
     match args.as_slice() {
@@ -241,6 +310,75 @@ fn run_with_args(
             wodget::web::static_execution::emit_at(&checked,bytes.as_deref(), &application_base)?.write_to(&PathBuf::from(out))?;
             println!("Compiled static checked web assets into {out}");
         }
+        [command, source, policy, out]
+            if command == "compile-wasm"
+                || command == "compile-wasm-embed"
+                || (target_wasm && (command == "compile" || command == "compile-web")) =>
+        {
+            let policy = Policy::from_json(&fs::read_to_string(policy)?)?;
+            let linked = source_files::load(std::path::Path::new(source), project_root.as_deref())?;
+            let embed = wasm_embed || command == "compile-wasm-embed";
+            let options = wodget::wasm::WasmEmitOptions {
+                base: application_base,
+                embed,
+                runtime_dir,
+                ..wodget::wasm::WasmEmitOptions::default()
+            };
+            let parsed_contract = if let Some(path) = flow_contract {
+                Some(
+                    wodget::flow_contract::Contract::from_boundary(Some(&fs::read_to_string(path)?))
+                        .map_err(|error| error.to_string())?,
+                )
+            } else {
+                None
+            };
+            let contract_opts = parsed_contract
+                .as_ref()
+                .map(wodget::check::ContractOptions::new);
+            let bundle = match wodget::wasm::compile_wasm_linked(
+                &linked,
+                &policy,
+                profile,
+                contract_opts,
+                &options,
+            ) {
+                Ok(bundle) => bundle,
+                Err(failure) => {
+                    let Some(report) = failure.report else {
+                        return Err(failure.diagnostic.into());
+                    };
+                    for diagnostic in &report.diagnostics {
+                        eprintln!("{diagnostic}");
+                        for related in &diagnostic.related {
+                            eprintln!(
+                                "  {}:{}:{}: {}",
+                                related.source.as_deref().unwrap_or("source"),
+                                related.line,
+                                related.column,
+                                related.message
+                            );
+                        }
+                    }
+                    for rule in &report.rules {
+                        eprintln!("rule {}: {}", rule.id, rule.status.name());
+                    }
+                    return Err("flow contract check failed".into());
+                }
+            };
+            bundle.write_to(&PathBuf::from(out))?;
+            for warning in &bundle.warnings {
+                println!("warning: {warning}");
+            }
+            let fc = &bundle.manifest.flow_contract;
+            let mode = if embed { "embed" } else { "standalone" };
+            println!(
+                "Compiled WASM ({mode}) bundle into {out} ({} B app.wir, 0 B app.js, 0 B ses.js); flow contract {}: {} ({} rules).",
+                bundle.app_wir.len(),
+                fc.contract_identity,
+                fc.status,
+                fc.rule_count
+            );
+        }
         [command, source, policy, out] if command == "compile" || command == "compile-web" => {
             let policy=Policy::from_json(&fs::read_to_string(policy)?)?;
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;let artifacts=linked.compile_profile_at(&policy,command=="compile",profile, &application_base)?;
@@ -264,7 +402,7 @@ fn run_with_args(
             }
             println!("{} C1 obligations: contracts and source paths valid; no proofs executed.", rows.len());
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--runtime-dir=DIR] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }
