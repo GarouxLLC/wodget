@@ -4,9 +4,9 @@ use actor_wasm_runtime::{
         ERR_INVALID_TAG, ERR_TRAILING_BYTES, ERR_TRUNCATED, EffectIntent, EventBinding, EventInput,
         EventPayload, Expr, FamilyOptions, FieldBinding, Function, Interaction, LIFE_ACTOR,
         MatchArm, MatchPattern, Node, OP_MUTATION, OP_QUERY, OP_STREAM, OperationSpec,
-        POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, POLICY_SUBMIT,
-        POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue, Resource, ResponseFrame, Stmt,
-        decode_program, decode_response_frame,
+        POLICY_ACTIVATION, POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION,
+        POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue, Resource, ResponseFrame,
+        Stmt, decode_program, decode_response_frame,
         encode::{
             encode_deliver_error, encode_deliver_response, encode_event_input, encode_program,
         },
@@ -2228,4 +2228,641 @@ fn wir_v1_backwards_compat_decode() {
         }
         other => panic!("expected Scope node, got {other:?}"),
     }
+}
+
+#[test]
+fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
+    let mut actor = empty_actor("docs");
+    let handle_a = Value::Record(vec![
+        ("$doc_handle".into(), Value::Num(101.0)),
+        ("$doc_kind".into(), Value::Text("doc_text".into())),
+        ("length".into(), Value::Num(250_000.0)),
+        ("digest".into(), Value::Text("sha256:abc".into())),
+        (
+            "outline".into(),
+            Value::List(vec![Value::Record(vec![
+                ("node".into(), Value::Text("h1".into())),
+                ("level".into(), Value::Num(1.0)),
+                ("text".into(), Value::Text("Overview".into())),
+            ])]),
+        ),
+        (
+            "nodes".into(),
+            Value::Record(vec![
+                (
+                    "p1".into(),
+                    Value::Record(vec![
+                        ("start".into(), Value::Num(0.0)),
+                        ("length".into(), Value::Num(20.0)),
+                    ]),
+                ),
+                (
+                    "p2".into(),
+                    Value::Record(vec![
+                        ("start".into(), Value::Num(21.0)),
+                        ("length".into(), Value::Num(15.0)),
+                    ]),
+                ),
+            ]),
+        ),
+    ]);
+    let handle_b_same_digest = Value::Record(vec![
+        ("$doc_handle".into(), Value::Num(202.0)),
+        ("$doc_kind".into(), Value::Text("doc_text".into())),
+        ("length".into(), Value::Num(250_000.0)),
+        ("digest".into(), Value::Text("sha256:abc".into())),
+    ]);
+    assert!(handle_a.is_doc_handle());
+    assert!(handle_a.structural_eq(&handle_b_same_digest));
+
+    actor.state.push(("src".into(), handle_a));
+    actor
+        .state
+        .push(("last_event".into(), Value::Text("none".into())));
+
+    // length(src) reads handle metadata in O(1) without copying 250k chars!
+    actor.derived.push((
+        "char_count".into(),
+        Expr::Length(Box::new(state_expr(0, "src"))),
+    ));
+    actor.derived.push((
+        "as_doc_val".into(),
+        Expr::Call {
+            name: "document_value".into(),
+            args: vec![state_expr(0, "src")],
+        },
+    ));
+    actor.derived.push((
+        "as_snapshot".into(),
+        Expr::Call {
+            name: "document_snapshot".into(),
+            args: vec![Expr::Derived {
+                index: 1,
+                name: "as_doc_val".into(),
+            }],
+        },
+    ));
+    actor.derived.push((
+        "outline_len".into(),
+        Expr::Length(Box::new(Expr::Call {
+            name: "document_outline".into(),
+            args: vec![state_expr(0, "src")],
+        })),
+    ));
+    actor.derived.push((
+        "range_ok".into(),
+        Expr::Call {
+            name: "document_range_valid".into(),
+            args: vec![
+                state_expr(0, "src"),
+                lit_str("rev-1"),
+                Expr::Record(vec![
+                    ("revision".into(), lit_str("rev-1")),
+                    (
+                        "start".into(),
+                        Expr::Record(vec![
+                            ("node".into(), lit_str("p1")),
+                            ("offset".into(), lit_num(2.0)),
+                        ]),
+                    ),
+                    (
+                        "end".into(),
+                        Expr::Record(vec![
+                            ("node".into(), lit_str("p2")),
+                            ("offset".into(), lit_num(5.0)),
+                        ]),
+                    ),
+                ]),
+            ],
+        },
+    ));
+    actor.derived.push((
+        "range_bad".into(),
+        Expr::Call {
+            name: "document_range_valid".into(),
+            args: vec![
+                state_expr(0, "src"),
+                lit_str("rev-1"),
+                Expr::Record(vec![
+                    ("revision".into(), lit_str("rev-1")),
+                    (
+                        "start".into(),
+                        Expr::Record(vec![
+                            ("node".into(), lit_str("p1")),
+                            ("offset".into(), lit_num(99.0)),
+                        ]),
+                    ),
+                    (
+                        "end".into(),
+                        Expr::Record(vec![
+                            ("node".into(), lit_str("p2")),
+                            ("offset".into(), lit_num(5.0)),
+                        ]),
+                    ),
+                ]),
+            ],
+        },
+    ));
+
+    actor.actions.push(Action {
+        name: "on_editor".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["ev".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["last_event".into()],
+            value: Expr::Field {
+                base: Box::new(local("ev")),
+                name: "kind".into(),
+            },
+        }],
+    });
+
+    actor.view.push(Node::Host {
+        operation: "document_editor".into(),
+        argument: Expr::Record(vec![
+            (
+                "document".into(),
+                Expr::Derived {
+                    index: 1,
+                    name: "as_doc_val".into(),
+                },
+            ),
+            ("revision".into(), lit_num(3.0)),
+        ]),
+        event: Box::new(EventBinding {
+            action: "on_editor".into(),
+            arguments: vec![Expr::SrcInteraction {
+                event: "event".into(),
+            }],
+            policy: None,
+        }),
+        reference: Some(Box::new(lit_str("wref-0-1"))),
+        attributes: vec![("class".into(), "editor-box".into())],
+    });
+    actor.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![(
+            "anchor".into(),
+            Expr::Call {
+                name: "key_anchor".into(),
+                args: vec![lit_str("wref-0-1"), lit_str("heading-1")],
+            },
+        )],
+        children: vec![Node::Text {
+            value: Expr::Call {
+                name: "join".into(),
+                args: vec![
+                    Expr::List(vec![
+                        Expr::Derived {
+                            index: 0,
+                            name: "char_count".into(),
+                        },
+                        Expr::Derived {
+                            index: 3,
+                            name: "outline_len".into(),
+                        },
+                        Expr::Derived {
+                            index: 4,
+                            name: "range_ok".into(),
+                        },
+                        Expr::Derived {
+                            index: 5,
+                            name: "range_bad".into(),
+                        },
+                        state_expr(1, "last_event"),
+                    ]),
+                    lit_str("|"),
+                ],
+            },
+        }],
+    });
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+
+    // Verify OP_SYNC_HOST emitted compact opaque handle with $doc_kind = "document_value".
+    let sync = mount
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SyncHost {
+                operation,
+                listener_id,
+                arg_json,
+                ..
+            } if operation == "document_editor" => Some((*listener_id, arg_json.clone())),
+            _ => None,
+        })
+        .expect("SyncHost for document_editor");
+    let sync_val = parse_json(&sync.1).expect("parse SyncHost arg");
+    let doc_arg = sync_val.get_field("document").expect("document field");
+    assert_eq!(doc_arg.get_field("$doc_handle"), Some(&Value::Num(101.0)));
+    assert_eq!(
+        doc_arg.get_field("$doc_kind"),
+        Some(&Value::Text("document_value".into()))
+    );
+
+    // Verify key_anchor emitted both data-anchor and data-anchor-spec.
+    assert!(mount.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetAttr { name, value, .. } if name == "data-anchor" && value == "wref-0-1"
+    )));
+    assert!(mount.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetAttr { name, value, .. } if name == "data-anchor-spec" && value.contains("\"key_anchor\"")
+    )));
+
+    // Verify derived values rendered cleanly: 250000|1|true|false|none.
+    assert!(mount.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::CreateText { text, .. } if text == "250000|1|true|false|none"
+    )));
+
+    // Deliver editor host event -> updates DOM without re-emitting unchanged SyncHost!
+    let ev_frame = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: sync.0,
+            payload: EventPayload::Json {
+                json: r#"{"kind":"selection"}"#.into(),
+            },
+        },
+    );
+    assert!(ev_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "250000|1|true|false|selection"
+    )));
+    assert!(
+        !ev_frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SyncHost { .. })),
+        "unchanged opaque handle must not re-emit SyncHost"
+    );
+}
+
+#[test]
+fn visibility_host_view_and_sync_clipboard_activation() {
+    let mut actor = empty_actor("ux");
+    actor.state.push(("in_view".into(), Value::Bool(false)));
+    actor
+        .state
+        .push(("copied".into(), Value::Text("idle".into())));
+
+    actor.actions.push(Action {
+        name: "on_vis".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["v".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["in_view".into()],
+            value: Expr::Field {
+                base: Box::new(local("v")),
+                name: "visible".into(),
+            },
+        }],
+    });
+    actor.actions.push(Action {
+        name: "copy_now".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![
+            Stmt::Await {
+                settled: true,
+                effect: OP_MUTATION,
+                name: Some("res".into()),
+                operation: "clipboard_write".into(),
+                argument: Expr::Record(vec![("text".into(), lit_str("hello world"))]),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["copied".into()],
+                value: Expr::Field {
+                    base: Box::new(local("res")),
+                    name: "tag".into(),
+                },
+            },
+        ],
+    });
+    actor.actions.push(Action {
+        name: "on_activation".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["ev".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["copied".into()],
+            value: Expr::Field {
+                base: Box::new(local("ev")),
+                name: "tag".into(),
+            },
+        }],
+    });
+
+    actor.view.push(Node::Host {
+        operation: "visibility".into(),
+        argument: Expr::Record(vec![
+            ("enabled".into(), lit_bool(true)),
+            ("threshold".into(), lit_num(0.5)),
+        ]),
+        event: Box::new(EventBinding {
+            action: "on_vis".into(),
+            arguments: vec![Expr::SrcInteraction {
+                event: "event".into(),
+            }],
+            policy: None,
+        }),
+        reference: None,
+        attributes: vec![],
+    });
+    actor.view.push(Node::Element {
+        tag: "button".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![
+            (
+                "click".into(),
+                EventBinding {
+                    action: "copy_now".into(),
+                    arguments: vec![],
+                    policy: None,
+                },
+            ),
+            (
+                "activation".into(),
+                EventBinding {
+                    action: "on_activation".into(),
+                    arguments: vec![Expr::SrcInteraction {
+                        event: "activation".into(),
+                    }],
+                    policy: None,
+                },
+            ),
+        ],
+        dynamic: vec![],
+        children: vec![Node::Text {
+            value: Expr::Call {
+                name: "join".into(),
+                args: vec![
+                    Expr::List(vec![state_expr(0, "in_view"), state_expr(1, "copied")]),
+                    lit_str(":"),
+                ],
+            },
+        }],
+    });
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![OperationSpec {
+            name: "clipboard_write".into(),
+            kind: OP_MUTATION,
+            invalidates: vec![],
+        }],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+
+    let vis_lid = mount
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SyncHost {
+                operation,
+                listener_id,
+                ..
+            } if operation == "visibility" => Some(*listener_id),
+            _ => None,
+        })
+        .expect("visibility SyncHost");
+
+    let (click_lid, act_lid) = (
+        mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetEventListener {
+                    event_name,
+                    listener_id,
+                    ..
+                } if event_name == "click" => Some(*listener_id),
+                _ => None,
+            })
+            .expect("click listener"),
+        mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetEventListener {
+                    event_name,
+                    listener_id,
+                    policy_flags,
+                    ..
+                } if event_name == "activation" => {
+                    assert_ne!(policy_flags & POLICY_ACTIVATION, 0);
+                    Some(*listener_id)
+                }
+                _ => None,
+            })
+            .expect("activation listener"),
+    );
+
+    // 1. Visibility host event updates state.
+    let f1 = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: vis_lid,
+            payload: EventPayload::Json {
+                json: r#"{"visible":true}"#.into(),
+            },
+        },
+    );
+    assert!(f1.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "true:idle"
+    )));
+
+    // 2. Click emits clipboard_write synchronously in the same WFRM response frame.
+    let f2 = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: click_lid,
+            payload: EventPayload::Pointer {
+                mods: 0,
+                x: 10.0,
+                y: 10.0,
+                button: 0,
+                buttons: 1,
+                pointer_id: 1,
+            },
+        },
+    );
+    let effect_id = f2
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                body_json,
+                ..
+            } if operation == "clipboard_write" && body_json.contains("hello world") => {
+                Some(*effect_id)
+            }
+            _ => None,
+        })
+        .expect("synchronous clipboard_write effect");
+
+    let f3 = deliver_ok(&mut rt, effect_id, r#"{"tag":"Ok","value":"copied"}"#);
+    assert!(f3.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "true:Returned"
+    )));
+
+    // 3. Direct activation event delivery also works cleanly.
+    let f4 = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: act_lid,
+            payload: EventPayload::Json {
+                json: r#"{"tag":"Failed"}"#.into(),
+            },
+        },
+    );
+    assert!(f4.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "true:Failed"
+    )));
+}
+
+#[test]
+fn drag_drop_supports_dual_source_target_nodes_for_pointer_and_keyboard() {
+    let mut actor = empty_actor("reorder");
+    actor
+        .state
+        .push(("moved".into(), Value::Text("none".into())));
+    actor.interactions.push(Interaction {
+        name: "reorder".into(),
+        action: "move_item".into(),
+        accept: Expr::Binary {
+            op: BinaryOp::Neq,
+            lhs: Box::new(local("$dragSource")),
+            rhs: Box::new(local("$dragTarget")),
+        },
+    });
+    actor.actions.push(Action {
+        name: "move_item".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec!["src".into(), "dst".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["moved".into()],
+            value: Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(local("src")),
+                    rhs: Box::new(lit_str("->")),
+                }),
+                rhs: Box::new(local("dst")),
+            },
+        }],
+    });
+
+    // Two items that are BOTH drag:source AND drag:target (reorderable list!).
+    for item_id in ["item-a", "item-b"] {
+        actor.view.push(Node::Element {
+            tag: "li".into(),
+            attributes: vec![
+                ("drag:source".into(), "reorder".into()),
+                ("drag:target".into(), "reorder".into()),
+            ],
+            binding: None,
+            events: vec![],
+            dynamic: vec![
+                ("drag:key".into(), lit_str(item_id)),
+                ("drag:value".into(), lit_str(item_id)),
+            ],
+            children: vec![Node::Text {
+                value: lit_str(item_id),
+            }],
+        });
+    }
+    actor.view.push(Node::Element {
+        tag: "p".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![Node::Text {
+            value: state_expr(0, "moved"),
+        }],
+    });
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+    let li_ids: Vec<u32> = mount
+        .patches
+        .iter()
+        .filter_map(|p| match p {
+            PatchOp::CreateElement { node_id, tag, .. } if tag == "li" => Some(*node_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(li_ids.len(), 2);
+
+    // Self-drop is rejected by `accept: $dragSource != $dragTarget`.
+    let self_drop = dispatch(
+        &mut rt,
+        EventInput::DragDrop {
+            source_node_id: li_ids[0],
+            target_node_id: li_ids[0],
+        },
+    );
+    assert!(self_drop.patches.is_empty());
+
+    // Dropping item-a onto item-b (pointer OR keyboard EventInput::DragDrop) succeeds!
+    let moved = dispatch(
+        &mut rt,
+        EventInput::DragDrop {
+            source_node_id: li_ids[0],
+            target_node_id: li_ids[1],
+        },
+    );
+    assert!(moved.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "item-a->item-b"
+    )));
 }

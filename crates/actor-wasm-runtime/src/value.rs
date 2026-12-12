@@ -292,6 +292,12 @@ impl Value {
         matches!(self, Self::Null)
     }
 
+    /// Returns `true` when this value is an opaque host-managed document or
+    /// `doc_text` handle (`{"$doc_handle": ...}`).
+    pub fn is_doc_handle(&self) -> bool {
+        self.get_field("$doc_handle").is_some()
+    }
+
     /// Formats a value identically to JS `String(v)` for text interpolation and `text(v)`.
     pub fn to_display_string(&self) -> String {
         match self {
@@ -330,6 +336,41 @@ impl Value {
                         .all(|(x, y)| x.structural_eq_depth(y, depth + 1))
             }
             (Self::Record(a), Self::Record(b)) => {
+                // Opaque host-managed document / doc_text handles compare by kind + digest (or handle id)
+                // in O(1) without copying large text payloads into WASM linear memory.
+                if let (Some(ha), Some(hb)) = (
+                    a.iter().find(|(k, _)| k == "$doc_handle").map(|(_, v)| v),
+                    b.iter().find(|(k, _)| k == "$doc_handle").map(|(_, v)| v),
+                ) {
+                    let ka = a
+                        .iter()
+                        .find(|(k, _)| k == "$doc_kind")
+                        .and_then(|(_, v)| v.as_str());
+                    let kb = b
+                        .iter()
+                        .find(|(k, _)| k == "$doc_kind")
+                        .and_then(|(_, v)| v.as_str());
+                    if let (Some(ka), Some(kb)) = (ka, kb)
+                        && ka != kb
+                    {
+                        return false;
+                    }
+                    let da = a
+                        .iter()
+                        .find(|(k, _)| k == "digest")
+                        .and_then(|(_, v)| v.as_str());
+                    let db = b
+                        .iter()
+                        .find(|(k, _)| k == "digest")
+                        .and_then(|(_, v)| v.as_str());
+                    if let (Some(da), Some(db)) = (da, db)
+                        && !da.is_empty()
+                        && !db.is_empty()
+                    {
+                        return da == db;
+                    }
+                    return ha.structural_eq_depth(hb, depth + 1);
+                }
                 if a.len() != b.len() {
                     return false;
                 }

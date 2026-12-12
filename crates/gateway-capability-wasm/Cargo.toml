@@ -1,0 +1,29 @@
+[package]
+name = "gateway-capability-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+description = "Zero-dependency WebAssembly C-ABI declarative REST/JSON Gateway capability runtime (WASM Capability State-Machine ABI v1)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = 0
+strip = true

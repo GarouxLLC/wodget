@@ -3,8 +3,9 @@
 
 use crate::{
     ir_bin::{
-        EventBinding, EventInput, EventPayload, Expr, FieldBinding, Node, POLICY_INPUT_BINDING,
-        POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, PropValue,
+        EventBinding, EventInput, EventPayload, Expr, FieldBinding, Node, POLICY_ACTIVATION,
+        POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp,
+        PropValue,
     },
     value::{FlatMap, FlatSet, Value, push_u64},
     vm::{EvalBudget, Vm, event_payload_to_value, event_payload_to_value_for},
@@ -62,8 +63,8 @@ struct PendingListener {
 
 #[derive(Clone, Debug)]
 struct PendingDrag {
-    is_source: bool,
-    endpoint: DragEndpoint,
+    source: Option<DragEndpoint>,
+    target: Option<DragEndpoint>,
 }
 
 #[derive(Clone, Debug)]
@@ -479,10 +480,11 @@ impl VdomEngine {
                     live_listeners.insert(pl.event_name, (lid, pl.policy_flags));
                 }
                 if let Some(d) = drag {
-                    if d.is_source {
-                        self.drag_sources.insert(node_id, d.endpoint);
-                    } else {
-                        self.drag_targets.insert(node_id, d.endpoint);
+                    if let Some(src) = d.source {
+                        self.drag_sources.insert(node_id, src);
+                    }
+                    if let Some(tgt) = d.target {
+                        self.drag_targets.insert(node_id, tgt);
                     }
                 }
                 let live_children = self.mount_children(node_id, children, 0, patches);
@@ -837,14 +839,15 @@ impl VdomEngine {
                     });
                 }
 
-                // Update drag endpoint in WASM memory.
+                // Update drag endpoints in WASM memory (supports source, target, or both).
                 self.drag_sources.remove(&node_id);
                 self.drag_targets.remove(&node_id);
                 if let Some(d) = new_drag {
-                    if d.is_source {
-                        self.drag_sources.insert(node_id, d.endpoint);
-                    } else {
-                        self.drag_targets.insert(node_id, d.endpoint);
+                    if let Some(src) = d.source {
+                        self.drag_sources.insert(node_id, src);
+                    }
+                    if let Some(tgt) = d.target {
+                        self.drag_targets.insert(node_id, tgt);
                     }
                 }
 
@@ -1298,9 +1301,17 @@ fn eval_node(
                         }
                     }
                     "anchor" => {
-                        let formatted = format_ref_attr(&val);
-                        if !formatted.is_empty() {
-                            attrs.insert("data-anchor".to_owned(), formatted);
+                        if let Some(target_val) = val.get_field("target") {
+                            let target = format_ref_attr(target_val);
+                            if !target.is_empty() {
+                                attrs.insert("data-anchor".to_owned(), target);
+                            }
+                            attrs.insert("data-anchor-spec".to_owned(), val.to_json_string());
+                        } else {
+                            let formatted = format_ref_attr(&val);
+                            if !formatted.is_empty() {
+                                attrs.insert("data-anchor".to_owned(), formatted);
+                            }
                         }
                     }
                     "focus-fallback" => {
@@ -1397,6 +1408,9 @@ fn eval_node(
                 let is_textkeydown = ev_name == "textkeydown";
                 if is_textkeydown {
                     flags |= POLICY_TEXTKEYDOWN;
+                }
+                if ev_name == "activation" {
+                    flags |= POLICY_ACTIVATION;
                 }
                 if let Some((prevent_expr, stop_expr)) = &ev_binding.policy {
                     if !expr_uses_interaction(prevent_expr)
@@ -1518,7 +1532,7 @@ fn eval_node(
                 }
             }
 
-            let drag = if let Some(inter) = drag_source_inter {
+            let drag_source = drag_source_inter.map(|inter| {
                 let effective_disabled = local_drag_disabled || is_disabled;
                 attrs.insert(
                     "draggable".to_owned(),
@@ -1527,27 +1541,28 @@ fn eval_node(
                 if let Some(label) = &drag_label {
                     attrs.insert_if_absent("data-drag-label".to_owned(), || label.clone());
                 }
+                DragEndpoint {
+                    actor_idx,
+                    interaction: inter,
+                    key: drag_key.clone().unwrap_or_default(),
+                    value: drag_value.clone().unwrap_or(Value::Null),
+                    disabled: effective_disabled,
+                }
+            });
+            let drag_target = drag_target_inter.map(|inter| {
+                let _ = &drag_surface;
+                DragEndpoint {
+                    actor_idx,
+                    interaction: inter,
+                    key: drag_key.unwrap_or_default(),
+                    value: drag_value.unwrap_or(Value::Null),
+                    disabled: local_drag_disabled,
+                }
+            });
+            let drag = if drag_source.is_some() || drag_target.is_some() {
                 Some(PendingDrag {
-                    is_source: true,
-                    endpoint: DragEndpoint {
-                        actor_idx,
-                        interaction: inter,
-                        key: drag_key.unwrap_or_default(),
-                        value: drag_value.unwrap_or(Value::Null),
-                        disabled: effective_disabled,
-                    },
-                })
-            } else if let Some(inter) = drag_target_inter {
-                let _ = drag_surface;
-                Some(PendingDrag {
-                    is_source: false,
-                    endpoint: DragEndpoint {
-                        actor_idx,
-                        interaction: inter,
-                        key: drag_key.unwrap_or_default(),
-                        value: drag_value.unwrap_or(Value::Null),
-                        disabled: local_drag_disabled,
-                    },
+                    source: drag_source,
+                    target: drag_target,
                 })
             } else {
                 None

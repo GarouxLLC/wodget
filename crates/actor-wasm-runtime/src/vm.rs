@@ -694,6 +694,9 @@ impl Vm {
                 match v {
                     Value::Text(s) => Ok(Value::Num(s.chars().count() as f64)),
                     Value::List(items) => Ok(Value::Num(items.len() as f64)),
+                    Value::Record(_) if v.is_doc_handle() => Ok(Value::Num(
+                        v.get_field("length").and_then(Value::as_num).unwrap_or(0.0),
+                    )),
                     _ => Ok(Value::Num(0.0)),
                 }
             }
@@ -1702,6 +1705,74 @@ impl Vm {
                 recompute_form_dirty(&mut form);
                 Ok(form)
             }
+            "document_value" => {
+                let mut v = vals.first().cloned().unwrap_or(Value::Null);
+                if v.is_doc_handle() {
+                    v.set_field("$doc_kind", Value::Text("document_value".to_owned()));
+                }
+                Ok(v)
+            }
+            "document_snapshot" => {
+                let mut v = vals.first().cloned().unwrap_or(Value::Null);
+                if v.is_doc_handle() {
+                    v.set_field("$doc_kind", Value::Text("document".to_owned()));
+                }
+                Ok(v)
+            }
+            "document_outline" => {
+                let outline = vals
+                    .first()
+                    .and_then(|v| v.get_field("outline"))
+                    .cloned()
+                    .unwrap_or_else(|| Value::List(Vec::new()));
+                Ok(outline)
+            }
+            "document_range_valid" => {
+                let doc = vals.first().unwrap_or(&Value::Null);
+                let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
+                let range = vals.get(2).unwrap_or(&Value::Null);
+                Ok(Value::Bool(eval_document_range_valid(doc, revision, range)))
+            }
+            "selection_anchor" => {
+                let target = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(|id| self.resolve_ref(actor_idx, id))
+                    .unwrap_or_default();
+                Ok(Value::Record(vec![
+                    (
+                        "kind".to_owned(),
+                        Value::Text("selection_anchor".to_owned()),
+                    ),
+                    ("target".to_owned(), Value::Text(target)),
+                ]))
+            }
+            "range_anchor" => {
+                let target = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(|id| self.resolve_ref(actor_idx, id))
+                    .unwrap_or_default();
+                let range = vals.get(1).cloned().unwrap_or(Value::Null);
+                Ok(Value::Record(vec![
+                    ("kind".to_owned(), Value::Text("range_anchor".to_owned())),
+                    ("target".to_owned(), Value::Text(target)),
+                    ("range".to_owned(), range),
+                ]))
+            }
+            "key_anchor" => {
+                let target = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(|id| self.resolve_ref(actor_idx, id))
+                    .unwrap_or_default();
+                let key = vals.get(1).cloned().unwrap_or(Value::Null);
+                Ok(Value::Record(vec![
+                    ("kind".to_owned(), Value::Text("key_anchor".to_owned())),
+                    ("target".to_owned(), Value::Text(target)),
+                    ("key".to_owned(), key),
+                ]))
+            }
             "format_integer"
             | "format_decimal"
             | "format_percent"
@@ -2438,12 +2509,15 @@ impl Vm {
                 let mut arg_val = self
                     .eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
                     .unwrap_or(Value::Null);
-                // Resolve ElementRef aliases for host mutations targeting a mounted element (focus/scroll_to).
-                if let Some(target_id) = arg_val.get_field("target").and_then(Value::as_str)
-                    && target_id.starts_with("wref-")
-                {
-                    let resolved = self.resolve_ref(actor_idx, target_id);
-                    arg_val.set_field("target", Value::Text(resolved));
+                // Resolve ElementRef aliases for host mutations targeting a mounted element
+                // (focus/scroll_to via `target`, document_editor via `editor`, reader via `reader`).
+                for ref_field in ["target", "editor", "reader"] {
+                    if let Some(target_id) = arg_val.get_field(ref_field).and_then(Value::as_str)
+                        && target_id.starts_with("wref-")
+                    {
+                        let resolved = self.resolve_ref(actor_idx, target_id);
+                        arg_val.set_field(ref_field, Value::Text(resolved));
+                    }
                 }
                 let effect_id = self.alloc_effect_id();
                 let body_json = arg_val.to_json_string();
@@ -3789,5 +3863,60 @@ fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
             vals.first()
                 .map_or_else(String::new, Value::to_display_string),
         )),
+    }
+}
+
+fn eval_document_range_valid(doc: &Value, revision: &str, range: &Value) -> bool {
+    if revision.is_empty() || range.get_field("revision").and_then(Value::as_str) != Some(revision)
+    {
+        return false;
+    }
+    let (Some(start), Some(end)) = (range.get_field("start"), range.get_field("end")) else {
+        return false;
+    };
+    let (Some(start_node), Some(end_node)) = (
+        start.get_field("node").and_then(Value::as_str),
+        end.get_field("node").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let (Some(start_off), Some(end_off)) = (
+        start.get_field("offset").and_then(Value::as_num),
+        end.get_field("offset").and_then(Value::as_num),
+    ) else {
+        return false;
+    };
+    if start_node.is_empty()
+        || end_node.is_empty()
+        || !start_off.is_finite()
+        || !end_off.is_finite()
+        || start_off < 0.0
+        || end_off < 0.0
+        || start_off.fract() != 0.0
+        || end_off.fract() != 0.0
+    {
+        return false;
+    }
+    if let Some(nodes) = doc.get_field("nodes") {
+        let (Some(sn), Some(en)) = (nodes.get_field(start_node), nodes.get_field(end_node)) else {
+            return false;
+        };
+        let (Some(s_base), Some(s_len), Some(e_base), Some(e_len)) = (
+            sn.get_field("start").and_then(Value::as_num),
+            sn.get_field("length").and_then(Value::as_num),
+            en.get_field("start").and_then(Value::as_num),
+            en.get_field("length").and_then(Value::as_num),
+        ) else {
+            return false;
+        };
+        if start_off > s_len || end_off > e_len {
+            return false;
+        }
+        return s_base + start_off < e_base + end_off;
+    }
+    if start_node == end_node {
+        start_off < end_off
+    } else {
+        true
     }
 }

@@ -51,6 +51,7 @@ pub const POLICY_STOP_PROPAGATION: u8 = 1 << 1;
 pub const POLICY_INPUT_BINDING: u8 = 1 << 2;
 pub const POLICY_SUBMIT: u8 = 1 << 3;
 pub const POLICY_TEXTKEYDOWN: u8 = 1 << 4;
+pub const POLICY_ACTIVATION: u8 = 1 << 5;
 
 // Patch opcodes.
 pub const OP_MOUNT_ROOT: u8 = 0x00;
