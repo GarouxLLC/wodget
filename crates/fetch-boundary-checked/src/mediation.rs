@@ -1,6 +1,7 @@
 //! Executable finite-trace reference machine. Context is the physical caller
 //! supplied by the host scheduler, not an actor-provided request member (F-A3).
-//! Only `execute` is a public execution entry; no caller supplies machine state.
+//! `execute` and `Machine` are the public execution entries; no caller supplies
+//! internal machine state.
 use crate::authority::{self, Atom, Handle, Owner};
 use crate::dispatch::{self, Invocation, Plan, Request};
 use crate::effect_plan::{self, Grant, Policy};
@@ -45,7 +46,8 @@ struct State {
     alive: bool,
     calls: Vec<Invocation>,
     slots: Vec<Slot>,
-    history: Vec<Observation>,
+    step_count: usize,
+    history: Ghost<Seq<Observation>>,
 }
 
 pub struct Report {
@@ -121,7 +123,8 @@ spec fn state_at(policy: &Policy, state: &State, history: Seq<Observation>) -> b
 }
 
 spec fn state_safe(policy: &Policy, state: &State) -> bool {
-    state_at(policy, state, state.history@)
+    state.step_count as int == state.history@.len()
+    && state_at(policy, state, state.history@)
 }
 
 pub open spec fn transfer_mediated(policy: &Policy, frame: &Frame, invocation: usize,
@@ -179,12 +182,18 @@ pub open spec fn mediated(policy: &Policy, plans: &Vec<Plan>, frame: &Frame,
     }
 }
 
+pub open spec fn trace_mediated_seq(policy: &Policy, plans: &Vec<Plan>, frames: Seq<Frame>,
+    observations: Seq<Observation>) -> bool
+{
+    observations.len() <= frames.len()
+    && forall|i: int| 0 <= i < observations.len() ==>
+        mediated(policy, plans, &frames[i], #[trigger] observations[i], observations.take(i))
+}
+
 pub open spec fn trace_mediated(policy: &Policy, plans: &Vec<Plan>, frames: &Vec<Frame>,
     observations: Seq<Observation>) -> bool
 {
-    observations.len() <= frames@.len()
-    && forall|i: int| 0 <= i < observations.len() ==>
-        mediated(policy, plans, &frames@[i], #[trigger] observations[i], observations.take(i))
+    trace_mediated_seq(policy, plans, frames@, observations)
 }
 
 fn owner_equal(a: Owner, b: Owner) -> (equal: bool)
@@ -296,15 +305,19 @@ fn capture(policy: &Policy, state: &State, caller: Owner, sources: &Vec<usize>, 
 }
 
 fn append(policy: &Policy, state: &mut State, out: Observation) -> (result: Observation)
-    requires state_at(policy, old(state), old(state).history@.push(out)), old(state).history.len() < usize::MAX,
+    requires old(state).step_count as int == old(state).history@.len(),
+        state_at(policy, old(state), old(state).history@.push(out)),
+        old(state).step_count < usize::MAX,
     ensures state_safe(policy, final(state)), result == out,
         final(state).history@ == old(state).history@.push(out),
+        final(state).step_count == old(state).step_count + 1,
         final(state).calls@ == old(state).calls@, final(state).slots@ == old(state).slots@,
         final(state).instance == old(state).instance, final(state).generation == old(state).generation,
         final(state).alive == old(state).alive,
 {
     let _ = policy;
-    state.history.push(out);
+    state.step_count += 1;
+    state.history = Ghost(state.history@.push(out));
     out
 }
 
@@ -312,9 +325,10 @@ fn append(policy: &Policy, state: &mut State, out: Observation) -> (result: Obse
 #[allow(clippy::vec_init_then_push)]
 fn step(policy: &Policy, plans: &Vec<Plan>, state: &mut State, frame: &Frame, work: &mut usize)
     -> (out: Observation)
-    requires state_safe(policy, old(state)), old(state).history.len() < usize::MAX,
+    requires state_safe(policy, old(state)), old(state).step_count < usize::MAX,
     ensures state_safe(policy, final(state)),
         final(state).history@ == old(state).history@.push(out),
+        final(state).step_count == old(state).step_count + 1,
         mediated(policy, plans, frame, out, old(state).history@),
         *final(work) <= *old(work),
 {
@@ -363,7 +377,7 @@ fn step(policy: &Policy, plans: &Vec<Plan>, state: &mut State, frame: &Frame, wo
                 return append(policy, state, Observation::Denied);
             }
             let call = Invocation { grant:*grant, instance, generation,
-                invocation:state.calls.len(), created_step:state.history.len(), live:true, issued:false };
+                invocation:state.calls.len(), created_step:state.step_count, live:true, issued:false };
             let at = state.slots.len();
             let outcome = Observation::Opened { call, slot:at };
             append(policy, state, outcome);
@@ -390,7 +404,8 @@ fn step(policy: &Policy, plans: &Vec<Plan>, state: &mut State, frame: &Frame, wo
             while field < request.fields.len()
                 invariant field <= request.fields.len(), *work <= allowance, allowance <= *old(work),
                     state_safe(policy, state), state.history@ == old(state).history@,
-                    state.history.len() < usize::MAX,
+                    state.step_count == old(state).step_count,
+                    state.step_count < usize::MAX,
                     state.instance == old(state).instance, state.generation == old(state).generation,
                     state.alive == old(state).alive, state.calls@ == old(state).calls@,
                     *invocation < state.calls.len(), call == state.calls@[*invocation as int],
@@ -478,6 +493,157 @@ pub open spec fn adapter_spec(call: Invocation) -> Owner {
         generation:call.generation, invocation:call.invocation }
 }
 
+/// Incremental `O(1)` verified mediation machine. Fields remain private so
+/// callers cannot forge authority, bypass policy, or fabricate ghost history.
+/// History and prior frames live strictly in `Ghost<Seq<...>>` with zero
+/// runtime replay or history vector growth.
+pub struct Machine {
+    policy: Policy,
+    plans: Vec<Plan>,
+    state: State,
+    halted: bool,
+    frames: Ghost<Seq<Frame>>,
+}
+
+impl Machine {
+    pub closed spec fn policy(&self) -> Policy { self.policy }
+    pub closed spec fn plans(&self) -> Vec<Plan> { self.plans }
+    pub closed spec fn history(&self) -> Seq<Observation> { self.state.history@ }
+    pub closed spec fn frames(&self) -> Seq<Frame> { self.frames@ }
+    pub closed spec fn slots(&self) -> Seq<Slot> { self.state.slots@ }
+    pub closed spec fn halted(&self) -> bool { self.halted }
+    pub closed spec fn state_inv(&self) -> bool { state_safe(&self.policy, &self.state) }
+
+    pub open spec fn safe(&self) -> bool {
+        self.state_inv()
+        && self.frames().len() == self.history().len()
+        && trace_mediated_seq(&self.policy(), &self.plans(), self.frames(), self.history())
+        && (!self.halted() ==> forall|i: int| 0 <= i < self.history().len() ==>
+            #[trigger] self.history()[i] != Observation::Incomplete)
+        && (forall|i: int, j: int| 0 <= i < j < self.history().len()
+            && #[trigger] self.history()[i] == Observation::Incomplete ==>
+            #[trigger] self.history()[j] == Observation::Incomplete)
+        && (forall|i: int| #![trigger self.slots()[i]] 0 <= i < self.slots().len() ==>
+            authority::confined(&self.policy(), self.slots()[i].owner, self.slots()[i].atoms@))
+    }
+
+    pub fn new(policy: Policy, plans: Vec<Plan>, instance: usize, generation: usize) -> (machine: Self)
+        ensures machine.safe(),
+            machine.policy() == policy,
+            machine.plans() == plans,
+            machine.history() == Seq::<Observation>::empty(),
+            machine.frames() == Seq::<Frame>::empty(),
+            !machine.halted(),
+    {
+        let state = State {
+            instance,
+            generation,
+            alive: true,
+            calls: Vec::new(),
+            slots: Vec::new(),
+            step_count: 0,
+            history: Ghost(Seq::empty()),
+        };
+        Machine {
+            policy,
+            plans,
+            state,
+            halted: false,
+            frames: Ghost(Seq::empty()),
+        }
+    }
+
+    pub fn reset(&mut self, instance: usize, generation: usize)
+        ensures final(self).safe(),
+            final(self).policy() == old(self).policy(),
+            final(self).plans() == old(self).plans(),
+            final(self).history() == Seq::<Observation>::empty(),
+            final(self).frames() == Seq::<Frame>::empty(),
+            !final(self).halted(),
+    {
+        self.state = State {
+            instance,
+            generation,
+            alive: true,
+            calls: Vec::new(),
+            slots: Vec::new(),
+            step_count: 0,
+            history: Ghost(Seq::empty()),
+        };
+        self.halted = false;
+        self.frames = Ghost(Seq::empty());
+    }
+
+    pub fn step_count(&self) -> (count: usize)
+        requires self.safe(),
+        ensures count as int == self.history().len(),
+    {
+        self.state.step_count
+    }
+
+    pub fn is_halted(&self) -> (halted: bool)
+        ensures halted == self.halted(),
+    {
+        self.halted
+    }
+
+    pub fn policy_ref(&self) -> (policy: &Policy)
+        ensures *policy == self.policy(),
+    {
+        &self.policy
+    }
+
+    pub fn plans_ref(&self) -> (plans: &Vec<Plan>)
+        ensures *plans == self.plans(),
+    {
+        &self.plans
+    }
+
+    /// Perform one `O(1)` incremental transition without replaying prior frames.
+    /// Once budget exhaustion produces `Observation::Incomplete`, the machine
+    /// latches `halted` so no subsequent step can silently execute a dispatch.
+    pub fn step(&mut self, frame: &Frame, limit: usize) -> (out: Observation)
+        requires old(self).safe(), old(self).history().len() < usize::MAX,
+        ensures final(self).safe(),
+            final(self).policy() == old(self).policy(),
+            final(self).plans() == old(self).plans(),
+            final(self).history() == old(self).history().push(out),
+            final(self).frames() == old(self).frames().push(*frame),
+            mediated(&final(self).policy(), &final(self).plans(), frame, out, old(self).history()),
+            old(self).halted() ==> out == Observation::Incomplete && final(self).halted(),
+    {
+        let ghost before = self.state.history@;
+        let ghost prev_frames = self.frames@;
+        let out = if self.halted {
+            append(&self.policy, &mut self.state, Observation::Incomplete)
+        } else {
+            let mut work = limit;
+            let result = step(&self.policy, &self.plans, &mut self.state, frame, &mut work);
+            if matches!(result, Observation::Incomplete) {
+                self.halted = true;
+            }
+            result
+        };
+        self.frames = Ghost(self.frames@.push(*frame));
+        proof {
+            assert forall|i: int| 0 <= i < self.state.history@.len() implies
+                mediated(&self.policy, &self.plans, &self.frames@[i],
+                    #[trigger] self.state.history@[i], self.state.history@.take(i)) by {
+                if i < before.len() {
+                    assert(self.state.history@.take(i) =~= before.take(i));
+                    assert(self.frames@[i] == prev_frames[i]);
+                    assert(mediated(&self.policy, &self.plans, &prev_frames[i],
+                        before[i], before.take(i)));
+                } else {
+                    assert(self.state.history@.take(i) =~= before);
+                    assert(self.frames@[i] == *frame);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Arbitrary finite input trace, no caller preconditions. Budget failure stops
 /// with an explicit incomplete result; no later dispatch is silently executed.
 pub fn execute(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: usize,
@@ -488,17 +654,21 @@ pub fn execute(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: 
             authority::confined(policy, report.values@[i].owner, report.values@[i].atoms@),
 {
     let mut state = State { instance, generation, alive:true, calls:Vec::new(),
-        slots:Vec::new(), history:Vec::new() };
+        slots:Vec::new(), step_count:0, history:Ghost(Seq::empty()) };
+    let mut observations: Vec<Observation> = Vec::new();
     let mut work = limit;
-    while state.history.len() < frames.len()
-        invariant state.history.len() <= frames.len(), state_safe(policy, &state),
+    while observations.len() < frames.len()
+        invariant observations.len() <= frames.len(), state_safe(policy, &state),
+            observations@ == state.history@,
             trace_mediated(policy, plans, frames, state.history@),
-        decreases frames.len() - state.history.len(),
+        decreases frames.len() - observations.len(),
     {
-        let index = state.history.len();
+        let index = observations.len();
         let ghost before = state.history@;
         let result = step(policy, plans, &mut state, &frames[index], &mut work);
+        observations.push(result);
         proof {
+            assert(observations@ =~= state.history@);
             assert forall|i: int| 0 <= i < state.history@.len() implies
                 mediated(policy, plans, &frames@[i], #[trigger] state.history@[i], state.history@.take(i)) by {
                 if i < before.len() {
@@ -510,10 +680,75 @@ pub fn execute(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: 
             }
         }
         if matches!(result, Observation::Incomplete) {
-            return Report { observations:state.history, values:state.slots, complete:false };
+            return Report { observations, values:state.slots, complete:false };
         }
     }
-    Report { observations:state.history, values:state.slots, complete:true }
+    Report { observations, values:state.slots, complete:true }
+}
+
+/// Connects an incremental `Machine`'s ghost history to `trace_mediated` so
+/// `finite_trace_mediation` and `finite_trace_transfer` apply directly.
+pub proof fn machine_matches_finite_trace(machine: &Machine, frames: &Vec<Frame>)
+    requires machine.safe(), frames@ == machine.frames(),
+    ensures trace_mediated(&machine.policy(), &machine.plans(), frames, machine.history()),
+{
+}
+
+/// FM-03's invocation chain for any dispatch anywhere in an incremental
+/// `Machine`'s ghost history, without materializing runtime frame/observation vectors.
+pub proof fn machine_trace_mediation(machine: &Machine, at: int, call: Invocation,
+    instance: usize, generation: usize, alive: bool)
+    requires machine.safe(), 0 <= at < machine.history().len(),
+        machine.history()[at] == (Observation::Dispatch { call, instance, generation, alive }),
+    ensures call.created_step < at,
+        historically_live(machine.history().take(at), call),
+        unissued(machine.history().take(at), call),
+        effect_plan::permitted(&machine.policy(), call.grant), call.live, !call.issued, alive,
+        call.instance == instance, call.generation == generation,
+        match machine.history()[call.created_step as int] {
+            Observation::Opened { call: origin, .. } => association(origin, call)
+                && effect_plan::permitted(&machine.policy(), origin.grant)
+                && match &machine.frames()[call.created_step as int].command {
+                    Command::Call { grant, arguments, .. } => *grant == origin.grant
+                        && authority::data_only(arguments@),
+                    _ => false,
+                },
+            _ => false,
+        },
+{
+    let history = machine.history();
+    let frames = machine.frames();
+    let policy = machine.policy();
+    let plans = machine.plans();
+    assert(mediated(&policy, &plans, &frames[at], history[at], history.take(at)));
+    assert(history.take(at)[call.created_step as int] == history[call.created_step as int]);
+    assert(mediated(&policy, &plans, &frames[call.created_step as int],
+        history[call.created_step as int], history.take(call.created_step as int)));
+}
+
+/// FM-01 return/delivery data-only confinement and live-invocation transfer
+/// for any step in an incremental `Machine`'s ghost history.
+pub proof fn machine_trace_transfer(machine: &Machine, at: int, invocation: usize)
+    requires machine.safe(), 0 <= at < machine.history().len(),
+        machine.history()[at] == (Observation::Returned { invocation })
+            || machine.history()[at] == (Observation::Delivered { invocation }),
+    ensures transfer_mediated(&machine.policy(), &machine.frames()[at], invocation,
+            machine.history().take(at)),
+        match &machine.frames()[at].command {
+            Command::Return { invocation: input, value } => *input == invocation
+                && machine.history()[at] == (Observation::Returned { invocation })
+                && authority::data_only(value@),
+            Command::Deliver { invocation: input, value } => *input == invocation
+                && machine.history()[at] == (Observation::Delivered { invocation })
+                && authority::data_only(value@),
+            _ => false,
+        },
+{
+    let history = machine.history();
+    let frames = machine.frames();
+    let policy = machine.policy();
+    let plans = machine.plans();
+    assert(mediated(&policy, &plans, &frames[at], history[at], history.take(at)));
 }
 
 /// FM-03's invocation chain for any dispatch anywhere in a finite trace.

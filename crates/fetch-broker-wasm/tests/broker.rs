@@ -1038,3 +1038,89 @@ fn extern_c_ffi_exports_roundtrip_end_to_end() {
         Observation::Value { slot: 0 }
     );
 }
+
+#[test]
+fn five_hundred_step_incremental_scaling_is_constant_time() {
+    use std::time::Instant;
+
+    let g = grant(1);
+    let mut broker = init_broker(g, &[post_plan()], 100_000);
+
+    // Step 0: Enter -> slot 0.
+    assert_eq!(
+        step_frame(&mut broker, &enter(1)).1,
+        Observation::Value { slot: 0 }
+    );
+
+    // Run 167 complete (Call, Issue, Return) cycles = 501 steps (502 total with Enter).
+    // Measure first 50 cycles vs last 50 cycles to confirm O(1) constant-time stepping
+    // rather than O(N^2) replay blowup.
+    let cycles = 167usize;
+    let mut early_ns = 0u128;
+    let mut late_ns = 0u128;
+    let total_start = Instant::now();
+
+    for cycle in 0..cycles {
+        let t0 = Instant::now();
+        let (rc_call, obs_call) = step_frame(&mut broker, &call(g, 1, 0));
+        assert_eq!(rc_call, i32::from(wire::OBS_OPENED));
+        let Observation::Opened {
+            call: inv,
+            slot: handle_slot,
+        } = obs_call
+        else {
+            panic!("cycle {cycle}: expected Opened, got {obs_call:?}");
+        };
+        assert_eq!(inv.invocation, cycle);
+
+        let (rc_issue, obs_issue) = step_frame(
+            &mut broker,
+            &issue_req(g, 1, inv.invocation, handle_slot, post_request()),
+        );
+        assert_eq!(rc_issue, i32::from(wire::OBS_DISPATCH));
+        assert!(matches!(obs_issue, Observation::Dispatch { .. }));
+
+        let (rc_ret, obs_ret) = step_frame(
+            &mut broker,
+            &frame(
+                adapter(g, 1, inv.invocation),
+                Command::Return {
+                    invocation: inv.invocation,
+                    value: vec![Atom::Data],
+                },
+            ),
+        );
+        assert_eq!(rc_ret, i32::from(wire::OBS_RETURNED));
+        assert_eq!(
+            obs_ret,
+            Observation::Returned {
+                invocation: inv.invocation
+            }
+        );
+        let dt = t0.elapsed().as_nanos();
+        if cycle < 50 {
+            early_ns += dt;
+        } else if cycle >= cycles - 50 {
+            late_ns += dt;
+        }
+    }
+
+    let total_elapsed = total_start.elapsed();
+    let total_steps = 1 + cycles * 3;
+    assert_eq!(broker.frame_count(), total_steps as u32);
+
+    // Late 50 cycles (steps ~350..502) must stay bounded vs early 50 cycles (steps 1..151).
+    // With O(N^2) replay, late cycles are ~5-8x slower than early cycles; O(1) is ~1x.
+    // Allow generous 3x jitter margin for debug/CI scheduling noise while still catching O(N^2).
+    let ratio = late_ns as f64 / early_ns.max(1) as f64;
+    println!(
+        "500-step O(1) broker scaling: total_steps={total_steps} total_ms={:.2} early50_us={:.1} late50_us={:.1} late/early_ratio={ratio:.2}",
+        total_elapsed.as_secs_f64() * 1000.0,
+        early_ns as f64 / 1000.0,
+        late_ns as f64 / 1000.0,
+    );
+    assert!(
+        ratio < 3.0,
+        "expected O(1) constant-time scaling (late/early ratio < 3.0), got {ratio:.2} (early={early_ns}ns, late={late_ns}ns)"
+    );
+}

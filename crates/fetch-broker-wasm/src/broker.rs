@@ -1,10 +1,8 @@
 //! Stateful session broker executing unmodified `fetch-boundary-checked` functions.
 
 use fetch_boundary_checked::{
-    authority,
-    dispatch::{self, Plan},
-    effect_plan::{self, Policy},
-    mediation::{self, Frame, Observation},
+    authority, dispatch, effect_plan,
+    mediation::{self, Machine},
 };
 
 use crate::wire::{
@@ -15,9 +13,7 @@ struct Session {
     instance: usize,
     generation: usize,
     work_limit: usize,
-    policy: Policy,
-    plans: Vec<Plan>,
-    frames: Vec<Frame>,
+    machine: Machine,
 }
 
 /// Safe Rust broker state with owned input/output linear-memory scratch buffers.
@@ -59,7 +55,7 @@ impl Broker {
     }
 
     pub fn frame_count(&self) -> u32 {
-        let len = self.session.as_ref().map_or(0, |s| s.frames.len());
+        let len = self.session.as_ref().map_or(0, |s| s.machine.step_count());
         u32::try_from(len).unwrap_or(u32::MAX)
     }
 
@@ -68,7 +64,7 @@ impl Broker {
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
-        session.frames.clear();
+        session.machine.reset(session.instance, session.generation);
         0
     }
 
@@ -78,13 +74,17 @@ impl Broker {
             Ok(c) => c,
             Err(code) => return code,
         };
+        let machine = Machine::new(
+            config.policy,
+            config.plans,
+            config.instance,
+            config.generation,
+        );
         self.session = Some(Session {
             instance: config.instance,
             generation: config.generation,
             work_limit: config.work_limit,
-            policy: config.policy,
-            plans: config.plans,
-            frames: Vec::new(),
+            machine,
         });
         0
     }
@@ -98,7 +98,8 @@ impl Broker {
             Ok(i) => i,
             Err(code) => return code,
         };
-        let verdict = effect_plan::check_plan(&session.policy, &input.effects, input.limit);
+        let verdict =
+            effect_plan::check_plan(session.machine.policy_ref(), &input.effects, input.limit);
         let code = wire::verdict_code(verdict);
         self.output.push(code as u8);
         code
@@ -109,31 +110,14 @@ impl Broker {
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
-        if session.frames.len() >= MAX_FRAMES {
+        if session.machine.step_count() >= MAX_FRAMES {
             return ERR_LIMIT_EXCEEDED;
         }
         let frame = match wire::decode_frame(bytes) {
             Ok(f) => f,
             Err(code) => return code,
         };
-        session.frames.push(frame);
-        let report = mediation::execute(
-            &session.policy,
-            &session.plans,
-            session.instance,
-            session.generation,
-            &session.frames,
-            session.work_limit,
-        );
-        let obs = if report.complete && report.observations.len() == session.frames.len() {
-            report
-                .observations
-                .last()
-                .copied()
-                .unwrap_or(Observation::Incomplete)
-        } else {
-            Observation::Incomplete
-        };
+        let obs = session.machine.step(&frame, session.work_limit);
         wire::encode_observation(&mut self.output, obs);
         i32::from(wire::observation_tag(obs))
     }
@@ -159,12 +143,12 @@ impl Broker {
             Ok(i) => i,
             Err(code) => return code,
         };
-        let Some(plan) = session.plans.get(input.call.grant.plan) else {
+        let Some(plan) = session.machine.plans_ref().get(input.call.grant.plan) else {
             self.output.push(0);
             return 0;
         };
         let ok = dispatch::admit_dispatch(
-            &session.policy,
+            session.machine.policy_ref(),
             input.call,
             input.current,
             plan,
@@ -186,8 +170,8 @@ impl Broker {
             Err(code) => return code,
         };
         let report = mediation::execute(
-            &session.policy,
-            &session.plans,
+            session.machine.policy_ref(),
+            session.machine.plans_ref(),
             session.instance,
             session.generation,
             &input.frames,

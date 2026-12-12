@@ -58,13 +58,13 @@ pub extern "C" fn broker_output_len() -> u32 {
     })
 }
 
-/// Returns the number of frames currently recorded in the active session trace.
+/// Returns the number of steps processed in the active session.
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_frame_count() -> u32 {
     with_broker(0, |broker| broker.frame_count())
 }
 
-/// Clears the active session's append-only frame trace while retaining policy and plans.
+/// Resets the active session's verified `Machine` state while retaining policy and plans.
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_reset() -> i32 {
     with_broker(wire::ERR_REENTRANT, |broker| broker.reset())
@@ -91,9 +91,9 @@ pub extern "C" fn broker_check_plan(len: u32) -> i32 {
     })
 }
 
-/// Appends one `Frame` from `input[..len]` to the session trace, executes the full
-/// trace through `fetch_boundary_checked::mediation::execute`, encodes the resulting
-/// `Observation` into the output buffer, and returns its tag (`0..=9`) or `< 0`.
+/// Advances the verified `fetch_boundary_checked::mediation::Machine` by one `O(1)`
+/// step for the `Frame` in `input[..len]`, encodes the resulting `Observation` into
+/// the output buffer, and returns its tag (`0..=9`) or `< 0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_step(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
