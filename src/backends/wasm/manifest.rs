@@ -125,6 +125,8 @@ pub struct RouteRule {
     pub method: String,
     pub method_code: u8,
     pub kind: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ndjson: bool,
     pub operations: Vec<String>,
     pub request_bytes: usize,
     pub grant: WireGrant,
@@ -152,6 +154,8 @@ pub struct WasmManifest {
     pub wir_version: u32,
     pub ses_required: bool,
     pub artifacts: BTreeMap<String, ArtifactDigest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assets: BTreeMap<String, crate::assets::bundle::AssetEntry>,
     pub runtime: RuntimeRefs,
     pub fetch_profile: WasmClassification,
     pub flow_contract: FlowContractManifest,
@@ -179,6 +183,7 @@ struct GroupedRoute {
     binding: String,
     method_code: u8,
     kind_code: u8,
+    is_ndjson: bool,
     request_bytes: usize,
     query_params: usize,
     ops: BTreeSet<String>,
@@ -342,17 +347,22 @@ pub fn derive_broker(
         };
 
         let method_str = http_method_name(method_code).to_owned();
+        let is_ndjson = binding.transport == Transport::Ndjson || op_kind == OperationKind::Stream;
         let key = (binding_name.clone(), method_str, binding.path.clone());
         let entry = grouped.entry(key).or_insert_with(|| GroupedRoute {
             binding: binding_name,
             method_code,
             kind_code,
+            is_ndjson,
             request_bytes,
             query_params,
             ops: BTreeSet::new(),
         });
         if kind_code == KIND_MUTATION {
             entry.kind_code = KIND_MUTATION;
+        }
+        if is_ndjson {
+            entry.is_ndjson = true;
         }
         if request_bytes > entry.request_bytes {
             entry.request_bytes = request_bytes;
@@ -450,11 +460,14 @@ pub fn derive_broker(
             path,
             method: method_str,
             method_code: group.method_code,
-            kind: if group.kind_code == KIND_MUTATION {
+            kind: if group.is_ndjson {
+                "stream".to_owned()
+            } else if group.kind_code == KIND_MUTATION {
                 "mutation".to_owned()
             } else {
                 "query".to_owned()
             },
+            ndjson: group.is_ndjson,
             operations: group.ops.into_iter().collect(),
             request_bytes: group.request_bytes,
             grant: WireGrant {
@@ -600,6 +613,14 @@ pub fn build_manifest(
     )
     .expect("wasm execution mode");
 
+    let assets: BTreeMap<String, crate::assets::bundle::AssetEntry> = checked
+        .assets
+        .manifest
+        .assets
+        .iter()
+        .map(|entry| (entry.symbol.clone(), entry.clone()))
+        .collect();
+
     WasmManifest {
         schema_version: MANIFEST_SCHEMA_VERSION,
         target: if embed {
@@ -615,6 +636,7 @@ pub fn build_manifest(
         wir_version: WIR_VERSION,
         ses_required: false,
         artifacts,
+        assets,
         runtime,
         fetch_profile,
         flow_contract,

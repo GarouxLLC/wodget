@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 
 /// Current `WIR1` binary format version (matches `crates/actor-wasm-runtime`).
-pub const WIR_VERSION: u32 = 2;
+pub const WIR_VERSION: u32 = 3;
 
 fn wir_err(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("WASM_IR_ENCODE", message, 0, 0)
@@ -599,6 +599,10 @@ fn encode_event(w: &mut BinWriter, ev: &ir::Event) -> Result<(), Diagnostic> {
     w.opt(ev.policy.as_deref(), |w, [prevent, stop]| {
         encode_expr(w, prevent)?;
         encode_expr(w, stop)
+    })?;
+    w.opt(ev.activation.as_ref(), |w, act| {
+        w.str(&act.operation)?;
+        encode_expr(w, &act.argument)
     })
 }
 

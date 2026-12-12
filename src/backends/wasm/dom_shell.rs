@@ -221,6 +221,117 @@ function callCapWasm2(ex, fn, a, payload) {
   return { rc, out, us: (performance.now() - t0) * 1000 };
 }
 
+function callCapChunk(ex, payload, isEof) {
+  const t0 = performance.now();
+  const len = payload ? payload.length : 0;
+  if (len) {
+    const p = ex.cap_input_ptr(len) >>> 0;
+    if (p === 0) throw new Error(`cap_input_ptr(${len}) failed`);
+    new Uint8Array(ex.memory.buffer, p, len).set(payload);
+  } else {
+    ex.cap_input_ptr(0);
+  }
+  const rc = ex.cap_on_chunk(len >>> 0, isEof ? 1 : 0);
+  const op = ex.cap_output_ptr() >>> 0;
+  const ol = ex.cap_output_len() >>> 0;
+  const out = new Uint8Array(ol);
+  if (ol) out.set(new Uint8Array(ex.memory.buffer, op, ol));
+  return { rc, out, us: (performance.now() - t0) * 1000 };
+}
+
+function parseRangePlan(raw) {
+  try {
+    const p = JSON.parse(raw);
+    if (p && typeof p.min === 'string' && typeof p.step === 'string' && Number.isInteger(p.scale) && Number.isInteger(p.last)) {
+      return { min: BigInt(p.min), step: BigInt(p.step), scale: p.scale, last: p.last };
+    }
+  } catch {}
+  return null;
+}
+
+function rangePoint(p, i) {
+  return Number(String(p.min + p.step * BigInt(i)) + 'e-' + p.scale);
+}
+
+function rangeNearest(p, value) {
+  if (!Number.isFinite(value)) return NaN;
+  let low = 0, high = p.last;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (rangePoint(p, mid) < value) low = mid + 1;
+    else high = mid;
+  }
+  const previous = Math.max(0, low - 1);
+  const above = rangePoint(p, low);
+  const below = rangePoint(p, previous);
+  const midpoint = Number(String((2n * p.min + p.step * BigInt(low + previous)) * 5n) + 'e-' + (p.scale + 1));
+  return value < midpoint ? below : above;
+}
+
+function snapRangeValue(el, rawVal) {
+  const num = Number(rawVal);
+  if (!Number.isFinite(num)) return NaN;
+  if (el._rangePlan) return rangeNearest(el._rangePlan, num);
+  const min = el.min !== '' && Number.isFinite(Number(el.min)) ? Number(el.min) : 0;
+  const max = el.max !== '' && Number.isFinite(Number(el.max)) ? Number(el.max) : 100;
+  const stepStr = el.step;
+  if (stepStr === 'any') return Math.min(max, Math.max(min, num));
+  const step = stepStr !== '' && Number.isFinite(Number(stepStr)) && Number(stepStr) > 0 ? Number(stepStr) : 1;
+  const clamped = Math.min(max, Math.max(min, num));
+  const steps = Math.round((clamped - min) / step);
+  const snapped = min + steps * step;
+  return Number(Math.min(max, Math.max(min, snapped)).toPrecision(12));
+}
+
+function nativeDateValid(kind, s) {
+  if (typeof s !== 'string' || s.length > 64) return false;
+  if (s === '') return true;
+  const leap = (y) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const date = (v) => {
+    const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(v);
+    if (!m) return false;
+    const y = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+    return y > 0 && month > 0 && month <= 12 && day > 0 && day <= [31, leap(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  };
+  const time = (v) => {
+    const m = /^([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,3})?)?$/.exec(v);
+    return !!m && Number(m[1]) < 24 && Number(m[2]) < 60 && (m[3] === undefined || Number(m[3]) < 60);
+  };
+  if (kind === 'date') return date(s);
+  if (kind === 'time') return time(s);
+  if (kind === 'datetime-local') { const parts = s.split('T'); return parts.length === 2 && date(parts[0]) && time(parts[1]); }
+  if (kind === 'month') { const m = /^([0-9]{4})-([0-9]{2})$/.exec(s); return !!m && Number(m[1]) > 0 && Number(m[2]) > 0 && Number(m[2]) <= 12; }
+  if (kind === 'week') {
+    const m = /^([0-9]{4})-W([0-9]{2})$/.exec(s);
+    if (!m) return false;
+    const year = Number(m[1]), y = year - 1;
+    const weekday = (365 * y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400)) % 7;
+    return year > 0 && Number(m[2]) > 0 && Number(m[2]) <= 52 + Number(weekday === 3 || (weekday === 2 && leap(year)));
+  }
+  return false;
+}
+
+function validateExternalUrl(cfg, value) {
+  if (typeof value !== 'string' || enc.encode(value).length > 65536 || /[\u0000-\u0020\u007f\\]/.test(value)) {
+    return null;
+  }
+  let url;
+  try { url = new URL(value); } catch { return null; }
+  const hosts = Array.isArray(cfg && cfg.hosts) ? cfg.hosts : [];
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || !hosts.includes(url.hostname)) {
+    return null;
+  }
+  return url.href;
+}
+
+function makeServiceOk(value) {
+  return { tag: 'Ok', value };
+}
+
+function makeServiceError(code, message, retry = 'never') {
+  return { tag: 'Error', value: { code, retry, message } };
+}
+
 function deepFreeze(value, seen = new Set()) {
   if (value === null || typeof value !== 'object') return value;
   if (seen.has(value)) return value;
@@ -379,6 +490,11 @@ export async function mount(rootEl, hostEnv = {}) {
     : snapshottedFetch;
 
   const config = await loadConfig(hostEnv.config || hostEnv.manifest, baseFetch);
+  const assetBase = hostEnv.assetBase
+    ? new URL(hostEnv.assetBase, location.href)
+    : (typeof (hostEnv.config || hostEnv.manifest) === 'string'
+      ? new URL('.', new URL(hostEnv.config || hostEnv.manifest, location.href))
+      : new URL('.', import.meta.url));
   const runtimeRefs = config.runtime || {};
   const wirSrc = hostEnv.wir || runtimeRefs.wir || './app.wir';
   const actorSrc = hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
@@ -426,6 +542,7 @@ export async function mount(rootEl, hostEnv = {}) {
     wasmCapCalls: 0,
     jsCapCalls: 0,
     directBrokerCalls: 0,
+    streamItems: 0,
     digestRejections: 0,
     importRejections: 0,
     dataOnlyRejections: 0,
@@ -438,6 +555,7 @@ export async function mount(rootEl, hostEnv = {}) {
   let lastDisp = null;
   let dragSession = null;
   let guardSeq = 0;
+  let activeNativeEvent = null;
 
   const nodes = new Map();
   const listeners = new Map();
@@ -500,6 +618,15 @@ export async function mount(rootEl, hostEnv = {}) {
       return { ok: false, obs: issued.obs, us: issued.us };
     }
     return { ok: true, obs: issued.obs, us: issued.us, wireReq };
+  }
+
+  function brokerDeliver(opened, atoms = [{ tag: 0 }]) {
+    const dw = new BW(48 + atoms.length * 2);
+    dw.owner(opened.adapter);
+    dw.u8(4);
+    dw.u32(opened.call.inv);
+    dw.atoms(atoms);
+    return brokerStep(dw);
   }
 
   function brokerReturn(opened, atoms = [{ tag: 0 }]) {
@@ -576,6 +703,114 @@ export async function mount(rootEl, hostEnv = {}) {
     dw.str(text);
     const res = callWasm(actorEx, 'actor', 'actor_deliver_response', dw.out());
     if (res.rc === 0) applyFrame(res.out);
+  }
+
+  function completeStream(id) {
+    if (stats.disposed) return;
+    if (typeof actorEx.actor_stream_complete === 'function') {
+      const rc = actorEx.actor_stream_complete(id >>> 0);
+      if (rc === 0) {
+        const op = actorEx.actor_output_ptr() >>> 0;
+        const ol = actorEx.actor_output_len() >>> 0;
+        if (ol > 0) {
+          const out = new Uint8Array(ol);
+          out.set(new Uint8Array(actorEx.memory.buffer, op, ol));
+          applyFrame(out);
+        }
+      }
+    }
+  }
+
+  function nodeActorIdx(el) {
+    let cur = el;
+    while (cur && cur !== rootEl) {
+      if (typeof cur._actorIdx === 'number') return cur._actorIdx;
+      cur = cur.parentNode;
+    }
+    return 0;
+  }
+
+  function callDocEngine(req) {
+    if (typeof actorEx.actor_doc_call !== 'function') {
+      throw new Error('actor_doc_call export unavailable');
+    }
+    const res = callWasm(actorEx, 'actor', 'actor_doc_call', enc.encode(JSON.stringify(req)));
+    if (res.rc !== 0) throw new Error(`actor_doc_call rc=${res.rc}`);
+    return JSON.parse(dec.decode(res.out));
+  }
+
+  function buildLinkPolicy() {
+    const external_hosts = [];
+    const routesList = [];
+    for (const [opName, hOp] of Object.entries(config.host_ops || {})) {
+      if (hOp.adapter === 'external_open' && hOp.configuration && Array.isArray(hOp.configuration.hosts)) {
+        for (const h of hOp.configuration.hosts) {
+          if (!external_hosts.includes(h)) external_hosts.push(h);
+        }
+      } else if ((hOp.adapter === 'history_push' || hOp.adapter === 'history_replace') && hOp.configuration && hOp.configuration.routes) {
+        for (const [tag, spec] of Object.entries(hOp.configuration.routes)) {
+          routesList.push({ tag, path: spec.path, query: spec.query || {}, op: opName });
+        }
+      }
+    }
+    return { external_hosts, routes: routesList };
+  }
+
+  function resolveDocumentLink(target) {
+    if (!target || typeof target !== 'object') return null;
+    if (target.tag === 'External' && target.value && typeof target.value.href === 'string') {
+      for (const hOp of Object.values(config.host_ops || {})) {
+        if (hOp.adapter === 'external_open') {
+          const href = validateExternalUrl(hOp.configuration, target.value.href);
+          if (href) {
+            return {
+              href,
+              navigate: async () => {
+                if (!(await allowNavigation())) return;
+                if (typeof hostEnv.externalOpen === 'function') hostEnv.externalOpen(href);
+                else window.open(href, '_blank', 'noopener,noreferrer');
+              },
+            };
+          }
+        }
+      }
+      return null;
+    }
+    if (target.tag === 'Route' && target.value && typeof target.value.name === 'string') {
+      const params = {};
+      for (const p of (target.value.parameters || [])) params[p.name] = p.value;
+      const routeObj = { tag: target.value.name, value: Object.keys(params).length ? params : null };
+      for (const hOp of Object.values(config.host_ops || {})) {
+        if ((hOp.adapter === 'history_push' || hOp.adapter === 'history_replace') && hOp.configuration && hOp.configuration.routes && hOp.configuration.routes[target.value.name]) {
+          const href = formatRouteUrl(hOp.configuration, routeObj);
+          return {
+            href,
+            navigate: async () => {
+              if (!(await allowNavigation())) return;
+              if (hOp.adapter === 'history_replace') historyApi.replaceState(href);
+              else historyApi.pushState(href);
+              notifyHistoryWatchers();
+            },
+          };
+        }
+      }
+      return null;
+    }
+    return null;
+  }
+
+  function documentScalarOffset(text, offset) {
+    if (!Number.isInteger(offset) || offset < 0 || offset > text.length) throw new Error('selection');
+    if (offset > 0 && offset < text.length && /[\uD800-\uDBFF]/.test(text[offset - 1]) && /[\uDC00-\uDFFF]/.test(text[offset])) {
+      throw new Error('selection');
+    }
+    return Array.from(text.slice(0, offset)).length;
+  }
+
+  function documentDomOffset(text, offset) {
+    const scalars = Array.from(text);
+    if (!Number.isInteger(offset) || offset < 0 || offset > scalars.length) throw new Error('selection');
+    return scalars.slice(0, offset).join('').length;
   }
 
   function deliverError(id, code, msg) {
@@ -675,6 +910,198 @@ export async function mount(rootEl, hostEnv = {}) {
       if (!(await g.ask())) return false;
     }
     return true;
+  }
+
+  function resolveAssetUrl(symbol) {
+    if (typeof symbol !== 'string' || !symbol) return null;
+    const entry = config.assets && Object.prototype.hasOwnProperty.call(config.assets, symbol)
+      ? config.assets[symbol]
+      : null;
+    if (!entry || !entry.path) return null;
+    return new URL(entry.path, assetBase).href;
+  }
+
+  function applyInlineStyle(el, cssText) {
+    const prev = el._styleProps || new Set();
+    const next = new Set();
+    for (const decl of String(cssText || '').split(';')) {
+      const idx = decl.indexOf(':');
+      if (idx <= 0) continue;
+      const prop = decl.slice(0, idx).trim();
+      const val = decl.slice(idx + 1).trim();
+      if (!prop) continue;
+      el.style.setProperty(prop, val);
+      next.add(prop);
+    }
+    for (const oldProp of prev) {
+      if (!next.has(oldProp)) el.style.removeProperty(oldProp);
+    }
+    el._styleProps = next;
+  }
+
+  function clearInlineStyle(el) {
+    if (el._styleProps) {
+      for (const oldProp of el._styleProps) el.style.removeProperty(oldProp);
+      el._styleProps.clear();
+    }
+  }
+
+  function syncImgSrc(el, raw) {
+    const url = resolveAssetUrl(raw);
+    if (!url) {
+      if (el._imgApplied !== null && el._imgApplied !== undefined) {
+        el._imgRev = (el._imgRev || 0) + 1;
+        el._imgApplied = null;
+        el.removeAttribute('src');
+      }
+      return;
+    }
+    if (el._imgApplied === raw) return;
+    const rev = (el._imgRev = (el._imgRev || 0) + 1);
+    el._imgApplied = raw;
+    el.src = url;
+    const notify = (loaded) => {
+      if (stats.disposed || el._imgRev !== rev || !el.isConnected) return;
+      const evName = loaded ? 'load' : 'error';
+      const rec = listeners.get(`${el._wid}:${evName}`);
+      if (rec && rec.lid) dispatchJsonEvent(rec.lid, { loaded });
+    };
+    if (typeof el.decode === 'function') {
+      el.decode().then(() => notify(true), () => notify(false));
+    } else {
+      el.addEventListener('load', () => notify(true), { once: true });
+      el.addEventListener('error', () => notify(false), { once: true });
+    }
+  }
+
+  function syncSelectValue(el, rawVal) {
+    el._pv = rawVal;
+    const opts = Array.from(el.options || []);
+    if (el.multiple) {
+      let keys = [];
+      if (typeof rawVal === 'string' && rawVal.length > 0) {
+        if (rawVal.startsWith('[')) {
+          try { const parsed = JSON.parse(rawVal); if (Array.isArray(parsed)) keys = parsed.map(String); } catch { keys = rawVal.split(','); }
+        } else {
+          keys = rawVal.split(',');
+        }
+      }
+      const selectedSet = new Set(keys);
+      const presentKeys = new Set();
+      for (const opt of opts) {
+        const k = opt._optKey !== undefined ? opt._optKey : opt.value;
+        presentKeys.add(k);
+        opt.selected = selectedSet.has(k);
+      }
+      const missing = keys.some((k) => !presentKeys.has(k));
+      el.dataset.selectionMissing = String(missing);
+      if (typeof el.setCustomValidity === 'function') el.setCustomValidity(missing && el.required ? 'selection_missing' : '');
+      return;
+    }
+    let matched = false;
+    for (const opt of opts) {
+      const k = opt._optKey !== undefined ? opt._optKey : opt.value;
+      if (!matched && k === rawVal) {
+        opt.selected = true;
+        matched = true;
+      } else {
+        opt.selected = false;
+      }
+    }
+    if (!matched) el.selectedIndex = -1;
+    const missing = rawVal !== '' && !matched;
+    el.dataset.selectionMissing = String(missing);
+    if (typeof el.setCustomValidity === 'function') el.setCustomValidity(missing && el.required ? 'selection_missing' : '');
+  }
+
+  function nativeFormValidation(form) {
+    const issues = [];
+    let first = null;
+    const elems = Array.from(form.elements || []);
+    for (let index = 0; index < elems.length; index++) {
+      const el = elems[index];
+      if (!el.isConnected || !form.contains(el) || el.form !== form || (el.matches && el.matches(':disabled'))) continue;
+      const validity = el.validity;
+      const tooShort = el.willValidate && typeof el.value === 'string' && el.value.length > 0 && el.minLength >= 0 && el.value.length < el.minLength;
+      let code = null;
+      if (el._comp) code = 'composing';
+      else if (el._invalidDraft) code = 'invalid_draft';
+      else if (tooShort) code = 'tooShort';
+      else if (el.willValidate && validity && !validity.valid) {
+        code = ['valueMissing', 'typeMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].find((k) => validity[k]) || 'invalid';
+      }
+      if (code) {
+        issues.push({ index, code });
+        if (!first && typeof el.focus === 'function') first = el;
+      }
+    }
+    return { issues, first };
+  }
+
+  function checkControlValidity(el) {
+    if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return true;
+    const val = String(el.value ?? '');
+    if (el.maxLength >= 0 && val.length > el.maxLength) return false;
+    if (enc.encode(val).length > 65536) return false;
+    if (el.type === 'number' && ((el.validity && el.validity.badInput) || (val !== '' && !Number.isFinite(el.valueAsNumber)))) return false;
+    if (['date', 'time', 'datetime-local', 'month', 'week'].includes(el.type) && !nativeDateValid(el.type, val)) return false;
+    return true;
+  }
+
+  function runActivationService(adapter, arg, nativeEvent) {
+    if (adapter === 'print_page' && config.target === 'wasm-embed') {
+      return Promise.resolve(makeServiceError('denied', 'print_page is not allowed in embedded shared-document mode.'));
+    }
+    const isTrusted = Boolean(nativeEvent && nativeEvent.isTrusted);
+    const isActive = Boolean(navigator.userActivation && navigator.userActivation.isActive);
+    if (!isTrusted || !isActive) {
+      return Promise.resolve(makeServiceError('activation_required', 'A new native user activation is required.'));
+    }
+    const isClipboard = adapter === 'clipboard_write';
+    const hasHook = isClipboard
+      ? Boolean(hostEnv.clipboard && typeof hostEnv.clipboard.writeText === 'function')
+      : Boolean(hostEnv.print && typeof hostEnv.print === 'function');
+    const hasNative = isClipboard
+      ? Boolean(navigator.clipboard && typeof navigator.clipboard.writeText === 'function')
+      : typeof window.print === 'function';
+    if (!hasHook && !hasNative) {
+      return Promise.resolve(makeServiceError('unsupported', 'This browser service is unavailable.'));
+    }
+    const mapError = (err) => {
+      if (err && (err.name === 'NotAllowedError' || err.name === 'SecurityError')) {
+        return makeServiceError('denied', 'The browser refused this operation.');
+      }
+      return makeServiceError('io_failure', String((err && err.message) || err || 'service error'));
+    };
+    try {
+      const res = isClipboard
+        ? (hasHook ? hostEnv.clipboard.writeText(String((arg && arg.text) ?? '')) : navigator.clipboard.writeText(String((arg && arg.text) ?? '')))
+        : (hasHook ? hostEnv.print() : window.print());
+      return Promise.resolve(res).then(() => makeServiceOk(isClipboard ? 'copied' : 'requested'), mapError);
+    } catch (err) {
+      return Promise.resolve(mapError(err));
+    }
+  }
+
+  function syncExternalLink(el) {
+    if (el._externalClickBound) return;
+    el._externalClickBound = true;
+    el.addEventListener('click', (e) => {
+      if (listeners.has(`${el._wid}:click`)) return;
+      e.preventDefault();
+      stats.syncPreventCount += 1;
+      const op = el.dataset.externalOp;
+      const hOp = op && config.host_ops && config.host_ops[op];
+      if (!hOp || hOp.adapter !== 'external_open') return;
+      const href = el.getAttribute('href') || '';
+      const validHref = validateExternalUrl(hOp.configuration, href);
+      if (!validHref) { stats.blockedAttacks += 1; recordError('denied', 'EXTERNAL_URL'); return; }
+      void (async () => {
+        if (!(await allowNavigation())) return;
+        if (typeof hostEnv.externalOpen === 'function') hostEnv.externalOpen(validHref);
+        else window.open(validHref, '_blank', 'noopener,noreferrer');
+      })();
+    });
   }
 
   function syncRouteHref(el) {
@@ -982,7 +1409,7 @@ export async function mount(rootEl, hostEnv = {}) {
   }
 
   // ---- Closed Host View Adapters (`OP_SYNC_HOST`) ----
-  function mountHostView(el, adapter, cfg, getLid) {
+  function mountHostView(el, nodeId, adapter, cfg, getLid) {
     if (adapter === 'canvas_points') {
       const canvas = document.createElement('canvas');
       canvas.tabIndex = 0;
@@ -1114,11 +1541,904 @@ export async function mount(rootEl, hostEnv = {}) {
       };
     }
     if (adapter === 'visibility') {
-      let live = true;
-      const emit = () => { if (live) dispatchJsonEvent(getLid(), { visible: document.visibilityState !== 'hidden' }); };
-      document.addEventListener('visibilitychange', emit);
-      queueMicrotask(emit);
-      return { update() {}, dispose() { live = false; document.removeEventListener('visibilitychange', emit); } };
+      let live = true, current = null, observer = null, last = null;
+      const restart = () => {
+        if (observer) { observer.disconnect(); observer = null; }
+        last = null;
+        if (!live || !current || !current.enabled) return;
+        const threshold = Number(current.threshold);
+        if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) return;
+        observer = new IntersectionObserver((entries) => {
+          if (!live || !current || !current.enabled) return;
+          for (const e of entries) {
+            const visible = Boolean(e.isIntersecting && e.intersectionRatio >= threshold);
+            if (visible !== last) {
+              last = visible;
+              dispatchJsonEvent(getLid(), { visible });
+            }
+          }
+        }, { threshold });
+        observer.observe(el);
+      };
+      return {
+        update(v) {
+          const next = v || { enabled: false, threshold: 0 };
+          const changed = !current || current.enabled !== next.enabled || current.threshold !== next.threshold;
+          current = next;
+          if (changed) restart();
+        },
+        dispose() { live = false; if (observer) { observer.disconnect(); observer = null; } },
+      };
+    }
+    if (adapter === 'document_reader' || adapter === 'document_reader_v2') {
+      const isV2 = adapter === 'document_reader_v2';
+      let live = true, current = null, prep = null, lastRev = null, lastDigest = null, lastScrollKey = null, lastSelectionSig = null;
+      let maps = null, domAbort = new AbortController(), images = [];
+      const events = new AbortController();
+
+      const buildLeafIndex = (wire) => {
+        const nodeMap = new Map((wire.nodes || []).map((n) => [n.id, n.content]));
+        const leaves = [];
+        const offsets = new Map();
+        let pos = 0;
+        const walk = (id) => {
+          const content = nodeMap.get(id);
+          if (!content) return;
+          const tag = content.tag, p = content.value;
+          if (tag === 'text') {
+            const len = Array.from(p.text || '').length;
+            offsets.set(id, pos);
+            leaves.push({ id, start: pos, length: len, text: p.text || '', atomic: false });
+            pos += len;
+          } else if (tag === 'code_block') {
+            const len = Array.from(p.text || '').length;
+            offsets.set(id, pos);
+            leaves.push({ id, start: pos, length: len, text: p.text || '', atomic: false });
+            pos += len;
+          } else if (tag === 'image' || tag === 'reference' || tag === 'hard_break' || tag === 'horizontal_rule') {
+            offsets.set(id, pos);
+            leaves.push({ id, start: pos, length: 1, text: '', atomic: true });
+            pos += 1;
+          } else if (p && Array.isArray(p.children)) {
+            if ((tag === 'paragraph' || tag === 'heading') && p.children.length === 0) {
+              offsets.set(id, pos);
+              leaves.push({ id, start: pos, length: 0, text: '', atomic: false });
+            }
+            for (const c of p.children) walk(c);
+          }
+        };
+        walk(wire.root);
+        return { nodeMap, leaves, offsets };
+      };
+
+      const decorateDom = (targetMaps, wireIdx, decList, interactive) => {
+        if (!targetMaps || !wireIdx) return;
+        const resolvedDecs = [];
+        for (const d of (decList || [])) {
+          let s = typeof d.start === 'number' ? d.start : null;
+          let e = typeof d.end === 'number' ? d.end : null;
+          if ((s === null || e === null) && d.range && d.range.start && d.range.end) {
+            const sb = wireIdx.offsets.get(d.range.start.node);
+            const eb = wireIdx.offsets.get(d.range.end.node);
+            if (sb !== undefined && eb !== undefined) {
+              s = sb + Number(d.range.start.offset || 0);
+              e = eb + Number(d.range.end.offset || 0);
+            }
+          }
+          if (s !== null && e !== null && e > s) {
+            resolvedDecs.push({ key: d.key, class: d.class || '', range: d.range, start: s, end: e });
+          }
+        }
+        const boundaries = [];
+        resolvedDecs.forEach((d, i) => {
+          boundaries.push({ at: d.start, i, on: true }, { at: d.end, i, on: false });
+        });
+        boundaries.sort((a, b) => a.at - b.at || Number(a.on) - Number(b.on) || a.i - b.i);
+        let cursor = 0, firstRange = null;
+        const activeRanges = new Set();
+        const change = (b) => {
+          if (b.on) { activeRanges.add(b.i); if (firstRange === null || b.i < firstRange) firstRange = b.i; }
+          else { activeRanges.delete(b.i); if (firstRange === b.i) firstRange = activeRanges.size ? Math.min(...activeRanges) : null; }
+        };
+        targetMaps.keySpans.clear();
+        for (const leaf of wireIdx.leaves) {
+          const owner = targetMaps.textOwners.get(leaf.id);
+          while (cursor < boundaries.length && boundaries[cursor].at <= leaf.start) change(boundaries[cursor++]);
+          if (!owner) continue;
+          let at = leaf.start;
+          const runs = [];
+          while (at < leaf.start + leaf.length) {
+            const end = Math.min(leaf.start + leaf.length, cursor < boundaries.length ? boundaries[cursor].at : Infinity);
+            const first = firstRange;
+            if (end > at) runs.push({ start: at - leaf.start, end: end - leaf.start, first });
+            at = end;
+            while (cursor < boundaries.length && boundaries[cursor].at === at) change(boundaries[cursor++]);
+          }
+          const chars = Array.from(leaf.text || '');
+          const frag = document.createDocumentFragment();
+          const segments = [];
+          for (const run of runs) {
+            const tn = document.createTextNode(chars.slice(run.start, run.end).join(''));
+            targetMaps.positions.set(tn, { id: leaf.id, start: run.start });
+            segments.push({ node: tn, start: run.start });
+            if (run.first !== null) {
+              const decItem = resolvedDecs[run.first];
+              const span = document.createElement('span');
+              if (decItem.class) span.className = decItem.class;
+              span.dataset.decorationKey = decItem.key;
+              if (!targetMaps.keySpans.has(decItem.key)) targetMaps.keySpans.set(decItem.key, span);
+              if (interactive && !(owner.closest && owner.closest('a,button'))) {
+                targetMaps.decorationKeys.set(span, decItem);
+              }
+              span.appendChild(tn);
+              frag.appendChild(span);
+            } else {
+              frag.appendChild(tn);
+            }
+          }
+          if (!runs.length) {
+            const tn = document.createTextNode('');
+            targetMaps.positions.set(tn, { id: leaf.id, start: 0 });
+            segments.push({ node: tn, start: 0 });
+            frag.appendChild(tn);
+          }
+          owner.replaceChildren(frag);
+          targetMaps.segments.set(leaf.id, segments);
+        }
+        const reps = new Set();
+        for (const [key, span] of targetMaps.keySpans.entries()) {
+          if (interactive && targetMaps.decorationKeys.has(span) && !reps.has(key)) {
+            reps.add(key);
+            span.tabIndex = 0;
+            span.setAttribute('role', 'button');
+          }
+        }
+      };
+
+      const edgePos = (node, last) => {
+        const pt = maps && maps.positions.get(node);
+        if (pt) return { node: pt.id, offset: pt.empty ? 0 : pt.atomic ? (last ? 1 : 0) : pt.start + (last ? Array.from(node.data).length : 0) };
+        const kids = Array.from(node.childNodes || []);
+        if (last) kids.reverse();
+        for (const k of kids) { const f = edgePos(k, last); if (f) return f; }
+        return null;
+      };
+
+      const resolveDomPos = (node, offset) => {
+        if (!maps || (node !== el && !el.contains(node))) throw new Error('selection');
+        if (node.nodeType === Node.TEXT_NODE) {
+          const p = maps.positions.get(node);
+          if (p) return { node: p.id, offset: p.start + documentScalarOffset(node.data, offset) };
+          for (let cur = node.parentNode; cur && cur !== el; cur = cur.parentNode) {
+            const atom = maps.positions.get(cur);
+            if (atom && atom.atomic) return { node: atom.id, offset: offset === 0 ? 0 : 1 };
+          }
+          throw new Error('selection');
+        }
+        const own = maps.positions.get(node);
+        if (own && (own.atomic || own.empty)) return { node: own.id, offset: own.empty ? 0 : (offset ? 1 : 0) };
+        const kids = node.childNodes;
+        const found = offset < kids.length ? edgePos(kids[offset], false) : (offset > 0 ? edgePos(kids[offset - 1], true) : null);
+        if (!found) throw new Error('selection');
+        return found;
+      };
+
+      const emitSelectionV2 = () => {
+        if (!live || !isV2 || !current || !current.interactive || !maps || !prep) return;
+        const sel = document.getSelection();
+        if (!sel || !sel.anchorNode || !sel.focusNode || !el.contains(sel.anchorNode) || !el.contains(sel.focusNode)) {
+          if (lastSelectionSig !== null) {
+            lastSelectionSig = null;
+            dispatchJsonEvent(getLid(), { tag: 'SelectionCleared', value: { revision: current.revision } });
+          }
+          return;
+        }
+        if (sel.isCollapsed) {
+          if (lastSelectionSig !== null) {
+            lastSelectionSig = null;
+            dispatchJsonEvent(getLid(), { tag: 'SelectionCleared', value: { revision: current.revision } });
+          }
+          return;
+        }
+        try {
+          const a = resolveDomPos(sel.anchorNode, sel.anchorOffset);
+          const f = resolveDomPos(sel.focusNode, sel.focusOffset);
+          const check = callDocEngine({
+            op: 'reader_range_text',
+            actor_idx: nodeActorIdx(el),
+            document: current.document,
+            revision: current.revision,
+            start: a,
+            end: f,
+          });
+          if (!check || !check.ok || !check.valid) {
+            lastSelectionSig = null;
+            dispatchJsonEvent(getLid(), { tag: 'SelectionRejected', value: { revision: current.revision, reason: 'unsupported_position' } });
+            return;
+          }
+          const range = check.range || { revision: current.revision, start: a, end: f };
+          const text = check.text !== undefined ? check.text : null;
+          const sig = JSON.stringify([range, text]);
+          if (sig === lastSelectionSig) return;
+          lastSelectionSig = sig;
+          dispatchJsonEvent(getLid(), { tag: 'SelectionChanged', value: { range, text } });
+        } catch {
+          lastSelectionSig = null;
+          dispatchJsonEvent(getLid(), { tag: 'SelectionRejected', value: { revision: current.revision, reason: 'unsupported_position' } });
+        }
+      };
+
+      if (isV2) {
+        const onSelTask = () => queueMicrotask(emitSelectionV2);
+        el.addEventListener('mouseup', onSelTask, { signal: events.signal });
+        el.addEventListener('keyup', onSelTask, { signal: events.signal });
+        document.addEventListener('selectionchange', () => {
+          if (!live || !current || !current.interactive) return;
+          const sel = document.getSelection();
+          if (sel && sel.anchorNode && el.contains(sel.anchorNode) && !sel.isCollapsed) onSelTask();
+          else if (lastSelectionSig !== null && (!sel || sel.isCollapsed || !el.contains(sel.anchorNode))) onSelTask();
+        }, { signal: events.signal });
+        const onActivateDec = (e) => {
+          if (!live || !current || !current.interactive || !maps) return;
+          if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+          let cur = e.target;
+          while (cur && cur !== el) {
+            const decItem = maps.decorationKeys.get(cur);
+            if (decItem) {
+              if (e.type === 'keydown') e.preventDefault();
+              dispatchJsonEvent(getLid(), { tag: 'DecorationActivated', value: { key: decItem.key, range: decItem.range } });
+              return;
+            }
+            cur = cur.parentNode;
+          }
+        };
+        el.addEventListener('click', onActivateDec, { signal: events.signal });
+        el.addEventListener('keydown', onActivateDec, { signal: events.signal });
+      }
+
+      el._hostAnchor = (spec) => {
+        if (!maps || !spec) return null;
+        if (spec.kind === 'key_anchor' && spec.key) {
+          const span = maps.keySpans.get(String(spec.key));
+          return span && span.isConnected ? span.getBoundingClientRect() : null;
+        }
+        if (spec.kind === 'range_anchor' && spec.range && spec.range.start && spec.range.end) {
+          const findPoint = (p) => {
+            const segs = maps.segments.get(p.node);
+            if (segs) {
+              for (const seg of segs) {
+                const len = Array.from(seg.node.data).length;
+                if (p.offset >= seg.start && p.offset <= seg.start + len) {
+                  return [seg.node, documentDomOffset(seg.node.data, p.offset - seg.start)];
+                }
+              }
+            }
+            const targetEl = maps.elements.get(p.node);
+            if (targetEl) return [targetEl, 0];
+            return null;
+          };
+          const s = findPoint(spec.range.start);
+          const e = findPoint(spec.range.end);
+          if (s && e) {
+            try {
+              const range = document.createRange();
+              range.setStart(s[0], s[1]);
+              range.setEnd(e[0], e[1]);
+              const rect = range.getBoundingClientRect();
+              if (rect && (rect.width > 0 || rect.height > 0)) return rect;
+            } catch {}
+          }
+        }
+        return null;
+      };
+
+      const doScroll = () => {
+        if (!isV2 || !live || !current || !current.scroll || !maps) return;
+        const sk = JSON.stringify([current.revision, current.scroll.request]);
+        if (sk === lastScrollKey) return;
+        const target = maps.elements.get(current.scroll.node);
+        if (target && target.isConnected) {
+          lastScrollKey = sk;
+          if (el.scrollHeight > el.clientHeight) {
+            const box = el.getBoundingClientRect();
+            const rect = target.getBoundingClientRect();
+            el.scrollTo({ top: Math.max(0, rect.top - box.top + el.scrollTop), behavior: 'instant' });
+          } else if (typeof target.scrollIntoView === 'function') {
+            target.scrollIntoView({ behavior: 'auto', block: 'nearest' });
+          }
+        }
+      };
+
+      return {
+        update(v) {
+          if (!live || !v || !v.document) return;
+          current = v;
+          const nextPrep = callDocEngine({
+            op: 'reader_prepare',
+            actor_idx: nodeActorIdx(el),
+            document: v.document,
+            revision: isV2 ? v.revision : undefined,
+            decorations: isV2 ? (v.decorations || []) : [],
+            scroll: isV2 ? (v.scroll || null) : null,
+            link_policy: buildLinkPolicy(),
+          });
+          if (!nextPrep || !nextPrep.ok || !nextPrep.wire) return;
+          prep = nextPrep;
+          const wireIdx = buildLeafIndex(nextPrep.wire);
+          const style = v.style || {};
+          const imageMap = new Map((v.images || []).map((x) => [x.key, x.image]));
+          const refMap = new Map((v.references || []).map((x) => [x.key, x]));
+          const docChanged = nextPrep.digest !== lastDigest || (isV2 && v.revision !== lastRev);
+
+          if (docChanged || !maps) {
+            domAbort.abort();
+            domAbort = new AbortController();
+            for (const [img] of images) img.removeAttribute('src');
+            images = [];
+            const nextMaps = {
+              elements: new Map(),
+              textOwners: new Map(),
+              positions: new WeakMap(),
+              segments: new Map(),
+              decorationKeys: new WeakMap(),
+              keySpans: new Map(),
+            };
+            const part = (tag, styleKey) => {
+              const node = document.createElement(tag);
+              if (style[styleKey]) node.className = style[styleKey];
+              return node;
+            };
+            const renderNode = (id) => {
+              const content = wireIdx.nodeMap.get(id);
+              if (!content) return document.createTextNode('');
+              const tag = content.tag, p = content.value || {};
+              let out;
+              if (tag === 'text') {
+                const tn = document.createTextNode(p.text || '');
+                const owner = document.createElement('span');
+                owner.appendChild(tn);
+                nextMaps.textOwners.set(id, owner);
+                nextMaps.positions.set(tn, { id, start: 0 });
+                nextMaps.segments.set(id, [{ node: tn, start: 0 }]);
+                let wrapped = owner;
+                for (const mark of [...(p.marks || [])].reverse()) {
+                  if (mark.tag === 'link') {
+                    const resolved = resolveDocumentLink(mark.value);
+                    const anchor = part(v.interactive && resolved ? 'a' : 'span', 'selection');
+                    anchor.appendChild(wrapped);
+                    if (v.interactive && resolved) {
+                      anchor.href = resolved.href;
+                      anchor.addEventListener('click', (e) => {
+                        e.preventDefault();
+                        dispatchJsonEvent(getLid(), { tag: 'LinkActivated', value: { href: resolved.href } });
+                        void resolved.navigate();
+                      }, { signal: domAbort.signal });
+                    }
+                    wrapped = anchor;
+                  } else {
+                    const mTag = ({ strong: 'strong', emphasis: 'em', strike: 's', code: 'code' })[mark.tag] || 'span';
+                    const wrapper = part(mTag, mark.tag === 'code' ? 'code' : 'selection');
+                    wrapper.appendChild(wrapped);
+                    wrapped = wrapper;
+                  }
+                }
+                nextMaps.elements.set(id, wrapped);
+                return wrapped;
+              }
+              if (tag === 'hard_break') { out = document.createElement('br'); nextMaps.positions.set(out, { id, atomic: true }); nextMaps.elements.set(id, out); return out; }
+              if (tag === 'horizontal_rule') { out = document.createElement('hr'); nextMaps.positions.set(out, { id, atomic: true }); nextMaps.elements.set(id, out); return out; }
+              if (tag === 'code_block') {
+                out = part('pre', 'code');
+                const code = document.createElement('code');
+                const tn = document.createTextNode(p.text || '');
+                const owner = document.createElement('span');
+                owner.appendChild(tn);
+                nextMaps.textOwners.set(id, owner);
+                nextMaps.positions.set(tn, { id, start: 0 });
+                nextMaps.segments.set(id, [{ node: tn, start: 0 }]);
+                code.appendChild(owner);
+                out.appendChild(code);
+                nextMaps.elements.set(id, out);
+                return out;
+              }
+              if (tag === 'image') {
+                const sym = imageMap.get(p.resource_key);
+                const url = sym ? resolveAssetUrl(sym) : null;
+                if (url) {
+                  out = part('img', 'image');
+                  out.alt = p.alt || '';
+                  images.push([out, url, p.resource_key]);
+                } else {
+                  out = part('span', 'image');
+                  out.textContent = p.alt || 'Image unavailable';
+                  out.setAttribute('role', 'img');
+                  out.setAttribute('aria-label', p.alt || 'Image unavailable');
+                }
+                nextMaps.positions.set(out, { id, atomic: true });
+                nextMaps.elements.set(id, out);
+                return out;
+              }
+              if (tag === 'reference') {
+                const resolved = refMap.get(p.reference_key);
+                out = part(v.interactive && resolved && resolved.enabled ? 'button' : 'span', 'reference');
+                out.textContent = (resolved && resolved.label) || p.label || p.reference_key;
+                if (out.tagName === 'BUTTON') {
+                  out.type = 'button';
+                  out.addEventListener('click', () => {
+                    dispatchJsonEvent(getLid(), { tag: 'ReferenceActivated', value: { key: p.reference_key } });
+                  }, { signal: domAbort.signal });
+                }
+                nextMaps.positions.set(out, { id, atomic: true });
+                nextMaps.elements.set(id, out);
+                return out;
+              }
+              const htmlTag = ({ document: 'div', paragraph: 'p', heading: 'h' + (p.level || 2), blockquote: 'blockquote', bullet_list: 'ul', ordered_list: 'ol', task_list: 'ul', list_item: 'li', task_item: 'li', table: 'table', table_row: 'tr', table_cell: p.header ? 'th' : 'td' })[tag] || 'div';
+              const styleKey = tag === 'document' ? 'root' : tag === 'paragraph' ? 'paragraph' : tag === 'heading' ? 'heading' : tag === 'table' ? 'table' : tag === 'table_cell' ? 'cell' : 'list';
+              out = part(htmlTag, styleKey);
+              if (tag === 'paragraph' || tag === 'heading') out.style.whiteSpace = 'pre-wrap';
+              if (tag === 'ordered_list' && p.start) out.start = p.start;
+              if (tag === 'table_cell' && p.header) out.scope = 'col';
+              if (tag === 'task_item') {
+                const marker = document.createElement('span');
+                marker.textContent = p.checked ? '\u2611 ' : '\u2610 ';
+                marker.setAttribute('aria-label', p.checked ? 'Completed' : 'Not completed');
+                out.appendChild(marker);
+              }
+              const kids = Array.isArray(p.children) ? p.children : [];
+              if (tag === 'table') {
+                const thead = document.createElement('thead'), tbody = document.createElement('tbody');
+                kids.forEach((cid, idx) => (idx === 0 ? thead : tbody).appendChild(renderNode(cid)));
+                out.appendChild(thead); out.appendChild(tbody);
+              } else {
+                for (const cid of kids) out.appendChild(renderNode(cid));
+              }
+              if ((tag === 'paragraph' || tag === 'heading') && kids.length === 0) {
+                nextMaps.positions.set(out, { id, empty: true });
+              }
+              nextMaps.elements.set(id, out);
+              return out;
+            };
+            const frag = document.createDocumentFragment();
+            frag.appendChild(renderNode(nextPrep.wire.root));
+            el.replaceChildren(frag);
+            maps = nextMaps;
+            for (const [img, url, imgKey] of images) {
+              img.src = url;
+              if (typeof img.decode === 'function') {
+                img.decode().catch(() => {
+                  if (!live || !img.isConnected) return;
+                  const fb = document.createElement('span');
+                  if (style.image) fb.className = style.image;
+                  fb.textContent = img.alt || 'Image unavailable';
+                  fb.setAttribute('role', 'img');
+                  fb.setAttribute('aria-label', img.alt || 'Image unavailable');
+                  img.replaceWith(fb);
+                  dispatchJsonEvent(getLid(), { tag: 'MediaFailed', value: { key: imgKey } });
+                });
+              }
+            }
+            lastDigest = nextPrep.digest;
+            lastRev = isV2 ? v.revision : null;
+            lastSelectionSig = null;
+            const readyPayload = isV2
+              ? { tag: 'Ready', value: { nodes: nextPrep.node_count || 0, revision: v.revision } }
+              : { tag: 'Ready', value: { nodes: nextPrep.node_count || 0 } };
+            queueMicrotask(() => { if (live) dispatchJsonEvent(getLid(), readyPayload); });
+          }
+
+          if (isV2) {
+            decorateDom(maps, wireIdx, nextPrep.decorations || v.decorations || [], !!v.interactive);
+            queueMicrotask(doScroll);
+          }
+        },
+        dispose() {
+          live = false;
+          domAbort.abort();
+          events.abort();
+          for (const [img] of images) img.removeAttribute('src');
+          images = [];
+          delete el._hostAnchor;
+          el.replaceChildren();
+        },
+      };
+    }
+    if (adapter === 'document_editor') {
+      const editorId = el.id || String(nodeId);
+      let live = true, current = null, editable = false, composition = null, revision = 0;
+      let wire = null, lastSel = null, frozenAnchorRect = null, images = [];
+      const elements = new Map(), textNodes = new Map(), positions = new WeakMap(), emptyPositions = new WeakMap();
+      const events = new AbortController();
+
+      el.setAttribute('role', 'textbox');
+      el.setAttribute('aria-multiline', 'true');
+      if (!el.hasAttribute('aria-label')) el.setAttribute('aria-label', 'Document editor');
+      el.contentEditable = 'false';
+      el.spellcheck = true;
+
+      const emitList = (evList, asyncMode) => {
+        if (!Array.isArray(evList) || !evList.length) return;
+        const send = () => {
+          if (!live || stats.disposed) return;
+          for (const item of evList) dispatchJsonEvent(getLid(), item);
+        };
+        if (asyncMode) queueMicrotask(send);
+        else send();
+      };
+
+      const edgePos = (node, last) => {
+        if (emptyPositions.has(node)) return { id: emptyPositions.get(node), offset: 0 };
+        if (positions.has(node)) {
+          const id = positions.get(node);
+          return { id, offset: node.nodeType === Node.TEXT_NODE ? (last ? Array.from(node.data).length : 0) : (last ? 1 : 0) };
+        }
+        const kids = Array.from(node.childNodes || []);
+        if (last) kids.reverse();
+        for (const k of kids) { const f = edgePos(k, last); if (f) return f; }
+        return null;
+      };
+
+      const domToPos = (node, offset) => {
+        if (!el.contains(node) && node !== el) throw new Error('selection');
+        if (emptyPositions.has(node)) return { id: emptyPositions.get(node), offset: 0 };
+        if (node.nodeType === Node.TEXT_NODE) {
+          const id = positions.get(node);
+          if (!id) throw new Error('selection');
+          return { id, offset: documentScalarOffset(node.data, offset) };
+        }
+        if (positions.has(node)) return { id: positions.get(node), offset: offset ? 1 : 0 };
+        const kids = node.childNodes;
+        const found = offset < kids.length ? edgePos(kids[offset], false) : (offset > 0 ? edgePos(kids[offset - 1], true) : null);
+        if (!found) throw new Error('selection');
+        return found;
+      };
+
+      const readSelection = () => {
+        const sel = document.getSelection();
+        if (!sel || !sel.anchorNode || !sel.focusNode) return lastSel;
+        try {
+          const res = { anchor: domToPos(sel.anchorNode, sel.anchorOffset), focus: domToPos(sel.focusNode, sel.focusOffset) };
+          lastSel = res;
+          return res;
+        } catch {
+          return lastSel;
+        }
+      };
+
+      const restoreSelection = (selected) => {
+        if (!selected || !live) return;
+        lastSel = selected;
+        const resolve = (p) => {
+          const tn = textNodes.get(p.id);
+          if (tn) return [tn, documentDomOffset(tn.data, Math.min(p.offset, Array.from(tn.data).length))];
+          const domEl = elements.get(p.id);
+          if (domEl && positions.has(domEl) && domEl.parentNode) {
+            const idx = Array.from(domEl.parentNode.childNodes).indexOf(domEl);
+            return [domEl.parentNode, idx + (p.offset ? 1 : 0)];
+          }
+          throw new Error('selection');
+        };
+        try {
+          const [a, ao] = resolve(selected.anchor);
+          const [f, fo] = resolve(selected.focus);
+          const sel = document.getSelection();
+          if (sel && document.activeElement === el) sel.setBaseAndExtent(a, ao, f, fo);
+        } catch {}
+      };
+
+      const measureSelectionRect = () => {
+        if (composition) return frozenAnchorRect;
+        const sel = lastSel;
+        if (!sel) return null;
+        const resolve = (p) => {
+          const tn = textNodes.get(p.id);
+          if (tn && tn.isConnected) return [tn, documentDomOffset(tn.data, Math.min(p.offset, Array.from(tn.data).length))];
+          const domEl = elements.get(p.id);
+          if (domEl && domEl.isConnected) return [domEl, 0];
+          return null;
+        };
+        const a = resolve(sel.anchor), f = resolve(sel.focus);
+        if (!a || !f) return null;
+        try {
+          const range = document.createRange();
+          range.setStart(a[0], a[1]);
+          range.setEnd(f[0], f[1]);
+          const rects = range.getClientRects();
+          const rect = rects.length && rects[0].height > 0 ? rects[0] : range.getBoundingClientRect();
+          if (rect && (rect.width > 0 || rect.height > 0)) return rect;
+          return (a[0].nodeType === Node.TEXT_NODE ? a[0].parentElement : a[0]).getBoundingClientRect();
+        } catch {
+          return null;
+        }
+      };
+
+      el._hostAnchor = (spec) => {
+        if (spec && spec.kind === 'selection_anchor') return measureSelectionRect();
+        return null;
+      };
+
+      const presentWire = (nextWire, selected) => {
+        if (!live || !nextWire) return;
+        wire = nextWire;
+        revision += 1;
+        for (const [img] of images) img.removeAttribute('src');
+        images = [];
+        elements.clear();
+        textNodes.clear();
+        const style = (current && current.style) || {};
+        const imageMap = new Map(((current && current.images) || []).map((x) => [x.key, x.image]));
+        const refMap = new Map(((current && current.references) || []).map((x) => [x.key, x]));
+        const nodeMap = new Map((nextWire.nodes || []).map((n) => [n.id, n.content]));
+        const part = (tag, styleKey) => {
+          const dom = document.createElement(tag);
+          if (style[styleKey]) dom.className = style[styleKey];
+          return dom;
+        };
+        const render = (id) => {
+          const content = nodeMap.get(id);
+          if (!content) return document.createTextNode('');
+          const tag = content.tag, p = content.value || {};
+          if (tag === 'text') {
+            const tn = document.createTextNode(p.text || '');
+            positions.set(tn, id);
+            textNodes.set(id, tn);
+            let outer = tn;
+            for (const mark of [...(p.marks || [])].reverse()) {
+              const mTag = ({ strong: 'strong', emphasis: 'em', strike: 's', code: 'code', link: 'span' })[mark.tag] || 'span';
+              const wrapper = part(mTag, mark.tag === 'code' ? 'code' : 'selection');
+              if (mark.tag === 'link') { wrapper.setAttribute('role', 'link'); wrapper.setAttribute('aria-disabled', 'true'); }
+              wrapper.appendChild(outer);
+              outer = wrapper;
+            }
+            elements.set(id, outer);
+            return outer;
+          }
+          if (tag === 'image' || tag === 'reference') {
+            const resolved = tag === 'reference' ? refMap.get(p.reference_key) : null;
+            const dom = part(resolved && resolved.enabled ? 'button' : 'span', tag === 'image' ? 'image' : 'reference');
+            dom.contentEditable = 'false';
+            dom.textContent = tag === 'image' ? (p.alt || 'Image') : ((resolved && resolved.label) || p.label || p.reference_key);
+            dom.setAttribute('role', tag === 'image' ? 'img' : 'note');
+            if (tag === 'image') {
+              dom.setAttribute('aria-label', p.alt || 'Image');
+              const sym = imageMap.get(p.resource_key);
+              const url = sym ? resolveAssetUrl(sym) : null;
+              if (url) {
+                const img = document.createElement('img');
+                img.alt = p.alt || '';
+                dom.replaceChildren(img);
+                images.push([img, url]);
+              }
+            }
+            if (resolved && resolved.enabled) {
+              const epoch = revision;
+              dom.type = 'button';
+              dom.removeAttribute('role');
+              dom.addEventListener('pointerdown', (e) => e.preventDefault());
+              dom.addEventListener('click', () => {
+                if (epoch === revision && el.contains(dom) && editable) {
+                  const res = callDocEngine({ op: 'editor_input', editor_id: editorId, command: { tag: 'activate_reference', value: { key: p.reference_key } }, selection: readSelection() });
+                  if (res && res.events) emitList(res.events, false);
+                }
+              });
+            }
+            positions.set(dom, id);
+            elements.set(id, dom);
+            return dom;
+          }
+          if (tag === 'hard_break') { const br = document.createElement('br'); positions.set(br, id); elements.set(id, br); return br; }
+          if (tag === 'horizontal_rule') { const hr = document.createElement('hr'); hr.contentEditable = 'false'; positions.set(hr, id); elements.set(id, hr); return hr; }
+          if (tag === 'code_block') {
+            const pre = part('pre', 'code');
+            const code = document.createElement('code');
+            const tn = document.createTextNode(p.text || '');
+            code.appendChild(tn);
+            pre.appendChild(code);
+            positions.set(tn, id);
+            textNodes.set(id, tn);
+            elements.set(id, pre);
+            return pre;
+          }
+          const htmlTag = ({ document: 'div', paragraph: 'p', heading: 'h' + (p.level || 2), blockquote: 'blockquote', bullet_list: 'ul', ordered_list: 'ol', task_list: 'ul', list_item: 'li', task_item: 'li', table: 'table', table_row: 'tr', table_cell: p.header ? 'th' : 'td' })[tag] || 'div';
+          const styleKey = tag === 'document' ? 'root' : tag === 'paragraph' ? 'paragraph' : tag === 'heading' ? 'heading' : tag === 'table' ? 'table' : tag === 'table_cell' ? 'cell' : 'list';
+          const dom = part(htmlTag, styleKey);
+          elements.set(id, dom);
+          if (tag === 'paragraph' || tag === 'heading') dom.style.whiteSpace = 'pre-wrap';
+          if (tag === 'ordered_list' && p.start) dom.start = p.start;
+          if (tag === 'task_list') dom.setAttribute('aria-label', 'Tasks');
+          if (tag === 'table_cell' && p.header) dom.scope = 'col';
+          if (tag === 'task_item') {
+            const marker = document.createElement('button');
+            const epoch = revision;
+            marker.type = 'button';
+            marker.contentEditable = 'false';
+            marker.setAttribute('role', 'checkbox');
+            marker.setAttribute('aria-label', 'Completed');
+            marker.setAttribute('aria-checked', String(!!p.checked));
+            marker.textContent = p.checked ? '\u2611 ' : '\u2610 ';
+            marker.addEventListener('pointerdown', (e) => e.preventDefault());
+            marker.addEventListener('click', () => {
+              if (epoch !== revision || !el.contains(marker) || !editable) return;
+              const pt = edgePos(dom, false);
+              runEditorInput({ tag: 'toggle_task', value: { id } }, pt ? { anchor: pt, focus: pt } : readSelection());
+            });
+            dom.appendChild(marker);
+          }
+          const kids = Array.isArray(p.children) ? p.children : [];
+          if (tag === 'table') {
+            const thead = document.createElement('thead'), tbody = document.createElement('tbody');
+            kids.forEach((cid, idx) => (idx === 0 ? thead : tbody).appendChild(render(cid)));
+            dom.appendChild(thead); dom.appendChild(tbody);
+          } else {
+            for (const cid of kids) dom.appendChild(render(cid));
+          }
+          if ((tag === 'paragraph' || tag === 'heading') && kids.length === 0) {
+            const tn = document.createTextNode('');
+            const br = document.createElement('br');
+            positions.set(tn, id);
+            textNodes.set(id, tn);
+            emptyPositions.set(dom, id);
+            emptyPositions.set(br, id);
+            dom.appendChild(tn);
+            dom.appendChild(br);
+          }
+          return dom;
+        };
+        el.replaceChildren(render(nextWire.root));
+        if (selected) restoreSelection(selected);
+        for (const [img, url] of images) {
+          img.src = url;
+          if (typeof img.decode === 'function') {
+            const epoch = revision;
+            img.decode().catch(() => {
+              if (!live || epoch !== revision || !img.isConnected) return;
+              img.replaceWith(document.createTextNode(img.alt || 'Image unavailable'));
+            });
+          }
+        }
+      };
+
+      const applyEngineResult = (res, asyncEvents = false) => {
+        if (!live || !res) return;
+        if (res.text_patch && textNodes.has(res.text_patch.id)) {
+          textNodes.get(res.text_patch.id).data = res.text_patch.text;
+          if (res.selection) restoreSelection(res.selection);
+        } else if (res.wire) {
+          presentWire(res.wire, res.selection || lastSel);
+        } else if (res.selection) {
+          restoreSelection(res.selection);
+        }
+        if (res.events) emitList(res.events, asyncEvents);
+      };
+
+      const runEditorInput = (command, sel) => {
+        if (!live || !editable) return;
+        try {
+          const res = callDocEngine({ op: 'editor_input', editor_id: editorId, command, selection: sel || readSelection() });
+          applyEngineResult(res, false);
+        } catch {}
+      };
+
+      el.addEventListener('beforeinput', (e) => {
+        if (!editable) { e.preventDefault(); return; }
+        if (composition || e.isComposing) return;
+        let sel = readSelection();
+        const ranges = typeof e.getTargetRanges === 'function' ? e.getTargetRanges() : null;
+        if (ranges && ranges.length === 1) {
+          try { sel = { anchor: domToPos(ranges[0].startContainer, ranges[0].startOffset), focus: domToPos(ranges[0].endContainer, ranges[0].endOffset) }; } catch {}
+        }
+        e.preventDefault();
+        if (!sel) return;
+        const map = {
+          insertParagraph: { tag: 'insert_paragraph' },
+          insertLineBreak: { tag: 'insert_break' },
+          deleteContentBackward: { tag: 'delete_backward' },
+          deleteContentForward: { tag: 'delete_forward' },
+          deleteByCut: { tag: 'delete_selection' },
+          historyUndo: { tag: 'undo' },
+          historyRedo: { tag: 'redo' },
+          formatBold: { tag: 'toggle_strong' },
+          formatItalic: { tag: 'toggle_emphasis' },
+          formatStrikeThrough: { tag: 'toggle_strike' },
+        };
+        const cmd = (e.inputType === 'insertText' || e.inputType === 'insertReplacementText')
+          ? { tag: 'insert_text', value: { text: e.data ?? '' } }
+          : map[e.inputType];
+        if (cmd) runEditorInput(cmd, sel);
+      }, { signal: events.signal });
+
+      el.addEventListener('input', () => {
+        if (!composition && live && wire) presentWire(wire, lastSel);
+      }, { signal: events.signal });
+
+      el.addEventListener('compositionstart', () => {
+        if (editable) {
+          frozenAnchorRect = measureSelectionRect();
+          composition = { selection: readSelection(), revision };
+        }
+      }, { signal: events.signal });
+
+      el.addEventListener('compositionend', (e) => {
+        const prev = composition;
+        composition = null;
+        frozenAnchorRect = null;
+        if (!prev) return;
+        if (prev.revision === revision && wire) {
+          presentWire(wire, prev.selection);
+          if (editable) runEditorInput({ tag: 'insert_text', value: { text: e.data ?? '' } }, prev.selection);
+        }
+      }, { signal: events.signal });
+
+      el.addEventListener('paste', (e) => {
+        e.preventDefault();
+        if (!editable || composition) return;
+        const dt = e.clipboardData;
+        const types = dt ? Array.from(dt.types || []) : [];
+        if (!dt || !types.includes('text/plain') || (types.includes('text/html') && dt.getData('text/html').trim() !== '')) {
+          runEditorInput({ tag: 'reject_paste' }, readSelection());
+          return;
+        }
+        runEditorInput({ tag: 'insert_text', value: { text: dt.getData('text/plain') } }, readSelection());
+      }, { signal: events.signal });
+
+      el.addEventListener('drop', (e) => { e.preventDefault(); }, { signal: events.signal });
+
+      document.addEventListener('selectionchange', () => {
+        if (!live || composition) return;
+        const selObj = document.getSelection();
+        if (!selObj || !selObj.anchorNode || !el.contains(selObj.anchorNode)) return;
+        const sel = readSelection();
+        if (!sel) return;
+        try {
+          const res = callDocEngine({ op: 'editor_selection', editor_id: editorId, selection: sel });
+          if (res && res.events) emitList(res.events, false);
+        } catch {}
+      }, { signal: events.signal });
+
+      el.addEventListener('blur', () => {
+        if (!live || composition) return;
+        try {
+          const res = callDocEngine({ op: 'editor_flush', editor_id: editorId });
+          if (res && res.events) emitList(res.events, false);
+        } catch {}
+      }, { signal: events.signal });
+
+      return {
+        update(v) {
+          if (!live || !v) return;
+          current = v;
+          const res = callDocEngine({
+            op: 'editor_sync',
+            actor_idx: nodeActorIdx(el),
+            editor_id: editorId,
+            node_id: nodeId,
+            input: v,
+            link_policy: buildLinkPolicy(),
+          });
+          if (!res || !res.ok) return;
+          editable = Boolean(res.editable);
+          el.contentEditable = editable ? 'true' : 'false';
+          el.setAttribute('aria-readonly', editable ? 'false' : 'true');
+          if (res.action === 'present' && res.wire) {
+            presentWire(res.wire, res.selection || lastSel);
+          } else if (res.selection) {
+            lastSel = res.selection;
+          }
+          if (res.events) emitList(res.events, true);
+        },
+        applyEngineResult(res) { applyEngineResult(res, true); },
+        emitEngineEvents(evList) { emitList(evList, true); },
+        dispose() {
+          live = false;
+          composition = null;
+          events.abort();
+          for (const [img] of images) img.removeAttribute('src');
+          images = [];
+          delete el._hostAnchor;
+          el.contentEditable = 'false';
+          el.replaceChildren();
+          try { callDocEngine({ op: 'editor_dispose', editor_id: editorId }); } catch {}
+        },
+      };
     }
     return { update() {}, dispose() {} };
   }
@@ -1133,7 +2453,7 @@ export async function mount(rootEl, hostEnv = {}) {
     if (!entry || entry.op !== op) {
       if (entry) entry.inst.dispose();
       entry = { op, lid, inst: null };
-      entry.inst = mountHostView(el, adapter, cfg, () => entry.lid);
+      entry.inst = mountHostView(el, nodeId, adapter, cfg, () => entry.lid);
       hostViews.set(nodeId, entry);
     }
     entry.lid = lid;
@@ -1145,8 +2465,36 @@ export async function mount(rootEl, hostEnv = {}) {
     const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
     w.u8(0); w.u32(lid);
     if ((flags & 4) || ev === 'input' || ev === 'change') {
+      if (t && t.tagName === 'SELECT') {
+        const selectedKeys = Array.from(t.selectedOptions || [])
+          .filter((o) => !o.disabled && !(o.closest && o.closest('optgroup[disabled]')))
+          .map((o) => (o._optKey !== undefined ? o._optKey : o.value));
+        if ((flags & 4) && t.multiple) {
+          w.u8(6); w.str(JSON.stringify(selectedKeys));
+          return w.out();
+        }
+        const singleKey = selectedKeys.length ? String(selectedKeys[0]) : '';
+        w.u8(1); w.str(singleKey); w.u8(0); w.u8(0);
+        return w.out();
+      }
+      if (t && t.type === 'range') {
+        const snapped = snapRangeValue(t, t.value);
+        if (Number.isFinite(snapped)) {
+          if (String(t.value) !== String(snapped)) t.value = String(snapped);
+          if (flags & 4) {
+            w.u8(6); w.str(JSON.stringify(snapped));
+            return w.out();
+          }
+          w.u8(1); w.str(String(snapped)); w.u8(0); w.u8(1); w.f64(snapped);
+          return w.out();
+        }
+      }
       const val = t && 'value' in t ? String(t.value ?? '') : '';
-      const num = t && (t.type === 'number' || t.type === 'range') ? Number(val) : NaN;
+      const num = t && t.type === 'number' ? Number(val) : NaN;
+      if ((flags & 4) && t && t.type === 'number' && val !== '' && Number.isFinite(num)) {
+        w.u8(6); w.str(JSON.stringify(num));
+        return w.out();
+      }
       w.u8(1); w.str(val); w.u8(t && t.checked ? 1 : 0);
       w.u8(Number.isFinite(num) ? 1 : 0);
       if (Number.isFinite(num)) w.f64(num);
@@ -1173,14 +2521,18 @@ export async function mount(rootEl, hostEnv = {}) {
     if (!aid) return;
     const anchor = document.getElementById(aid);
     if (!anchor) return;
-    const rect = anchor.getBoundingClientRect();
+    let rect = null;
+    if (el.dataset.anchorSpec && typeof anchor._hostAnchor === 'function') {
+      try { rect = anchor._hostAnchor(JSON.parse(el.dataset.anchorSpec)); } catch {}
+    }
+    if (!rect) rect = anchor.getBoundingClientRect();
     el.style.position = 'fixed';
     el.style.margin = '0';
     el.style.left = `${Math.max(8, Math.min(window.innerWidth - 220, Math.round(rect.left)))}px`;
     el.style.top = `${Math.max(8, Math.min(window.innerHeight - 80, Math.round(rect.bottom + 4)))}px`;
   }
 
-  function applyFrame(bytes) {
+  function applyFrame(bytes, triggerEvent = null) {
     const r = new BR(bytes);
     if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
     const pCount = r.u32();
@@ -1188,9 +2540,10 @@ export async function mount(rootEl, hostEnv = {}) {
     for (let i = 0; i < pCount; i++) {
       const op = r.u8v();
       if (op === 0) {
-        const rid = r.u32(); r.u32(); const name = r.str();
+        const rid = r.u32(); const actorIdx = r.u32(); const name = r.str();
         if (!nodes.has(rid)) {
           const d = document.createElement('div');
+          d._actorIdx = actorIdx;
           d.dataset.actorRoot = name;
           d.dataset.compartment = name;
           if (config.profile === 'web-uix-1') d.dataset.ifcActor = name;
@@ -1201,6 +2554,7 @@ export async function mount(rootEl, hostEnv = {}) {
         const id = r.u32(), tag = r.str(), svg = r.u8v();
         const el = svg ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
         if (!svg && tag === 'button') el.type = 'button';
+        if (!svg && tag === 'form' && config.profile === 'web-uix-1') el.noValidate = true;
         el._wid = id;
         if (!svg && (tag === 'input' || tag === 'textarea')) {
           el.addEventListener('compositionstart', () => { el._comp = true; });
@@ -1215,20 +2569,49 @@ export async function mount(rootEl, hostEnv = {}) {
       } else if (op === 4) {
         const id = r.u32(), k = r.str(), v = r.str(), el = nodes.get(id);
         if (el) {
-          el.setAttribute(k, v);
-          if (k === 'data-drag-source' || k === 'data-drag-target') bindDrag(el, id);
-          if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);
+          if (k === 'native:range') {
+            el._rangePlan = parseRangePlan(v);
+          } else if (k.startsWith('native:')) {
+            // Compiler-only native metadata.
+          } else if (k === 'style') {
+            applyInlineStyle(el, v);
+          } else if (el.tagName === 'IMG' && k === 'src' && config.assets && Object.prototype.hasOwnProperty.call(config.assets, v)) {
+            syncImgSrc(el, v);
+          } else if (k === 'indeterminate') {
+            el.indeterminate = (v === 'true');
+          } else if (k === 'multiple') {
+            el.multiple = (v === '' || v === 'true' || v === 'multiple');
+            if (el.multiple) el.setAttribute('multiple', '');
+            else el.removeAttribute('multiple');
+          } else {
+            if (el.tagName === 'OPTION' && k === 'value') el._optKey = v;
+            el.setAttribute(k, v);
+            if (k === 'data-drag-source' || k === 'data-drag-target') bindDrag(el, id);
+            if (k === 'data-route-op' || k === 'data-route-arg') syncRouteHref(el);
+            if (k === 'data-external-op') syncExternalLink(el);
+          }
         }
       } else if (op === 5) {
         const el = nodes.get(r.u32()), k = r.str();
-        if (el) el.removeAttribute(k);
+        if (el) {
+          if (k === 'style') clearInlineStyle(el);
+          else if (k === 'native:range') el._rangePlan = null;
+          else if (k === 'multiple') { el.multiple = false; el.removeAttribute('multiple'); }
+          else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
+          else el.removeAttribute(k);
+        }
       } else if (op === 6) {
         const el = nodes.get(r.u32()), pk = r.u8v();
         if (pk === 0) {
           const v = r.str();
           if (el) {
-            if (el.tagName === 'SELECT') el._pv = v;
-            if (!el._comp && el.value !== v) { el.value = v; stats.controlledInputWrites += 1; }
+            if (el.tagName === 'SELECT') {
+              syncSelectValue(el, v);
+            } else if (!el._comp && el.value !== v) {
+              el.value = v;
+              el._invalidDraft = false;
+              stats.controlledInputWrites += 1;
+            }
           }
         } else {
           const b = !!r.u8v();
@@ -1238,12 +2621,34 @@ export async function mount(rootEl, hostEnv = {}) {
         const id = r.u32(), ev = r.str(), lid = r.u32(), flags = r.u8v(), el = nodes.get(id), key = `${id}:${ev}`;
         if (el && listeners.has(key)) {
           const prev = listeners.get(key);
-          if (ev === 'focuswithin') { el.removeEventListener('focusin', prev.inFn); el.removeEventListener('focusout', prev.outFn); }
+          if (prev && prev.synthetic) { /* synthetic listener map entry */ }
+          else if (prev && prev.actFn) el.removeEventListener('click', prev.actFn);
+          else if (ev === 'focuswithin') { el.removeEventListener('focusin', prev.inFn); el.removeEventListener('focusout', prev.outFn); }
           else el.removeEventListener(ev, prev);
           listeners.delete(key);
         }
         if (el && lid !== 0) {
-          if (ev === 'focuswithin') {
+          if ((el.tagName === 'IMG' && (ev === 'load' || ev === 'error')) || ev === 'invalid' || ev === 'valuerejected') {
+            listeners.set(key, { lid, synthetic: true });
+          } else if (ev === 'activation' || (flags & 32)) {
+            const actFn = (e) => {
+              if (e.defaultPrevented || el.disabled) return;
+              const w = new BW(16);
+              const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+              w.u8(0); w.u32(lid); w.u8(0); w.u8(mods);
+              const prevEvent = activeNativeEvent;
+              activeNativeEvent = e;
+              try {
+                const res = callWasm(actorEx, 'actor', 'actor_dispatch_event', w.out());
+                stats.eventCount += 1;
+                if (res.rc >= 0) applyFrame(res.out, e);
+              } finally {
+                activeNativeEvent = prevEvent;
+              }
+            };
+            el.addEventListener('click', actFn);
+            listeners.set(key, { lid, actFn });
+          } else if (ev === 'focuswithin') {
             const inFn = () => { if (!el._fw) { el._fw = true; dispatchJsonEvent(lid, { within: true }); } };
             const outFn = (e) => { if (el._fw && (!e.relatedTarget || !el.contains(e.relatedTarget))) { el._fw = false; dispatchJsonEvent(lid, { within: false }); } };
             el.addEventListener('focusin', inFn); el.addEventListener('focusout', outFn);
@@ -1253,13 +2658,37 @@ export async function mount(rootEl, hostEnv = {}) {
               if ((flags & 1) || (flags & 8)) { e.preventDefault(); stats.syncPreventCount += 1; }
               if (flags & 2) e.stopPropagation();
               if (ev === 'input' && el._comp) return;
-              const res = callWasm(actorEx, 'actor', 'actor_dispatch_event', encodeDomEvent(lid, ev, flags, e));
-              if (res.rc >= 0) {
-                if ((res.rc & 1) && !e.defaultPrevented) { e.preventDefault(); stats.syncPreventCount += 1; }
-                if (res.rc & 2) e.stopPropagation();
+              if (ev === 'submit' && el.tagName === 'FORM' && config.profile === 'web-uix-1') {
+                const summary = nativeFormValidation(el);
+                if (summary.issues.length > 0) {
+                  if (summary.first && summary.first.focus) summary.first.focus();
+                  const invRec = listeners.get(`${id}:invalid`);
+                  if (invRec && invRec.lid) dispatchJsonEvent(invRec.lid, { issues: summary.issues });
+                  return;
+                }
               }
-              stats.eventCount += 1;
-              if (res.rc >= 0) applyFrame(res.out);
+              if ((ev === 'input' || ev === 'change') && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && config.profile === 'web-uix-1') {
+                if (!checkControlValidity(el)) {
+                  el._invalidDraft = true;
+                  const vrRec = listeners.get(`${id}:valuerejected`);
+                  if (vrRec && vrRec.lid) dispatchJsonEvent(vrRec.lid, { issues: [{ index: 0, code: 'value_rejected' }] });
+                  return;
+                }
+                el._invalidDraft = false;
+              }
+              const prevEvent = activeNativeEvent;
+              if (ev === 'click') activeNativeEvent = e;
+              try {
+                const res = callWasm(actorEx, 'actor', 'actor_dispatch_event', encodeDomEvent(lid, ev, flags, e));
+                if (res.rc >= 0) {
+                  if ((res.rc & 1) && !e.defaultPrevented) { e.preventDefault(); stats.syncPreventCount += 1; }
+                  if (res.rc & 2) e.stopPropagation();
+                }
+                stats.eventCount += 1;
+                if (res.rc >= 0) applyFrame(res.out, ev === 'click' ? e : null);
+              } finally {
+                activeNativeEvent = prevEvent;
+              }
             };
             el.addEventListener(ev, fn);
             listeners.set(key, fn);
@@ -1269,7 +2698,7 @@ export async function mount(rootEl, hostEnv = {}) {
         const p = nodes.get(r.u32()), c = nodes.get(r.u32()), b = r.u32();
         if (p && c) {
           p.insertBefore(c, b ? nodes.get(b) || null : null);
-          if (p.tagName === 'SELECT' && p._pv !== undefined && p.value !== p._pv) p.value = p._pv;
+          if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
         }
       } else if (op === 9) {
         const id = r.u32(), n = nodes.get(id), hv = hostViews.get(id);
@@ -1285,10 +2714,15 @@ export async function mount(rootEl, hostEnv = {}) {
         const el = nodes.get(r.u32()), open = !!r.u8v();
         if (el && el.showPopover) {
           try {
-            if (open) { if (!el.matches(':popover-open')) el.showPopover(); positionAnchoredPopover(el); }
-            else {
+            if (!el.hasAttribute('popover')) el.setAttribute('popover', 'manual');
+            if (open) {
+              el.style.removeProperty('display');
+              if (!el.matches(':popover-open')) el.showPopover();
+              positionAnchoredPopover(el);
+            } else {
               const hadFocus = el.contains(document.activeElement);
               if (el.matches(':popover-open')) el.hidePopover();
+              el.style.display = 'none';
               if (hadFocus && el.dataset.focusFallback) {
                 const fb = document.getElementById(el.dataset.focusFallback);
                 if (fb && fb.focus) fb.focus({ preventScroll: true });
@@ -1312,7 +2746,7 @@ export async function mount(rootEl, hostEnv = {}) {
       else if (ek === 3) effects.push({ k: 3, id: r.u32(), ms: r.u32() });
     }
     for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
-    for (const ef of effects) void runEffect(ef);
+    for (const ef of effects) void runEffect(ef, triggerEvent);
   }
 
   function buildWireReq(urlStr, methodStr, hasBody, bodyBytes, headersObj) {
@@ -1480,8 +2914,82 @@ export async function mount(rootEl, hostEnv = {}) {
       lastDisp = { adapter: opened.adapter, handle: opened.handle, inv: opened.call.inv, slot: opened.slot, wireReq, path: url, method: init.method };
       stats.dispatches += 1;
       stats.inFlight += 1;
+      const isStream = ef.opKind === 2 || Boolean(route && route.ndjson) || Boolean(capSpec.stream);
       try {
         const resp = await baseFetch(url, init);
+        if (isStream && typeof capEx.cap_on_chunk === 'function') {
+          if (!resp.ok) {
+            brokerCancel(opened);
+            deliverError(ef.id, 'unavailable', `HTTP ${resp.status}`);
+            return;
+          }
+          const empty = new Uint8Array(0);
+          const drainChunk = (chunkBytes, isEof) => {
+            let first = true;
+            while (true) {
+              const res = callCapChunk(capEx, first ? chunkBytes : empty, isEof);
+              first = false;
+              if (res.rc === 4) {
+                const itemText = dec.decode(res.out);
+                const delObs = brokerDeliver(opened, [{ tag: 0 }]);
+                if (delObs.obs.t !== 6) {
+                  brokerCancel(opened);
+                  stats.blockedAttacks += 1;
+                  deliverError(ef.id, 'denied', 'broker Deliver denied');
+                  return 'error';
+                }
+                stats.streamItems += 1;
+                deliverJson(ef.id, itemText);
+                continue;
+              }
+              if (res.rc === 0) return 'more';
+              if (res.rc === 2) {
+                const retObs = brokerReturn(opened, [{ tag: 0 }]);
+                if (retObs.obs.t !== 5) {
+                  stats.blockedAttacks += 1;
+                  deliverError(ef.id, 'denied', 'broker Return denied');
+                  return 'error';
+                }
+                stats.wasmCapCalls += 1;
+                completeStream(ef.id);
+                return 'done';
+              }
+              if (res.rc === 3) {
+                brokerCancel(opened);
+                let errObj = { code: 'unavailable', message: 'stream error' };
+                try { errObj = JSON.parse(dec.decode(res.out)); } catch {}
+                deliverError(ef.id, errObj.code || 'unavailable', errObj.message || 'stream error');
+                return 'error';
+              }
+              brokerCancel(opened);
+              deliverError(ef.id, 'protocol', `cap_on_chunk unexpected rc=${res.rc}`);
+              return 'error';
+            }
+          };
+          if (resp.body && typeof resp.body.getReader === 'function') {
+            const reader = resp.body.getReader();
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) {
+                  drainChunk(empty, 1);
+                  break;
+                }
+                if (value && value.length) {
+                  const st = drainChunk(value instanceof Uint8Array ? value : new Uint8Array(value), 0);
+                  if (st !== 'more') break;
+                }
+              }
+            } finally {
+              try { reader.releaseLock(); } catch {}
+            }
+          } else {
+            const rawBuf = new Uint8Array(await resp.arrayBuffer());
+            const st = drainChunk(rawBuf, 1);
+            if (st === 'more') drainChunk(empty, 1);
+          }
+          return;
+        }
         const rawBuf = new Uint8Array(await resp.arrayBuffer());
         const onResp = callCapWasm2(capEx, 'cap_on_response', resp.status, rawBuf);
         if (onResp.rc === 2) {
@@ -1631,7 +3139,7 @@ export async function mount(rootEl, hostEnv = {}) {
   }
 
   // ---- Built-In Browser Host Operations ----
-  async function runHostOp(ef, hostOp) {
+  async function runHostOp(ef, hostOp, triggerEvent = null) {
     const adapter = hostOp.adapter;
     const cfg = hostOp.configuration || {};
     let arg = null;
@@ -1695,14 +3203,102 @@ export async function mount(rootEl, hostEnv = {}) {
     if (adapter === 'scroll_to') {
       const t = arg && arg.target;
       const el = typeof t === 'number' ? nodes.get(t) : (typeof t === 'string' ? document.getElementById(t) : (t && t.id ? document.getElementById(t.id) : null));
-      if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'auto', block: 'nearest' });
-      deliverJson(ef.id, { tag: 'Ok', value: el ? 'scrolled' : 'not_mounted' });
+      const behavior = arg && arg.behavior === 'smooth' ? 'smooth' : 'auto';
+      const block = arg && ['start', 'center', 'end', 'nearest'].includes(arg.block) ? arg.block : 'nearest';
+      if (el && el.scrollIntoView) el.scrollIntoView({ behavior, block });
+      deliverJson(ef.id, { tag: 'Ok', value: el ? 'applied' : 'not_mounted' });
       return;
     }
-    if (adapter === 'external_open') { deliverJson(ef.id, {}); return; }
-    if (adapter === 'clipboard_write') {
-      try { if (navigator.clipboard && arg && arg.text) await navigator.clipboard.writeText(String(arg.text)); } catch {}
-      deliverJson(ef.id, { tag: 'Ok', value: 'copied' });
+    if (adapter === 'external_open') {
+      const validHref = validateExternalUrl(cfg, arg);
+      if (!validHref) {
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', 'EXTERNAL_URL');
+        return;
+      }
+      if (!(await allowNavigation())) {
+        deliverError(ef.id, 'cancelled', 'navigation blocked');
+        return;
+      }
+      if (typeof hostEnv.externalOpen === 'function') hostEnv.externalOpen(validHref);
+      else window.open(validHref, '_blank', 'noopener,noreferrer');
+      deliverJson(ef.id, {});
+      return;
+    }
+    if (adapter === 'clipboard_write' || adapter === 'print_page') {
+      const reply = await runActivationService(adapter, arg, triggerEvent || activeNativeEvent);
+      deliverJson(ef.id, reply);
+      return;
+    }
+    if (adapter === 'document_parse') {
+      try {
+        const resp = callDocEngine({
+          op: 'document_parse',
+          actor_idx: ef.actor,
+          source: arg && arg.source,
+          format: (arg && arg.format) || 'markdown',
+          references: Boolean(cfg && cfg.references),
+          link_policy: buildLinkPolicy(),
+        });
+        deliverJson(ef.id, resp.reply);
+      } catch (err) {
+        deliverJson(ef.id, makeServiceError('invalid_input', String((err && err.message) || err)));
+      }
+      return;
+    }
+    if (adapter === 'document_export') {
+      try {
+        const resp = callDocEngine({
+          op: 'document_export',
+          actor_idx: ef.actor,
+          document: arg && arg.document,
+          format: (arg && arg.format) || 'markdown',
+          references: Boolean(cfg && cfg.references),
+          link_policy: buildLinkPolicy(),
+        });
+        deliverJson(ef.id, resp.reply);
+      } catch (err) {
+        deliverJson(ef.id, makeServiceError('invalid_input', String((err && err.message) || err)));
+      }
+      return;
+    }
+    if (adapter === 'editor_command') {
+      try {
+        const resp = callDocEngine({
+          op: 'editor_command',
+          actor_idx: ef.actor,
+          arg,
+          link_policy: buildLinkPolicy(),
+        });
+        if (resp.node_id !== undefined && hostViews.has(resp.node_id)) {
+          const hv = hostViews.get(resp.node_id);
+          if (hv && hv.inst && typeof hv.inst.applyEngineResult === 'function') {
+            hv.inst.applyEngineResult(resp);
+          }
+        }
+        deliverJson(ef.id, resp.reply);
+      } catch (err) {
+        deliverJson(ef.id, makeServiceError('invalid_input', String((err && err.message) || err)));
+      }
+      return;
+    }
+    if (adapter === 'editor_state') {
+      try {
+        const resp = callDocEngine({
+          op: 'editor_state',
+          actor_idx: ef.actor,
+          arg,
+        });
+        if (resp.node_id !== undefined && hostViews.has(resp.node_id)) {
+          const hv = hostViews.get(resp.node_id);
+          if (hv && hv.inst && typeof hv.inst.emitEngineEvents === 'function' && Array.isArray(resp.events)) {
+            hv.inst.emitEngineEvents(resp.events);
+          }
+        }
+        deliverJson(ef.id, resp.reply);
+      } catch (err) {
+        deliverJson(ef.id, makeServiceError('invalid_input', String((err && err.message) || err)));
+      }
       return;
     }
     deliverError(ef.id, 'unsupported', `unknown host adapter ${adapter}`);
@@ -1729,6 +3325,7 @@ export async function mount(rootEl, hostEnv = {}) {
     lastDisp = { adapter: opened.adapter, handle: opened.handle, inv: opened.call.inv, slot: opened.slot, wireReq, path: route.path, method: route.method };
     stats.dispatches += 1;
     stats.inFlight += 1;
+    const isStream = ef.opKind === 2 || Boolean(route.ndjson);
     try {
       const resp = await baseFetch(route.path, {
         method: route.method,
@@ -1737,9 +3334,70 @@ export async function mount(rootEl, hostEnv = {}) {
         credentials: 'omit',
         signal: ctrl.signal,
       });
+      if (!resp.ok) {
+        brokerCancel(opened);
+        deliverError(ef.id, 'unavailable', `HTTP ${resp.status}`);
+        return;
+      }
+      if (isStream) {
+        const deliverLine = (line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return true;
+          const delObs = brokerDeliver(opened, [{ tag: 0 }]);
+          if (delObs.obs.t !== 6) {
+            brokerCancel(opened);
+            stats.blockedAttacks += 1;
+            deliverError(ef.id, 'denied', 'broker Deliver denied');
+            return false;
+          }
+          stats.streamItems += 1;
+          deliverJson(ef.id, trimmed);
+          return true;
+        };
+        if (resp.body && typeof resp.body.getReader === 'function') {
+          const reader = resp.body.getReader();
+          const streamDec = new TextDecoder();
+          let buf = '';
+          let failed = false;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) {
+                buf += streamDec.decode();
+                if (buf.trim() && !deliverLine(buf)) failed = true;
+                break;
+              }
+              buf += streamDec.decode(value, { stream: true });
+              let nl;
+              while ((nl = buf.indexOf('\n')) !== -1) {
+                const line = buf.slice(0, nl);
+                buf = buf.slice(nl + 1);
+                if (!deliverLine(line)) { failed = true; break; }
+              }
+              if (failed) break;
+            }
+          } finally {
+            try { reader.releaseLock(); } catch {}
+          }
+          if (failed) return;
+        } else {
+          const text = await resp.text();
+          for (const line of text.split('\n')) {
+            if (!deliverLine(line)) return;
+          }
+        }
+        const retObs = brokerReturn(opened, [{ tag: 0 }]);
+        if (retObs.obs.t !== 5) {
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'denied', 'broker Return denied');
+          return;
+        }
+        stats.directBrokerCalls += 1;
+        completeStream(ef.id);
+        return;
+      }
       const text = await resp.text();
       brokerReturn(opened, [{ tag: 0 }]);
-      if (!resp.ok) { deliverError(ef.id, 'unavailable', `HTTP ${resp.status}`); return; }
       stats.directBrokerCalls += 1;
       deliverJson(ef.id, text);
     } catch (err) {
@@ -1750,7 +3408,7 @@ export async function mount(rootEl, hostEnv = {}) {
     }
   }
 
-  async function runEffect(ef) {
+  async function runEffect(ef, triggerEvent = null) {
     if (stats.disposed) return;
     if (ef.k === 2) {
       historyWatchers.delete(ef.id);
@@ -1763,7 +3421,7 @@ export async function mount(rootEl, hostEnv = {}) {
       return;
     }
     const hostOp = config.host_ops && config.host_ops[ef.op];
-    if (hostOp) { await runHostOp(ef, hostOp); return; }
+    if (hostOp) { await runHostOp(ef, hostOp, triggerEvent); return; }
 
     const bindingName = config.op_to_binding ? config.op_to_binding[ef.op] : undefined;
     const slot = config.op_to_slot ? config.op_to_slot[ef.op] : undefined;

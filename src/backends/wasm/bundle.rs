@@ -287,6 +287,9 @@ fn emit_bundle_scoped(
     policy: Option<&Policy>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
+    if options.embed {
+        crate::backends::web::embed::admit_shared_document(checked)?;
+    }
     let app_wir = ir_encode::encode_checked(checked)?;
     let app_css = emit_css(checked);
     let dom_shell_mjs = dom_shell::emit();
