@@ -24,12 +24,15 @@ ultra-thin ES module DOM shell (`dom-shell.mjs`):
 
 1. **Actor Plane (`actor_wasm_runtime.wasm` + `app.wir`)**:
    - The compiler lowers checked Wodget programs (`crate::check::Checked`)
-     directly into deterministic `WIR1` v2 binary IR (`app.wir`, no `ir.json`
-     round-trip).
-   - `actor_wasm_runtime.wasm` (`wasm32-wasip1 --release`, `357,628 B` raw /
-     `132,890 B` gzip, `#[forbid(unsafe_code)]` core) executes actor state,
-     derived values, `$fn`, actions, resumable `await`, resource families, and
-     keyed VDOM diffing inside isolated WASM linear memory.
+     directly into deterministic `WIR1` v3 binary IR (`app.wir`, no `ir.json`
+     round-trip), including event activation metadata and stream EOF support.
+   - `actor_wasm_runtime.wasm` (`wasm32-wasip1 --release`, `560,587 B` raw /
+     `201,730 B` gzip, `#[forbid(unsafe_code)]` core) executes actor state,
+     derived values, `$fn`, actions, resumable `await`, resource families,
+     incremental streams, keyed VDOM diffing, and the pure-Rust in-WASM
+     document engine (`crates/actor-wasm-runtime/src/doc_engine.rs` — Markdown
+     and plain-text parsing, selection/block/inline/table editor sessions, and
+     export) inside isolated WASM linear memory.
    - Imports only 4 no-op WASI preview1 shims (`environ_get`,
      `environ_sizes_get`, `fd_write`, `proc_exit`) — **zero** `fetch`, DOM,
      `window`, or `eval` imports.
@@ -43,12 +46,18 @@ ultra-thin ES module DOM shell (`dom-shell.mjs`):
    - Clean ES module exporting `mount(rootEl, hostEnv)` and
      `verifyWasmCapability(spec)` with **zero** `app.js`, **zero** `ses.js`, and
      **zero** `eval`/`Function`/`innerHTML`.
-   - Applies binary `WFRM` DOM patches, preserves controlled-input caret/IME
-     state, handles synchronous `preventDefault()`/`stopPropagation()` policy
-     flags, Classic-parity pointer & keyboard Kanban drag-and-drop
+   - Implements **26/26 `HostAdapter` parity** with the Classic web target:
+     binary `WFRM` DOM patching, controlled-input caret/IME preservation,
+     synchronous `preventDefault()`/`stopPropagation()` policy flags,
+     user-activation-gated `clipboard_write` and `print_page` (with
+     `compile-wasm-embed` rejecting `print_page` under shared-document
+     admission), `external_open`, `visibility`, `range` snapping, bundled binary
+     image and `@font-face` asset resolution, document reader/editor DOM
+     bridges, Classic-parity pointer & keyboard Kanban drag-and-drop
      (`data-dragging="true"`, `data-drag-over="true"`, floating
-     `.lab-drag-overlay` clone in `.lab-drag-layer` shadow root), and gates
-     snapshotted `fetch()` strictly behind `Observation::Dispatch`.
+     `.lab-drag-overlay` clone in `.lab-drag-layer` shadow root), incremental
+     NDJSON `Kind::Stream` delivery (`cap_on_chunk` + actor stream EOF), and
+     snapshotted `fetch()` gated strictly behind `Observation::Dispatch`.
 
 ---
 
@@ -69,10 +78,11 @@ wodget [--root DIR] [--target-profile=web-legacy|web-uix-1] [--runtime-dir=DIR] 
 
 | Artifact | Standalone (`compile-wasm`) | Embed (`compile-wasm-embed`) | Purpose |
 |---|---:|---:|---|
-| `app.wir` | Yes | Yes | Deterministic `WIR1` v2 binary IR |
+| `app.wir` | Yes | Yes | Deterministic `WIR1` v3 binary IR |
 | `app.css` | Yes | Yes | Compiled stylesheets (including drag/focus rules & `@font-face`) |
-| `dom-shell.mjs` | Yes | Yes | Thin ES module DOM shell (`mount`, `verifyWasmCapability`) |
-| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `ses_required: false`, `fetch_profile` (`pn3.embed.wasm.confined.v1`), verified broker routes/plans, capability manifest, `op_to_binding`, `flow_contract` digest & status |
+| `assets/*` | Optional (when declared) | Optional (when declared) | Bundled binary image and font assets, recorded with SHA-256 digests in `manifest.json` (`assets`) |
+| `dom-shell.mjs` | Yes | Yes | Thin ES module DOM shell (`mount`, `verifyWasmCapability`, 26/26 host adapters, NDJSON streaming) |
+| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, bundled `assets`, `ses_required: false`, `fetch_profile` (`pn3.embed.wasm.confined.v1`), verified broker routes/plans (including `ndjson: true` stream routes), capability manifest, `op_to_binding`, `flow_contract` digest & status |
 | `flow-contract.evidence.json` | Yes | Yes | Flow-contract canonical identity and `not_requested` / `checked` status |
 | `index.html` | Yes | No | Minimal standalone host page with strict CSP and zero inline scripts |
 | `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm` | Optional (`--runtime-dir`) | Optional (`--runtime-dir`) | Prebuilt WASM runtime binaries copied into bundle & hashed in `manifest.json` |
@@ -164,7 +174,7 @@ is conditional on four explicit, unproved runtime/host premises (analogous to
 | Premise | Statement | Evidence / Limitation |
 |---|---|---|
 | **W-A1** | The browser WebAssembly engine isolates linear memory and enforces verified import tables (`WebAssembly.Module.imports` allowlist; zero ambient `fetch`/DOM/`window` imports) for `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`, and all `confined_wasm` capability modules. | Pre-instantiation digest & import-table checks (`verifyWasmCapability`) + Chromium negative tests; WASM engine is not proved. |
-| **W-A2** | Compiler IR encoding (`WIR1` v2), `actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core), and broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority. | Deterministic compiler/runtime unit tests + `fetch-boundary-checked::effect_plan::check_plan`; IR lowering and actor VM remain unproved. |
+| **W-A2** | Compiler IR encoding (`WIR1` v3), `actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core, including `doc_engine.rs`), and broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority. | Deterministic compiler/runtime unit tests (`tests/wasm_parity.rs`, `LAB-048`) + `fetch-boundary-checked::effect_plan::check_plan`; IR lowering and actor VM remain unproved. |
 | **W-A3** | `dom-shell.mjs` faithfully enforces digest/import checks, encodes wire requests for `fetch_broker_wasm.wasm`, gates snapshotted `fetch()` strictly behind `Observation::Dispatch`, enforces one-shot transport handles and `broker_check_data` on JS returns, and introduces no `eval`/`Function`/`innerHTML`. | Static/unit/Chromium CDP tests including tamper/import/replay/unauthorized negative controls; JS shell refinement remains unproved. |
 | **W-A4** | The host authenticates the complete admitted bundle (`manifest.json` digests and independent approval), enforces strict CSP (`script-src 'self' 'wasm-unsafe-eval'`), supplies conforming transport/capabilities, and relies on browser/Rust/Verus/SMT platform soundness; backends retain server-side authorization. | Artifact digests and host contract tests; a malicious host or unverified platform is excluded. |
 
@@ -210,6 +220,17 @@ uses less live memory than Classic JS+SES even after GC (`5.96 MB` vs.
 
 | Module | Raw Size | Gzip Size | Imports |
 |---|---:|---:|---|
-| `actor_wasm_runtime.wasm` | 357,628 B (349.25 KB) | 132,890 B (129.78 KB) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
+| `actor_wasm_runtime.wasm` | 560,587 B (547.45 KB) | 201,730 B (197.00 KB) | 4 WASI preview1 shims only (0 DOM/fetch/window; includes in-WASM `doc_engine`) |
 | `fetch_broker_wasm.wasm` | 65,078 B (63.55 KB) | 24,749 B (24.17 KB) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
 | `gateway_capability_wasm.wasm` | 72,105 B (70.42 KB) | 28,654 B (27.98 KB) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
+
+### Parity Verification (`LAB-048`, C1 Test Evidence)
+
+`tests/wasm_parity.rs` exercises deterministic 26/26 `HostAdapter` coverage,
+bundled binary image/font asset emission and SHA-256 manifest digests,
+`compile-wasm-embed` shared-document `print_page` rejection, and an ignored
+real headless Chromium CDP suite covering `examples/plan-review`,
+`examples/uix-presentation`, `examples/uix-document-editor` (in-WASM
+`doc_engine` parse/editor/export), `visibility`, activation-gated
+`clipboard_write` and `print_page`, `external_open`, `range` snapping, and
+incremental NDJSON `Kind::Stream` delivery via `gateway_capability_wasm.wasm`.

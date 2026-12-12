@@ -23,11 +23,13 @@
                                           "src/providers/neutral/fetch_effects.rs",
                                           "src/providers/neutral/fetch_profile.rs",
                                           "crates/actor-wasm-runtime/src/lib.rs",
+                                          "crates/actor-wasm-runtime/src/doc_engine.rs",
                                           "crates/gateway-capability-wasm/src/lib.rs",
                                           "crates/gateway-capability-wasm/src/engine.rs",
                                           "crates/gateway-capability-wasm/src/plan.rs",
                                           "crates/gateway-capability-wasm/src/json.rs",
                                           "tests/pn_wasm_admission.rs",
+                                          "tests/wasm_parity.rs",
                                           "tests/wasm_target.rs"
                                       ]
                         },

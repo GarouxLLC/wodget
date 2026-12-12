@@ -106,18 +106,32 @@ must authenticate alongside the complete bundle before mounting.
 
 The WebAssembly backend (`compile-wasm`, `compile-wasm-embed`, `--target=wasm`,
 `src/backends/wasm/`) compiles checked Wodget programs directly into
-deterministic `WIR1` v2 binary IR (`app.wir`), compiled styles (`app.css`), an
-ultra-thin ES module DOM shell (`dom-shell.mjs`), `manifest.json`,
+deterministic `WIR1` v3 binary IR (`app.wir`), compiled styles (`app.css`),
+bundled binary image/font assets (hashed in `manifest.json`), an ultra-thin ES
+module DOM shell (`dom-shell.mjs`), `manifest.json`,
 `flow-contract.evidence.json`, and an optional standalone `index.html` with CSP
 `script-src 'self' 'wasm-unsafe-eval'`, emitting **zero** `app.js` and **zero**
-`ses.js`:
+`ses.js` (`compile-wasm-embed` enforces shared-document admission, including
+denying `print_page`):
 
-- **Two-WASM-module isolation:** Actor execution runs in
-  `actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core, C1 unproved) with
-  only no-op WASI preview1 shims and zero `fetch`/DOM/`window` imports; network
-  mediation runs in a separate `fetch_broker_wasm.wasm` instance compiled from
-  the unmodified Verus-verified `O(1)` `Machine::step` in
-  `crates/fetch-boundary-checked/` (`FM-01..03`).
+- **Two-WASM-module isolation and in-WASM document engine:** Actor execution
+  runs in `actor_wasm_runtime.wasm` (`560,587 B` raw / `201,730 B` gzip,
+  `#[forbid(unsafe_code)]` core, C1 unproved), including the pure-Rust in-WASM
+  document engine (`crates/actor-wasm-runtime/src/doc_engine.rs`) for Markdown
+  and plain-text parsing, editor sessions, and export, with only no-op WASI
+  preview1 shims and zero `fetch`/DOM/`window` imports; network mediation runs
+  in a separate `fetch_broker_wasm.wasm` instance compiled from the unmodified
+  Verus-verified `O(1)` `Machine::step` in `crates/fetch-boundary-checked/`
+  (`FM-01..03`).
+- **26/26 host-adapter, asset, and NDJSON streaming parity:** `dom-shell.mjs`
+  implements all 26 `HostAdapter` surfaces (including activation-gated
+  `clipboard_write` and `print_page`, `external_open`, `visibility`, `range`
+  snapping, document reader/editor DOM bridges, and Kanban drag-and-drop),
+  resolves bundled binary image and `@font-face` assets recorded in
+  `manifest.json`, and delivers incremental NDJSON `Kind::Stream` responses
+  (`ndjson: true` routes) with chunked `cap_on_chunk` transport and actor
+  stream EOF signaling (C1 test evidence in `tests/wasm_parity.rs` under
+  `LAB-048`).
 - **`Trust::ConfinedWasm` and dual injected capabilities:** Provider-neutral
   admission admits `trust: "confined_wasm"` bindings with mandatory
   `source_digest` (SHA-256 of `.wasm` bytes) and optional `allowed_imports`
