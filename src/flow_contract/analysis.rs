@@ -471,6 +471,7 @@ struct Engine<'a> {
     capture: Option<&'a super::evidence::Capture>,
     lowered: &'a Lowered,
     index: kernel::Index,
+    prepared: super::verified_bridge::PreparedGraph,
     limits: Limits,
     work: Work,
 }
@@ -482,13 +483,15 @@ impl Engine<'_> {
         let graph = &self.lowered.graph;
         let slice = kernel::backward(graph, &self.index, roots)
             .ok_or_else(|| incomplete("a sink is not a node of the flow graph"))?;
-        if !kernel::closed(graph, roots, &slice) {
+        if !self.prepared.closed(roots, &slice) {
             return Err(incomplete("a sink slice did not check"));
         }
         let (solution, work) =
             kernel::solve_within(graph, &self.index, seeds, &slice, self.limits.solve_steps)
                 .map_err(|_| incomplete("propagation exceeds its budget"))?;
-        let verified = super::verified_bridge::certify(graph, seeds, &slice, &solution)
+        let verified = self
+            .prepared
+            .certify(seeds, &slice, &solution)
             .ok_or_else(|| incomplete("the propagation result did not check"))?;
         self.work.propagations += 1;
         self.work.slice_nodes += work.slice;
@@ -655,6 +658,7 @@ fn decide_recorded(
         capture,
         index: kernel::Index::new(&lowered.graph)
             .ok_or_else(|| incomplete("the flow graph names a node it does not have"))?,
+        prepared: super::verified_bridge::PreparedGraph::new(&lowered.graph),
         lowered,
         limits,
         work: Work {

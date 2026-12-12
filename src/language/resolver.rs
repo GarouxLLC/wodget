@@ -1330,17 +1330,29 @@ pub(super) fn ast_param_feeds_formatting_step(
     walk(&ctx, &f.body, result_is_fmt, &mut out, &mut shadowed);
     out
 }
-fn merge(
-    target: &mut BTreeMap<String, Dependency>,
-    other: &BTreeMap<String, Dependency>,
-    control: bool,
-) {
-    for (name, dep) in other {
-        let current = target.entry(name.clone()).or_insert_with(|| dep.clone());
-        current.control |= control || dep.control;
-        current.capture |= dep.capture;
-        current.via.extend(dep.via.iter().cloned());
+fn merge(target: &mut DepMap, other: &DepMap, control: bool) {
+    target.merge_from(other, control);
+}
+
+fn local_from_meta(source: &Expr, name: String, ty: ast::Type) -> Expr {
+    Expr {
+        origins: source.origins.clone(),
+        kind: ExprKind::Source(SourceRef::Local { name }),
+        ty,
+        span: source.span,
+        dependencies: source.dependencies.clone(),
+        computed_fields: source.computed_fields.clone(),
+        derived_depth: source.derived_depth,
+        evaluation_depth: source.evaluation_depth,
     }
+}
+
+struct DerivedMeta {
+    ty: ast::Type,
+    use_dependencies: DepMap,
+    use_computed_fields: NameSet,
+    derived_depth: u32,
+    evaluation_depth: u32,
 }
 
 // Inlining a parameter can copy an already expanded tree. Charge that copy before
@@ -1439,6 +1451,7 @@ pub(crate) struct Resolver<'a> {
     pub current_component_id: Option<usize>,
     pub active_slot_fallbacks: Option<&'a BTreeSet<(usize, String)>>,
     derived: Vec<Option<Derived>>,
+    derived_meta: Vec<Option<DerivedMeta>>,
     visiting: Vec<usize>,
     metadata_count: usize,
     expression_depth: usize,
@@ -1509,6 +1522,7 @@ impl<'a> Resolver<'a> {
             current_component_id: None,
             active_slot_fallbacks: None,
             derived: vec![None; actor.derived.len()],
+            derived_meta: (0..actor.derived.len()).map(|_| None).collect(),
             visiting: vec![],
             metadata_count: 0,
             expression_depth: 0,
@@ -1591,12 +1605,12 @@ impl<'a> Resolver<'a> {
         }
         Ok(self
             .derived
-            .iter()
-            .map(|d| d.clone().expect("resolved definition"))
+            .iter_mut()
+            .map(|d| d.take().expect("resolved definition"))
             .collect())
     }
     fn derive(&mut self, index: usize, span: ast::Span) -> Result<(), Diagnostic> {
-        if self.derived[index].is_some() {
+        if self.derived_meta[index].is_some() {
             return Ok(());
         }
         if self.visiting.contains(&index) {
@@ -1622,7 +1636,7 @@ impl<'a> Resolver<'a> {
         self.visiting.push(index);
         let definition = &self.actor.derived[index];
         let mut value = self.expression_expected(&definition.value, &definition.ty)?;
-        if value.derived_depth >= crate::limits::derive_depth() {
+        if value.derived_depth as usize >= crate::limits::derive_depth() {
             return Err(error(
                 "IR_SIZE",
                 "computed dependency chain exceeds 32 fields",
@@ -1640,6 +1654,19 @@ impl<'a> Resolver<'a> {
             ));
         }
         value.ty = definition.ty.clone();
+        let mut use_computed_fields = value.computed_fields.clone();
+        use_computed_fields.insert(definition.name.clone());
+        let mut use_dependencies = value.dependencies.clone();
+        for dep in use_dependencies.values_mut() {
+            dep.via.insert(definition.name.clone());
+        }
+        self.derived_meta[index] = Some(DerivedMeta {
+            ty: definition.ty.clone(),
+            use_dependencies,
+            use_computed_fields,
+            derived_depth: value.derived_depth,
+            evaluation_depth: value.evaluation_depth,
+        });
         self.derived[index] = Some(Derived {
             span: definition.span,
             name: definition.name.clone(),
@@ -1675,16 +1702,16 @@ impl<'a> Resolver<'a> {
             index,
             name: state.field.name.clone(),
         };
-        let dependencies = BTreeMap::from([(
+        let dependencies = DepMap::single(
             format!("state:{}", state.field.name),
             Dependency {
                 capture: true,
                 source: source.clone(),
                 span,
-                via: BTreeSet::new(),
+                via: NameSet::new(),
                 control: false,
             },
-        )]);
+        );
         Expr {
             origins: vec![],
             kind: ExprKind::Source(source),
@@ -1693,7 +1720,7 @@ impl<'a> Resolver<'a> {
             dependencies,
             derived_depth: 0,
             evaluation_depth: 1,
-            computed_fields: BTreeSet::new(),
+            computed_fields: NameSet::new(),
         }
     }
     pub fn expression(&mut self, source: &ast::Expr) -> Result<Expr, Diagnostic> {
@@ -1717,7 +1744,7 @@ impl<'a> Resolver<'a> {
         merge(&mut value.dependencies, &reference.dependencies, false);
         value
             .computed_fields
-            .extend(reference.computed_fields.iter().cloned());
+            .extend_from_set(&reference.computed_fields);
         value.derived_depth = value.derived_depth.max(reference.derived_depth);
         Ok(())
     }
@@ -1819,10 +1846,10 @@ impl<'a> Resolver<'a> {
         if depth > crate::limits::resolution_depth() {
             return Err(error("IR_SIZE", "expression depth exceeds 64", span));
         }
-        let mut dependencies = BTreeMap::new();
-        let mut derived_depth = 0;
-        let mut computed_fields = BTreeSet::new();
-        let mut evaluation_depth = 1;
+        let mut dependencies = DepMap::new();
+        let mut derived_depth: u32 = 0;
+        let mut computed_fields = NameSet::new();
+        let mut evaluation_depth: u32 = 1;
         let (kind, ty) = match &source.kind {
             A::Index(base, key) => {
                 let A::Name(name) = &base.kind else {
@@ -1852,8 +1879,8 @@ impl<'a> Resolver<'a> {
                         )?;
                         let value = value.clone();
                         let ty = crate::types::field(self.program, &value.ty, name)?;
-                        merge(&mut dependencies, &value.dependencies, false);
-                        computed_fields.extend(value.computed_fields.iter().cloned());
+                        dependencies = value.dependencies.clone();
+                        computed_fields = value.computed_fields.clone();
                         derived_depth = value.derived_depth;
                         evaluation_depth = value.evaluation_depth + 1;
                         (ExprKind::Field(Box::new(value), name.clone()), ty)
@@ -1872,13 +1899,13 @@ impl<'a> Resolver<'a> {
                             name: root.clone(),
                             member: name.clone(),
                         };
-                        dependencies.insert(
+                        dependencies = DepMap::single(
                             format!("resource:{root}.{name}"),
                             Dependency {
                                 capture: true,
                                 source: reference.clone(),
                                 span,
-                                via: BTreeSet::new(),
+                                via: NameSet::new(),
                                 control: false,
                             },
                         );
@@ -1893,13 +1920,13 @@ impl<'a> Resolver<'a> {
                             name: root.clone(),
                             member: name.clone(),
                         };
-                        dependencies.insert(
+                        dependencies = DepMap::single(
                             format!("action:{root}.{name}"),
                             Dependency {
                                 capture: true,
                                 source: reference.clone(),
                                 span,
-                                via: BTreeSet::new(),
+                                via: NameSet::new(),
                                 control: false,
                             },
                         );
@@ -1926,8 +1953,8 @@ impl<'a> Resolver<'a> {
                         let value = self.expression_at(base, depth + 1)?;
                         let ty = crate::types::field(self.program, &value.ty, name)
                             .map_err(|e| e.at_span(span))?;
-                        merge(&mut dependencies, &value.dependencies, false);
-                        computed_fields.extend(value.computed_fields.iter().cloned());
+                        dependencies = value.dependencies.clone();
+                        computed_fields = value.computed_fields.clone();
                         derived_depth = value.derived_depth;
                         evaluation_depth = value.evaluation_depth + 1;
                         (ExprKind::Field(Box::new(value), name.clone()), ty)
@@ -1935,8 +1962,8 @@ impl<'a> Resolver<'a> {
                 } else {
                     let value = self.expression_at(base, depth + 1)?;
                     let ty = crate::types::field(self.program, &value.ty, name)?;
-                    merge(&mut dependencies, &value.dependencies, false);
-                    computed_fields.extend(value.computed_fields.iter().cloned());
+                    dependencies = value.dependencies.clone();
+                    computed_fields = value.computed_fields.clone();
                     derived_depth = value.derived_depth;
                     evaluation_depth = value.evaluation_depth + 1;
                     (ExprKind::Field(Box::new(value), name.clone()), ty)
@@ -1984,7 +2011,7 @@ impl<'a> Resolver<'a> {
                         ));
                     }
                     merge(&mut dependencies, &value.dependencies, false);
-                    computed_fields.extend(value.computed_fields.iter().cloned());
+                    computed_fields.extend_from_set(&value.computed_fields);
                     derived_depth = derived_depth.max(value.derived_depth);
                     evaluation_depth = evaluation_depth.max(value.evaluation_depth + 1);
                     out.push((name.clone(), value));
@@ -2086,7 +2113,7 @@ impl<'a> Resolver<'a> {
                         ));
                     }
                     merge(&mut dependencies, &value.dependencies, false);
-                    computed_fields.extend(value.computed_fields.iter().cloned());
+                    computed_fields.extend_from_set(&value.computed_fields);
                     derived_depth = derived_depth.max(value.derived_depth);
                     evaluation_depth = evaluation_depth.max(value.evaluation_depth + 1);
                     out.push(value);
@@ -2141,10 +2168,10 @@ impl<'a> Resolver<'a> {
                             }
                             self.collection_feature |= shared.collection_feature;
                             self.has_default_match |= shared.has_default_match;
-                            let mut call_deps = BTreeMap::new();
-                            let mut call_computed = BTreeSet::new();
-                            let mut call_derived_depth = 0;
-                            let mut call_eval_depth = shared.base_eval_depth;
+                            let mut call_deps = DepMap::new();
+                            let mut call_computed = NameSet::new();
+                            let mut call_derived_depth: u32 = 0;
+                            let mut call_eval_depth = shared.base_eval_depth as u32;
                             let mut arguments = Vec::with_capacity(shared.ir.parameters.len());
                             let mut p_depth_iter = shared.param_eval_depth.iter().copied();
                             for (((mut arg, param), &is_used), &is_control) in out
@@ -2159,15 +2186,16 @@ impl<'a> Resolver<'a> {
                                 let p_depth = p_depth_iter.next().flatten();
                                 arg.ty = param.ty.clone();
                                 merge(&mut call_deps, &arg.dependencies, is_control);
-                                call_computed.extend(arg.computed_fields.iter().cloned());
+                                call_computed.extend_from_set(&arg.computed_fields);
                                 call_derived_depth = call_derived_depth.max(arg.derived_depth);
-                                let contrib = p_depth
-                                    .map_or(arg.evaluation_depth + 1, |d| d + arg.evaluation_depth);
+                                let contrib = p_depth.map_or(arg.evaluation_depth + 1, |d| {
+                                    (d as u32) + arg.evaluation_depth
+                                });
                                 call_eval_depth = call_eval_depth.max(contrib);
                                 arguments.push(arg);
                             }
                             self.metadata_count += 1 + call_deps.len() + call_computed.len();
-                            if call_eval_depth > crate::limits::resolution_depth() {
+                            if call_eval_depth as usize > crate::limits::resolution_depth() {
                                 return Err(error(
                                     "IR_SIZE",
                                     "combined expression/computation depth exceeds 64",
@@ -2275,9 +2303,7 @@ impl<'a> Resolver<'a> {
                             let key = format!("$let:{binding}");
                             if let Some(dep) = result.dependencies.remove(&key) {
                                 merge(&mut result.dependencies, &arg.dependencies, dep.control);
-                                result
-                                    .computed_fields
-                                    .extend(arg.computed_fields.iter().cloned());
+                                result.computed_fields.extend_from_set(&arg.computed_fields);
                                 result.derived_depth = result.derived_depth.max(arg.derived_depth);
                                 result.evaluation_depth =
                                     result.evaluation_depth.max(arg.evaluation_depth + 1);
@@ -2291,7 +2317,8 @@ impl<'a> Resolver<'a> {
                         if !retained.is_empty() {
                             self.metadata_count +=
                                 1 + result.dependencies.len() + result.computed_fields.len();
-                            if result.evaluation_depth > crate::limits::resolution_depth() {
+                            if result.evaluation_depth as usize > crate::limits::resolution_depth()
+                            {
                                 return Err(error(
                                     "IR_SIZE",
                                     "combined expression/computation depth exceeds 64",
@@ -2700,21 +2727,17 @@ impl<'a> Resolver<'a> {
                 } else if let Some(index) = self.actor.derived.iter().position(|d| &d.name == name)
                 {
                     self.derive(index, span)?;
-                    let value = &self.derived[index].as_ref().unwrap().value;
-                    derived_depth = value.derived_depth + 1;
-                    evaluation_depth = value.evaluation_depth + 1;
-                    computed_fields = value.computed_fields.clone();
-                    computed_fields.insert(name.clone());
-                    dependencies = value.dependencies.clone();
-                    for dep in dependencies.values_mut() {
-                        dep.via.insert(name.clone());
-                    }
+                    let meta = self.derived_meta[index].as_ref().unwrap();
+                    derived_depth = meta.derived_depth + 1;
+                    evaluation_depth = meta.evaluation_depth + 1;
+                    computed_fields = meta.use_computed_fields.clone();
+                    dependencies = meta.use_dependencies.clone();
                     (
                         ExprKind::Derived {
                             index,
                             name: name.clone(),
                         },
-                        value.ty.clone(),
+                        meta.ty.clone(),
                     )
                 } else if let Some(asset) =
                     self.program.assets.iter().find(|asset| &asset.name == name)
@@ -2760,13 +2783,13 @@ impl<'a> Resolver<'a> {
                     store: store.clone(),
                     field: field.clone(),
                 };
-                dependencies.insert(
+                dependencies = DepMap::single(
                     format!("{store}.{field}"),
                     Dependency {
                         capture: true,
                         source: reference.clone(),
                         span,
-                        via: BTreeSet::new(),
+                        via: NameSet::new(),
                         control: false,
                     },
                 );
@@ -2793,10 +2816,10 @@ impl<'a> Resolver<'a> {
                         span,
                     ));
                 }
-                merge(&mut dependencies, &value.dependencies, false);
+                dependencies = value.dependencies.clone();
                 derived_depth = value.derived_depth;
                 evaluation_depth = value.evaluation_depth + 1;
-                computed_fields.extend(value.computed_fields.iter().cloned());
+                computed_fields = value.computed_fields.clone();
                 let kind = match &source.kind {
                     A::Length(_) => ExprKind::Length(Box::new(value)),
                     A::Unary(op, _) => ExprKind::Unary(*op, Box::new(value)),
@@ -2857,12 +2880,8 @@ impl<'a> Resolver<'a> {
                 merge(&mut dependencies, &right.dependencies, false);
                 derived_depth = left.derived_depth.max(right.derived_depth);
                 evaluation_depth = 1 + left.evaluation_depth.max(right.evaluation_depth);
-                computed_fields.extend(
-                    left.computed_fields
-                        .iter()
-                        .chain(&right.computed_fields)
-                        .cloned(),
-                );
+                computed_fields = left.computed_fields.clone();
+                computed_fields.extend_from_set(&right.computed_fields);
                 (
                     ExprKind::Binary(*op, Box::new(left), Box::new(right)),
                     result,
@@ -2909,14 +2928,9 @@ impl<'a> Resolver<'a> {
                     .evaluation_depth
                     .max(yes.evaluation_depth)
                     .max(no.evaluation_depth);
-                computed_fields.extend(
-                    condition
-                        .computed_fields
-                        .iter()
-                        .chain(&yes.computed_fields)
-                        .chain(&no.computed_fields)
-                        .cloned(),
-                );
+                computed_fields = condition.computed_fields.clone();
+                computed_fields.extend_from_set(&yes.computed_fields);
+                computed_fields.extend_from_set(&no.computed_fields);
                 let ty = yes.ty.clone();
                 (
                     ExprKind::If(Box::new(condition), Box::new(yes), Box::new(no)),
@@ -2925,7 +2939,7 @@ impl<'a> Resolver<'a> {
             }
         };
         self.metadata_count += 1 + dependencies.len() + computed_fields.len();
-        if evaluation_depth > crate::limits::resolution_depth() {
+        if evaluation_depth as usize > crate::limits::resolution_depth() {
             return Err(error(
                 "IR_SIZE",
                 "combined expression/computation depth exceeds 64",
@@ -3008,7 +3022,8 @@ impl<'a> Resolver<'a> {
             + usize::from(scope.is_some())
             + key_metadata.map_or(0, |k| k.dependencies.len() + k.computed_fields.len());
         if self.metadata_count > crate::limits::metadata_work()
-            || key_metadata.is_some_and(|k| k.evaluation_depth >= crate::limits::resolution_depth())
+            || key_metadata
+                .is_some_and(|k| k.evaluation_depth as usize >= crate::limits::resolution_depth())
         {
             return Err(error(
                 "IR_SIZE",
@@ -3030,7 +3045,7 @@ impl<'a> Resolver<'a> {
             derived_depth: key_metadata.map_or(0, |k| k.derived_depth),
             evaluation_depth: 1 + key_metadata
                 .map_or(0, |k| k.evaluation_depth)
-                .max(usize::from(scope.is_some())),
+                .max(u32::from(scope.is_some())),
         };
         let owner = scope.map(|scope| {
             Box::new(Expr {
@@ -3040,8 +3055,8 @@ impl<'a> Resolver<'a> {
                 }),
                 ty: ast::Type::Text,
                 span,
-                dependencies: BTreeMap::new(),
-                computed_fields: BTreeSet::new(),
+                dependencies: DepMap::new(),
+                computed_fields: NameSet::new(),
                 derived_depth: 0,
                 evaluation_depth: 1,
             })
@@ -3061,10 +3076,10 @@ impl<'a> Resolver<'a> {
     ) -> Result<Expr, Diagnostic> {
         use ast::{ExprKind as A, Type};
         let span = source.span;
-        let mut dependencies = BTreeMap::new();
-        let mut computed_fields = BTreeSet::new();
-        let mut derived_depth;
-        let mut evaluation_depth;
+        let mut dependencies = DepMap::new();
+        let mut computed_fields = NameSet::new();
+        let mut derived_depth: u32;
+        let mut evaluation_depth: u32;
         let (kind, ty) = match &source.kind {
             A::PairTransform {
                 name,
@@ -3106,23 +3121,13 @@ impl<'a> Resolver<'a> {
                 let first_symbol = format!("$lambda{}", self.binding_count);
                 self.binding_count += 1;
                 let second_symbol = format!("$lambda{}", self.binding_count);
-                let local = |source: &Expr, name: String, ty: Type| Expr {
-                    origins: source.origins.clone(),
-                    kind: ExprKind::Source(SourceRef::Local { name }),
-                    ty,
-                    span: source.span,
-                    dependencies: source.dependencies.clone(),
-                    computed_fields: source.computed_fields.clone(),
-                    derived_depth: source.derived_depth,
-                    evaluation_depth: source.evaluation_depth,
-                };
                 self.locals.insert(
                     first.clone(),
-                    local(&items, first_symbol.clone(), *item.clone()),
+                    local_from_meta(&items, first_symbol.clone(), *item.clone()),
                 );
                 self.locals.insert(
                     second.clone(),
-                    local(
+                    local_from_meta(
                         other.as_ref().unwrap_or(&items),
                         second_symbol.clone(),
                         second_type,
@@ -3136,7 +3141,7 @@ impl<'a> Resolver<'a> {
                 evaluation_depth = 1;
                 for part in [&items, &body].into_iter().chain(other.iter()) {
                     merge(&mut dependencies, &part.dependencies, false);
-                    computed_fields.extend(part.computed_fields.iter().cloned());
+                    computed_fields.extend_from_set(&part.computed_fields);
                     derived_depth = derived_depth.max(part.derived_depth);
                     evaluation_depth = evaluation_depth.max(part.evaluation_depth + 1);
                 }
@@ -3195,20 +3200,8 @@ impl<'a> Resolver<'a> {
                 let item_symbol = format!("$lambda{}", self.binding_count);
                 // The binding retains metadata, not the source expression tree.
                 // In particular, don't clone a literal list just to discard it.
-                fn local(source: &Expr, name: String, ty: Type) -> Expr {
-                    Expr {
-                        origins: source.origins.clone(),
-                        kind: ExprKind::Source(SourceRef::Local { name }),
-                        ty,
-                        span: source.span,
-                        dependencies: source.dependencies.clone(),
-                        computed_fields: source.computed_fields.clone(),
-                        derived_depth: source.derived_depth,
-                        evaluation_depth: source.evaluation_depth,
-                    }
-                }
-                let acc = local(&initial, acc_symbol.clone(), initial.ty.clone());
-                let element = local(&items, item_symbol.clone(), *item.clone());
+                let acc = local_from_meta(&initial, acc_symbol.clone(), initial.ty.clone());
+                let element = local_from_meta(&items, item_symbol.clone(), *item.clone());
                 self.locals.insert(accumulator.clone(), acc);
                 self.locals.insert(binding.clone(), element);
                 self.in_fold_body += 1;
@@ -3228,7 +3221,7 @@ impl<'a> Resolver<'a> {
                 evaluation_depth = 1;
                 for part in [&items, &initial, &body] {
                     merge(&mut dependencies, &part.dependencies, false);
-                    computed_fields.extend(part.computed_fields.iter().cloned());
+                    computed_fields.extend_from_set(&part.computed_fields);
                     derived_depth = derived_depth.max(part.derived_depth);
                     evaluation_depth = evaluation_depth.max(part.evaluation_depth + 1);
                 }
@@ -3263,11 +3256,7 @@ impl<'a> Resolver<'a> {
                 }
                 self.binding_count += 1;
                 let symbol = format!("$lambda{}", self.binding_count);
-                let mut local = items.clone();
-                local.ty = *item.clone();
-                local.kind = ExprKind::Source(SourceRef::Local {
-                    name: symbol.clone(),
-                });
+                let local = local_from_meta(&items, symbol.clone(), *item.clone());
                 self.locals.insert(binding.clone(), local);
                 let body = self.expression_at(body, depth + 1);
                 self.locals.remove(binding);
@@ -3297,13 +3286,8 @@ impl<'a> Resolver<'a> {
                 };
                 merge(&mut dependencies, &items.dependencies, false);
                 merge(&mut dependencies, &body.dependencies, name != "map");
-                computed_fields.extend(
-                    items
-                        .computed_fields
-                        .iter()
-                        .chain(&body.computed_fields)
-                        .cloned(),
-                );
+                computed_fields = items.computed_fields.clone();
+                computed_fields.extend_from_set(&body.computed_fields);
                 derived_depth = items.derived_depth.max(body.derived_depth);
                 evaluation_depth = items.evaluation_depth.max(body.evaluation_depth) + 1;
                 (
@@ -3393,8 +3377,8 @@ impl<'a> Resolver<'a> {
                     )?,
                     _ => return Err(error("TYPE", "union payload arity mismatch", span)),
                 };
-                merge(&mut dependencies, &value.dependencies, false);
-                computed_fields.extend(value.computed_fields.iter().cloned());
+                dependencies = value.dependencies.clone();
+                computed_fields = value.computed_fields.clone();
                 derived_depth = value.derived_depth;
                 evaluation_depth = value.evaluation_depth + 1;
                 let tag = self.expression_at(
@@ -3433,14 +3417,13 @@ impl<'a> Resolver<'a> {
                 let mut out = vec![];
                 let mut ty = None;
                 merge(&mut dependencies, &value.dependencies, true);
-                computed_fields.extend(value.computed_fields.iter().cloned());
+                computed_fields = value.computed_fields.clone();
                 derived_depth = value.derived_depth;
                 evaluation_depth = value.evaluation_depth + 1;
                 for (arm, payload) in arms.iter().zip(&plan.payloads) {
-                    let saved = self.locals.clone();
-                    let binding = match (payload, &arm.binding) {
+                    let (binding, inserted_name) = match (payload, &arm.binding) {
                         (Some(t), Some(n)) => {
-                            if saved.contains_key(n) {
+                            if self.locals.contains_key(n) {
                                 return Err(error(
                                     "DUPLICATE",
                                     "match binding shadows lexical value",
@@ -3449,15 +3432,11 @@ impl<'a> Resolver<'a> {
                             }
                             self.binding_count += 1;
                             let symbol = format!("$match{}", self.binding_count);
-                            let mut local = value.clone();
-                            local.ty = t.clone();
-                            local.kind = ExprKind::Source(SourceRef::Local {
-                                name: symbol.clone(),
-                            });
+                            let local = local_from_meta(&value, symbol.clone(), t.clone());
                             self.locals.insert(n.clone(), local);
-                            Some(symbol)
+                            (Some(symbol), Some(n.as_str()))
                         }
-                        (None, None) => None,
+                        (None, None) => (None, None),
                         _ => {
                             return Err(error(
                                 "MATCH",
@@ -3467,7 +3446,9 @@ impl<'a> Resolver<'a> {
                         }
                     };
                     let body = self.expression_context(&arm.body, depth + 1, context);
-                    self.locals = saved;
+                    if let Some(n) = inserted_name {
+                        self.locals.remove(n);
+                    }
                     let body = body?;
                     if let Some(t) = &ty {
                         if t != &body.ty {
@@ -3481,7 +3462,7 @@ impl<'a> Resolver<'a> {
                         ty = Some(body.ty.clone());
                     }
                     merge(&mut dependencies, &body.dependencies, false);
-                    computed_fields.extend(body.computed_fields.iter().cloned());
+                    computed_fields.extend_from_set(&body.computed_fields);
                     derived_depth = derived_depth.max(body.derived_depth);
                     evaluation_depth = evaluation_depth.max(body.evaluation_depth + 1);
                     out.push(crate::ir::MatchArm {
@@ -3502,7 +3483,7 @@ impl<'a> Resolver<'a> {
             _ => unreachable!(),
         };
         self.metadata_count += 1 + dependencies.len() + computed_fields.len();
-        if evaluation_depth > crate::limits::resolution_depth() {
+        if evaluation_depth as usize > crate::limits::resolution_depth() {
             return Err(error(
                 "IR_SIZE",
                 "combined expression/computation depth exceeds 64",
@@ -3761,10 +3742,10 @@ mod budget_tests {
             kind: ExprKind::Literal(ast::Value::Null),
             ty: ast::Type::Text,
             span,
-            dependencies: BTreeMap::new(),
+            dependencies: DepMap::new(),
             derived_depth: 0,
             evaluation_depth: 1,
-            computed_fields: BTreeSet::new(),
+            computed_fields: NameSet::new(),
             origins: vec![
                 super::super::source::Origin {
                     kind: super::super::source::OriginKind::Substitution,

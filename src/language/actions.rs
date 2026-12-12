@@ -1,6 +1,6 @@
 //! Typed action statements and parameter scopes. Effects remain named capabilities.
 use crate::{Diagnostic, ast::*, ir};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 fn error(code: &str, message: impl Into<String>, span: Span) -> Diagnostic {
     Diagnostic::new(code, message, span.line, span.column).at_span(span)
 }
@@ -11,17 +11,17 @@ pub(crate) fn local(name: &str, ty: Type, key: String, span: Span) -> ir::Expr {
         kind: ir::ExprKind::Source(source.clone()),
         ty,
         span,
-        dependencies: BTreeMap::from([(
+        dependencies: ir::DepMap::single(
             key,
             ir::Dependency {
                 capture: true,
                 source,
                 span,
-                via: BTreeSet::new(),
+                via: ir::NameSet::new(),
                 control: false,
             },
-        )]),
-        computed_fields: BTreeSet::new(),
+        ),
+        computed_fields: ir::NameSet::new(),
         derived_depth: 0,
         evaluation_depth: 1,
     }

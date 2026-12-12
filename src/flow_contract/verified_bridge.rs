@@ -7,14 +7,16 @@ use super::kernel::{Fact, Graph, Seed, Seg, Solution, Step};
 use flow_kernel_checked::{
     certificate, model as checked, transfer as checked_transfer, witness as checked_witness,
 };
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// Deliberately generous aggregate checker allowance, separate from solver work.
 /// Exhaustion is rejection/incomplete, never acceptance of a partial certificate.
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Encoding {
-    ids: BTreeMap<String, usize>,
+    ids: HashMap<String, usize>,
+    #[cfg(any(test, feature = "release-evidence"))]
     names: Vec<String>,
 }
 
@@ -23,7 +25,8 @@ impl Encoding {
         if let Some(id) = self.ids.get(name) {
             return *id;
         }
-        let id = self.names.len();
+        let id = self.ids.len();
+        #[cfg(any(test, feature = "release-evidence"))]
         self.names.push(name.to_owned());
         self.ids.insert(name.to_owned(), id);
         id
@@ -57,6 +60,7 @@ impl Encoding {
             control: fact.control,
         }
     }
+    #[cfg(test)]
     fn decoded(&self, fact: checked::Fact) -> Fact {
         Fact {
             seed: fact.seed,
@@ -97,15 +101,78 @@ impl Encoding {
     }
 }
 
+/// Lightweight borrowed encoder for per-edge `transfer` and `compatible` calls.
+/// Avoids `HashMap` and owned `String` clones on the hot solver path while
+/// delegating every transfer/compatibility check to `flow_kernel_checked`.
+#[derive(Default)]
+struct BorrowedEncoding<'a> {
+    names: Vec<&'a str>,
+}
+
+impl<'a> BorrowedEncoding<'a> {
+    fn name(&mut self, name: &'a str) -> usize {
+        if let Some(id) = self.names.iter().position(|&existing| existing == name) {
+            return id;
+        }
+        let id = self.names.len();
+        self.names.push(name);
+        id
+    }
+    fn segment(&mut self, segment: &'a Seg) -> checked::Segment {
+        match segment {
+            Seg::Field(name) => checked::Segment::Field(self.name(name)),
+            Seg::Each => checked::Segment::Each,
+            Seg::Variant(name) => checked::Segment::Variant(self.name(name)),
+        }
+    }
+    fn path(&mut self, path: &'a [Seg]) -> Vec<checked::Segment> {
+        path.iter().map(|s| self.segment(s)).collect()
+    }
+    fn steps(&mut self, steps: &'a [Step]) -> Vec<checked::Step> {
+        steps
+            .iter()
+            .map(|s| match s {
+                Step::Select(s) => checked::Step::Select(self.segment(s)),
+                Step::Wrap(s) => checked::Step::Wrap(self.segment(s)),
+                Step::Flatten => checked::Step::Flatten,
+                Step::Whole => checked::Step::Whole,
+                Step::Control => checked::Step::Control,
+            })
+            .collect()
+    }
+    fn fact(&mut self, fact: &'a Fact) -> checked::Fact {
+        checked::Fact {
+            seed: fact.seed,
+            path: self.path(&fact.path),
+            control: fact.control,
+        }
+    }
+    fn decoded(&self, fact: checked::Fact) -> Fact {
+        Fact {
+            seed: fact.seed,
+            control: fact.control,
+            path: fact
+                .path
+                .into_iter()
+                .map(|s| match s {
+                    checked::Segment::Field(id) => Seg::Field(self.names[id].to_owned()),
+                    checked::Segment::Each => Seg::Each,
+                    checked::Segment::Variant(id) => Seg::Variant(self.names[id].to_owned()),
+                })
+                .collect(),
+        }
+    }
+}
+
 pub(super) fn transfer(fact: &Fact, steps: &[Step]) -> Option<Fact> {
-    let mut encoding = Encoding::default();
+    let mut encoding = BorrowedEncoding::default();
     let fact = encoding.fact(fact);
     let steps = encoding.steps(steps);
     checked_transfer::transfer(fact, &steps).map(|f| encoding.decoded(f))
 }
 
 pub(super) fn compatible(fact: &[Seg], probe: &[Seg]) -> bool {
-    let mut encoding = Encoding::default();
+    let mut encoding = BorrowedEncoding::default();
     let fact = encoding.path(fact);
     let probe = encoding.path(probe);
     checked_transfer::compatible(&fact, &probe)
@@ -116,9 +183,172 @@ pub(super) fn closed(graph: &Graph, roots: &[usize], slice: &[bool]) -> bool {
     certificate::check_slice(&graph, &roots.to_vec(), &slice.to_vec())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum KeySeg {
+    Field(usize),
+    Each,
+    Variant(usize),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct FactKey {
+    seed: usize,
+    control: bool,
+    path: Vec<KeySeg>,
+}
+
+fn key_path(path: &[checked::Segment]) -> Vec<KeySeg> {
+    path.iter()
+        .map(|s| match *s {
+            checked::Segment::Field(id) => KeySeg::Field(id),
+            checked::Segment::Each => KeySeg::Each,
+            checked::Segment::Variant(id) => KeySeg::Variant(id),
+        })
+        .collect()
+}
+
+fn fact_key(fact: &checked::Fact) -> FactKey {
+    FactKey {
+        seed: fact.seed,
+        control: fact.control,
+        path: key_path(&fact.path),
+    }
+}
+
+pub(super) struct PreparedGraph {
+    base_encoding: Encoding,
+    graph: Arc<checked::Graph>,
+}
+
+impl PreparedGraph {
+    pub(super) fn new(graph: &Graph) -> Self {
+        let mut base_encoding = Encoding::default();
+        let encoded = Arc::new(base_encoding.graph(graph));
+        Self {
+            base_encoding,
+            graph: encoded,
+        }
+    }
+
+    pub(super) fn closed(&self, roots: &[usize], slice: &[bool]) -> bool {
+        certificate::check_slice(&self.graph, &roots.to_vec(), &slice.to_vec())
+    }
+
+    pub(super) fn certify(
+        &self,
+        seeds: &[Seed],
+        slice: &[bool],
+        solution: &Solution,
+    ) -> Option<VerifiedRun> {
+        if solution.facts.len() != self.graph.nodes || slice.len() != self.graph.nodes {
+            return None;
+        }
+        let mut encoding = self.base_encoding.clone();
+        let encoded_seeds = encoding.seeds(seeds);
+        let facts: Vec<Vec<checked::Fact>> = solution
+            .facts
+            .iter()
+            .map(|held| held.keys().map(|f| encoding.fact(f)).collect())
+            .collect();
+        let mut need_positions = slice.to_vec();
+        for seed in seeds {
+            if let Some(flag) = need_positions.get_mut(seed.node) {
+                *flag = true;
+            }
+        }
+        let positions: Vec<Option<HashMap<FactKey, usize>>> = facts
+            .iter()
+            .zip(&need_positions)
+            .map(|(held, &needed)| {
+                needed.then(|| {
+                    let mut map = HashMap::with_capacity(held.len());
+                    for (i, f) in held.iter().enumerate() {
+                        map.insert(fact_key(f), i);
+                    }
+                    map
+                })
+            })
+            .collect();
+        let seed_slots = encoded_seeds
+            .iter()
+            .enumerate()
+            .map(|(id, seed)| {
+                positions
+                    .get(seed.node)
+                    .and_then(Option::as_ref)
+                    .and_then(|held| {
+                        held.get(&FactKey {
+                            seed: id,
+                            control: false,
+                            path: key_path(&seed.path),
+                        })
+                    })
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            })
+            .collect();
+        let mut edge_slots = Vec::with_capacity(self.graph.edges.len());
+        for edge in &self.graph.edges {
+            let (Some(from), Some(to_opt), Some(&inside)) = (
+                facts.get(edge.from),
+                positions.get(edge.to),
+                slice.get(edge.to),
+            ) else {
+                return None;
+            };
+            if !inside {
+                edge_slots.push(Vec::new());
+                continue;
+            }
+            let to = to_opt.as_ref()?;
+            edge_slots.push(
+                from.iter()
+                    .map(|f| {
+                        checked_transfer::transfer(
+                            checked::Fact {
+                                seed: f.seed,
+                                path: f.path.clone(),
+                                control: f.control,
+                            },
+                            &edge.steps,
+                        )
+                        .map(|next| to.get(&fact_key(&next)).copied().unwrap_or(usize::MAX))
+                    })
+                    .collect(),
+            );
+        }
+        let cert = certificate::Certificate {
+            facts,
+            seed_slots,
+            edge_slots,
+        };
+        let roots = slice
+            .iter()
+            .enumerate()
+            .filter_map(|(i, inside)| inside.then_some(i))
+            .collect();
+        let slice_vec = slice.to_vec();
+        let accepted = certificate::check(
+            &self.graph,
+            &roots,
+            &encoded_seeds,
+            &slice_vec,
+            &cert,
+            crate::limits::flow_check_work(),
+        ) == certificate::Check::Accepted;
+        accepted.then_some(VerifiedRun {
+            encoding,
+            graph: Arc::clone(&self.graph),
+            seeds: encoded_seeds,
+            slice: slice_vec,
+            certificate: cert,
+        })
+    }
+}
+
 pub(super) struct VerifiedRun {
     encoding: Encoding,
-    graph: checked::Graph,
+    graph: Arc<checked::Graph>,
     seeds: Vec<checked::Seed>,
     slice: Vec<bool>,
     certificate: certificate::Certificate,
@@ -238,86 +468,7 @@ pub(super) fn certify(
     slice: &[bool],
     solution: &Solution,
 ) -> Option<VerifiedRun> {
-    if solution.facts.len() != graph.nodes || slice.len() != graph.nodes {
-        return None;
-    }
-    let mut encoding = Encoding::default();
-    let encoded_graph = encoding.graph(graph);
-    let encoded_seeds = encoding.seeds(seeds);
-    let facts = solution
-        .facts
-        .iter()
-        .map(|held| held.keys().map(|f| encoding.fact(f)).collect())
-        .collect();
-    let positions: Vec<BTreeMap<_, _>> = solution
-        .facts
-        .iter()
-        .map(|held| held.keys().enumerate().map(|(i, f)| (f, i)).collect())
-        .collect();
-    let seed_slots = seeds
-        .iter()
-        .enumerate()
-        .map(|(id, seed)| {
-            positions
-                .get(seed.node)
-                .and_then(|held| {
-                    held.get(&Fact {
-                        path: seed.path.clone(),
-                        seed: id,
-                        control: false,
-                    })
-                })
-                .copied()
-                .unwrap_or(usize::MAX)
-        })
-        .collect();
-    let mut edge_slots = Vec::with_capacity(graph.edges.len());
-    for edge in &graph.edges {
-        let (Some(from), Some(to), Some(inside)) = (
-            solution.facts.get(edge.from),
-            positions.get(edge.to),
-            slice.get(edge.to),
-        ) else {
-            return None;
-        };
-        if !inside {
-            edge_slots.push(Vec::new());
-            continue;
-        }
-        edge_slots.push(
-            from.keys()
-                .map(|f| {
-                    transfer(f, &edge.steps)
-                        .map(|next| to.get(&next).copied().unwrap_or(usize::MAX))
-                })
-                .collect(),
-        );
-    }
-    let cert = certificate::Certificate {
-        facts,
-        seed_slots,
-        edge_slots,
-    };
-    let roots = slice
-        .iter()
-        .enumerate()
-        .filter_map(|(i, inside)| inside.then_some(i))
-        .collect();
-    let accepted = certificate::check(
-        &encoded_graph,
-        &roots,
-        &encoded_seeds,
-        &slice.to_vec(),
-        &cert,
-        crate::limits::flow_check_work(),
-    ) == certificate::Check::Accepted;
-    accepted.then_some(VerifiedRun {
-        encoding,
-        graph: encoded_graph,
-        seeds: encoded_seeds,
-        slice: slice.to_vec(),
-        certificate: cert,
-    })
+    PreparedGraph::new(graph).certify(seeds, slice, solution)
 }
 
 pub(super) fn certifies(

@@ -300,7 +300,7 @@ fn lower_phase(e: &Expr, slot: &mut impl FnMut(&Expr) -> usize, activation: bool
 mod tests {
     use super::*;
     use crate::ast::{BinaryOp, Span, Type};
-    use std::collections::{BTreeMap, BTreeSet};
+    use crate::ir::{DepMap, NameSet};
 
     #[test]
     fn activation_defers_pure_work_but_captures_committed_inputs_with_a_budget() {
@@ -331,7 +331,7 @@ mod tests {
             kind,
             ty: Type::Text,
             dependencies: inputs.iter().flat_map(|e| e.dependencies.clone()).collect(),
-            computed_fields: BTreeSet::new(),
+            computed_fields: NameSet::new(),
             span: Span::default(),
             derived_depth: 0,
             evaluation_depth: 1,
@@ -464,7 +464,7 @@ mod tests {
         // No fake event dependency is required for a bound lexical local.
         let local = Expr {
             origins: vec![],
-            dependencies: BTreeMap::new(),
+            dependencies: DepMap::new(),
             ..node(
                 ExprKind::Source(SourceRef::Local {
                     name: "$match1".into(),
