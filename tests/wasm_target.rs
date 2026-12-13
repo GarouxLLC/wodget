@@ -2386,6 +2386,7 @@ impl Drop for LoopbackServer {
 }
 
 fn handle_http_conn(mut stream: TcpStream, state: &TestServerState) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut buf = Vec::new();
@@ -3901,6 +3902,7 @@ document.documentElement.dataset.ready = 'true';
                 Ok((mut stream, _)) => {
                     let st = state_bg.clone();
                     thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                         let mut buf = Vec::new();
