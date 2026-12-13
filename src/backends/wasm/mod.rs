@@ -23,9 +23,10 @@ pub use dom_shell::DomShellFeatures;
 pub use ir_encode::{WIR_MAGIC, WIR_VERSION, encode_checked, encode_program, encode_wir};
 pub use manifest::{
     ActorGrantEntry, ArtifactDigest, CapabilityBindingEntry, CapabilityManifest, DerivedBroker,
-    FlowContractManifest, HostOpConfig, MANIFEST_SCHEMA_VERSION, RouteRule, RuntimeRefs,
-    WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan,
-    WireRequestPlan, WireResponseRule, derive_broker, derive_broker_with_neutral,
+    FlowContractManifest, HostOpConfig, MANIFEST_SCHEMA_VERSION, NeutralResponseCompletion,
+    NeutralResponseRule, NeutralStreamLimits, QueryParamSpec, RouteRule, RuntimeRefs, WasmManifest,
+    WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan, WireRequestPlan,
+    WireResponseRule, derive_broker, derive_broker_with_neutral,
 };
 
 use crate::{
@@ -118,7 +119,7 @@ pub fn emit_neutral(
     checked: &neutral_admission::ProviderChecked<'_>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
-    emit_bundle_with_approval(&checked.checked, None, None, options)
+    bundle::emit_bundle_with_provider_checked(Some(checked), &checked.checked, None, None, options)
 }
 
 /// Parses, runs real provider-neutral admission against `inputs` and independent
@@ -134,7 +135,13 @@ pub fn compile_wasm_neutral(
 ) -> Result<WasmBundle, Diagnostic> {
     let program = parser::parse(source)?;
     let checked = neutral_admission::check(&program, policy, profile, inputs, approval)?;
-    emit_bundle_with_approval(&checked.checked, Some(policy), Some(approval), options)
+    bundle::emit_bundle_with_provider_checked(
+        Some(&checked),
+        &checked.checked,
+        Some(policy),
+        Some(approval),
+        options,
+    )
 }
 
 /// Runs real provider-neutral admission against `inputs` and independent operator
@@ -149,8 +156,13 @@ pub fn compile_wasm_neutral_linked(
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
     let checked = neutral_admission::check(&linked.program, policy, profile, inputs, approval)?;
-    let mut bundle =
-        emit_bundle_with_approval(&checked.checked, Some(policy), Some(approval), options)?;
+    let mut bundle = bundle::emit_bundle_with_provider_checked(
+        Some(&checked),
+        &checked.checked,
+        Some(policy),
+        Some(approval),
+        options,
+    )?;
     let modules_json = serde_json::to_string_pretty(&linked.manifest)
         .map_err(|e| Diagnostic::new("WASM_MODULES", e.to_string(), 0, 0))?;
     bundle.manifest.artifacts.insert(

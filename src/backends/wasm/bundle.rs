@@ -11,7 +11,7 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ArtifactDigest, RuntimeRefs, WasmManifest, build_manifest,
+                ArtifactDigest, RuntimeRefs, WasmManifest, build_manifest_checked,
                 derive_broker_with_neutral,
             },
         },
@@ -19,7 +19,7 @@ use crate::{
     },
     boundary::admission as boundary,
     check::{Checked, Policy},
-    providers::neutral::plans::CheckedPlan,
+    providers::neutral::{admission::ProviderChecked, plans::CheckedPlan},
 };
 use fetch_boundary_checked::{dispatch::Plan as BrokerPlan, effect_plan::Policy as BrokerPolicy};
 use std::{
@@ -46,6 +46,9 @@ pub struct WasmEmitOptions {
     /// Optional approved provider-neutral transport plans keyed by `plan_digest`
     /// for lowering exact `Transport::Neutral` routes into `fetch-boundary-checked`.
     pub neutral_plans: BTreeMap<String, CheckedPlan>,
+    /// Optional explicit source-pin inventory JSON override for `fetch_profile`
+    /// classification (defaults to the built-in `verification/actor-fetch/runtime-sources.json`).
+    pub source_pins: Option<String>,
 }
 
 impl Default for WasmEmitOptions {
@@ -57,6 +60,7 @@ impl Default for WasmEmitOptions {
             actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             neutral_plans: BTreeMap::new(),
+            source_pins: None,
         }
     }
 }
@@ -327,12 +331,23 @@ pub fn emit_bundle_with_approval(
     approval: Option<&boundary::Policy>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
+    emit_bundle_with_provider_checked(None, checked, policy, approval, options)
+}
+
+pub(crate) fn emit_bundle_with_provider_checked(
+    provider_checked: Option<&ProviderChecked<'_>>,
+    checked: &Checked<'_>,
+    policy: Option<&Policy>,
+    approval: Option<&boundary::Policy>,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, Diagnostic> {
     checked
         .limits
-        .run(|| emit_bundle_scoped(checked, policy, approval, options))
+        .run(|| emit_bundle_scoped(provider_checked, checked, policy, approval, options))
 }
 
 fn emit_bundle_scoped(
+    provider_checked: Option<&ProviderChecked<'_>>,
     checked: &Checked<'_>,
     policy: Option<&Policy>,
     approval: Option<&boundary::Policy>,
@@ -443,7 +458,8 @@ fn emit_bundle_scoped(
         dom_shell: "./dom-shell.mjs".to_owned(),
     };
 
-    let manifest = build_manifest(
+    let manifest = build_manifest_checked(
+        provider_checked,
         checked,
         &derived,
         dom_shell_features,
@@ -451,6 +467,7 @@ fn emit_bundle_scoped(
         runtime,
         &options.base,
         options.embed,
+        options.source_pins.as_deref(),
     );
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0))?;

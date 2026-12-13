@@ -114,7 +114,7 @@ impl DomShellFeatures {
         {
             match cap.trust.as_str() {
                 "confined_wasm" => features.has_wasm_caps = true,
-                "confined_adapter" | "trusted_host" => features.has_js_caps = true,
+                "trusted_host" => features.has_js_caps = true,
                 "direct_broker" => {
                     // Direct brokered routes support both runtime-injected WASM
                     // and JS capabilities as well as default direct fetch.
@@ -179,6 +179,9 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     if features.has_clipboard_print || features.has_documents {
         out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
         out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
+    }
+    if features.has_wasm_caps || features.has_js_caps {
+        out.push_str(caps::TOP_LEVEL_SHA256);
     }
     if features.has_wasm_caps {
         out.push_str(caps::TOP_LEVEL_WASM_CAPS);
@@ -329,7 +332,11 @@ pub fn emit_for(features: DomShellFeatures) -> String {
             );
         }
         out.push_str(
-            "      } else if (approvedTrust === 'confined_adapter' || approvedTrust === 'trusted_host') {\n",
+            r#"      } else if (approvedTrust === 'confined_adapter') {
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', `confined_adapter is unsupported on WASM target (no JS confinement compartment) for ${bindingName || ef.op}`);
+      } else if (approvedTrust === 'trusted_host') {
+"#,
         );
         if features.has_js_caps {
             out.push_str(

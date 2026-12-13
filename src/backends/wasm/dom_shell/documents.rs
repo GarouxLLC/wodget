@@ -3,15 +3,6 @@
 //! adapters (`has_documents`).
 
 pub(super) const MOUNT_DOC_HELPERS: &str = r#"
-  function nodeActorIdx(el) {
-    let cur = el;
-    while (cur && cur !== rootEl) {
-      if (typeof cur._actorIdx === 'number') return cur._actorIdx;
-      cur = cur.parentNode;
-    }
-    return 0;
-  }
-
   function callDocEngine(req) {
     if (typeof actorEx.actor_doc_call !== 'function') {
       throw new Error('actor_doc_call export unavailable');
@@ -21,10 +12,13 @@ pub(super) const MOUNT_DOC_HELPERS: &str = r#"
     return JSON.parse(dec.decode(res.out));
   }
 
-  function buildLinkPolicy() {
+  function buildLinkPolicy(actorIdx) {
     const external_hosts = [];
     const routesList = [];
-    for (const [opName, hOp] of Object.entries(config.host_ops || {})) {
+    const allowedOps = actorAllowedHostOps(actorIdx);
+    for (const opName of allowedOps) {
+      const hOp = config.host_ops && config.host_ops[opName];
+      if (!hOp) continue;
       if (hOp.adapter === 'external_open' && hOp.configuration && Array.isArray(hOp.configuration.hosts)) {
         for (const h of hOp.configuration.hosts) {
           if (!external_hosts.includes(h)) external_hosts.push(h);
@@ -38,11 +32,13 @@ pub(super) const MOUNT_DOC_HELPERS: &str = r#"
     return { external_hosts, routes: routesList };
   }
 
-  function resolveDocumentLink(target) {
+  function resolveDocumentLink(target, actorIdx) {
     if (!target || typeof target !== 'object') return null;
+    const allowedOps = actorAllowedHostOps(actorIdx);
     if (target.tag === 'External' && target.value && typeof target.value.href === 'string') {
-      for (const hOp of Object.values(config.host_ops || {})) {
-        if (hOp.adapter === 'external_open') {
+      for (const opName of allowedOps) {
+        const hOp = config.host_ops && config.host_ops[opName];
+        if (hOp && hOp.adapter === 'external_open') {
           const href = validateExternalUrl(hOp.configuration, target.value.href);
           if (href) {
             return {
@@ -62,8 +58,9 @@ pub(super) const MOUNT_DOC_HELPERS: &str = r#"
       const params = {};
       for (const p of (target.value.parameters || [])) params[p.name] = p.value;
       const routeObj = { tag: target.value.name, value: Object.keys(params).length ? params : null };
-      for (const hOp of Object.values(config.host_ops || {})) {
-        if ((hOp.adapter === 'history_push' || hOp.adapter === 'history_replace') && hOp.configuration && hOp.configuration.routes && hOp.configuration.routes[target.value.name]) {
+      for (const opName of allowedOps) {
+        const hOp = config.host_ops && config.host_ops[opName];
+        if (hOp && (hOp.adapter === 'history_push' || hOp.adapter === 'history_replace') && hOp.configuration && hOp.configuration.routes && hOp.configuration.routes[target.value.name]) {
           const href = formatRouteUrl(hOp.configuration, routeObj);
           return {
             href,
@@ -380,14 +377,15 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
         update(v) {
           if (!live || !v || !v.document) return;
           current = v;
+          const actorIdx = nodeActorIdx(el);
           const nextPrep = callDocEngine({
             op: 'reader_prepare',
-            actor_idx: nodeActorIdx(el),
+            actor_idx: actorIdx,
             document: v.document,
             revision: isV2 ? v.revision : undefined,
             decorations: isV2 ? (v.decorations || []) : [],
             scroll: isV2 ? (v.scroll || null) : null,
-            link_policy: buildLinkPolicy(),
+            link_policy: buildLinkPolicy(actorIdx),
           });
           if (!nextPrep || !nextPrep.ok || !nextPrep.wire) return;
           prep = nextPrep;
@@ -430,7 +428,7 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
                 let wrapped = owner;
                 for (const mark of [...(p.marks || [])].reverse()) {
                   if (mark.tag === 'link') {
-                    const resolved = resolveDocumentLink(mark.value);
+                    const resolved = resolveDocumentLink(mark.value, actorIdx);
                     const anchor = part(v.interactive && resolved ? 'a' : 'span', 'selection');
                     anchor.appendChild(wrapped);
                     if (v.interactive && resolved) {
@@ -933,13 +931,14 @@ pub(super) const HOST_VIEW_DOCUMENTS: &str = r#"
         update(v) {
           if (!live || !v) return;
           current = v;
+          const actorIdx = nodeActorIdx(el);
           const res = callDocEngine({
             op: 'editor_sync',
-            actor_idx: nodeActorIdx(el),
+            actor_idx: actorIdx,
             editor_id: editorId,
             node_id: nodeId,
             input: v,
-            link_policy: buildLinkPolicy(),
+            link_policy: buildLinkPolicy(actorIdx),
           });
           if (!res || !res.ok) return;
           editable = Boolean(res.editable);
@@ -978,7 +977,7 @@ pub(super) const HOST_OP_DOCUMENTS: &str = r#"
           source: arg && arg.source,
           format: (arg && arg.format) || 'markdown',
           references: Boolean(cfg && cfg.references),
-          link_policy: buildLinkPolicy(),
+          link_policy: buildLinkPolicy(ef.actor),
         });
         deliverJson(ef.id, resp.reply);
       } catch (err) {
@@ -994,7 +993,7 @@ pub(super) const HOST_OP_DOCUMENTS: &str = r#"
           document: arg && arg.document,
           format: (arg && arg.format) || 'markdown',
           references: Boolean(cfg && cfg.references),
-          link_policy: buildLinkPolicy(),
+          link_policy: buildLinkPolicy(ef.actor),
         });
         deliverJson(ef.id, resp.reply);
       } catch (err) {
@@ -1008,7 +1007,7 @@ pub(super) const HOST_OP_DOCUMENTS: &str = r#"
           op: 'editor_command',
           actor_idx: ef.actor,
           arg,
-          link_policy: buildLinkPolicy(),
+          link_policy: buildLinkPolicy(ef.actor),
         });
         if (resp.node_id !== undefined && hostViews.has(resp.node_id)) {
           const hv = hostViews.get(resp.node_id);

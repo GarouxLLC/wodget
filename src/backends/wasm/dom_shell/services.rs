@@ -71,7 +71,9 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
         if (!op) return;
         e.preventDefault();
         stats.syncPreventCount += 1;
-        const hOp = config.host_ops && config.host_ops[op];
+        const actorOps = actorAllowedHostOps(nodeActorIdx(el));
+        const opAllowed = !Array.isArray(config.actor_host_ops) || actorOps.includes(op);
+        const hOp = opAllowed && config.host_ops ? config.host_ops[op] : null;
         if (!hOp || hOp.adapter !== 'external_open') {
           el.removeAttribute('href');
           stats.blockedAttacks += 1;
@@ -100,7 +102,9 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
       }
       return;
     }
-    const hOp = config.host_ops && config.host_ops[op];
+    const actorOps = actorAllowedHostOps(nodeActorIdx(el));
+    const opAllowed = !Array.isArray(config.actor_host_ops) || actorOps.includes(op);
+    const hOp = opAllowed && config.host_ops ? config.host_ops[op] : null;
     const rawHref = el._rawExternalHref !== undefined ? el._rawExternalHref : el.getAttribute('href');
     if (el._rawExternalHref === undefined && rawHref !== null) {
       el._rawExternalHref = rawHref;
@@ -146,17 +150,39 @@ pub(super) const HOST_OP_CLIPBOARD_PRINT: &str = r#"
 
 pub(super) const HOST_OP_PREFERENCES_SESSION: &str = r#"
     if (adapter === 'preference_read' || adapter === 'preference_write') {
-      const k = JSON.stringify(['wodget-pref', cfg.namespace, cfg.session, cfg.version, cfg.key]);
+      const actorName = (Array.isArray(config.actor_names) && typeof ef.actor === 'number' && typeof config.actor_names[ef.actor] === 'string')
+        ? config.actor_names[ef.actor]
+        : String(ef.actor ?? 0);
+      const scopePart = cfg.scope === 'application' ? ['application'] : ['actor', actorName];
+      const k = config.target === 'wasm-embed'
+        ? JSON.stringify(['interface-pn-preference', config.approval_digest ?? null, cfg.namespace, cfg.session, cfg.version, scopePart, cfg.key])
+        : JSON.stringify(['interface-preference', cfg.namespace, cfg.session, cfg.version, scopePart, cfg.key]);
+      const maxBytes = (typeof cfg.max_bytes === 'number' && Number.isFinite(cfg.max_bytes) && cfg.max_bytes > 0)
+        ? cfg.max_bytes
+        : null;
       try {
         if (adapter === 'preference_write') {
-          sessionStorage.setItem(k, JSON.stringify({ value: arg }));
-          deliverJson(ef.id, { value: arg });
+          const encoded = JSON.stringify({ value: arg });
+          if (maxBytes !== null && enc.encode(encoded).length > maxBytes) {
+            deliverError(ef.id, 'budget', 'VALUE_REJECTED');
+            return;
+          }
+          sessionStorage.setItem(k, encoded);
+          deliverJson(ef.id, encoded);
         } else {
           const raw = sessionStorage.getItem(k);
-          deliverJson(ef.id, raw ? JSON.parse(raw) : { value: null });
+          if (raw === null) {
+            deliverJson(ef.id, { value: null });
+            return;
+          }
+          if (maxBytes !== null && enc.encode(raw).length > maxBytes) {
+            deliverError(ef.id, 'budget', 'VALUE_REJECTED');
+            return;
+          }
+          deliverJson(ef.id, raw);
         }
       } catch {
-        deliverJson(ef.id, { value: null });
+        deliverError(ef.id, 'unavailable', 'PREFERENCE_UNAVAILABLE');
       }
       return;
     }

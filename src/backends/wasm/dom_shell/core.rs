@@ -525,6 +525,28 @@ export async function mount(rootEl, hostEnv = {}) {
     return false;
   }
 
+  function deliverTaggedJson(id, variant, rawJson) {
+    if (stats.disposed) return false;
+    const tagStr = String(variant ?? '');
+    const text = typeof rawJson === 'string' ? rawJson : JSON.stringify(rawJson);
+    const dw = new BW(tagStr.length + text.length + 24);
+    dw.u32(id);
+    dw.str(tagStr);
+    dw.str(text);
+    const res = callWasm(actorEx, 'actor', 'actor_deliver_tagged_response', dw.out());
+    if (res.rc === 0) {
+      applyFrame(res.out);
+      return true;
+    }
+    recordError('actor_deliver_tagged_response', `actor_deliver_tagged_response rc=${res.rc} for effect ${id}`);
+    if (res.out && res.out.length >= 8) {
+      try { applyFrame(res.out); } catch (e) { recordError('apply_frame', String(e && e.message || e)); }
+    } else {
+      deliverError(id, 'protocol', `actor_deliver_tagged_response failed (rc=${res.rc})`);
+    }
+    return false;
+  }
+
   function deliverError(id, code, msg) {
     if (stats.disposed) return false;
     recordError(code, msg);
@@ -555,6 +577,25 @@ export async function mount(rootEl, hostEnv = {}) {
 "#;
 
 pub(super) const MOUNT_DOM_HELPERS: &str = r#"
+  function nodeActorIdx(el) {
+    let cur = el;
+    while (cur && cur !== rootEl) {
+      if (typeof cur._actorIdx === 'number') return cur._actorIdx;
+      cur = cur.parentNode;
+    }
+    return 0;
+  }
+
+  function actorAllowedHostOps(actorIdx) {
+    if (Array.isArray(config.actor_host_ops)) {
+      if (Number.isInteger(actorIdx) && actorIdx >= 0 && actorIdx < config.actor_host_ops.length && Array.isArray(config.actor_host_ops[actorIdx])) {
+        return config.actor_host_ops[actorIdx];
+      }
+      return [];
+    }
+    return [];
+  }
+
   function resolveAssetUrl(symbol) {
     if (typeof symbol !== 'string' || !symbol) return null;
     const entry = config.assets && Object.prototype.hasOwnProperty.call(config.assets, symbol)

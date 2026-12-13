@@ -36,17 +36,22 @@ use wodget::{
     flow_contract::Contract,
     providers::neutral::{
         abi::{Delivery, Trust},
-        admission::{Inputs as NeutralInputs, Package as NeutralPackage},
+        admission::{
+            self as neutral_admission, Inputs as NeutralInputs, Package as NeutralPackage,
+        },
         binding::{self as neutral_binding, Manifest as NeutralManifest},
         contract::{
             self as neutral_contract, Contract as NeutralContract, Limits as NeutralLimits,
         },
-        fetch_profile::Status as FetchProfileStatus,
+        fetch_profile::{
+            Execution as FetchProfileExecution, Reason as FetchProfileReason,
+            Status as FetchProfileStatus, build_wasm_report,
+        },
         plans as neutral_plans,
     },
     wasm::{
-        WIR_MAGIC, WIR_VERSION, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_embed,
-        compile_wasm_neutral,
+        NeutralStreamLimits, QueryParamSpec, WIR_MAGIC, WIR_VERSION, WasmEmitOptions, WasmManifest,
+        compile_wasm, compile_wasm_embed, compile_wasm_neutral, dom_shell,
     },
     web::profile::Profile,
 };
@@ -1871,11 +1876,36 @@ app "Neutral Confined WASM" {
     )
     .expect("compile admitted Transport::Neutral ConfinedWasm app");
 
-    // 1. Fetch profile must be ApplicableConditional (`pn3.embed.wasm.confined.v1`, zero SES).
+    // 1. Fetch profile must match the checked `build_wasm_report` builder (either
+    //    ApplicableConditional when pins are current, or Incomplete with only
+    //    SourceInventory when source pins are stale; never Ineligible).
+    let expected_report = {
+        let prog = wodget::parser::parse(source).expect("parse source");
+        let pc = neutral_admission::check(&prog, &policy, Profile::Legacy, &inputs, &approval)
+            .expect("neutral admission");
+        let empty_artifacts = wodget::artifacts::Artifacts {
+            limits: wodget::limits::CompilerLimits::default(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        build_wasm_report(
+            &pc,
+            FetchProfileExecution::WasmStandalone,
+            &empty_artifacts,
+            None,
+        )
+        .expect("build_wasm_report")
+    };
+    assert_eq!(bundle.manifest.fetch_profile.status, expected_report.status);
     assert_eq!(
-        bundle.manifest.fetch_profile.status,
-        FetchProfileStatus::ApplicableConditional
+        bundle.manifest.fetch_profile.reasons,
+        expected_report.reasons
     );
+    assert!(matches!(
+        bundle.manifest.fetch_profile.status,
+        FetchProfileStatus::ApplicableConditional | FetchProfileStatus::Incomplete
+    ));
     assert!(bundle.manifest.approval_digest.is_some());
 
     // 2. Transport::Neutral routes MUST exist in broker manifest (never "no broker route").
@@ -2061,10 +2091,8 @@ app "Neutral Confined WASM" {
         serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(cli_manifest.routes.len(), 2);
     assert_eq!(cli_manifest.origins.get(origin), Some(&2));
-    assert_eq!(
-        cli_manifest.fetch_profile.status,
-        FetchProfileStatus::ApplicableConditional
-    );
+    assert_eq!(cli_manifest.fetch_profile.status, expected_report.status);
+    assert_eq!(cli_manifest.fetch_profile.reasons, expected_report.reasons);
     assert!(!out_dir.join("app.js").exists());
     assert!(!out_dir.join("ses.js").exists());
 
@@ -3033,10 +3061,8 @@ app "Pass2 Strict Trust Dispatch" {
     assert!(wasm_shell.contains("const approvedTrust = approvedCap ? approvedCap.trust : null;"));
     assert!(wasm_shell.contains("if (approvedTrust === 'confined_wasm')"));
     assert!(wasm_shell.contains("approved trust confined_wasm requires wasm capability"));
-    assert!(
-        wasm_shell
-            .contains("approvedTrust === 'confined_adapter' || approvedTrust === 'trusted_host'")
-    );
+    assert!(wasm_shell.contains("} else if (approvedTrust === 'confined_adapter') {"));
+    assert!(wasm_shell.contains("} else if (approvedTrust === 'trusted_host') {"));
     assert!(wasm_shell.contains("requires js capability"));
     // Verify approvedTrust check appears BEFORE any runDirectBrokerFetch call in runEffect!
     let trust_idx = wasm_shell
@@ -3050,9 +3076,10 @@ app "Pass2 Strict Trust Dispatch" {
         "runDirectBrokerFetch must be strictly gated behind direct_broker trust"
     );
 
-    // Also verify confined_adapter enables JS caps and strictly requires kind === 'js'.
+    // Verify trusted_host enables JS caps and strictly requires kind === 'js',
+    // while confined_adapter is rejected at compile time (Pass 3 Finding #4).
     let (js_inputs, _js_pkg, js_approval, js_policy, _, _) =
-        build_neutral_test_fixture(&[("run_op", "query", None, None)], Trust::ConfinedAdapter);
+        build_neutral_test_fixture(&[("run_op", "query", None, None)], Trust::TrustedHost);
     let js_bundle = compile_wasm_neutral(
         source,
         &js_policy,
@@ -3061,10 +3088,24 @@ app "Pass2 Strict Trust Dispatch" {
         &js_approval,
         &WasmEmitOptions::default(),
     )
-    .expect("compile confined_adapter bundle");
+    .expect("compile trusted_host bundle");
     assert!(js_bundle.manifest.dom_shell_features.has_js_caps);
     let js_shell = strip_js_comments(&js_bundle.dom_shell_mjs);
     assert!(js_shell.contains("if (capSpec && capSpec.kind === 'js')"));
+
+    let (ca_inputs, _ca_pkg, ca_approval, ca_policy, _, _) =
+        build_neutral_test_fixture(&[("run_op", "query", None, None)], Trust::ConfinedAdapter);
+    let ca_err = compile_wasm_neutral(
+        source,
+        &ca_policy,
+        Profile::Legacy,
+        &ca_inputs,
+        &ca_approval,
+        &WasmEmitOptions::default(),
+    )
+    .err()
+    .expect("confined_adapter must be rejected on WASM target");
+    assert_eq!(ca_err.code, "WASM_UNSUPPORTED_TRUST");
 }
 
 #[test]
@@ -3464,6 +3505,944 @@ app "Pass2 External Link Install Validation" {
         .expect("syncExternalLink");
     let sync_body = &shell_code[sync_start..(sync_start + 2400).min(shell_code.len())];
     assert!(sync_body.contains("if (validHref) {\n      el.setAttribute('href', validHref);\n    } else {\n      el.removeAttribute('href');"));
+}
+
+#[test]
+fn pass3_finding_1_required_neutral_query_and_optional_wire_query_presence_encoding() {
+    // 1. Neutral plan query keys are `required: true` with exact `max_bytes`.
+    let neutral_source = r#"
+app "Pass3 Finding1 Neutral Query" {
+  layout main;
+  capability search query(text) -> text;
+  actor main {
+    uses search;
+    resource r: text = search("ok");
+    view { <p>{value_or(r.data, "")}</p> }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43301";
+    let neutral_plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "search-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"search"}],
+            "query": { "q": 32 },
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 64,
+            "response_bytes": 128,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}]
+            }
+        }
+    });
+    let (inputs, _pkg_json, approval, policy, plans, _) = build_neutral_test_fixture(
+        &[("search", "query", Some(origin), Some(neutral_plan))],
+        Trust::ConfinedWasm,
+    );
+    let neutral_bundle = compile_wasm_neutral(
+        neutral_source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            neutral_plans: plans,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile neutral required query app");
+
+    let n_route = &neutral_bundle.manifest.routes[0];
+    assert_eq!(
+        n_route.query_params,
+        vec![QueryParamSpec {
+            name: "q".to_owned(),
+            required: true,
+            max_bytes: 32,
+        }]
+    );
+    let n_q_fields: Vec<_> = neutral_bundle.broker_plans[0]
+        .fields
+        .iter()
+        .filter(|f| f.channel == 1)
+        .collect();
+    assert_eq!(n_q_fields.len(), 2);
+    assert_eq!(n_q_fields[0].fixed.as_deref(), Some(b"q".as_slice()));
+    assert_eq!(n_q_fields[1].max_bytes, 32);
+
+    let n_shell = strip_js_comments(&neutral_bundle.dom_shell_mjs);
+    let cap_req_start = n_shell
+        .find("function buildCanonicalCapRequest(")
+        .expect("buildCanonicalCapRequest");
+    let cap_req_body = &n_shell[cap_req_start..(cap_req_start + 3500).min(n_shell.len())];
+    assert!(cap_req_body.contains("if (qSpec.required)"));
+    assert!(cap_req_body.contains("missing required query parameter"));
+    assert!(cap_req_body.contains(
+        "canonicalQuery.push({ name: qk, present: true, strVal: sv, fieldValue: enc.encode(sv) })"
+    ));
+    assert!(cap_req_body.contains("if (q.present) qsParams.append(q.name, q.strVal);"));
+
+    // 2. Wire optional query params are `required: false`, broker `FieldRule.max_bytes = 1 + max_bytes`,
+    //    and absent (`b"-"`) vs present-empty (`b"="`) vs present (`b"=val"`) are distinct in broker!
+    let wire_src = r#"
+app "Pass3 Finding1 Wire Optional Query" {
+  layout main;
+  record Q { filter: option<text>; }
+  record R { name: text; }
+  capability list_items query(Q) -> R;
+  actor main {
+    uses list_items;
+    resource r: R = list_items(Q { filter: null });
+    view { <p>{value_or(r.data, R { name: "" }).name}</p> }
+  }
+}
+"#;
+    let wire_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": { "Q": { "filter": { "option": "text" } }, "R": { "name": "text" } },
+  "providers": {
+    "list_items": {
+      "transport": "wire",
+      "path": "/api/items",
+      "configuration": {
+        "schema_version": 1,
+        "operation_id": "items.list",
+        "method": "GET",
+        "parameters": [{ "field": "filter", "location": "query", "name": "filter" }],
+        "request_bytes": 64,
+        "response_bytes": 256
+      }
+    }
+  },
+  "operations": {
+    "list_items": { "kind": "query", "input": { "record": "Q" }, "output": { "record": "R" }, "binding": "list_items" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["list_items"] } }
+}"#,
+    )
+    .unwrap();
+    let wire_bundle = compile_wasm(
+        wire_src,
+        &wire_pol,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile wire optional query app");
+
+    let w_route = &wire_bundle.manifest.routes[0];
+    assert_eq!(
+        w_route.query_params,
+        vec![QueryParamSpec {
+            name: "filter".to_owned(),
+            required: false,
+            max_bytes: 64,
+        }]
+    );
+    let w_q_fields: Vec<_> = wire_bundle.broker_plans[0]
+        .fields
+        .iter()
+        .filter(|f| f.channel == 1)
+        .collect();
+    assert_eq!(w_q_fields.len(), 2);
+    assert_eq!(w_q_fields[0].fixed.as_deref(), Some(b"filter".as_slice()));
+    assert_eq!(
+        w_q_fields[1].max_bytes, 65,
+        "optional Wire query value FieldRule must reserve +1 byte for presence prefix"
+    );
+
+    // Run real Verus-verified broker `execute` confirming absent (`-`), present-empty (`=`),
+    // and present (`=ok`) are accepted while control bytes (`0x00`, `0x01`) are Denied.
+    let ag = &wire_bundle.manifest.actor_grants[0];
+    let grant = wire_bundle.broker_policy.declared[ag.declared_slot];
+    let actor = Owner::Actor {
+        actor: grant.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let make_wire_req = |val: &[u8]| Request {
+        origin: w_route.plan.origin,
+        method: 0,
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 0,
+                channel: 0,
+                value: b"api".to_vec(),
+            },
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"items".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 1,
+                value: b"filter".to_vec(),
+            },
+            Field {
+                name: 3,
+                channel: 1,
+                value: val.to_vec(),
+            },
+        ],
+        has_body: false,
+        body: vec![],
+    };
+    let mut frames = vec![Frame {
+        caller: actor,
+        command: Command::Enter,
+    }];
+    let test_vals: [&[u8]; 5] = [b"-", b"=", b"=ok", &[0x00], &[0x01, b'x']];
+    for (inv, val) in test_vals.iter().enumerate() {
+        frames.push(Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        });
+        frames.push(Frame {
+            caller: Owner::Adapter {
+                grant,
+                instance: 1,
+                generation: 0,
+                invocation: inv,
+            },
+            command: Command::Issue {
+                handle: inv + 1,
+                invocation: inv,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                request: make_wire_req(val),
+            },
+        });
+        frames.push(Frame {
+            caller: Owner::Host,
+            command: Command::Cancel { invocation: inv },
+        });
+    }
+    let report = execute(
+        &wire_bundle.broker_policy,
+        &wire_bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        200_000,
+    );
+    assert!(report.complete);
+    // Observations at indices 2, 5, 8 (absent `-`, present-empty `=`, present `=ok`) -> Dispatch.
+    assert!(matches!(
+        report.observations[2],
+        Observation::Dispatch { .. }
+    ));
+    assert!(matches!(
+        report.observations[5],
+        Observation::Dispatch { .. }
+    ));
+    assert!(matches!(
+        report.observations[8],
+        Observation::Dispatch { .. }
+    ));
+    // Observations at indices 11, 14 (raw control bytes `0x00`, `0x01`) -> Denied.
+    assert_eq!(report.observations[11], Observation::Denied);
+    assert_eq!(report.observations[14], Observation::Denied);
+
+    let w_shell = strip_js_comments(&wire_bundle.dom_shell_mjs);
+    assert!(w_shell.contains("const QUERY_OPT_ABSENT_PREFIX = 0x2d;"));
+    assert!(w_shell.contains("const QUERY_OPT_PRESENT_PREFIX = 0x3d;"));
+    assert!(w_shell.contains("function encodeOptionalQueryValue("));
+    assert!(w_shell.contains("const encodedOpt = encodeOptionalQueryValue(rawVal);"));
+}
+
+#[test]
+fn pass3_finding_2_neutral_response_evaluator_deadline_and_stream_limits() {
+    let source = r#"
+app "Pass3 Finding2 Neutral Evaluator" {
+  layout main;
+  capability save_item mutation(text) -> text;
+  capability feed_events stream(text) -> text;
+  actor main {
+    uses save_item, feed_events;
+    state out: text = "";
+    action run() {
+      let r = await save_item("x");
+      set out = r;
+    }
+    view {
+      <button on:click={run()}>Run</button>
+      <p>{out}</p>
+    }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43302";
+    let conflict_body_hash = sha256_hex(br#"{"err":"conflict"}"#);
+    let mut_plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "save-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"items"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": {"kind":"fixed","value":"application/json"} },
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 512,
+            "response_bytes": 512,
+            "deadline_ms": 2500,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": { "x-receipt": "applied" },
+                        "verdict": "applied",
+                        "completion": { "tag": "ok", "variant": "Saved" }
+                    },
+                    {
+                        "status": 409,
+                        "body_sha256": conflict_body_hash,
+                        "headers": { "x-refusal": "exact" },
+                        "verdict": "not_applied",
+                        "completion": { "tag": "failed", "code": "conflict" }
+                    },
+                    {
+                        "status": 503,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "indeterminate",
+                        "completion": { "tag": "failed", "code": "unavailable" }
+                    }
+                ]
+            }
+        }
+    });
+    let stream_plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "feed-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"events"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 128,
+            "response_bytes": 256,
+            "deadline_ms": 4000,
+            "stream": {
+                "abi": "pn_stream1",
+                "chunk_bytes": 64,
+                "chunks": 10,
+                "staging_bytes": 128
+            },
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": { "content-type": "application/x-ndjson" },
+                        "verdict": "applied",
+                        "completion": { "tag": "end" }
+                    }
+                ]
+            }
+        }
+    });
+    let (inputs, _pkg_json, approval, policy, plans, _) = build_neutral_test_fixture(
+        &[
+            ("save_item", "mutation", Some(origin), Some(mut_plan)),
+            ("feed_events", "stream", Some(origin), Some(stream_plan)),
+        ],
+        Trust::ConfinedWasm,
+    );
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            neutral_plans: plans,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile neutral evaluator + stream app");
+
+    // 1. Mutation route lowers deadline_ms and all 3 evaluator rules verbatim.
+    let mut_slot = bundle.manifest.op_to_slot["save_item"];
+    let mut_route = &bundle.manifest.routes[mut_slot];
+    assert_eq!(mut_route.deadline_ms, Some(2500));
+    assert_eq!(mut_route.stream_limits, None);
+    assert_eq!(mut_route.neutral_responses.len(), 3);
+    assert_eq!(mut_route.neutral_responses[0].status, 200);
+    assert_eq!(
+        mut_route.neutral_responses[0]
+            .headers
+            .get("x-receipt")
+            .map(String::as_str),
+        Some("applied")
+    );
+    assert_eq!(mut_route.neutral_responses[0].verdict, "applied");
+    assert_eq!(mut_route.neutral_responses[0].completion.tag, "ok");
+    assert_eq!(
+        mut_route.neutral_responses[0].completion.variant.as_deref(),
+        Some("Saved")
+    );
+    assert_eq!(mut_route.neutral_responses[1].status, 409);
+    assert_eq!(
+        mut_route.neutral_responses[1].body_sha256.as_deref(),
+        Some(conflict_body_hash.as_str())
+    );
+    assert_eq!(mut_route.neutral_responses[1].verdict, "not_applied");
+    assert_eq!(mut_route.neutral_responses[1].completion.tag, "failed");
+    assert_eq!(
+        mut_route.neutral_responses[1].completion.code.as_deref(),
+        Some("conflict")
+    );
+    assert_eq!(mut_route.neutral_responses[2].status, 503);
+    assert_eq!(mut_route.neutral_responses[2].verdict, "indeterminate");
+
+    // 2. Stream route lowers deadline_ms, stream_limits, and end evaluator rule.
+    let stream_slot = bundle.manifest.op_to_slot["feed_events"];
+    let stream_route = &bundle.manifest.routes[stream_slot];
+    assert_eq!(stream_route.deadline_ms, Some(4000));
+    assert_eq!(
+        stream_route.stream_limits,
+        Some(NeutralStreamLimits {
+            max_chunk_bytes: 64,
+            max_items: 10,
+            max_bytes: 256,
+            staging_bytes: 128,
+        })
+    );
+    assert_eq!(stream_route.neutral_responses.len(), 1);
+    assert_eq!(stream_route.neutral_responses[0].completion.tag, "end");
+
+    // 3. dom-shell.mjs enforces deadline_ms, stream chunk/item limits, unique evaluator match,
+    //    body_sha256, headers, and Unknown settlement for unmatched mutations (never httpRefusalCode).
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(shell_code.contains("function withRouteDeadline(route, parentCtrl)"));
+    assert!(shell_code.contains("DEADLINE_EXCEEDED"));
+    assert!(shell_code.contains("deadline.clear();"));
+    assert!(shell_code.contains("async function evaluateNeutralResponse(route, resp, rawBytes)"));
+    assert!(shell_code.contains("if (matches.length !== 1)"));
+    assert!(shell_code.contains("matched 0 approved evaluator rules"));
+    assert!(shell_code.contains("ambiguous evaluator rules"));
+    assert!(shell_code.contains("await sha256Hex(rawBytes)"));
+    assert!(shell_code.contains("neutralHeadersMatch(r.headers, resp.headers)"));
+    assert!(shell_code.contains("matchesNeutralCompletion(matchedNeutralRule, 'ok', outText)"));
+    assert!(shell_code.contains("STREAM_CHUNK_EXCEEDED"));
+    assert!(shell_code.contains("STREAM_ITEMS_EXCEEDED"));
+    assert!(shell_code.contains(
+        "deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason)"
+    ));
+}
+
+#[test]
+fn pass3_finding_3_actor_scoped_document_links_prevent_cross_actor_escalation() {
+    let source = r#"
+app "Pass3 Finding3 Actor Scoped Links" {
+  layout main;
+  record Empty {}
+  record RouteState { route: option<NavRoute>; }
+  union NavRoute { Home; }
+  capability open_docs mutation(text) -> Empty;
+  capability go_page mutation(NavRoute) -> RouteState;
+  actor reader_a {
+    view { <p>Reader without navigation or external grants</p> }
+  }
+  actor navigator_b {
+    uses open_docs, go_page;
+    action go() {
+      let r1 = await open_docs("https://docs.example.test/guide");
+      let r2 = await go_page(NavRoute::Home());
+    }
+    view { <button on:click={go()}>Open</button> }
+  }
+}
+"#;
+    let policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": { "Empty": {}, "RouteState": { "route": { "option": { "record": "NavRoute" } } } },
+  "unions": { "NavRoute": { "Home": null } },
+  "providers": {
+    "open_docs": {
+      "transport": "host",
+      "adapter": "external_open",
+      "configuration": { "hosts": ["docs.example.test"] }
+    },
+    "go_page": {
+      "transport": "host",
+      "adapter": "history_push",
+      "configuration": { "routes": { "Home": { "path": "/home" } } }
+    }
+  },
+  "operations": {
+    "open_docs": { "kind": "mutation", "input": "text", "output": { "record": "Empty" }, "binding": "open_docs" },
+    "go_page": { "kind": "mutation", "input": { "record": "NavRoute" }, "output": { "record": "RouteState" }, "binding": "go_page" }
+  },
+  "actors": {
+    "reader_a": { "reads": [], "uses": [] },
+    "navigator_b": { "reads": [], "uses": ["open_docs", "go_page"] }
+  }
+}"#,
+    )
+    .expect("parse two-actor link policy");
+    let bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile two-actor link app");
+
+    let idx_a = bundle
+        .manifest
+        .actor_names
+        .iter()
+        .position(|n| n == "reader_a")
+        .expect("reader_a in actor_names");
+    let idx_b = bundle
+        .manifest
+        .actor_names
+        .iter()
+        .position(|n| n == "navigator_b")
+        .expect("navigator_b in actor_names");
+    assert_eq!(bundle.manifest.actor_host_ops.len(), 2);
+    assert!(
+        bundle.manifest.actor_host_ops[idx_a].is_empty(),
+        "reader_a must NOT inherit navigator_b's external_open or history_push host ops"
+    );
+    assert_eq!(
+        bundle.manifest.actor_host_ops[idx_b],
+        vec!["go_page".to_owned(), "open_docs".to_owned()]
+    );
+
+    // Inspect full dom-shell.mjs document link policy & resolution wiring.
+    let full_shell = strip_js_comments(&dom_shell::emit_all());
+    assert!(full_shell.contains("function actorAllowedHostOps(actorIdx)"));
+    assert!(full_shell.contains("function buildLinkPolicy(actorIdx)"));
+    assert!(full_shell.contains("const allowedOps = actorAllowedHostOps(actorIdx);"));
+    assert!(full_shell.contains("function resolveDocumentLink(target, actorIdx)"));
+    assert!(full_shell.contains("link_policy: buildLinkPolicy(actorIdx)"));
+    assert!(full_shell.contains("resolveDocumentLink(mark.value, actorIdx)"));
+    assert!(full_shell.contains("link_policy: buildLinkPolicy(ef.actor)"));
+    assert!(
+        !full_shell.contains("buildLinkPolicy()"),
+        "all buildLinkPolicy callers must pass explicit actorIdx"
+    );
+    assert!(
+        !full_shell.contains("resolveDocumentLink(mark.value)"),
+        "all resolveDocumentLink callers must pass explicit actorIdx"
+    );
+}
+
+#[test]
+fn pass3_finding_4_reject_confined_adapter_at_compile_time_and_runtime() {
+    let source = r#"
+app "Pass3 Finding4 No ConfinedAdapter" {
+  layout main;
+  capability run_op query(text) -> text;
+  actor main {
+    uses run_op;
+    resource r: text = run_op("x");
+    view { <p>{value_or(r.data, "")}</p> }
+  }
+}
+"#;
+    let (ca_inputs, _ca_pkg, ca_approval, ca_policy, _, _) =
+        build_neutral_test_fixture(&[("run_op", "query", None, None)], Trust::ConfinedAdapter);
+    let err = compile_wasm_neutral(
+        source,
+        &ca_policy,
+        Profile::Legacy,
+        &ca_inputs,
+        &ca_approval,
+        &WasmEmitOptions::default(),
+    )
+    .err()
+    .expect("Trust::ConfinedAdapter must be rejected at compile time on WASM target");
+    assert_eq!(err.code, "WASM_UNSUPPORTED_TRUST");
+    assert!(err.message.contains("confined_adapter"));
+
+    // Even if a tampered manifest arrives at runtime with approvedTrust === 'confined_adapter',
+    // dom-shell.mjs fails closed (blockedAttacks += 1, deliverError 'denied') without calling runJsCapability.
+    let shell_code = strip_js_comments(&dom_shell::emit_all());
+    let ca_branch = shell_code
+        .find("} else if (approvedTrust === 'confined_adapter') {")
+        .expect("explicit fail-closed confined_adapter branch");
+    let th_branch = shell_code[ca_branch..]
+        .find("} else if (approvedTrust === 'trusted_host') {")
+        .expect("separate trusted_host branch");
+    let ca_block = &shell_code[ca_branch..ca_branch + th_branch];
+    assert!(ca_block.contains("stats.blockedAttacks += 1;"));
+    assert!(ca_block.contains("deliverError(ef.id, 'denied'"));
+    assert!(
+        !ca_block.contains("runJsCapability"),
+        "confined_adapter must NEVER invoke runJsCapability or create(ctx)"
+    );
+}
+
+#[test]
+fn pass3_finding_5_wire_v2_delivers_raw_json_via_deliver_tagged_json_without_js_reparse() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let p4_source = fs::read_to_string(repo_root.join("examples/p4-company.wodget")).unwrap();
+    let p4_policy = WodgetPolicy::from_json(
+        &fs::read_to_string(repo_root.join("examples/p4-company-policy.json")).unwrap(),
+    )
+    .unwrap();
+    let bundle = compile_wasm(
+        &p4_source,
+        &p4_policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile Wire v2 app");
+
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    // 1. deliverTaggedJson helper encodes u32 effect_id + str variant + str rawJson to actor_deliver_tagged_response.
+    let fn_start = shell_code
+        .find("function deliverTaggedJson(id, variant, rawJson)")
+        .expect("deliverTaggedJson helper");
+    let fn_body = &shell_code[fn_start..(fn_start + 700).min(shell_code.len())];
+    assert!(fn_body.contains("dw.u32(id);"));
+    assert!(fn_body.contains("dw.str(tagStr);"));
+    assert!(fn_body.contains("dw.str(text);"));
+    assert!(fn_body.contains("'actor_deliver_tagged_response'"));
+
+    // 2. Wire v2 branch in runDirectBrokerFetch passes rawText verbatim without JS JSON.parse/JSON.stringify.
+    let v2_start = shell_code
+        .find("route.wire_plan.schema_version === 2")
+        .expect("Wire v2 response branch");
+    let v2_end = shell_code[v2_start..]
+        .find("if (!resp.ok)")
+        .expect("end of Wire v2 response branch");
+    let v2_block = &shell_code[v2_start..v2_start + v2_end];
+    assert!(v2_block.contains("payloadJson = rawText;"));
+    assert!(v2_block.contains("deliverTaggedJson(ef.id, receipt.variant, payloadJson);"));
+    assert!(
+        !v2_block.contains("JSON.parse("),
+        "Wire v2 branch must NOT call JSON.parse in JS"
+    );
+    assert!(
+        !v2_block.contains("JSON.stringify("),
+        "Wire v2 branch must NOT call JSON.stringify in JS"
+    );
+}
+
+#[test]
+fn pass3_finding_6_actor_scoped_preferences_storage_key_and_max_bytes() {
+    let source = r#"
+app "Pass3 Finding6 Actor Preferences" {
+  layout main;
+  record Empty {}
+  record PrefOut { value: option<text>; }
+  capability read_pref query(Empty) -> PrefOut;
+  capability write_pref mutation(text) -> PrefOut;
+  actor alpha {
+    uses read_pref, write_pref;
+    resource p: PrefOut = read_pref(Empty {});
+    action save() {
+      let _ = await write_pref("ok");
+    }
+    view { <button on:click={save()}>{value_or(value_or(p.data, PrefOut { value: null }).value, "")}</button> }
+  }
+  actor beta {
+    uses read_pref, write_pref;
+    resource p: PrefOut = read_pref(Empty {});
+    action save() {
+      let _ = await write_pref("beta");
+    }
+    view { <button on:click={save()}>{value_or(value_or(p.data, PrefOut { value: null }).value, "")}</button> }
+  }
+}
+"#;
+    let policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": { "Empty": {}, "PrefOut": { "value": { "option": "text" } } },
+  "providers": {
+    "read_pref": {
+      "transport": "host",
+      "adapter": "preference_read",
+      "configuration": {
+        "namespace": "prefs-test",
+        "key": "theme",
+        "session": "s1",
+        "version": 1,
+        "max_bytes": 32,
+        "scope": "actor"
+      }
+    },
+    "write_pref": {
+      "transport": "host",
+      "adapter": "preference_write",
+      "configuration": {
+        "namespace": "prefs-test",
+        "key": "theme",
+        "session": "s1",
+        "version": 1,
+        "max_bytes": 32,
+        "scope": "actor"
+      }
+    }
+  },
+  "operations": {
+    "read_pref": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "PrefOut" }, "binding": "read_pref" },
+    "write_pref": { "kind": "mutation", "input": "text", "output": { "record": "PrefOut" }, "binding": "write_pref" }
+  },
+  "actors": {
+    "alpha": { "reads": [], "uses": ["read_pref", "write_pref"] },
+    "beta": { "reads": [], "uses": ["read_pref", "write_pref"] }
+  }
+}"#,
+    )
+    .expect("parse preference policy");
+    let bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile two-actor preference app");
+
+    assert_eq!(
+        bundle.manifest.actor_names,
+        vec!["alpha".to_owned(), "beta".to_owned()]
+    );
+    assert_eq!(
+        bundle.manifest.host_ops["write_pref"]
+            .configuration
+            .as_ref()
+            .and_then(|c| c.get("max_bytes"))
+            .and_then(Value::as_u64),
+        Some(32)
+    );
+
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    let pref_start = shell_code
+        .find("if (adapter === 'preference_read' || adapter === 'preference_write')")
+        .expect("preference adapter");
+    let pref_end = shell_code[pref_start..]
+        .find("if (adapter === 'session_info')")
+        .expect("end of preference adapter");
+    let pref_body = &shell_code[pref_start..pref_start + pref_end];
+    assert!(pref_body.contains("config.actor_names[ef.actor]"));
+    assert!(
+        pref_body.contains("cfg.scope === 'application' ? ['application'] : ['actor', actorName]")
+    );
+    assert!(pref_body.contains("'interface-preference'"));
+    assert!(pref_body.contains("'interface-pn-preference'"));
+    // Enforces max_bytes on BOTH write (before setItem) and read!
+    let write_budget_idx = pref_body
+        .find("enc.encode(encoded).length > maxBytes")
+        .expect("write max_bytes check");
+    let set_item_idx = pref_body
+        .find("sessionStorage.setItem(k, encoded)")
+        .expect("sessionStorage.setItem");
+    assert!(
+        write_budget_idx < set_item_idx,
+        "preference_write must enforce max_bytes BEFORE sessionStorage.setItem"
+    );
+    assert!(
+        pref_body.contains("enc.encode(raw).length > maxBytes"),
+        "preference_read must enforce max_bytes on stored value"
+    );
+    assert!(pref_body.contains("deliverError(ef.id, 'budget', 'VALUE_REJECTED')"));
+}
+
+#[test]
+fn pass3_finding_7_verify_wasm_capability_snapshots_bytes_before_hashing() {
+    let shell_code = strip_js_comments(&dom_shell::emit_all());
+    let fn_start = shell_code
+        .find("export async function verifyWasmCapability(spec)")
+        .expect("verifyWasmCapability");
+    let fn_end = shell_code[fn_start..]
+        .find("function encodePlanBytes(")
+        .expect("end of verifyWasmCapability");
+    let fn_body = &shell_code[fn_start..fn_start + fn_end];
+
+    let slice_idx = fn_body
+        .find("const snapshot = rawBytes.slice();")
+        .expect("private bytes.slice() snapshot before hashing");
+    let hash_idx = fn_body
+        .find("await sha256Hex(snapshot)")
+        .expect("sha256Hex called on private snapshot");
+    let compile_idx = fn_body
+        .find("await WebAssembly.compile(snapshot)")
+        .expect("WebAssembly.compile called on private snapshot");
+    assert!(slice_idx < hash_idx && hash_idx < compile_idx);
+    assert!(!fn_body.contains("sha256Hex(bytes)"));
+    assert!(!fn_body.contains("sha256Hex(rawBytes)"));
+    assert!(!fn_body.contains("WebAssembly.compile(bytes)"));
+    assert!(!fn_body.contains("WebAssembly.compile(rawBytes)"));
+}
+
+#[test]
+fn pass3_finding_9_build_manifest_fetch_profile_checks_source_pin_inventory() {
+    let source = r#"
+app "Pass3 Finding9 Source Pin Inventory" {
+  layout main;
+  capability run_op query(text) -> text;
+  actor main {
+    uses run_op;
+    resource r: text = run_op("x");
+    view { <p>{value_or(r.data, "")}</p> }
+  }
+}
+"#;
+    let (inputs, _pkg, approval, policy, _, _) =
+        build_neutral_test_fixture(&[("run_op", "query", None, None)], Trust::ConfinedWasm);
+
+    // 1. Stale/empty source pins MUST produce Status::Incomplete + Reason::SourceInventory,
+    //    NEVER Status::ApplicableConditional.
+    let stale_pins = r#"{"schema_version":1,"normalization":"utf8-crlf-to-lf","sources":{}}"#;
+    let stale_bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            source_pins: Some(stale_pins.to_owned()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile with stale pins");
+    assert_eq!(
+        stale_bundle.manifest.fetch_profile.status,
+        FetchProfileStatus::Incomplete
+    );
+    assert!(
+        stale_bundle
+            .manifest
+            .fetch_profile
+            .reasons
+            .contains(&FetchProfileReason::SourceInventory)
+    );
+    assert_eq!(stale_bundle.manifest.fetch_profile.reasons.len(), 1);
+
+    // 2. Malformed source pins also fail closed to Status::Incomplete + Reason::SourceInventory.
+    let bad_bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            source_pins: Some("not valid json".to_owned()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile with malformed pins");
+    assert_eq!(
+        bad_bundle.manifest.fetch_profile.status,
+        FetchProfileStatus::Incomplete
+    );
+    assert!(
+        bad_bundle
+            .manifest
+            .fetch_profile
+            .reasons
+            .contains(&FetchProfileReason::SourceInventory)
+    );
+
+    // 3. Default source_pins (None) matches `fetch_profile::build_wasm_report` verbatim.
+    let default_bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile with default pins");
+    let prog = wodget::parser::parse(source).expect("parse");
+    let pc = neutral_admission::check(&prog, &policy, Profile::Legacy, &inputs, &approval)
+        .expect("neutral check");
+    let empty_artifacts = wodget::artifacts::Artifacts {
+        limits: wodget::limits::CompilerLimits::default(),
+        files: BTreeMap::new(),
+        binary_files: BTreeMap::new(),
+        warnings: Vec::new(),
+    };
+    let report = build_wasm_report(
+        &pc,
+        FetchProfileExecution::WasmStandalone,
+        &empty_artifacts,
+        None,
+    )
+    .expect("build_wasm_report");
+    assert_eq!(default_bundle.manifest.fetch_profile.status, report.status);
+    assert_eq!(
+        default_bundle.manifest.fetch_profile.reasons,
+        report.reasons
+    );
+
+    // 4. Non-neutral pure-state WASM app also checks source pins (never skips to ApplicableConditional).
+    let pure_src = r#"
+app "Pure State Pin Check" {
+  layout main;
+  actor main {
+    state n: number = 0;
+    view { <p>{n}</p> }
+  }
+}
+"#;
+    let pure_pol = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let pure_stale = compile_wasm(
+        pure_src,
+        &pure_pol,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            source_pins: Some(stale_pins.to_owned()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pure state app with stale pins");
+    assert_eq!(
+        pure_stale.manifest.fetch_profile.status,
+        FetchProfileStatus::Incomplete
+    );
+    assert!(
+        pure_stale
+            .manifest
+            .fetch_profile
+            .reasons
+            .contains(&FetchProfileReason::SourceInventory)
+    );
 }
 
 // ============================================================================

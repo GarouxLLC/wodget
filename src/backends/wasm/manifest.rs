@@ -6,17 +6,22 @@ use crate::{
     ast::OperationKind,
     backends::wasm::{dom_shell::DomShellFeatures, ir_encode::WIR_VERSION},
     backends::web::{ApplicationBase, navigation, profile::Profile},
-    boundary::admission as boundary,
+    boundary::{admission as boundary, model::FailureCode},
     check::{Checked, Policy},
     providers::{
         Transport,
         neutral::{
             abi::Trust,
+            admission::ProviderChecked,
             contract::{Direction, EffectFamily, Kind as NeutralKind},
-            fetch_profile::{Execution, WasmClassification, classify_wasm_trusts},
+            fetch_profile::{
+                Execution, Reason as FetchProfileReason, Status as FetchProfileStatus,
+                WasmClassification, build_wasm_report, classify_wasm_checked, classify_wasm_trusts,
+            },
             plans::{
-                CheckedPlan, Credentials as NeutralCredentials, Header as NeutralHeader,
-                Method as NeutralMethod, Segment as NeutralSegment,
+                CheckedPlan, Constraint as NeutralConstraint, Credentials as NeutralCredentials,
+                Header as NeutralHeader, Method as NeutralMethod, Segment as NeutralSegment,
+                Verdict as NeutralVerdict,
             },
         },
         wire,
@@ -200,6 +205,57 @@ pub struct WireRequestPlan {
     pub response_bytes: usize,
 }
 
+/// Canonical query parameter specification carried on [`RouteRule`] so both
+/// broker `FieldRule`s and `URLSearchParams` derive from one finalized descriptor.
+///
+/// - Neutral plan query keys are `required: true` (missing/`null` rejected before
+///   broker `Issue`; present empty `""` sends `b""` and appends `k=`).
+/// - Wire optional query keys are `required: false` (absent sends printable ASCII
+///   `b"-"` and omits from URL; present incl. `""` sends `b"=" + utf8(val)` and
+///   appends `k=val`; broker `FieldRule.max_bytes = 1 + max_bytes`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryParamSpec {
+    pub name: String,
+    pub required: bool,
+    pub max_bytes: usize,
+}
+
+/// Lowered approved neutral response completion constraint matching
+/// `crate::providers::neutral::plans::Constraint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralResponseCompletion {
+    /// `"ok"`, `"end"`, or `"failed"`.
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// Lowered approved neutral HTTP response evaluator rule matching
+/// `crate::providers::neutral::plans::Rule`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralResponseRule {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// `"applied"`, `"not_applied"`, or `"indeterminate"`.
+    pub verdict: String,
+    pub completion: NeutralResponseCompletion,
+}
+
+/// Lowered approved neutral stream bounds matching
+/// `crate::providers::neutral::plans::StreamPlan` plus total response byte bound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralStreamLimits {
+    pub max_chunk_bytes: usize,
+    pub max_items: usize,
+    pub max_bytes: usize,
+    pub staging_bytes: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteRule {
     pub slot: usize,
@@ -226,6 +282,14 @@ pub struct RouteRule {
     pub request_bytes: usize,
     #[serde(default)]
     pub response_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_params: Vec<QueryParamSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_limits: Option<NeutralStreamLimits>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neutral_responses: Vec<NeutralResponseRule>,
     pub grant: WireGrant,
     pub plan: WirePlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,6 +314,10 @@ pub struct WasmManifest {
     pub layout: String,
     pub base_path: String,
     pub actor_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actor_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actor_host_ops: Vec<Vec<String>>,
     pub wir_version: u32,
     pub runtime_profile: String,
     pub needs_doc_engine: bool,
@@ -289,6 +357,8 @@ pub struct DerivedBroker {
     pub origins: BTreeMap<String, usize>,
     pub routes: Vec<RouteRule>,
     pub actor_grants: Vec<ActorGrantEntry>,
+    pub actor_names: Vec<String>,
+    pub actor_host_ops: Vec<Vec<String>>,
     pub host_ops: BTreeMap<String, HostOpConfig>,
     pub capabilities: CapabilityManifest,
 }
@@ -315,11 +385,36 @@ struct RouteSpec {
     is_ndjson: bool,
     request_bytes: usize,
     response_bytes: usize,
+    deadline_ms: Option<u32>,
+    stream_limits: Option<NeutralStreamLimits>,
+    neutral_responses: Vec<NeutralResponseRule>,
     path_segments: Vec<(bool, String)>, // (is_dynamic, literal_or_placeholder)
-    query_rules: Vec<(String, usize)>,  // (name, max_value_bytes)
+    query_rules: Vec<QueryParamSpec>,
     header_rules: Vec<HeaderSpec>,
     wire_plan: Option<WireRequestPlan>,
     ops: BTreeSet<String>,
+}
+
+fn failure_code_str(code: FailureCode) -> &'static str {
+    match code {
+        FailureCode::Denied => "denied",
+        FailureCode::Forbidden => "forbidden",
+        FailureCode::NotFound => "not_found",
+        FailureCode::Conflict => "conflict",
+        FailureCode::SessionExpired => "session_expired",
+        FailureCode::AuthRequired => "auth_required",
+        FailureCode::Protocol => "protocol",
+        FailureCode::Budget => "budget",
+        FailureCode::Unavailable => "unavailable",
+    }
+}
+
+fn neutral_verdict_str(verdict: NeutralVerdict) -> &'static str {
+    match verdict {
+        NeutralVerdict::Applied => "applied",
+        NeutralVerdict::NotApplied => "not_applied",
+        NeutralVerdict::Indeterminate => "indeterminate",
+    }
 }
 
 fn http_method_name(code: u8) -> &'static str {
@@ -558,6 +653,38 @@ pub fn derive_broker_with_neutral(
     approval: Option<&boundary::Policy>,
     neutral_plans: &BTreeMap<String, CheckedPlan>,
 ) -> Result<DerivedBroker, Diagnostic> {
+    // Reject `Trust::ConfinedAdapter` at compile time on the WebAssembly target:
+    // WASM bundles ship zero JS confinement compartment (no SES), so running a
+    // confined_adapter in the host realm would violate its confinement boundary.
+    if let Some(approved) = &checked.neutral {
+        for (binding_name, checked_binding) in &approved.bindings {
+            if checked_binding.manifest().trust == Trust::ConfinedAdapter {
+                return Err(Diagnostic::new(
+                    "WASM_UNSUPPORTED_TRUST",
+                    format!(
+                        "binding `{binding_name}` uses `confined_adapter`, which is not supported on the WebAssembly target (no JS confinement compartment is shipped); use `confined_wasm` for confined providers or `trusted_host` for explicitly trusted host JS"
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+    if let Some(pol) = approval {
+        for (binding_name, binding_grant) in &pol.bindings {
+            if binding_grant.trust == Trust::ConfinedAdapter {
+                return Err(Diagnostic::new(
+                    "WASM_UNSUPPORTED_TRUST",
+                    format!(
+                        "approved binding `{binding_name}` uses `confined_adapter`, which is not supported on the WebAssembly target (no JS confinement compartment is shipped); use `confined_wasm` for confined providers or `trusted_host` for explicitly trusted host JS"
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+
     let mut grouped: BTreeMap<(String, String, String, String, String, String), RouteSpec> =
         BTreeMap::new();
     let mut host_ops: BTreeMap<String, HostOpConfig> = BTreeMap::new();
@@ -662,6 +789,9 @@ pub fn derive_broker_with_neutral(
                 credentials,
                 request_bytes,
                 response_bytes,
+                deadline_ms,
+                stream_limits,
+                neutral_responses,
                 path_segments,
                 query_rules,
                 header_rules,
@@ -738,10 +868,14 @@ pub fn derive_broker_with_neutral(
                         }
                     }
                 }
-                let query_rules: Vec<(String, usize)> = t
+                let query_rules: Vec<QueryParamSpec> = t
                     .query
                     .iter()
-                    .map(|(k, &max_val)| (k.clone(), max_val))
+                    .map(|(k, &max_val)| QueryParamSpec {
+                        name: k.clone(),
+                        required: true,
+                        max_bytes: max_val,
+                    })
                     .collect();
                 let header_rules: Vec<HeaderSpec> = t
                     .headers
@@ -766,12 +900,53 @@ pub fn derive_broker_with_neutral(
                     contract_limits.map(|l| l.bytes).unwrap_or(0)
                 };
                 let is_ndjson = op_kind == OperationKind::Stream || t.stream.is_some();
+                let deadline_ms = Some(t.deadline_ms);
+                let stream_limits = t.stream.as_ref().map(|s| NeutralStreamLimits {
+                    max_chunk_bytes: s.chunk_bytes,
+                    max_items: s.chunks,
+                    max_bytes: resp_bytes,
+                    staging_bytes: s.staging_bytes,
+                });
+                let neutral_responses: Vec<NeutralResponseRule> = t
+                    .evaluator
+                    .rules
+                    .iter()
+                    .map(|rule| {
+                        let completion = match &rule.completion {
+                            NeutralConstraint::Ok { variant } => NeutralResponseCompletion {
+                                tag: "ok".to_owned(),
+                                variant: variant.clone(),
+                                code: None,
+                            },
+                            NeutralConstraint::End {} => NeutralResponseCompletion {
+                                tag: "end".to_owned(),
+                                variant: None,
+                                code: None,
+                            },
+                            NeutralConstraint::Failed { code } => NeutralResponseCompletion {
+                                tag: "failed".to_owned(),
+                                variant: None,
+                                code: Some(failure_code_str(*code).to_owned()),
+                            },
+                        };
+                        NeutralResponseRule {
+                            status: rule.status,
+                            body_sha256: rule.body_sha256.clone(),
+                            headers: rule.headers.clone(),
+                            verdict: neutral_verdict_str(rule.verdict).to_owned(),
+                            completion,
+                        }
+                    })
+                    .collect();
                 (
                     path_str,
                     method_code,
                     credentials,
                     req_bytes,
                     resp_bytes,
+                    deadline_ms,
+                    stream_limits,
+                    neutral_responses,
                     segs,
                     query_rules,
                     header_rules,
@@ -792,6 +967,9 @@ pub fn derive_broker_with_neutral(
                     CREDENTIALS_NONE,
                     0,
                     contract_limits.map(|l| l.bytes).unwrap_or(0),
+                    None,
+                    None,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -828,6 +1006,9 @@ pub fn derive_broker_with_neutral(
                 is_ndjson,
                 request_bytes,
                 response_bytes,
+                deadline_ms,
+                stream_limits,
+                neutral_responses,
                 path_segments,
                 query_rules,
                 header_rules,
@@ -867,11 +1048,15 @@ pub fn derive_broker_with_neutral(
                 })?;
             let method_code = parse_method_code(&wire_cfg.method);
             let path_segments = parse_path_segments(&binding.path);
-            let query_rules: Vec<(String, usize)> = wire_cfg
+            let query_rules: Vec<QueryParamSpec> = wire_cfg
                 .parameters
                 .iter()
                 .filter(|p| p.location == wire::Location::Query)
-                .map(|p| (p.name.clone(), wire_cfg.request_bytes.min(256)))
+                .map(|p| QueryParamSpec {
+                    name: p.name.clone(),
+                    required: false,
+                    max_bytes: wire_cfg.request_bytes.min(256),
+                })
                 .collect();
             let has_body = method_code != METHOD_GET && wire_cfg.body.is_some();
             let mut header_rules = Vec::new();
@@ -949,6 +1134,9 @@ pub fn derive_broker_with_neutral(
                 is_ndjson: false,
                 request_bytes,
                 response_bytes,
+                deadline_ms: None,
+                stream_limits: None,
+                neutral_responses: Vec::new(),
                 path_segments,
                 query_rules,
                 header_rules,
@@ -997,6 +1185,9 @@ pub fn derive_broker_with_neutral(
             is_ndjson,
             request_bytes,
             response_bytes: DEFAULT_JSON_RESPONSE_BYTES,
+            deadline_ms: None,
+            stream_limits: None,
+            neutral_responses: Vec::new(),
             path_segments,
             query_rules: Vec::new(),
             header_rules,
@@ -1112,13 +1303,21 @@ pub fn derive_broker_with_neutral(
                     field_id += 1;
                 }
 
-                for (q_name, max_val_bytes) in &group.query_rules {
+                for qr in &group.query_rules {
+                    let broker_max_bytes = if qr.required {
+                        qr.max_bytes
+                    } else {
+                        // Optional Wire query values carry a 1-byte printable ASCII presence
+                        // prefix (`'-'` for absent, `'='` for present) so broker admission
+                        // distinguishes absent from present-empty.
+                        qr.max_bytes.saturating_add(1)
+                    };
                     push_query_rules(
                         &mut fields,
                         &mut wire_fields,
                         &mut field_id,
-                        q_name,
-                        *max_val_bytes,
+                        &qr.name,
+                        broker_max_bytes,
                     );
                 }
 
@@ -1200,6 +1399,10 @@ pub fn derive_broker_with_neutral(
             operations: group.ops.into_iter().collect(),
             request_bytes: plan_request_bytes,
             response_bytes: group.response_bytes,
+            query_params: group.query_rules,
+            deadline_ms: group.deadline_ms,
+            stream_limits: group.stream_limits,
+            neutral_responses: group.neutral_responses,
             // Representative grant updated below once per-actor grants are derived.
             grant: WireGrant {
                 actor: ACTOR_DEFAULT,
@@ -1509,6 +1712,29 @@ pub fn derive_broker_with_neutral(
         approved: build_cap_entries(approved_binding_ops, true),
     };
 
+    // 5. Build actor identity & actor-scoped approved host operations tables
+    //    indexed by `actor_idx` (for actor-scoped document links and preferences).
+    let mut actor_names = Vec::with_capacity(checked.ir.actors.len());
+    let mut actor_host_ops = Vec::with_capacity(checked.ir.actors.len());
+    for actor in &checked.ir.actors {
+        actor_names.push(actor.name.clone());
+        let approved_actor_uses: BTreeSet<&str> = checked
+            .authority
+            .actors
+            .get(&actor.name)
+            .map(|a| a.uses.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let scoped_ops: BTreeSet<String> = actor
+            .uses
+            .iter()
+            .filter(|op| {
+                host_ops.contains_key(op.as_str()) && approved_actor_uses.contains(op.as_str())
+            })
+            .cloned()
+            .collect();
+        actor_host_ops.push(scoped_ops.into_iter().collect());
+    }
+
     Ok(DerivedBroker {
         policy: broker_policy,
         plans,
@@ -1517,9 +1743,145 @@ pub fn derive_broker_with_neutral(
         origins,
         routes,
         actor_grants,
+        actor_names,
+        actor_host_ops,
         host_ops,
         capabilities,
     })
+}
+
+fn check_source_inventory_pins_via_report(execution: Execution, source_pins: Option<&str>) -> bool {
+    let run_check = |pins: Option<&str>| -> bool {
+        let probe_src = "app \"pin\" { layout main; actor main { view { <p></p> } } }";
+        let Ok(probe_policy) = Policy::from_json(
+            r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+        ) else {
+            return false;
+        };
+        let Ok(program) = crate::parser::parse(probe_src) else {
+            return false;
+        };
+        let Ok(inputs) = crate::providers::neutral::admission::Inputs::validate(
+            crate::providers::neutral::admission::Package {
+                schema_version: 1,
+                contracts: BTreeMap::new(),
+                bindings: BTreeMap::new(),
+            },
+        ) else {
+            return false;
+        };
+        let Ok(approval) = crate::providers::neutral::admission::parse_policy(
+            r#"{"schema_version":2,"actors":{},"bindings":{}}"#,
+        ) else {
+            return false;
+        };
+        let Ok(pc) = crate::providers::neutral::admission::check(
+            &program,
+            &probe_policy,
+            Profile::Legacy,
+            &inputs,
+            &approval,
+        ) else {
+            return false;
+        };
+        let probe_artifacts = crate::artifacts::Artifacts {
+            limits: crate::limits::CompilerLimits::default(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        match build_wasm_report(&pc, execution, &probe_artifacts, pins) {
+            Ok(report) => !report
+                .reasons
+                .contains(&FetchProfileReason::SourceInventory),
+            Err(_) => false,
+        }
+    };
+    if source_pins.is_some() {
+        return run_check(source_pins);
+    }
+    static BUILTIN_PINS_VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BUILTIN_PINS_VALID.get_or_init(|| run_check(None))
+}
+
+fn derive_checked_fetch_profile(
+    provider_checked: Option<&ProviderChecked<'_>>,
+    checked: &Checked<'_>,
+    execution: Execution,
+    source_pins: Option<&str>,
+) -> WasmClassification {
+    let mut fetch_profile = if let Some(pc) = provider_checked {
+        let mut cls = classify_wasm_checked(pc, execution).expect("wasm execution mode");
+        let probe_artifacts = crate::artifacts::Artifacts {
+            limits: checked.limits.clone(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        match build_wasm_report(pc, execution, &probe_artifacts, source_pins) {
+            Ok(report) => {
+                cls.status = report.status;
+                cls.reasons = report.reasons;
+            }
+            Err(_) => {
+                cls.reasons.insert(FetchProfileReason::SourceInventory);
+                cls.status = if cls
+                    .reasons
+                    .iter()
+                    .all(|r| *r == FetchProfileReason::SourceInventory)
+                {
+                    FetchProfileStatus::Incomplete
+                } else {
+                    FetchProfileStatus::Ineligible
+                };
+            }
+        }
+        cls
+    } else {
+        let provider_trusts: Vec<Trust> = checked
+            .neutral
+            .as_ref()
+            .map(|n| n.bindings.values().map(|b| b.manifest().trust).collect())
+            .unwrap_or_default();
+        let mut host_adapters = Vec::new();
+        let mut has_legacy_transport = false;
+        for binding in checked.deployment.operations.values() {
+            match binding.transport {
+                Transport::Neutral => (),
+                Transport::Host => host_adapters.push(binding.adapter.as_deref()),
+                Transport::Wire | Transport::Json | Transport::Ndjson => {
+                    has_legacy_transport = true;
+                }
+            }
+        }
+        let mut cls = classify_wasm_trusts(
+            execution,
+            provider_trusts,
+            host_adapters,
+            has_legacy_transport,
+        )
+        .expect("wasm execution mode");
+        if !check_source_inventory_pins_via_report(execution, source_pins) {
+            cls.reasons.insert(FetchProfileReason::SourceInventory);
+        }
+        cls.status = if cls.reasons.is_empty() {
+            FetchProfileStatus::ApplicableConditional
+        } else if cls
+            .reasons
+            .iter()
+            .all(|r| *r == FetchProfileReason::SourceInventory)
+        {
+            FetchProfileStatus::Incomplete
+        } else {
+            FetchProfileStatus::Ineligible
+        };
+        cls
+    };
+
+    if fetch_profile.status == FetchProfileStatus::Incomplete {
+        fetch_profile.claim_summary = "Incomplete for pn3.embed.wasm.confined.v1: compiler/runtime source-pin inventory is stale or unverified.".to_owned();
+    }
+    fetch_profile
 }
 
 /// Builds a complete [`WasmManifest`] from a checked program, derived broker
@@ -1532,6 +1894,33 @@ pub fn build_manifest(
     runtime: RuntimeRefs,
     base: &ApplicationBase,
     embed: bool,
+) -> WasmManifest {
+    build_manifest_checked(
+        None,
+        checked,
+        derived,
+        dom_shell_features,
+        artifacts,
+        runtime,
+        base,
+        embed,
+        None,
+    )
+}
+
+/// Builds a complete [`WasmManifest`] deriving `fetch_profile` through
+/// `fetch_profile::build_wasm_report` (including source-pin inventory checks).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_manifest_checked(
+    provider_checked: Option<&ProviderChecked<'_>>,
+    checked: &Checked<'_>,
+    derived: &DerivedBroker,
+    dom_shell_features: DomShellFeatures,
+    artifacts: BTreeMap<String, ArtifactDigest>,
+    runtime: RuntimeRefs,
+    base: &ApplicationBase,
+    embed: bool,
+    source_pins: Option<&str>,
 ) -> WasmManifest {
     let report = checked.flow_contract();
     let status = report
@@ -1549,29 +1938,8 @@ pub fn build_manifest(
     } else {
         Execution::WasmStandalone
     };
-    let provider_trusts: Vec<Trust> = checked
-        .neutral
-        .as_ref()
-        .map(|n| n.bindings.values().map(|b| b.manifest().trust).collect())
-        .unwrap_or_default();
-    let mut host_adapters = Vec::new();
-    let mut has_legacy_transport = false;
-    for binding in checked.deployment.operations.values() {
-        match binding.transport {
-            Transport::Neutral => (),
-            Transport::Host => host_adapters.push(binding.adapter.as_deref()),
-            Transport::Wire | Transport::Json | Transport::Ndjson => {
-                has_legacy_transport = true;
-            }
-        }
-    }
-    let fetch_profile = classify_wasm_trusts(
-        execution,
-        provider_trusts,
-        host_adapters,
-        has_legacy_transport,
-    )
-    .expect("wasm execution mode");
+    let fetch_profile =
+        derive_checked_fetch_profile(provider_checked, checked, execution, source_pins);
 
     let assets: BTreeMap<String, crate::assets::bundle::AssetEntry> = checked
         .assets
@@ -1608,6 +1976,8 @@ pub fn build_manifest(
         layout: checked.program.layout.clone(),
         base_path: base.as_str().to_owned(),
         actor_count: checked.ir.actors.len(),
+        actor_names: derived.actor_names.clone(),
+        actor_host_ops: derived.actor_host_ops.clone(),
         wir_version: WIR_VERSION,
         runtime_profile: dom_shell_features.runtime_profile().to_owned(),
         needs_doc_engine: dom_shell_features.needs_doc_engine(),
