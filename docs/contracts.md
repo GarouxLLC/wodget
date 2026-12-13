@@ -161,10 +161,17 @@ admission, including denying `print_page`):
   (`staging_bytes` -> `STREAM_STAGING_EXCEEDED`, splitting native chunks
   `<= staging_bytes` into `<= max_chunk_bytes` slices counted against
   `max_chunks`, plus optional contract `max_items` and `max_bytes`, enforced on
-  2xx WASM streams, non-2xx neutral stream responses, and trusted-host JS
-  stream routes via `readBoundedStreamBytes` before receipt evaluation, while
-  requiring `cap_on_chunk` on WASM stream capabilities before `cap_start`,
-  `brokerIssue`, and `baseFetch`), browser `readerDone === true` EOF verification
+  2xx WASM streams, non-2xx neutral stream responses, non-stream actor ops over
+  streaming HTTP transports, and trusted-host JS stream routes via
+  `readBoundedStreamBytes` before receipt evaluation; separating actor stream
+  delivery (`ef.opKind === 2`, deriving `RouteRule.kind` strictly from actor op
+  kind and requiring `cap_on_chunk` before `cap_start`, `brokerIssue`, and
+  `baseFetch`) from streaming HTTP transport bounds on `query`/`mutation`
+  operations (requiring `cap_on_response` or `cap_on_chunk` before dispatch,
+  never calling `brokerDeliver`/`deliverJson` mid-stream, and validating the
+  single post-EOF decoded result against `evaluateNeutralResponse(..., 'ok' |
+  'failed', ...)` before `brokerReturn` + `deliverJson`)), browser
+  `readerDone === true` EOF verification
   (rejecting early capability `eof` with unread trailing bytes), and
   `redirect: 'error'` on every fetch path), lowers full Wire plans (path
   `{param}` substitution with traversal rejection and dynamic path/query
@@ -174,7 +181,9 @@ admission, including denying `print_page`):
   bodyless `GET`) and verified `CheckedPlan::digest()` `Transport::Neutral`
   plans (rejecting plans requiring host-supplied `credential_headers` at compile
   time with `WASM_UNSUPPORTED_CREDENTIAL_HEADERS`, bounding dynamic path
-  segments by `request_bytes.min(65536)` or `65536` when rev-2 uncapped, and
+  segments by `provider_path_value_bytes()` (`4096`, i.e., `request_bytes.min(4096)`
+  or `4096` when rev-2 uncapped) while keeping the 65,536-byte whole-URL ceiling
+  enforced separately in `checkRequestByteBudget`, and
   including lowered `neutral_responses` evaluators that require an explicit
   typed failure completion before settling any `not_applied` refusal —
   running `cap_on_response` first on WASM buffered and non-2xx stream

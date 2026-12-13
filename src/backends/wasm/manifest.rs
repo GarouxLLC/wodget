@@ -56,7 +56,6 @@ pub const CREDENTIALS_NONE: u8 = 255;
 
 const DEFAULT_JSON_RESPONSE_BYTES: usize = 1_048_576;
 const WIRE_MAX_ROUTE_URL_BYTES: usize = 8192;
-const NEUTRAL_MAX_TRANSPORT_URL_BYTES: usize = 65_536;
 
 pub const KIND_QUERY: u8 = 0;
 pub const KIND_MUTATION: u8 = 1;
@@ -1355,10 +1354,11 @@ pub fn derive_broker_with_neutral(
                         if group.transport == "wire" {
                             group.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES)
                         } else if group.transport == "neutral" {
+                            let max_path_val = crate::limits::provider_path_value_bytes();
                             if group.request_bytes > 0 {
-                                group.request_bytes.min(NEUTRAL_MAX_TRANSPORT_URL_BYTES)
+                                group.request_bytes.min(max_path_val)
                             } else {
-                                NEUTRAL_MAX_TRANSPORT_URL_BYTES
+                                max_path_val
                             }
                         } else {
                             group.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES)
@@ -1504,7 +1504,7 @@ pub fn derive_broker_with_neutral(
             path: group.path,
             method: http_method_name(plan_method).to_owned(),
             method_code: plan_method,
-            kind: if group.is_ndjson {
+            kind: if group.kind_code == KIND_STREAM {
                 "stream".to_owned()
             } else if group.kind_code == KIND_MUTATION {
                 "mutation".to_owned()

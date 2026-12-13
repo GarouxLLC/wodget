@@ -574,12 +574,20 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         deliverError(ef.id, 'protocol', 'WASM capability ABI version mismatch');
         return;
       }
-      const isStream = ef.opKind === 2
+      const isActorStream = ef.opKind === 2;
+      const usesStreamTransport = isActorStream
         || Boolean(route && (route.ndjson || route.stream_limits))
         || Boolean(capSpec.stream);
-      if (isStream && typeof capEx.cap_on_chunk !== 'function') {
+      if (isActorStream && typeof capEx.cap_on_chunk !== 'function') {
         cancelBrokerEffect(ef.id);
         deliverError(ef.id, 'protocol', 'stream operation requires cap_on_chunk export');
+        return;
+      }
+      if (!isActorStream && usesStreamTransport
+        && typeof capEx.cap_on_response !== 'function'
+        && typeof capEx.cap_on_chunk !== 'function') {
+        cancelBrokerEffect(ef.id);
+        deliverError(ef.id, 'protocol', 'streaming transport operation requires cap_on_response or cap_on_chunk export');
         return;
       }
 
@@ -698,7 +706,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           cancelBrokerEffect(ef.id);
           return;
         }
-        if (isStream) {
+        if (isActorStream) {
           const streamLimits = route && route.stream_limits ? route.stream_limits : null;
           const maxChunks = streamLimits && typeof streamLimits.max_chunks === 'number' && streamLimits.max_chunks > 0
             ? streamLimits.max_chunks
@@ -1075,18 +1083,224 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           completeStream(ef.id);
           return;
         }
-        const maxRespBytes = getRouteResponseLimit(route);
-        const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
-        if (!hdrBudget.ok) {
-          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
-          cancelBrokerEffect(ef.id);
-          deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
-          return;
-        }
-        const rawBuf = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
-        if (!isEffectLive(ef.id, ctrl)) {
-          cancelBrokerEffect(ef.id);
-          return;
+        let rawBuf;
+        if (usesStreamTransport) {
+          const streamLimits = route && route.stream_limits ? route.stream_limits : null;
+          const maxChunkBytes = streamLimits && typeof streamLimits.max_chunk_bytes === 'number' && streamLimits.max_chunk_bytes > 0
+            ? streamLimits.max_chunk_bytes
+            : null;
+          const maxStreamItems = streamLimits && typeof streamLimits.max_items === 'number' && streamLimits.max_items > 0
+            ? streamLimits.max_items
+            : null;
+          const routeRespLimit = getRouteResponseLimit(route);
+          const maxRespBytes = (streamLimits && streamLimits.max_bytes > 0)
+            ? (routeRespLimit !== null ? Math.min(routeRespLimit, streamLimits.max_bytes) : streamLimits.max_bytes)
+            : routeRespLimit;
+          const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+          if (!hdrBudget.ok) {
+            try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+            cancelBrokerEffect(ef.id);
+            deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+            return;
+          }
+          const remainingBodyBytes = hdrBudget.remainingBodyBytes;
+          const hasCapOnResponse = typeof capEx.cap_on_response === 'function';
+          if (!resp.ok && !hasCapOnResponse) {
+            try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+            cancelBrokerEffect(ef.id);
+            if (neutralEval) {
+              deliverError(
+                ef.id,
+                isMutation ? 'unknown_completion' : 'protocol',
+                'stream capability missing cap_on_response for non-2xx neutral receipt',
+              );
+              return;
+            }
+            const refusalCode = httpRefusalCode(resp.status);
+            refused = Boolean(refusalCode);
+            deliverError(
+              ef.id,
+              (isMutation && !refused) ? 'unknown_completion' : (refusalCode || 'unavailable'),
+              `HTTP ${resp.status}`,
+            );
+            return;
+          }
+          const streamRead = await readBoundedStreamBytes(
+            resp,
+            remainingBodyBytes,
+            streamLimits,
+            () => isEffectLive(ef.id, ctrl),
+            maxRespBytes,
+          );
+          if (streamRead.cancelled || !isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
+          const fullBytes = streamRead.bytes;
+          if (!hasCapOnResponse) {
+            const empty = new Uint8Array(0);
+            const collectedItems = [];
+            let chunkCapFailure = null;
+            const drainBufferedChunk = (chunkBytes, isEof) => {
+              let first = true;
+              while (true) {
+                if (!isEffectLive(ef.id, ctrl)) {
+                  cancelBrokerEffect(ef.id);
+                  return 'cancelled';
+                }
+                const res = callCapChunk(capEx, first ? chunkBytes : empty, isEof);
+                first = false;
+                if (res.rc === 4) {
+                  collectedItems.push(dec.decode(res.out));
+                  if (maxStreamItems !== null && collectedItems.length > maxStreamItems) {
+                    cancelBrokerEffect(ef.id);
+                    deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_ITEMS_EXCEEDED: stream exceeded ${maxStreamItems} items`);
+                    return 'error';
+                  }
+                  continue;
+                }
+                if (res.rc === 0) return 'more';
+                if (res.rc === 2) return 'eof';
+                if (res.rc === 3) {
+                  const decoded = decodeStrictCapFailure(res.out);
+                  if (!decoded.ok) {
+                    cancelBrokerEffect(ef.id);
+                    deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'malformed capability failure payload');
+                    return 'error';
+                  }
+                  chunkCapFailure = decoded;
+                  return 'cap_error';
+                }
+                cancelBrokerEffect(ef.id);
+                deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', `cap_on_chunk unexpected rc=${res.rc}`);
+                return 'error';
+              }
+            };
+            let chunkOutcome = 'more';
+            if (fullBytes.byteLength === 0) {
+              chunkOutcome = drainBufferedChunk(empty, 1);
+            } else {
+              const sliceSize = maxChunkBytes !== null ? maxChunkBytes : fullBytes.byteLength;
+              for (let off = 0; off < fullBytes.byteLength; off += sliceSize) {
+                const nextOff = Math.min(off + sliceSize, fullBytes.byteLength);
+                const isLastSlice = nextOff === fullBytes.byteLength;
+                const slice = (off === 0 && isLastSlice)
+                  ? fullBytes
+                  : fullBytes.subarray(off, nextOff);
+                chunkOutcome = drainBufferedChunk(slice, 0);
+                if (chunkOutcome !== 'more') {
+                  if (chunkOutcome === 'eof' && !isLastSlice) {
+                    cancelBrokerEffect(ef.id);
+                    deliverError(
+                      ef.id,
+                      isMutation ? 'unknown_completion' : 'protocol',
+                      'capability ended stream before browser EOF with unread bytes remaining',
+                    );
+                    return;
+                  }
+                  break;
+                }
+              }
+              if (chunkOutcome === 'more') {
+                chunkOutcome = drainBufferedChunk(empty, 1);
+              }
+            }
+            if (chunkOutcome === 'error' || chunkOutcome === 'cancelled') return;
+            if (chunkOutcome === 'cap_error' && chunkCapFailure) {
+              const capCode = chunkCapFailure.code;
+              const capMessage = chunkCapFailure.message || `HTTP ${resp.status}`;
+              if (neutralEval) {
+                const evalRes = await evaluateNeutralResponse(route, resp, fullBytes, 'failed', capCode);
+                if (!isEffectLive(ef.id, ctrl)) {
+                  cancelBrokerEffect(ef.id);
+                  return;
+                }
+                cancelBrokerEffect(ef.id);
+                if (!evalRes.matched) {
+                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
+                  return;
+                }
+                const matchedNeutralRule = evalRes.rule;
+                if (matchedNeutralRule.verdict === 'not_applied'
+                  && matchedNeutralRule.completion
+                  && matchedNeutralRule.completion.tag === 'failed') {
+                  refused = true;
+                  deliverError(ef.id, capCode, capMessage);
+                  return;
+                }
+                deliverError(ef.id, isMutation ? 'unknown_completion' : capCode, capMessage);
+                return;
+              }
+              cancelBrokerEffect(ef.id);
+              deliverError(ef.id, isMutation ? 'unknown_completion' : capCode, capMessage);
+              return;
+            }
+            if (chunkOutcome !== 'eof') {
+              cancelBrokerEffect(ef.id);
+              deliverError(
+                ef.id,
+                isMutation ? 'unknown_completion' : 'protocol',
+                'stream ended without capability completion',
+              );
+              return;
+            }
+            if (collectedItems.length !== 1) {
+              cancelBrokerEffect(ef.id);
+              deliverError(
+                ef.id,
+                isMutation ? 'unknown_completion' : 'protocol',
+                `single-result streaming transport decoded ${collectedItems.length} items (expected 1)`,
+              );
+              return;
+            }
+            const singlePayload = collectedItems[0];
+            if (neutralEval) {
+              const evalRes = await evaluateNeutralResponse(route, resp, fullBytes, 'ok', singlePayload);
+              if (!isEffectLive(ef.id, ctrl)) {
+                cancelBrokerEffect(ef.id);
+                return;
+              }
+              if (!evalRes.matched) {
+                cancelBrokerEffect(ef.id);
+                deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
+                return;
+              }
+              if (evalRes.rule.verdict === 'indeterminate') {
+                cancelBrokerEffect(ef.id);
+                deliverError(ef.id, isMutation ? 'unknown_completion' : 'unavailable', 'neutral evaluator verdict indeterminate');
+                return;
+              }
+            }
+            if (!isEffectLive(ef.id, ctrl)) {
+              cancelBrokerEffect(ef.id);
+              return;
+            }
+            const retObs = brokerReturn(opened, [{ tag: 0 }]);
+            liveBrokerCalls.delete(ef.id);
+            if (retObs.obs.t !== 5) {
+              stats.blockedAttacks += 1;
+              deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'denied', 'broker Return denied');
+              return;
+            }
+            stats.wasmCapCalls += 1;
+            deliverJson(ef.id, singlePayload);
+            return;
+          }
+          rawBuf = fullBytes;
+        } else {
+          const maxRespBytes = getRouteResponseLimit(route);
+          const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+          if (!hdrBudget.ok) {
+            try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+            cancelBrokerEffect(ef.id);
+            deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+            return;
+          }
+          rawBuf = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
+          if (!isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
         }
         // Always run `cap_on_response` FIRST to extract the capability's actual
         // typed completion (`ok` + payload or `failed` + code), then evaluate BOTH
@@ -2149,7 +2363,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     };
     stats.dispatches += 1;
     stats.inFlight += 1;
-    const isStream = ef.opKind === 2 || Boolean(route.ndjson);
+    const isActorStream = ef.opKind === 2;
+    const usesStreamTransport = isActorStream || Boolean(route.ndjson) || Boolean(route.stream_limits);
     const streamLimits = route && route.stream_limits ? route.stream_limits : null;
     const maxChunks = streamLimits && typeof streamLimits.max_chunks === 'number' && streamLimits.max_chunks > 0
       ? streamLimits.max_chunks
@@ -2243,7 +2458,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         return;
       }
       const remainingBodyBytes = hdrBudget.remainingBodyBytes;
-      if (isStream) {
+      if (isActorStream) {
         let emittedItems = 0;
         let receivedChunks = 0;
         const deliverLine = (line) => {
@@ -2393,10 +2608,26 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         completeStream(ef.id);
         return;
       }
-      const rawBytes = await readBoundedResponseBytes(resp, remainingBodyBytes);
-      if (!isEffectLive(ef.id, ctrl)) {
-        cancelBrokerEffect(ef.id);
-        return;
+      let rawBytes;
+      if (usesStreamTransport) {
+        const streamRead = await readBoundedStreamBytes(
+          resp,
+          remainingBodyBytes,
+          streamLimits,
+          () => isEffectLive(ef.id, ctrl),
+          maxRespBytes,
+        );
+        if (streamRead.cancelled || !isEffectLive(ef.id, ctrl)) {
+          cancelBrokerEffect(ef.id);
+          return;
+        }
+        rawBytes = streamRead.bytes;
+      } else {
+        rawBytes = await readBoundedResponseBytes(resp, remainingBodyBytes);
+        if (!isEffectLive(ef.id, ctrl)) {
+          cancelBrokerEffect(ef.id);
+          return;
+        }
       }
       const text = dec.decode(rawBytes);
       const retObs = brokerReturn(opened, [{ tag: 0 }]);
@@ -2413,7 +2644,9 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       cancelBrokerEffect(ef.id);
       if (!wasLive) return;
       const msg = String(err && err.message || err);
-      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED');
+      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED')
+        || msg.includes('STREAM_STAGING_EXCEEDED')
+        || msg.includes('STREAM_CHUNKS_EXCEEDED');
       const code = (isMutation && dispatched && !refused)
         ? 'unknown_completion'
         : (isBudget ? 'budget' : 'unavailable');
