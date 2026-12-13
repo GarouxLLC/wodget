@@ -5,6 +5,8 @@
 #[path = "support/navigation.rs"]
 mod navigation_fixture;
 
+use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -15,11 +17,42 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use wodget::{
+    boundary::admission as boundary,
     check::Policy,
+    providers::neutral::{
+        abi::{Delivery, Trust},
+        admission::{Inputs as NeutralInputs, Package as NeutralPackage},
+        binding::{self as neutral_binding, Manifest as NeutralManifest},
+        contract::{
+            self as neutral_contract, Contract as NeutralContract, Limits as NeutralLimits,
+        },
+        plans as neutral_plans,
+    },
     server, source_files,
-    wasm::{WIR_MAGIC, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_linked},
+    wasm::{
+        WIR_MAGIC, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_linked,
+        compile_wasm_neutral,
+    },
     web::{ApplicationBase, profile::Profile},
 };
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn extract_http_csp(headers: &str) -> Option<&str> {
+    headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Security-Policy: "))
+}
+
+fn extract_meta_csp(html: &str) -> Option<&str> {
+    let marker = r#"<meta http-equiv="Content-Security-Policy" content=""#;
+    let start = html.find(marker)? + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
 
 fn unique_temp_dir(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -159,11 +192,21 @@ fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets(
             "{path}: CSP must allow bundled fonts: {headers}"
         );
         assert!(
+            headers.contains("connect-src 'self';"),
+            "{path}: bundle without third-party origins must keep connect-src 'self': {headers}"
+        );
+        assert!(
             !headers.contains("'unsafe-eval'"),
             "{path}: WASM CSP must not grant unsafe-eval: {headers}"
         );
         assert!(!body.is_empty());
-        assert_eq!(body, bundle.index_html.as_ref().unwrap().as_bytes());
+        let expected_html = bundle.index_html.as_ref().unwrap();
+        assert_eq!(body, expected_html.as_bytes());
+        assert_eq!(
+            extract_http_csp(&headers),
+            extract_meta_csp(expected_html),
+            "{path}: HTTP CSP header must match index.html <meta> CSP"
+        );
     }
 
     // 2. /dom-shell.mjs
@@ -366,9 +409,16 @@ fn standalone_wasm_bundle_without_fonts_enforces_font_src_none_and_supports_base
     assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
     assert!(headers.contains("Content-Type: text/html; charset=utf-8\r\n"));
     assert!(headers.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(headers.contains("connect-src 'self';"));
     assert!(headers.contains("font-src 'none'"));
     assert!(!headers.contains("'unsafe-eval'"));
-    assert_eq!(body, bundle.index_html.as_ref().unwrap().as_bytes());
+    let expected_html = bundle.index_html.as_ref().unwrap();
+    assert_eq!(body, expected_html.as_bytes());
+    assert_eq!(
+        extract_http_csp(&headers),
+        extract_meta_csp(expected_html),
+        "HTTP CSP header must match index.html <meta> CSP"
+    );
 
     // WASM artifacts under base path succeed with exact MIME types.
     for (path, mime) in [
@@ -498,4 +548,287 @@ fn malformed_wasm_manifest_rejects_before_dispatch() {
         assert!(server::serve_listener(dir.clone(), listener).is_err());
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn provider_neutral_wasm_bundle_emits_approved_origins_in_http_csp_and_rejects_tampered_origins() {
+    let source = r#"
+app "Neutral CSP Serve Test" {
+  layout main;
+  record Note { id: text; body: text; }
+  capability list_notes query(text) -> list<Note>;
+  actor notes {
+    uses list_notes;
+    resource all_notes: list<Note> = list_notes("");
+    view {
+      <section><p>Notes</p></section>
+    }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43211";
+    let invocation_plan = json!({
+        "schema_version": 1,
+        "family": "invocation",
+        "audience": "current_invocation",
+        "destination": "host:invocation"
+    });
+    let invocation_digest = sha256_hex(&serde_json::to_vec(&invocation_plan).unwrap());
+
+    let transport_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "notes-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "notes"}],
+            "query": {"prefix": 128},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 65536,
+            "response_bytes": 65536,
+            "deadline_ms": 10000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": {"tag": "ok", "variant": null}
+                    }
+                ]
+            }
+        }
+    });
+    let checked_plan = neutral_plans::parse(&transport_json.to_string()).unwrap();
+    let plan_digest = checked_plan.digest().to_owned();
+    let checked_plans = BTreeMap::from([(plan_digest.clone(), checked_plan)]);
+
+    let ports = vec![
+        json!({"id": "pn.identity", "direction": "ingress", "family": "identity", "schema": {"kind": "text"}}),
+        json!({"id": "pn.completion", "direction": "ingress", "family": "completion", "schema": {"kind": "bool"}}),
+        json!({"id": "request", "direction": "egress", "family": "transport", "schema": {"kind": "text"}}),
+        json!({"id": "response", "direction": "ingress", "family": "transport", "schema": {"kind": "text"}}),
+    ];
+    let grants = json!({
+        "pn.identity": {
+            "direction": "ingress",
+            "family": "identity",
+            "audience": "current_invocation",
+            "destination": "host:invocation",
+            "plan_digest": &invocation_digest
+        },
+        "pn.completion": {
+            "direction": "ingress",
+            "family": "completion",
+            "audience": "current_invocation",
+            "destination": "host:invocation",
+            "plan_digest": &invocation_digest
+        },
+        "request": {
+            "direction": "egress",
+            "family": "transport",
+            "audience": "notes-api",
+            "destination": origin,
+            "plan_digest": &plan_digest
+        },
+        "response": {
+            "direction": "ingress",
+            "family": "transport",
+            "audience": "notes-api",
+            "destination": origin,
+            "plan_digest": &plan_digest
+        }
+    });
+
+    let raw_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {
+            "Note": {"kind": "record", "fields": {"id": {"kind": "text"}, "body": {"kind": "text"}}}
+        },
+        "operations": {
+            "list_notes": {
+                "kind": "query",
+                "input": {"kind": "text"},
+                "output": {"kind": "list", "item": {"kind": "named", "name": "Note"}},
+                "ports": ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_contract = neutral_contract::validate(raw_contract.clone()).unwrap();
+    let contract_digest = checked_contract.digest();
+
+    let wasm_digest = sha256_hex(b"\0asm\x01\0\0\0synthetic-neutral-csp-cap");
+    let manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "notes.wasm_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &wasm_digest,
+        "source_digest": &wasm_digest,
+        "allowed_imports": [
+            "wasi_snapshot_preview1.fd_write",
+            "wasi_snapshot_preview1.proc_exit"
+        ],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": {"kind": "bool"},
+            "custody": "browser",
+            "value": {"tag": "bool", "value": false}
+        },
+        "exports": {
+            "list_notes": {
+                "contract_digest": &contract_digest,
+                "operation": "list_notes",
+                "ports": grants.clone()
+            }
+        }
+    }))
+    .unwrap();
+    let checked_binding = neutral_binding::validate(
+        manifest.clone(),
+        &BTreeMap::from([(contract_digest.clone(), checked_contract)]),
+    )
+    .unwrap();
+
+    let package = NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(contract_digest.clone(), raw_contract)]),
+        bindings: BTreeMap::from([("notes.wasm_cap".into(), manifest)]),
+    };
+    let inputs = NeutralInputs::validate(package).expect("validate neutral package");
+    let approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "notes.wasm_cap": {
+                "digest": checked_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "list_notes": {
+                        "contract_digest": &contract_digest,
+                        "operation": "list_notes",
+                        "kind": "query",
+                        "limits": NeutralLimits::default(),
+                        "ports": grants
+                    }
+                }
+            }
+        },
+        "actors": {
+            "notes": {
+                "list_notes": {"binding": "notes.wasm_cap", "export": "list_notes"}
+            }
+        }
+    }))
+    .unwrap();
+    let policy = Policy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Note": {"id": "text", "body": "text"}
+        },
+        "actors": {"notes": {"reads": [], "uses": ["list_notes"]}},
+        "operations": {
+            "list_notes": {
+                "kind": "query",
+                "input": "text",
+                "output": {"list": {"record": "Note"}},
+                "binding": "list_notes"
+            }
+        },
+        "providers": {
+            "list_notes": {
+                "transport": "neutral",
+                "configuration": {"binding": "notes.wasm_cap", "export": "list_notes"}
+            }
+        }
+    }))
+    .unwrap();
+
+    let options = WasmEmitOptions {
+        neutral_plans: checked_plans,
+        ..WasmEmitOptions::default()
+    };
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &options,
+    )
+    .expect("compile_wasm_neutral with third-party origin should succeed");
+
+    let bundle_dir = unique_temp_dir("neutral-origin-csp");
+    bundle.write_to(&bundle_dir).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || server::serve_listener(served_dir, listener).unwrap());
+
+    let (headers, body) = http_request(port, "GET", "/");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    let expected_html = bundle.index_html.as_ref().unwrap();
+    assert_eq!(body, expected_html.as_bytes());
+
+    let http_csp = extract_http_csp(&headers).expect("HTTP Content-Security-Policy header");
+    let meta_csp = extract_meta_csp(expected_html).expect("index.html <meta> CSP");
+    assert!(
+        http_csp.contains("connect-src 'self' http://127.0.0.1:43211;"),
+        "HTTP CSP must include approved third-party origin: {http_csp}"
+    );
+    assert_eq!(
+        http_csp, meta_csp,
+        "HTTP CSP header must match index.html <meta> CSP byte-for-byte"
+    );
+
+    // Tampered manifest.json with invalid or injection origins must fail closed before dispatch.
+    let tampered_dir = unique_temp_dir("tampered-origin-csp");
+    bundle.write_to(&tampered_dir).unwrap();
+    for bad_origin in [
+        "https://evil.com; script-src 'unsafe-inline'",
+        "https://evil.com/path",
+        "https://evil.com?q=1",
+        "https://evil.com#frag",
+        "https://user@evil.com",
+        "https://evil.com,https://other.com",
+        "https://evil.com https://other.com",
+        "https://evil.com\r\nX-Injected: 1",
+        "http://evil.com",
+        "https://evil.com:443",
+        "javascript:alert(1)",
+    ] {
+        let mut parsed: serde_json::Value = serde_json::from_str(&bundle.manifest_json).unwrap();
+        parsed["origins"] = json!({ bad_origin: 2 });
+        fs::write(
+            tampered_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&parsed).unwrap(),
+        )
+        .unwrap();
+        let rejected_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert!(
+            server::serve_listener(tampered_dir.clone(), rejected_listener).is_err(),
+            "serve_listener must fail closed for tampered origin {bad_origin:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&bundle_dir);
+    let _ = fs::remove_dir_all(&tampered_dir);
 }
