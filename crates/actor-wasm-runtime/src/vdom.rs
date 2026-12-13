@@ -240,9 +240,16 @@ impl VdomEngine {
 
     pub fn render_dirty(&mut self, vm: &mut Vm) -> Vec<PatchOp> {
         let mut patches = Vec::new();
-        for actor_idx in 0..vm.actors.len() {
-            if vm.actors[actor_idx].dirty {
-                self.render_actor(vm, actor_idx, &mut patches);
+        for _ in 0..4 {
+            let mut rendered = false;
+            for actor_idx in 0..vm.actors.len() {
+                if vm.actors[actor_idx].dirty {
+                    self.render_actor(vm, actor_idx, &mut patches);
+                    rendered = true;
+                }
+            }
+            if !rendered {
+                break;
             }
         }
         self.drain_observations(vm, &mut patches);
@@ -401,7 +408,12 @@ impl VdomEngine {
                                     .unwrap_or(Value::Null);
                                 evaluated.push(val);
                             }
-                            vm.dispatch_action(actor_idx, &binding.action, evaluated);
+                            vm.dispatch_action_in_scope(
+                                actor_idx,
+                                &binding.action,
+                                evaluated,
+                                (!scope_tag.is_empty()).then_some(scope_tag.as_str()),
+                            );
                             vm.flush_all_resources();
                         }
                     }
@@ -1644,14 +1656,32 @@ fn eval_node(
                 .ok()
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let base_path = locals
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "$path")
+                .and_then(|(_, v)| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let mut branch_path = String::with_capacity(base_path.len() + 12);
+            branch_path.push_str(&base_path);
+            branch_path.push_str("/i");
+            push_u64(&mut branch_path, sibling_idx as u64);
+            branch_path.push(':');
+            branch_path.push(if taken { '1' } else { '0' });
+            live_scopes.insert(branch_path.clone());
+            vm.ensure_scope_mounted(actor_idx, &branch_path);
+            let saved = locals.len();
+            locals.push(("$path".to_owned(), Value::Text(branch_path.clone())));
+            let mut branch_snap: Option<Arc<[(String, Value)]>> = None;
             let branch = if taken { yes } else { no };
             let children = eval_nodes(
                 vm,
                 actor_idx,
                 branch,
                 locals,
-                locals_snap,
-                scope_tag,
+                &mut branch_snap,
+                &branch_path,
                 in_svg,
                 drag_disabled,
                 derived_cache,
@@ -1660,6 +1690,7 @@ fn eval_node(
                 live_scopes,
                 ref_aliases,
             );
+            locals.truncate(saved);
             DesiredNode::If { taken, children }
         }
         Node::Each {
@@ -1718,6 +1749,8 @@ fn eval_node(
                 push_u64(&mut row_path, sibling_idx as u64);
                 row_path.push(':');
                 row_path.push_str(&key_val);
+                live_scopes.insert(row_path.clone());
+                vm.ensure_scope_mounted(actor_idx, &row_path);
                 locals.push(("$path".to_owned(), Value::Text(row_path.clone())));
                 let mut row_snap: Option<Arc<[(String, Value)]>> = None;
                 let row_children = eval_nodes(

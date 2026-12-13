@@ -336,14 +336,20 @@ fn parse_op_plan(val: &JsonValue, default_id: u32) -> Result<OpPlan, PlanError> 
             };
             let k = k_val.as_str().ok_or(PlanError::Invalid)?;
             let v = v_val.as_str().ok_or(PlanError::Invalid)?;
-            if !is_valid_header_name(k) || !is_valid_field_bytes(v.as_bytes()) {
+            if !is_valid_header_name(k)
+                || is_forbidden_actor_header(k)
+                || !is_valid_field_bytes(v.as_bytes())
+            {
+                return Err(PlanError::Invalid);
+            }
+            if fixed_headers.iter().any(|(existing, _)| existing == k) {
                 return Err(PlanError::Invalid);
             }
             fixed_headers.push((k.to_owned(), v.to_owned()));
         }
     }
 
-    let mut allowed_headers = Vec::new();
+    let mut allowed_headers: Vec<HeaderRule> = Vec::new();
     if let Some(ah_val) = val.get("allowed_headers")
         && !ah_val.is_null()
     {
@@ -356,7 +362,11 @@ fn parse_op_plan(val: &JsonValue, default_id: u32) -> Result<OpPlan, PlanError> 
                 .get("name")
                 .and_then(JsonValue::as_str)
                 .ok_or(PlanError::Invalid)?;
-            if !is_valid_header_name(name) || is_forbidden_actor_header(name) {
+            if !is_valid_header_name(name)
+                || is_forbidden_actor_header(name)
+                || fixed_headers.iter().any(|(existing, _)| existing == name)
+                || allowed_headers.iter().any(|existing| existing.name == name)
+            {
                 return Err(PlanError::Invalid);
             }
             let arg_field = h

@@ -1124,3 +1124,225 @@ fn five_hundred_step_incremental_scaling_is_constant_time() {
         "expected O(1) constant-time scaling (late/early ratio < 3.0), got {ratio:.2} (early={early_ns}ns, late={late_ns}ns)"
     );
 }
+
+#[test]
+fn over_five_thousand_call_issue_return_cycles_succeed_on_single_mount() {
+    let g = grant(1);
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+
+    assert_eq!(
+        step_frame(&mut broker, &enter(1)).1,
+        Observation::Value { slot: 0 }
+    );
+
+    let cycles = 5_005usize;
+    for cycle in 0..cycles {
+        let (rc_call, obs_call) = step_frame(&mut broker, &call(g, 1, 0));
+        assert_eq!(rc_call, i32::from(wire::OBS_OPENED));
+        let Observation::Opened {
+            call: inv,
+            slot: handle_slot,
+        } = obs_call
+        else {
+            panic!("cycle {cycle}: expected Opened, got {obs_call:?}");
+        };
+        assert_eq!(inv.invocation, cycle);
+
+        let (rc_issue, obs_issue) = step_frame(
+            &mut broker,
+            &issue_req(g, 1, inv.invocation, handle_slot, post_request()),
+        );
+        assert_eq!(rc_issue, i32::from(wire::OBS_DISPATCH));
+        assert!(matches!(obs_issue, Observation::Dispatch { .. }));
+
+        let (rc_ret, obs_ret) = step_frame(
+            &mut broker,
+            &frame(
+                adapter(g, 1, inv.invocation),
+                Command::Return {
+                    invocation: inv.invocation,
+                    value: vec![Atom::Data],
+                },
+            ),
+        );
+        assert_eq!(rc_ret, i32::from(wire::OBS_RETURNED));
+        assert_eq!(
+            obs_ret,
+            Observation::Returned {
+                invocation: inv.invocation
+            }
+        );
+    }
+
+    assert_eq!(broker.frame_count(), (1 + cycles * 3) as u32);
+}
+
+#[test]
+fn over_five_thousand_stream_deliver_items_succeed_on_single_mount() {
+    let g = grant(2); // stream grant
+    let mut broker = init_broker(g, &[post_plan()], 1_000_000);
+
+    assert_eq!(
+        step_frame(&mut broker, &enter(1)).1,
+        Observation::Value { slot: 0 }
+    );
+    let (rc_call, obs_call) = step_frame(&mut broker, &call(g, 1, 0));
+    assert_eq!(rc_call, i32::from(wire::OBS_OPENED));
+    let Observation::Opened {
+        call: inv,
+        slot: handle_slot,
+    } = obs_call
+    else {
+        panic!("expected Opened, got {obs_call:?}");
+    };
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, inv.invocation, handle_slot, post_request())
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+
+    let items = 5_005usize;
+    for item in 0..items {
+        let (rc, obs) = step_frame(
+            &mut broker,
+            &frame(
+                adapter(g, 1, inv.invocation),
+                Command::Deliver {
+                    invocation: inv.invocation,
+                    value: vec![Atom::Data],
+                },
+            ),
+        );
+        assert_eq!(rc, i32::from(wire::OBS_DELIVERED), "item {item}");
+        assert_eq!(
+            obs,
+            Observation::Delivered {
+                invocation: inv.invocation
+            }
+        );
+    }
+
+    let (rc_ret, obs_ret) = step_frame(
+        &mut broker,
+        &frame(
+            adapter(g, 1, inv.invocation),
+            Command::Return {
+                invocation: inv.invocation,
+                value: vec![Atom::Data],
+            },
+        ),
+    );
+    assert_eq!(rc_ret, i32::from(wire::OBS_RETURNED));
+    assert_eq!(
+        obs_ret,
+        Observation::Returned {
+            invocation: inv.invocation
+        }
+    );
+    assert_eq!(broker.frame_count(), (1 + 1 + 1 + items + 1) as u32);
+}
+
+#[test]
+fn header_name_and_value_binding_rejects_swapped_or_forged_names() {
+    let g = grant(1);
+    let mut rules = Vec::new();
+    let mut next_id = 0usize;
+    rules.push(FieldRule {
+        name: next_id,
+        channel: wire::CHANNEL_PATH,
+        max_bytes: 32,
+        fixed: Some(b"items".to_vec()),
+    });
+    next_id += 1;
+    // Fixed header: content-type: application/json
+    wire::push_header_field_rules(
+        &mut rules,
+        &mut next_id,
+        "content-type",
+        64,
+        Some(b"application/json"),
+    );
+    // Dynamic header with pinned name: x-trace-id: <dynamic>
+    wire::push_header_field_rules(&mut rules, &mut next_id, "x-trace-id", 64, None);
+
+    let plan = Plan {
+        origin: 1,
+        method: 1, // POST
+        credentials: 0,
+        request_bytes: 512,
+        fields: rules,
+    };
+
+    let make_req = |h1_name: &str, h1_val: &[u8], h2_name: &str, h2_val: &[u8]| {
+        let mut fields = Vec::new();
+        let mut fid = 0usize;
+        fields.push(Field {
+            name: fid,
+            channel: wire::CHANNEL_PATH,
+            value: b"items".to_vec(),
+        });
+        fid += 1;
+        wire::push_header_fields(&mut fields, &mut fid, h1_name, h1_val);
+        wire::push_header_fields(&mut fields, &mut fid, h2_name, h2_val);
+        Request {
+            origin: 1,
+            method: 1,
+            credentials: 0,
+            fields,
+            has_body: true,
+            body: b"{}".to_vec(),
+        }
+    };
+
+    let mut broker = init_broker(g, &[plan], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+
+    // Swapping fixed header name while keeping valid value MUST be denied!
+    let swapped_fixed = make_req("x-evil", b"application/json", "x-trace-id", b"tr-1");
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, swapped_fixed)).1,
+        Observation::Denied
+    );
+
+    // Swapping dynamic header name to a sensitive header (e.g. authorization) MUST be denied!
+    let swapped_dynamic = make_req(
+        "content-type",
+        b"application/json",
+        "authorization",
+        b"tr-1",
+    );
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, swapped_dynamic)).1,
+        Observation::Denied
+    );
+
+    // Wrong fixed header value MUST be denied!
+    let wrong_val = make_req("content-type", b"text/plain", "x-trace-id", b"tr-1");
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, wrong_val)).1,
+        Observation::Denied
+    );
+
+    // Control byte in dynamic header value MUST be denied!
+    let crlf_val = make_req(
+        "content-type",
+        b"application/json",
+        "x-trace-id",
+        b"tr-1\r\nx-injected: 1",
+    );
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, crlf_val)).1,
+        Observation::Denied
+    );
+
+    // Matching canonical header names & values succeed!
+    let valid = make_req("content-type", b"application/json", "x-trace-id", b"tr-1");
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, valid)).0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}

@@ -504,14 +504,14 @@ fn build_normalized_request(
         }
     };
 
-    // 5. Serialize normalized request payload JSON directly (no serde bloat).
+    // 5. Serialize canonical normalized request payload JSON directly (no serde bloat).
+    // Only the numeric HTTP `method` (0=GET..4=DELETE) verified by the broker is emitted;
+    // no divergent unchecked `method_name` string is included.
     let mut out = String::with_capacity(192 + body_bytes.len() * 4);
     out.push_str("{\"origin_id\":");
     push_u64(&mut out, u64::from(op.origin_id));
     out.push_str(",\"method\":");
     push_u64(&mut out, u64::from(op.method.code()));
-    out.push_str(",\"method_name\":");
-    write_json_str(&mut out, op.method.as_str());
     out.push_str(",\"credentials\":");
     push_u64(&mut out, u64::from(op.credentials));
     out.push_str(",\"path_segments\":[");

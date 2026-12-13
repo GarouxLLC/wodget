@@ -11,7 +11,8 @@ pub const WIR_MAGIC: [u8; 4] = *b"WIR1";
 pub const WIR_VERSION_V1: u32 = 1;
 pub const WIR_VERSION_V2: u32 = 2;
 pub const WIR_VERSION_V3: u32 = 3;
-pub const WIR_VERSION: u32 = 4;
+pub const WIR_VERSION_V4: u32 = 4;
+pub const WIR_VERSION: u32 = 5;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -87,11 +88,46 @@ pub struct Program {
     pub style_params: Vec<(String, String)>,
 }
 
+/// Checked runtime value schema encoded on `OperationSpec` in `WIR1` v5.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeSpec {
+    /// Tag 0: Unconstrained JSON value (still subject to JSON parse limits).
+    Any,
+    /// Tag 1: Null / unit (`Value::Null`).
+    Null,
+    /// Tag 2: Boolean (`Value::Bool`).
+    Bool,
+    /// Tag 3: Finite JSON number (`Value::Num`).
+    Number,
+    /// Tag 4: Finite integer JSON number (`Value::Num` with zero fractional part).
+    Int,
+    /// Tag 5: UTF-8 text string (`Value::Text`).
+    Text,
+    /// Tag 6: Named scalar validated via `Program.scalars`.
+    Scalar(String),
+    /// Tag 7: Homogeneous list.
+    List(Box<TypeSpec>),
+    /// Tag 8: Optional value (`Null` or inner).
+    Option(Box<TypeSpec>),
+    /// Tag 9: Closed record with exact field set.
+    Record(Vec<(String, TypeSpec)>),
+    /// Tag 10: Partial record (`Patch<R>`) where every present key must exist in `fields`.
+    Patch(Vec<(String, TypeSpec)>),
+    /// Tag 11: Tagged union `{"tag": "<name>", "value": <payload>}`.
+    Union(Vec<(String, TypeSpec)>),
+    /// Tag 12: Opaque host document (`0=Document`, `1=DocumentValue`, `2=DocText`).
+    Document(u8),
+    /// Tag 13: Uninhabited bottom type (`Never`) — rejects every value.
+    Never,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationSpec {
     pub name: String,
     pub kind: u8,
     pub invalidates: Vec<(Vec<String>, Option<String>)>,
+    pub output_type: Option<TypeSpec>,
+    pub item_type: Option<TypeSpec>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -809,6 +845,48 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    pub fn read_type_spec(&mut self, depth: usize) -> Result<TypeSpec, i32> {
+        if depth > MAX_AST_DEPTH {
+            return Err(ERR_LIMIT_EXCEEDED);
+        }
+        let next = depth + 1;
+        match self.read_u8()? {
+            0 => Ok(TypeSpec::Any),
+            1 => Ok(TypeSpec::Null),
+            2 => Ok(TypeSpec::Bool),
+            3 => Ok(TypeSpec::Number),
+            4 => Ok(TypeSpec::Int),
+            5 => Ok(TypeSpec::Text),
+            6 => Ok(TypeSpec::Scalar(self.read_str()?)),
+            7 => Ok(TypeSpec::List(Box::new(self.read_type_spec(next)?))),
+            8 => Ok(TypeSpec::Option(Box::new(self.read_type_spec(next)?))),
+            9 => Ok(TypeSpec::Record(self.read_vec(MAX_VEC_LEN, |d| {
+                let k = d.read_str()?;
+                let t = d.read_type_spec(next)?;
+                Ok((k, t))
+            })?)),
+            10 => Ok(TypeSpec::Patch(self.read_vec(MAX_VEC_LEN, |d| {
+                let k = d.read_str()?;
+                let t = d.read_type_spec(next)?;
+                Ok((k, t))
+            })?)),
+            11 => Ok(TypeSpec::Union(self.read_vec(MAX_VEC_LEN, |d| {
+                let tag = d.read_str()?;
+                let t = d.read_type_spec(next)?;
+                Ok((tag, t))
+            })?)),
+            12 => {
+                let doc_kind = self.read_u8()?;
+                if doc_kind > 2 {
+                    return Err(ERR_INVALID_TAG);
+                }
+                Ok(TypeSpec::Document(doc_kind))
+            }
+            13 => Ok(TypeSpec::Never),
+            _ => Err(ERR_INVALID_TAG),
+        }
+    }
+
     pub fn read_value(&mut self, depth: usize) -> Result<Value, i32> {
         if depth > MAX_AST_DEPTH {
             return Err(ERR_LIMIT_EXCEEDED);
@@ -1178,14 +1256,10 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if version != WIR_VERSION_V1
-        && version != WIR_VERSION_V2
-        && version != WIR_VERSION_V3
-        && version != WIR_VERSION
-    {
+    if !(WIR_VERSION_V1..=WIR_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
-    if version >= WIR_VERSION {
+    if version >= WIR_VERSION_V4 {
         let count = d.read_count(MAX_STRING_TABLE_LEN)?;
         let mut table = Vec::with_capacity(count.min(d.remaining() / 4));
         for _ in 0..count {
@@ -1196,15 +1270,30 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
 
     let scalars = d.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_scalar()?)))?;
     let operations = d.read_vec(MAX_VEC_LEN, |d| {
+        let name = d.read_str()?;
+        let kind = d.read_u8()?;
+        let invalidates = d.read_vec(MAX_VEC_LEN, |d2| {
+            Ok((
+                d2.read_vec(MAX_VEC_LEN, Decoder::read_str)?,
+                d2.read_opt(Decoder::read_str)?,
+            ))
+        })?;
+        let output_type = if version >= WIR_VERSION {
+            d.read_opt(|d2| d2.read_type_spec(0))?
+        } else {
+            None
+        };
+        let item_type = if version >= WIR_VERSION {
+            d.read_opt(|d2| d2.read_type_spec(0))?
+        } else {
+            None
+        };
         Ok(OperationSpec {
-            name: d.read_str()?,
-            kind: d.read_u8()?,
-            invalidates: d.read_vec(MAX_VEC_LEN, |d2| {
-                Ok((
-                    d2.read_vec(MAX_VEC_LEN, Decoder::read_str)?,
-                    d2.read_opt(Decoder::read_str)?,
-                ))
-            })?,
+            name,
+            kind,
+            invalidates,
+            output_type,
+            item_type,
         })
     })?;
     let data_stores = d.read_vec(MAX_VEC_LEN, |d| {
@@ -1651,6 +1740,55 @@ pub mod encode {
                     self.write_u8(7);
                     self.write_vec(values, |e, s| e.write_str(s));
                 }
+            }
+        }
+
+        pub fn write_type_spec(&mut self, ty: &TypeSpec) {
+            match ty {
+                TypeSpec::Any => self.write_u8(0),
+                TypeSpec::Null => self.write_u8(1),
+                TypeSpec::Bool => self.write_u8(2),
+                TypeSpec::Number => self.write_u8(3),
+                TypeSpec::Int => self.write_u8(4),
+                TypeSpec::Text => self.write_u8(5),
+                TypeSpec::Scalar(name) => {
+                    self.write_u8(6);
+                    self.write_str(name);
+                }
+                TypeSpec::List(elem) => {
+                    self.write_u8(7);
+                    self.write_type_spec(elem);
+                }
+                TypeSpec::Option(inner) => {
+                    self.write_u8(8);
+                    self.write_type_spec(inner);
+                }
+                TypeSpec::Record(fields) => {
+                    self.write_u8(9);
+                    self.write_vec(fields, |e, (k, t)| {
+                        e.write_str(k);
+                        e.write_type_spec(t);
+                    });
+                }
+                TypeSpec::Patch(fields) => {
+                    self.write_u8(10);
+                    self.write_vec(fields, |e, (k, t)| {
+                        e.write_str(k);
+                        e.write_type_spec(t);
+                    });
+                }
+                TypeSpec::Union(variants) => {
+                    self.write_u8(11);
+                    self.write_vec(variants, |e, (tag, t)| {
+                        e.write_str(tag);
+                        e.write_type_spec(t);
+                    });
+                }
+                TypeSpec::Document(kind) => {
+                    self.write_u8(12);
+                    self.write_u8(*kind);
+                }
+                TypeSpec::Never => self.write_u8(13),
             }
         }
 
@@ -2107,7 +2245,7 @@ pub mod encode {
         }
     }
 
-    fn write_program_body(e: &mut Encoder, program: &Program) {
+    fn write_program_body(e: &mut Encoder, program: &Program, include_v5_types: bool) {
         e.write_vec(&program.scalars, |e, (k, s)| {
             e.write_str(k);
             e.write_scalar(s);
@@ -2119,6 +2257,10 @@ pub mod encode {
                 e2.write_vec(queries, |e3, s| e3.write_str(s));
                 e2.write_opt(when, |e3, w| e3.write_str(w));
             });
+            if include_v5_types {
+                e.write_opt(&op.output_type, Encoder::write_type_spec);
+                e.write_opt(&op.item_type, Encoder::write_type_spec);
+            }
         });
         e.write_vec(&program.data_stores, |e, store| {
             e.write_str(&store.name);
@@ -2206,7 +2348,7 @@ pub mod encode {
 
     pub fn encode_program(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program);
+        write_program_body(&mut body, program, true);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2217,11 +2359,24 @@ pub mod encode {
         out.into_bytes()
     }
 
+    pub fn encode_program_v4(program: &Program) -> Vec<u8> {
+        let mut body = Encoder::with_string_table();
+        write_program_body(&mut body, program, false);
+        let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
+
+        let mut out = Encoder::new();
+        out.buf.extend_from_slice(&WIR_MAGIC);
+        out.write_u32(WIR_VERSION_V4);
+        out.write_vec(&table, |e, s| e.write_inline_str(s));
+        out.buf.extend_from_slice(&body.buf);
+        out.into_bytes()
+    }
+
     pub fn encode_program_v3(program: &Program) -> Vec<u8> {
         let mut e = Encoder::new();
         e.buf.extend_from_slice(&WIR_MAGIC);
         e.write_u32(WIR_VERSION_V3);
-        write_program_body(&mut e, program);
+        write_program_body(&mut e, program, false);
         e.into_bytes()
     }
 

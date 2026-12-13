@@ -1,6 +1,7 @@
 //! Bounded runtime value representation, scalar validation/normalization,
 //! structural comparison, and panic-free RFC 8259 JSON codec.
 
+use crate::ir_bin::TypeSpec;
 use std::{borrow::Borrow, cmp::Ordering, collections::BTreeMap, sync::Arc};
 
 /// Compact sorted-vector map replacing `BTreeMap` to eliminate per-type B-tree
@@ -1225,5 +1226,171 @@ impl<'a> JsonParser<'a> {
                 _ => return Err("expected ',' or '}' in json object"),
             }
         }
+    }
+}
+
+/// Validates and normalizes a decoded runtime [`Value`] against a checked `WIR1` v5 [`TypeSpec`].
+/// Rejects wrong types, extra/missing record fields, invalid scalars, unknown union variants,
+/// non-finite numbers, and excessive nesting depth without panicking.
+pub fn validate_value(
+    val: &Value,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+) -> Result<Value, &'static str> {
+    validate_value_depth(val, ty, scalars, 0)
+}
+
+fn validate_value_depth(
+    val: &Value,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    depth: usize,
+) -> Result<Value, &'static str> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("schema validation depth exceeded");
+    }
+    match ty {
+        TypeSpec::Any => Ok(val.clone()),
+        TypeSpec::Never => Err("value rejected by uninhabited type"),
+        TypeSpec::Null => {
+            if val.is_null() {
+                Ok(Value::Null)
+            } else {
+                Err("expected null")
+            }
+        }
+        TypeSpec::Bool => match val {
+            Value::Bool(b) => Ok(Value::Bool(*b)),
+            _ => Err("expected boolean"),
+        },
+        TypeSpec::Number => match val {
+            Value::Num(n) if n.is_finite() => Ok(Value::Num(*n)),
+            _ => Err("expected finite number"),
+        },
+        TypeSpec::Int => match val {
+            Value::Num(n) if n.is_finite() && n.fract() == 0.0 => Ok(Value::Num(*n)),
+            _ => Err("expected integer"),
+        },
+        TypeSpec::Text => match val {
+            Value::Text(s) if s.len() <= MAX_STR_BYTES => Ok(Value::Text(s.clone())),
+            _ => Err("expected text"),
+        },
+        TypeSpec::Scalar(name) => {
+            let Value::Text(s) = val else {
+                return Err("expected scalar string");
+            };
+            let Some((_, spec)) = scalars.iter().find(|(k, _)| k == name) else {
+                return Err("unknown scalar schema");
+            };
+            spec.normalize(s)
+                .map(Value::Text)
+                .ok_or("scalar validation failed")
+        }
+        TypeSpec::Option(inner) => {
+            if val.is_null() {
+                Ok(Value::Null)
+            } else {
+                validate_value_depth(val, inner, scalars, depth + 1)
+            }
+        }
+        TypeSpec::List(elem) => {
+            let Value::List(items) = val else {
+                return Err("expected list");
+            };
+            if items.len() > MAX_LIST_ITEMS {
+                return Err("list exceeds item limit");
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(validate_value_depth(item, elem, scalars, depth + 1)?);
+            }
+            Ok(Value::list(out))
+        }
+        TypeSpec::Record(schema_fields) => {
+            let Value::Record(actual) = val else {
+                return Err("expected record");
+            };
+            if actual.len() != schema_fields.len() {
+                return Err("record field count mismatch");
+            }
+            let mut out = Vec::with_capacity(schema_fields.len());
+            for (fname, fty) in schema_fields {
+                let Some((_, fval)) = actual.iter().find(|(k, _)| k == fname) else {
+                    return Err("missing required record field");
+                };
+                out.push((
+                    fname.clone(),
+                    validate_value_depth(fval, fty, scalars, depth + 1)?,
+                ));
+            }
+            Ok(Value::record(out))
+        }
+        TypeSpec::Patch(schema_fields) => {
+            let Value::Record(actual) = val else {
+                return Err("expected patch record");
+            };
+            if actual.len() > schema_fields.len() {
+                return Err("patch contains unknown fields");
+            }
+            let mut out = Vec::with_capacity(actual.len());
+            for (k, v) in actual.iter() {
+                let Some((_, fty)) = schema_fields.iter().find(|(fname, _)| fname == k) else {
+                    return Err("unknown patch field");
+                };
+                out.push((k.clone(), validate_value_depth(v, fty, scalars, depth + 1)?));
+            }
+            Ok(Value::record(out))
+        }
+        TypeSpec::Union(variants) => {
+            let Value::Record(actual) = val else {
+                return Err("expected tagged union");
+            };
+            if actual.len() != 2 {
+                return Err("union must have exactly tag and value fields");
+            }
+            let Some(Value::Text(tag)) = val.get_field("tag") else {
+                return Err("union missing string tag");
+            };
+            let Some(payload) = val.get_field("value") else {
+                return Err("union missing value field");
+            };
+            let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
+                return Err("unknown union variant");
+            };
+            let checked = validate_value_depth(payload, payload_ty, scalars, depth + 1)?;
+            Ok(Value::variant(tag.clone(), checked))
+        }
+        TypeSpec::Document(kind) => match kind {
+            0 | 1 => {
+                if val.is_doc_handle() {
+                    let dk = val.get_field("$doc_kind").and_then(Value::as_str);
+                    if matches!(dk, Some("doc_text")) {
+                        return Err("expected document handle, got doc_text");
+                    }
+                    Ok(val.clone())
+                } else if matches!(val, Value::Record(_))
+                    && (val.get_field("blocks").is_some() || val.get_field("version").is_some())
+                {
+                    Ok(val.clone())
+                } else {
+                    Err("expected document")
+                }
+            }
+            2 => {
+                if val.is_doc_handle() {
+                    let dk = val.get_field("$doc_kind").and_then(Value::as_str);
+                    if matches!(dk, None | Some("doc_text")) {
+                        Ok(val.clone())
+                    } else {
+                        Err("expected doc_text handle")
+                    }
+                } else if matches!(val, Value::Text(_)) {
+                    Ok(val.clone())
+                } else {
+                    Err("expected doc_text")
+                }
+            }
+            _ => Err("invalid document kind"),
+        },
     }
 }

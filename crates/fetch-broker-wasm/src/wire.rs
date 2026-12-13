@@ -16,6 +16,10 @@ pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_VEC_LEN: usize = 4096;
 pub const MAX_FRAMES: usize = 4096;
 
+pub const CHANNEL_PATH: u8 = 0;
+pub const CHANNEL_QUERY: u8 = 1;
+pub const CHANNEL_HEADER: u8 = 2;
+
 // Error status codes (< 0).
 pub const ERR_UNINITIALIZED: i32 = -1;
 pub const ERR_BAD_INPUT_LEN: i32 = -2;
@@ -892,4 +896,55 @@ pub fn encode_trace_report(out: &mut Vec<u8>, complete: bool, observations: &[Ob
     for &obs in observations {
         encode_observation(out, obs);
     }
+}
+
+/// Appends the canonical two-field broker `FieldRule` pair binding BOTH an HTTP
+/// header's lowercase ASCII name (`fixed: Some(lowercase_name)`) and its value
+/// (`fixed: fixed_value`) on `CHANNEL_HEADER`, advancing `next_field_id` by 2.
+pub fn push_header_field_rules(
+    rules: &mut Vec<FieldRule>,
+    next_field_id: &mut usize,
+    header_name: &str,
+    max_value_bytes: usize,
+    fixed_value: Option<&[u8]>,
+) {
+    let lower_name = header_name.to_ascii_lowercase().into_bytes();
+    let name_len = lower_name.len();
+    rules.push(FieldRule {
+        name: *next_field_id,
+        channel: CHANNEL_HEADER,
+        max_bytes: name_len,
+        fixed: Some(lower_name),
+    });
+    *next_field_id += 1;
+    rules.push(FieldRule {
+        name: *next_field_id,
+        channel: CHANNEL_HEADER,
+        max_bytes: max_value_bytes,
+        fixed: fixed_value.map(<[u8]>::to_vec),
+    });
+    *next_field_id += 1;
+}
+
+/// Appends the canonical two-field broker `Field` pair binding BOTH an HTTP
+/// header's lowercase ASCII name and its value on `CHANNEL_HEADER`, advancing
+/// `next_field_id` by 2.
+pub fn push_header_fields(
+    fields: &mut Vec<Field>,
+    next_field_id: &mut usize,
+    header_name: &str,
+    header_value: &[u8],
+) {
+    fields.push(Field {
+        name: *next_field_id,
+        channel: CHANNEL_HEADER,
+        value: header_name.to_ascii_lowercase().into_bytes(),
+    });
+    *next_field_id += 1;
+    fields.push(Field {
+        name: *next_field_id,
+        channel: CHANNEL_HEADER,
+        value: header_value.to_vec(),
+    });
+    *next_field_id += 1;
 }

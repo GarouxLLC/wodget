@@ -135,6 +135,8 @@ fn wir_roundtrip_and_malformed_rejection() {
             name: "move".into(),
             kind: OP_MUTATION,
             invalidates: vec![(vec!["page".into()], Some("Saved".into()))],
+            output_type: None,
+            item_type: None,
         }],
         data_stores: vec![DataStore {
             name: "shared".into(),
@@ -2651,6 +2653,8 @@ fn visibility_host_view_and_sync_clipboard_activation() {
             name: "clipboard_write".into(),
             kind: OP_MUTATION,
             invalidates: vec![],
+            output_type: None,
+            item_type: None,
         }],
         data_stores: vec![],
         functions: vec![],
@@ -3413,4 +3417,893 @@ fn core_profile_doc_call_returns_clean_disabled_error() {
         std::str::from_utf8(rt.output()).unwrap(),
         r#"{"ok":false,"error":"doc_engine_disabled"}"#
     );
+}
+
+#[test]
+fn wir_v5_typespec_roundtrip_and_v4_backwards_compatibility() {
+    use actor_wasm_runtime::ir_bin::{TypeSpec, encode::encode_program_v4};
+
+    let full_schema = TypeSpec::Record(vec![
+        ("any".into(), TypeSpec::Any),
+        ("unit".into(), TypeSpec::Null),
+        ("flag".into(), TypeSpec::Bool),
+        ("num".into(), TypeSpec::Number),
+        ("count".into(), TypeSpec::Int),
+        ("label".into(), TypeSpec::Text),
+        ("id".into(), TypeSpec::Scalar("Id".into())),
+        ("tags".into(), TypeSpec::List(Box::new(TypeSpec::Text))),
+        ("note".into(), TypeSpec::Option(Box::new(TypeSpec::Text))),
+        (
+            "patch".into(),
+            TypeSpec::Patch(vec![("title".into(), TypeSpec::Text)]),
+        ),
+        (
+            "status".into(),
+            TypeSpec::Union(vec![
+                ("Ok".into(), TypeSpec::Int),
+                ("Empty".into(), TypeSpec::Null),
+            ]),
+        ),
+        ("doc".into(), TypeSpec::Document(0)),
+        ("doc_val".into(), TypeSpec::Document(1)),
+        ("doc_txt".into(), TypeSpec::Document(2)),
+        (
+            "impossible".into(),
+            TypeSpec::Option(Box::new(TypeSpec::Never)),
+        ),
+    ]);
+
+    let program = Program {
+        scalars: vec![("Id".into(), ScalarSpec::Uuid)],
+        operations: vec![
+            OperationSpec {
+                name: "load_item".into(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: Some(full_schema.clone()),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "events".into(),
+                kind: OP_STREAM,
+                invalidates: vec![],
+                output_type: None,
+                item_type: Some(TypeSpec::Record(vec![("seq".into(), TypeSpec::Int)])),
+            },
+        ],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![empty_actor("typed")],
+        style_params: vec![],
+    };
+
+    // WIR1 v5 round-trip preserves both output_type and item_type identically.
+    let v5_bytes = encode_program(&program);
+    assert_eq!(&v5_bytes[..4], b"WIR1");
+    assert_eq!(
+        u32::from_le_bytes(v5_bytes[4..8].try_into().unwrap()),
+        actor_wasm_runtime::ir_bin::WIR_VERSION
+    );
+    let decoded_v5 = decode_program(&v5_bytes).expect("decode v5");
+    assert_eq!(decoded_v5, program);
+
+    // WIR1 v4 and v3 remain backwards-compatible, decoding with None output_type/item_type.
+    let v4_bytes = encode_program_v4(&program);
+    let decoded_v4 = decode_program(&v4_bytes).expect("decode v4");
+    assert_eq!(decoded_v4.operations[0].output_type, None);
+    assert_eq!(decoded_v4.operations[1].item_type, None);
+
+    let v3_bytes = actor_wasm_runtime::ir_bin::encode::encode_program_v3(&program);
+    let decoded_v3 = decode_program(&v3_bytes).expect("decode v3");
+    assert_eq!(decoded_v3.operations[0].output_type, None);
+}
+
+#[test]
+fn malformed_json_and_schema_mismatch_settle_cleanly_without_stranding() {
+    use actor_wasm_runtime::ir_bin::{LIFE_ACTOR, TypeSpec};
+
+    let mut actor = empty_actor("checked_outputs");
+    actor.state = vec![
+        ("outcome_tag".into(), Value::Text("idle".into())),
+        ("outcome_code".into(), Value::Text("".into())),
+        ("outcome_retry".into(), Value::Text("".into())),
+    ];
+    actor.resources = vec![
+        Resource {
+            name: "profile".into(),
+            operation: "get_profile".into(),
+            op_kind: OP_QUERY,
+            query: None,
+            argument: Expr::Record(vec![]),
+            when: None,
+            watch: None,
+            ready: None,
+            family: None,
+            cursor: None,
+            cache: None,
+            data_parents: vec![],
+        },
+        Resource {
+            name: "feed".into(),
+            operation: "stream_feed".into(),
+            op_kind: OP_STREAM,
+            query: None,
+            argument: Expr::Record(vec![]),
+            when: None,
+            watch: None,
+            ready: None,
+            family: None,
+            cursor: None,
+            cache: None,
+            data_parents: vec![],
+        },
+    ];
+    actor.resource_order = vec!["profile".into(), "feed".into()];
+    actor.actions = vec![Action {
+        name: "fetch_now".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![
+            Stmt::Await {
+                settled: true,
+                effect: OP_QUERY,
+                name: Some("res".into()),
+                operation: "get_profile".into(),
+                argument: Expr::Record(vec![]),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["outcome_tag".into()],
+                value: Expr::Field {
+                    base: Box::new(local("res")),
+                    name: "tag".into(),
+                },
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["outcome_code".into()],
+                value: Expr::Field {
+                    base: Box::new(Expr::Field {
+                        base: Box::new(local("res")),
+                        name: "value".into(),
+                    }),
+                    name: "code".into(),
+                },
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["outcome_retry".into()],
+                value: Expr::Field {
+                    base: Box::new(Expr::Field {
+                        base: Box::new(local("res")),
+                        name: "value".into(),
+                    }),
+                    name: "retry".into(),
+                },
+            },
+        ],
+    }];
+    actor.view = vec![
+        Node::Text {
+            value: Expr::Call {
+                name: "join".into(),
+                args: vec![
+                    Expr::List(vec![
+                        Expr::SrcResource {
+                            name: "profile".into(),
+                            member: "status".into(),
+                        },
+                        Expr::SrcResource {
+                            name: "profile".into(),
+                            member: "pending".into(),
+                        },
+                        Expr::SrcResource {
+                            name: "feed".into(),
+                            member: "status".into(),
+                        },
+                        Expr::SrcAction {
+                            name: "fetch_now".into(),
+                            member: "pending".into(),
+                        },
+                        state_expr(0, "outcome_tag"),
+                        state_expr(1, "outcome_code"),
+                        state_expr(2, "outcome_retry"),
+                    ]),
+                    lit_str("|"),
+                ],
+            },
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "fetch_now".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+    ];
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![
+            OperationSpec {
+                name: "get_profile".into(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: Some(TypeSpec::Record(vec![
+                    ("id".into(), TypeSpec::Int),
+                    ("name".into(), TypeSpec::Text),
+                ])),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "stream_feed".into(),
+                kind: OP_STREAM,
+                invalidates: vec![],
+                output_type: None,
+                item_type: Some(TypeSpec::Record(vec![("seq".into(), TypeSpec::Int)])),
+            },
+        ],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+    let profile_eid = mount
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                ..
+            } if operation == "get_profile" => Some(*effect_id),
+            _ => None,
+        })
+        .expect("profile fetch");
+    let feed_eid = mount
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                ..
+            } if operation == "stream_feed" => Some(*effect_id),
+            _ => None,
+        })
+        .expect("feed stream fetch");
+    let btn_lid = mount
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener { listener_id, .. } => Some(*listener_id),
+            _ => None,
+        })
+        .expect("button listener");
+
+    // 1. Malformed JSON on resource settles cleanly as error (not stuck loading) and removes pending effect!
+    let f_bad_res = deliver_ok(&mut rt, profile_eid, "{malformed json");
+    assert_eq!(f_bad_res.telemetry.active_effects, 1); // only stream_feed remains
+    assert!(f_bad_res.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text.starts_with("error|false|loading|false|idle")
+    )));
+
+    // 2. Wrong-shaped JSON on settled action settles as Failed { code: "protocol", retry: "never" }!
+    let f_click1 = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: btn_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    let act_eid1 = f_click1
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+            _ => None,
+        })
+        .expect("action fetch 1");
+    let f_wrong_shape = deliver_ok(&mut rt, act_eid1, r#"{"id":"not-an-int","name":"Ada"}"#);
+    assert_eq!(f_wrong_shape.telemetry.active_effects, 1);
+    assert!(f_wrong_shape.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text.ends_with("|false|Failed|protocol|never")
+    )));
+
+    // 3. Extra unexpected record key also rejected as protocol failure!
+    let f_click2 = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: btn_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    let act_eid2 = f_click2
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+            _ => None,
+        })
+        .expect("action fetch 2");
+    let f_extra_key = deliver_ok(&mut rt, act_eid2, r#"{"id":7,"name":"Ada","extra":true}"#);
+    assert_eq!(f_extra_key.telemetry.active_effects, 1);
+    assert!(f_extra_key.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text.ends_with("|false|Failed|protocol|never")
+    )));
+
+    // 4. Valid JSON takes the Returned path cleanly!
+    let f_click3 = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: btn_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    let act_eid3 = f_click3
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+            _ => None,
+        })
+        .expect("action fetch 3");
+    let f_valid = deliver_ok(&mut rt, act_eid3, r#"{"id":7,"name":"Ada"}"#);
+    assert!(f_valid.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text.contains("|false|Returned|")
+    )));
+
+    // 5. Stream resource: valid item succeeds, wrong-shaped item cancels stream & settles error!
+    let f_stream_ok = deliver_ok(&mut rt, feed_eid, r#"{"seq":1}"#);
+    assert_eq!(f_stream_ok.telemetry.active_effects, 1);
+    let f_stream_bad = deliver_ok(&mut rt, feed_eid, r#"{"seq":"bad"}"#);
+    assert_eq!(f_stream_bad.telemetry.active_effects, 0);
+    assert!(
+        f_stream_bad
+            .effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::Cancel { effect_id } if *effect_id == feed_eid))
+    );
+    assert!(f_stream_bad.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text.contains("|error|false|Returned|")
+    )));
+}
+
+#[test]
+fn dispatched_mutation_unknown_completion_settles_unknown_not_safe_retry() {
+    use actor_wasm_runtime::ir_bin::LIFE_ACTOR;
+
+    let mut actor = empty_actor("mutations");
+    actor.state = vec![
+        ("tag".into(), Value::Text("idle".into())),
+        ("detail".into(), Value::Text("".into())),
+    ];
+    actor.actions = vec![Action {
+        name: "save".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![
+            Stmt::Await {
+                settled: true,
+                effect: OP_MUTATION,
+                name: Some("res".into()),
+                operation: "save_record".into(),
+                argument: Expr::Record(vec![]),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["tag".into()],
+                value: Expr::Field {
+                    base: Box::new(local("res")),
+                    name: "tag".into(),
+                },
+            },
+            Stmt::Match {
+                is_option: false,
+                value: local("res"),
+                arms: vec![
+                    MatchArm {
+                        pattern: MatchPattern::Named("Unknown".into()),
+                        binding: Some("u".into()),
+                        body: vec![Stmt::Set {
+                            scope: None,
+                            path: vec!["detail".into()],
+                            value: Expr::Field {
+                                base: Box::new(local("u")),
+                                name: "id".into(),
+                            },
+                        }],
+                    },
+                    MatchArm {
+                        pattern: MatchPattern::Named("Failed".into()),
+                        binding: Some("f".into()),
+                        body: vec![Stmt::Set {
+                            scope: None,
+                            path: vec!["detail".into()],
+                            value: Expr::Binary {
+                                op: BinaryOp::Add,
+                                lhs: Box::new(Expr::Binary {
+                                    op: BinaryOp::Add,
+                                    lhs: Box::new(Expr::Field {
+                                        base: Box::new(local("f")),
+                                        name: "code".into(),
+                                    }),
+                                    rhs: Box::new(lit_str(":")),
+                                }),
+                                rhs: Box::new(Expr::Field {
+                                    base: Box::new(local("f")),
+                                    name: "retry".into(),
+                                }),
+                            },
+                        }],
+                    },
+                    MatchArm {
+                        pattern: MatchPattern::Default,
+                        binding: None,
+                        body: vec![Stmt::Set {
+                            scope: None,
+                            path: vec!["detail".into()],
+                            value: lit_str("other"),
+                        }],
+                    },
+                ],
+            },
+        ],
+    }];
+    actor.view = vec![
+        Node::Text {
+            value: Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(state_expr(0, "tag")),
+                    rhs: Box::new(lit_str("|")),
+                }),
+                rhs: Box::new(state_expr(1, "detail")),
+            },
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "save".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+    ];
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![OperationSpec {
+            name: "save_record".into(),
+            kind: OP_MUTATION,
+            invalidates: vec![],
+            output_type: None,
+            item_type: None,
+        }],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+    let btn_lid = mount
+        .patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener { listener_id, .. } => Some(*listener_id),
+            _ => None,
+        })
+        .expect("button listener");
+
+    let trigger_and_error = |rt: &mut Runtime, code: &str| -> String {
+        let f = dispatch(
+            rt,
+            EventInput::DomEvent {
+                listener_id: btn_lid,
+                payload: EventPayload::None { mods: 0 },
+            },
+        );
+        let eid = f
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+                _ => None,
+            })
+            .expect("mutation fetch");
+        let f_err = deliver_err(rt, eid, code, "err");
+        f_err
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
+
+    // Dispatched mutation without refusal evidence -> Outcome::Unknown (NEVER Failed retry:safe).
+    let txt_unknown = trigger_and_error(&mut rt, "unknown_completion");
+    assert!(
+        txt_unknown.starts_with("Unknown|effect-"),
+        "expected Unknown receipt, got {txt_unknown}"
+    );
+    let txt_unknown_alias = trigger_and_error(&mut rt, "unknown");
+    assert!(
+        txt_unknown_alias.starts_with("Unknown|effect-"),
+        "expected Unknown receipt, got {txt_unknown_alias}"
+    );
+
+    // Explicit refusal / pre-dispatch / auth codes map cleanly.
+    assert_eq!(trigger_and_error(&mut rt, "denied"), "Failed|denied:never");
+    assert_eq!(
+        trigger_and_error(&mut rt, "auth_required"),
+        "Failed|auth_required:explicit"
+    );
+    assert_eq!(
+        trigger_and_error(&mut rt, "conflict"),
+        "Failed|conflict:safe"
+    );
+    assert_eq!(
+        trigger_and_error(&mut rt, "DOCUMENT_OWNER"),
+        "Failed|protocol:never"
+    );
+}
+
+#[test]
+fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses() {
+    use actor_wasm_runtime::ir_bin::{LIFE_ACTOR, LIFE_SCOPE, UnaryOp};
+
+    let mut actor = empty_actor("scoped_ownership");
+    actor.state = vec![
+        ("show".into(), Value::Bool(true)),
+        ("applied".into(), Value::Bool(false)),
+        ("actor_done".into(), Value::Bool(false)),
+    ];
+    actor.scope_fields = vec![(0, vec![("draft".into(), Value::Text("v1".into()))])];
+    actor.actions = vec![
+        Action {
+            name: "toggle".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Set {
+                scope: None,
+                path: vec!["show".into()],
+                value: Expr::Unary {
+                    op: UnaryOp::Not,
+                    val: Box::new(state_expr(0, "show")),
+                },
+            }],
+        },
+        // Scope-owned two-step action: Await step1 -> set applied=true -> Await step2!
+        Action {
+            name: "scoped_save".into(),
+            scope: Some(0),
+            concurrency: CONC_DROP,
+            lifetime: LIFE_SCOPE,
+            params: vec!["scope_id".into()],
+            body: vec![
+                Stmt::Await {
+                    settled: true,
+                    effect: OP_QUERY,
+                    name: Some("r1".into()),
+                    operation: "step1".into(),
+                    argument: Expr::Record(vec![]),
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["applied".into()],
+                    value: Expr::Literal(Value::Bool(true)),
+                },
+                Stmt::Await {
+                    settled: true,
+                    effect: OP_MUTATION,
+                    name: Some("r2".into()),
+                    operation: "step2_mutation".into(),
+                    argument: Expr::Record(vec![]),
+                },
+            ],
+        },
+        // Actor-lifetime action triggered from inside scope MUST survive scope unmount!
+        Action {
+            name: "actor_bg".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![
+                Stmt::Await {
+                    settled: true,
+                    effect: OP_QUERY,
+                    name: Some("bg".into()),
+                    operation: "bg_op".into(),
+                    argument: Expr::Record(vec![]),
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["actor_done".into()],
+                    value: Expr::Literal(Value::Bool(true)),
+                },
+            ],
+        },
+    ];
+    actor.view = vec![
+        Node::Text {
+            value: Expr::Call {
+                name: "join".into(),
+                args: vec![
+                    Expr::List(vec![
+                        state_expr(0, "show"),
+                        state_expr(1, "applied"),
+                        state_expr(2, "actor_done"),
+                        Expr::SrcAction {
+                            name: "scoped_save".into(),
+                            member: "pending".into(),
+                        },
+                    ]),
+                    lit_str("|"),
+                ],
+            },
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "toggle".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "toggle".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::If {
+            condition: state_expr(0, "show"),
+            yes: vec![Node::Scope {
+                name: "Editor".into(),
+                instance: 0,
+                reference_aliases: vec![],
+                children: vec![
+                    Node::Element {
+                        tag: "button".into(),
+                        attributes: vec![("id".into(), "save".into())],
+                        binding: None,
+                        events: vec![(
+                            "click".into(),
+                            EventBinding {
+                                action: "scoped_save".into(),
+                                arguments: vec![local("$scope0")],
+                                policy: None,
+                                activation: None,
+                            },
+                        )],
+                        dynamic: vec![],
+                        children: vec![],
+                    },
+                    Node::Element {
+                        tag: "button".into(),
+                        attributes: vec![("id".into(), "bg".into())],
+                        binding: None,
+                        events: vec![(
+                            "click".into(),
+                            EventBinding {
+                                action: "actor_bg".into(),
+                                arguments: vec![],
+                                policy: None,
+                                activation: None,
+                            },
+                        )],
+                        dynamic: vec![],
+                        children: vec![],
+                    },
+                ],
+            }],
+            no: vec![],
+        },
+    ];
+
+    let program = Program {
+        scalars: vec![],
+        operations: vec![
+            OperationSpec {
+                name: "step1".into(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+            OperationSpec {
+                name: "step2_mutation".into(),
+                kind: OP_MUTATION,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+            OperationSpec {
+                name: "bg_op".into(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            },
+        ],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+    let find_button_lid = |patches: &[PatchOp], id_val: &str| -> u32 {
+        let nid = patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetAttr {
+                    node_id,
+                    name,
+                    value,
+                } if name == "id" && value == id_val => Some(*node_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing button {id_val}"));
+        patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetEventListener {
+                    node_id,
+                    listener_id,
+                    ..
+                } if *node_id == nid => Some(*listener_id),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing listener for {id_val}"))
+    };
+
+    let toggle_lid = find_button_lid(&mount.patches, "toggle");
+    let save_lid = find_button_lid(&mount.patches, "save");
+    let bg_lid = find_button_lid(&mount.patches, "bg");
+
+    // 1. Start both scope-owned `scoped_save` and actor-lifetime `actor_bg`.
+    let f_save = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: save_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    let save_eid = f_save
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                ..
+            } if operation == "step1" => Some(*effect_id),
+            _ => None,
+        })
+        .expect("step1 fetch");
+    assert!(f_save.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "true|false|false|true"
+    )));
+
+    let f_bg = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: bg_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    let bg_eid = f_bg
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                ..
+            } if operation == "bg_op" => Some(*effect_id),
+            _ => None,
+        })
+        .expect("bg_op fetch");
+    assert_eq!(f_bg.telemetry.active_effects, 2);
+
+    // 2. Unmount the scope (`show = false`):
+    //    - `scoped_save` MUST be cancelled (EffectIntent::Cancel emitted, pending=false).
+    //    - `actor_bg` (LIFE_ACTOR) MUST survive!
+    let f_unmount = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: toggle_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    assert!(
+        f_unmount
+            .effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::Cancel { effect_id } if *effect_id == save_eid)),
+        "expected Cancel for scope-owned effect {save_eid}, got {:?}",
+        f_unmount.effects
+    );
+    assert!(
+        !f_unmount
+            .effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::Cancel { effect_id } if *effect_id == bg_eid)),
+        "actor-lifetime effect {bg_eid} must not be cancelled on scope unmount"
+    );
+    assert_eq!(f_unmount.telemetry.active_effects, 1);
+    assert!(f_unmount.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "false|false|false|false"
+    )));
+
+    // 3. Remount the scope (`show = true`) under a new generation.
+    let f_remount = dispatch(
+        &mut rt,
+        EventInput::DomEvent {
+            listener_id: toggle_lid,
+            payload: EventPayload::None { mods: 0 },
+        },
+    );
+    assert!(f_remount.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "true|false|false|false"
+    )));
+
+    // 4. Late response to the retired `save_eid` MUST be completely ignored:
+    //    must NOT mutate `applied`, must NOT emit follow-up `step2_mutation`!
+    let f_late = deliver_ok(&mut rt, save_eid, r#"{"ok":true}"#);
+    assert!(
+        f_late.effects.is_empty(),
+        "late response to retired scope must never issue follow-up mutation: {:?}",
+        f_late.effects
+    );
+    assert!(f_late.patches.is_empty());
+
+    // 5. Actor-lifetime `bg_eid` still completes cleanly after unmount/remount!
+    let f_bg_done = deliver_ok(&mut rt, bg_eid, r#"{"done":true}"#);
+    assert_eq!(f_bg_done.telemetry.active_effects, 0);
+    assert!(f_bg_done.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetText { text, .. } if text == "true|false|true|false"
+    )));
 }

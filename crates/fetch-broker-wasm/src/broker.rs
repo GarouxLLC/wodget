@@ -6,7 +6,7 @@ use fetch_boundary_checked::{
 };
 
 use crate::wire::{
-    self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_FRAMES, MAX_INPUT_BYTES,
+    self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES,
 };
 
 struct Session {
@@ -110,7 +110,7 @@ impl Broker {
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
-        if session.machine.step_count() >= MAX_FRAMES {
+        if session.machine.step_count() >= (u32::MAX as usize) {
             return ERR_LIMIT_EXCEEDED;
         }
         let frame = match wire::decode_frame(bytes) {

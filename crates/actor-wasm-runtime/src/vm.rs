@@ -10,11 +10,13 @@ use crate::doc_engine::DocEngine;
 use crate::{
     ir_bin::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
-        EventPayload, Expr, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
-        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, UnaryOp,
+        EventPayload, Expr, LIFE_SCOPE, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
+        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, TypeSpec,
+        UnaryOp,
     },
     value::{
         FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, Value, parse_json, push_u64,
+        validate_value,
     },
 };
 use std::{
@@ -137,11 +139,18 @@ pub struct ResourceRuntime {
     pub force_keys: IndexedSet<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct QueuedAction {
+    pub args: Vec<Value>,
+    pub scope_tag: Option<String>,
+    pub scope_gen: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ActionRuntime {
     pub active_count: u32,
     pub error: Option<String>,
-    pub queue: VecDeque<Vec<Value>>,
+    pub queue: VecDeque<QueuedAction>,
 }
 
 #[derive(Clone, Debug)]
@@ -149,6 +158,8 @@ pub struct ActorRuntime {
     pub state: Vec<Value>,
     pub state_indices: FlatMap<String, usize>,
     pub scope_state: IndexedMap<String, FlatMap<String, Value>>,
+    pub scope_generations: IndexedMap<String, u64>,
+    pub next_scope_gen: u64,
     pub resources: FlatMap<String, ResourceRuntime>,
     pub actions: FlatMap<String, ActionRuntime>,
     pub ref_aliases: IndexedMap<String, String>,
@@ -181,6 +192,8 @@ enum ExecFrame {
 pub struct ActionExecution {
     pub actor_idx: usize,
     pub action_name: String,
+    pub scope_tag: Option<String>,
+    pub scope_gen: u64,
     pub locals: Vec<(String, Value)>,
     frames: Vec<ExecFrame>,
     emitted: Vec<(String, Vec<Value>)>,
@@ -196,22 +209,59 @@ pub enum PendingEffect {
         append: bool,
         is_stream: bool,
         input: Value,
+        operation: String,
+        scope_tag: Option<String>,
+        scope_gen: u64,
     },
     ActionAwait {
         actor_idx: usize,
         execution: ActionExecution,
         settled: bool,
+        op_kind: u8,
         bind_name: Option<String>,
         operation: String,
+        scope_tag: Option<String>,
+        scope_gen: u64,
     },
     Activation {
         actor_idx: usize,
         action: String,
         arguments: Vec<Expr>,
         locals: Vec<(String, Value)>,
-        scope_tag: String,
+        scope_tag: Option<String>,
+        scope_gen: u64,
         operation: String,
     },
+}
+
+impl PendingEffect {
+    pub fn actor_idx(&self) -> usize {
+        match self {
+            Self::ResourceQuery { actor_idx, .. }
+            | Self::ActionAwait { actor_idx, .. }
+            | Self::Activation { actor_idx, .. } => *actor_idx,
+        }
+    }
+
+    pub fn scope_owner(&self) -> (Option<&str>, u64) {
+        match self {
+            Self::ResourceQuery {
+                scope_tag,
+                scope_gen,
+                ..
+            }
+            | Self::ActionAwait {
+                scope_tag,
+                scope_gen,
+                ..
+            }
+            | Self::Activation {
+                scope_tag,
+                scope_gen,
+                ..
+            } => (scope_tag.as_deref(), *scope_gen),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -279,6 +329,8 @@ impl Vm {
                 state,
                 state_indices,
                 scope_state: IndexedMap::new(),
+                scope_generations: IndexedMap::new(),
+                next_scope_gen: 1,
                 resources,
                 actions,
                 ref_aliases: IndexedMap::new(),
@@ -399,7 +451,60 @@ impl Vm {
         self.out_effects.push(intent);
     }
 
+    pub fn ensure_scope_mounted(&mut self, actor_idx: usize, scope_path: &str) -> u64 {
+        if scope_path.is_empty() {
+            return 0;
+        }
+        let Some(actor_rt) = self.actors.get_mut(actor_idx) else {
+            return 0;
+        };
+        if let Some(&scope_gen) = actor_rt.scope_generations.get(scope_path) {
+            return scope_gen;
+        }
+        let scope_gen = actor_rt.next_scope_gen;
+        actor_rt.next_scope_gen = scope_gen.wrapping_add(1).max(1);
+        actor_rt
+            .scope_generations
+            .insert(scope_path.to_owned(), scope_gen);
+        scope_gen
+    }
+
+    pub fn scope_generation(&self, actor_idx: usize, scope_path: &str) -> Option<u64> {
+        if scope_path.is_empty() {
+            return None;
+        }
+        self.actors
+            .get(actor_idx)?
+            .scope_generations
+            .get(scope_path)
+            .copied()
+    }
+
+    pub fn is_scope_live(&self, actor_idx: usize, scope_tag: Option<&str>, scope_gen: u64) -> bool {
+        match scope_tag {
+            None => true,
+            Some(tag) => scope_gen != 0 && self.scope_generation(actor_idx, tag) == Some(scope_gen),
+        }
+    }
+
+    fn resolve_mounted_scope(&self, actor_idx: usize, scope_path: &str) -> Option<(String, u64)> {
+        if scope_path.is_empty() {
+            return None;
+        }
+        let mut cur = scope_path;
+        loop {
+            if let Some(scope_gen) = self.scope_generation(actor_idx, cur) {
+                return Some((cur.to_owned(), scope_gen));
+            }
+            match cur.rfind('/') {
+                Some(idx) if idx > 0 => cur = &cur[..idx],
+                _ => return None,
+            }
+        }
+    }
+
     pub fn ensure_scope_initialized(&mut self, actor_idx: usize, use_id: u32, scope_path: &str) {
+        self.ensure_scope_mounted(actor_idx, scope_path);
         let program = Arc::clone(&self.program);
         let Some((_, defaults)) = program
             .actors
@@ -432,14 +537,112 @@ impl Vm {
     }
 
     pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &IndexedSet<String>) {
+        let mut scopes_pruned = false;
         if let Some(actor_rt) = self.actors.get_mut(actor_idx) {
-            let before = actor_rt.scope_state.len();
+            let before_state = actor_rt.scope_state.len();
             actor_rt
                 .scope_state
                 .retain(|path, _| live_paths.contains(path.as_str()));
-            if actor_rt.scope_state.len() != before {
+            let before_gens = actor_rt.scope_generations.len();
+            actor_rt
+                .scope_generations
+                .retain(|path, _| live_paths.contains(path.as_str()));
+            if actor_rt.scope_state.len() != before_state
+                || actor_rt.scope_generations.len() != before_gens
+            {
                 actor_rt.revision = actor_rt.revision.wrapping_add(1).max(1);
+                scopes_pruned = true;
             }
+        } else {
+            return;
+        }
+
+        // Cancel and drop all pending effects whose owning scope is no longer live
+        // (either unmounted or remounted under a newer generation).
+        let stale_ids: Vec<u32> = self
+            .pending_effects
+            .iter()
+            .filter_map(|(&id, eff)| {
+                if eff.actor_idx() != actor_idx {
+                    return None;
+                }
+                let (scope_tag, scope_gen) = eff.scope_owner();
+                (scope_tag.is_some() && !self.is_scope_live(actor_idx, scope_tag, scope_gen))
+                    .then_some(id)
+            })
+            .collect();
+
+        let mut actions_to_drain: Vec<String> = Vec::new();
+        let mut cancelled_any_action = false;
+        for id in stale_ids {
+            let Some(eff) = self.pending_effects.remove(&id) else {
+                continue;
+            };
+            self.push_effect(EffectIntent::Cancel { effect_id: id });
+            match eff {
+                PendingEffect::ActionAwait { execution, .. } => {
+                    if let Some(rt) = self.actors[actor_idx]
+                        .actions
+                        .get_mut(&execution.action_name)
+                    {
+                        rt.active_count = rt.active_count.saturating_sub(1);
+                        if rt.active_count == 0
+                            && !rt.queue.is_empty()
+                            && !actions_to_drain.contains(&execution.action_name)
+                        {
+                            actions_to_drain.push(execution.action_name.clone());
+                        }
+                    }
+                    cancelled_any_action = true;
+                }
+                PendingEffect::ResourceQuery {
+                    resource_name,
+                    family_key,
+                    generation,
+                    ..
+                } => {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&resource_name) {
+                        let cell = match &family_key {
+                            Some(k) => rt.members.get_mut(k),
+                            None => Some(&mut rt.root),
+                        };
+                        if let Some(cell) = cell
+                            && cell.generation == generation
+                        {
+                            cell.pending = false;
+                            cell.appending = false;
+                            cell.active_effect = None;
+                            cell.status = "cancelled".to_owned();
+                            cell.revision = cell.revision.wrapping_add(1);
+                        }
+                    }
+                    scopes_pruned = true;
+                }
+                PendingEffect::Activation { .. } => {}
+            }
+        }
+
+        // Prune queued actions whose owning scope has been retired.
+        let live_gens: Vec<(String, u64)> = self.actors[actor_idx]
+            .scope_generations
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        for rt in self.actors[actor_idx].actions.values_mut() {
+            rt.queue.retain(|q| match &q.scope_tag {
+                None => true,
+                Some(tag) => live_gens.iter().any(|(k, g)| k == tag && *g == q.scope_gen),
+            });
+        }
+
+        if cancelled_any_action {
+            self.mark_actor_action_changed(actor_idx);
+        } else if scopes_pruned {
+            self.mark_actor_mutated(actor_idx);
+        }
+
+        for action_name in actions_to_drain {
+            self.drain_next_queued_action(actor_idx, &action_name, 0);
         }
     }
 
@@ -2190,6 +2393,9 @@ impl Vm {
                 append: false,
                 is_stream,
                 input,
+                operation: res_def.operation.clone(),
+                scope_tag: None,
+                scope_gen: 0,
             },
         );
         self.push_effect(EffectIntent::Fetch {
@@ -2275,6 +2481,9 @@ impl Vm {
                 append: true,
                 is_stream: false,
                 input: next_req,
+                operation: res_def.operation.clone(),
+                scope_tag: None,
+                scope_gen: 0,
             },
         );
         self.push_effect(EffectIntent::Fetch {
@@ -2355,7 +2564,20 @@ impl Vm {
     }
 
     pub fn dispatch_action(&mut self, actor_idx: usize, action_name: &str, args: Vec<Value>) {
-        self.dispatch_action_depth(actor_idx, action_name, args, 0);
+        self.dispatch_action_in_scope(actor_idx, action_name, args, None);
+    }
+
+    pub fn dispatch_action_in_scope(
+        &mut self,
+        actor_idx: usize,
+        action_name: &str,
+        args: Vec<Value>,
+        caller_scope: Option<&str>,
+    ) {
+        let resolved = caller_scope
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.to_owned(), self.scope_generation(actor_idx, s)));
+        self.dispatch_action_depth(actor_idx, action_name, args, resolved, 0);
     }
 
     fn dispatch_action_depth(
@@ -2363,6 +2585,7 @@ impl Vm {
         actor_idx: usize,
         action_name: &str,
         args: Vec<Value>,
+        caller_scope: Option<(String, Option<u64>)>,
         emit_depth: usize,
     ) {
         if emit_depth > MAX_EMIT_DEPTH {
@@ -2375,6 +2598,42 @@ impl Vm {
             .and_then(|a| a.actions.iter().find(|act| act.name == action_name))
         else {
             return;
+        };
+
+        // Determine execution scope ownership matching Classic Wodget's action lifetime rules:
+        // - Component-scoped actions (`action_def.scope.is_some()`) are always owned by that scope.
+        // - `LIFE_SCOPE` actions dispatched from a mounted scope are owned by that scope instance.
+        // - `LIFE_ACTOR` actor-level actions detach (`scope_tag = None`) and outlive UI scopes.
+        let (owner_scope_tag, owner_scope_gen) = if action_def.scope.is_some() {
+            let scope_path = args
+                .first()
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| caller_scope.as_ref().map(|(s, _)| s.clone()));
+            match scope_path {
+                Some(path) => match self.resolve_mounted_scope(actor_idx, &path) {
+                    Some((mounted, scope_gen)) => (Some(mounted), scope_gen),
+                    None => return, // Unmounted/stale component scope: refuse admission.
+                },
+                None => (None, 0),
+            }
+        } else if action_def.lifetime == LIFE_SCOPE {
+            match caller_scope {
+                Some((path, Some(scope_gen))) => {
+                    if !self.is_scope_live(actor_idx, Some(path.as_str()), scope_gen) {
+                        return;
+                    }
+                    (Some(path), scope_gen)
+                }
+                Some((path, None)) => match self.resolve_mounted_scope(actor_idx, &path) {
+                    Some((mounted, scope_gen)) => (Some(mounted), scope_gen),
+                    None => return, // Caller's scope is already unmounted.
+                },
+                None => (None, 0),
+            }
+        } else {
+            (None, 0)
         };
 
         let concurrency = action_def.concurrency;
@@ -2393,7 +2652,11 @@ impl Vm {
                     if let Some(rt) = self.actors[actor_idx].actions.get_mut(action_name)
                         && rt.queue.len() < MAX_ACTION_QUEUE
                     {
-                        rt.queue.push_back(args);
+                        rt.queue.push_back(QueuedAction {
+                            args,
+                            scope_tag: owner_scope_tag,
+                            scope_gen: owner_scope_gen,
+                        });
                     }
                     return;
                 }
@@ -2401,7 +2664,38 @@ impl Vm {
             }
         }
 
-        self.start_action_now(actor_idx, action_def, args, emit_depth);
+        self.start_action_now(
+            actor_idx,
+            action_def,
+            args,
+            owner_scope_tag,
+            owner_scope_gen,
+            emit_depth,
+        );
+    }
+
+    fn drain_next_queued_action(&mut self, actor_idx: usize, action_name: &str, emit_depth: usize) {
+        loop {
+            let next_queued = if let Some(rt) = self.actors[actor_idx].actions.get_mut(action_name)
+            {
+                if rt.active_count == 0 {
+                    rt.queue.pop_front()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(queued) = next_queued else {
+                return;
+            };
+            if !self.is_scope_live(actor_idx, queued.scope_tag.as_deref(), queued.scope_gen) {
+                continue;
+            }
+            let caller = queued.scope_tag.map(|tag| (tag, Some(queued.scope_gen)));
+            self.dispatch_action_depth(actor_idx, action_name, queued.args, caller, emit_depth);
+            return;
+        }
     }
 
     fn start_action_now(
@@ -2409,6 +2703,8 @@ impl Vm {
         actor_idx: usize,
         action_def: &Action,
         args: Vec<Value>,
+        scope_tag: Option<String>,
+        scope_gen: u64,
         emit_depth: usize,
     ) {
         self.actions_total = self.actions_total.saturating_add(1);
@@ -2433,6 +2729,8 @@ impl Vm {
         let exec = ActionExecution {
             actor_idx,
             action_name: action_def.name.clone(),
+            scope_tag,
+            scope_gen,
             locals,
             frames: vec![ExecFrame::Block {
                 stmts: action_def.body.clone(),
@@ -2505,28 +2803,28 @@ impl Vm {
         }
 
         // Action finished!
-        let next_queued =
-            if let Some(rt) = self.actors[actor_idx].actions.get_mut(&exec.action_name) {
-                rt.active_count = rt.active_count.saturating_sub(1);
-                if rt.active_count == 0 {
-                    rt.queue.pop_front()
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+        if let Some(rt) = self.actors[actor_idx].actions.get_mut(&exec.action_name) {
+            rt.active_count = rt.active_count.saturating_sub(1);
+        }
         self.mark_actor_action_changed(actor_idx);
 
-        // Deliver any emitted component outputs.
+        // Deliver any emitted component outputs (preserving owner scope if still live).
+        let emit_owner = exec
+            .scope_tag
+            .as_ref()
+            .map(|tag| (tag.clone(), Some(exec.scope_gen)));
         for (target_action, target_args) in exec.emitted {
-            self.dispatch_action_depth(actor_idx, &target_action, target_args, emit_depth + 1);
+            self.dispatch_action_depth(
+                actor_idx,
+                &target_action,
+                target_args,
+                emit_owner.clone(),
+                emit_depth + 1,
+            );
         }
 
-        // Start next queued execution if any.
-        if let Some(queued_args) = next_queued {
-            self.dispatch_action_depth(actor_idx, &exec.action_name, queued_args, emit_depth + 1);
-        }
+        // Start next live queued execution if any.
+        self.drain_next_queued_action(actor_idx, &exec.action_name, emit_depth + 1);
     }
 
     /// Executes a single statement. Returns `true` if the execution suspended on `Stmt::Await`.
@@ -2644,9 +2942,13 @@ impl Vm {
                 }
                 let effect_id = self.alloc_effect_id();
                 let body_json = arg_val.to_json_string();
+                let scope_tag = exec.scope_tag.clone();
+                let scope_gen = exec.scope_gen;
                 let suspended = ActionExecution {
                     actor_idx: exec.actor_idx,
                     action_name: exec.action_name.clone(),
+                    scope_tag: scope_tag.clone(),
+                    scope_gen,
                     locals: std::mem::take(&mut exec.locals),
                     frames: std::mem::take(&mut exec.frames),
                     emitted: std::mem::take(&mut exec.emitted),
@@ -2657,8 +2959,11 @@ impl Vm {
                         actor_idx,
                         execution: suspended,
                         settled,
+                        op_kind: effect,
                         bind_name: name,
                         operation: operation.clone(),
+                        scope_tag,
+                        scope_gen,
                     },
                 );
                 self.push_effect(EffectIntent::Fetch {
@@ -2943,8 +3248,20 @@ impl Vm {
         self.mark_actor_action_changed(actor_idx);
     }
 
+    fn operation_schema(&self, operation: &str, is_stream: bool) -> Option<TypeSpec> {
+        let op = self
+            .program
+            .operations
+            .iter()
+            .find(|o| o.name == operation)?;
+        if is_stream {
+            op.item_type.clone().or_else(|| op.output_type.clone())
+        } else {
+            op.output_type.clone()
+        }
+    }
+
     pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
-        let parsed = parse_json(json_str)?;
         let is_stream = matches!(
             self.pending_effects.get(&effect_id),
             Some(PendingEffect::ResourceQuery {
@@ -2952,6 +3269,8 @@ impl Vm {
                 ..
             })
         );
+        // Remove non-stream pending effects BEFORE parsing JSON so malformed or
+        // wrong-shaped responses can never strand a resource or suspended action.
         let pending = if is_stream {
             match self.pending_effects.get(&effect_id).cloned() {
                 Some(p) => p,
@@ -2963,6 +3282,52 @@ impl Vm {
                 None => return Ok(()), // Stale or already cancelled.
             }
         };
+
+        // Defense-in-depth: ignore any late response for an unmounted/retired scope.
+        let (owner_scope, owner_gen) = pending.scope_owner();
+        if !self.is_scope_live(pending.actor_idx(), owner_scope, owner_gen) {
+            if is_stream {
+                self.pending_effects.remove(&effect_id);
+                self.push_effect(EffectIntent::Cancel { effect_id });
+            }
+            return Ok(());
+        }
+
+        let op_name = match &pending {
+            PendingEffect::ResourceQuery { operation, .. }
+            | PendingEffect::ActionAwait { operation, .. }
+            | PendingEffect::Activation { operation, .. } => operation.clone(),
+        };
+
+        let parsed = match parse_json(json_str) {
+            Ok(v) => v,
+            Err(err_msg) => {
+                if is_stream {
+                    self.pending_effects.remove(&effect_id);
+                    self.push_effect(EffectIntent::Cancel { effect_id });
+                }
+                self.settle_pending_error(effect_id, pending, "protocol", err_msg);
+                self.flush_all_resources();
+                return Ok(());
+            }
+        };
+
+        let validated = match self.operation_schema(&op_name, is_stream) {
+            Some(schema) => match validate_value(&parsed, &schema, &self.program.scalars) {
+                Ok(v) => v,
+                Err(err_msg) => {
+                    if is_stream {
+                        self.pending_effects.remove(&effect_id);
+                        self.push_effect(EffectIntent::Cancel { effect_id });
+                    }
+                    self.settle_pending_error(effect_id, pending, "protocol", err_msg);
+                    self.flush_all_resources();
+                    return Ok(());
+                }
+            },
+            None => parsed,
+        };
+
         match pending {
             PendingEffect::ResourceQuery {
                 actor_idx,
@@ -2980,7 +3345,7 @@ impl Vm {
                     generation,
                     append,
                     is_stream,
-                    parsed,
+                    validated,
                 );
             }
             PendingEffect::ActionAwait {
@@ -2989,12 +3354,13 @@ impl Vm {
                 settled,
                 bind_name,
                 operation,
+                ..
             } => {
-                self.trigger_op_invalidations(&operation, &parsed);
+                self.trigger_op_invalidations(&operation, &validated);
                 let delivered = if settled {
-                    Value::variant("Returned", parsed)
+                    Value::variant("Returned", validated)
                 } else {
-                    parsed
+                    validated
                 };
                 if let Some(name) = bind_name {
                     execution.locals.push((name, delivered));
@@ -3008,10 +3374,12 @@ impl Vm {
                 arguments,
                 locals,
                 scope_tag,
+                scope_gen,
                 operation,
             } => {
-                self.trigger_op_invalidations(&operation, &parsed);
-                let interaction = Value::variant("Returned", parsed);
+                self.trigger_op_invalidations(&operation, &validated);
+                let interaction = Value::variant("Returned", validated);
+                let eval_scope = scope_tag.as_deref().unwrap_or("");
                 let mut evaluated = Vec::with_capacity(arguments.len());
                 for arg_expr in &arguments {
                     let val = self
@@ -3020,13 +3388,14 @@ impl Vm {
                             arg_expr,
                             &locals,
                             Some(&interaction),
-                            &scope_tag,
+                            eval_scope,
                         )
                         .unwrap_or(Value::Null);
                     evaluated.push(val);
                 }
                 self.actors[actor_idx].dirty = true;
-                self.dispatch_action(actor_idx, &action, evaluated);
+                let caller = scope_tag.map(|tag| (tag, Some(scope_gen)));
+                self.dispatch_action_depth(actor_idx, &action, evaluated, caller, 0);
             }
         }
         self.flush_all_resources();
@@ -3044,6 +3413,14 @@ impl Vm {
         locals: &[(String, Value)],
         scope_tag: &str,
     ) {
+        let (owner_scope, owner_gen) = if scope_tag.is_empty() {
+            (None, 0)
+        } else {
+            match self.resolve_mounted_scope(actor_idx, scope_tag) {
+                Some((mounted, scope_gen)) => (Some(mounted), scope_gen),
+                None => return, // Scope already unmounted.
+            }
+        };
         let mut arg_val = self
             .eval_expr_fresh(actor_idx, arg_expr, locals, None, scope_tag)
             .unwrap_or(Value::Null);
@@ -3064,7 +3441,8 @@ impl Vm {
                 action: action.to_owned(),
                 arguments: arguments.to_vec(),
                 locals: locals.to_vec(),
-                scope_tag: scope_tag.to_owned(),
+                scope_tag: owner_scope,
+                scope_gen: owner_gen,
                 operation: operation.to_owned(),
             },
         );
@@ -3134,6 +3512,21 @@ impl Vm {
         let Some(pending) = self.pending_effects.remove(&effect_id) else {
             return;
         };
+        self.settle_pending_error(effect_id, pending, code, message);
+        self.flush_all_resources();
+    }
+
+    fn settle_pending_error(
+        &mut self,
+        effect_id: u32,
+        pending: PendingEffect,
+        code: &str,
+        message: &str,
+    ) {
+        let (owner_scope, owner_gen) = pending.scope_owner();
+        if !self.is_scope_live(pending.actor_idx(), owner_scope, owner_gen) {
+            return;
+        }
         match pending {
             PendingEffect::ResourceQuery {
                 actor_idx,
@@ -3188,34 +3581,19 @@ impl Vm {
                 actor_idx,
                 mut execution,
                 settled,
+                op_kind: _,
                 bind_name,
                 ..
             } => {
                 if settled {
-                    let delivered = if code.eq_ignore_ascii_case("cancelled") {
-                        Value::variant("Cancelled", Value::Null)
-                    } else if code.eq_ignore_ascii_case("unknown")
-                        || code.eq_ignore_ascii_case("unknown_completion")
-                    {
-                        Value::variant(
-                            "Unknown",
-                            Value::record(vec![(
-                                "id".to_owned(),
-                                Value::Text(format!("effect-{effect_id}")),
-                            )]),
-                        )
-                    } else {
-                        Value::variant("Failed", host_problem(Some(code)))
-                    };
+                    let delivered = classify_error_outcome(effect_id, code);
                     if let Some(name) = bind_name {
                         execution.locals.push((name, delivered));
                     }
                     self.resume_execution(execution, 0);
                 } else {
-                    if let Some(rt) = self.actors[actor_idx]
-                        .actions
-                        .get_mut(&execution.action_name)
-                    {
+                    let action_name = execution.action_name.clone();
+                    if let Some(rt) = self.actors[actor_idx].actions.get_mut(&action_name) {
                         rt.active_count = rt.active_count.saturating_sub(1);
                         rt.error = Some(if message.is_empty() {
                             code.to_owned()
@@ -3224,6 +3602,7 @@ impl Vm {
                         });
                     }
                     self.mark_actor_action_changed(actor_idx);
+                    self.drain_next_queued_action(actor_idx, &action_name, 0);
                 }
             }
             PendingEffect::Activation {
@@ -3232,23 +3611,11 @@ impl Vm {
                 arguments,
                 locals,
                 scope_tag,
+                scope_gen,
                 ..
             } => {
-                let interaction = if code.eq_ignore_ascii_case("cancelled") {
-                    Value::variant("Cancelled", Value::Null)
-                } else if code.eq_ignore_ascii_case("unknown")
-                    || code.eq_ignore_ascii_case("unknown_completion")
-                {
-                    Value::variant(
-                        "Unknown",
-                        Value::record(vec![(
-                            "id".to_owned(),
-                            Value::Text(format!("effect-{effect_id}")),
-                        )]),
-                    )
-                } else {
-                    Value::variant("Failed", host_problem(Some(code)))
-                };
+                let interaction = classify_error_outcome(effect_id, code);
+                let eval_scope = scope_tag.as_deref().unwrap_or("");
                 let mut evaluated = Vec::with_capacity(arguments.len());
                 for arg_expr in &arguments {
                     let val = self
@@ -3257,16 +3624,16 @@ impl Vm {
                             arg_expr,
                             &locals,
                             Some(&interaction),
-                            &scope_tag,
+                            eval_scope,
                         )
                         .unwrap_or(Value::Null);
                     evaluated.push(val);
                 }
                 self.actors[actor_idx].dirty = true;
-                self.dispatch_action(actor_idx, &action, evaluated);
+                let caller = scope_tag.map(|tag| (tag, Some(scope_gen)));
+                self.dispatch_action_depth(actor_idx, &action, evaluated, caller, 0);
             }
         }
-        self.flush_all_resources();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3616,6 +3983,22 @@ fn select_match_arm<'a, T>(
     None
 }
 
+fn classify_error_outcome(effect_id: u32, code: &str) -> Value {
+    if code.eq_ignore_ascii_case("unknown") || code.eq_ignore_ascii_case("unknown_completion") {
+        Value::variant(
+            "Unknown",
+            Value::record(vec![(
+                "id".to_owned(),
+                Value::Text(format!("effect-{effect_id}")),
+            )]),
+        )
+    } else if code.eq_ignore_ascii_case("cancelled") {
+        Value::variant("Cancelled", Value::Null)
+    } else {
+        Value::variant("Failed", host_problem(Some(code)))
+    }
+}
+
 fn host_problem(code: Option<&str>) -> Value {
     let normalized = match code.unwrap_or("unavailable") {
         "CAP_DENIED" | "denied" => "denied",
@@ -3624,8 +4007,15 @@ fn host_problem(code: Option<&str>) -> Value {
         "SESSION_EXPIRED" | "session_expired" => "session_expired",
         "AUTH_REQUIRED" | "auth_required" => "auth_required",
         "CONFLICT" | "conflict" => "conflict",
-        "PROTOCOL_ERROR" | "protocol" | "TYPE_DENIED" => "protocol",
-        "RESOURCE_BUDGET" | "VALUE_REJECTED" | "budget" => "budget",
+        "PROTOCOL_ERROR"
+        | "protocol"
+        | "TYPE_DENIED"
+        | "REFERENCE_LOCAL_ONLY"
+        | "REFERENCE_OWNER"
+        | "DOCUMENT_OWNER"
+        | "DOCUMENT_TYPE"
+        | "DOCUMENT_PHASE" => "protocol",
+        "RESOURCE_BUDGET" | "VALUE_REJECTED" | "DOCUMENT_LIMIT" | "budget" => "budget",
         _ => "unavailable",
     };
     let retry = if normalized == "auth_required" {

@@ -83,10 +83,7 @@ fn get_with_param_substitution_query_and_projection() {
     assert_eq!(rc, STATUS_NEED_TRANSPORT);
     assert_eq!(req.get("origin_id"), Some(&JsonValue::Int(1)));
     assert_eq!(req.get("method"), Some(&JsonValue::Int(0)));
-    assert_eq!(
-        req.get("method_name"),
-        Some(&JsonValue::Str("GET".to_owned()))
-    );
+    assert_eq!(req.get("method_name"), None);
     assert_eq!(req.get("credentials"), Some(&JsonValue::Int(0)));
     assert_eq!(req.get("has_body"), Some(&JsonValue::Bool(false)));
     assert_eq!(req.get("body_bytes"), Some(&JsonValue::Array(vec![])));
@@ -528,4 +525,41 @@ fn decimal_preservation_array_projection_and_empty_204_response() {
     let (resp_rc, _) = on_response(&mut eng, 204, b"");
     assert_eq!(resp_rc, STATUS_COMPLETE_OK);
     assert_eq!(std::str::from_utf8(eng.output()).unwrap(), "null");
+}
+
+#[test]
+fn canonical_request_omits_method_name_and_rejects_forbidden_or_duplicate_headers() {
+    let plan = r#"{
+        "version": 1,
+        "ops": [
+            { "op_id": 0, "method": "GET", "path_template": "/a" },
+            { "op_id": 1, "method": "POST", "path_template": "/a" },
+            { "op_id": 2, "method": "PUT", "path_template": "/a" },
+            { "op_id": 3, "method": "PATCH", "path_template": "/a" },
+            { "op_id": 4, "method": "DELETE", "path_template": "/a" }
+        ]
+    }"#;
+    let mut eng = GatewayEngine::new();
+    init_plan(&mut eng, plan);
+    for expected_method in 0..=4i64 {
+        let (rc, req) = start_op(&mut eng, expected_method as u32, "{}");
+        assert_eq!(rc, STATUS_NEED_TRANSPORT);
+        assert_eq!(req.get("method"), Some(&JsonValue::Int(expected_method)));
+        assert_eq!(req.get("method_name"), None);
+    }
+
+    // Forbidden host-custody headers in fixed_headers and duplicate headers must be rejected.
+    for bad_plan in [
+        r#"{"version":1,"ops":[{"path_template":"/a","fixed_headers":[["authorization","Bearer x"]]}]}"#,
+        r#"{"version":1,"ops":[{"path_template":"/a","fixed_headers":[["cookie","sid=1"]]}]}"#,
+        r#"{"version":1,"ops":[{"path_template":"/a","fixed_headers":[["accept","a"],["accept","b"]]}]}"#,
+        r#"{"version":1,"ops":[{"path_template":"/a","fixed_headers":[["x-id","1"]],"allowed_headers":[{"name":"x-id"}]}]}"#,
+    ] {
+        let len = eng.set_input_bytes(bad_plan.as_bytes()).unwrap();
+        assert_eq!(
+            eng.init_plan_from_input(len),
+            ERR_INVALID_PLAN,
+            "plan must be rejected: {bad_plan}"
+        );
+    }
 }
