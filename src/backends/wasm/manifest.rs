@@ -55,6 +55,8 @@ pub const METHOD_NONE: u8 = 255;
 pub const CREDENTIALS_NONE: u8 = 255;
 
 const DEFAULT_JSON_RESPONSE_BYTES: usize = 1_048_576;
+const WIRE_MAX_ROUTE_URL_BYTES: usize = 8192;
+const NEUTRAL_MAX_TRANSPORT_URL_BYTES: usize = 65_536;
 
 pub const KIND_QUERY: u8 = 0;
 pub const KIND_MUTATION: u8 = 1;
@@ -854,6 +856,19 @@ pub fn derive_broker_with_neutral(
                         0,
                     ));
                 }
+                if !t.credential_headers.is_empty() {
+                    let names: Vec<&str> =
+                        t.credential_headers.keys().map(String::as_str).collect();
+                    return Err(Diagnostic::new(
+                        "WASM_UNSUPPORTED_CREDENTIAL_HEADERS",
+                        format!(
+                            "neutral transport plan for operation `{op_name}` requires host-supplied credential_headers ({}) which the WASM backend does not support",
+                            names.join(", ")
+                        ),
+                        0,
+                        0,
+                    ));
+                }
                 let method_code = neutral_method_code(t.method);
                 let credentials = match t.credentials {
                     NeutralCredentials::Omit => 0,
@@ -1102,7 +1117,7 @@ pub fn derive_broker_with_neutral(
                     QueryParamSpec {
                         name: p.name.clone(),
                         required,
-                        max_bytes: wire_cfg.request_bytes.min(256),
+                        max_bytes: wire_cfg.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES),
                     }
                 })
                 .collect();
@@ -1336,7 +1351,21 @@ pub fn derive_broker_with_neutral(
                 let mut field_id = 0usize;
 
                 for (dynamic_seg, seg) in &group.path_segments {
-                    let max_bytes = if *dynamic_seg { 256 } else { seg.len() };
+                    let max_bytes = if *dynamic_seg {
+                        if group.transport == "wire" {
+                            group.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES)
+                        } else if group.transport == "neutral" {
+                            if group.request_bytes > 0 {
+                                group.request_bytes.min(NEUTRAL_MAX_TRANSPORT_URL_BYTES)
+                            } else {
+                                NEUTRAL_MAX_TRANSPORT_URL_BYTES
+                            }
+                        } else {
+                            group.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES)
+                        }
+                    } else {
+                        seg.len()
+                    };
                     let fixed = (!dynamic_seg).then(|| seg.clone());
                     fields.push(FieldRule {
                         name: field_id,

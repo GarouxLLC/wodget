@@ -161,16 +161,22 @@ admission, including denying `print_page`):
   (`staging_bytes` -> `STREAM_STAGING_EXCEEDED`, splitting native chunks
   `<= staging_bytes` into `<= max_chunk_bytes` slices counted against
   `max_chunks`, plus optional contract `max_items` and `max_bytes`, enforced on
-  both 2xx and non-2xx neutral stream responses via `readBoundedStreamBytes`
-  before receipt evaluation), browser `readerDone === true` EOF verification
+  2xx WASM streams, non-2xx neutral stream responses, and trusted-host JS
+  stream routes via `readBoundedStreamBytes` before receipt evaluation, while
+  requiring `cap_on_chunk` on WASM stream capabilities before `cap_start`,
+  `brokerIssue`, and `baseFetch`), browser `readerDone === true` EOF verification
   (rejecting early capability `eof` with unread trailing bytes), and
   `redirect: 'error'` on every fetch path), lowers full Wire plans (path
-  `{param}` substitution with traversal rejection, query mappings, body
-  projection/`changes`, Wire v2 response receipts delivered raw through
-  `actor_deliver_tagged_response` without JS `JSON.parse`/`JSON.stringify`,
+  `{param}` substitution with traversal rejection and dynamic path/query
+  `max_bytes` bounded by `request_bytes.min(8192)` rather than 256 bytes, query
+  mappings, body projection/`changes`, Wire v2 response receipts delivered raw
+  through `actor_deliver_tagged_response` without JS `JSON.parse`/`JSON.stringify`,
   bodyless `GET`) and verified `CheckedPlan::digest()` `Transport::Neutral`
-  plans (including lowered `neutral_responses` evaluators that require an
-  explicit typed failure completion before settling any `not_applied` refusal —
+  plans (rejecting plans requiring host-supplied `credential_headers` at compile
+  time with `WASM_UNSUPPORTED_CREDENTIAL_HEADERS`, bounding dynamic path
+  segments by `request_bytes.min(65536)` or `65536` when rev-2 uncapped, and
+  including lowered `neutral_responses` evaluators that require an explicit
+  typed failure completion before settling any `not_applied` refusal —
   running `cap_on_response` first on WASM buffered and non-2xx stream
   responses, failing closed immediately when a stream capability omits
   `cap_on_response` rather than synthesizing `httpRefusalCode`, rejecting
@@ -188,7 +194,8 @@ admission, including denying `print_page`):
   `external_open` `href` validation (`actor_host_ops`, fail-closed
   `nodeActorIdx`, end-of-frame flush after `InsertChild` attachment), and
   preferences (`actor_names` + `max_bytes` enforcement) per actor, settles
-  dispatched mutation failures, deadline aborts, unmatched/`indeterminate`
+  dispatched mutation failures, deadline aborts, post-dispatch
+  `WASM_BROKER_DENIED` replay errors in trusted-host JS, unmatched/`indeterminate`
   neutral evaluator responses, and malformed/wrong-schema/duplicate-key success
   bodies without explicit refusal evidence as `Outcome::Unknown`
   (`unknown_completion`), checks non-zero

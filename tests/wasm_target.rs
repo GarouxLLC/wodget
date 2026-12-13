@@ -4758,12 +4758,12 @@ app "Pass4 Item3 Wire Required And Optional Query" {
             QueryParamSpec {
                 name: "q".to_owned(),
                 required: true,
-                max_bytes: 256,
+                max_bytes: 512,
             },
             QueryParamSpec {
                 name: "tag".to_owned(),
                 required: false,
-                max_bytes: 256,
+                max_bytes: 512,
             },
         ],
         "non-optional Wire query field must be required: true; option<T> must be required: false"
@@ -4777,12 +4777,12 @@ app "Pass4 Item3 Wire Required And Optional Query" {
     assert_eq!(q_fields.len(), 4);
     assert_eq!(q_fields[0].fixed.as_deref(), Some(b"q".as_slice()));
     assert_eq!(
-        q_fields[1].max_bytes, 256,
+        q_fields[1].max_bytes, 512,
         "required Wire query value FieldRule must use exact max_bytes (NO +1 optional prefix)"
     );
     assert_eq!(q_fields[2].fixed.as_deref(), Some(b"tag".as_slice()));
     assert_eq!(
-        q_fields[3].max_bytes, 257,
+        q_fields[3].max_bytes, 513,
         "optional Wire query value FieldRule must reserve +1 byte for '-'/'=' prefix"
     );
 
@@ -4838,14 +4838,14 @@ app "Pass4 Item3 Wire Required And Optional Query" {
         command: Command::Enter,
     }];
     let cases = [
-        // 256-byte required q + absent optional tag ("-") -> Dispatch
-        (vec![b'a'; 256], b"-".to_vec()),
-        // 257-byte required q -> Denied (no +1 slack!)
-        (vec![b'a'; 257], b"-".to_vec()),
-        // present-empty required q ("") + present 256-byte optional tag ("=" + 256 bytes) -> Dispatch
+        // 300-byte required q (>256, within request_bytes=512) + absent optional tag ("-") -> Dispatch
+        (vec![b'a'; 300], b"-".to_vec()),
+        // 513-byte required q -> Denied (exceeds max_bytes=512; no +1 slack)
+        (vec![b'a'; 513], b"-".to_vec()),
+        // present-empty required q ("") + present 300-byte optional tag ("=" + 300 bytes) -> Dispatch
         (vec![], {
             let mut v = vec![b'='];
-            v.extend(std::iter::repeat_n(b'b', 256));
+            v.extend(std::iter::repeat_n(b'b', 300));
             v
         }),
     ];
@@ -5907,6 +5907,727 @@ app "Pass6 Neutral V2 Uncapped" {
     assert!(shell.contains("route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.response_bytes === 0"));
 }
 
+#[test]
+fn pass7_finding_1_reject_neutral_plan_with_credential_headers() {
+    let src = r#"
+app "Pass7 Credential Headers Reject" {
+  layout main;
+  capability fetch_secret query(text) -> text;
+  actor main {
+    uses fetch_secret;
+    resource r: text = fetch_secret("ok");
+    view { <p>{value_or(r.data, "")}</p> }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43701";
+    let plan_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "secret-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"secret"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {
+                "authorization": 128,
+                "x-api-key": 64
+            },
+            "credentials": "omit",
+            "request_bytes": 512,
+            "response_bytes": 512,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                ]
+            }
+        }
+    });
+    let checked_plan = neutral_plans::parse(&plan_json.to_string())
+        .expect("parse neutral plan with credential_headers");
+    let plan_digest = checked_plan.digest().to_owned();
+    let inv_plan = neutral_plans::parse(
+        r#"{"schema_version":1,"family":"invocation","audience":"current_invocation","destination":"host:invocation"}"#,
+    )
+    .unwrap();
+    let inv_digest = inv_plan.digest().to_owned();
+    let ports = json!([
+        {"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}},
+        {"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}},
+        {"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}},
+        {"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}
+    ]);
+    let grants = json!({
+        "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+        "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+        "request": {"direction":"egress","family":"transport","audience":"secret-api","destination":origin,"plan_digest":&plan_digest},
+        "response": {"direction":"ingress","family":"transport","audience":"secret-api","destination":origin,"plan_digest":&plan_digest}
+    });
+    let contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {},
+        "operations": {
+            "fetch_secret": {
+                "kind": "query",
+                "input": {"kind":"text"},
+                "output": {"kind":"text"},
+                "ports": ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_contract = neutral_contract::validate(contract.clone()).unwrap();
+    let contract_digest = checked_contract.digest();
+    let dummy_digest = "c".repeat(64);
+    let manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "p7.secret_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &dummy_digest,
+        "source_digest": &dummy_digest,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "fetch_secret": {
+                "contract_digest": &contract_digest,
+                "operation": "fetch_secret",
+                "ports": grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_binding = neutral_binding::validate(
+        manifest.clone(),
+        &BTreeMap::from([(contract_digest.clone(), checked_contract)]),
+    )
+    .unwrap();
+    let inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(contract_digest.clone(), contract)]),
+        bindings: BTreeMap::from([("p7.secret_cap".into(), manifest)]),
+    })
+    .unwrap();
+    let approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "p7.secret_cap": {
+                "digest": checked_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "fetch_secret": {
+                        "contract_digest": &contract_digest,
+                        "operation": "fetch_secret",
+                        "kind": "query",
+                        "limits": NeutralLimits::default(),
+                        "ports": grants
+                    }
+                }
+            }
+        },
+        "actors": { "main": { "fetch_secret": { "binding": "p7.secret_cap", "export": "fetch_secret" } } }
+    }))
+    .unwrap();
+    let pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {},
+        "actors": { "main": { "reads": [], "uses": ["fetch_secret"] } },
+        "operations": {
+            "fetch_secret": { "kind": "query", "input": "text", "output": "text", "binding": "fetch_secret" }
+        },
+        "providers": {
+            "fetch_secret": { "transport": "neutral", "configuration": { "binding": "p7.secret_cap", "export": "fetch_secret" } }
+        }
+    }))
+    .unwrap();
+    let err = compile_wasm_neutral(
+        src,
+        &pol,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            neutral_plans: BTreeMap::from([(plan_digest, checked_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .err()
+    .expect("neutral plan with credential_headers MUST be rejected at compile time");
+    assert_eq!(
+        err.code, "WASM_UNSUPPORTED_CREDENTIAL_HEADERS",
+        "expected WASM_UNSUPPORTED_CREDENTIAL_HEADERS, got: {err:?}"
+    );
+    assert!(
+        err.message.contains("fetch_secret")
+            && err.message.contains("authorization")
+            && err.message.contains("x-api-key"),
+        "expected error message listing op and credential header names, got: {err:?}"
+    );
+}
+
+#[test]
+fn pass7_finding_2_stream_cap_on_chunk_before_dispatch_and_js_stream_bounds() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+
+    // 1. In runWasmCapability, isStream MUST be computed and cap_on_chunk MUST be required
+    //    BEFORE cap_start, brokerIssue, and baseFetch; and post-fetch branch must check `if (isStream)`
+    //    without a `&& typeof capEx.cap_on_chunk === 'function'` bypass.
+    let wasm_cap_start = shell
+        .find("async function runWasmCapability(")
+        .expect("runWasmCapability");
+    let wasm_cap_end = shell[wasm_cap_start..]
+        .find("function brokerCheckData(")
+        .expect("end of runWasmCapability");
+    let wasm_cap = &shell[wasm_cap_start..wasm_cap_start + wasm_cap_end];
+
+    let is_stream_pos = wasm_cap
+        .find("Boolean(route && (route.ndjson || route.stream_limits))")
+        .expect("isStream checks route.ndjson || route.stream_limits");
+    let cap_on_chunk_guard_pos = wasm_cap
+        .find("if (isStream && typeof capEx.cap_on_chunk !== 'function')")
+        .expect("pre-dispatch cap_on_chunk guard");
+    let cap_start_pos = wasm_cap
+        .find("callCapWasm2(capEx, 'cap_start'")
+        .expect("cap_start call");
+    let broker_issue_pos = wasm_cap
+        .find("brokerIssue(opened, canonical.wireReq)")
+        .expect("brokerIssue call");
+    let base_fetch_pos = wasm_cap
+        .find("await baseFetch(canonical.url, canonical.init)")
+        .expect("baseFetch call");
+    assert!(
+        is_stream_pos < cap_on_chunk_guard_pos
+            && cap_on_chunk_guard_pos < cap_start_pos
+            && cap_start_pos < broker_issue_pos
+            && broker_issue_pos < base_fetch_pos,
+        "cap_on_chunk export MUST be enforced before cap_start, brokerIssue, and baseFetch"
+    );
+    assert!(
+        wasm_cap.contains(
+            "deliverError(ef.id, 'protocol', 'stream operation requires cap_on_chunk export')"
+        ),
+        "missing pre-dispatch cap_on_chunk protocol error"
+    );
+    assert!(
+        !wasm_cap.contains("if (isStream && typeof capEx.cap_on_chunk === 'function')"),
+        "post-fetch stream branch must not allow buffered fallback when cap_on_chunk is absent"
+    );
+    assert!(
+        wasm_cap.contains("if (isStream) {"),
+        "post-fetch stream branch must unconditionally enter on isStream"
+    );
+
+    // 2. In runJsCapability mediatedFetch, stream_limits MUST route through readBoundedStreamBytes
+    //    and classify STREAM_STAGING_EXCEEDED / STREAM_CHUNKS_EXCEEDED as budgetFailure/budget.
+    let js_cap_start = shell
+        .find("async function runJsCapability(")
+        .expect("runJsCapability");
+    let js_cap_end = shell[js_cap_start..]
+        .find("async function runHostOp(")
+        .or_else(|| shell[js_cap_start..].find("function runHostOp("))
+        .expect("end of runJsCapability");
+    let js_cap = &shell[js_cap_start..js_cap_start + js_cap_end];
+
+    assert!(
+        js_cap.contains(
+            "const streamLimits = route && route.stream_limits ? route.stream_limits : null;"
+        ),
+        "runJsCapability must inspect route.stream_limits"
+    );
+    assert!(
+        js_cap.contains(
+            "if (streamLimits) {\n            const streamRead = await readBoundedStreamBytes("
+        ),
+        "runJsCapability mediatedFetch must read stream responses via readBoundedStreamBytes"
+    );
+    assert!(
+        js_cap.contains("readMsg.includes('STREAM_STAGING_EXCEEDED')"),
+        "runJsCapability mediatedFetch must record budgetFailure on STREAM_STAGING_EXCEEDED"
+    );
+    assert!(
+        js_cap.contains("readMsg.includes('STREAM_CHUNKS_EXCEEDED')"),
+        "runJsCapability mediatedFetch must record budgetFailure on STREAM_CHUNKS_EXCEEDED"
+    );
+}
+
+#[test]
+fn pass7_finding_3_trusted_host_js_catch_keeps_dispatched_mutation_unknown_over_broker_denied() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let js_cap_start = shell
+        .find("async function runJsCapability(")
+        .expect("runJsCapability");
+    let js_cap_end = shell[js_cap_start..]
+        .find("async function runHostOp(")
+        .or_else(|| shell[js_cap_start..].find("function runHostOp("))
+        .expect("end of runJsCapability");
+    let js_cap = &shell[js_cap_start..js_cap_start + js_cap_end];
+
+    let catch_start = js_cap.rfind("} catch (err) {").expect("outer catch block");
+    let catch_block = &js_cap[catch_start..];
+    let unknown_pos = catch_block
+        .find("const code = (isMutation && dispatched && !refused)\n        ? 'unknown_completion'")
+        .expect("unknown_completion check first in runJsCapability catch");
+    let denied_pos = catch_block
+        .find("msg.includes('WASM_BROKER_DENIED')\n          ? 'denied'")
+        .expect("WASM_BROKER_DENIED check after unknown_completion");
+    assert!(
+        unknown_pos < denied_pos,
+        "post-dispatch mutation unknown_completion MUST precede WASM_BROKER_DENIED -> denied mapping"
+    );
+}
+
+#[test]
+fn pass7_finding_4_wire_and_neutral_dynamic_path_and_wire_query_remove_256_ceiling() {
+    // 1. Wire GET with dynamic path segment `{id}` and query parameter `q`, request_bytes = 2048:
+    //    Both path segment and query value max_bytes must be 2048 (NOT 256), and a 320-byte
+    //    path segment + 320-byte query value must pass the Verus-verified broker!
+    let wire_src = r#"
+app "Pass7 Wire Long Param" {
+  layout main;
+  record GetIn { id: text; q: text; opt: option<text>; }
+  record GetOut { ok: bool; }
+  capability fetch_item query(GetIn) -> GetOut;
+  actor main {
+    uses fetch_item;
+    resource r: GetOut = fetch_item(GetIn { id: "a", q: "b", opt: null });
+    view { <p>{value_or(r.data, GetOut { ok: false }).ok}</p> }
+  }
+}
+"#;
+    let wire_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "GetIn": { "id": "text", "q": "text", "opt": { "option": "text" } },
+    "GetOut": { "ok": "bool" }
+  },
+  "providers": {
+    "fetch_item": {
+      "transport": "wire",
+      "path": "/api/items/{id}",
+      "configuration": {
+        "schema_version": 1,
+        "operation_id": "items.get",
+        "method": "GET",
+        "parameters": [
+          { "field": "id", "location": "path", "name": "id" },
+          { "field": "q", "location": "query", "name": "q" },
+          { "field": "opt", "location": "query", "name": "opt" }
+        ],
+        "request_bytes": 2048,
+        "response_bytes": 512
+      }
+    }
+  },
+  "operations": {
+    "fetch_item": { "kind": "query", "input": { "record": "GetIn" }, "output": { "record": "GetOut" }, "binding": "fetch_item" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["fetch_item"] } }
+}"#,
+    )
+    .unwrap();
+    let wire_bundle = compile_wasm(
+        wire_src,
+        &wire_pol,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile pass7 wire long param app");
+    let wire_route = &wire_bundle.manifest.routes[0];
+    assert_eq!(wire_route.query_params.len(), 2);
+    assert_eq!(wire_route.query_params[0].name, "q");
+    assert_eq!(wire_route.query_params[0].max_bytes, 2048);
+    assert_eq!(wire_route.query_params[1].name, "opt");
+    assert_eq!(wire_route.query_params[1].max_bytes, 2048);
+    // Field 2 is dynamic path segment `{id}`
+    assert_eq!(wire_route.plan.fields[2].channel, 0);
+    assert_eq!(wire_route.plan.fields[2].fixed, None);
+    assert_eq!(wire_route.plan.fields[2].max_bytes, 2048);
+    assert_eq!(wire_bundle.broker_plans[0].fields[2].max_bytes, 2048);
+    // Field 4 is required query value `q`, field 6 is optional query value `opt` (+1 presence prefix)
+    assert_eq!(wire_bundle.broker_plans[0].fields[4].max_bytes, 2048);
+    assert_eq!(wire_bundle.broker_plans[0].fields[6].max_bytes, 2049);
+
+    let ag = &wire_bundle.manifest.actor_grants[0];
+    let grant = wire_bundle.broker_policy.declared[ag.declared_slot];
+    let actor = Owner::Actor {
+        actor: grant.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let long_id = vec![b'p'; 320];
+    let long_q = vec![b'q'; 320];
+    let wire_req = Request {
+        origin: wire_route.plan.origin,
+        method: 0, // GET
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 0,
+                channel: 0,
+                value: b"api".to_vec(),
+            },
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"items".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 0,
+                value: long_id,
+            },
+            Field {
+                name: 3,
+                channel: 1,
+                value: b"q".to_vec(),
+            },
+            Field {
+                name: 4,
+                channel: 1,
+                value: long_q,
+            },
+            Field {
+                name: 5,
+                channel: 1,
+                value: b"opt".to_vec(),
+            },
+            Field {
+                name: 6,
+                channel: 1,
+                value: b"-".to_vec(),
+            },
+        ],
+        has_body: false,
+        body: vec![],
+    };
+    let frames = vec![
+        Frame {
+            caller: actor,
+            command: Command::Enter,
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        Frame {
+            caller: Owner::Adapter {
+                grant,
+                instance: 1,
+                generation: 0,
+                invocation: 0,
+            },
+            command: Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                request: wire_req,
+            },
+        },
+    ];
+    let report = execute(
+        &wire_bundle.broker_policy,
+        &wire_bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        100_000,
+    );
+    assert!(report.complete);
+    assert!(
+        matches!(report.observations[2], Observation::Dispatch { .. }),
+        "Wire route with 320B path segment and 320B query value must be admitted by broker: {:?}",
+        report.observations
+    );
+
+    // 2. Neutral route with dynamic path parameter `{slug}`:
+    //    Bounded request_bytes=2048 -> dynamic path max_bytes=2048 (NOT 256);
+    //    Rev-2 uncapped request_bytes=0 -> dynamic path max_bytes=65536!
+    let neutral_src = r#"
+app "Pass7 Neutral Dynamic Path" {
+  layout main;
+  capability fetch_slug query(text) -> text;
+  actor main {
+    uses fetch_slug;
+    resource r: text = fetch_slug("ok");
+    view { <p>{value_or(r.data, "")}</p> }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43704";
+    for (rev, req_bytes, expected_seg_max) in
+        [(1u32, 2048usize, 2048usize), (2u32, 0usize, 65_536usize)]
+    {
+        let plan_json = json!({
+            "schema_version": rev,
+            "family": "transport",
+            "audience": "slug-api",
+            "destination": origin,
+            "transport": {
+                "origin": origin,
+                "path": [{"kind":"literal","value":"api"},{"kind":"parameter","name":"slug"}],
+                "query": {},
+                "method": "GET",
+                "headers": {},
+                "credential_headers": {},
+                "credentials": "omit",
+                "request_bytes": req_bytes,
+                "response_bytes": if rev == 2 { 0 } else { 1024 },
+                "deadline_ms": 5000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": [
+                        {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                    ]
+                }
+            }
+        });
+        let checked_plan = neutral_plans::parse(&plan_json.to_string()).unwrap();
+        let plan_digest = checked_plan.digest().to_owned();
+        let inv_plan = neutral_plans::parse(
+            r#"{"schema_version":1,"family":"invocation","audience":"current_invocation","destination":"host:invocation"}"#,
+        )
+        .unwrap();
+        let inv_digest = inv_plan.digest().to_owned();
+        let ports = json!([
+            {"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}},
+            {"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}},
+            {"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}},
+            {"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}
+        ]);
+        let grants = json!({
+            "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "request": {"direction":"egress","family":"transport","audience":"slug-api","destination":origin,"plan_digest":&plan_digest},
+            "response": {"direction":"ingress","family":"transport","audience":"slug-api","destination":origin,"plan_digest":&plan_digest}
+        });
+        let limits = if rev == 2 {
+            NeutralLimits {
+                bytes: 0,
+                nodes: 0,
+                depth: 8,
+                items: 0,
+            }
+        } else {
+            NeutralLimits::default()
+        };
+        let contract: NeutralContract = serde_json::from_value(json!({
+            "schema_version": rev,
+            "abi": "pn2",
+            "codec": "pn_value1",
+            "schemas": {},
+            "operations": {
+                "fetch_slug": {
+                    "kind": "query",
+                    "input": {"kind":"text"},
+                    "output": {"kind":"text"},
+                    "ports": ports,
+                    "limits": limits,
+                    "errors": "host_failure1",
+                    "retry": "no_automatic_retry"
+                }
+            }
+        }))
+        .unwrap();
+        let checked_contract = neutral_contract::validate(contract.clone()).unwrap();
+        let contract_digest = checked_contract.digest();
+        let dummy_digest = "d".repeat(64);
+        let manifest: NeutralManifest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "id": "p7.slug_cap",
+            "abi": "pn2",
+            "codec": "pn_value1",
+            "delivery": Delivery::Runtime,
+            "trust": Trust::ConfinedWasm,
+            "instance_scope": "invocation",
+            "implementation_digest": &dummy_digest,
+            "source_digest": &dummy_digest,
+            "allowed_imports": [],
+            "configuration": {
+                "contract_digest": &contract_digest,
+                "schema": {"kind":"bool"},
+                "custody": "browser",
+                "value": {"tag":"bool","value":false}
+            },
+            "exports": {
+                "fetch_slug": {
+                    "contract_digest": &contract_digest,
+                    "operation": "fetch_slug",
+                    "ports": grants
+                }
+            }
+        }))
+        .unwrap();
+        let checked_binding = neutral_binding::validate(
+            manifest.clone(),
+            &BTreeMap::from([(contract_digest.clone(), checked_contract)]),
+        )
+        .unwrap();
+        let inputs = NeutralInputs::validate(NeutralPackage {
+            schema_version: 1,
+            contracts: BTreeMap::from([(contract_digest.clone(), contract)]),
+            bindings: BTreeMap::from([("p7.slug_cap".into(), manifest)]),
+        })
+        .unwrap();
+        let approval: boundary::Policy = serde_json::from_value(json!({
+            "schema_version": 2,
+            "bindings": {
+                "p7.slug_cap": {
+                    "digest": checked_binding.digest(),
+                    "delivery": Delivery::Runtime,
+                    "trust": Trust::ConfinedWasm,
+                    "exports": {
+                        "fetch_slug": {
+                            "contract_digest": &contract_digest,
+                            "operation": "fetch_slug",
+                            "kind": "query",
+                            "limits": limits,
+                            "ports": grants
+                        }
+                    }
+                }
+            },
+            "actors": { "main": { "fetch_slug": { "binding": "p7.slug_cap", "export": "fetch_slug" } } }
+        }))
+        .unwrap();
+        let pol = WodgetPolicy::from_value(json!({
+            "schema_version": 3,
+            "data": {},
+            "capabilities": {},
+            "records": {},
+            "actors": { "main": { "reads": [], "uses": ["fetch_slug"] } },
+            "operations": {
+                "fetch_slug": { "kind": "query", "input": "text", "output": "text", "binding": "fetch_slug" }
+            },
+            "providers": {
+                "fetch_slug": { "transport": "neutral", "configuration": { "binding": "p7.slug_cap", "export": "fetch_slug" } }
+            }
+        }))
+        .unwrap();
+        let bundle = compile_wasm_neutral(
+            neutral_src,
+            &pol,
+            Profile::Legacy,
+            &inputs,
+            &approval,
+            &WasmEmitOptions {
+                neutral_plans: BTreeMap::from([(plan_digest, checked_plan)]),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile pass7 neutral dynamic path bundle");
+        assert_eq!(bundle.manifest.routes[0].plan.fields[1].channel, 0);
+        assert_eq!(bundle.manifest.routes[0].plan.fields[1].fixed, None);
+        assert_eq!(
+            bundle.manifest.routes[0].plan.fields[1].max_bytes,
+            expected_seg_max
+        );
+        assert_eq!(bundle.broker_plans[0].fields[1].max_bytes, expected_seg_max);
+
+        let nag = &bundle.manifest.actor_grants[0];
+        let ngrant = bundle.broker_policy.declared[nag.declared_slot];
+        let nactor = Owner::Actor {
+            actor: ngrant.actor,
+            instance: 1,
+            generation: 0,
+        };
+        let nreq = Request {
+            origin: bundle.manifest.routes[0].plan.origin,
+            method: 0,
+            credentials: 0,
+            fields: vec![
+                Field {
+                    name: 0,
+                    channel: 0,
+                    value: b"api".to_vec(),
+                },
+                Field {
+                    name: 1,
+                    channel: 0,
+                    value: vec![b's'; 320],
+                },
+            ],
+            has_body: false,
+            body: vec![],
+        };
+        let nframes = vec![
+            Frame {
+                caller: nactor,
+                command: Command::Enter,
+            },
+            Frame {
+                caller: nactor,
+                command: Command::Call {
+                    api: 0,
+                    grant: ngrant,
+                    declared_slot: nag.declared_slot,
+                    approved_slot: nag.approved_slot,
+                    arguments: vec![Atom::Data],
+                },
+            },
+            Frame {
+                caller: Owner::Adapter {
+                    grant: ngrant,
+                    instance: 1,
+                    generation: 0,
+                    invocation: 0,
+                },
+                command: Command::Issue {
+                    handle: 1,
+                    invocation: 0,
+                    declared_slot: nag.declared_slot,
+                    approved_slot: nag.approved_slot,
+                    request: nreq,
+                },
+            },
+        ];
+        let nreport = execute(
+            &bundle.broker_policy,
+            &bundle.broker_plans,
+            1,
+            0,
+            &nframes,
+            100_000,
+        );
+        assert!(nreport.complete);
+        assert!(
+            matches!(nreport.observations[2], Observation::Dispatch { .. }),
+            "neutral rev={rev} dynamic path 320B segment must be admitted by broker: {:?}",
+            nreport.observations
+        );
+    }
+}
+
 // ============================================================================
 // REAL HEADLESS CHROMIUM CDP TEST (DUAL INJECTED WASM + JS CAPABILITIES)
 // ============================================================================
@@ -5940,18 +6661,20 @@ fn build_synthetic_cap_wasm(
     build_synthetic_cap_wasm_opts(
         start_json,
         Some((on_response_rc, on_response_bytes)),
-        on_chunk_rc,
-        on_chunk_bytes,
+        Some((on_chunk_rc, on_chunk_bytes)),
     )
 }
 
 fn build_synthetic_cap_wasm_opts(
     start_json: &[u8],
     on_response: Option<(i32, &[u8])>,
-    on_chunk_rc: i32,
-    on_chunk_bytes: &[u8],
+    on_chunk: Option<(i32, &[u8])>,
 ) -> Vec<u8> {
     let (export_on_response, on_response_rc, on_response_bytes) = match on_response {
+        Some((rc, bytes)) => (true, rc, bytes),
+        None => (false, 0, &[][..]),
+    };
+    let (export_on_chunk, on_chunk_rc, on_chunk_bytes) = match on_chunk {
         Some((rc, bytes)) => (true, rc, bytes),
         None => (false, 0, &[][..]),
     };
@@ -6042,7 +6765,9 @@ fn build_synthetic_cap_wasm_opts(
     if export_on_response {
         exports_spec.push(("cap_on_response", 0x00, 6));
     }
-    exports_spec.push(("cap_on_chunk", 0x00, 7));
+    if export_on_chunk {
+        exports_spec.push(("cap_on_chunk", 0x00, 7));
+    }
     exports_spec.push(("cap_dispose", 0x00, 8));
     let mut exports = vec![exports_spec.len() as u8];
     for &(name, kind, idx) in &exports_spec {
@@ -9075,7 +9800,8 @@ app "Pass6 Stream Non2xx App" {
         "origin": neutral_origin
     }))
     .unwrap();
-    let p6_no_on_resp_wasm = build_synthetic_cap_wasm_opts(&p6_stream_start_json, None, 2, b"");
+    let p6_no_on_resp_wasm =
+        build_synthetic_cap_wasm_opts(&p6_stream_start_json, None, Some((2, b"")));
     let p6_no_on_resp_digest = sha256_hex(&p6_no_on_resp_wasm);
     let p6_forbid_on_resp_wasm = build_synthetic_cap_wasm(
         &p6_stream_start_json,
@@ -9702,6 +10428,404 @@ app "Pass6 Neutral V2 Uncapped App" {
     let p6_v2_origin_id = p6_v2_bundle.manifest.origins[&neutral_origin];
 
     // ------------------------------------------------------------------------
+    // Pass 7 Live Chromium Bundles (#2a, #2b, #3 via mountP6Js, #4)
+    // ------------------------------------------------------------------------
+    // Pass 7 #2a: WASM stream capability exporting cap_on_response but OMITTING cap_on_chunk.
+    let p7_wasm_stream_src = r#"
+app "Pass7 WASM Stream Missing CapOnChunk" {
+  layout main;
+  record R { out: text; }
+  capability stream_no_chunk query(text) -> R;
+  actor main {
+    uses stream_no_chunk;
+    state out: text = "idle";
+    action run_s() {
+      set out = "pending";
+      await settled r = stream_no_chunk("go");
+      match (r) {
+        Returned(v) => { set out = "ok:" + v.out; }
+        Failed(_) => { set out = "failed"; }
+        Unknown(_) => { set out = "unknown"; }
+        Cancelled => { set out = "cancelled"; }
+      }
+    }
+    view {
+      <button class="btn-p7-no-chunk" on:click={run_s()}>Go</button>
+      <span class="p7-no-chunk-out">{out}</span>
+    }
+  }
+}
+"#;
+    let p7_no_chunk_start_json = serde_json::to_vec(&json!({
+        "origin_id": 2,
+        "origin": neutral_origin,
+        "method": 0,
+        "credentials": 0,
+        "path_segments": ["api", "p7", "stream"],
+        "query_pairs": [],
+        "header_pairs": [],
+        "has_body": false,
+        "body_bytes": []
+    }))
+    .unwrap();
+    let p7_no_chunk_wasm = build_synthetic_cap_wasm_opts(
+        &p7_no_chunk_start_json,
+        Some((2, br#"{"out":"BAD_FALLBACK"}"#)),
+        None,
+    );
+    let p7_no_chunk_digest = sha256_hex(&p7_no_chunk_wasm);
+    let p7_stream_plan_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "p7-stream-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"p7"},{"kind":"literal","value":"stream"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 256,
+            "response_bytes": 256,
+            "deadline_ms": 5000,
+            "stream": {
+                "abi": "pn_stream1",
+                "chunk_bytes": 16,
+                "chunks": 2,
+                "staging_bytes": 32
+            },
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                ]
+            }
+        }
+    });
+    let checked_p7_stream_plan = neutral_plans::parse(&p7_stream_plan_json.to_string()).unwrap();
+    let p7_stream_plan_digest = checked_p7_stream_plan.digest().to_owned();
+    let p7_stream_grants = make_grants(&p7_stream_plan_digest);
+    let p7_wasm_stream_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": { "R": {"kind":"record","fields":{"out":{"kind":"text"}}} },
+        "operations": {
+            "stream_no_chunk": {
+                "kind": "query",
+                "input": {"kind":"text"},
+                "output": {"kind":"named","name":"R"},
+                "ports": neutral_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p7_wasm_contract =
+        neutral_contract::validate(p7_wasm_stream_contract.clone()).unwrap();
+    let p7_wasm_contract_digest = checked_p7_wasm_contract.digest();
+    let p7_wasm_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "p7.no_chunk_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &p7_no_chunk_digest,
+        "source_digest": &p7_no_chunk_digest,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &p7_wasm_contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "stream_no_chunk": {
+                "contract_digest": &p7_wasm_contract_digest,
+                "operation": "stream_no_chunk",
+                "ports": p7_stream_grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p7_wasm_binding = neutral_binding::validate(
+        p7_wasm_manifest.clone(),
+        &BTreeMap::from([(p7_wasm_contract_digest.clone(), checked_p7_wasm_contract)]),
+    )
+    .unwrap();
+    let p7_wasm_inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(p7_wasm_contract_digest.clone(), p7_wasm_stream_contract)]),
+        bindings: BTreeMap::from([("p7.no_chunk_cap".into(), p7_wasm_manifest)]),
+    })
+    .unwrap();
+    let p7_wasm_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "p7.no_chunk_cap": {
+                "digest": checked_p7_wasm_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "stream_no_chunk": {
+                        "contract_digest": &p7_wasm_contract_digest,
+                        "operation": "stream_no_chunk",
+                        "kind": "query",
+                        "limits": NeutralLimits::default(),
+                        "ports": p7_stream_grants
+                    }
+                }
+            }
+        },
+        "actors": { "main": { "stream_no_chunk": { "binding": "p7.no_chunk_cap", "export": "stream_no_chunk" } } }
+    }))
+    .unwrap();
+    let p7_wasm_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": { "R": { "out": "text" } },
+        "actors": { "main": { "reads": [], "uses": ["stream_no_chunk"] } },
+        "operations": {
+            "stream_no_chunk": { "kind": "query", "input": "text", "output": { "record": "R" }, "binding": "stream_no_chunk" }
+        },
+        "providers": {
+            "stream_no_chunk": { "transport": "neutral", "configuration": { "binding": "p7.no_chunk_cap", "export": "stream_no_chunk" } }
+        }
+    }))
+    .unwrap();
+    let p7_wasm_stream_bundle = compile_wasm_neutral(
+        p7_wasm_stream_src,
+        &p7_wasm_pol,
+        Profile::Legacy,
+        &p7_wasm_inputs,
+        &p7_wasm_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: BTreeMap::from([(
+                p7_stream_plan_digest.clone(),
+                checked_p7_stream_plan.clone(),
+            )]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pass7 p7_wasm_stream_bundle");
+    assert_eq!(p7_wasm_stream_bundle.manifest.origins[&neutral_origin], 2);
+
+    // Pass 7 #2b: Trusted-host JS capability with stream_limits (enforced via readBoundedStreamBytes)
+    let p7_js_stream_src = r#"
+app "Pass7 TrustedHost JS Stream Bounds" {
+  layout main;
+  record R { out: text; }
+  capability js_stream query(text) -> R;
+  actor main {
+    uses js_stream;
+    state out: text = "idle";
+    action run_mode(m: text) {
+      set out = "pending";
+      await settled r = js_stream(m);
+      match (r) {
+        Returned(v) => { set out = "ok:" + v.out; }
+        Failed(_) => { set out = "failed"; }
+        Unknown(_) => { set out = "unknown"; }
+        Cancelled => { set out = "cancelled"; }
+      }
+    }
+    view {
+      <button class="btn-p7-js-staging" on:click={run_mode("staging")}>Staging</button>
+      <button class="btn-p7-js-chunks" on:click={run_mode("chunks")}>Chunks</button>
+      <button class="btn-p7-js-ok" on:click={run_mode("ok")}>Ok</button>
+      <span class="p7-js-stream-out">{out}</span>
+    }
+  }
+}
+"#;
+    let p7_js_stream_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": { "R": {"kind":"record","fields":{"out":{"kind":"text"}}} },
+        "operations": {
+            "js_stream": {
+                "kind": "query",
+                "input": {"kind":"text"},
+                "output": {"kind":"named","name":"R"},
+                "ports": neutral_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p7_js_stream_contract =
+        neutral_contract::validate(p7_js_stream_contract.clone()).unwrap();
+    let p7_js_stream_contract_digest = checked_p7_js_stream_contract.digest();
+    let p7_js_stream_impl_digest = "e".repeat(64);
+    let p7_js_stream_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "p7.js_stream_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::TrustedHost,
+        "instance_scope": "invocation",
+        "implementation_digest": &p7_js_stream_impl_digest,
+        "configuration": {
+            "contract_digest": &p7_js_stream_contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "js_stream": {
+                "contract_digest": &p7_js_stream_contract_digest,
+                "operation": "js_stream",
+                "ports": p7_stream_grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p7_js_stream_binding = neutral_binding::validate(
+        p7_js_stream_manifest.clone(),
+        &BTreeMap::from([(
+            p7_js_stream_contract_digest.clone(),
+            checked_p7_js_stream_contract,
+        )]),
+    )
+    .unwrap();
+    let p7_js_stream_inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(p7_js_stream_contract_digest.clone(), p7_js_stream_contract)]),
+        bindings: BTreeMap::from([("p7.js_stream_cap".into(), p7_js_stream_manifest)]),
+    })
+    .unwrap();
+    let p7_js_stream_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "p7.js_stream_cap": {
+                "digest": checked_p7_js_stream_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::TrustedHost,
+                "exports": {
+                    "js_stream": {
+                        "contract_digest": &p7_js_stream_contract_digest,
+                        "operation": "js_stream",
+                        "kind": "query",
+                        "limits": NeutralLimits::default(),
+                        "ports": p7_stream_grants
+                    }
+                }
+            }
+        },
+        "actors": { "main": { "js_stream": { "binding": "p7.js_stream_cap", "export": "js_stream" } } }
+    }))
+    .unwrap();
+    let p7_js_stream_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": { "R": { "out": "text" } },
+        "actors": { "main": { "reads": [], "uses": ["js_stream"] } },
+        "operations": {
+            "js_stream": { "kind": "query", "input": "text", "output": { "record": "R" }, "binding": "js_stream" }
+        },
+        "providers": {
+            "js_stream": { "transport": "neutral", "configuration": { "binding": "p7.js_stream_cap", "export": "js_stream" } }
+        }
+    }))
+    .unwrap();
+    let p7_js_stream_bundle = compile_wasm_neutral(
+        p7_js_stream_src,
+        &p7_js_stream_pol,
+        Profile::Legacy,
+        &p7_js_stream_inputs,
+        &p7_js_stream_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: BTreeMap::from([(p7_stream_plan_digest, checked_p7_stream_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pass7 p7_js_stream_bundle");
+
+    // Pass 7 #4: Wire GET route with >256-byte (320-byte) dynamic path segment + 320-byte query value
+    let p7_long_seg = "p".repeat(320);
+    let p7_long_q = "q".repeat(320);
+    let p7_wire_long_src = format!(
+        r#"
+app "Pass7 Wire Long Seg Query" {{
+  layout main;
+  record LongIn {{ id: text; q: text; }}
+  record LongOut {{ ok: text; }}
+  capability get_long query(LongIn) -> LongOut;
+  actor main {{
+    uses get_long;
+    state out: text = "idle";
+    action run_long() {{
+      set out = "pending";
+      await settled r = get_long(LongIn {{ id: "{p7_long_seg}", q: "{p7_long_q}" }});
+      match (r) {{
+        Returned(v) => {{ set out = "ok:" + v.ok; }}
+        Failed(_) => {{ set out = "failed"; }}
+        Unknown(_) => {{ set out = "unknown"; }}
+        Cancelled => {{ set out = "cancelled"; }}
+      }}
+    }}
+    view {{
+      <button class="btn-p7-wire-long" on:click={{run_long()}}>LongWire</button>
+      <span class="p7-wire-long-out">{{out}}</span>
+    }}
+  }}
+}}
+"#
+    );
+    let p7_wire_long_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "LongIn": { "id": "text", "q": "text" },
+    "LongOut": { "ok": "text" }
+  },
+  "providers": {
+    "get_long": {
+      "transport": "wire",
+      "path": "/api/p7/items/{id}",
+      "configuration": {
+        "schema_version": 1,
+        "operation_id": "p7.long",
+        "method": "GET",
+        "parameters": [
+          { "field": "id", "location": "path", "name": "id" },
+          { "field": "q", "location": "query", "name": "q" }
+        ],
+        "request_bytes": 2048,
+        "response_bytes": 512
+      }
+    }
+  },
+  "operations": {
+    "get_long": { "kind": "query", "input": { "record": "LongIn" }, "output": { "record": "LongOut" }, "binding": "get_long" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["get_long"] } }
+}"#,
+    )
+    .unwrap();
+    let p7_wire_long_bundle =
+        compile_wasm_embed(&p7_wire_long_src, &p7_wire_long_pol, Profile::Legacy)
+            .expect("compile pass7 p7_wire_long_bundle");
+
+    // ------------------------------------------------------------------------
     // Bundle D (Finding #9 + Pass 3 #8): Real `wodget serve` standalone WASM
     // bundle WITH approved third-party origin in manifest.origins + HTTP CSP!
     // ------------------------------------------------------------------------
@@ -9996,6 +11120,9 @@ import {{ mount as mountP6Stream }} from '/p6-stream/dom-shell.mjs';
 import {{ mount as mountP6Js }} from '/p6-js/dom-shell.mjs';
 import {{ mount as mountP6Wire }} from '/p6-wire/dom-shell.mjs';
 import {{ mount as mountP6V2 }} from '/p6-v2/dom-shell.mjs';
+import {{ mount as mountP7WasmStream }} from '/p7-wasm-stream/dom-shell.mjs';
+import {{ mount as mountP7JsStream }} from '/p7-js-stream/dom-shell.mjs';
+import {{ mount as mountP7WireLong }} from '/p7-wire-long/dom-shell.mjs';
 
 const p4Handle = await mountP4(document.getElementById('p4-root'), {{
   config: '/p4/manifest.json',
@@ -11237,6 +12364,220 @@ async function runPass6LiveChecks() {{
   }};
 }}
 
+async function runPass7LiveChecks() {{
+  const waitFor = async (pred, timeoutMs = 4000) => {{
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {{
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 15));
+    }}
+    return false;
+  }};
+  const encUtf8 = new TextEncoder();
+
+  // --- Pass 7 #2a: WASM stream capability missing cap_on_chunk fails closed BEFORE baseFetch (0 server hits) ---
+  let noChunkFetchHits = 0;
+  const ncHost = document.createElement('div');
+  ncHost.hidden = true;
+  document.body.appendChild(ncHost);
+  const ncH = await mountP7WasmStream(ncHost, {{
+    config: '/p7-wasm-stream/manifest.json',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/p7/stream')) {{
+          noChunkFetchHits += 1;
+          return new Response('{{"out":"SHOULD_NOT_REACH"}}', {{ status: 200 }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+    capabilities: {{
+      'p7.no_chunk_cap': {{ kind: 'wasm', url: '/p7-wasm-stream/no_chunk_cap.wasm', opId: 0 }},
+    }},
+  }});
+  ncHost.querySelector('.btn-p7-no-chunk').click();
+  await waitFor(() => !['idle', 'pending'].includes(ncHost.querySelector('.p7-no-chunk-out')?.textContent || ''));
+  const noChunkOut = ncHost.querySelector('.p7-no-chunk-out')?.textContent || '';
+  const ncStats = ncH.getStats();
+  ncH.unmount();
+  ncHost.remove();
+
+  // --- Pass 7 #2b: Trusted-host JS stream route enforces readBoundedStreamBytes (staging_bytes + max_chunks) ---
+  let jsStreamMode = 'staging';
+  const jsHost = document.createElement('div');
+  jsHost.hidden = true;
+  document.body.appendChild(jsHost);
+  const jsH = await mountP7JsStream(jsHost, {{
+    config: '/p7-js-stream/manifest.json',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/p7/stream')) {{
+          let chunks;
+          if (jsStreamMode === 'staging') chunks = ['S'.repeat(40)];
+          else if (jsStreamMode === 'chunks') chunks = ['C'.repeat(20), 'D'.repeat(20)];
+          else chunks = ['{{"out":"JsStreamOK"}}'];
+          const body = new ReadableStream({{
+            start(controller) {{
+              for (const c of chunks) controller.enqueue(encUtf8.encode(c));
+              controller.close();
+            }},
+          }});
+          return new Response(body, {{ status: 200 }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+    capabilities: {{
+      'p7.js_stream_cap': {{
+        kind: 'js',
+        create: (ctx) => ({{
+          invoke: async (arg) => {{
+            jsStreamMode = String(arg);
+            const r = await ctx.transport.fetch('{neutral_origin}/api/p7/stream', {{ method: 'GET' }});
+            return await r.json();
+          }},
+        }}),
+      }},
+    }},
+  }});
+  jsHost.querySelector('.btn-p7-js-staging').click();
+  await waitFor(() => !['idle', 'pending'].includes(jsHost.querySelector('.p7-js-stream-out')?.textContent || ''));
+  const jsStagingOut = jsHost.querySelector('.p7-js-stream-out')?.textContent || '';
+
+  jsHost.querySelector('.btn-p7-js-chunks').click();
+  await waitFor(() => !['idle', 'pending'].includes(jsHost.querySelector('.p7-js-stream-out')?.textContent || ''));
+  const jsChunksOut = jsHost.querySelector('.p7-js-stream-out')?.textContent || '';
+
+  jsHost.querySelector('.btn-p7-js-ok').click();
+  await waitFor(() => !['idle', 'pending'].includes(jsHost.querySelector('.p7-js-stream-out')?.textContent || ''));
+  const jsOkOut = jsHost.querySelector('.p7-js-stream-out')?.textContent || '';
+  const jsStreamStats = jsH.getStats();
+  jsH.unmount();
+  jsHost.remove();
+
+  // --- Pass 7 #3: Trusted-host JS mutation after first dispatched 200 OK + second fetch WASM_BROKER_DENIED => Outcome::Unknown ---
+  let mutHits = 0;
+  const mHost = document.createElement('div');
+  mHost.hidden = true;
+  document.body.appendChild(mHost);
+  const mH = await mountP6Js(mHost, {{
+    config: '/p6-js/manifest.json',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/p6/js')) {{
+          mutHits += 1;
+          return new Response('{{"out":"Applied"}}', {{ status: 200 }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+    capabilities: {{
+      'p6.js_cap': {{
+        kind: 'js',
+        create: (ctx) => ({{
+          invoke: async (arg) => {{
+            if (arg === 'boom') {{
+              // First fetch dispatches (200 OK -> applied), second fetch is rejected by broker with WASM_BROKER_DENIED!
+              await ctx.transport.fetch('{neutral_origin}/api/p6/js', {{
+                method: 'POST',
+                headers: {{ 'content-type': 'application/json' }},
+                body: '{{}}',
+              }});
+              await ctx.transport.fetch('{neutral_origin}/api/p6/js', {{
+                method: 'POST',
+                headers: {{ 'content-type': 'application/json' }},
+                body: '{{}}',
+              }});
+              return {{ out: 'unreachable' }};
+            }}
+            // Pre-dispatch denied attempt (dispatched === false) must still map to denied/refused.
+            await ctx.transport.fetch('https://evil.example/blocked', {{ method: 'POST', body: '{{}}' }});
+            return {{ out: 'unreachable' }};
+          }},
+        }}),
+      }},
+    }},
+  }});
+  mHost.querySelector('.btn-p6-js-boom').click();
+  await waitFor(() => !['idle', 'pending'].includes(mHost.querySelector('.p6-js-out')?.textContent || ''));
+  const postDispatchReplayOut = mHost.querySelector('.p6-js-out')?.textContent || '';
+  const postDispatchHits = mutHits;
+
+  mHost.querySelector('.btn-p6-js-forbid').click();
+  await waitFor(() => !['idle', 'pending'].includes(mHost.querySelector('.p6-js-out')?.textContent || ''));
+  const preDispatchDeniedOut = mHost.querySelector('.p6-js-out')?.textContent || '';
+  const afterPreDispatchHits = mutHits;
+  const mutStats = mH.getStats();
+  mH.unmount();
+  mHost.remove();
+
+  // --- Pass 7 #4: Wire GET with 320-byte dynamic path segment & 320-byte query param within request_bytes=2048 ---
+  let longWireHits = 0;
+  let observedPathLen = 0;
+  let observedQueryLen = 0;
+  const lwHost = document.createElement('div');
+  lwHost.hidden = true;
+  document.body.appendChild(lwHost);
+  const lwH = await mountP7WireLong(lwHost, {{
+    config: '/p7-wire-long/manifest.json',
+    wir: '/p7-wire-long/app.wir',
+    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    transport: {{
+      fetch: async (url, init) => {{
+        const u = new URL(String(url), location.href);
+        if (u.pathname.startsWith('/api/p7/items/')) {{
+          longWireHits += 1;
+          const seg = u.pathname.slice('/api/p7/items/'.length);
+          observedPathLen = seg.length;
+          observedQueryLen = (u.searchParams.get('q') || '').length;
+          return new Response(JSON.stringify({{ ok: 'LongWireOK' }}), {{
+            status: 200,
+            headers: {{ 'content-type': 'application/json' }},
+          }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+  }});
+  lwHost.querySelector('.btn-p7-wire-long').click();
+  await waitFor(() => !['idle', 'pending'].includes(lwHost.querySelector('.p7-wire-long-out')?.textContent || ''));
+  const longWireOut = lwHost.querySelector('.p7-wire-long-out')?.textContent || '';
+  const lwStats = lwH.getStats();
+  lwH.unmount();
+  lwHost.remove();
+
+  return {{
+    finding2: {{
+      noChunkOut,
+      noChunkFetchHits,
+      noChunkWasmCapCalls: ncStats.wasmCapCalls,
+      noChunkProtocolErr: ncStats.lastErrors.some((e) => e.code === 'protocol' && String(e.message || '').includes('stream operation requires cap_on_chunk export')),
+      jsStagingOut,
+      jsChunksOut,
+      jsOkOut,
+      jsCapCalls: jsStreamStats.jsCapCalls,
+      jsStagingBudgetErr: jsStreamStats.lastErrors.some((e) => e.code === 'budget' && String(e.message || '').includes('STREAM_STAGING_EXCEEDED')),
+      jsChunksBudgetErr: jsStreamStats.lastErrors.some((e) => e.code === 'budget' && String(e.message || '').includes('STREAM_CHUNKS_EXCEEDED')),
+    }},
+    finding3: {{
+      postDispatchReplayOut,
+      postDispatchHits,
+      preDispatchDeniedOut,
+      afterPreDispatchHits,
+      postDispatchUnknownErr: mutStats.lastErrors.some((e) => e.code === 'unknown_completion' && String(e.message || '').includes('WASM_BROKER_DENIED')),
+      preDispatchDeniedErr: mutStats.lastErrors.some((e) => e.code === 'denied' && String(e.message || '').includes('WASM_BROKER_DENIED')),
+    }},
+    finding4: {{
+      longWireOut,
+      longWireHits,
+      observedPathLen,
+      observedQueryLen,
+      directBrokerCalls: lwStats.directBrokerCalls,
+    }},
+  }};
+}}
+
 globalThis.__REM_HARNESS__ = Object.freeze({{
   p4Handle,
   multiHandle,
@@ -11248,6 +12589,7 @@ globalThis.__REM_HARNESS__ = Object.freeze({{
   runPass4LiveChecks,
   runPass5LiveChecks,
   runPass6LiveChecks,
+  runPass7LiveChecks,
 }});
 document.documentElement.dataset.ready = 'true';
 "#
@@ -11623,6 +12965,89 @@ document.documentElement.dataset.ready = 'true';
     static_files.insert(
         "/p6-v2/fetch_broker_wasm.wasm".to_owned(),
         ("application/wasm", broker_wasm.clone()),
+    );
+    static_files.insert(
+        "/p7-wasm-stream/app.wir".to_owned(),
+        (
+            "application/octet-stream",
+            p7_wasm_stream_bundle.app_wir.clone(),
+        ),
+    );
+    static_files.insert(
+        "/p7-wasm-stream/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p7_wasm_stream_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p7-wasm-stream/manifest.json".to_owned(),
+        (
+            "application/json",
+            p7_wasm_stream_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p7-wasm-stream/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/p7-wasm-stream/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm.clone()),
+    );
+    static_files.insert(
+        "/p7-wasm-stream/no_chunk_cap.wasm".to_owned(),
+        ("application/wasm", p7_no_chunk_wasm),
+    );
+    static_files.insert(
+        "/p7-js-stream/app.wir".to_owned(),
+        (
+            "application/octet-stream",
+            p7_js_stream_bundle.app_wir.clone(),
+        ),
+    );
+    static_files.insert(
+        "/p7-js-stream/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p7_js_stream_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p7-js-stream/manifest.json".to_owned(),
+        (
+            "application/json",
+            p7_js_stream_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p7-js-stream/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/p7-js-stream/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm.clone()),
+    );
+    static_files.insert(
+        "/p7-wire-long/app.wir".to_owned(),
+        (
+            "application/octet-stream",
+            p7_wire_long_bundle.app_wir.clone(),
+        ),
+    );
+    static_files.insert(
+        "/p7-wire-long/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p7_wire_long_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p7-wire-long/manifest.json".to_owned(),
+        (
+            "application/json",
+            p7_wire_long_bundle.manifest_json.as_bytes().to_vec(),
+        ),
     );
     static_files.insert(
         "/p5-strict-err/explicit_unavail_cap.wasm".to_owned(),
@@ -12964,6 +14389,114 @@ document.documentElement.dataset.ready = 'true';
             "Pass 6 #3b: expected 1 wasmCapCall for rev-2 uncapped neutral route: {p6_live}"
         );
 
+        // --- Pass 7 Live Chromium Checks (Findings #2, #3, #4; #1 is compile-time rejection) ---
+        let p7_live = cdp.eval_promise("window.__REM_HARNESS__.runPass7LiveChecks()")?;
+        assert_eq!(
+            p7_live["finding2"]["noChunkOut"].as_str(),
+            Some("failed"),
+            "Pass 7 #2a: WASM stream module omitting cap_on_chunk must fail closed: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["noChunkFetchHits"].as_u64(),
+            Some(0),
+            "Pass 7 #2a: WASM stream module omitting cap_on_chunk must fail BEFORE baseFetch (0 server hits): {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["noChunkWasmCapCalls"].as_u64(),
+            Some(0),
+            "Pass 7 #2a: WASM stream module omitting cap_on_chunk must not complete: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["noChunkProtocolErr"].as_bool(),
+            Some(true),
+            "Pass 7 #2a: expected protocol error requiring cap_on_chunk export: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["jsStagingOut"].as_str(),
+            Some("failed"),
+            "Pass 7 #2b: trusted-host JS stream exceeding staging_bytes must fail: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["jsChunksOut"].as_str(),
+            Some("failed"),
+            "Pass 7 #2b: trusted-host JS stream exceeding max_chunks must fail: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["jsOkOut"].as_str(),
+            Some("ok:JsStreamOK"),
+            "Pass 7 #2b: trusted-host JS stream within stream_limits must succeed: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["jsCapCalls"].as_u64(),
+            Some(1),
+            "Pass 7 #2b: expected 1 completed jsCapCall for valid JS stream: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["jsStagingBudgetErr"].as_bool(),
+            Some(true),
+            "Pass 7 #2b: expected budget STREAM_STAGING_EXCEEDED error on JS stream: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding2"]["jsChunksBudgetErr"].as_bool(),
+            Some(true),
+            "Pass 7 #2b: expected budget STREAM_CHUNKS_EXCEEDED error on JS stream: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding3"]["postDispatchReplayOut"].as_str(),
+            Some("unknown"),
+            "Pass 7 #3: trusted-host JS post-dispatch mutation hitting second-fetch WASM_BROKER_DENIED must settle as Outcome::Unknown (never denied/refused): {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding3"]["postDispatchHits"].as_u64(),
+            Some(1),
+            "Pass 7 #3: expected exactly 1 dispatched fetch before second fetch blocked by broker: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding3"]["postDispatchUnknownErr"].as_bool(),
+            Some(true),
+            "Pass 7 #3: expected unknown_completion error wrapping WASM_BROKER_DENIED after dispatch: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding3"]["preDispatchDeniedOut"].as_str(),
+            Some("refused"),
+            "Pass 7 #3: pre-dispatch WASM_BROKER_DENIED (dispatched=false) must still map to denied/refused: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding3"]["afterPreDispatchHits"].as_u64(),
+            Some(1),
+            "Pass 7 #3: pre-dispatch denied attempt must record 0 new fetch hits: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding3"]["preDispatchDeniedErr"].as_bool(),
+            Some(true),
+            "Pass 7 #3: expected denied error for pre-dispatch WASM_BROKER_DENIED: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding4"]["longWireOut"].as_str(),
+            Some("ok:LongWireOK"),
+            "Pass 7 #4: Wire GET with 320B dynamic path segment and 320B query value must succeed: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding4"]["longWireHits"].as_u64(),
+            Some(1),
+            "Pass 7 #4: expected 1 fetch hit for long Wire request: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding4"]["observedPathLen"].as_u64(),
+            Some(320),
+            "Pass 7 #4: server must observe full 320-byte dynamic path segment: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding4"]["observedQueryLen"].as_u64(),
+            Some(320),
+            "Pass 7 #4: server must observe full 320-byte query parameter value: {p7_live}"
+        );
+        assert_eq!(
+            p7_live["finding4"]["directBrokerCalls"].as_u64(),
+            Some(1),
+            "Pass 7 #4: expected 1 directBrokerCall for long Wire request: {p7_live}"
+        );
+
         assert_eq!(
             rem_state.unauthorized_hits.load(Ordering::SeqCst),
             0,
@@ -13064,7 +14597,7 @@ document.documentElement.dataset.ready = 'true';
         );
 
         println!(
-            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS pass3QueryPresence=PASS pass3NeutralEvalAndDeadline=PASS pass3ActorDocLinks=PASS pass3ConfinedAdapterDenied=PASS pass3WireV2RawAndDupKey=PASS pass3ActorPrefsAndMaxBytes=PASS pass3VerifySnapshotToctou=PASS pass3ServeThirdPartyCsp=PASS pass4Preload=PASS pass4BrokerLifecycle=PASS pass4WireReqQuery=PASS pass4EmptyGrants=PASS pass4NeutralTypedAndStream=PASS pass5Budgets=PASS pass5StreamEofStagingSplit=PASS pass5StrictCapFailure=PASS pass6TypedNon2xxAndJsExc=PASS pass6Non2xxStreamBounds=PASS pass6WireAndNeutralV2Budgets=PASS"
+            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS pass3QueryPresence=PASS pass3NeutralEvalAndDeadline=PASS pass3ActorDocLinks=PASS pass3ConfinedAdapterDenied=PASS pass3WireV2RawAndDupKey=PASS pass3ActorPrefsAndMaxBytes=PASS pass3VerifySnapshotToctou=PASS pass3ServeThirdPartyCsp=PASS pass4Preload=PASS pass4BrokerLifecycle=PASS pass4WireReqQuery=PASS pass4EmptyGrants=PASS pass4NeutralTypedAndStream=PASS pass5Budgets=PASS pass5StreamEofStagingSplit=PASS pass5StrictCapFailure=PASS pass6TypedNon2xxAndJsExc=PASS pass6Non2xxStreamBounds=PASS pass6WireAndNeutralV2Budgets=PASS pass7CredHeadersReject=PASS pass7StreamAbiAndJsBounds=PASS pass7JsReplayUnknown=PASS pass7LongWireParams=PASS"
         );
         Ok(())
     })();

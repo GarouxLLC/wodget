@@ -574,6 +574,14 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         deliverError(ef.id, 'protocol', 'WASM capability ABI version mismatch');
         return;
       }
+      const isStream = ef.opKind === 2
+        || Boolean(route && (route.ndjson || route.stream_limits))
+        || Boolean(capSpec.stream);
+      if (isStream && typeof capEx.cap_on_chunk !== 'function') {
+        cancelBrokerEffect(ef.id);
+        deliverError(ef.id, 'protocol', 'stream operation requires cap_on_chunk export');
+        return;
+      }
 
       const planBytes = encodePlanBytes(capSpec.plan);
       if (planBytes) {
@@ -682,7 +690,6 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
       };
       stats.dispatches += 1;
       stats.inFlight += 1;
-      const isStream = ef.opKind === 2 || Boolean(route && route.ndjson) || Boolean(capSpec.stream);
       const neutralEval = hasNeutralEvaluator(route);
       try {
         dispatched = true;
@@ -691,7 +698,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           cancelBrokerEffect(ef.id);
           return;
         }
-        if (isStream && typeof capEx.cap_on_chunk === 'function') {
+        if (isStream) {
           const streamLimits = route && route.stream_limits ? route.stream_limits : null;
           const maxChunks = streamLimits && typeof streamLimits.max_chunks === 'number' && streamLimits.max_chunks > 0
             ? streamLimits.max_chunks
@@ -1292,7 +1299,11 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           cancelBrokerEffect(ef.id);
           throw new Error('EFFECT_CANCELLED');
         }
-        const maxRespBytes = getRouteResponseLimit(route);
+        const streamLimits = route && route.stream_limits ? route.stream_limits : null;
+        const routeRespLimit = getRouteResponseLimit(route);
+        const maxRespBytes = (streamLimits && streamLimits.max_bytes > 0)
+          ? (routeRespLimit !== null ? Math.min(routeRespLimit, streamLimits.max_bytes) : streamLimits.max_bytes)
+          : routeRespLimit;
         const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
         if (!hdrBudget.ok) {
           try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
@@ -1304,10 +1315,27 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         }
         let rawU8;
         try {
-          rawU8 = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
+          if (streamLimits) {
+            const streamRead = await readBoundedStreamBytes(
+              resp,
+              hdrBudget.remainingBodyBytes,
+              streamLimits,
+              () => isEffectLive(ef.id, ctrl),
+              maxRespBytes,
+            );
+            if (streamRead.cancelled || !isEffectLive(ef.id, ctrl)) {
+              cancelBrokerEffect(ef.id);
+              throw new Error('EFFECT_CANCELLED');
+            }
+            rawU8 = streamRead.bytes;
+          } else {
+            rawU8 = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
+          }
         } catch (readErr) {
           const readMsg = String(readErr && readErr.message || readErr);
-          if (readMsg.includes('RESPONSE_BUDGET_EXCEEDED')) {
+          if (readMsg.includes('RESPONSE_BUDGET_EXCEEDED')
+            || readMsg.includes('STREAM_STAGING_EXCEEDED')
+            || readMsg.includes('STREAM_CHUNKS_EXCEEDED')) {
             budgetFailure = {
               code: isMutation && dispatched && !refused ? 'unknown_completion' : 'budget',
               message: readMsg,
@@ -1417,7 +1445,10 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       cancelBrokerEffect(ef.id);
       if (!wasLive) return;
       const msg = String(err && err.message || err);
-      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED') || msg.includes('REQUEST_BUDGET_EXCEEDED');
+      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED')
+        || msg.includes('REQUEST_BUDGET_EXCEEDED')
+        || msg.includes('STREAM_STAGING_EXCEEDED')
+        || msg.includes('STREAM_CHUNKS_EXCEEDED');
       if (budgetFailure) {
         deliverError(ef.id, budgetFailure.code, budgetFailure.message);
         return;
@@ -1436,10 +1467,10 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           return;
         }
       }
-      const code = msg.includes('WASM_BROKER_DENIED')
-        ? 'denied'
-        : ((isMutation && dispatched && !refused)
-          ? 'unknown_completion'
+      const code = (isMutation && dispatched && !refused)
+        ? 'unknown_completion'
+        : (msg.includes('WASM_BROKER_DENIED')
+          ? 'denied'
           : (isBudget ? 'budget' : 'unavailable'));
       deliverError(ef.id, code, msg);
     } finally {
