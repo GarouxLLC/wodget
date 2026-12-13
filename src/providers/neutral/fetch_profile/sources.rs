@@ -10,6 +10,78 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", "Cargo.toml")),
     ),
     (
+        "crates/actor-wasm-runtime/Cargo.lock",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/Cargo.lock"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/Cargo.toml",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/Cargo.toml"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/src/doc_engine.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/doc_engine.rs"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/src/ir_bin.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/ir_bin.rs"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/src/lib.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/lib.rs"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/src/runtime.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/runtime.rs"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/src/value.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/value.rs"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/src/vdom.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/vdom.rs"
+        )),
+    ),
+    (
+        "crates/actor-wasm-runtime/src/vm.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/vm.rs"
+        )),
+    ),
+    (
         "crates/fetch-boundary-checked/Cargo.lock",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -63,6 +135,46 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "crates/fetch-boundary-checked/src/mediation.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/Cargo.lock",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/Cargo.lock"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/Cargo.toml",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/Cargo.toml"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/broker.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/broker.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/lib.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/lib.rs"
+        )),
+    ),
+    (
+        "crates/fetch-broker-wasm/src/wire.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/wire.rs"
         )),
     ),
     (
@@ -135,6 +247,54 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "crates/flow-kernel-checked/src/witness.rs"
+        )),
+    ),
+    (
+        "crates/gateway-capability-wasm/Cargo.lock",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/gateway-capability-wasm/Cargo.lock"
+        )),
+    ),
+    (
+        "crates/gateway-capability-wasm/Cargo.toml",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/gateway-capability-wasm/Cargo.toml"
+        )),
+    ),
+    (
+        "crates/gateway-capability-wasm/src/engine.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/gateway-capability-wasm/src/engine.rs"
+        )),
+    ),
+    (
+        "crates/gateway-capability-wasm/src/json.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/gateway-capability-wasm/src/json.rs"
+        )),
+    ),
+    (
+        "crates/gateway-capability-wasm/src/lib.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/gateway-capability-wasm/src/lib.rs"
+        )),
+    ),
+    (
+        "crates/gateway-capability-wasm/src/plan.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/gateway-capability-wasm/src/plan.rs"
         )),
     ),
     (

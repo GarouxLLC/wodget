@@ -570,6 +570,9 @@ mod tests {
             "src",
             "crates/flow-kernel-checked/src",
             "crates/fetch-boundary-checked/src",
+            "crates/actor-wasm-runtime/src",
+            "crates/fetch-broker-wasm/src",
+            "crates/gateway-capability-wasm/src",
         ] {
             walk(root, directory, &mut paths);
         }
@@ -582,6 +585,12 @@ mod tests {
                 "crates/flow-kernel-checked/Cargo.lock",
                 "crates/fetch-boundary-checked/Cargo.toml",
                 "crates/fetch-boundary-checked/Cargo.lock",
+                "crates/actor-wasm-runtime/Cargo.toml",
+                "crates/actor-wasm-runtime/Cargo.lock",
+                "crates/fetch-broker-wasm/Cargo.toml",
+                "crates/fetch-broker-wasm/Cargo.lock",
+                "crates/gateway-capability-wasm/Cargo.toml",
+                "crates/gateway-capability-wasm/Cargo.lock",
                 "vendor/ses-2.3.0.umd.min.js",
                 "vendor/SES-LICENSE",
             ]
@@ -614,5 +623,116 @@ mod tests {
         changed["sources"]["src/a.rs"] = "b".repeat(64).into();
         assert!(!pinned(&actual, &changed.to_string()));
         assert!(!pinned(&BTreeMap::new(), "{}"));
+    }
+
+    #[test]
+    fn wasm_runtime_crates_are_pinned_and_tampering_marks_profile_incomplete() {
+        const REQUIRED_WASM_SOURCES: &[&str] = &[
+            "crates/fetch-broker-wasm/src/wire.rs",
+            "crates/actor-wasm-runtime/src/vm.rs",
+            "crates/gateway-capability-wasm/src/engine.rs",
+        ];
+        let actual = hashes();
+        for path in REQUIRED_WASM_SOURCES {
+            let digest = actual
+                .get(*path)
+                .unwrap_or_else(|| panic!("missing WASM runtime source pin: {path}"));
+            assert!(
+                crate::boundary::admission::digest(digest),
+                "invalid digest for {path}"
+            );
+        }
+
+        let probe_src = "app \"pin\" { layout main; actor main { view { <p></p> } } }";
+        let probe_policy = crate::check::Policy::from_json(
+            r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+        )
+        .unwrap();
+        let program = crate::parser::parse(probe_src).unwrap();
+        let inputs = crate::providers::neutral::admission::Inputs::validate(
+            crate::providers::neutral::admission::Package {
+                schema_version: 1,
+                contracts: BTreeMap::new(),
+                bindings: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let approval = crate::providers::neutral::admission::parse_policy(
+            r#"{"schema_version":2,"actors":{},"bindings":{}}"#,
+        )
+        .unwrap();
+        let checked = crate::providers::neutral::admission::check(
+            &program,
+            &probe_policy,
+            Profile::Uix1,
+            &inputs,
+            &approval,
+        )
+        .unwrap();
+        let artifacts = Artifacts {
+            limits: crate::limits::CompilerLimits::default(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+
+        let baseline = build_wasm_report(&checked, Execution::WasmEmbed, &artifacts, None).unwrap();
+        assert_eq!(baseline.status, Status::ApplicableConditional);
+        assert!(baseline.reasons.is_empty());
+        for path in REQUIRED_WASM_SOURCES {
+            assert!(
+                baseline.compiler_sources.contains_key(*path),
+                "report missing WASM runtime source: {path}"
+            );
+        }
+
+        let pins_json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../verification/actor-fetch/runtime-sources.json"
+        ))
+        .unwrap();
+        for path in REQUIRED_WASM_SOURCES {
+            assert!(
+                pins_json["sources"].get(*path).is_some(),
+                "runtime-sources.json missing WASM runtime source: {path}"
+            );
+
+            let mut tampered = pins_json.clone();
+            let original = tampered["sources"][*path].as_str().unwrap();
+            let flipped = if let Some(rest) = original.strip_prefix('0') {
+                format!("1{rest}")
+            } else {
+                format!("0{}", &original[1..])
+            };
+            tampered["sources"][*path] = serde_json::Value::String(flipped);
+            let report = build_wasm_report(
+                &checked,
+                Execution::WasmEmbed,
+                &artifacts,
+                Some(&tampered.to_string()),
+            )
+            .unwrap();
+            assert_eq!(report.status, Status::Incomplete, "tampered {path}");
+            assert_eq!(
+                report.reasons,
+                BTreeSet::from([Reason::SourceInventory]),
+                "tampered {path}"
+            );
+
+            let mut omitted = pins_json.clone();
+            omitted["sources"].as_object_mut().unwrap().remove(*path);
+            let report = build_wasm_report(
+                &checked,
+                Execution::WasmEmbed,
+                &artifacts,
+                Some(&omitted.to_string()),
+            )
+            .unwrap();
+            assert_eq!(report.status, Status::Incomplete, "omitted {path}");
+            assert_eq!(
+                report.reasons,
+                BTreeSet::from([Reason::SourceInventory]),
+                "omitted {path}"
+            );
+        }
     }
 }

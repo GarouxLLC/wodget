@@ -46,6 +46,9 @@ fn run_suite(root: &Path, out: &Path, suite: Suite) -> Result<(), Box<dyn std::e
         "tests",
         "crates/flow-kernel-checked/src",
         "crates/fetch-boundary-checked/src",
+        "crates/actor-wasm-runtime/src",
+        "crates/fetch-broker-wasm/src",
+        "crates/gateway-capability-wasm/src",
         "harnesses/release-hardening/src",
     ] {
         crate::sources(&root.join(directory), &mut files)?;
