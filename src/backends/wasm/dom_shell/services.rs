@@ -102,13 +102,19 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
       }
       return;
     }
-    const actorOps = actorAllowedHostOps(nodeActorIdx(el));
-    const opAllowed = !Array.isArray(config.actor_host_ops) || actorOps.includes(op);
-    const hOp = opAllowed && config.host_ops ? config.host_ops[op] : null;
+    const actorIdx = nodeActorIdx(el);
     const rawHref = el._rawExternalHref !== undefined ? el._rawExternalHref : el.getAttribute('href');
     if (el._rawExternalHref === undefined && rawHref !== null) {
       el._rawExternalHref = rawHref;
     }
+    if (actorIdx < 0) {
+      el.removeAttribute('href');
+      if (activePendingDomSync) activePendingDomSync.set(el, syncExternalLink);
+      return;
+    }
+    const actorOps = actorAllowedHostOps(actorIdx);
+    const opAllowed = !Array.isArray(config.actor_host_ops) || actorOps.includes(op);
+    const hOp = opAllowed && config.host_ops ? config.host_ops[op] : null;
     const validHref = (hOp && hOp.adapter === 'external_open' && typeof rawHref === 'string')
       ? validateExternalUrl(hOp.configuration, rawHref)
       : null;

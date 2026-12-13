@@ -577,13 +577,15 @@ export async function mount(rootEl, hostEnv = {}) {
 "#;
 
 pub(super) const MOUNT_DOM_HELPERS: &str = r#"
+  let activePendingDomSync = null;
+
   function nodeActorIdx(el) {
     let cur = el;
     while (cur && cur !== rootEl) {
       if (typeof cur._actorIdx === 'number') return cur._actorIdx;
       cur = cur.parentNode;
     }
-    return 0;
+    return -1;
   }
 
   function actorAllowedHostOps(actorIdx) {
@@ -838,6 +840,11 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
     if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
     const pCount = r.u32();
     stats.patchTotal += pCount;
+    const pendingDomSync = new Map();
+    const pendingHostViews = [];
+    const prevPendingDomSync = activePendingDomSync;
+    activePendingDomSync = pendingDomSync;
+    try {
     for (let i = 0; i < pCount; i++) {
       const op = r.u8v();
       if (op === 0) {
@@ -1038,8 +1045,17 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
         const el = nodes.get(r.u32()), ps = !!r.u8v();
         if (el && el.focus) el.focus({ preventScroll: ps });
       } else if (op === 13) {
-        syncHostView(r.u32(), r.str(), r.u32(), r.str());
+        pendingHostViews.push([r.u32(), r.str(), r.u32(), r.str()]);
       }
+    }
+    } finally {
+      activePendingDomSync = prevPendingDomSync;
+    }
+    for (const [el, fn] of pendingDomSync) {
+      if (nodeActorIdx(el) >= 0) fn(el);
+    }
+    for (const [hid, hop, hlid, harg] of pendingHostViews) {
+      syncHostView(hid, hop, hlid, harg);
     }
     const eCount = r.u32();
     const effects = [];

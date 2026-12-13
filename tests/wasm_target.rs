@@ -3503,7 +3503,7 @@ app "Pass2 External Link Install Validation" {
     let sync_start = shell_code
         .find("function syncExternalLink(el)")
         .expect("syncExternalLink");
-    let sync_body = &shell_code[sync_start..(sync_start + 2400).min(shell_code.len())];
+    let sync_body = &shell_code[sync_start..(sync_start + 2800).min(shell_code.len())];
     assert!(sync_body.contains("if (validHref) {\n      el.setAttribute('href', validHref);\n    } else {\n      el.removeAttribute('href');"));
 }
 
@@ -5151,7 +5151,7 @@ document.documentElement.dataset.ready = 'true';
         cdp.eval_json("document.querySelector('#app .add-btn').click()")?;
         wait_until(
             &mut cdp,
-            "document.body.innerText.includes('Cobalt Relay') && document.body.innerText.includes('Added via JS capability: Cobalt Relay')",
+            "Array.from(document.querySelectorAll('#app li')).some((li) => (li.textContent || '').includes('Cobalt Relay')) && document.body.innerText.includes('Added via JS capability: Cobalt Relay')",
             "intermixed JS capability mutation + WASM capability refresh did not update DOM",
         )?;
 
@@ -5393,13 +5393,26 @@ app "Live Remediation Suite" {
   record SearchReq { q: text; }
   record SearchResp { found: text; }
   record Opened {}
+  record Empty {}
+  record PrefOut { value: option<text>; }
+  record CommitBody { tag: text; }
+  record CommitReq { body: patch<CommitBody>; }
+  record CommitOk { seq: BigInt64; }
+  record CommitRefused { reason: text; }
+  union CommitReceipt {
+    Applied(CommitOk);
+    Refused(CommitRefused);
+  }
 
   capability read_doc query(Key) -> Doc;
   capability write_doc mutation(SaveReq) -> SaveOk;
+  capability commit_seq mutation(CommitReq) -> CommitReceipt;
   capability redir_probe query(Key) -> Doc;
   capability slow_child query(ChildReq) -> ChildResp;
   capability search_docs query(SearchReq) -> SearchResp;
   capability open_ext mutation(text) -> Opened;
+  capability read_pref query(Empty) -> PrefOut;
+  capability write_pref mutation(text) -> PrefOut;
 
   component ChildPanel {
     event trigger: bool;
@@ -5411,17 +5424,49 @@ app "Live Remediation Suite" {
   }
 
   actor reader {
-    uses read_doc, redir_probe, slow_child, search_docs, open_ext;
+    uses read_doc, redir_probe, slow_child, search_docs, open_ext, read_pref, write_pref;
     state show_child: bool = true;
     state child_label: text = "idle";
     state redir_status: text = "idle";
     state good_href: text = "https://docs.example.test/ok";
     state bad_href: text = "https://evil.example.test/phish";
+    state pref_val: text = "unread";
+    state pref_err: text = "none";
     resource doc: Doc = read_doc(Key { id: "d1" });
     resource search_res: SearchResp = search_docs(SearchReq { q: "alpha" });
 
     action reload_doc() {
       refresh doc;
+    }
+
+    action write_reader_pref() {
+      await settled r = write_pref("alpha");
+      match (r) {
+        Returned(v) => { set pref_val = value_or(v.value, ""); set pref_err = "ok"; }
+        Failed(_) => { set pref_err = "failed"; }
+        Unknown(_) => { set pref_err = "unknown"; }
+        Cancelled => { set pref_err = "cancelled"; }
+      }
+    }
+
+    action write_reader_pref_big() {
+      await settled r = write_pref("this-exceeds-24-bytes-limit");
+      match (r) {
+        Returned(v) => { set pref_val = value_or(v.value, ""); set pref_err = "big_ok"; }
+        Failed(_) => { set pref_err = "budget_rejected"; }
+        Unknown(_) => { set pref_err = "big_unknown"; }
+        Cancelled => { set pref_err = "cancelled"; }
+      }
+    }
+
+    action read_reader_pref() {
+      await settled r = read_pref(Empty {});
+      match (r) {
+        Returned(v) => { set pref_val = value_or(v.value, "empty"); }
+        Failed(_) => { set pref_val = "read_failed"; }
+        Unknown(_) => { set pref_val = "read_unknown"; }
+        Cancelled => { set pref_val = "cancelled"; }
+      }
     }
 
     action probe_redirect() {
@@ -5456,6 +5501,11 @@ app "Live Remediation Suite" {
         <span class="search-out">{value_or(search_res.data, SearchResp { found: "pending" }).found}</span>
         <a class="ext-good" external:open_ext={good_href}>Good External</a>
         <a class="ext-bad" external:open_ext={bad_href}>Bad External</a>
+        <button class="btn-reader-pref-write" on:click={write_reader_pref()}>Write Reader Pref</button>
+        <button class="btn-reader-pref-big" on:click={write_reader_pref_big()}>Write Big Pref</button>
+        <button class="btn-reader-pref-read" on:click={read_reader_pref()}>Read Reader Pref</button>
+        <span class="reader-pref-val">{pref_val}</span>
+        <span class="reader-pref-err">{pref_err}</span>
         <button class="btn-reload-doc" on:click={reload_doc()}>Reload Doc</button>
         <button class="btn-redir" on:click={probe_redirect()}>Probe Redirect</button>
         <span class="redir-status">{redir_status}</span>
@@ -5469,8 +5519,10 @@ app "Live Remediation Suite" {
   }
 
   actor editor {
-    uses read_doc, write_doc;
+    uses read_doc, write_doc, commit_seq, read_pref, write_pref;
     state saved_msg: text = "unsaved";
+    state commit_msg: text = "idle";
+    state ed_pref_val: text = "unread";
     action do_save() {
       await settled r = write_doc(SaveReq { id: "d1", title: "By Editor" });
       match (r) {
@@ -5480,10 +5532,47 @@ app "Live Remediation Suite" {
         Cancelled => { set saved_msg = "editor_cancelled"; }
       }
     }
+    action do_commit_v2() {
+      await settled r = commit_seq(CommitReq { body: patch CommitBody { tag: "v2" } });
+      match (r) {
+        Returned(receipt) => {
+          match (receipt) {
+            Applied(ok) => { set commit_msg = "applied:" + text(ok.seq); }
+            Refused(err) => { set commit_msg = "refused:" + err.reason; }
+          }
+        }
+        Failed(_) => { set commit_msg = "commit_failed"; }
+        Unknown(_) => { set commit_msg = "commit_unknown"; }
+        Cancelled => { set commit_msg = "commit_cancelled"; }
+      }
+    }
+    action read_editor_pref() {
+      await settled r = read_pref(Empty {});
+      match (r) {
+        Returned(v) => { set ed_pref_val = value_or(v.value, "empty"); }
+        Failed(_) => { set ed_pref_val = "read_failed"; }
+        Unknown(_) => { set ed_pref_val = "read_unknown"; }
+        Cancelled => { set ed_pref_val = "cancelled"; }
+      }
+    }
+    action write_editor_pref() {
+      await settled r = write_pref("beta");
+      match (r) {
+        Returned(v) => { set ed_pref_val = value_or(v.value, ""); }
+        Failed(_) => { set ed_pref_val = "write_failed"; }
+        Unknown(_) => { set ed_pref_val = "write_unknown"; }
+        Cancelled => { set ed_pref_val = "cancelled"; }
+      }
+    }
     view {
       <section class="editor-box">
         <button class="btn-editor-save" on:click={do_save()}>Editor Save</button>
         <span class="editor-status">{saved_msg}</span>
+        <button class="btn-commit-v2" on:click={do_commit_v2()}>Commit V2</button>
+        <span class="commit-status">{commit_msg}</span>
+        <button class="btn-editor-pref-read" on:click={read_editor_pref()}>Read Editor Pref</button>
+        <button class="btn-editor-pref-write" on:click={write_editor_pref()}>Write Editor Pref</button>
+        <span class="editor-pref-val">{ed_pref_val}</span>
       </section>
     }
   }
@@ -5506,11 +5595,40 @@ app "Live Remediation Suite" {
     "ChildResp": { "label": "text" },
     "SearchReq": { "q": "text" },
     "SearchResp": { "found": "text" },
-    "Opened": {}
+    "Opened": {},
+    "Empty": {},
+    "PrefOut": { "value": { "option": "text" } },
+    "CommitBody": { "tag": "text" },
+    "CommitReq": { "body": { "patch": { "record": "CommitBody" } } },
+    "CommitOk": { "seq": { "record": "BigInt64" } },
+    "CommitRefused": { "reason": "text" }
+  },
+  "unions": {
+    "CommitReceipt": {
+      "Applied": { "record": "CommitOk" },
+      "Refused": { "record": "CommitRefused" }
+    }
   },
   "providers": {
     "docs_read": { "transport": "json", "path": "/api/rem/doc" },
     "docs_write": { "transport": "json", "path": "/api/rem/write" },
+    "commit_v2_api": {
+      "transport": "wire",
+      "path": "/api/rem/commit-v2",
+      "configuration": {
+        "schema_version": 2,
+        "operation_id": "rem.commit_seq",
+        "method": "PATCH",
+        "parameters": [],
+        "body": { "field": "body", "nonempty": true },
+        "request_bytes": 512,
+        "response_bytes": 512,
+        "responses": [
+          { "status": 200, "variant": "Applied", "effect": "applied", "body": "json" },
+          { "status": 409, "variant": "Refused", "effect": "not_applied", "body": "json" }
+        ]
+      }
+    },
     "redir_api": { "transport": "json", "path": "/api/rem/redirect" },
     "slow_api": { "transport": "json", "path": "/api/rem/slow" },
     "search_api": {
@@ -5531,19 +5649,46 @@ app "Live Remediation Suite" {
       "transport": "host",
       "adapter": "external_open",
       "configuration": { "hosts": ["docs.example.test"] }
+    },
+    "read_pref": {
+      "transport": "host",
+      "adapter": "preference_read",
+      "configuration": {
+        "namespace": "rem-p3",
+        "key": "draft",
+        "session": "s1",
+        "version": 1,
+        "max_bytes": 24,
+        "scope": "actor"
+      }
+    },
+    "write_pref": {
+      "transport": "host",
+      "adapter": "preference_write",
+      "configuration": {
+        "namespace": "rem-p3",
+        "key": "draft",
+        "session": "s1",
+        "version": 1,
+        "max_bytes": 24,
+        "scope": "actor"
+      }
     }
   },
   "operations": {
     "read_doc": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "docs_read" },
     "write_doc": { "kind": "mutation", "input": { "record": "SaveReq" }, "output": { "record": "SaveOk" }, "binding": "docs_write" },
+    "commit_seq": { "kind": "mutation", "input": { "record": "CommitReq" }, "output": { "record": "CommitReceipt" }, "binding": "commit_v2_api" },
     "redir_probe": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "redir_api" },
     "slow_child": { "kind": "query", "input": { "record": "ChildReq" }, "output": { "record": "ChildResp" }, "binding": "slow_api" },
     "search_docs": { "kind": "query", "input": { "record": "SearchReq" }, "output": { "record": "SearchResp" }, "binding": "search_api" },
-    "open_ext": { "kind": "mutation", "input": "text", "output": { "record": "Opened" }, "binding": "open_ext" }
+    "open_ext": { "kind": "mutation", "input": "text", "output": { "record": "Opened" }, "binding": "open_ext" },
+    "read_pref": { "kind": "query", "input": { "record": "Empty" }, "output": { "record": "PrefOut" }, "binding": "read_pref" },
+    "write_pref": { "kind": "mutation", "input": "text", "output": { "record": "PrefOut" }, "binding": "write_pref" }
   },
   "actors": {
-    "reader": { "reads": [], "uses": ["read_doc", "redir_probe", "slow_child", "search_docs", "open_ext"] },
-    "editor": { "reads": [], "uses": ["read_doc", "write_doc"] }
+    "reader": { "reads": [], "uses": ["read_doc", "redir_probe", "slow_child", "search_docs", "open_ext", "read_pref", "write_pref"] },
+    "editor": { "reads": [], "uses": ["read_doc", "write_doc", "commit_seq", "read_pref", "write_pref"] }
   }
 }"#,
     )
@@ -5569,20 +5714,31 @@ app "Live Remediation Suite" {
     let rem_addr = app_listener.local_addr().unwrap();
     app_listener.set_nonblocking(true).unwrap();
 
+    let serve_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let serve_port = serve_listener.local_addr().unwrap().port();
+    let serve_origin = format!("http://127.0.0.1:{serve_port}");
+
     let app_origin = format!("http://127.0.0.1:{}", rem_addr.port());
     let neutral_origin = format!("http://127.0.0.1:{}", api_addr.port());
 
     let api_notes_hits = Arc::new(AtomicUsize::new(0));
     let api_oversize_mode = Arc::new(AtomicBool::new(false));
     let api_oversize_hits = Arc::new(AtomicUsize::new(0));
+    let api_search_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let api_mut_mode = Arc::new(AtomicUsize::new(0));
+    let api_mut_hits = Arc::new(AtomicUsize::new(0));
     let api_unauthorized_hits = Arc::new(AtomicUsize::new(0));
     let stop_api = Arc::new(AtomicBool::new(false));
     let stop_api_bg = stop_api.clone();
     let api_notes_bg = api_notes_hits.clone();
     let api_oversize_mode_bg = api_oversize_mode.clone();
     let api_oversize_hits_bg = api_oversize_hits.clone();
+    let api_search_targets_bg = api_search_targets.clone();
+    let api_mut_mode_bg = api_mut_mode.clone();
+    let api_mut_hits_bg = api_mut_hits.clone();
     let api_unauth_bg = api_unauthorized_hits.clone();
-    let cors_origin = app_origin.clone();
+    let cors_app_origin = app_origin.clone();
+    let cors_serve_origin = serve_origin.clone();
     let api_thread = thread::spawn(move || {
         while !stop_api_bg.load(Ordering::Relaxed) {
             match api_listener.accept() {
@@ -5590,8 +5746,12 @@ app "Live Remediation Suite" {
                     let notes_hits = api_notes_bg.clone();
                     let oversize_mode = api_oversize_mode_bg.clone();
                     let oversize_hits = api_oversize_hits_bg.clone();
+                    let search_targets = api_search_targets_bg.clone();
+                    let mut_mode = api_mut_mode_bg.clone();
+                    let mut_hits = api_mut_hits_bg.clone();
                     let unauth_hits = api_unauth_bg.clone();
-                    let allow_origin = cors_origin.clone();
+                    let allow_app = cors_app_origin.clone();
+                    let allow_serve = cors_serve_origin.clone();
                     thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
@@ -5616,14 +5776,44 @@ app "Live Remediation Suite" {
                             }
                         }
                         let header_str = String::from_utf8_lossy(&buf[..header_end]);
-                        let req_line = header_str.lines().next().unwrap_or("");
+                        let mut lines = header_str.lines();
+                        let req_line = lines.next().unwrap_or("");
                         let mut parts = req_line.split_whitespace();
-                        let method = parts.next().unwrap_or("GET");
-                        let raw_target = parts.next().unwrap_or("/");
-                        let path = raw_target.split('?').next().unwrap_or("/");
-                        if method == "OPTIONS" && path == "/api/rem/notes" {
+                        let method = parts.next().unwrap_or("GET").to_owned();
+                        let raw_target = parts.next().unwrap_or("/").to_owned();
+                        let path = raw_target.split('?').next().unwrap_or("/").to_owned();
+                        let mut req_origin = String::new();
+                        let mut content_len = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("origin") {
+                                    req_origin = v.trim().to_owned();
+                                } else if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                        while buf.len() < header_end + content_len {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let allow_origin = if req_origin == allow_serve {
+                            allow_serve.as_str()
+                        } else {
+                            allow_app.as_str()
+                        };
+                        if method == "OPTIONS"
+                            && matches!(
+                                path.as_str(),
+                                "/api/rem/notes"
+                                    | "/api/rem/notes/search"
+                                    | "/api/rem/notes/mutate"
+                            )
+                        {
                             let resp = format!(
-                                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Expose-Headers: x-app-applied, x-app-refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                             );
                             let _ = stream.write_all(resp.as_bytes());
                             return;
@@ -5648,6 +5838,74 @@ app "Live Remediation Suite" {
                             let _ = stream.write_all(&payload);
                             return;
                         }
+                        if method == "GET" && path == "/api/rem/notes/search" {
+                            search_targets.lock().unwrap().push(raw_target.to_owned());
+                            let payload = br#"[{"id":"nq","body":"EmptyQueryPreserved"}]"#;
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(payload);
+                            return;
+                        }
+                        if method == "POST" && path == "/api/rem/notes/mutate" {
+                            mut_hits.fetch_add(1, Ordering::SeqCst);
+                            match mut_mode.load(Ordering::SeqCst) {
+                                0 => {
+                                    // Unmatched 403 (missing x-app-refused: yes) -> Outcome::Unknown!
+                                    let payload = br#"{"error":"unmatched-403"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Expose-Headers: x-app-applied, x-app-refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.write_all(payload);
+                                }
+                                1 => {
+                                    // Matched 403 (with x-app-refused: yes) -> not_applied -> Outcome::Failed!
+                                    let payload = br#"{"error":"matched-403"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nx-app-refused: yes\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Expose-Headers: x-app-applied, x-app-refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.write_all(payload);
+                                }
+                                2 => {
+                                    // Unmatched 200 (missing x-app-applied: yes) -> Outcome::Unknown!
+                                    let payload = br#"{"id":"m1","body":"Unmatched200"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Expose-Headers: x-app-applied, x-app-refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.write_all(payload);
+                                }
+                                3 => {
+                                    // Exceeds deadline_ms (250ms) -> abort -> Outcome::Unknown!
+                                    thread::sleep(Duration::from_millis(750));
+                                    let payload = br#"{"id":"m1","body":"TooLate"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-app-applied: yes\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Expose-Headers: x-app-applied, x-app-refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.write_all(payload);
+                                }
+                                _ => {
+                                    // Matched 200 (with x-app-applied: yes) -> Returned!
+                                    let payload = br#"{"id":"m1","body":"MutatedOK"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-app-applied: yes\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Expose-Headers: x-app-applied, x-app-refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.write_all(payload);
+                                }
+                            }
+                            return;
+                        }
                         unauth_hits.fetch_add(1, Ordering::SeqCst);
                         let resp = format!(
                             "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nContent-Length: 21\r\nConnection: close\r\n\r\n{{\"error\":\"forbidden\"}}"
@@ -5667,17 +5925,59 @@ app "Live Remediation Suite" {
 app "Neutral Subpath App" {
   layout main;
   record Note { id: text; body: text; }
+  record SearchNoteReq { q: option<text>; }
+  record MutNoteReq { id: text; }
   capability list_notes query(text) -> list<Note>;
+  capability search_notes query(SearchNoteReq) -> list<Note>;
+  capability mutate_note mutation(MutNoteReq) -> Note;
   actor notes {
-    uses list_notes;
+    uses list_notes, search_notes, mutate_note;
+    state search_null_status: text = "idle";
+    state search_empty_out: text = "idle";
+    state mut_status: text = "idle";
     resource all_notes: list<Note> = list_notes("");
     action reload_notes() {
       refresh all_notes;
+    }
+    action search_null() {
+      await settled r = search_notes(SearchNoteReq { q: null });
+      match (r) {
+        Returned(_) => { set search_null_status = "unexpected_ok"; }
+        Failed(_) => { set search_null_status = "rejected"; }
+        Unknown(_) => { set search_null_status = "unknown"; }
+        Cancelled => { set search_null_status = "cancelled"; }
+      }
+    }
+    action search_empty() {
+      await settled r = search_notes(SearchNoteReq { q: "" });
+      match (r) {
+        Returned(rows) => {
+          set search_empty_out = value_or(item_at(rows, 0), Note { id: "", body: "none" }).body;
+        }
+        Failed(_) => { set search_empty_out = "failed"; }
+        Unknown(_) => { set search_empty_out = "unknown"; }
+        Cancelled => { set search_empty_out = "cancelled"; }
+      }
+    }
+    action run_mutate() {
+      await settled r = mutate_note(MutNoteReq { id: "m1" });
+      match (r) {
+        Returned(n) => { set mut_status = "mut_ok:" + n.body; }
+        Failed(_) => { set mut_status = "mut_failed"; }
+        Unknown(_) => { set mut_status = "mut_unknown"; }
+        Cancelled => { set mut_status = "mut_cancelled"; }
+      }
     }
     view {
       <section class="neutral-box">
         <span class="neutral-status">{all_notes.status}</span>
         <button class="btn-neutral-refresh" on:click={reload_notes()}>Reload Notes</button>
+        <button class="btn-search-null" on:click={search_null()}>Search Null</button>
+        <span class="search-null-status">{search_null_status}</span>
+        <button class="btn-search-empty" on:click={search_empty()}>Search Empty</button>
+        <span class="search-empty-out">{search_empty_out}</span>
+        <button class="btn-neutral-mutate" on:click={run_mutate()}>Mutate Note</button>
+        <span class="neutral-mut-status">{mut_status}</span>
         {#if has_value(all_notes.data)}
           {#each value_or(all_notes.data, []) as n key n.id}
             <p class="neutral-note">{n.body}</p>
@@ -5716,18 +6016,80 @@ app "Neutral Subpath App" {
     });
     let checked_neutral_plan = neutral_plans::parse(&transport_json.to_string()).unwrap();
     let neutral_plan_digest = checked_neutral_plan.digest().to_owned();
+
+    let search_transport_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "notes-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"rem"},{"kind":"literal","value":"notes"},{"kind":"literal","value":"search"}],
+            "query": { "q": 64 },
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 512,
+            "response_bytes": 512,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                ]
+            }
+        }
+    });
+    let checked_search_plan = neutral_plans::parse(&search_transport_json.to_string()).unwrap();
+    let search_plan_digest = checked_search_plan.digest().to_owned();
+
+    let matched_403_sha256 = sha256_hex(br#"{"error":"matched-403"}"#);
+    let mutate_transport_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "notes-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"rem"},{"kind":"literal","value":"notes"},{"kind":"literal","value":"mutate"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": { "kind": "fixed", "value": "application/json" } },
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 256,
+            "response_bytes": 256,
+            "deadline_ms": 250,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{"x-app-applied":"yes"},"verdict":"applied","completion":{"tag":"ok","variant":null}},
+                    {"status":403,"body_sha256":matched_403_sha256,"headers":{"x-app-refused":"yes"},"verdict":"not_applied","completion":{"tag":"failed","code":"denied"}}
+                ]
+            }
+        }
+    });
+    let checked_mutate_plan = neutral_plans::parse(&mutate_transport_json.to_string()).unwrap();
+    let mutate_plan_digest = checked_mutate_plan.digest().to_owned();
+
     let neutral_ports = vec![
         json!({"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}}),
         json!({"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}}),
         json!({"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}}),
         json!({"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}),
     ];
-    let neutral_grants = json!({
-        "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
-        "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
-        "request": {"direction":"egress","family":"transport","audience":"notes-api","destination":neutral_origin,"plan_digest":&neutral_plan_digest},
-        "response": {"direction":"ingress","family":"transport","audience":"notes-api","destination":neutral_origin,"plan_digest":&neutral_plan_digest}
-    });
+    let make_grants = |plan_digest: &str| {
+        json!({
+            "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "request": {"direction":"egress","family":"transport","audience":"notes-api","destination":&neutral_origin,"plan_digest":plan_digest},
+            "response": {"direction":"ingress","family":"transport","audience":"notes-api","destination":&neutral_origin,"plan_digest":plan_digest}
+        })
+    };
+    let neutral_grants = make_grants(&neutral_plan_digest);
+    let search_grants = make_grants(&search_plan_digest);
+    let mutate_grants = make_grants(&mutate_plan_digest);
     let mut neutral_ops = serde_json::Map::new();
     neutral_ops.insert(
         "list_notes".into(),
@@ -5741,12 +6103,38 @@ app "Neutral Subpath App" {
             "retry": "no_automatic_retry"
         }),
     );
+    neutral_ops.insert(
+        "search_notes".into(),
+        json!({
+            "kind": "query",
+            "input": {"kind":"named","name":"SearchNoteReq"},
+            "output": {"kind":"list","item":{"kind":"named","name":"Note"}},
+            "ports": neutral_ports,
+            "limits": NeutralLimits::default(),
+            "errors": "host_failure1",
+            "retry": "no_automatic_retry"
+        }),
+    );
+    neutral_ops.insert(
+        "mutate_note".into(),
+        json!({
+            "kind": "mutation",
+            "input": {"kind":"named","name":"MutNoteReq"},
+            "output": {"kind":"named","name":"Note"},
+            "ports": neutral_ports,
+            "limits": NeutralLimits::default(),
+            "errors": "host_failure1",
+            "retry": "no_automatic_retry"
+        }),
+    );
     let raw_neutral_contract: NeutralContract = serde_json::from_value(json!({
         "schema_version": 1,
         "abi": "pn2",
         "codec": "pn_value1",
         "schemas": {
-            "Note": {"kind":"record","fields":{"id":{"kind":"text"},"body":{"kind":"text"}}}
+            "Note": {"kind":"record","fields":{"id":{"kind":"text"},"body":{"kind":"text"}}},
+            "SearchNoteReq": {"kind":"record","fields":{"q":{"kind":"option","item":{"kind":"text"}}}},
+            "MutNoteReq": {"kind":"record","fields":{"id":{"kind":"text"}}}
         },
         "operations": neutral_ops
     }))
@@ -5784,6 +6172,16 @@ app "Neutral Subpath App" {
                 "contract_digest": &neutral_contract_digest,
                 "operation": "list_notes",
                 "ports": neutral_grants
+            },
+            "search_notes": {
+                "contract_digest": &neutral_contract_digest,
+                "operation": "search_notes",
+                "ports": search_grants
+            },
+            "mutate_note": {
+                "contract_digest": &neutral_contract_digest,
+                "operation": "mutate_note",
+                "ports": mutate_grants
             }
         }
     }))
@@ -5813,18 +6211,157 @@ app "Neutral Subpath App" {
                         "kind": "query",
                         "limits": NeutralLimits::default(),
                         "ports": neutral_grants
+                    },
+                    "search_notes": {
+                        "contract_digest": &neutral_contract_digest,
+                        "operation": "search_notes",
+                        "kind": "query",
+                        "limits": NeutralLimits::default(),
+                        "ports": search_grants
+                    },
+                    "mutate_note": {
+                        "contract_digest": &neutral_contract_digest,
+                        "operation": "mutate_note",
+                        "kind": "mutation",
+                        "limits": NeutralLimits::default(),
+                        "ports": mutate_grants
                     }
                 }
             }
         },
         "actors": {
             "notes": {
-                "list_notes": { "binding": "notes.wasm_cap", "export": "list_notes" }
+                "list_notes": { "binding": "notes.wasm_cap", "export": "list_notes" },
+                "search_notes": { "binding": "notes.wasm_cap", "export": "search_notes" },
+                "mutate_note": { "binding": "notes.wasm_cap", "export": "mutate_note" }
             }
         }
     }))
     .unwrap();
     let neutral_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Note": { "id": "text", "body": "text" },
+            "SearchNoteReq": { "q": { "option": "text" } },
+            "MutNoteReq": { "id": "text" }
+        },
+        "actors": { "notes": { "reads": [], "uses": ["list_notes", "search_notes", "mutate_note"] } },
+        "operations": {
+            "list_notes": {
+                "kind": "query",
+                "input": "text",
+                "output": { "list": { "record": "Note" } },
+                "binding": "list_notes"
+            },
+            "search_notes": {
+                "kind": "query",
+                "input": { "record": "SearchNoteReq" },
+                "output": { "list": { "record": "Note" } },
+                "binding": "search_notes"
+            },
+            "mutate_note": {
+                "kind": "mutation",
+                "input": { "record": "MutNoteReq" },
+                "output": { "record": "Note" },
+                "binding": "mutate_note"
+            }
+        },
+        "providers": {
+            "list_notes": {
+                "transport": "neutral",
+                "configuration": { "binding": "notes.wasm_cap", "export": "list_notes" }
+            },
+            "search_notes": {
+                "transport": "neutral",
+                "configuration": { "binding": "notes.wasm_cap", "export": "search_notes" }
+            },
+            "mutate_note": {
+                "transport": "neutral",
+                "configuration": { "binding": "notes.wasm_cap", "export": "mutate_note" }
+            }
+        }
+    }))
+    .unwrap();
+    let runtime_stage = unique_temp_dir("rem-runtimes");
+    fs::write(
+        runtime_stage.join("actor_wasm_runtime_core.wasm"),
+        &actor_core_wasm,
+    )
+    .unwrap();
+    fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
+    fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+
+    let all_neutral_plans = BTreeMap::from([
+        (neutral_plan_digest.clone(), checked_neutral_plan.clone()),
+        (search_plan_digest, checked_search_plan),
+        (mutate_plan_digest, checked_mutate_plan),
+    ]);
+    let neutral_bundle = compile_wasm_neutral(
+        neutral_source,
+        &neutral_pol,
+        Profile::Legacy,
+        &neutral_inputs,
+        &neutral_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: all_neutral_plans.clone(),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile neutral subpath bundle");
+    assert_eq!(
+        neutral_bundle.manifest.runtime.actor_wasm,
+        "./actor_wasm_runtime_core.wasm"
+    );
+    let neutral_origin_id = neutral_bundle
+        .manifest
+        .origins
+        .get(&neutral_origin)
+        .copied()
+        .expect("approved API origin_id in manifest.origins");
+    assert!(neutral_origin_id >= 2);
+
+    // ------------------------------------------------------------------------
+    // Bundle D (Finding #9 + Pass 3 #8): Real `wodget serve` standalone WASM
+    // bundle WITH approved third-party origin in manifest.origins + HTTP CSP!
+    // ------------------------------------------------------------------------
+    let standalone_dir = unique_temp_dir("rem-serve");
+    let standalone_src = r#"
+app "Served Standalone WASM" {
+  layout main;
+  record Note { id: text; body: text; }
+  capability list_notes query(text) -> list<Note>;
+  actor notes {
+    uses list_notes;
+    state count: number = 0;
+    state fetched: text = "idle";
+    action inc() { set count = count + 1; }
+    action load_third_party() {
+      await settled r = list_notes("");
+      match (r) {
+        Returned(rows) => {
+          set fetched = value_or(item_at(rows, 0), Note { id: "", body: "none" }).body;
+        }
+        Failed(_) => { set fetched = "failed"; }
+        Unknown(_) => { set fetched = "unknown"; }
+        Cancelled => { set fetched = "cancelled"; }
+      }
+    }
+    view {
+      <section>
+        <h1>Standalone WASM Served</h1>
+        <button class="inc-btn" on:click={inc()}>Count: {count}</button>
+        <button class="btn-serve-fetch" on:click={load_third_party()}>Fetch Approved Origin</button>
+        <span class="serve-fetched">{fetched}</span>
+      </section>
+    }
+  }
+}
+"#;
+    let standalone_pol = WodgetPolicy::from_value(json!({
         "schema_version": 3,
         "data": {},
         "capabilities": {},
@@ -5846,83 +6383,182 @@ app "Neutral Subpath App" {
         }
     }))
     .unwrap();
-    let runtime_stage = unique_temp_dir("rem-runtimes");
-    fs::write(
-        runtime_stage.join("actor_wasm_runtime_core.wasm"),
-        &actor_core_wasm,
-    )
-    .unwrap();
-    fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
-    fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
-
-    let neutral_bundle = compile_wasm_neutral(
-        neutral_source,
-        &neutral_pol,
+    let standalone_bundle = compile_wasm_neutral(
+        standalone_src,
+        &standalone_pol,
         Profile::Legacy,
         &neutral_inputs,
         &neutral_approval,
         &WasmEmitOptions {
-            embed: true,
+            embed: false,
             runtime_dir: Some(runtime_stage.clone()),
             neutral_plans: BTreeMap::from([(neutral_plan_digest, checked_neutral_plan)]),
             ..WasmEmitOptions::default()
         },
     )
-    .expect("compile neutral subpath bundle");
-    assert_eq!(
-        neutral_bundle.manifest.runtime.actor_wasm,
-        "./actor_wasm_runtime_core.wasm"
+    .expect("compile standalone served neutral bundle");
+    assert!(
+        standalone_bundle
+            .manifest
+            .origins
+            .contains_key(&neutral_origin),
+        "standalone served bundle must record approved third-party origin"
     );
-    let neutral_origin_id = neutral_bundle
-        .manifest
-        .origins
-        .get(&neutral_origin)
-        .copied()
-        .expect("approved API origin_id in manifest.origins");
-    assert!(neutral_origin_id >= 2);
+    standalone_bundle.write_to(&standalone_dir).unwrap();
+    fs::write(
+        standalone_dir.join("gateway_capability_wasm.wasm"),
+        &cap_wasm,
+    )
+    .unwrap();
+    fs::write(standalone_dir.join("secret.txt"), "must-not-be-served").unwrap();
+
+    let serve_dir_bg = standalone_dir.clone();
+    thread::spawn(move || {
+        let _ = wodget::server::serve_listener(serve_dir_bg, serve_listener);
+    });
 
     // ------------------------------------------------------------------------
-    // Bundle D (Finding #9): Real `wodget serve` standalone WASM bundle!
+    // Bundle E (Pass 3 #3): Actor-scoped document link isolation!
+    // `actor_a` has NO `external_open` grant; `actor_b` has `open_beta` for
+    // `beta.example.test`. Both render the SAME document containing a link to
+    // `https://beta.example.test/secret`. Only `actor_b` may render/open it!
     // ------------------------------------------------------------------------
-    let standalone_dir = unique_temp_dir("rem-serve");
-    let standalone_src = r#"
-app "Served Standalone WASM" {
+    let doc_iso_source = r#"
+app "Actor Scoped Doc Links" {
   layout main;
-  actor hello {
-    state count: number = 0;
-    action inc() { set count = count + 1; }
+  record Empty {}
+  record SharedDoc { id: text; document: document; }
+  record DocStyle {
+    root: text; paragraph: text; heading: text; list: text; table: text;
+    cell: text; code: text; image: text; reference: text; selection: text;
+  }
+  record DocImg { key: text; image: asset<image>; }
+  record DocRef { key: text; label: text; enabled: bool; }
+  record ReaderIn {
+    document: document;
+    images: list<DocImg>;
+    references: list<DocRef>;
+    style: DocStyle;
+    interactive: bool;
+  }
+  record ReadyEvt { nodes: number; }
+  record KeyEvt { key: text; }
+  record LinkEvt { href: text; }
+  union ReaderEv {
+    Ready(ReadyEvt);
+    ReferenceActivated(KeyEvt);
+    LinkActivated(LinkEvt);
+    MediaFailed(KeyEvt);
+  }
+  capability fetch_doc query(Empty) -> list<SharedDoc>;
+  capability doc_view view(ReaderIn) -> ReaderEv;
+  capability open_beta mutation(text) -> Empty;
+
+  actor actor_a {
+    uses fetch_doc, doc_view;
+    resource doc: list<SharedDoc> = fetch_doc(Empty {});
+    action on_reader(ev: ReaderEv) {
+      match (ev) {
+        Ready(_) => {}
+        ReferenceActivated(_) => {}
+        LinkActivated(_) => {}
+        MediaFailed(_) => {}
+      }
+    }
     view {
-      <section>
-        <h1>Standalone WASM Served</h1>
-        <button class="inc-btn" on:click={inc()}>Count: {count}</button>
+      <section class="doc-actor-a">
+        {#each value_or(doc.data, []) as item key item.id}
+          <host class="reader-a" capability="doc_view" value={ReaderIn {
+            document: item.document,
+            images: [],
+            references: [],
+            style: DocStyle { root: "r", paragraph: "p", heading: "h", list: "l", table: "t", cell: "c", code: "k", image: "i", reference: "f", selection: "s" },
+            interactive: true
+          }} on:event={on_reader(event)}></host>
+        {/each}
+      </section>
+    }
+  }
+
+  actor actor_b {
+    uses fetch_doc, doc_view, open_beta;
+    resource doc: list<SharedDoc> = fetch_doc(Empty {});
+    action on_reader(ev: ReaderEv) {
+      match (ev) {
+        Ready(_) => {}
+        ReferenceActivated(_) => {}
+        LinkActivated(_) => {}
+        MediaFailed(_) => {}
+      }
+    }
+    view {
+      <section class="doc-actor-b">
+        {#each value_or(doc.data, []) as item key item.id}
+          <host class="reader-b" capability="doc_view" value={ReaderIn {
+            document: item.document,
+            images: [],
+            references: [],
+            style: DocStyle { root: "r", paragraph: "p", heading: "h", list: "l", table: "t", cell: "c", code: "k", image: "i", reference: "f", selection: "s" },
+            interactive: true
+          }} on:event={on_reader(event)}></host>
+        {/each}
       </section>
     }
   }
 }
 "#;
-    let standalone_pol = WodgetPolicy::from_json(
-        r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"hello":{"reads":[],"uses":[]}}}"#,
+    let doc_iso_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Empty": {},
+    "SharedDoc": { "id": "text", "document": "document" },
+    "DocStyle": {
+      "root": "text", "paragraph": "text", "heading": "text", "list": "text", "table": "text",
+      "cell": "text", "code": "text", "image": "text", "reference": "text", "selection": "text"
+    },
+    "DocImg": { "key": "text", "image": { "asset": "image" } },
+    "DocRef": { "key": "text", "label": "text", "enabled": "bool" },
+    "ReaderIn": {
+      "document": "document",
+      "images": { "list": { "record": "DocImg" } },
+      "references": { "list": { "record": "DocRef" } },
+      "style": { "record": "DocStyle" },
+      "interactive": "bool"
+    },
+    "ReadyEvt": { "nodes": "number" },
+    "KeyEvt": { "key": "text" },
+    "LinkEvt": { "href": "text" }
+  },
+  "unions": {
+    "ReaderEv": {
+      "Ready": { "record": "ReadyEvt" },
+      "ReferenceActivated": { "record": "KeyEvt" },
+      "LinkActivated": { "record": "LinkEvt" },
+      "MediaFailed": { "record": "KeyEvt" }
+    }
+  },
+  "providers": {
+    "fetch_doc": { "transport": "json", "path": "/api/rem/shared-doc" },
+    "doc_view": { "transport": "host", "adapter": "document_reader" },
+    "open_beta": { "transport": "host", "adapter": "external_open", "configuration": { "hosts": ["beta.example.test"] } }
+  },
+  "operations": {
+    "fetch_doc": { "kind": "query", "input": { "record": "Empty" }, "output": { "list": { "record": "SharedDoc" } }, "binding": "fetch_doc" },
+    "doc_view": { "kind": "view", "input": { "record": "ReaderIn" }, "output": { "record": "ReaderEv" }, "binding": "doc_view" },
+    "open_beta": { "kind": "mutation", "input": "text", "output": { "record": "Empty" }, "binding": "open_beta" }
+  },
+  "actors": {
+    "actor_a": { "reads": [], "uses": ["fetch_doc", "doc_view"] },
+    "actor_b": { "reads": [], "uses": ["fetch_doc", "doc_view", "open_beta"] }
+  }
+}"#,
     )
-    .unwrap();
-    let standalone_bundle = compile_wasm(
-        standalone_src,
-        &standalone_pol,
-        Profile::Legacy,
-        &WasmEmitOptions {
-            runtime_dir: Some(runtime_stage.clone()),
-            ..WasmEmitOptions::default()
-        },
-    )
-    .expect("compile standalone served bundle");
-    standalone_bundle.write_to(&standalone_dir).unwrap();
-    fs::write(standalone_dir.join("secret.txt"), "must-not-be-served").unwrap();
-
-    let serve_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let serve_port = serve_listener.local_addr().unwrap().port();
-    let serve_dir_bg = standalone_dir.clone();
-    thread::spawn(move || {
-        let _ = wodget::server::serve_listener(serve_dir_bg, serve_listener);
-    });
+    .expect("parse doc_iso policy");
+    let doc_iso_bundle = compile_wasm_embed(doc_iso_source, &doc_iso_policy, Profile::Uix1)
+        .expect("compile actor-scoped doc links bundle");
 
     // ------------------------------------------------------------------------
     // Dynamic loopback server for Findings #1..#8 and #10!
@@ -5937,6 +6573,8 @@ app "Served Standalone WASM" {
         doc_call_count: AtomicUsize,                    // 1=malformed, 2=wrong-shape, >=3=valid
         write_hits: AtomicUsize,
         write_mode: AtomicUsize, // 0=200 ok, 1=200 malformed JSON, 2=200 wrong-schema JSON
+        commit_v2_mode: AtomicUsize, // 0=200 exact 64-bit int, 1=200 duplicate JSON keys
+        commit_v2_hits: AtomicUsize,
         search_valid_hits: AtomicUsize,
         search_spoof_hits: AtomicUsize,
         redirect_target_hits: AtomicUsize,
@@ -5958,6 +6596,7 @@ app "Served Standalone WASM" {
 <div id="p4-root"></div>
 <div id="multi-root"></div>
 <div id="neutral-root"></div>
+<div id="doc-iso-root"></div>
 <script type="module" src="/host/remediation.mjs"></script>
 </body>
 </html>
@@ -5968,7 +6607,8 @@ app "Served Standalone WASM" {
         r#"
 import {{ mount as mountP4 }} from '/p4/dom-shell.mjs';
 import {{ mount as mountMulti }} from '/multi/dom-shell.mjs';
-import {{ mount as mountNeutral }} from '/nested/sub/app/dom-shell.mjs';
+import {{ mount as mountNeutral, verifyWasmCapability }} from '/nested/sub/app/dom-shell.mjs';
+import {{ mount as mountDocIso }} from '/doc-iso/dom-shell.mjs';
 
 const p4Handle = await mountP4(document.getElementById('p4-root'), {{
   config: '/p4/manifest.json',
@@ -5985,6 +6625,15 @@ const multiHandle = await mountMulti(document.getElementById('multi-root'), {{
   wir: '/multi/app.wir',
   actorWasm: '/runtime/actor_wasm_runtime.wasm',
   brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+}});
+
+const docIsoOpened = [];
+const docIsoHandle = await mountDocIso(document.getElementById('doc-iso-root'), {{
+  config: '/doc-iso/manifest.json',
+  wir: '/doc-iso/app.wir',
+  actorWasm: '/runtime/actor_wasm_runtime.wasm',
+  brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+  externalOpen: (href) => {{ docIsoOpened.push(href); }},
 }});
 
 // Mount Transport::Neutral bundle from `/nested/sub/app/` targeting ONLY the
@@ -6004,6 +6653,31 @@ const neutralPlan = {{
       max_body_bytes: 0,
       max_response_bytes: 128,
     }},
+    {{
+      op_id: 1,
+      kind: 'http',
+      origin_id: {neutral_origin_id},
+      method: 'GET',
+      credentials: 0,
+      path_template: '/api/rem/notes/search',
+      query_params: [{{ name: 'q', arg_field: 'q', required: false, max_bytes: 64 }}],
+      fixed_headers: [],
+      body_mode: 'none',
+      max_body_bytes: 0,
+      max_response_bytes: 512,
+    }},
+    {{
+      op_id: 2,
+      kind: 'http',
+      origin_id: {neutral_origin_id},
+      method: 'POST',
+      credentials: 0,
+      path_template: '/api/rem/notes/mutate',
+      fixed_headers: [['content-type', 'application/json']],
+      body_mode: 'json_arg',
+      max_body_bytes: 256,
+      max_response_bytes: 256,
+    }},
   ],
 }};
 
@@ -6014,7 +6688,7 @@ const neutralHandle = await mountNeutral(document.getElementById('neutral-root')
       kind: 'wasm',
       url: './gateway_capability_wasm.wasm',
       plan: neutralPlan,
-      opId: 0,
+      opIds: {{ list_notes: 0, search_notes: 1, mutate_note: 2 }},
     }},
   }},
 }});
@@ -6168,6 +6842,74 @@ async function runHeaderSpoofAndPinChecks() {{
   widenHandle.unmount();
   s3.remove();
 
+  // Pass 3 #4: Tampered manifest declaring `trust: 'confined_adapter'` MUST fail closed
+  // in dom-shell.mjs without invoking `create(ctx)`!
+  const neutralManifestOrig = await (await fetch('/nested/sub/app/manifest.json')).json();
+  const confinedAdapterManifest = JSON.parse(JSON.stringify(neutralManifestOrig));
+  for (const cap of (confinedAdapterManifest.capabilities && confinedAdapterManifest.capabilities.approved) || []) {{
+    cap.trust = 'confined_adapter';
+  }}
+  let confinedAdapterCreateCalls = 0;
+  const sCa = document.createElement('div');
+  sCa.hidden = true;
+  document.body.appendChild(sCa);
+  const caHandle = await mountNeutral(sCa, {{
+    config: confinedAdapterManifest,
+    assetBase: new URL('/nested/sub/app/', location.href).href,
+    capabilities: {{
+      'notes.wasm_cap': {{
+        kind: 'js',
+        create() {{
+          confinedAdapterCreateCalls += 1;
+          return {{ async invoke() {{ return [{{ id: 'bad', body: 'CONFINED_ADAPTER_RAN' }}]; }} }};
+        }},
+      }},
+    }},
+  }});
+  await new Promise((r) => setTimeout(r, 80));
+  const caStats = caHandle.getStats();
+  caHandle.unmount();
+  sCa.remove();
+
+  // Pass 3 #7: `verifyWasmCapability` takes a private byte snapshot BEFORE async SHA-256
+  // so mutating `spec.bytes` synchronously while `sha256` is in flight cannot alter compiled bytes!
+  const validDigestBuf = await crypto.subtle.digest('SHA-256', rawCapBytes);
+  const validDigest = Array.from(new Uint8Array(validDigestBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const mutableBytes = new Uint8Array(rawCapBytes);
+  const verifyPromise = verifyWasmCapability({{
+    kind: 'wasm',
+    bytes: mutableBytes,
+    expectedDigest: validDigest,
+    allowedImports: [
+      'wasi_snapshot_preview1.environ_get',
+      'wasi_snapshot_preview1.environ_sizes_get',
+      'wasi_snapshot_preview1.fd_write',
+      'wasi_snapshot_preview1.proc_exit',
+      'wasi_snapshot_preview1.fd_close',
+      'wasi_snapshot_preview1.fd_seek',
+    ],
+  }});
+  // Synchronously zero the caller-owned buffer while crypto.subtle.digest is in flight!
+  mutableBytes.fill(0);
+  let snapshotVerifyAbi = -1;
+  try {{
+    const verified = await verifyPromise;
+    const stubWasi = {{
+      wasi_snapshot_preview1: {{
+        environ_get: () => 0,
+        environ_sizes_get: () => 0,
+        fd_write: () => 0,
+        proc_exit: () => {{}},
+        fd_close: () => 0,
+        fd_seek: () => 0,
+      }},
+    }};
+    const inst = await WebAssembly.instantiate(verified.mod, stubWasi);
+    snapshotVerifyAbi = inst.exports.cap_abi_version() >>> 0;
+  }} catch {{
+    snapshotVerifyAbi = -2;
+  }}
+
   return {{
     headerSpoofDenied: headerSpoofError.includes('WASM_BROKER_DENIED'),
     headerSpoofError,
@@ -6179,6 +6921,8 @@ async function runHeaderSpoofAndPinChecks() {{
     wrongKindConfinedWasmDenied: wrongKindStats.blockedAttacks >= 1 && wrongKindStats.directBrokerCalls === 0 && wrongKindStats.jsCapCalls === 0 && !wrongKindText.includes('WRONG_KIND_RAN'),
     tamperDigestRejected: tamperStats.digestRejections >= 1,
     widenImportRejected: widenStats.importRejections >= 1,
+    confinedAdapterDenied: confinedAdapterCreateCalls === 0 && caStats.blockedAttacks >= 1 && caStats.jsCapCalls === 0 && caStats.directBrokerCalls === 0,
+    snapshotResistsToctou: snapshotVerifyAbi === 1,
   }};
 }}
 
@@ -6197,6 +6941,8 @@ globalThis.__REM_HARNESS__ = Object.freeze({{
   p4Handle,
   multiHandle,
   neutralHandle,
+  docIsoHandle,
+  docIsoOpened,
   runHeaderSpoofAndPinChecks,
   runOver4100BrokerFrames,
 }});
@@ -6284,6 +7030,24 @@ document.documentElement.dataset.ready = 'true';
         ("application/wasm", cap_wasm.clone()),
     );
     static_files.insert(
+        "/doc-iso/app.wir".to_owned(),
+        ("application/octet-stream", doc_iso_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/doc-iso/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            doc_iso_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/doc-iso/manifest.json".to_owned(),
+        (
+            "application/json",
+            doc_iso_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
         "/runtime/actor_wasm_runtime.wasm".to_owned(),
         ("application/wasm", actor_wasm),
     );
@@ -6302,6 +7066,8 @@ document.documentElement.dataset.ready = 'true';
         doc_call_count: AtomicUsize::new(0),
         write_hits: AtomicUsize::new(0),
         write_mode: AtomicUsize::new(0),
+        commit_v2_mode: AtomicUsize::new(0),
+        commit_v2_hits: AtomicUsize::new(0),
         search_valid_hits: AtomicUsize::new(0),
         search_spoof_hits: AtomicUsize::new(0),
         redirect_target_hits: AtomicUsize::new(0),
@@ -6512,6 +7278,59 @@ document.documentElement.dataset.ready = 'true';
                                     );
                                 }
                             }
+                            return;
+                        }
+                        if method == "PATCH" && path == "/api/rem/commit-v2" {
+                            st.commit_v2_hits.fetch_add(1, Ordering::SeqCst);
+                            if st.commit_v2_mode.load(Ordering::SeqCst) == 0 {
+                                // Exact 64-bit integer > 2^53 via Wire v2 raw receipt!
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    br#"{"seq":9007199254740993}"#,
+                                );
+                            } else {
+                                // Duplicate JSON keys on dispatched Wire v2 mutation -> Outcome::Unknown!
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    br#"{"seq":1,"seq":9007199254740993}"#,
+                                );
+                            }
+                            return;
+                        }
+                        if method == "POST" && path == "/api/rem/shared-doc" {
+                            let doc_payload = serde_json::to_vec(&json!([{
+                                "id": "shared-1",
+                                "document": {
+                                    "version": 1,
+                                    "root": "n0",
+                                    "nodes": [
+                                        { "id": "n0", "content": { "tag": "document", "value": { "children": ["n1"] } } },
+                                        { "id": "n1", "content": { "tag": "paragraph", "value": { "children": ["n2"] } } },
+                                        {
+                                            "id": "n2",
+                                            "content": {
+                                                "tag": "text",
+                                                "value": {
+                                                    "text": "Beta Link",
+                                                    "marks": [{
+                                                        "tag": "link",
+                                                        "value": {
+                                                            "tag": "External",
+                                                            "value": { "href": "https://beta.example.test/secret" }
+                                                        }
+                                                    }]
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            }]))
+                            .unwrap();
+                            write_http(&mut stream, 200, "application/json", &doc_payload);
                             return;
                         }
                         if method == "POST" && path == "/api/rem/redirect" {
@@ -6869,6 +7688,171 @@ document.documentElement.dataset.ready = 'true';
             Some(true),
             "widened allowedImports was not rejected by manifest pin: {checks}"
         );
+        assert_eq!(
+            checks["confinedAdapterDenied"].as_bool(),
+            Some(true),
+            "Pass 3 #4: confined_adapter must fail closed without invoking create(ctx): {checks}"
+        );
+        assert_eq!(
+            checks["snapshotResistsToctou"].as_bool(),
+            Some(true),
+            "Pass 3 #7: verifyWasmCapability private snapshot did not resist concurrent spec.bytes mutation: {checks}"
+        );
+
+        // --- Pass 3 #1: Required neutral query key missing/null rejected before broker Issue; present empty "" preserved as `?q=` ---
+        cdp.eval_json("document.querySelector('#neutral-root .btn-search-null').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .search-null-status')?.textContent === 'rejected'",
+            "Pass 3 #1: missing/null required neutral query key was not rejected",
+        )?;
+        assert!(
+            api_search_targets.lock().unwrap().is_empty(),
+            "Pass 3 #1: missing/null required neutral query key must be rejected BEFORE broker Issue (0 server hits)"
+        );
+        cdp.eval_json("document.querySelector('#neutral-root .btn-search-empty').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .search-empty-out')?.textContent === 'EmptyQueryPreserved'",
+            "Pass 3 #1: present empty required neutral query key did not succeed",
+        )?;
+        {
+            let targets = api_search_targets.lock().unwrap();
+            assert_eq!(
+                targets.as_slice(),
+                &["/api/rem/notes/search?q=".to_owned()],
+                "Pass 3 #1: present empty query value must preserve `?q=` in URL"
+            );
+        }
+
+        // --- Pass 3 #2: Neutral response evaluator (unmatched status/header => Unknown, NOT safe refusal) + deadline_ms abort ---
+        api_mut_mode.store(0, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#neutral-root .btn-neutral-mutate').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-mut-status')?.textContent === 'mut_unknown'",
+            "Pass 3 #2a: unmatched 403 header on dispatched neutral mutation must settle as Outcome::Unknown (NOT safe refusal)",
+        )?;
+        api_mut_mode.store(1, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#neutral-root .btn-neutral-mutate').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-mut-status')?.textContent === 'mut_failed'",
+            "Pass 3 #2b: matched 403 x-app-refused header did not settle as not_applied / Outcome::Failed",
+        )?;
+        api_mut_mode.store(2, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#neutral-root .btn-neutral-mutate').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-mut-status')?.textContent === 'mut_unknown'",
+            "Pass 3 #2c: unmatched 200 header on dispatched neutral mutation must settle as Outcome::Unknown",
+        )?;
+        // First reset status via matched 200 (mode 4), then test deadline_ms (250ms) timeout abort (mode 3)!
+        api_mut_mode.store(4, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#neutral-root .btn-neutral-mutate').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-mut-status')?.textContent === 'mut_ok:MutatedOK'",
+            "Pass 3 #2d: matched 200 x-app-applied header did not succeed",
+        )?;
+        api_mut_mode.store(3, Ordering::SeqCst);
+        let t_deadline = Instant::now();
+        cdp.eval_json("document.querySelector('#neutral-root .btn-neutral-mutate').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-mut-status')?.textContent === 'mut_unknown'",
+            "Pass 3 #2e: neutral mutation exceeding deadline_ms (250ms) did not abort as Outcome::Unknown",
+        )?;
+        assert!(
+            t_deadline.elapsed() < Duration::from_millis(650),
+            "Pass 3 #2e: deadline_ms abort took too long ({:?}), expected abort before 750ms server delay",
+            t_deadline.elapsed()
+        );
+        assert!(api_mut_hits.load(Ordering::SeqCst) >= 5);
+
+        // --- Pass 3 #3: Actor-scoped document link isolation (actor_a cannot open actor_b's external_open domain) ---
+        wait_until(
+            &mut cdp,
+            "(document.querySelector('#doc-iso-root .reader-a')?.textContent || '').includes('Beta Link') && document.querySelector('#doc-iso-root .reader-b a')?.getAttribute('href') === 'https://beta.example.test/secret'",
+            "Pass 3 #3: actor-scoped document readers did not mount with isolated link policies",
+        )?;
+        let doc_iso_check = cdp.eval_json(
+            r#"(() => {
+              const aLinks = Array.from(document.querySelectorAll('#doc-iso-root .reader-a a')).map((a) => a.getAttribute('href'));
+              const bLink = document.querySelector('#doc-iso-root .reader-b a');
+              const bHref = bLink ? bLink.getAttribute('href') : null;
+              if (bLink) bLink.click();
+              return { aLinks, bHref };
+            })()"#,
+        )?;
+        assert_eq!(
+            doc_iso_check["aLinks"].as_array().map(|a| a.len()),
+            Some(0),
+            "Pass 3 #3: actor_a must NOT render actor_b's beta.example.test link as an anchor: {doc_iso_check}"
+        );
+        assert_eq!(
+            doc_iso_check["bHref"].as_str(),
+            Some("https://beta.example.test/secret"),
+            "Pass 3 #3: actor_b must render its own allowed beta.example.test link: {doc_iso_check}"
+        );
+        wait_until(
+            &mut cdp,
+            "window.__REM_HARNESS__.docIsoOpened.length === 1 && window.__REM_HARNESS__.docIsoOpened[0] === 'https://beta.example.test/secret'",
+            "Pass 3 #3: clicking actor_b's allowed document link did not invoke externalOpen",
+        )?;
+
+        // --- Pass 3 #5: Wire v2 raw receipt via actor_deliver_tagged_response preserves 9007199254740993 & rejects duplicate keys as Unknown ---
+        rem_state.commit_v2_mode.store(0, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#multi-root .btn-commit-v2').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .commit-status')?.textContent === 'applied:9007199254740993'",
+            "Pass 3 #5a: Wire v2 raw receipt did not preserve exact 64-bit integer 9007199254740993",
+        )?;
+        rem_state.commit_v2_mode.store(1, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#multi-root .btn-commit-v2').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .commit-status')?.textContent === 'commit_unknown'",
+            "Pass 3 #5b: Wire v2 duplicate JSON keys on dispatched mutation did not settle as Outcome::Unknown",
+        )?;
+        assert_eq!(rem_state.commit_v2_hits.load(Ordering::SeqCst), 2);
+
+        // --- Pass 3 #6: Actor-scoped preferences isolate reader vs editor storage keys and enforce max_bytes ---
+        cdp.eval_json(
+            "document.querySelector('#multi-root .btn-reader-pref-write').click(); true",
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .reader-pref-val')?.textContent === 'alpha'",
+            "Pass 3 #6a: reader actor preference_write did not persist 'alpha'",
+        )?;
+        cdp.eval_json("document.querySelector('#multi-root .btn-editor-pref-read').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .editor-pref-val')?.textContent === 'empty'",
+            "Pass 3 #6b: editor actor saw reader actor's scoped preference!",
+        )?;
+        cdp.eval_json(
+            "document.querySelector('#multi-root .btn-editor-pref-write').click(); true",
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .editor-pref-val')?.textContent === 'beta'",
+            "Pass 3 #6c: editor actor preference_write did not persist 'beta'",
+        )?;
+        cdp.eval_json("document.querySelector('#multi-root .btn-reader-pref-big').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .reader-pref-err')?.textContent === 'budget_rejected'",
+            "Pass 3 #6d: preference_write exceeding max_bytes (24 B) was not rejected",
+        )?;
+        cdp.eval_json("document.querySelector('#multi-root .btn-reader-pref-read').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .reader-pref-val')?.textContent === 'alpha'",
+            "Pass 3 #6e: reader actor preference was overwritten by editor or oversized write",
+        )?;
 
         // --- Finding #2 & Pass 2 #7 (Per-actor broker grants + dispatched mutation malformed/wrong-schema 200 => Outcome::Unknown) ---
         cdp.eval_json("document.querySelector('#multi-root .btn-editor-save').click(); true")?;
@@ -6975,7 +7959,7 @@ document.documentElement.dataset.ready = 'true';
             cdp.console_errors
         );
 
-        // --- Finding #9 (`wodget serve` standalone WASM auto-boot + allowlist + CSP) ---
+        // --- Finding #9 & Pass 3 #8 (`wodget serve` standalone WASM auto-boot + allowlist + HTTP CSP third-party origin fetch) ---
         cdp.call(
             "Page.navigate",
             json!({ "url": format!("http://127.0.0.1:{serve_port}/") }),
@@ -6991,6 +7975,59 @@ document.documentElement.dataset.ready = 'true';
             "document.querySelector('.inc-btn')?.textContent === 'Count: 1'",
             "served standalone WASM app did not handle click event",
         )?;
+        // Pass 3 #8: Under `wodget serve`'s HTTP `Content-Security-Policy` header, fetching the
+        // manifest-approved third-party origin succeeds via confined WASM capability!
+        let serve_third_party = cdp.eval_promise(&format!(
+            r#"(async () => {{
+              const {{ mount }} = await import('./dom-shell.mjs');
+              const host = document.createElement('div');
+              document.body.appendChild(host);
+              const h = await mount(host, {{
+                config: './manifest.json',
+                capabilities: {{
+                  'notes.wasm_cap': {{
+                    kind: 'wasm',
+                    url: './gateway_capability_wasm.wasm',
+                    plan: {{
+                      version: 1,
+                      ops: [{{
+                        op_id: 0,
+                        kind: 'http',
+                        origin_id: {neutral_origin_id},
+                        method: 'GET',
+                        credentials: 0,
+                        path_template: '/api/rem/notes',
+                        fixed_headers: [],
+                        body_mode: 'none',
+                        max_body_bytes: 0,
+                        max_response_bytes: 128,
+                      }}],
+                    }},
+                    opId: 0,
+                  }},
+                }},
+              }});
+              host.querySelector('.btn-serve-fetch').click();
+              const t0 = Date.now();
+              while (Date.now() - t0 < 5000) {{
+                const txt = host.querySelector('.serve-fetched')?.textContent || '';
+                if (txt !== 'idle') {{
+                  h.unmount();
+                  host.remove();
+                  return {{ fetched: txt }};
+                }}
+                await new Promise((r) => setTimeout(r, 25));
+              }}
+              h.unmount();
+              host.remove();
+              return {{ fetched: 'timeout' }};
+            }})()"#
+        ))?;
+        assert_eq!(
+            serve_third_party["fetched"].as_str(),
+            Some("Confined Neutral Subpath OK"),
+            "Pass 3 #8: wodget serve standalone WASM bundle failed to fetch manifest-approved third-party origin under HTTP CSP: {serve_third_party}"
+        );
         let mut secret_sock = TcpStream::connect(("127.0.0.1", serve_port))?;
         secret_sock.set_read_timeout(Some(Duration::from_secs(3)))?;
         write!(
@@ -7011,7 +8048,7 @@ document.documentElement.dataset.ready = 'true';
         );
 
         println!(
-            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS"
+            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS pass3QueryPresence=PASS pass3NeutralEvalAndDeadline=PASS pass3ActorDocLinks=PASS pass3ConfinedAdapterDenied=PASS pass3WireV2RawAndDupKey=PASS pass3ActorPrefsAndMaxBytes=PASS pass3VerifySnapshotToctou=PASS pass3ServeThirdPartyCsp=PASS"
         );
         Ok(())
     })();
