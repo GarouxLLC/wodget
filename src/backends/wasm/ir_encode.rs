@@ -1,7 +1,8 @@
 //! Direct typed encoder from checked Wodget IR (`crate::ir::Program`),
 //! `crate::ast::Program`, and policy/authority metadata into the compact
-//! deterministic `WIR1` v4 binary format (with deduplicated `StringTable`)
-//! executed by `actor_wasm_runtime.wasm` and `actor_wasm_runtime_core.wasm`.
+//! deterministic `WIR1` v5 binary format (with deduplicated `StringTable` and
+//! checked operation `output_type` / `item_type` `TypeSpec`s) executed by
+//! `actor_wasm_runtime.wasm` and `actor_wasm_runtime_core.wasm`.
 //!
 //! No `ir.json` serialization or `serde_json` round-trip is performed.
 
@@ -12,16 +13,18 @@ use crate::{
     ir,
     values::Scalar,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Four-byte magic prefix for Wodget binary IR modules.
 pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 
 /// Current `WIR1` binary format version (matches `crates/actor-wasm-runtime`).
-pub const WIR_VERSION: u32 = 4;
+pub const WIR_VERSION: u32 = 5;
 
-/// Maximum number of deduplicated entries in a `WIR1` v4 `StringTable`.
+/// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
+
+const MAX_TYPE_SPEC_DEPTH: usize = 120;
 
 fn wir_err(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("WASM_IR_ENCODE", message, 0, 0)
@@ -753,10 +756,200 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
     }
 }
 
+fn encode_host_problem_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
+    w.u8(9); // Record
+    w.usize_u32(2)?;
+    w.str("code")?;
+    w.u8(5); // Text
+    w.str("retry")?;
+    w.u8(5); // Text
+    Ok(())
+}
+
+fn encode_request_receipt_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
+    w.u8(9); // Record
+    w.usize_u32(1)?;
+    w.str("id")?;
+    w.u8(5); // Text
+    Ok(())
+}
+
+/// Encodes a checked Wodget `ast::Type` into the `WIR1` v5 `TypeSpec` binary wire format.
+fn encode_type_spec(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+) -> Result<(), Diagnostic> {
+    if depth >= MAX_TYPE_SPEC_DEPTH {
+        w.u8(0); // Any
+        return Ok(());
+    }
+    match ty {
+        ast::Type::Null => {
+            w.u8(1);
+            Ok(())
+        }
+        ast::Type::Bool => {
+            w.u8(2);
+            Ok(())
+        }
+        ast::Type::Number => {
+            w.u8(3);
+            Ok(())
+        }
+        ast::Type::Text | ast::Type::Asset(_) => {
+            w.u8(5);
+            Ok(())
+        }
+        ast::Type::Document => {
+            w.u8(12);
+            w.u8(0);
+            Ok(())
+        }
+        ast::Type::DocumentValue => {
+            w.u8(12);
+            w.u8(1);
+            Ok(())
+        }
+        ast::Type::DocText => {
+            w.u8(12);
+            w.u8(2);
+            Ok(())
+        }
+        ast::Type::Never => {
+            w.u8(13);
+            Ok(())
+        }
+        ast::Type::List(elem) => {
+            w.u8(7);
+            encode_type_spec(w, elem, program, ir_program, depth + 1, visiting)
+        }
+        ast::Type::Option(inner) => {
+            w.u8(8);
+            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)
+        }
+        ast::Type::Patch(inner) => {
+            if let ast::Type::Record(name) = inner.as_ref()
+                && !visiting.contains(name)
+                && let Some(rec) = program.records.iter().find(|r| r.name == *name)
+            {
+                visiting.insert(name.clone());
+                w.u8(10); // Patch
+                w.usize_u32(rec.fields.len())?;
+                for field in &rec.fields {
+                    w.str(&field.name)?;
+                    encode_type_spec(w, &field.ty, program, ir_program, depth + 1, visiting)?;
+                }
+                visiting.remove(name);
+                return Ok(());
+            }
+            w.u8(0); // Any
+            Ok(())
+        }
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name) || program.scalars.contains_key(name) {
+                w.u8(6); // Scalar
+                return w.str(name);
+            }
+            if let Some(u) = program.unions.iter().find(|u| u.name == *name) {
+                if !visiting.insert(name.clone()) {
+                    w.u8(0);
+                    return Ok(());
+                }
+                w.u8(11); // Union
+                w.usize_u32(u.variants.len())?;
+                for (vname, payload) in &u.variants {
+                    w.str(vname)?;
+                    match payload {
+                        None => w.u8(1), // Null
+                        Some(payload_ty) => {
+                            encode_type_spec(
+                                w,
+                                payload_ty,
+                                program,
+                                ir_program,
+                                depth + 1,
+                                visiting,
+                            )?;
+                        }
+                    }
+                }
+                visiting.remove(name);
+                return Ok(());
+            }
+            if let Some(rec) = program.records.iter().find(|r| r.name == *name) {
+                if !visiting.insert(name.clone()) {
+                    w.u8(0);
+                    return Ok(());
+                }
+                w.u8(9); // Record
+                w.usize_u32(rec.fields.len())?;
+                for field in &rec.fields {
+                    w.str(&field.name)?;
+                    encode_type_spec(w, &field.ty, program, ir_program, depth + 1, visiting)?;
+                }
+                visiting.remove(name);
+                return Ok(());
+            }
+            if name == "HostProblem" {
+                return encode_host_problem_type(w);
+            }
+            if name == "RequestReceipt" {
+                return encode_request_receipt_type(w);
+            }
+            w.u8(0); // Any
+            Ok(())
+        }
+        ast::Type::Outcome(inner) => {
+            w.u8(11); // Union
+            w.usize_u32(4)?;
+            w.str("Returned")?;
+            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)?;
+            w.str("Failed")?;
+            encode_host_problem_type(w)?;
+            w.str("Unknown")?;
+            encode_request_receipt_type(w)?;
+            w.str("Cancelled")?;
+            w.u8(1); // Null
+            Ok(())
+        }
+        ast::Type::Snapshot(inner) => {
+            w.u8(11); // Union
+            w.usize_u32(4)?;
+            w.str("Pending")?;
+            w.u8(1); // Null
+            w.str("Ready")?;
+            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)?;
+            w.str("Failed")?;
+            encode_host_problem_type(w)?;
+            w.str("Cancelled")?;
+            w.u8(1); // Null
+            Ok(())
+        }
+        ast::Type::ElementRef(_)
+        | ast::Type::Anchor
+        | ast::Type::Form(_)
+        | ast::Type::Submission(_)
+        | ast::Type::Issue(_)
+        | ast::Type::Flags(_)
+        | ast::Type::QueryEntry(_)
+        | ast::Type::Application(_)
+        | ast::Type::Abstract(_, _) => {
+            w.u8(0); // Any
+            Ok(())
+        }
+    }
+}
+
 fn encode_wir_inner<'a>(
     ir_program: &ir::Program,
     program: &ast::Program,
-    operations: impl ExactSizeIterator<Item = (&'a str, OperationKind, &'a [Invalidation])>,
+    operations: impl ExactSizeIterator<
+        Item = (&'a str, OperationKind, &'a [Invalidation], &'a ast::Type),
+    >,
 ) -> Result<Vec<u8>, Diagnostic> {
     let mut w = BinWriter::new();
 
@@ -767,10 +960,10 @@ fn encode_wir_inner<'a>(
         encode_scalar(&mut w, spec)?;
     }
 
-    // 2. operations: Vec<OpSpec>
+    // 2. operations: Vec<OpSpec> (WIR1 v5 includes checked output_type & item_type)
     let mut op_kinds: BTreeMap<&str, u8> = BTreeMap::new();
     w.usize_u32(operations.len())?;
-    for (name, kind, invalidates) in operations {
+    for (name, kind, invalidates, output_ty) in operations {
         let code = op_kind_code(kind);
         op_kinds.insert(name, code);
         w.str(name)?;
@@ -779,6 +972,25 @@ fn encode_wir_inner<'a>(
             w.slice(&inv.queries, |w, q| w.str(q))?;
             w.opt(inv.when.as_ref(), |w, when| w.str(when))
         })?;
+        // output_type: Option<TypeSpec>
+        w.u8(1);
+        let mut visiting = BTreeSet::new();
+        encode_type_spec(&mut w, output_ty, program, ir_program, 0, &mut visiting)?;
+        // item_type: Option<TypeSpec> (set for OP_STREAM, else None)
+        if kind == OperationKind::Stream {
+            w.u8(1);
+            let mut item_visiting = BTreeSet::new();
+            encode_type_spec(
+                &mut w,
+                output_ty,
+                program,
+                ir_program,
+                0,
+                &mut item_visiting,
+            )?;
+        } else {
+            w.u8(0);
+        }
     }
 
     // 3. data_stores: Vec<(str, Vec<(str, Value)>)>
@@ -906,7 +1118,7 @@ fn encode_wir_inner<'a>(
 }
 
 /// Encodes directly from typed `crate::ir::Program`, `crate::ast::Program`, and
-/// `crate::check::Policy` into `WIR1` v4 bytes.
+/// `crate::check::Policy` into `WIR1` v5 bytes.
 pub fn encode_wir(
     ir_program: &ir::Program,
     program: &ast::Program,
@@ -915,27 +1127,34 @@ pub fn encode_wir(
     encode_wir_inner(
         ir_program,
         program,
-        policy
-            .operations
-            .iter()
-            .map(|(name, op)| (name.as_str(), op.kind, op.invalidates.as_slice())),
+        policy.operations.iter().map(|(name, op)| {
+            (
+                name.as_str(),
+                op.kind,
+                op.invalidates.as_slice(),
+                &op.output,
+            )
+        }),
     )
 }
 
-/// Encodes directly from a checker-issued [`Checked`] program into `WIR1` v4 bytes.
+/// Encodes directly from a checker-issued [`Checked`] program into `WIR1` v5 bytes.
 pub fn encode_checked(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
     encode_wir_inner(
         &checked.ir,
         &checked.program,
-        checked
-            .authority
-            .operations
-            .iter()
-            .map(|(name, op)| (name.as_str(), op.kind, op.invalidates.as_slice())),
+        checked.authority.operations.iter().map(|(name, op)| {
+            (
+                name.as_str(),
+                op.kind,
+                op.invalidates.as_slice(),
+                &op.output,
+            )
+        }),
     )
 }
 
-/// Encodes a checker-issued [`Checked`] program into `WIR1` v4 bytes.
+/// Encodes a checker-issued [`Checked`] program into `WIR1` v5 bytes.
 ///
 /// Canonical single-source-of-truth entry point shared by the first-class WASM
 /// backend and showcase/prototype tooling.

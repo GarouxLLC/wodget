@@ -2,7 +2,6 @@
 //! and direct brokered fetch chunks.
 
 pub(super) const TOP_LEVEL_WASM_CAPS: &str = r#"
-const METHOD_NAMES = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const DEFAULT_WASM_CAP_IMPORTS = Object.freeze([
   'wasi_snapshot_preview1.environ_get',
   'wasi_snapshot_preview1.environ_sizes_get',
@@ -234,68 +233,155 @@ function collectDataOnlyAtoms(value) {
 pub(super) const MOUNT_WASM_CAPS: &str = r#"
   const compiledWasmCaps = new Map();
 
-  function buildCapWireReq(capReq) {
+  // Builds ONE canonical request object from a WASM capability's normalized JSON.
+  // Method is derived strictly from broker-checked numeric `method` (`METHOD_NAMES[wireReq.method]`),
+  // never an unchecked `method_name`. Every header binds BOTH lowercase name and value
+  // via two consecutive channel=2 `Field` entries.
+  function buildCanonicalCapRequest(capReq, signal) {
+    const rawMethod = Number(capReq.method);
+    const methodCode = (Number.isInteger(rawMethod) && rawMethod >= 0 && rawMethod < METHOD_NAMES.length)
+      ? rawMethod
+      : 99;
+    const method = METHOD_NAMES[methodCode] || 'GET';
+    const pathSegs = (capReq.path_segments || []).map((s) => String(s));
+    const queryPairs = (capReq.query_pairs || []).map(([k, v]) => [String(k), String(v)]);
+    const headerPairs = (capReq.header_pairs || []).map(([k, v]) => [String(k).toLowerCase(), String(v)]);
+
     const fields = [];
     let idx = 0;
-    for (const seg of (capReq.path_segments || [])) {
-      fields.push({ name: idx++, channel: 0, value: enc.encode(String(seg)) });
+    for (const seg of pathSegs) {
+      fields.push({ name: idx++, channel: 0, value: enc.encode(seg) });
     }
-    for (const [k, v] of (capReq.query_pairs || [])) {
+    for (const [k, v] of queryPairs) {
       fields.push({ name: idx++, channel: 1, value: enc.encode(`${k}=${v}`) });
     }
-    for (const [, v] of (capReq.header_pairs || [])) {
-      fields.push({ name: idx++, channel: 2, value: enc.encode(String(v)) });
+    const headers = Object.create(null);
+    for (const [k, v] of headerPairs) {
+      fields.push({ name: idx++, channel: 2, value: enc.encode(k) });
+      fields.push({ name: idx++, channel: 2, value: enc.encode(v) });
+      headers[k] = v;
     }
-    const body = capReq.has_body ? new Uint8Array(capReq.body_bytes || []) : new Uint8Array(0);
-    return {
+
+    const hasBody = Boolean(capReq.has_body);
+    const body = hasBody ? new Uint8Array(capReq.body_bytes || []) : new Uint8Array(0);
+    const credentialsCode = Number(capReq.credentials) & 0xff;
+    const wireReq = {
       origin: Number(capReq.origin_id) || ORIGIN_SAME,
-      method: Number(capReq.method) & 0xff,
-      credentials: Number(capReq.credentials) & 0xff,
+      method: methodCode,
+      credentials: credentialsCode,
       fields,
-      hasBody: Boolean(capReq.has_body),
+      hasBody,
       body,
     };
-  }
 
-  function buildCapFetchArgs(capReq, signal) {
-    let url = '/' + (capReq.path_segments || []).map((s) => encodeURIComponent(String(s))).join('/');
-    if (capReq.query_pairs && capReq.query_pairs.length) {
-      const qs = new URLSearchParams(capReq.query_pairs).toString();
+    let url = '/' + pathSegs.map((s) => encodeURIComponent(s)).join('/');
+    if (queryPairs.length) {
+      const qs = new URLSearchParams(queryPairs).toString();
       if (qs) url += `?${qs}`;
     }
-    const headers = {};
-    for (const [k, v] of (capReq.header_pairs || [])) headers[String(k)] = String(v);
-    const method = capReq.method_name || METHOD_NAMES[capReq.method] || 'GET';
-    const credentials = capReq.credentials === 1 ? 'same-origin' : 'omit';
-    const body = capReq.has_body ? new Uint8Array(capReq.body_bytes || []) : undefined;
-    return { url, init: { method, headers, body, credentials, signal } };
+    const init = {
+      method,
+      headers,
+      body: wireReq.hasBody ? wireReq.body : undefined,
+      credentials: wireReq.credentials === 1 ? 'same-origin' : 'omit',
+      redirect: 'error',
+      signal,
+    };
+    return { wireReq, url, init };
+  }
+
+  // Strictly enforces operator-approved manifest `source_digest` and `allowed_imports`
+  // pins. Injection-supplied `expectedDigest` or `allowedImports` can NEVER override
+  // or widen manifest pins (fails closed on conflict or missing required pin).
+  async function resolveAuthoritativeWasmSpec(bindingName, opName, capSpec) {
+    const approvedCaps = Array.isArray(config.capabilities && config.capabilities.approved)
+      ? config.capabilities.approved
+      : [];
+    const manifestCap = approvedCaps.find((c) =>
+      (bindingName && c.binding === bindingName)
+      || (Array.isArray(c.operations) && c.operations.includes(opName))
+    ) || null;
+
+    let bytes = capSpec.bytes;
+    const capUrl = capSpec.url || capSpec.wasmUrl || (typeof bytes === 'string' ? bytes : null);
+    if (!bytes || typeof bytes === 'string') {
+      if (typeof capUrl !== 'string' || !capUrl) {
+        throw new Error('CAP_INVALID_BYTES: missing wasm bytes or url');
+      }
+      bytes = await loadBinaryResource(resolveResourceUrl(capUrl, assetBase), baseFetch);
+    }
+
+    let expectedDigest = capSpec.expectedDigest ? String(capSpec.expectedDigest).toLowerCase() : null;
+    if (manifestCap && manifestCap.trust === 'confined_wasm' && !manifestCap.source_digest) {
+      throw new Error('CAP_DIGEST_MISMATCH: missing required manifest source_digest pin for confined_wasm');
+    }
+    if (manifestCap && manifestCap.source_digest) {
+      const pinnedDigest = String(manifestCap.source_digest).toLowerCase();
+      if (expectedDigest && expectedDigest !== pinnedDigest) {
+        throw new Error(`CAP_DIGEST_MISMATCH: injection expectedDigest (${expectedDigest}) conflicts with manifest pin (${pinnedDigest})`);
+      }
+      expectedDigest = pinnedDigest;
+    }
+
+    let allowedImports = capSpec.allowedImports;
+    const hasManifestImportPin = Boolean(
+      manifestCap && (
+        manifestCap.trust === 'confined_wasm'
+        || (Array.isArray(manifestCap.allowed_imports) && manifestCap.allowed_imports.length > 0)
+      )
+    );
+    if (hasManifestImportPin) {
+      const manifestImports = Array.isArray(manifestCap.allowed_imports) ? manifestCap.allowed_imports : [];
+      const manifestAllowedSet = normalizeAllowedImports(manifestImports);
+      if (Array.isArray(capSpec.allowedImports)) {
+        for (const imp of capSpec.allowedImports) {
+          const s = String(imp);
+          const dot = s.includes(':') ? s.replace(':', '.') : s;
+          const colon = s.includes('.') ? s.replace('.', ':') : s;
+          if (!manifestAllowedSet.has(s) && !manifestAllowedSet.has(dot) && !manifestAllowedSet.has(colon)) {
+            throw new Error(`CAP_FORBIDDEN_IMPORT: injection allowedImports widens manifest pin (${s})`);
+          }
+        }
+        allowedImports = capSpec.allowedImports;
+      } else {
+        allowedImports = manifestImports;
+      }
+    }
+
+    return {
+      spec: { kind: 'wasm', bytes, expectedDigest, allowedImports },
+      cacheKey: `${bindingName || opName}:${expectedDigest || ''}:${Array.isArray(allowedImports) ? allowedImports.join(',') : 'default'}`,
+    };
   }
 
   // ---- Provider Kind 1: Injected WASM Capability (State-Machine ABI v1) ----
   async function runWasmCapability(ef, bindingName, capSpec, route, ctrl) {
-    const manifestCap = Array.isArray(config.capabilities && config.capabilities.approved)
-      ? config.capabilities.approved.find((c) => c.binding === bindingName)
-      : null;
-    const effectiveSpec = (!capSpec.expectedDigest && manifestCap && manifestCap.source_digest)
-      ? { ...capSpec, expectedDigest: manifestCap.source_digest }
-      : capSpec;
+    const actorId = (ef.actor ?? 0) + 1;
+    const isMutation = ef.opKind === 1 || Boolean(route && route.kind === 'mutation');
+    let dispatched = false;
+    let refused = false;
 
-    let compiled = compiledWasmCaps.get(capSpec);
-    if (!compiled) {
-      try {
-        compiled = await verifyWasmCapability(effectiveSpec);
-        compiledWasmCaps.set(capSpec, compiled);
-      } catch (err) {
-        const msg = String(err && err.message || err);
-        stats.blockedAttacks += 1;
-        if (msg.includes('CAP_DIGEST_MISMATCH')) stats.digestRejections += 1;
-        if (msg.includes('CAP_FORBIDDEN_IMPORT')) stats.importRejections += 1;
-        deliverError(ef.id, 'denied', msg);
-        return;
+    let compiled = null;
+    try {
+      const resolved = await resolveAuthoritativeWasmSpec(bindingName, ef.op, capSpec);
+      const cached = compiledWasmCaps.get(capSpec);
+      if (cached && cached.cacheKey === resolved.cacheKey) {
+        compiled = cached.compiled;
+      } else {
+        compiled = await verifyWasmCapability(resolved.spec);
+        compiledWasmCaps.set(capSpec, { cacheKey: resolved.cacheKey, compiled });
       }
+    } catch (err) {
+      const msg = String(err && err.message || err);
+      stats.blockedAttacks += 1;
+      if (msg.includes('CAP_DIGEST_MISMATCH')) stats.digestRejections += 1;
+      if (msg.includes('CAP_FORBIDDEN_IMPORT')) stats.importRejections += 1;
+      deliverError(ef.id, 'denied', msg);
+      return;
     }
 
-    const opened = route ? brokerOpenCall(route) : null;
+    const grantEntry = findActorGrant(actorId, ef.op, route);
+    const opened = grantEntry ? brokerOpenCall(actorId, grantEntry) : null;
     if (route && (!opened || !opened.ok)) {
       stats.blockedAttacks += 1;
       deliverError(ef.id, 'denied', 'broker Call denied');
@@ -359,8 +445,8 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         return;
       }
       const capReq = JSON.parse(dec.decode(startRes.out));
-      const wireReq = buildCapWireReq(capReq);
-      const issued = brokerIssue(opened, wireReq);
+      const canonical = buildCanonicalCapRequest(capReq, ctrl.signal);
+      const issued = brokerIssue(opened, canonical.wireReq);
       if (!issued.ok) {
         brokerCancel(opened);
         stats.blockedAttacks += 1;
@@ -368,17 +454,29 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         return;
       }
 
-      const { url, init } = buildCapFetchArgs(capReq, ctrl.signal);
-      lastDisp = { adapter: opened.adapter, handle: opened.handle, inv: opened.call.inv, slot: opened.slot, wireReq, path: url, method: init.method };
+      lastDisp = {
+        adapter: opened.adapter,
+        handle: opened.handle,
+        inv: opened.call.inv,
+        slot: opened.slot,
+        declaredSlot: opened.declaredSlot,
+        approvedSlot: opened.approvedSlot,
+        wireReq: canonical.wireReq,
+        path: canonical.url,
+        method: canonical.init.method,
+      };
       stats.dispatches += 1;
       stats.inFlight += 1;
       const isStream = ef.opKind === 2 || Boolean(route && route.ndjson) || Boolean(capSpec.stream);
       try {
-        const resp = await baseFetch(url, init);
+        dispatched = true;
+        const resp = await baseFetch(canonical.url, canonical.init);
         if (isStream && typeof capEx.cap_on_chunk === 'function') {
           if (!resp.ok) {
             brokerCancel(opened);
-            deliverError(ef.id, 'unavailable', `HTTP ${resp.status}`);
+            const refusalCode = httpRefusalCode(resp.status);
+            refused = Boolean(refusalCode);
+            deliverError(ef.id, refusalCode || 'unavailable', `HTTP ${resp.status}`);
             return;
           }
           const empty = new Uint8Array(0);
@@ -455,7 +553,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           const retObs = brokerReturn(opened, [{ tag: 0 }]);
           if (retObs.obs.t !== 5) {
             stats.blockedAttacks += 1;
-            deliverError(ef.id, 'denied', 'broker Return denied');
+            deliverError(ef.id, isMutation ? 'unknown_completion' : 'denied', 'broker Return denied');
             return;
           }
           stats.wasmCapCalls += 1;
@@ -464,17 +562,24 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           brokerCancel(opened);
           let errObj = { code: 'unavailable', message: `HTTP ${resp.status}` };
           try { errObj = JSON.parse(dec.decode(onResp.out)); } catch {}
-          deliverError(ef.id, errObj.code || 'unavailable', errObj.message || `HTTP ${resp.status}`);
+          const refusalCode = httpRefusalCode(resp.status);
+          refused = Boolean(refusalCode);
+          const code = (isMutation && !refused)
+            ? 'unknown_completion'
+            : (errObj.code || refusalCode || 'unavailable');
+          deliverError(ef.id, code, errObj.message || `HTTP ${resp.status}`);
         } else {
           brokerCancel(opened);
-          deliverError(ef.id, 'protocol', `cap_on_response unexpected rc=${onResp.rc}`);
+          deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', `cap_on_response unexpected rc=${onResp.rc}`);
         }
       } finally {
         stats.inFlight -= 1;
       }
     } catch (err) {
       if (opened) { try { brokerCancel(opened); } catch {} }
-      deliverError(ef.id, 'unavailable', String(err && err.message || err));
+      const msg = String(err && err.message || err);
+      const code = (isMutation && dispatched && !refused) ? 'unknown_completion' : 'unavailable';
+      deliverError(ef.id, code, msg);
     } finally {
       if (capEx && typeof capEx.cap_dispose === 'function') {
         try { capEx.cap_dispose(); } catch {}
@@ -494,11 +599,17 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
 
   // ---- Provider Kind 2: Injected JS Capability (Broker-Mediated + Data-Only) ----
   async function runJsCapability(ef, bindingName, capSpec, route, ctrl) {
+    const actorId = (ef.actor ?? 0) + 1;
+    const isMutation = ef.opKind === 1 || Boolean(route && route.kind === 'mutation');
+    let dispatched = false;
+    let refused = false;
+
     if (typeof capSpec.create !== 'function') {
       deliverError(ef.id, 'protocol', 'JS capability missing create(ctx)');
       return;
     }
-    const opened = route ? brokerOpenCall(route) : null;
+    const grantEntry = findActorGrant(actorId, ef.op, route);
+    const opened = grantEntry ? brokerOpenCall(actorId, grantEntry) : null;
     if (route && (!opened || !opened.ok)) {
       stats.blockedAttacks += 1;
       deliverError(ef.id, 'denied', 'broker Call denied');
@@ -517,32 +628,38 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       const isObj = reqOrUrl && typeof reqOrUrl === 'object';
       const urlStr = isObj ? String(reqOrUrl.url || '') : String(reqOrUrl || '');
       const initObj = isObj ? reqOrUrl : (maybeInit || {});
-      const methodStr = String(initObj.method || (route ? route.method : 'POST')).toUpperCase();
+      const methodStr = String(initObj.method || (route ? METHOD_NAMES[route.plan.method] : 'POST')).toUpperCase();
       const hasBody = methodStr !== 'GET' && initObj.body !== undefined && initObj.body !== null;
       const bodyStr = hasBody ? (typeof initObj.body === 'string' ? initObj.body : JSON.stringify(initObj.body)) : '';
       const bodyBytes = hasBody ? enc.encode(bodyStr) : new Uint8Array(0);
-      const headers = initObj.headers
-        ? { ...initObj.headers }
+      const rawHeaders = initObj.headers
+        ? initObj.headers
         : (hasBody ? { 'content-type': 'application/json' } : {});
-      const wireReq = buildWireReq(urlStr, methodStr, hasBody, bodyBytes, headers);
-      const issued = brokerIssue(opened, wireReq);
+      const canonical = buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, rawHeaders, 0, ctrl.signal);
+      const issued = brokerIssue(opened, canonical.wireReq);
       if (!issued.ok) {
         stats.blockedAttacks += 1;
-        throw new Error(`WASM_BROKER_DENIED: unauthorized or replayed fetch (${methodStr} ${urlStr})`);
+        throw new Error(`WASM_BROKER_DENIED: unauthorized or replayed fetch (${canonical.init.method} ${canonical.url})`);
       }
-      lastDisp = { adapter: opened.adapter, handle: opened.handle, inv: opened.call.inv, slot: opened.slot, wireReq, path: urlStr, method: methodStr };
+      lastDisp = {
+        adapter: opened.adapter,
+        handle: opened.handle,
+        inv: opened.call.inv,
+        slot: opened.slot,
+        declaredSlot: opened.declaredSlot,
+        approvedSlot: opened.approvedSlot,
+        wireReq: canonical.wireReq,
+        path: canonical.url,
+        method: canonical.init.method,
+      };
       stats.dispatches += 1;
       stats.inFlight += 1;
       try {
-        const resp = await baseFetch(urlStr, {
-          method: methodStr,
-          headers,
-          body: hasBody ? bodyBytes : undefined,
-          credentials: 'omit',
-          signal: ctrl.signal,
-        });
+        dispatched = true;
+        const resp = await baseFetch(canonical.url, canonical.init);
         const rawBuf = await resp.arrayBuffer();
         const text = dec.decode(new Uint8Array(rawBuf));
+        if (!resp.ok && httpRefusalCode(resp.status)) refused = true;
         return Object.freeze({
           ok: resp.ok,
           status: resp.status,
@@ -580,7 +697,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           brokerReturn(opened, atoms);
           try { brokerCancel(opened); } catch {}
         }
-        deliverError(ef.id, 'protocol', 'DATA_ONLY_VIOLATION: JS capability returned non-data value');
+        deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'protocol', 'DATA_ONLY_VIOLATION: JS capability returned non-data value');
         return;
       }
       const encoded = JSON.stringify(result);
@@ -588,7 +705,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         const retObs = brokerReturn(opened, [{ tag: 0 }]);
         if (retObs.obs.t !== 5) {
           stats.blockedAttacks += 1;
-          deliverError(ef.id, 'denied', 'broker Return denied');
+          deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'denied', 'broker Return denied');
           return;
         }
       }
@@ -597,7 +714,9 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     } catch (err) {
       if (opened) { try { brokerCancel(opened); } catch {} }
       const msg = String(err && err.message || err);
-      const code = msg.includes('WASM_BROKER_DENIED') ? 'denied' : 'unavailable';
+      const code = msg.includes('WASM_BROKER_DENIED')
+        ? 'denied'
+        : ((isMutation && dispatched && !refused) ? 'unknown_completion' : 'unavailable');
       deliverError(ef.id, code, msg);
     } finally {
       if (inst && typeof inst.dispose === 'function') {
@@ -608,6 +727,15 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
 "#;
 
 pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
+  function httpRefusalCode(status) {
+    if (status === 401) return 'auth_required';
+    if (status === 403) return 'forbidden';
+    if (status === 404) return 'not_found';
+    if (status === 409) return 'conflict';
+    if ([400, 405, 412, 413, 415, 422, 429].includes(status)) return 'denied';
+    return null;
+  }
+
   function completeStream(id) {
     if (stats.disposed) return;
     if (typeof actorEx.actor_stream_complete === 'function') {
@@ -620,43 +748,233 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           out.set(new Uint8Array(actorEx.memory.buffer, op, ol));
           applyFrame(out);
         }
+      } else {
+        recordError('actor_stream_complete', `actor_stream_complete rc=${rc} for effect ${id}`);
       }
     }
   }
 
+  function isSafeWirePathSegment(s) {
+    if (!s || s === '.' || s === '..') return false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c < 32 || c === 127 || c === 47 || c === 92 || c === 37) return false;
+    }
+    return true;
+  }
+
+  // Lowers Wire plan (path `{param}` substitution, query mappings, body projection)
+  // and JSON/NDJSON routes into ONE canonical `{ wireReq, url, init }` request.
+  function buildDirectCanonicalRequest(ef, route, signal) {
+    const rawMethod = Number(route.plan.method);
+    const methodCode = (Number.isInteger(rawMethod) && rawMethod >= 0 && rawMethod < METHOD_NAMES.length)
+      ? rawMethod
+      : 99;
+    const method = METHOD_NAMES[methodCode] || 'GET';
+    const wirePlan = route.wire_plan || null;
+
+    if (wirePlan) {
+      let arg = {};
+      try { arg = JSON.parse(ef.body || '{}'); } catch {
+        return { error: { code: 'protocol', message: 'malformed wire argument JSON' } };
+      }
+      const params = Array.isArray(wirePlan.parameters) ? wirePlan.parameters : [];
+      const templateSegs = String(wirePlan.path_template || route.path).split('/').filter(Boolean);
+      const fields = [];
+      const urlSegs = [];
+      let idx = 0;
+      for (const seg of templateSegs) {
+        if (seg.startsWith('{') && seg.endsWith('}')) {
+          const paramName = seg.slice(1, -1);
+          const mapping = params.find((p) => p.location === 'path' && p.name === paramName);
+          if (!mapping || !arg || !Object.prototype.hasOwnProperty.call(arg, mapping.field)) {
+            return { error: { code: 'protocol', message: `missing wire path parameter ${paramName}` } };
+          }
+          const rawVal = arg[mapping.field];
+          if (rawVal === null || rawVal === undefined || typeof rawVal === 'object') {
+            return { error: { code: 'protocol', message: `invalid wire path parameter ${paramName}` } };
+          }
+          const strVal = String(rawVal);
+          if (!isSafeWirePathSegment(strVal)) {
+            return { error: { code: 'denied', message: `unsafe wire path segment for ${paramName}` } };
+          }
+          fields.push({ name: idx++, channel: 0, value: enc.encode(strVal) });
+          urlSegs.push(encodeURIComponent(strVal));
+        } else {
+          fields.push({ name: idx++, channel: 0, value: enc.encode(seg) });
+          urlSegs.push(encodeURIComponent(seg));
+        }
+      }
+
+      const qsParams = new URLSearchParams();
+      for (const p of params) {
+        if (p.location !== 'query') continue;
+        const rawVal = arg && Object.prototype.hasOwnProperty.call(arg, p.field) ? arg[p.field] : null;
+        if (rawVal === null || rawVal === undefined) {
+          fields.push({ name: idx++, channel: 1, value: new Uint8Array(0) });
+        } else if (typeof rawVal === 'object') {
+          return { error: { code: 'protocol', message: `invalid wire query parameter ${p.name}` } };
+        } else {
+          const strVal = String(rawVal);
+          qsParams.append(p.name, strVal);
+          fields.push({ name: idx++, channel: 1, value: enc.encode(`${p.name}=${strVal}`) });
+        }
+      }
+
+      let hasBody = false;
+      let bodyBytes = new Uint8Array(0);
+      const headerPairs = [];
+      if (methodCode !== 0 && wirePlan.body) {
+        let bodyVal;
+        if (wirePlan.body.field) {
+          if (!arg || !Object.prototype.hasOwnProperty.call(arg, wirePlan.body.field)) {
+            return { error: { code: 'protocol', message: `missing wire body field ${wirePlan.body.field}` } };
+          }
+          bodyVal = arg[wirePlan.body.field];
+        } else {
+          bodyVal = arg;
+        }
+        if (wirePlan.body.nonempty && (!bodyVal || typeof bodyVal !== 'object' || Object.keys(bodyVal).length === 0)) {
+          return { error: { code: 'budget', message: 'empty wire body rejected' } };
+        }
+        hasBody = true;
+        bodyBytes = enc.encode(JSON.stringify(bodyVal));
+        headerPairs.push(['content-type', 'application/json']);
+      }
+
+      const headers = Object.create(null);
+      for (const [k, v] of headerPairs) {
+        fields.push({ name: idx++, channel: 2, value: enc.encode(k) });
+        fields.push({ name: idx++, channel: 2, value: enc.encode(v) });
+        headers[k] = v;
+      }
+
+      let url = '/' + urlSegs.join('/');
+      const qs = qsParams.toString();
+      if (qs) url += `?${qs}`;
+
+      const wireReq = {
+        origin: route.plan.origin || ORIGIN_SAME,
+        method: methodCode,
+        credentials: Number(route.plan.credentials) & 0xff,
+        fields,
+        hasBody,
+        body: bodyBytes,
+      };
+      const init = {
+        method,
+        headers,
+        body: wireReq.hasBody ? wireReq.body : undefined,
+        credentials: wireReq.credentials === 1 ? 'same-origin' : 'omit',
+        redirect: 'error',
+        signal,
+      };
+      return { canonical: { wireReq, url, init } };
+    }
+
+    const hasBody = methodCode !== 0;
+    const bodyBytes = hasBody ? enc.encode(ef.body || '{}') : new Uint8Array(0);
+    const headers = hasBody ? { 'content-type': 'application/json' } : {};
+    const canonical = buildCanonicalFetchRequest(
+      route.path,
+      methodCode,
+      hasBody,
+      bodyBytes,
+      headers,
+      route.plan.credentials || 0,
+      signal,
+    );
+    return { canonical };
+  }
+
   // ---- Provider Kind 3: Default Direct Brokered Fetch ----
   async function runDirectBrokerFetch(ef, route, ctrl) {
-    const bodyBytes = enc.encode(ef.body || '{}');
-    const headers = route.method !== 'GET' ? { 'content-type': 'application/json' } : {};
-    const wireReq = buildWireReq(route.path, route.method, route.method !== 'GET', bodyBytes, headers);
-    const opened = brokerOpenCall(route);
-    if (!opened.ok) {
+    const actorId = (ef.actor ?? 0) + 1;
+    const isMutation = ef.opKind === 1 || route.kind === 'mutation';
+    let dispatched = false;
+    let refused = false;
+
+    const grantEntry = findActorGrant(actorId, ef.op, route);
+    const opened = grantEntry ? brokerOpenCall(actorId, grantEntry) : null;
+    if (!opened || !opened.ok) {
       stats.blockedAttacks += 1;
       deliverError(ef.id, 'denied', 'broker Call denied');
       return;
     }
-    const issued = brokerIssue(opened, wireReq);
+
+    const built = buildDirectCanonicalRequest(ef, route, ctrl.signal);
+    if (built.error) {
+      brokerCancel(opened);
+      if (built.error.code === 'denied') stats.blockedAttacks += 1;
+      deliverError(ef.id, built.error.code, built.error.message);
+      return;
+    }
+    const canonical = built.canonical;
+
+    const issued = brokerIssue(opened, canonical.wireReq);
     if (!issued.ok) {
       brokerCancel(opened);
       stats.blockedAttacks += 1;
       deliverError(ef.id, 'denied', 'broker Issue denied');
       return;
     }
-    lastDisp = { adapter: opened.adapter, handle: opened.handle, inv: opened.call.inv, slot: opened.slot, wireReq, path: route.path, method: route.method };
+    lastDisp = {
+      adapter: opened.adapter,
+      handle: opened.handle,
+      inv: opened.call.inv,
+      slot: opened.slot,
+      declaredSlot: opened.declaredSlot,
+      approvedSlot: opened.approvedSlot,
+      wireReq: canonical.wireReq,
+      path: canonical.url,
+      method: canonical.init.method,
+    };
     stats.dispatches += 1;
     stats.inFlight += 1;
     const isStream = ef.opKind === 2 || Boolean(route.ndjson);
     try {
-      const resp = await baseFetch(route.path, {
-        method: route.method,
-        headers,
-        body: route.method === 'GET' ? undefined : ef.body,
-        credentials: 'omit',
-        signal: ctrl.signal,
-      });
+      dispatched = true;
+      const resp = await baseFetch(canonical.url, canonical.init);
+      if (route.wire_plan && route.wire_plan.schema_version === 2 && Array.isArray(route.wire_plan.responses) && route.wire_plan.responses.length) {
+        const receipt = route.wire_plan.responses.find((r) => r.status === resp.status);
+        if (!receipt) {
+          brokerCancel(opened);
+          deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', `unmatched wire status ${resp.status}`);
+          return;
+        }
+        refused = receipt.effect === 'not_applied';
+        const rawText = await resp.text();
+        let payloadVal = null;
+        if (receipt.body === 'empty') {
+          if (rawText.trim()) {
+            brokerCancel(opened);
+            deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'expected empty wire response body');
+            return;
+          }
+        } else if (receipt.body === 'json') {
+          try { payloadVal = JSON.parse(rawText); } catch {
+            brokerCancel(opened);
+            deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'malformed wire JSON response');
+            return;
+          }
+        }
+        const retObs = brokerReturn(opened, [{ tag: 0 }]);
+        if (retObs.obs.t !== 5) {
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'denied', 'broker Return denied');
+          return;
+        }
+        stats.directBrokerCalls += 1;
+        deliverJson(ef.id, JSON.stringify({ tag: receipt.variant, value: payloadVal }));
+        return;
+      }
+
       if (!resp.ok) {
         brokerCancel(opened);
-        deliverError(ef.id, 'unavailable', `HTTP ${resp.status}`);
+        const refusalCode = httpRefusalCode(resp.status);
+        refused = Boolean(refusalCode);
+        const code = (isMutation && !refused) ? 'unknown_completion' : (refusalCode || 'unavailable');
+        deliverError(ef.id, code, `HTTP ${resp.status}`);
         return;
       }
       if (isStream) {
@@ -717,12 +1035,19 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         return;
       }
       const text = await resp.text();
-      brokerReturn(opened, [{ tag: 0 }]);
+      const retObs = brokerReturn(opened, [{ tag: 0 }]);
+      if (retObs.obs.t !== 5) {
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, isMutation ? 'unknown_completion' : 'denied', 'broker Return denied');
+        return;
+      }
       stats.directBrokerCalls += 1;
       deliverJson(ef.id, text);
     } catch (err) {
       brokerCancel(opened);
-      deliverError(ef.id, 'unavailable', String(err && err.message || err));
+      const msg = String(err && err.message || err);
+      const code = (isMutation && dispatched && !refused) ? 'unknown_completion' : 'unavailable';
+      deliverError(ef.id, code, msg);
     } finally {
       stats.inFlight -= 1;
     }

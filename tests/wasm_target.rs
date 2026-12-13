@@ -31,9 +31,23 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wodget::{
+    boundary::admission as boundary,
     check::Policy as WodgetPolicy,
     flow_contract::Contract,
-    wasm::{WIR_MAGIC, WIR_VERSION, WasmManifest, compile_wasm_embed},
+    providers::neutral::{
+        abi::{Delivery, Trust},
+        admission::{Inputs as NeutralInputs, Package as NeutralPackage},
+        binding::{self as neutral_binding, Manifest as NeutralManifest},
+        contract::{
+            self as neutral_contract, Contract as NeutralContract, Limits as NeutralLimits,
+        },
+        fetch_profile::Status as FetchProfileStatus,
+        plans as neutral_plans,
+    },
+    wasm::{
+        WIR_MAGIC, WIR_VERSION, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_embed,
+        compile_wasm_neutral,
+    },
     web::profile::Profile,
 };
 
@@ -546,8 +560,8 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         true,
     );
 
-    // 1. WIR1 v4 magic, version == 4, non-empty StringTable, and smaller .wir size on CRM.
-    assert_eq!(WIR_VERSION, 4);
+    // 1. WIR1 v5 magic, version == 5, non-empty StringTable, and smaller .wir size on CRM.
+    assert_eq!(WIR_VERSION, 5);
     for (name, wir) in [
         ("ui-controls", &ui_wir),
         ("interactive-map", &map_wir),
@@ -558,11 +572,11 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
         assert_eq!(
             u32::from_le_bytes(wir[4..8].try_into().unwrap()),
-            4,
-            "{name}: expected WIR1 v4"
+            5,
+            "{name}: expected WIR1 v5"
         );
         let str_count = u32::from_le_bytes(wir[8..12].try_into().unwrap());
-        assert!(str_count > 0, "{name}: expected non-empty v4 StringTable");
+        assert!(str_count > 0, "{name}: expected non-empty v5 StringTable");
     }
     // WIR1 v3 baseline for crm was 380,758 B; v4 StringTable interning cuts it dramatically.
     assert!(
@@ -742,8 +756,9 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
     assert_eq!(bundle.broker_plans.len(), 2);
 
     // Verify broker allows declared route and rejects unauthorized path & replay.
-    let grant0 = bundle.broker_policy.declared[0];
-    let plan0 = &bundle.broker_plans[0];
+    let ag0 = &bundle.manifest.actor_grants[0];
+    let grant0 = bundle.broker_policy.declared[ag0.declared_slot];
+    let plan0 = &bundle.broker_plans[grant0.plan];
     let make_ok_req = || Request {
         origin: plan0.origin,
         method: plan0.method,
@@ -780,7 +795,7 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
         body: vec![],
     };
     let actor = Owner::Actor {
-        actor: 1,
+        actor: grant0.actor,
         instance: 1,
         generation: 0,
     };
@@ -806,8 +821,8 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
             command: Command::Call {
                 api: 0,
                 grant: grant0,
-                declared_slot: 0,
-                approved_slot: 0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
                 arguments: vec![Atom::Data],
             },
         },
@@ -816,8 +831,8 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
             command: Command::Issue {
                 handle: 1,
                 invocation: 0,
-                declared_slot: 0,
-                approved_slot: 0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
                 request: make_ok_req(),
             },
         },
@@ -827,8 +842,8 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
             command: Command::Issue {
                 handle: 1,
                 invocation: 0,
-                declared_slot: 0,
-                approved_slot: 0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
                 request: make_ok_req(),
             },
         },
@@ -844,8 +859,8 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
             command: Command::Call {
                 api: 0,
                 grant: grant0,
-                declared_slot: 0,
-                approved_slot: 0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
                 arguments: vec![Atom::Data],
             },
         },
@@ -854,8 +869,8 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
             command: Command::Issue {
                 handle: 2,
                 invocation: 1,
-                declared_slot: 0,
-                approved_slot: 0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
                 request: bad_req,
             },
         },
@@ -875,6 +890,1379 @@ fn dual_capability_app_compiles_with_verified_broker_policy_and_distinct_binding
     ));
     assert_eq!(report.observations[3], Observation::Denied);
     assert_eq!(report.observations[6], Observation::Denied);
+}
+
+// ============================================================================
+// REMEDIATION REGRESSION TESTS (FINDINGS #1, #2, #3, #4, #5, #6, #8, #10)
+// ============================================================================
+
+#[test]
+fn finding_1_canonical_request_binds_header_names_and_enforces_redirect_error() {
+    let policy = WodgetPolicy::from_json(DUAL_CAP_POLICY).expect("parse policy");
+    let bundle = compile_wasm(
+        DUAL_CAP_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile wasm");
+
+    // 1. Header rules must emit TWO consecutive channel=2 fields: lowercase header name THEN value.
+    let ag0 = &bundle.manifest.actor_grants[0];
+    let grant0 = bundle.broker_policy.declared[ag0.declared_slot];
+    let plan0 = &bundle.broker_plans[grant0.plan];
+    let header_rules: Vec<_> = plan0.fields.iter().filter(|f| f.channel == 2).collect();
+    assert_eq!(
+        header_rules.len(),
+        2,
+        "expected 2 consecutive CHANNEL_HEADER rules (name + value), got {}",
+        header_rules.len()
+    );
+    assert_eq!(
+        header_rules[0].fixed.as_deref(),
+        Some(b"content-type".as_slice())
+    );
+    assert_eq!(header_rules[0].max_bytes, "content-type".len());
+    assert_eq!(
+        header_rules[1].fixed.as_deref(),
+        Some(b"application/json".as_slice())
+    );
+    assert_eq!(header_rules[1].name, header_rules[0].name + 1);
+
+    // 2. Broker rejects a spoofed header name (`x-evil: application/json`) even with valid value!
+    let make_req_with_header = |hdr_name: &[u8], hdr_val: &[u8]| {
+        let mut fields: Vec<Field> = plan0
+            .fields
+            .iter()
+            .map(|r| Field {
+                name: r.name,
+                channel: r.channel,
+                value: r.fixed.clone().unwrap_or_else(|| b"ok".to_vec()),
+            })
+            .collect();
+        let first_hdr = fields.iter().position(|f| f.channel == 2).unwrap();
+        fields[first_hdr].value = hdr_name.to_vec();
+        fields[first_hdr + 1].value = hdr_val.to_vec();
+        Request {
+            origin: plan0.origin,
+            method: plan0.method,
+            credentials: plan0.credentials,
+            fields,
+            has_body: true,
+            body: b"{}".to_vec(),
+        }
+    };
+    let actor = Owner::Actor {
+        actor: grant0.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let adapter0 = Owner::Adapter {
+        grant: grant0,
+        instance: 1,
+        generation: 0,
+        invocation: 0,
+    };
+    let adapter1 = Owner::Adapter {
+        grant: grant0,
+        instance: 1,
+        generation: 0,
+        invocation: 1,
+    };
+    let frames = vec![
+        Frame {
+            caller: actor,
+            command: Command::Enter,
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant: grant0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // Spoofed header name must be Denied.
+        Frame {
+            caller: adapter0,
+            command: Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
+                request: make_req_with_header(b"x-evil", b"application/json"),
+            },
+        },
+        Frame {
+            caller: Owner::Host,
+            command: Command::Cancel { invocation: 0 },
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant: grant0,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // Exact bound header name + value must Dispatch.
+        Frame {
+            caller: adapter1,
+            command: Command::Issue {
+                handle: 2,
+                invocation: 1,
+                declared_slot: ag0.declared_slot,
+                approved_slot: ag0.approved_slot,
+                request: make_req_with_header(b"content-type", b"application/json"),
+            },
+        },
+    ];
+    let report = execute(
+        &bundle.broker_policy,
+        &bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        100_000,
+    );
+    assert!(report.complete);
+    assert_eq!(
+        report.observations[2],
+        Observation::Denied,
+        "spoofed header name must be rejected by broker"
+    );
+    assert!(matches!(
+        report.observations[5],
+        Observation::Dispatch { .. }
+    ));
+
+    // 3. Emitted dom-shell.mjs derives method strictly from numeric `METHOD_NAMES[...]`
+    //    (NEVER `capReq.method_name`), sets `redirect: 'error'` on EVERY fetch call,
+    //    and encodes two channel=2 fields per header.
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(
+        !shell_code.contains("method_name"),
+        "dom-shell.mjs must never read unchecked capReq.method_name"
+    );
+    assert!(
+        shell_code.contains("buildCanonicalCapRequest("),
+        "dom-shell.mjs must build one canonical request for WASM caps"
+    );
+    assert!(
+        shell_code.contains("buildCanonicalFetchRequest("),
+        "dom-shell.mjs must build one canonical request for JS/direct fetch"
+    );
+    assert!(
+        shell_code.matches("redirect: 'error'").count() >= 5,
+        "every fetch/fetcher path in dom-shell.mjs must specify redirect: 'error'"
+    );
+}
+
+#[test]
+fn finding_2_two_actor_grants_preserve_actor_identity_and_separate_declared_from_approved() {
+    let source = r#"
+app "Two Actor Policy Isolation" {
+  layout main;
+  record Key { id: text; }
+  record Doc { id: text; title: text; }
+  record SaveReq { id: text; title: text; }
+  record SaveOk { ok: bool; }
+
+  capability read_doc query(Key) -> Doc;
+  capability write_doc mutation(SaveReq) -> SaveOk;
+
+  actor reader {
+    uses read_doc;
+    resource doc: Doc = read_doc(Key { id: "d1" });
+    view {
+      <section><h1>{value_or(doc.data, Doc { id: "", title: "Loading" }).title}</h1></section>
+    }
+  }
+
+  actor editor {
+    uses read_doc, write_doc;
+    state title: text = "Updated";
+    action save() {
+      let _r = await write_doc(SaveReq { id: "d1", title: title });
+    }
+    view {
+      <section><button on:click={save()}>Save</button></section>
+    }
+  }
+}
+"#;
+    // Notice: operator policy ALSO approves `write_doc` on `reader` in one test case
+    // (extra unused approval) to prove `approved` is derived independently of `declared`!
+    let strict_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Key": { "id": "text" },
+    "Doc": { "id": "text", "title": "text" },
+    "SaveReq": { "id": "text", "title": "text" },
+    "SaveOk": { "ok": "bool" }
+  },
+  "providers": {
+    "docs_read": { "transport": "json", "path": "/api/docs/read" },
+    "docs_write": { "transport": "json", "path": "/api/docs/write" }
+  },
+  "operations": {
+    "read_doc": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "docs_read" },
+    "write_doc": { "kind": "mutation", "input": { "record": "SaveReq" }, "output": { "record": "SaveOk" }, "binding": "docs_write" }
+  },
+  "actors": {
+    "reader": { "reads": [], "uses": ["read_doc"] },
+    "editor": { "reads": [], "uses": ["read_doc", "write_doc"] }
+  }
+}"#,
+    )
+    .expect("parse strict two-actor policy");
+
+    let bundle = compile_wasm(
+        source,
+        &strict_policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile two-actor app");
+
+    assert_eq!(bundle.manifest.actor_count, 2);
+    // reader is actor 1 (`actor_idx=0 + 1`), editor is actor 2 (`actor_idx=1 + 1`).
+    let reader_grants: Vec<_> = bundle
+        .manifest
+        .actor_grants
+        .iter()
+        .filter(|g| g.actor_name == "reader")
+        .collect();
+    let editor_grants: Vec<_> = bundle
+        .manifest
+        .actor_grants
+        .iter()
+        .filter(|g| g.actor_name == "editor")
+        .collect();
+    assert_eq!(reader_grants.len(), 1);
+    assert_eq!(reader_grants[0].actor, 1);
+    assert_eq!(reader_grants[0].operation, "read_doc");
+    assert_eq!(editor_grants.len(), 2);
+    assert!(editor_grants.iter().all(|g| g.actor == 2));
+    assert!(editor_grants.iter().any(|g| g.operation == "read_doc"));
+    assert!(editor_grants.iter().any(|g| g.operation == "write_doc"));
+
+    let editor_write = editor_grants
+        .iter()
+        .find(|g| g.operation == "write_doc")
+        .unwrap();
+    let editor_write_grant = bundle.broker_policy.declared[editor_write.declared_slot];
+    let reader_read_grant = bundle.broker_policy.declared[reader_grants[0].declared_slot];
+
+    // Verify broker rejects cross-actor calls: actor 1 (reader) CANNOT invoke editor's write_doc!
+    let reader_owner = Owner::Actor {
+        actor: 1,
+        instance: 1,
+        generation: 0,
+    };
+    let editor_owner = Owner::Actor {
+        actor: 2,
+        instance: 1,
+        generation: 0,
+    };
+    let forged_reader_write = fetch_boundary_checked::effect_plan::Grant {
+        actor: 1,
+        ..editor_write_grant
+    };
+    let frames = vec![
+        Frame {
+            caller: reader_owner,
+            command: Command::Enter,
+        },
+        Frame {
+            caller: editor_owner,
+            command: Command::Enter,
+        },
+        // 2: reader calling its own read_doc -> Opened!
+        Frame {
+            caller: reader_owner,
+            command: Command::Call {
+                api: 0,
+                grant: reader_read_grant,
+                declared_slot: reader_grants[0].declared_slot,
+                approved_slot: reader_grants[0].approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // 3: reader attempting to use editor's write_doc grant -> Denied!
+        Frame {
+            caller: reader_owner,
+            command: Command::Call {
+                api: 0,
+                grant: editor_write_grant,
+                declared_slot: editor_write.declared_slot,
+                approved_slot: editor_write.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // 4: reader attempting a forged write_doc grant with actor=1 -> Denied!
+        Frame {
+            caller: reader_owner,
+            command: Command::Call {
+                api: 0,
+                grant: forged_reader_write,
+                declared_slot: editor_write.declared_slot,
+                approved_slot: editor_write.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // 5: editor calling write_doc with its own api slot -> Opened!
+        Frame {
+            caller: editor_owner,
+            command: Command::Call {
+                api: 1,
+                grant: editor_write_grant,
+                declared_slot: editor_write.declared_slot,
+                approved_slot: editor_write.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+    ];
+    let report = execute(
+        &bundle.broker_policy,
+        &bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        100_000,
+    );
+    assert!(report.complete);
+    assert!(matches!(report.observations[2], Observation::Opened { .. }));
+    assert_eq!(
+        report.observations[3],
+        Observation::Denied,
+        "reader actor must be denied editor's grant"
+    );
+    assert_eq!(
+        report.observations[4],
+        Observation::Denied,
+        "reader actor must be denied forged actor=1 write grant"
+    );
+    assert!(matches!(report.observations[5], Observation::Opened { .. }));
+
+    // Now test that `approved` is derived independently from operator policy (not copied from `declared`):
+    let wider_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Key": { "id": "text" },
+    "Doc": { "id": "text", "title": "text" },
+    "SaveReq": { "id": "text", "title": "text" },
+    "SaveOk": { "ok": "bool" }
+  },
+  "providers": {
+    "docs_read": { "transport": "json", "path": "/api/docs/read" },
+    "docs_write": { "transport": "json", "path": "/api/docs/write" }
+  },
+  "operations": {
+    "read_doc": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "docs_read" },
+    "write_doc": { "kind": "mutation", "input": { "record": "SaveReq" }, "output": { "record": "SaveOk" }, "binding": "docs_write" }
+  },
+  "actors": {
+    "reader": { "reads": [], "uses": ["read_doc", "write_doc"] },
+    "editor": { "reads": [], "uses": ["read_doc", "write_doc"] }
+  }
+}"#,
+    )
+    .expect("parse wider policy");
+    let wider_bundle = compile_wasm(
+        source,
+        &wider_policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile with wider operator policy");
+    assert_eq!(wider_bundle.broker_policy.declared.len(), 3);
+    assert_eq!(
+        wider_bundle.broker_policy.approved.len(),
+        4,
+        "approved must be derived independently from operator Policy, not blindly copied from declared"
+    );
+    assert_eq!(wider_bundle.manifest.broker_declared.len(), 3);
+    assert_eq!(wider_bundle.manifest.broker_approved.len(), 4);
+
+    // Verify dom-shell.mjs passes actual `(ef.actor ?? 0) + 1` to brokerOpenCall.
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(shell_code.contains("const actorId = (ef.actor ?? 0) + 1;"));
+    assert!(shell_code.contains("brokerOpenCall(actorId,"));
+}
+
+#[test]
+fn finding_3_wire_get_empty_body_and_full_wire_plan_lowering() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let p4_source = fs::read_to_string(repo_root.join("examples/p4-company.wodget")).unwrap();
+    let p4_policy = WodgetPolicy::from_json(
+        &fs::read_to_string(repo_root.join("examples/p4-company-policy.json")).unwrap(),
+    )
+    .unwrap();
+    let bundle = compile_wasm(
+        &p4_source,
+        &p4_policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile p4-company with Wire GET + Wire PATCH");
+
+    // 1. Inspect lowered Wire GET (`read_company`: GET /api/companies/{id})
+    let read_slot = bundle.manifest.op_to_slot["read_company"];
+    let read_route = &bundle.manifest.routes[read_slot];
+    assert_eq!(read_route.method, "GET");
+    assert_eq!(read_route.method_code, 0);
+    assert_eq!(read_route.path, "/api/companies/{id}");
+    assert!(
+        !read_route.plan.fields.iter().any(|f| f.channel == 2),
+        "Wire GET must NOT require content-type header rule"
+    );
+    assert_eq!(read_route.plan.fields.len(), 3);
+    assert_eq!(read_route.plan.fields[0].fixed.as_deref(), Some("api"));
+    assert_eq!(
+        read_route.plan.fields[1].fixed.as_deref(),
+        Some("companies")
+    );
+    assert_eq!(read_route.plan.fields[2].fixed, None);
+    let read_wire = read_route
+        .wire_plan
+        .as_ref()
+        .expect("lowered Wire GET plan");
+    assert_eq!(read_wire.schema_version, 1);
+    assert_eq!(read_wire.path_template, "/api/companies/{id}");
+    assert_eq!(read_wire.parameters.len(), 1);
+    assert_eq!(read_wire.parameters[0].location, "path");
+    assert_eq!(read_wire.parameters[0].field, "id");
+    assert_eq!(read_wire.parameters[0].name, "id");
+    assert!(read_wire.body.is_none());
+
+    // Broker must REJECT a GET with `has_body: true` (the old `enc.encode('{}')` bug)
+    // and REJECT path traversal `..`, while ACCEPTING empty-body GET with valid UUID!
+    let read_ag = bundle
+        .manifest
+        .actor_grants
+        .iter()
+        .find(|g| g.operation == "read_company")
+        .unwrap();
+    let read_grant = bundle.broker_policy.declared[read_ag.declared_slot];
+    let actor = Owner::Actor {
+        actor: read_grant.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let make_get_req = |id_seg: &[u8], has_body: bool, body: Vec<u8>| Request {
+        origin: 1,
+        method: 0,
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 0,
+                channel: 0,
+                value: b"api".to_vec(),
+            },
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"companies".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 0,
+                value: id_seg.to_vec(),
+            },
+        ],
+        has_body,
+        body,
+    };
+    let frames = vec![
+        Frame {
+            caller: actor,
+            command: Command::Enter,
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant: read_grant,
+                declared_slot: read_ag.declared_slot,
+                approved_slot: read_ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // 2: GET with body `{}` must be Denied!
+        Frame {
+            caller: Owner::Adapter {
+                grant: read_grant,
+                instance: 1,
+                generation: 0,
+                invocation: 0,
+            },
+            command: Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: read_ag.declared_slot,
+                approved_slot: read_ag.approved_slot,
+                request: make_get_req(
+                    b"00000000-0000-4000-8000-000000000001",
+                    true,
+                    b"{}".to_vec(),
+                ),
+            },
+        },
+        Frame {
+            caller: Owner::Host,
+            command: Command::Cancel { invocation: 0 },
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant: read_grant,
+                declared_slot: read_ag.declared_slot,
+                approved_slot: read_ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // 5: GET with path traversal `..` must be Denied!
+        Frame {
+            caller: Owner::Adapter {
+                grant: read_grant,
+                instance: 1,
+                generation: 0,
+                invocation: 1,
+            },
+            command: Command::Issue {
+                handle: 2,
+                invocation: 1,
+                declared_slot: read_ag.declared_slot,
+                approved_slot: read_ag.approved_slot,
+                request: make_get_req(b"..", false, vec![]),
+            },
+        },
+        Frame {
+            caller: Owner::Host,
+            command: Command::Cancel { invocation: 1 },
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant: read_grant,
+                declared_slot: read_ag.declared_slot,
+                approved_slot: read_ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // 8: GET with empty body and valid UUID segment must Dispatch!
+        Frame {
+            caller: Owner::Adapter {
+                grant: read_grant,
+                instance: 1,
+                generation: 0,
+                invocation: 2,
+            },
+            command: Command::Issue {
+                handle: 3,
+                invocation: 2,
+                declared_slot: read_ag.declared_slot,
+                approved_slot: read_ag.approved_slot,
+                request: make_get_req(b"00000000-0000-4000-8000-000000000001", false, vec![]),
+            },
+        },
+    ];
+    let report = execute(
+        &bundle.broker_policy,
+        &bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        100_000,
+    );
+    assert!(report.complete);
+    assert_eq!(report.observations[2], Observation::Denied);
+    assert_eq!(report.observations[5], Observation::Denied);
+    assert!(matches!(
+        report.observations[8],
+        Observation::Dispatch { .. }
+    ));
+
+    // 2. Inspect lowered Wire PATCH (`update_company`: PATCH /api/companies/{id} with body: "changes")
+    let patch_slot = bundle.manifest.op_to_slot["update_company"];
+    let patch_route = &bundle.manifest.routes[patch_slot];
+    assert_eq!(patch_route.method, "PATCH");
+    assert_eq!(patch_route.method_code, 3);
+    let patch_wire = patch_route
+        .wire_plan
+        .as_ref()
+        .expect("lowered Wire PATCH plan");
+    assert_eq!(patch_wire.schema_version, 2);
+    let body_plan = patch_wire.body.as_ref().expect("PATCH body plan");
+    assert_eq!(body_plan.field.as_deref(), Some("changes"));
+    assert!(body_plan.nonempty);
+    assert_eq!(patch_wire.responses.len(), 4);
+    assert!(
+        patch_wire
+            .responses
+            .iter()
+            .any(|r| r.status == 200 && r.variant == "Saved" && r.effect == "applied")
+    );
+    assert!(
+        patch_wire
+            .responses
+            .iter()
+            .any(|r| r.status == 404 && r.variant == "Missing" && r.effect == "not_applied")
+    );
+
+    // 3. Also test Wire GET with query parameter lowering.
+    let wire_query_src = r#"
+app "Wire Query Param" {
+  layout main;
+  record SearchReq { id: text; filter: option<text>; }
+  record SearchResp { name: text; }
+  capability search query(SearchReq) -> SearchResp;
+  actor main {
+    uses search;
+    resource res: SearchResp = search(SearchReq { id: "a1", filter: "ok" });
+    view { <p>{value_or(res.data, SearchResp { name: "" }).name}</p> }
+  }
+}
+"#;
+    let wire_query_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "SearchReq": { "id": "text", "filter": { "option": "text" } },
+    "SearchResp": { "name": "text" }
+  },
+  "providers": {
+    "search": {
+      "transport": "wire",
+      "path": "/api/items/{id}",
+      "configuration": {
+        "schema_version": 1,
+        "operation_id": "items.search",
+        "method": "GET",
+        "parameters": [
+          { "field": "id", "location": "path", "name": "id" },
+          { "field": "filter", "location": "query", "name": "q" }
+        ],
+        "request_bytes": 4096,
+        "response_bytes": 4096
+      }
+    }
+  },
+  "operations": {
+    "search": { "kind": "query", "input": { "record": "SearchReq" }, "output": { "record": "SearchResp" }, "binding": "search" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["search"] } }
+}"#,
+    )
+    .unwrap();
+    let q_bundle = compile_wasm(
+        wire_query_src,
+        &wire_query_pol,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile wire query param");
+    let q_route = &q_bundle.manifest.routes[0];
+    assert_eq!(
+        q_route
+            .plan
+            .fields
+            .iter()
+            .filter(|f| f.channel == 1)
+            .count(),
+        1
+    );
+    let q_wire = q_route.wire_plan.as_ref().unwrap();
+    assert!(
+        q_wire
+            .parameters
+            .iter()
+            .any(|p| p.location == "query" && p.field == "filter" && p.name == "q")
+    );
+
+    // 4. Verify dom-shell.mjs handles Wire lowering without sending `{}` on GET.
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(shell_code.contains("buildDirectCanonicalRequest("));
+    assert!(shell_code.contains("isSafeWirePathSegment("));
+    assert!(shell_code.contains("wirePlan.body.field"));
+    assert!(shell_code.contains("new Uint8Array(0)"));
+}
+
+#[test]
+fn finding_4_and_8_dispatched_mutation_unknown_outcome_and_unhandled_rejection_guards() {
+    let policy = WodgetPolicy::from_json(DUAL_CAP_POLICY).expect("parse policy");
+    let bundle = compile_wasm(
+        DUAL_CAP_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile wasm");
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+
+    // Finding #4: dispatched mutation failures without refusal evidence deliver `unknown_completion`.
+    assert!(
+        shell_code.contains("'unknown_completion'"),
+        "dom-shell.mjs must deliver 'unknown_completion' for dispatched mutations without refusal evidence"
+    );
+    assert!(
+        shell_code.contains("let dispatched = false;"),
+        "dom-shell.mjs must track dispatched evidence before baseFetch"
+    );
+    assert!(
+        shell_code.contains("dispatched = true;"),
+        "dom-shell.mjs must mark dispatched right before baseFetch"
+    );
+    assert!(
+        shell_code.contains("httpRefusalCode("),
+        "dom-shell.mjs must distinguish HTTP refusal statuses from unknown completion"
+    );
+
+    // Finding #8: applyFrame attaches .catch(...) to every async effect dispatch.
+    assert!(
+        shell_code.contains("Promise.resolve(runEffect(ef, triggerEvent)).catch("),
+        "applyFrame must attach .catch(...) to every async runEffect dispatch"
+    );
+}
+
+#[test]
+fn finding_5_provider_neutral_confined_wasm_end_to_end_and_authoritative_manifest_pins() {
+    let source = r#"
+app "Neutral Confined WASM" {
+  layout main;
+  record Note { id: text; body: text; }
+  record SaveInput { body: text; }
+  capability list_notes query(text) -> list<Note>;
+  capability save_note mutation(SaveInput) -> Note;
+  actor notes {
+    uses list_notes, save_note;
+    state draft: text = "";
+    resource all_notes: list<Note> = list_notes("");
+    action save() {
+      let _n = await save_note(SaveInput { body: draft });
+    }
+    view {
+      <section>
+        <input bind:value={draft}>
+        <button on:click={save()}>Save</button>
+      </section>
+    }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43210";
+    let invocation_plan = json!({"schema_version":1,"family":"invocation","audience":"current_invocation","destination":"host:invocation"});
+    let invocation_digest = sha256_hex(&serde_json::to_vec(&invocation_plan).unwrap());
+
+    let mut checked_plans = BTreeMap::new();
+    let mut operations = serde_json::Map::new();
+    let mut exports = serde_json::Map::new();
+    let mut operator_exports = serde_json::Map::new();
+    let mut policy_operations = serde_json::Map::new();
+    let mut policy_providers = serde_json::Map::new();
+    let mut uses = serde_json::Map::new();
+
+    for (name, kind, method, input, output, lang_in, lang_out, query_map, header_map) in [
+        (
+            "list_notes",
+            "query",
+            "GET",
+            json!({"kind":"text"}),
+            json!({"kind":"list","item":{"kind":"named","name":"Note"}}),
+            json!("text"),
+            json!({"list":{"record":"Note"}}),
+            json!({"prefix": 128}),
+            json!({}),
+        ),
+        (
+            "save_note",
+            "mutation",
+            "POST",
+            json!({"kind":"named","name":"SaveInput"}),
+            json!({"kind":"named","name":"Note"}),
+            json!({"record":"SaveInput"}),
+            json!({"record":"Note"}),
+            json!({}),
+            json!({"content-type": {"kind":"fixed","value":"application/json"}}),
+        ),
+    ] {
+        let transport_json = json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "notes-api",
+            "destination": origin,
+            "transport": {
+                "origin": origin,
+                "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"notes"}],
+                "query": query_map,
+                "method": method,
+                "headers": header_map,
+                "credential_headers": {},
+                "credentials": "omit",
+                "request_bytes": 65536,
+                "response_bytes": 65536,
+                "deadline_ms": 10000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": [
+                        {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                    ]
+                }
+            }
+        });
+        let checked_plan = neutral_plans::parse(&transport_json.to_string()).unwrap();
+        let plan_digest = checked_plan.digest().to_owned();
+        checked_plans.insert(plan_digest.clone(), checked_plan);
+
+        let ports = vec![
+            json!({"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}}),
+            json!({"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}}),
+            json!({"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}}),
+            json!({"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}),
+        ];
+        let grants = json!({
+            "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&invocation_digest},
+            "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&invocation_digest},
+            "request": {"direction":"egress","family":"transport","audience":"notes-api","destination":origin,"plan_digest":&plan_digest},
+            "response": {"direction":"ingress","family":"transport","audience":"notes-api","destination":origin,"plan_digest":&plan_digest}
+        });
+        operations.insert(
+            name.into(),
+            json!({"kind":kind,"input":input,"output":output,"ports":ports,"limits":NeutralLimits::default(),"errors":"host_failure1","retry":"no_automatic_retry"}),
+        );
+        exports.insert(
+            name.into(),
+            json!({"contract_digest":"","operation":name,"ports":grants}),
+        );
+        operator_exports.insert(
+            name.into(),
+            json!({"contract_digest":"","operation":name,"kind":kind,"limits":NeutralLimits::default(),"ports":grants}),
+        );
+        policy_operations.insert(
+            name.into(),
+            json!({"kind":kind,"input":lang_in,"output":lang_out,"binding":name}),
+        );
+        policy_providers.insert(
+            name.into(),
+            json!({"transport":"neutral","configuration":{"binding":"notes.wasm_cap","export":name}}),
+        );
+        uses.insert(
+            name.into(),
+            json!({"binding":"notes.wasm_cap","export":name}),
+        );
+    }
+
+    let raw_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {
+            "Note": {"kind":"record","fields":{"id":{"kind":"text"},"body":{"kind":"text"}}},
+            "SaveInput": {"kind":"record","fields":{"body":{"kind":"text"}}}
+        },
+        "operations": operations
+    }))
+    .unwrap();
+    let checked_contract = neutral_contract::validate(raw_contract.clone()).unwrap();
+    let contract_digest = checked_contract.digest();
+    for exp in exports.values_mut().chain(operator_exports.values_mut()) {
+        exp["contract_digest"] = contract_digest.clone().into();
+    }
+
+    let wasm_digest = sha256_hex(b"\0asm\x01\0\0\0synthetic-confined-wasm-cap");
+    let allowed_imports = vec![
+        "wasi_snapshot_preview1.fd_write".to_owned(),
+        "wasi_snapshot_preview1.proc_exit".to_owned(),
+    ];
+    let manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "notes.wasm_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &wasm_digest,
+        "source_digest": &wasm_digest,
+        "allowed_imports": &allowed_imports,
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": exports
+    }))
+    .unwrap();
+    let checked_binding = neutral_binding::validate(
+        manifest.clone(),
+        &BTreeMap::from([(contract_digest.clone(), checked_contract)]),
+    )
+    .unwrap();
+
+    let package = NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(contract_digest, raw_contract)]),
+        bindings: BTreeMap::from([("notes.wasm_cap".into(), manifest)]),
+    };
+    let inputs = NeutralInputs::validate(package).expect("validate neutral package");
+    let approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "notes.wasm_cap": {
+                "digest": checked_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": operator_exports
+            }
+        },
+        "actors": { "notes": uses }
+    }))
+    .unwrap();
+    let policy = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Note": {"id":"text","body":"text"},
+            "SaveInput": {"body":"text"}
+        },
+        "actors": { "notes": { "reads": [], "uses": ["list_notes", "save_note"] } },
+        "operations": policy_operations,
+        "providers": policy_providers
+    }))
+    .unwrap();
+
+    let options = WasmEmitOptions {
+        neutral_plans: checked_plans,
+        ..WasmEmitOptions::default()
+    };
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &options,
+    )
+    .expect("compile admitted Transport::Neutral ConfinedWasm app");
+
+    // 1. Fetch profile must be ApplicableConditional (`pn3.embed.wasm.confined.v1`, zero SES).
+    assert_eq!(
+        bundle.manifest.fetch_profile.status,
+        FetchProfileStatus::ApplicableConditional
+    );
+    assert!(bundle.manifest.approval_digest.is_some());
+
+    // 2. Transport::Neutral routes MUST exist in broker manifest (never "no broker route").
+    assert_eq!(bundle.manifest.routes.len(), 2);
+    assert_eq!(bundle.broker_plans.len(), 2);
+    assert_eq!(bundle.manifest.actor_grants.len(), 2);
+    let list_slot = bundle.manifest.op_to_slot["list_notes"];
+    let save_slot = bundle.manifest.op_to_slot["save_note"];
+    assert_eq!(bundle.manifest.routes[list_slot].method, "GET");
+    assert_eq!(bundle.manifest.routes[list_slot].path, "/api/notes");
+    assert_eq!(
+        bundle.manifest.routes[list_slot].transport.as_deref(),
+        Some("neutral")
+    );
+    assert_eq!(
+        bundle.manifest.routes[list_slot].destination.as_deref(),
+        Some(origin)
+    );
+    assert!(bundle.manifest.routes[list_slot].plan_digest.is_some());
+    assert_eq!(
+        bundle.manifest.routes[list_slot]
+            .plan
+            .fields
+            .iter()
+            .filter(|f| f.channel == 1)
+            .count(),
+        1,
+        "lowered neutral plan must include query field rule for prefix"
+    );
+    assert_eq!(bundle.manifest.routes[save_slot].method, "POST");
+    assert_eq!(
+        bundle.manifest.routes[save_slot]
+            .plan
+            .fields
+            .iter()
+            .filter(|f| f.channel == 2)
+            .count(),
+        2,
+        "lowered neutral POST plan must include 2 header fields (name + value)"
+    );
+
+    // 3. Manifest capability pins (`source_digest` + `allowed_imports`) are recorded on approved entry.
+    let approved_cap = bundle
+        .manifest
+        .capabilities
+        .approved
+        .iter()
+        .find(|c| c.binding == "notes.wasm_cap")
+        .expect("approved notes.wasm_cap capability");
+    assert_eq!(approved_cap.trust, "confined_wasm");
+    assert_eq!(
+        approved_cap.source_digest.as_deref(),
+        Some(wasm_digest.as_str())
+    );
+    assert_eq!(approved_cap.allowed_imports, allowed_imports);
+
+    // 4. Unapproved operator approval MUST fail closed during compile_wasm_neutral!
+    let mut bad_approval = approval.clone();
+    bad_approval
+        .bindings
+        .get_mut("notes.wasm_cap")
+        .unwrap()
+        .trust = Trust::TrustedHost;
+    assert!(
+        compile_wasm_neutral(
+            source,
+            &policy,
+            Profile::Legacy,
+            &inputs,
+            &bad_approval,
+            &options
+        )
+        .is_err(),
+        "mismatched neutral trust approval must be rejected"
+    );
+
+    // 5. CLI `--target=wasm providers-compile` compiles the same neutral app cleanly!
+    let temp = unique_temp_dir("neutral-cli");
+    let src_path = temp.join("app.wodget");
+    let pol_path = temp.join("policy.json");
+    let pkg_path = temp.join("package.json");
+    let app_path = temp.join("approval.json");
+    let out_dir = temp.join("out");
+    fs::write(&src_path, source).unwrap();
+    fs::write(&pol_path, serde_json::to_string_pretty(&policy).unwrap()).unwrap();
+    let pkg_json = serde_json::json!({
+        "schema_version": 1,
+        "contracts": {
+            checked_binding.manifest().configuration.contract_digest.clone():
+                serde_json::to_value(neutral_contract::validate(serde_json::from_value(json!({
+                    "schema_version": 1,
+                    "abi": "pn2",
+                    "codec": "pn_value1",
+                    "schemas": {
+                        "Note": {"kind":"record","fields":{"id":{"kind":"text"},"body":{"kind":"text"}}},
+                        "SaveInput": {"kind":"record","fields":{"body":{"kind":"text"}}}
+                    },
+                    "operations": operations
+                })).unwrap()).unwrap().contract()).unwrap()
+        },
+        "bindings": { "notes.wasm_cap": checked_binding.manifest() }
+    });
+    fs::write(&pkg_path, serde_json::to_string_pretty(&pkg_json).unwrap()).unwrap();
+    fs::write(&app_path, serde_json::to_string_pretty(&approval).unwrap()).unwrap();
+
+    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
+    let cli_out = ProcessCommand::new(&wodget_bin)
+        .arg("--target=wasm")
+        .arg("providers-compile")
+        .arg(&src_path)
+        .arg(&pol_path)
+        .arg(&pkg_path)
+        .arg(&app_path)
+        .arg(&out_dir)
+        .output()
+        .expect("run wodget --target=wasm providers-compile");
+    assert!(
+        cli_out.status.success(),
+        "providers-compile --target=wasm failed:\n{}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_manifest: WasmManifest =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(cli_manifest.routes.len(), 2);
+    assert_eq!(
+        cli_manifest.fetch_profile.status,
+        FetchProfileStatus::ApplicableConditional
+    );
+    assert!(!out_dir.join("app.js").exists());
+    assert!(!out_dir.join("ses.js").exists());
+
+    // 6. Emitted dom-shell.mjs enforces authoritative manifest pins over injection spec.
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(shell_code.contains("resolveAuthoritativeWasmSpec("));
+    assert!(shell_code.contains("conflicts with manifest pin"));
+    assert!(shell_code.contains("widens manifest pin"));
+    assert!(shell_code.contains("missing required manifest source_digest pin"));
+
+    let _ = fs::remove_dir_all(&temp);
+}
+
+#[test]
+fn finding_6_and_10_wir_v5_typespec_encoding_deliver_rc_and_asset_base_resolution() {
+    let source = r#"
+app "WIR v5 TypeSpec & AssetBase" {
+  layout main;
+  type Money = decimal { precision: 18; scale: 2; };
+  record QueryIn { q: text; }
+  record Item { id: text; price: option<Money>; active: bool; count: number; }
+  union SaveOutcome { Saved(Item); Missing; }
+  record StreamItem { seq: number; msg: text; }
+
+  capability fetch_items query(QueryIn) -> list<Item>;
+  capability save_item mutation(Item) -> SaveOutcome;
+  capability live_feed stream(QueryIn) -> StreamItem;
+
+  actor main {
+    uses fetch_items, save_item, live_feed;
+    resource items: list<Item> = fetch_items(QueryIn { q: "" });
+    resource feed: StreamItem = live_feed(QueryIn { q: "live" });
+    action save() {
+      let _r = await save_item(Item { id: "1", price: null, active: true, count: 1 });
+    }
+    view { <button on:click={save()}>Save</button> }
+  }
+}
+"#;
+    let policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "scalars": { "Money": { "kind": "decimal", "precision": 18, "scale": 2 } },
+  "unions": { "SaveOutcome": { "Saved": { "record": "Item" }, "Missing": null } },
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "QueryIn": { "q": "text" },
+    "Item": { "id": "text", "price": { "option": { "record": "Money" } }, "active": "bool", "count": "number" },
+    "StreamItem": { "seq": "number", "msg": "text" }
+  },
+  "providers": {
+    "fetch_items": { "transport": "json", "path": "/api/items" },
+    "save_item": { "transport": "json", "path": "/api/save" },
+    "live_feed": { "transport": "ndjson", "path": "/api/feed" }
+  },
+  "operations": {
+    "fetch_items": { "kind": "query", "input": { "record": "QueryIn" }, "output": { "list": { "record": "Item" } }, "binding": "fetch_items" },
+    "save_item": { "kind": "mutation", "input": { "record": "Item" }, "output": { "record": "SaveOutcome" }, "binding": "save_item" },
+    "live_feed": { "kind": "stream", "input": { "record": "QueryIn" }, "output": { "record": "StreamItem" }, "binding": "live_feed" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["fetch_items", "save_item", "live_feed"] } }
+}"#,
+    )
+    .unwrap();
+    let bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile WIR v5 app");
+
+    // Parse WIR1 v5 header, StringTable, scalars, and operations section byte-for-byte!
+    let wir = &bundle.app_wir;
+    assert_eq!(&wir[..4], WIR_MAGIC);
+    assert_eq!(u32::from_le_bytes(wir[4..8].try_into().unwrap()), 5);
+
+    struct Reader<'a> {
+        b: &'a [u8],
+        p: usize,
+        strings: Vec<String>,
+    }
+    impl<'a> Reader<'a> {
+        fn u8(&mut self) -> u8 {
+            let v = self.b[self.p];
+            self.p += 1;
+            v
+        }
+        fn u16(&mut self) -> u16 {
+            let v = u16::from_le_bytes(self.b[self.p..self.p + 2].try_into().unwrap());
+            self.p += 2;
+            v
+        }
+        fn u32(&mut self) -> u32 {
+            let v = u32::from_le_bytes(self.b[self.p..self.p + 4].try_into().unwrap());
+            self.p += 4;
+            v
+        }
+        fn raw_str(&mut self) -> String {
+            let len = self.u32() as usize;
+            let s = std::str::from_utf8(&self.b[self.p..self.p + len])
+                .unwrap()
+                .to_owned();
+            self.p += len;
+            s
+        }
+        fn str(&mut self) -> String {
+            let idx = self.u32() as usize;
+            self.strings[idx].clone()
+        }
+        fn skip_scalar(&mut self) {
+            match self.u8() {
+                0 | 4 | 5 | 6 => {}
+                1 => {
+                    let _ = self.u32();
+                    if self.u8() == 1 {
+                        let _ = self.u32();
+                    }
+                }
+                2 => {
+                    let _ = self.u8();
+                    let _ = self.u8();
+                }
+                3 => {
+                    let _ = self.u16();
+                    let _ = self.u16();
+                }
+                7 => {
+                    let n = self.u32();
+                    for _ in 0..n {
+                        let _ = self.str();
+                    }
+                }
+                t => panic!("unexpected scalar tag {t}"),
+            }
+        }
+        fn read_type_spec(&mut self) -> Value {
+            match self.u8() {
+                0 => json!({"tag":"Any"}),
+                1 => json!({"tag":"Null"}),
+                2 => json!({"tag":"Bool"}),
+                3 => json!({"tag":"Number"}),
+                4 => json!({"tag":"Int"}),
+                5 => json!({"tag":"Text"}),
+                6 => json!({"tag":"Scalar","name":self.str()}),
+                7 => json!({"tag":"List","elem":self.read_type_spec()}),
+                8 => json!({"tag":"Option","inner":self.read_type_spec()}),
+                9 => {
+                    let n = self.u32();
+                    let mut fields = serde_json::Map::new();
+                    for _ in 0..n {
+                        let k = self.str();
+                        let v = self.read_type_spec();
+                        fields.insert(k, v);
+                    }
+                    json!({"tag":"Record","fields":fields})
+                }
+                10 => {
+                    let n = self.u32();
+                    let mut fields = serde_json::Map::new();
+                    for _ in 0..n {
+                        let k = self.str();
+                        let v = self.read_type_spec();
+                        fields.insert(k, v);
+                    }
+                    json!({"tag":"Patch","fields":fields})
+                }
+                11 => {
+                    let n = self.u32();
+                    let mut variants = serde_json::Map::new();
+                    for _ in 0..n {
+                        let k = self.str();
+                        let v = self.read_type_spec();
+                        variants.insert(k, v);
+                    }
+                    json!({"tag":"Union","variants":variants})
+                }
+                12 => json!({"tag":"Document","doc_kind":self.u8()}),
+                13 => json!({"tag":"Never"}),
+                t => panic!("unexpected TypeSpec tag {t}"),
+            }
+        }
+    }
+
+    let mut r = Reader {
+        b: wir,
+        p: 8,
+        strings: Vec::new(),
+    };
+    let str_count = r.u32();
+    for _ in 0..str_count {
+        let s = r.raw_str();
+        r.strings.push(s);
+    }
+    // Section 1: scalars
+    let scalar_count = r.u32();
+    assert_eq!(scalar_count, 1);
+    for _ in 0..scalar_count {
+        let _name = r.str();
+        r.skip_scalar();
+    }
+    // Section 2: operations with v5 output_type & item_type
+    let op_count = r.u32();
+    assert_eq!(op_count, 3);
+    let mut decoded_ops = BTreeMap::new();
+    for _ in 0..op_count {
+        let name = r.str();
+        let kind = r.u8();
+        let inv_count = r.u32();
+        for _ in 0..inv_count {
+            let q_count = r.u32();
+            for _ in 0..q_count {
+                let _ = r.str();
+            }
+            if r.u8() == 1 {
+                let _ = r.str();
+            }
+        }
+        let out_ty = (r.u8() == 1).then(|| r.read_type_spec());
+        let item_ty = (r.u8() == 1).then(|| r.read_type_spec());
+        decoded_ops.insert(name, (kind, out_ty, item_ty));
+    }
+
+    // Verify fetch_items: List<Record(Item { id: Text, price: Option<Scalar(Money)>, active: Bool, count: Number })>, item_type = None
+    let (fk, fout, fitem) = &decoded_ops["fetch_items"];
+    assert_eq!(*fk, 0);
+    assert!(fitem.is_none());
+    let fout = fout.as_ref().unwrap();
+    assert_eq!(fout["tag"], "List");
+    assert_eq!(fout["elem"]["tag"], "Record");
+    assert_eq!(fout["elem"]["fields"]["id"]["tag"], "Text");
+    assert_eq!(fout["elem"]["fields"]["price"]["tag"], "Option");
+    assert_eq!(fout["elem"]["fields"]["price"]["inner"]["tag"], "Scalar");
+    assert_eq!(fout["elem"]["fields"]["price"]["inner"]["name"], "Money");
+    assert_eq!(fout["elem"]["fields"]["active"]["tag"], "Bool");
+    assert_eq!(fout["elem"]["fields"]["count"]["tag"], "Number");
+
+    // Verify save_item: Union { Saved: Record(Item), Missing: Null }, item_type = None
+    let (sk, sout, sitem) = &decoded_ops["save_item"];
+    assert_eq!(*sk, 1);
+    assert!(sitem.is_none());
+    let sout = sout.as_ref().unwrap();
+    assert_eq!(sout["tag"], "Union");
+    assert_eq!(sout["variants"]["Missing"]["tag"], "Null");
+    assert_eq!(sout["variants"]["Saved"]["tag"], "Record");
+
+    // Verify live_feed: OP_STREAM (2) has BOTH output_type and item_type == Record(StreamItem)
+    let (lk, lout, litem) = &decoded_ops["live_feed"];
+    assert_eq!(*lk, 2);
+    let litem = litem.as_ref().expect("OP_STREAM must encode item_type");
+    assert_eq!(litem["tag"], "Record");
+    assert_eq!(litem["fields"]["seq"]["tag"], "Number");
+    assert_eq!(litem["fields"]["msg"]["tag"], "Text");
+    assert_eq!(lout.as_ref(), Some(litem));
+
+    // Verify Finding #6 (deliverJson / deliverError check non-zero rc) & Finding #10 (assetBase URL resolution).
+    let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(shell_code.contains("recordError('actor_deliver_response'"));
+    assert!(shell_code.contains("recordError('actor_deliver_error'"));
+    assert!(
+        shell_code.contains(
+            "resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase)"
+        )
+    );
+    assert!(shell_code.contains("resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase)"));
+    assert!(shell_code.contains("resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase)"));
+    assert!(shell_code.contains("resolveResourceUrl(capUrl, assetBase)"));
 }
 
 // ============================================================================

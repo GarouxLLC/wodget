@@ -10,11 +10,16 @@ use crate::{
         wasm::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
-            manifest::{ArtifactDigest, RuntimeRefs, WasmManifest, build_manifest, derive_broker},
+            manifest::{
+                ArtifactDigest, RuntimeRefs, WasmManifest, build_manifest,
+                derive_broker_with_neutral,
+            },
         },
         web::{ApplicationBase, html, styles::animations},
     },
+    boundary::admission as boundary,
     check::{Checked, Policy},
+    providers::neutral::plans::CheckedPlan,
 };
 use fetch_boundary_checked::{dispatch::Plan as BrokerPlan, effect_plan::Policy as BrokerPolicy};
 use std::{
@@ -38,6 +43,9 @@ pub struct WasmEmitOptions {
     pub actor_wasm_url: String,
     /// URL/path recorded in `manifest.json` for `fetch_broker_wasm.wasm`.
     pub broker_wasm_url: String,
+    /// Optional approved provider-neutral transport plans keyed by `plan_digest`
+    /// for lowering exact `Transport::Neutral` routes into `fetch-boundary-checked`.
+    pub neutral_plans: BTreeMap<String, CheckedPlan>,
 }
 
 impl Default for WasmEmitOptions {
@@ -48,6 +56,7 @@ impl Default for WasmEmitOptions {
             runtime_dir: None,
             actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            neutral_plans: BTreeMap::new(),
         }
     }
 }
@@ -288,20 +297,32 @@ pub fn emit_bundle(
     policy: Option<&Policy>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
+    emit_bundle_with_approval(checked, policy, None, options)
+}
+
+/// Emits a complete deterministic [`WasmBundle`] from a checker-issued [`Checked`]
+/// program and optional independent provider-neutral operator [`boundary::Policy`].
+pub fn emit_bundle_with_approval(
+    checked: &Checked<'_>,
+    policy: Option<&Policy>,
+    approval: Option<&boundary::Policy>,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, Diagnostic> {
     checked
         .limits
-        .run(|| emit_bundle_scoped(checked, policy, options))
+        .run(|| emit_bundle_scoped(checked, policy, approval, options))
 }
 
 fn emit_bundle_scoped(
     checked: &Checked<'_>,
     policy: Option<&Policy>,
+    approval: Option<&boundary::Policy>,
     options: &WasmEmitOptions,
 ) -> Result<WasmBundle, Diagnostic> {
     if options.embed {
         crate::backends::web::embed::admit_shared_document(checked)?;
     }
-    let derived = derive_broker(checked, policy)?;
+    let derived = derive_broker_with_neutral(checked, policy, approval, &options.neutral_plans)?;
     let dom_shell_features = DomShellFeatures::from_checked(checked, &derived);
     let app_wir = ir_encode::encode_checked(checked)?;
     let app_css = emit_css(checked);

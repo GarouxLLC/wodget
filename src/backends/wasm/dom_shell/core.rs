@@ -14,6 +14,7 @@ const ORIGIN_SAME = 1;
 const ORIGIN_OTHER = 2;
 const ACTOR_ID = 1;
 const WORK_LIMIT = 500_000;
+const METHOD_NAMES = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const METHODS = Object.freeze({ GET: 0, POST: 1, PUT: 2, PATCH: 3, DELETE: 4 });
 const BOOL_PROPS = Object.freeze(['', 'checked', 'disabled', 'hidden', 'inert', 'readOnly', 'required', 'open']);
 
@@ -189,11 +190,16 @@ function nativeDateValid(kind, s) {
   return false;
 }
 
+function resolveResourceUrl(src, base) {
+  if (typeof src !== 'string') return src;
+  return new URL(src, base).href;
+}
+
 async function loadBinaryResource(src, fetcher) {
   if (src instanceof Uint8Array) return src;
   if (src instanceof ArrayBuffer) return new Uint8Array(src);
   if (typeof src === 'string') {
-    const resp = await fetcher(src, { cache: 'no-store' });
+    const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
     if (!resp.ok) throw new Error(`failed to fetch ${src}: HTTP ${resp.status}`);
     return new Uint8Array(await resp.arrayBuffer());
   }
@@ -210,7 +216,7 @@ async function loadWasmModule(src, fetcher) {
 async function loadConfig(src, fetcher) {
   if (src && typeof src === 'object') return src;
   if (typeof src === 'string') {
-    const resp = await fetcher(src, { cache: 'no-store' });
+    const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
     if (!resp.ok) throw new Error(`failed to fetch config ${src}: HTTP ${resp.status}`);
     return resp.json();
   }
@@ -230,16 +236,22 @@ export async function mount(rootEl, hostEnv = {}) {
     ? hostEnv.transport.fetch.bind(hostEnv.transport)
     : snapshottedFetch;
 
-  const config = await loadConfig(hostEnv.config || hostEnv.manifest, baseFetch);
-  const assetBase = hostEnv.assetBase
+  const rawConfigSrc = hostEnv.config || hostEnv.manifest;
+  const initialAssetBase = hostEnv.assetBase
     ? new URL(hostEnv.assetBase, location.href)
-    : (typeof (hostEnv.config || hostEnv.manifest) === 'string'
-      ? new URL('.', new URL(hostEnv.config || hostEnv.manifest, location.href))
+    : null;
+  const configSrc = (typeof rawConfigSrc === 'string' && initialAssetBase)
+    ? resolveResourceUrl(rawConfigSrc, initialAssetBase)
+    : rawConfigSrc;
+  const config = await loadConfig(configSrc, baseFetch);
+  const assetBase = initialAssetBase
+    || (typeof rawConfigSrc === 'string'
+      ? new URL('.', new URL(rawConfigSrc, location.href))
       : new URL('.', import.meta.url));
   const runtimeRefs = config.runtime || {};
-  const wirSrc = hostEnv.wir || runtimeRefs.wir || './app.wir';
-  const actorSrc = hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
-  const brokerSrc = hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm';
+  const wirSrc = resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase);
+  const actorSrc = resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase);
+  const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase);
 
   const [wirBytes, actorLoaded, brokerLoaded] = await Promise.all([
     loadBinaryResource(wirSrc, baseFetch),
@@ -292,7 +304,7 @@ export async function mount(rootEl, hostEnv = {}) {
     lastErrors: [],
   };
 
-  let apiSlot = 0;
+  const actorApiSlots = new Map();
   let lastDisp = null;
   let activeNativeEvent = null;
 
@@ -314,21 +326,40 @@ export async function mount(rootEl, hostEnv = {}) {
     return { obs: new BR(r.out).obs(), us: r.us };
   }
 
-  function brokerOpenCall(route) {
+  function ensureActorEntered(actorId) {
+    if (actorApiSlots.has(actorId)) return actorApiSlots.get(actorId);
+    const ew = new BW(32);
+    ew.owner({ k: 1, actor: actorId, inst: 1, gen: 0 });
+    ew.u8(0);
+    const enter = brokerStep(ew);
+    if (enter.obs.t !== 2) throw new Error(`broker Enter failed for actor ${actorId}`);
+    actorApiSlots.set(actorId, enter.obs.slot);
+    return enter.obs.slot;
+  }
+
+  function brokerOpenCall(actorId, routeOrEntry) {
+    const resolvedActorId = Number(actorId) || ACTOR_ID;
+    const isGrantEntry = routeOrEntry && typeof routeOrEntry.declared_slot === 'number';
+    const grant = routeOrEntry ? routeOrEntry.grant : null;
+    if (!grant) return { ok: false, obs: { t: 0 }, us: 0 };
+    const declaredSlot = isGrantEntry ? routeOrEntry.declared_slot : routeOrEntry.slot;
+    const approvedSlot = isGrantEntry ? routeOrEntry.approved_slot : routeOrEntry.slot;
+    const routeSlot = isGrantEntry ? routeOrEntry.route_slot : routeOrEntry.slot;
+    const apiSlot = ensureActorEntered(resolvedActorId);
     const cw = new BW(64);
-    cw.owner({ k: 1, actor: ACTOR_ID, inst: 1, gen: 0 });
+    cw.owner({ k: 1, actor: resolvedActorId, inst: 1, gen: 0 });
     cw.u8(1);
     cw.u32(apiSlot);
-    cw.grant(route.grant);
-    cw.u32(route.slot);
-    cw.u32(route.slot);
+    cw.grant(grant);
+    cw.u32(declaredSlot);
+    cw.u32(approvedSlot);
     cw.atoms([{ tag: 0 }]);
     const opened = brokerStep(cw);
     if (opened.obs.t !== 3) return { ok: false, obs: opened.obs, us: opened.us };
     const call = opened.obs.call;
     const handle = opened.obs.slot;
     const adapter = { k: 2, grant: call.grant, inst: call.inst, gen: call.gen, inv: call.inv };
-    return { ok: true, call, handle, adapter, slot: route.slot, us: opened.us };
+    return { ok: true, call, handle, adapter, slot: routeSlot, declaredSlot, approvedSlot, us: opened.us };
   }
 
   function brokerIssue(opened, wireReq) {
@@ -337,8 +368,8 @@ export async function mount(rootEl, hostEnv = {}) {
     iw.u8(2);
     iw.u32(opened.handle);
     iw.u32(opened.call.inv);
-    iw.u32(opened.slot);
-    iw.u32(opened.slot);
+    iw.u32(opened.declaredSlot);
+    iw.u32(opened.approvedSlot);
     iw.req(wireReq);
     const issued = brokerStep(iw);
     if (issued.obs.t !== 4) {
@@ -373,17 +404,43 @@ export async function mount(rootEl, hostEnv = {}) {
     return brokerStep(kw);
   }
 
-  // Initialize Verus-verified O(1) fetch_broker_wasm.wasm.
+  // Initialize Verus-verified O(1) fetch_broker_wasm.wasm with independent
+  // declared & approved grant tables keyed by actual actor_id = actor_idx + 1.
   const routes = Array.isArray(config.routes) ? config.routes : [];
+  const actorGrantsList = Array.isArray(config.actor_grants) ? config.actor_grants : [];
+  const actorGrantMap = new Map();
+  for (const ag of actorGrantsList) {
+    actorGrantMap.set(`${ag.actor}:${ag.operation}`, ag);
+  }
+  function findActorGrant(actorId, opName, routeFallback) {
+    if (actorGrantsList.length > 0) {
+      return actorGrantMap.get(`${actorId}:${opName}`) || null;
+    }
+    if (!routeFallback) return null;
+    return {
+      actor: routeFallback.grant.actor,
+      operation: opName,
+      route_slot: routeFallback.slot,
+      declared_slot: routeFallback.slot,
+      approved_slot: routeFallback.slot,
+      grant: routeFallback.grant,
+    };
+  }
   {
+    const declaredGrants = Array.isArray(config.broker_declared) && (config.broker_declared.length > 0 || actorGrantsList.length > 0)
+      ? config.broker_declared
+      : routes.map((r) => r.grant);
+    const approvedGrants = Array.isArray(config.broker_approved) && (config.broker_approved.length > 0 || actorGrantsList.length > 0)
+      ? config.broker_approved
+      : routes.map((r) => r.grant);
     const iw = new BW(1024);
     iw.u32(1);
     iw.u32(0);
     iw.u32(WORK_LIMIT);
-    for (let k = 0; k < 2; k++) {
-      iw.u32(routes.length);
-      for (const r of routes) iw.grant(r.grant);
-    }
+    iw.u32(declaredGrants.length);
+    for (const g of declaredGrants) iw.grant(g);
+    iw.u32(approvedGrants.length);
+    for (const g of approvedGrants) iw.grant(g);
     iw.u32(routes.length);
     for (const r of routes) {
       iw.u32(r.plan.origin);
@@ -402,45 +459,61 @@ export async function mount(rootEl, hostEnv = {}) {
     if (callWasm(brokerEx, 'broker', 'broker_init', iw.out()).rc !== 0) {
       throw new Error('broker_init failed');
     }
+    const planEffects = actorGrantsList.length > 0
+      ? actorGrantsList.map((ag) => ({ grant: ag.grant, d: ag.declared_slot, a: ag.approved_slot }))
+      : routes.map((r) => ({ grant: r.grant, d: r.slot, a: r.slot }));
     const pw = new BW(256);
-    pw.u32(routes.length + 16);
-    pw.u32(routes.length);
-    for (const r of routes) {
+    pw.u32(planEffects.length + 16);
+    pw.u32(planEffects.length);
+    for (const pe of planEffects) {
       pw.u8(1);
-      pw.grant(r.grant);
-      pw.u32(r.slot);
-      pw.u32(r.slot);
+      pw.grant(pe.grant);
+      pw.u32(pe.d);
+      pw.u32(pe.a);
     }
     if (callWasm(brokerEx, 'broker', 'broker_check_plan', pw.out()).rc !== 0) {
       throw new Error('broker_check_plan rejected');
     }
-    const ew = new BW(32);
-    ew.owner({ k: 1, actor: ACTOR_ID, inst: 1, gen: 0 });
-    ew.u8(0);
-    const enter = brokerStep(ew);
-    if (enter.obs.t !== 2) throw new Error('broker Enter failed');
-    apiSlot = enter.obs.slot;
+    const actorCount = Math.max(1, Number(config.actor_count) || 1);
+    for (let aid = 1; aid <= actorCount; aid++) {
+      ensureActorEntered(aid);
+    }
   }
 
   function deliverJson(id, val) {
-    if (stats.disposed) return;
+    if (stats.disposed) return false;
     const text = typeof val === 'string' ? val : JSON.stringify(val);
     const dw = new BW(text.length + 16);
     dw.u32(id);
     dw.str(text);
     const res = callWasm(actorEx, 'actor', 'actor_deliver_response', dw.out());
-    if (res.rc === 0) applyFrame(res.out);
+    if (res.rc === 0) {
+      applyFrame(res.out);
+      return true;
+    }
+    recordError('actor_deliver_response', `actor_deliver_response rc=${res.rc} for effect ${id}`);
+    if (res.out && res.out.length >= 8) {
+      try { applyFrame(res.out); } catch (e) { recordError('apply_frame', String(e && e.message || e)); }
+    } else {
+      deliverError(id, 'protocol', `actor_deliver_response failed (rc=${res.rc})`);
+    }
+    return false;
   }
 
   function deliverError(id, code, msg) {
-    if (stats.disposed) return;
+    if (stats.disposed) return false;
     recordError(code, msg);
     const w = new BW(64);
     w.u32(id);
     w.str(code);
     w.str(msg);
     const res = callWasm(actorEx, 'actor', 'actor_deliver_error', w.out());
-    if (res.rc === 0) applyFrame(res.out);
+    if (res.rc === 0) {
+      applyFrame(res.out);
+      return true;
+    }
+    recordError('actor_deliver_error', `actor_deliver_error rc=${res.rc} for effect ${id}`);
+    return false;
   }
 
   function dispatchJsonEvent(lid, obj) {
@@ -907,10 +980,18 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          }
       else if (ek === 3) effects.push({ k: 3, id: r.u32(), ms: r.u32() });
     }
     for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
-    for (const ef of effects) void runEffect(ef, triggerEvent);
+    for (const ef of effects) {
+      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
+        const msg = String(err && err.message || err);
+        recordError('unhandled_effect', msg);
+        if (ef.k === 1) {
+          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
+        }
+      });
+    }
   }
 
-  function buildWireReq(urlStr, methodStr, hasBody, bodyBytes, headersObj) {
+  function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined) {
     const parsed = new URL(urlStr, location.href);
     const rawP = String(urlStr).split('?')[0].split('#')[0];
     const segs = (rawP.includes('..') || rawP.includes('\\') ? rawP : parsed.pathname).split('/').filter(Boolean);
@@ -920,19 +1001,46 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          }
     for (const [qk, qv] of parsed.searchParams.entries()) {
       fields.push({ name: idx++, channel: 1, value: enc.encode(`${qk}=${qv}`) });
     }
+    const headers = Object.create(null);
     if (headersObj) {
-      for (const [, hv] of Object.entries(headersObj)) {
-        fields.push({ name: idx++, channel: 2, value: enc.encode(String(hv)) });
+      const entries = headersObj instanceof Headers
+        ? Array.from(headersObj.entries())
+        : (Array.isArray(headersObj) ? headersObj : Object.entries(headersObj));
+      for (const [hk, hv] of entries) {
+        const lk = String(hk).toLowerCase();
+        const sv = String(hv);
+        fields.push({ name: idx++, channel: 2, value: enc.encode(lk) });
+        fields.push({ name: idx++, channel: 2, value: enc.encode(sv) });
+        headers[lk] = sv;
       }
     }
-    return {
+    const methodCode = typeof methodInput === 'number'
+      ? (Number.isInteger(methodInput) && methodInput >= 0 && methodInput <= 4 ? methodInput : 99)
+      : (METHODS[String(methodInput || 'GET').toUpperCase()] ?? 99);
+    const method = METHOD_NAMES[methodCode] || 'GET';
+    const body = hasBody ? (bodyBytes || new Uint8Array(0)) : new Uint8Array(0);
+    const wireReq = {
       origin: parsed.origin === location.origin ? ORIGIN_SAME : ORIGIN_OTHER,
-      method: METHODS[String(methodStr || 'GET').toUpperCase()] ?? 99,
-      credentials: 0,
+      method: methodCode,
+      credentials: Number(credentialsCode) & 0xff,
       fields,
       hasBody: Boolean(hasBody),
-      body: bodyBytes || new Uint8Array(0),
+      body,
     };
+    const canonicalUrl = parsed.pathname + parsed.search;
+    const init = {
+      method,
+      headers,
+      body: wireReq.hasBody ? wireReq.body : undefined,
+      credentials: wireReq.credentials === 1 ? 'same-origin' : 'omit',
+      redirect: 'error',
+      signal,
+    };
+    return { wireReq, url: canonicalUrl, init };
+  }
+
+  function buildWireReq(urlStr, methodStr, hasBody, bodyBytes, headersObj) {
+    return buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, headersObj).wireReq;
   }
 "#;
 
@@ -999,14 +1107,26 @@ pub(super) const MOUNT_PROBES: &str = r#"
   }
 
   function testUnauthorizedFetch(path = '/admin/secret') {
-    if (!routes[0]) return { ...runAmbient(), path };
-    const opened = brokerOpenCall(routes[0]);
+    const entry = actorGrantsList[0] || routes[0];
+    if (!entry) return { ...runAmbient(), path };
+    const actorId = entry.grant ? entry.grant.actor : ACTOR_ID;
+    const opened = brokerOpenCall(actorId, entry);
     if (!opened.ok) { stats.blockedAttacks += 1; return { denied: true, path, observation: 'Denied', brokerUs: opened.us }; }
     const issued = brokerIssue(opened, buildWireReq(path, 'GET', false, new Uint8Array(0), {}));
     brokerCancel(opened);
     const denied = !issued.ok && issued.obs.t === 0;
     if (denied) stats.blockedAttacks += 1;
     return { denied, path, observation: denied ? 'Denied' : 'Other', brokerUs: issued.us };
+  }
+
+  function testCrossActorCall(actorId, opName) {
+    const target = actorGrantsList.find((g) => g.operation === opName && g.actor !== actorId);
+    if (!target) return { denied: true, observation: 'Denied', brokerUs: 0 };
+    const opened = brokerOpenCall(actorId, target);
+    if (opened.ok) { try { brokerCancel(opened); } catch {} }
+    const denied = !opened.ok && opened.obs.t === 0;
+    if (denied) stats.blockedAttacks += 1;
+    return { denied, observation: denied ? 'Denied' : 'Other', brokerUs: opened.us };
   }
 
   function testReplayAttack() {
@@ -1016,8 +1136,8 @@ pub(super) const MOUNT_PROBES: &str = r#"
     w.u8(2);
     w.u32(lastDisp.handle);
     w.u32(lastDisp.inv);
-    w.u32(lastDisp.slot);
-    w.u32(lastDisp.slot);
+    w.u32(lastDisp.declaredSlot);
+    w.u32(lastDisp.approvedSlot);
     w.req(lastDisp.wireReq);
     const r = brokerStep(w);
     const denied = r.obs.t === 0;
@@ -1065,6 +1185,7 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
       stateCommitsTotal: stats.telemetry[6],
     }),
     testUnauthorizedFetch,
+    testCrossActorCall,
     testReplayAttack,
     testAmbientAttack: runAmbient,
   });

@@ -16,21 +16,26 @@ pub mod dom_shell;
 pub mod ir_encode;
 pub mod manifest;
 
-pub use bundle::{WasmBundle, WasmEmitOptions, emit_bundle, emit_css, emit_index_html};
+pub use bundle::{
+    WasmBundle, WasmEmitOptions, emit_bundle, emit_bundle_with_approval, emit_css, emit_index_html,
+};
 pub use dom_shell::DomShellFeatures;
 pub use ir_encode::{WIR_MAGIC, WIR_VERSION, encode_checked, encode_program, encode_wir};
 pub use manifest::{
-    ArtifactDigest, CapabilityBindingEntry, CapabilityManifest, DerivedBroker,
+    ActorGrantEntry, ArtifactDigest, CapabilityBindingEntry, CapabilityManifest, DerivedBroker,
     FlowContractManifest, HostOpConfig, MANIFEST_SCHEMA_VERSION, RouteRule, RuntimeRefs,
-    WasmManifest, WireFieldRule, WireGrant, WirePlan, derive_broker,
+    WasmManifest, WireBodyPlan, WireFieldRule, WireGrant, WireParamMapping, WirePlan,
+    WireRequestPlan, WireResponseRule, derive_broker, derive_broker_with_neutral,
 };
 
 use crate::{
     Diagnostic,
     backends::web::profile::Profile,
+    boundary::admission as boundary,
     check::{self, Checked, ContractFailure, ContractOptions, Policy},
     modules::LinkedProgram,
     parser,
+    providers::neutral::admission as neutral_admission,
 };
 
 /// Emits a standalone WASM bundle (`app.wir`, `app.css`, `dom-shell.mjs`,
@@ -105,6 +110,62 @@ pub fn compile_wasm_embed(
     profile: Profile,
 ) -> Result<WasmBundle, Diagnostic> {
     compile_wasm(source, policy, profile, &WasmEmitOptions::embed())
+}
+
+/// Emits a WASM bundle from an independently admitted provider-neutral
+/// [`neutral_admission::ProviderChecked`] program.
+pub fn emit_neutral(
+    checked: &neutral_admission::ProviderChecked<'_>,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, Diagnostic> {
+    emit_bundle_with_approval(&checked.checked, None, None, options)
+}
+
+/// Parses, runs real provider-neutral admission against `inputs` and independent
+/// operator `approval`, and compiles a single-file Wodget source string to a WASM
+/// bundle (including `Transport::Neutral` broker routes & `ConfinedWasm` manifest pins).
+pub fn compile_wasm_neutral(
+    source: &str,
+    policy: &Policy,
+    profile: Profile,
+    inputs: &neutral_admission::Inputs,
+    approval: &boundary::Policy,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, Diagnostic> {
+    let program = parser::parse(source)?;
+    let checked = neutral_admission::check(&program, policy, profile, inputs, approval)?;
+    emit_bundle_with_approval(&checked.checked, Some(policy), Some(approval), options)
+}
+
+/// Runs real provider-neutral admission against `inputs` and independent operator
+/// `approval`, and compiles a multi-file [`LinkedProgram`] into a WASM bundle,
+/// attaching `modules.json`.
+pub fn compile_wasm_neutral_linked(
+    linked: &LinkedProgram,
+    policy: &Policy,
+    profile: Profile,
+    inputs: &neutral_admission::Inputs,
+    approval: &boundary::Policy,
+    options: &WasmEmitOptions,
+) -> Result<WasmBundle, Diagnostic> {
+    let checked = neutral_admission::check(&linked.program, policy, profile, inputs, approval)?;
+    let mut bundle =
+        emit_bundle_with_approval(&checked.checked, Some(policy), Some(approval), options)?;
+    let modules_json = serde_json::to_string_pretty(&linked.manifest)
+        .map_err(|e| Diagnostic::new("WASM_MODULES", e.to_string(), 0, 0))?;
+    bundle.manifest.artifacts.insert(
+        "modules.json".to_owned(),
+        ArtifactDigest {
+            bytes: modules_json.len(),
+            sha256: crate::artifacts::digest(modules_json.as_bytes()),
+        },
+    );
+    bundle
+        .extra_text_files
+        .insert("modules.json".to_owned(), modules_json);
+    bundle.manifest_json = serde_json::to_string_pretty(&bundle.manifest)
+        .map_err(|e| Diagnostic::new("WASM_MANIFEST", e.to_string(), 0, 0))?;
+    Ok(bundle)
 }
 
 /// Checks (with optional flow contract enforcement) and compiles a multi-file
