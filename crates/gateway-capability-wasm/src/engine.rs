@@ -431,14 +431,19 @@ fn build_normalized_request(
         }
     }
 
-    // 2. Collect query pairs according to plan rules.
-    let mut query_pairs: Vec<(&str, String)> = Vec::new();
+    // 2. Collect query pairs in canonical plan order.
+    // Every declared `query_params` rule emits one entry so the shell's
+    // 2-field `CHANNEL_QUERY` broker fields always match `plan.fields.len()`:
+    // `[name, value_str]` when present, `[name, null]` when an optional param
+    // is omitted (broker gets `(name, b"")`, URL query string omits the param).
+    let mut query_pairs: Vec<(&str, Option<String>)> = Vec::with_capacity(op.query_params.len());
     for qp in &op.query_params {
         match arg.get(&qp.arg_field) {
             None | Some(JsonValue::Null) => {
                 if qp.required {
                     return Err((FailureCode::Protocol, "missing required query parameter"));
                 }
+                query_pairs.push((qp.name.as_str(), None));
             }
             Some(v) => {
                 let Some(s) = v.to_param_string() else {
@@ -453,7 +458,7 @@ fn build_normalized_request(
                         "query parameter contains control bytes",
                     ));
                 }
-                query_pairs.push((qp.name.as_str(), s));
+                query_pairs.push((qp.name.as_str(), Some(s)));
             }
         }
     }
@@ -510,6 +515,10 @@ fn build_normalized_request(
     let mut out = String::with_capacity(192 + body_bytes.len() * 4);
     out.push_str("{\"origin_id\":");
     push_u64(&mut out, u64::from(op.origin_id));
+    if let Some(origin) = &op.origin {
+        out.push_str(",\"origin\":");
+        write_json_str(&mut out, origin);
+    }
     out.push_str(",\"method\":");
     push_u64(&mut out, u64::from(op.method.code()));
     out.push_str(",\"credentials\":");
@@ -529,7 +538,10 @@ fn build_normalized_request(
         out.push('[');
         write_json_str(&mut out, k);
         out.push(',');
-        write_json_str(&mut out, v);
+        match v {
+            Some(s) => write_json_str(&mut out, s),
+            None => out.push_str("null"),
+        }
         out.push(']');
     }
     out.push_str("],\"header_pairs\":[");

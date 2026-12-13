@@ -563,3 +563,83 @@ fn canonical_request_omits_method_name_and_rejects_forbidden_or_duplicate_header
         );
     }
 }
+
+#[test]
+fn approved_third_party_origin_propagation_and_omitted_optional_query_params() {
+    let plan = r#"{
+        "version": 1,
+        "ops": [
+            {
+                "op_id": 0,
+                "kind": "http",
+                "origin_id": 2,
+                "origin": "https://api.partner.example:8443",
+                "method": "GET",
+                "path_template": "/v1/deals",
+                "query_params": [
+                    { "name": "stage", "arg_field": "stage", "required": true, "max_bytes": 32 },
+                    { "name": "cursor", "arg_field": "cursor", "required": false, "max_bytes": 64 }
+                ]
+            },
+            {
+                "op_id": 1,
+                "kind": "http",
+                "origin_id": 3,
+                "origin": "http://127.0.0.1:41234",
+                "method": "GET",
+                "path_template": "/ping"
+            }
+        ]
+    }"#;
+
+    let mut eng = GatewayEngine::new();
+    init_plan(&mut eng, plan);
+
+    // Omitted optional query param `cursor` MUST still emit `["cursor", null]`
+    // in canonical plan order so 2-field `CHANNEL_QUERY` broker fields align.
+    let (rc, req) = start_op(&mut eng, 0, r#"{"stage":"open"}"#);
+    assert_eq!(rc, STATUS_NEED_TRANSPORT);
+    assert_eq!(req.get("origin_id"), Some(&JsonValue::Int(2)));
+    assert_eq!(
+        req.get("origin"),
+        Some(&JsonValue::Str("https://api.partner.example:8443".into()))
+    );
+    assert_eq!(
+        req.get("query_pairs"),
+        Some(&JsonValue::Array(vec![
+            JsonValue::Array(vec![
+                JsonValue::Str("stage".into()),
+                JsonValue::Str("open".into()),
+            ]),
+            JsonValue::Array(vec![JsonValue::Str("cursor".into()), JsonValue::Null]),
+        ]))
+    );
+
+    // Distinct origin_id=3 and loopback HTTP origin preserved verbatim.
+    let (rc2, req2) = start_op(&mut eng, 1, "{}");
+    assert_eq!(rc2, STATUS_NEED_TRANSPORT);
+    assert_eq!(req2.get("origin_id"), Some(&JsonValue::Int(3)));
+    assert_eq!(
+        req2.get("origin"),
+        Some(&JsonValue::Str("http://127.0.0.1:41234".into()))
+    );
+
+    // Reject invalid origins and reserved origin_id=0 on HTTP/stream ops.
+    for bad_plan in [
+        r#"{"version":1,"ops":[{"kind":"http","origin_id":0,"path_template":"/a"}]}"#,
+        r#"{"version":1,"ops":[{"kind":"stream","origin_id":0,"path_template":"/a"}]}"#,
+        r#"{"version":1,"ops":[{"kind":"http","origin_id":2,"origin":"https://api.example.com/path","path_template":"/a"}]}"#,
+        r#"{"version":1,"ops":[{"kind":"http","origin_id":2,"origin":"https://api.example.com/","path_template":"/a"}]}"#,
+        r#"{"version":1,"ops":[{"kind":"http","origin_id":2,"origin":"https://user@api.example.com","path_template":"/a"}]}"#,
+        r#"{"version":1,"ops":[{"kind":"http","origin_id":2,"origin":"javascript:alert(1)","path_template":"/a"}]}"#,
+        r#"{"version":1,"ops":[{"kind":"http","origin_id":2,"origin":"https://api.example.com:0","path_template":"/a"}]}"#,
+        r#"{"version":1,"ops":[{"kind":"local","origin":"https://api.example.com"}]}"#,
+    ] {
+        let len = eng.set_input_bytes(bad_plan.as_bytes()).unwrap();
+        assert_eq!(
+            eng.init_plan_from_input(len),
+            ERR_INVALID_PLAN,
+            "plan must be rejected: {bad_plan}"
+        );
+    }
+}

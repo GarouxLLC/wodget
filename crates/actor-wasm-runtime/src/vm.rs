@@ -15,8 +15,8 @@ use crate::{
         UnaryOp,
     },
     value::{
-        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, Value, parse_json, push_u64,
-        validate_value,
+        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, Value, parse_and_validate_json,
+        parse_json, push_u64,
     },
 };
 use std::{
@@ -3299,33 +3299,43 @@ impl Vm {
             | PendingEffect::Activation { operation, .. } => operation.clone(),
         };
 
-        let parsed = match parse_json(json_str) {
+        // Once a mutation has been dispatched and returned a response without a
+        // refusal receipt, any malformed JSON or schema violation leaves server
+        // side effects indeterminate and MUST settle as `Outcome::Unknown`
+        // (`"unknown_completion"`), never `Failed(protocol)`.
+        let is_mutation = match &pending {
+            PendingEffect::ActionAwait { op_kind, .. } => {
+                *op_kind == OP_MUTATION
+                    || self
+                        .program
+                        .operations
+                        .iter()
+                        .any(|o| o.name == op_name && o.kind == OP_MUTATION)
+            }
+            PendingEffect::Activation { .. } => true,
+            PendingEffect::ResourceQuery { .. } => false,
+        };
+        let decode_error_code = if is_mutation {
+            "unknown_completion"
+        } else {
+            "protocol"
+        };
+
+        let decode_result = match self.operation_schema(&op_name, is_stream) {
+            Some(schema) => parse_and_validate_json(json_str, &schema, &self.program.scalars),
+            None => parse_json(json_str),
+        };
+        let validated = match decode_result {
             Ok(v) => v,
             Err(err_msg) => {
                 if is_stream {
                     self.pending_effects.remove(&effect_id);
                     self.push_effect(EffectIntent::Cancel { effect_id });
                 }
-                self.settle_pending_error(effect_id, pending, "protocol", err_msg);
+                self.settle_pending_error(effect_id, pending, decode_error_code, err_msg);
                 self.flush_all_resources();
                 return Ok(());
             }
-        };
-
-        let validated = match self.operation_schema(&op_name, is_stream) {
-            Some(schema) => match validate_value(&parsed, &schema, &self.program.scalars) {
-                Ok(v) => v,
-                Err(err_msg) => {
-                    if is_stream {
-                        self.pending_effects.remove(&effect_id);
-                        self.push_effect(EffectIntent::Cancel { effect_id });
-                    }
-                    self.settle_pending_error(effect_id, pending, "protocol", err_msg);
-                    self.flush_all_resources();
-                    return Ok(());
-                }
-            },
-            None => parsed,
         };
 
         match pending {

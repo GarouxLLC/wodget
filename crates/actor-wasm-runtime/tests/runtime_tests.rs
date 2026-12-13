@@ -4338,3 +4338,468 @@ fn integer_scalar_wire_validation_accepts_exact_numbers_and_canonical_strings() 
     assert!(validate_value(&Value::Num(42.5), &ty, &scalars).is_err());
     assert!(validate_value(&Value::Num(3_000_000_000.0), &ty, &scalars).is_err());
 }
+
+#[test]
+fn parse_and_validate_json_preserves_exact_64bit_integers_and_rejects_floats() {
+    use actor_wasm_runtime::{
+        ir_bin::TypeSpec,
+        value::{ScalarSpec, parse_and_validate_json},
+    };
+    let scalars = vec![
+        (
+            "Int64".to_owned(),
+            ScalarSpec::Integer {
+                bits: 64,
+                signed: true,
+            },
+        ),
+        (
+            "Uint64".to_owned(),
+            ScalarSpec::Integer {
+                bits: 64,
+                signed: false,
+            },
+        ),
+    ];
+    let i64_ty = TypeSpec::Scalar("Int64".to_owned());
+    let u64_ty = TypeSpec::Scalar("Uint64".to_owned());
+
+    // Exact 64-bit integers beyond IEEE 754 f64 safe range (2^53) MUST NOT round.
+    assert_eq!(
+        parse_and_validate_json("9007199254740993", &i64_ty, &scalars),
+        Ok(Value::Text("9007199254740993".to_owned()))
+    );
+    assert_eq!(
+        parse_and_validate_json("9223372036854775807", &i64_ty, &scalars),
+        Ok(Value::Text("9223372036854775807".to_owned()))
+    );
+    assert_eq!(
+        parse_and_validate_json("-9223372036854775808", &i64_ty, &scalars),
+        Ok(Value::Text("-9223372036854775808".to_owned()))
+    );
+    assert_eq!(
+        parse_and_validate_json("18446744073709551615", &u64_ty, &scalars),
+        Ok(Value::Text("18446744073709551615".to_owned()))
+    );
+
+    // Canonical integer strings remain accepted (for in-WASM doc_engine).
+    assert_eq!(
+        parse_and_validate_json("\"9007199254740993\"", &i64_ty, &scalars),
+        Ok(Value::Text("9007199254740993".to_owned()))
+    );
+    assert_eq!(
+        parse_and_validate_json("\"-9223372036854775808\"", &i64_ty, &scalars),
+        Ok(Value::Text("-9223372036854775808".to_owned()))
+    );
+
+    // Fractional, exponent, and out-of-range tokens MUST be rejected.
+    for bad in [
+        "1.0",
+        "1.5",
+        "1e5",
+        "1E5",
+        "9007199254740993.0",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
+        assert!(
+            parse_and_validate_json(bad, &i64_ty, &scalars).is_err(),
+            "signed i64 must reject {bad}"
+        );
+    }
+    assert!(parse_and_validate_json("-1", &u64_ty, &scalars).is_err());
+    assert!(parse_and_validate_json("18446744073709551616", &u64_ty, &scalars).is_err());
+
+    // Nested records, lists, options, patches, and unions preserve exact 64-bit tokens.
+    let nested_ty = TypeSpec::Record(vec![
+        ("id".to_owned(), i64_ty.clone()),
+        ("opt".to_owned(), TypeSpec::Option(Box::new(i64_ty.clone()))),
+        ("list".to_owned(), TypeSpec::List(Box::new(i64_ty.clone()))),
+        (
+            "union".to_owned(),
+            TypeSpec::Union(vec![
+                ("Big".to_owned(), u64_ty.clone()),
+                ("None".to_owned(), TypeSpec::Null),
+            ]),
+        ),
+        (
+            "patch".to_owned(),
+            TypeSpec::Patch(vec![("seq".to_owned(), i64_ty.clone())]),
+        ),
+    ]);
+    let raw = r#"{
+        "id": 9007199254740993,
+        "opt": -9223372036854775808,
+        "list": [9007199254740993, 9223372036854775807],
+        "union": {"tag": "Big", "value": 18446744073709551615},
+        "patch": {"seq": 9007199254740995}
+    }"#;
+    let decoded = parse_and_validate_json(raw, &nested_ty, &scalars).expect("nested decode");
+    assert_eq!(
+        decoded.get_field("id"),
+        Some(&Value::Text("9007199254740993".to_owned()))
+    );
+    assert_eq!(
+        decoded.get_field("opt"),
+        Some(&Value::Text("-9223372036854775808".to_owned()))
+    );
+    assert_eq!(
+        decoded.get_field("list"),
+        Some(&Value::list(vec![
+            Value::Text("9007199254740993".to_owned()),
+            Value::Text("9223372036854775807".to_owned()),
+        ]))
+    );
+    assert_eq!(
+        decoded
+            .get_field("union")
+            .and_then(|v| v.get_field("value")),
+        Some(&Value::Text("18446744073709551615".to_owned()))
+    );
+    assert_eq!(
+        decoded.get_field("patch").and_then(|v| v.get_field("seq")),
+        Some(&Value::Text("9007199254740995".to_owned()))
+    );
+
+    // Duplicate object keys are rejected by schema-directed decoding.
+    assert!(
+        parse_and_validate_json(
+            r#"{"id":1,"id":2}"#,
+            &TypeSpec::Record(vec![("id".to_owned(), i64_ty)]),
+            &scalars
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settles_protocol() {
+    use actor_wasm_runtime::ir_bin::TypeSpec;
+
+    let mut actor = empty_actor("outcomes");
+    actor
+        .state
+        .push(("status".into(), Value::Text("idle".into())));
+    actor.state.push(("seq".into(), Value::Num(0.0)));
+    let bump_seq = Stmt::Set {
+        scope: None,
+        path: vec!["seq".into()],
+        value: Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(state_expr(1, "seq")),
+            rhs: Box::new(lit_num(1.0)),
+        },
+    };
+    let outcome_match = Stmt::Match {
+        value: local("res"),
+        is_option: false,
+        arms: vec![
+            MatchArm {
+                pattern: MatchPattern::Named("Returned".into()),
+                binding: Some("v".into()),
+                body: vec![
+                    bump_seq.clone(),
+                    Stmt::Set {
+                        scope: None,
+                        path: vec!["status".into()],
+                        value: Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(lit_str("returned:")),
+                            rhs: Box::new(Expr::Field {
+                                base: Box::new(local("v")),
+                                name: "id".into(),
+                            }),
+                        },
+                    },
+                ],
+            },
+            MatchArm {
+                pattern: MatchPattern::Named("Unknown".into()),
+                binding: Some("u".into()),
+                body: vec![
+                    bump_seq.clone(),
+                    Stmt::Set {
+                        scope: None,
+                        path: vec!["status".into()],
+                        value: Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(lit_str("unknown:")),
+                            rhs: Box::new(Expr::Field {
+                                base: Box::new(local("u")),
+                                name: "id".into(),
+                            }),
+                        },
+                    },
+                ],
+            },
+            MatchArm {
+                pattern: MatchPattern::Named("Failed".into()),
+                binding: Some("p".into()),
+                body: vec![
+                    bump_seq,
+                    Stmt::Set {
+                        scope: None,
+                        path: vec!["status".into()],
+                        value: Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(lit_str("failed:")),
+                            rhs: Box::new(Expr::Field {
+                                base: Box::new(local("p")),
+                                name: "code".into(),
+                            }),
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+
+    actor.actions.push(Action {
+        name: "run_mut".into(),
+        scope: None,
+        params: vec![],
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        body: vec![
+            Stmt::Await {
+                effect: OP_MUTATION,
+                operation: "save_item".into(),
+                argument: Expr::Record(vec![]),
+                settled: true,
+                name: Some("res".into()),
+            },
+            outcome_match.clone(),
+        ],
+    });
+    actor.actions.push(Action {
+        name: "run_query".into(),
+        scope: None,
+        params: vec![],
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        body: vec![
+            Stmt::Await {
+                effect: OP_QUERY,
+                operation: "load_item".into(),
+                argument: Expr::Record(vec![]),
+                settled: true,
+                name: Some("res".into()),
+            },
+            outcome_match.clone(),
+        ],
+    });
+    actor.actions.push(Action {
+        name: "on_activate".into(),
+        scope: None,
+        params: vec!["res".into()],
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        body: vec![outcome_match],
+    });
+
+    actor.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "btn_mut".into())],
+                binding: None,
+                events: vec![(
+                    "click".into(),
+                    EventBinding {
+                        action: "run_mut".into(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "btn_query".into())],
+                binding: None,
+                events: vec![(
+                    "click".into(),
+                    EventBinding {
+                        action: "run_query".into(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "btn_act".into())],
+                binding: None,
+                events: vec![(
+                    "activation".into(),
+                    EventBinding {
+                        action: "on_activate".into(),
+                        arguments: vec![Expr::SrcInteraction {
+                            event: "activation".into(),
+                        }],
+                        policy: None,
+                        activation: Some(("activate_item".into(), Expr::Record(vec![]))),
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "span".into(),
+                attributes: vec![("id".into(), "out".into())],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Text {
+                    value: Expr::Call {
+                        name: "join".into(),
+                        args: vec![
+                            Expr::List(vec![state_expr(1, "seq"), state_expr(0, "status")]),
+                            lit_str("|"),
+                        ],
+                    },
+                }],
+            },
+        ],
+    });
+
+    let item_schema = TypeSpec::Record(vec![(
+        "id".to_owned(),
+        TypeSpec::Scalar("Int64".to_owned()),
+    )]);
+    let program = Program {
+        scalars: vec![(
+            "Int64".to_owned(),
+            ScalarSpec::Integer {
+                bits: 64,
+                signed: true,
+            },
+        )],
+        operations: vec![
+            OperationSpec {
+                name: "save_item".into(),
+                kind: OP_MUTATION,
+                invalidates: vec![],
+                output_type: Some(item_schema.clone()),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "load_item".into(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: Some(item_schema.clone()),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "activate_item".into(),
+                kind: OP_MUTATION,
+                invalidates: vec![],
+                output_type: Some(item_schema),
+                item_type: None,
+            },
+        ],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+    let find_lid = |id_val: &str| -> u32 {
+        let nid = mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetAttr {
+                    node_id,
+                    name,
+                    value,
+                } if name == "id" && value == id_val => Some(*node_id),
+                _ => None,
+            })
+            .unwrap();
+        mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetEventListener {
+                    node_id,
+                    listener_id,
+                    ..
+                } if *node_id == nid => Some(*listener_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let click = |rt: &mut Runtime, lid: u32| -> u32 {
+        let frame = dispatch(
+            rt,
+            EventInput::DomEvent {
+                listener_id: lid,
+                payload: EventPayload::None { mods: 0 },
+            },
+        );
+        frame
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+                _ => None,
+            })
+            .expect("expected Fetch effect")
+    };
+    let last_text = |frame: &ResponseFrame| -> String {
+        frame
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("expected SetText patch")
+    };
+
+    let mut_lid = find_lid("btn_mut");
+    let query_lid = find_lid("btn_query");
+    let act_lid = find_lid("btn_act");
+
+    // 1. Mutation + malformed JSON => Outcome::Unknown (NOT Failed(protocol)).
+    let eid1 = click(&mut rt, mut_lid);
+    let f1 = deliver_ok(&mut rt, eid1, "{not valid json");
+    assert_eq!(last_text(&f1), format!("1|unknown:effect-{eid1}"));
+
+    // 2. Mutation + wrong-schema JSON (fractional float / missing field) => Outcome::Unknown.
+    let eid2 = click(&mut rt, mut_lid);
+    let f2 = deliver_ok(&mut rt, eid2, r#"{"id": 1.0}"#);
+    assert_eq!(last_text(&f2), format!("2|unknown:effect-{eid2}"));
+
+    // 3. Activation (OP_MUTATION) + wrong-schema JSON => Outcome::Unknown.
+    let eid3 = click(&mut rt, act_lid);
+    let f3 = deliver_ok(&mut rt, eid3, r#"{"wrong": true}"#);
+    assert_eq!(last_text(&f3), format!("3|unknown:effect-{eid3}"));
+
+    // 4. Query + malformed JSON => Failed(protocol).
+    let eid4 = click(&mut rt, query_lid);
+    let f4 = deliver_ok(&mut rt, eid4, "{not valid json");
+    assert_eq!(last_text(&f4), "4|failed:protocol");
+
+    // 5. Query + wrong-schema JSON => Failed(protocol).
+    let eid5 = click(&mut rt, query_lid);
+    let f5 = deliver_ok(&mut rt, eid5, r#"{"id": 1e5}"#);
+    assert_eq!(last_text(&f5), "5|failed:protocol");
+
+    // 6. Query + exact 64-bit integer beyond 2^53 => Returned with exact digits verbatim!
+    let eid6 = click(&mut rt, query_lid);
+    let f6 = deliver_ok(&mut rt, eid6, r#"{"id": 9007199254740993}"#);
+    assert_eq!(last_text(&f6), "6|returned:9007199254740993");
+}

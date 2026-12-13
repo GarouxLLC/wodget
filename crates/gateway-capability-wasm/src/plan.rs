@@ -164,6 +164,7 @@ pub struct OpPlan {
     pub op_id: u32,
     pub kind: OpKind,
     pub origin_id: u32,
+    pub origin: Option<String>,
     pub method: HttpMethod,
     pub credentials: u8,
     pub path_segments: Vec<PathSegment>,
@@ -242,8 +243,30 @@ fn parse_op_plan(val: &JsonValue, default_id: u32) -> Result<OpPlan, PlanError> 
         Some(_) => return Err(PlanError::Invalid),
     };
     let origin_id = match val.get("origin_id") {
-        None | Some(JsonValue::Null) => 1,
+        None | Some(JsonValue::Null) => {
+            if kind == OpKind::Local {
+                0
+            } else {
+                1
+            }
+        }
         Some(v) => v.as_u32().ok_or(PlanError::Invalid)?,
+    };
+    if kind != OpKind::Local && origin_id == 0 {
+        return Err(PlanError::Invalid);
+    }
+    let origin = match val.get("origin") {
+        None | Some(JsonValue::Null) => None,
+        Some(v) => {
+            if kind == OpKind::Local {
+                return Err(PlanError::Invalid);
+            }
+            let s = v.as_str().ok_or(PlanError::Invalid)?;
+            if !is_valid_origin(s) {
+                return Err(PlanError::Invalid);
+            }
+            Some(s.to_owned())
+        }
     };
     let method = match val.get("method") {
         None | Some(JsonValue::Null) => HttpMethod::Get,
@@ -483,6 +506,7 @@ fn parse_op_plan(val: &JsonValue, default_id: u32) -> Result<OpPlan, PlanError> 
         op_id,
         kind,
         origin_id,
+        origin,
         method,
         credentials,
         path_segments,
@@ -535,6 +559,75 @@ fn parse_path_template(tmpl: &str) -> Result<Vec<PathSegment>, PlanError> {
         }
     }
     Ok(segments)
+}
+
+/// Validates a canonical HTTP(S) origin string (`scheme://host[:port]`) with no
+/// path, trailing slash, query, fragment, userinfo, whitespace, or control bytes.
+pub fn is_valid_origin(origin: &str) -> bool {
+    if origin.len() > 256 || !origin.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return false;
+    }
+    let authority = if let Some(rest) = origin.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        rest
+    } else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return false;
+    }
+    let (host, port_opt) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
+            return false;
+        }
+        if tail.is_empty() {
+            (ipv6, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (ipv6, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = authority.split_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty()
+        || (!authority.starts_with('[')
+            && !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+    {
+        return false;
+    }
+    if let Some(port_str) = port_opt {
+        if port_str.is_empty()
+            || port_str.len() > 5
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || (port_str.len() > 1 && port_str.starts_with('0'))
+        {
+            return false;
+        }
+        let Ok(port) = port_str.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Validates a path segment identically to `fetch_boundary_checked::dispatch::field_bytes(0, ...)`

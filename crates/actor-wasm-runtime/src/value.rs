@@ -742,7 +742,7 @@ pub enum ScalarSpec {
 impl ScalarSpec {
     pub fn normalize(&self, s: &str) -> Option<String> {
         match self {
-            Self::Json => parse_json(s).ok().map(|_| s.to_owned()),
+            Self::Json => parse_raw_json(s, true).ok().map(|_| s.to_owned()),
             Self::Text {
                 max_utf8_bytes,
                 max_utf16_units,
@@ -966,8 +966,87 @@ fn normalize_instant(s: &str) -> Option<String> {
     None
 }
 
+/// Lightweight parsed JSON AST retaining exact raw numeric lexemes (`&str`)
+/// so schema-directed decoding can validate 64-bit integer scalars without
+/// ever rounding through IEEE 754 `f64`.
+enum RawJson<'a> {
+    Null,
+    Bool(bool),
+    Number(&'a str),
+    Text(String),
+    List(Vec<RawJson<'a>>),
+    Object(Vec<(String, RawJson<'a>)>),
+}
+
+impl RawJson<'_> {
+    fn get_field(&self, name: &str) -> Option<&Self> {
+        match self {
+            Self::Object(fields) => fields.iter().find(|(k, _)| k == name).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Text(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn to_value(&self, depth: usize) -> Result<Value, &'static str> {
+        if depth > MAX_JSON_DEPTH {
+            return Err("json depth exceeded");
+        }
+        match self {
+            Self::Null => Ok(Value::Null),
+            Self::Bool(b) => Ok(Value::Bool(*b)),
+            Self::Number(tok) => {
+                let n: f64 = tok.parse().map_err(|_| "bad float")?;
+                if !n.is_finite() {
+                    return Err("non-finite json number");
+                }
+                Ok(Value::Num(n))
+            }
+            Self::Text(s) => Ok(Value::Text(s.clone())),
+            Self::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    out.push(item.to_value(depth + 1)?);
+                }
+                Ok(Value::list(out))
+            }
+            Self::Object(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, v) in fields {
+                    out.push((k.clone(), v.to_value(depth + 1)?));
+                }
+                Ok(Value::record(out))
+            }
+        }
+    }
+}
+
 /// Panic-free, bounded RFC 8259 JSON parser into `Value`.
 pub fn parse_json(input: &str) -> Result<Value, &'static str> {
+    let raw = parse_raw_json(input, false)?;
+    raw.to_value(0)
+}
+
+/// Panic-free, bounded schema-directed RFC 8259 JSON decoder that preserves
+/// exact raw numeric lexemes until `TypeSpec` validation so `ScalarSpec::Integer`
+/// validates 64-bit integers verbatim without ever passing through `f64`.
+/// Rejects duplicate JSON object keys, fractional/exponent numbers for integer
+/// scalars, wrong shapes, and excessive depth/size without panicking.
+pub fn parse_and_validate_json(
+    input: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+) -> Result<Value, &'static str> {
+    let raw = parse_raw_json(input, true)?;
+    validate_raw_json_depth(&raw, ty, scalars, 0)
+}
+
+fn parse_raw_json(input: &str, reject_duplicate_keys: bool) -> Result<RawJson<'_>, &'static str> {
     if input.len() > MAX_STR_BYTES {
         return Err("json exceeds size limit");
     }
@@ -975,6 +1054,7 @@ pub fn parse_json(input: &str) -> Result<Value, &'static str> {
         bytes: input.as_bytes(),
         pos: 0,
         nodes: 0,
+        reject_duplicate_keys,
     };
     parser.skip_ws();
     let val = parser.parse_value(0)?;
@@ -989,6 +1069,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    reject_duplicate_keys: bool,
 }
 
 impl<'a> JsonParser<'a> {
@@ -1020,20 +1101,20 @@ impl<'a> JsonParser<'a> {
         Ok(())
     }
 
-    fn parse_value(&mut self, depth: usize) -> Result<Value, &'static str> {
+    fn parse_value(&mut self, depth: usize) -> Result<RawJson<'a>, &'static str> {
         if depth > MAX_JSON_DEPTH {
             return Err("json depth exceeded");
         }
         self.bump_node()?;
         self.skip_ws();
         match self.peek().ok_or("unexpected eof")? {
-            b'n' => self.parse_literal(b"null").map(|()| Value::Null),
-            b't' => self.parse_literal(b"true").map(|()| Value::Bool(true)),
-            b'f' => self.parse_literal(b"false").map(|()| Value::Bool(false)),
-            b'"' => self.parse_string().map(Value::Text),
+            b'n' => self.parse_literal(b"null").map(|()| RawJson::Null),
+            b't' => self.parse_literal(b"true").map(|()| RawJson::Bool(true)),
+            b'f' => self.parse_literal(b"false").map(|()| RawJson::Bool(false)),
+            b'"' => self.parse_string().map(RawJson::Text),
             b'[' => self.parse_array(depth + 1),
             b'{' => self.parse_object(depth + 1),
-            b'-' | b'0'..=b'9' => self.parse_number(),
+            b'-' | b'0'..=b'9' => self.parse_number().map(RawJson::Number),
             _ => Err("invalid json token"),
         }
     }
@@ -1048,7 +1129,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse_number(&mut self) -> Result<Value, &'static str> {
+    fn parse_number(&mut self) -> Result<&'a str, &'static str> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
@@ -1084,12 +1165,7 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let slice = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad utf8")?;
-        let n: f64 = slice.parse().map_err(|_| "bad float")?;
-        if !n.is_finite() {
-            return Err("non-finite json number");
-        }
-        Ok(Value::Num(n))
+        std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad utf8")
     }
 
     fn parse_hex4(&mut self) -> Result<u16, &'static str> {
@@ -1173,13 +1249,13 @@ impl<'a> JsonParser<'a> {
         Err("unterminated json string")
     }
 
-    fn parse_array(&mut self, depth: usize) -> Result<Value, &'static str> {
+    fn parse_array(&mut self, depth: usize) -> Result<RawJson<'a>, &'static str> {
         self.pos += 1; // '['
         self.skip_ws();
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
-            return Ok(Value::list(items));
+            return Ok(RawJson::List(items));
         }
         loop {
             if items.len() >= MAX_LIST_ITEMS {
@@ -1189,19 +1265,19 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b']') => return Ok(Value::list(items)),
+                Some(b']') => return Ok(RawJson::List(items)),
                 _ => return Err("expected ',' or ']' in json array"),
             }
         }
     }
 
-    fn parse_object(&mut self, depth: usize) -> Result<Value, &'static str> {
+    fn parse_object(&mut self, depth: usize) -> Result<RawJson<'a>, &'static str> {
         self.pos += 1; // '{'
         self.skip_ws();
-        let mut fields: Vec<(String, Value)> = Vec::new();
+        let mut fields: Vec<(String, RawJson<'a>)> = Vec::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
-            return Ok(Value::record(fields));
+            return Ok(RawJson::Object(fields));
         }
         loop {
             if fields.len() >= MAX_RECORD_FIELDS {
@@ -1215,6 +1291,9 @@ impl<'a> JsonParser<'a> {
             }
             let val = self.parse_value(depth)?;
             if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == &key) {
+                if self.reject_duplicate_keys {
+                    return Err("duplicate json object key");
+                }
                 *slot = val;
             } else {
                 fields.push((key, val));
@@ -1222,10 +1301,182 @@ impl<'a> JsonParser<'a> {
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b'}') => return Ok(Value::record(fields)),
+                Some(b'}') => return Ok(RawJson::Object(fields)),
                 _ => return Err("expected ',' or '}' in json object"),
             }
         }
+    }
+}
+
+fn validate_raw_json_depth(
+    raw: &RawJson<'_>,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    depth: usize,
+) -> Result<Value, &'static str> {
+    if depth > MAX_JSON_DEPTH {
+        return Err("schema validation depth exceeded");
+    }
+    match ty {
+        TypeSpec::Any => raw.to_value(depth),
+        TypeSpec::Never => Err("value rejected by uninhabited type"),
+        TypeSpec::Null => match raw {
+            RawJson::Null => Ok(Value::Null),
+            _ => Err("expected null"),
+        },
+        TypeSpec::Bool => match raw {
+            RawJson::Bool(b) => Ok(Value::Bool(*b)),
+            _ => Err("expected boolean"),
+        },
+        TypeSpec::Number => match raw {
+            RawJson::Number(tok) => {
+                let n: f64 = tok.parse().map_err(|_| "expected finite number")?;
+                if n.is_finite() {
+                    Ok(Value::Num(n))
+                } else {
+                    Err("expected finite number")
+                }
+            }
+            _ => Err("expected finite number"),
+        },
+        TypeSpec::Int => match raw {
+            RawJson::Number(tok) => {
+                let n: f64 = tok.parse().map_err(|_| "expected integer")?;
+                if n.is_finite() && n.fract() == 0.0 {
+                    Ok(Value::Num(n))
+                } else {
+                    Err("expected integer")
+                }
+            }
+            _ => Err("expected integer"),
+        },
+        TypeSpec::Text => match raw {
+            RawJson::Text(s) if s.len() <= MAX_STR_BYTES => Ok(Value::Text(s.clone())),
+            _ => Err("expected text"),
+        },
+        TypeSpec::Scalar(name) => {
+            let Some((_, spec)) = scalars.iter().find(|(k, _)| k == name) else {
+                return Err("unknown scalar schema");
+            };
+            match (spec, raw) {
+                (ScalarSpec::Integer { .. }, RawJson::Number(tok)) => spec
+                    .normalize(tok)
+                    .map(Value::Text)
+                    .ok_or("scalar validation failed"),
+                (_, RawJson::Text(s)) => spec
+                    .normalize(s)
+                    .map(Value::Text)
+                    .ok_or("scalar validation failed"),
+                (ScalarSpec::Integer { .. }, _) => Err("expected integer scalar"),
+                _ => Err("expected scalar string"),
+            }
+        }
+        TypeSpec::Option(inner) => match raw {
+            RawJson::Null => Ok(Value::Null),
+            other => validate_raw_json_depth(other, inner, scalars, depth + 1),
+        },
+        TypeSpec::List(elem) => {
+            let RawJson::List(items) = raw else {
+                return Err("expected list");
+            };
+            if items.len() > MAX_LIST_ITEMS {
+                return Err("list exceeds item limit");
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(validate_raw_json_depth(item, elem, scalars, depth + 1)?);
+            }
+            Ok(Value::list(out))
+        }
+        TypeSpec::Record(schema_fields) => {
+            let RawJson::Object(actual) = raw else {
+                return Err("expected record");
+            };
+            if actual.len() != schema_fields.len() {
+                return Err("record field count mismatch");
+            }
+            let mut out = Vec::with_capacity(schema_fields.len());
+            for (fname, fty) in schema_fields {
+                let Some((_, fval)) = actual.iter().find(|(k, _)| k == fname) else {
+                    return Err("missing required record field");
+                };
+                out.push((
+                    fname.clone(),
+                    validate_raw_json_depth(fval, fty, scalars, depth + 1)?,
+                ));
+            }
+            Ok(Value::record(out))
+        }
+        TypeSpec::Patch(schema_fields) => {
+            let RawJson::Object(actual) = raw else {
+                return Err("expected patch record");
+            };
+            if actual.len() > schema_fields.len() {
+                return Err("patch contains unknown fields");
+            }
+            let mut out = Vec::with_capacity(actual.len());
+            for (k, v) in actual {
+                let Some((_, fty)) = schema_fields.iter().find(|(fname, _)| fname == k) else {
+                    return Err("unknown patch field");
+                };
+                out.push((
+                    k.clone(),
+                    validate_raw_json_depth(v, fty, scalars, depth + 1)?,
+                ));
+            }
+            Ok(Value::record(out))
+        }
+        TypeSpec::Union(variants) => {
+            let RawJson::Object(actual) = raw else {
+                return Err("expected tagged union");
+            };
+            if actual.len() != 2 {
+                return Err("union must have exactly tag and value fields");
+            }
+            let Some(RawJson::Text(tag)) = raw.get_field("tag") else {
+                return Err("union missing string tag");
+            };
+            let Some(payload) = raw.get_field("value") else {
+                return Err("union missing value field");
+            };
+            let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
+                return Err("unknown union variant");
+            };
+            let checked = validate_raw_json_depth(payload, payload_ty, scalars, depth + 1)?;
+            Ok(Value::variant(tag.clone(), checked))
+        }
+        TypeSpec::Document(kind) => match kind {
+            0 | 1 => {
+                if raw.get_field("$doc_handle").is_some() {
+                    let dk = raw.get_field("$doc_kind").and_then(RawJson::as_str);
+                    if matches!(dk, Some("doc_text")) {
+                        return Err("expected document handle, got doc_text");
+                    }
+                    raw.to_value(depth)
+                } else if matches!(raw, RawJson::Object(_))
+                    && (raw.get_field("blocks").is_some() || raw.get_field("version").is_some())
+                {
+                    raw.to_value(depth)
+                } else {
+                    Err("expected document")
+                }
+            }
+            2 => {
+                if raw.get_field("$doc_handle").is_some() {
+                    let dk = raw.get_field("$doc_kind").and_then(RawJson::as_str);
+                    if matches!(dk, None | Some("doc_text")) {
+                        raw.to_value(depth)
+                    } else {
+                        Err("expected doc_text handle")
+                    }
+                } else if matches!(raw, RawJson::Text(_)) {
+                    raw.to_value(depth)
+                } else {
+                    Err("expected doc_text")
+                }
+            }
+            _ => Err("invalid document kind"),
+        },
     }
 }
 

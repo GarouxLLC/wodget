@@ -1346,3 +1346,415 @@ fn header_name_and_value_binding_rejects_swapped_or_forged_names() {
         i32::from(wire::OBS_DISPATCH)
     );
 }
+
+#[test]
+fn query_name_and_value_binding_rejects_forged_or_swapped_param_names() {
+    let g = grant(0);
+    let mut rules = Vec::new();
+    let mut next_id = 0usize;
+    rules.push(FieldRule {
+        name: next_id,
+        channel: wire::CHANNEL_PATH,
+        max_bytes: 32,
+        fixed: Some(b"search".to_vec()),
+    });
+    next_id += 1;
+    wire::push_query_field_rules(&mut rules, &mut next_id, "stage", 32, None);
+    wire::push_query_field_rules(&mut rules, &mut next_id, "limit", 8, None);
+
+    let plan = Plan {
+        origin: wire::ORIGIN_SAME,
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        request_bytes: 128,
+        fields: rules,
+    };
+
+    let make_req = |q1_name: &str, q1_val: &[u8], q2_name: &str, q2_val: &[u8]| {
+        let mut fields = Vec::new();
+        let mut fid = 0usize;
+        fields.push(Field {
+            name: fid,
+            channel: wire::CHANNEL_PATH,
+            value: b"search".to_vec(),
+        });
+        fid += 1;
+        wire::push_query_fields(&mut fields, &mut fid, q1_name, q1_val);
+        wire::push_query_fields(&mut fields, &mut fid, q2_name, q2_val);
+        Request {
+            origin: wire::ORIGIN_SAME,
+            method: wire::METHOD_GET,
+            credentials: wire::CREDENTIALS_OMIT,
+            fields,
+            has_body: false,
+            body: Vec::new(),
+        }
+    };
+
+    let mut broker = init_broker(g, &[plan], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+
+    // Forged query parameter name MUST be denied!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, make_req("admin", b"open", "limit", b"10"))
+        )
+        .1,
+        Observation::Denied
+    );
+    // Swapped parameter order MUST be denied!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, make_req("limit", b"10", "stage", b"open"))
+        )
+        .1,
+        Observation::Denied
+    );
+    // Case-mismatched query parameter name MUST be denied!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, make_req("Stage", b"open", "limit", b"10"))
+        )
+        .1,
+        Observation::Denied
+    );
+    // Oversized query parameter value MUST be denied!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(
+                g,
+                1,
+                0,
+                1,
+                make_req("stage", b"open", "limit", b"123456789")
+            )
+        )
+        .1,
+        Observation::Denied
+    );
+    // Control byte in query value MUST be denied!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, make_req("stage", b"open\r\n", "limit", b"10"))
+        )
+        .1,
+        Observation::Denied
+    );
+
+    // Omitted optional param uses fixed key + empty value b"" and MUST succeed!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, make_req("stage", b"open", "limit", b""))
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+
+    // Fresh invocation with both query params present succeeds!
+    let (_, opened) = step_frame(&mut broker, &call(g, 1, 0));
+    let Observation::Opened { call: inv, slot } = opened else {
+        panic!("expected Opened");
+    };
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(
+                g,
+                1,
+                inv.invocation,
+                slot,
+                make_req("stage", b"closed", "limit", b"25")
+            )
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}
+
+#[test]
+fn distinct_origin_ids_and_unissuable_local_plan_enforcement() {
+    let g_remote = Grant {
+        actor: 10,
+        capability: 20,
+        binding: 30,
+        export: 40,
+        plan: 0,
+        kind: 0,
+    };
+    let g_local = Grant {
+        actor: 10,
+        capability: 21,
+        binding: 31,
+        export: 41,
+        plan: 1,
+        kind: 0,
+    };
+    let pol = Policy {
+        declared: vec![g_remote, g_local],
+        approved: vec![g_remote, g_local],
+    };
+    let remote_plan = Plan {
+        origin: 2, // Distinct approved third-party origin (>= 2)
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        request_bytes: 64,
+        fields: vec![FieldRule {
+            name: 0,
+            channel: wire::CHANNEL_PATH,
+            max_bytes: 16,
+            fixed: Some(b"data".to_vec()),
+        }],
+    };
+    let local_plan = wire::unissuable_local_plan();
+
+    let mut broker = Broker::new();
+    let init_bytes = wire::encode_init(1, 1, 1_000_000, &pol, &[remote_plan, local_plan]);
+    assert_eq!(broker.init_bytes(&init_bytes), 0);
+
+    // Both grants pass closed effect-plan check.
+    let check_bytes = wire::encode_check_plan(
+        8,
+        &[
+            Effect::Invoke {
+                grant: g_remote,
+                declared_slot: 0,
+                approved_slot: 0,
+            },
+            Effect::Invoke {
+                grant: g_local,
+                declared_slot: 1,
+                approved_slot: 1,
+            },
+        ],
+    );
+    assert_eq!(
+        broker.check_plan_bytes(&check_bytes),
+        wire::VERDICT_ACCEPTED
+    );
+
+    step_frame(&mut broker, &enter(1));
+
+    // Remote grant: origin 1 (ORIGIN_SAME) and origin 3 are DENIED; origin 2 is DISPATCHED.
+    let (_, opened_remote) = step_frame(&mut broker, &call(g_remote, 1, 0));
+    let Observation::Opened {
+        call: r_inv,
+        slot: r_slot,
+    } = opened_remote
+    else {
+        panic!("expected Opened");
+    };
+    let make_remote_req = |origin: usize| Request {
+        origin,
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        fields: vec![Field {
+            name: 0,
+            channel: wire::CHANNEL_PATH,
+            value: b"data".to_vec(),
+        }],
+        has_body: false,
+        body: Vec::new(),
+    };
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g_remote, 1, r_inv.invocation, r_slot, make_remote_req(1))
+        )
+        .1,
+        Observation::Denied
+    );
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g_remote, 1, r_inv.invocation, r_slot, make_remote_req(3))
+        )
+        .1,
+        Observation::Denied
+    );
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g_remote, 1, r_inv.invocation, r_slot, make_remote_req(2))
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+
+    // Local-only grant: Call/Deliver/Return succeed, while EVERY Issue is DENIED.
+    let (_, opened_local) = step_frame(
+        &mut broker,
+        &frame(
+            actor(1),
+            Command::Call {
+                api: 0,
+                grant: g_local,
+                declared_slot: 1,
+                approved_slot: 1,
+                arguments: vec![Atom::Data],
+            },
+        ),
+    );
+    let Observation::Opened {
+        call: l_inv,
+        slot: l_slot,
+    } = opened_local
+    else {
+        panic!("expected Opened for local-only grant");
+    };
+    // Even matching origin=0, method=255, credentials=255 is rejected by dispatch::check_request!
+    let forged_sentinel_req = Request {
+        origin: wire::ORIGIN_NONE,
+        method: wire::METHOD_NONE,
+        credentials: wire::CREDENTIALS_NONE,
+        fields: Vec::new(),
+        has_body: false,
+        body: Vec::new(),
+    };
+    let forged_get_req = Request {
+        origin: wire::ORIGIN_NONE,
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        fields: Vec::new(),
+        has_body: false,
+        body: Vec::new(),
+    };
+    for req in [forged_sentinel_req, forged_get_req] {
+        assert_eq!(
+            step_frame(
+                &mut broker,
+                &frame(
+                    adapter(g_local, 1, l_inv.invocation),
+                    Command::Issue {
+                        handle: l_slot,
+                        invocation: l_inv.invocation,
+                        declared_slot: 1,
+                        approved_slot: 1,
+                        request: req,
+                    }
+                )
+            )
+            .1,
+            Observation::Denied
+        );
+    }
+    // Deliver and Return still succeed cleanly on the local-only grant.
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &frame(
+                adapter(g_local, 1, l_inv.invocation),
+                Command::Deliver {
+                    invocation: l_inv.invocation,
+                    value: vec![Atom::Data],
+                }
+            )
+        )
+        .0,
+        i32::from(wire::OBS_DELIVERED)
+    );
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &frame(
+                adapter(g_local, 1, l_inv.invocation),
+                Command::Return {
+                    invocation: l_inv.invocation,
+                    value: vec![Atom::Data],
+                }
+            )
+        )
+        .0,
+        i32::from(wire::OBS_RETURNED)
+    );
+}
+
+#[test]
+fn exact_request_bytes_accounting_across_path_query_header_and_body() {
+    let g = grant(1);
+    let mut rules = Vec::new();
+    let mut next_id = 0usize;
+    rules.push(FieldRule {
+        name: next_id,
+        channel: wire::CHANNEL_PATH,
+        max_bytes: 16,
+        fixed: Some(b"api".to_vec()), // 3 bytes
+    });
+    next_id += 1;
+    wire::push_query_field_rules(&mut rules, &mut next_id, "q", 16, None); // name: 1 byte
+    wire::push_header_field_rules(
+        &mut rules,
+        &mut next_id,
+        "content-type", // name: 12 bytes
+        32,
+        Some(b"application/json"), // val: 16 bytes
+    );
+    // Exact byte sum for q="hi" (2) + body="{\"a\":1}" (7):
+    // 3 + 1 + 2 + 12 + 16 + 7 = 41 bytes!
+    let exact_limit = 3 + 1 + 2 + 12 + 16 + 7;
+    let plan = Plan {
+        origin: wire::ORIGIN_SAME,
+        method: wire::METHOD_POST,
+        credentials: wire::CREDENTIALS_OMIT,
+        request_bytes: exact_limit,
+        fields: rules,
+    };
+
+    let build_req = |q_val: &[u8], body: &[u8]| {
+        let mut fields = Vec::new();
+        let mut fid = 0usize;
+        fields.push(Field {
+            name: fid,
+            channel: wire::CHANNEL_PATH,
+            value: b"api".to_vec(),
+        });
+        fid += 1;
+        wire::push_query_fields(&mut fields, &mut fid, "q", q_val);
+        wire::push_header_fields(&mut fields, &mut fid, "content-type", b"application/json");
+        Request {
+            origin: wire::ORIGIN_SAME,
+            method: wire::METHOD_POST,
+            credentials: wire::CREDENTIALS_OMIT,
+            fields,
+            has_body: true,
+            body: body.to_vec(),
+        }
+    };
+
+    let mut broker = init_broker(g, &[plan], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+
+    // +1 byte over exact limit (42 > 41) MUST be denied!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, build_req(b"hi!", br#"{"a":1}"#))
+        )
+        .1,
+        Observation::Denied
+    );
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, build_req(b"hi", br#"{"a":12}"#))
+        )
+        .1,
+        Observation::Denied
+    );
+    // Exactly equal to limit (41 == 41) MUST be admitted!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, 0, 1, build_req(b"hi", br#"{"a":1}"#))
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}

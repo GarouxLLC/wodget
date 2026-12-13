@@ -20,6 +20,25 @@ pub const CHANNEL_PATH: u8 = 0;
 pub const CHANNEL_QUERY: u8 = 1;
 pub const CHANNEL_HEADER: u8 = 2;
 
+/// Reserved origin sentinel for unapproved / local-only unissuable plans.
+pub const ORIGIN_NONE: usize = 0;
+/// Canonical origin ID for same-origin requests (`location.origin`).
+/// Approved third-party origins receive distinct deterministic IDs `>= 2`.
+pub const ORIGIN_SAME: usize = 1;
+
+pub const METHOD_GET: u8 = 0;
+pub const METHOD_POST: u8 = 1;
+pub const METHOD_PUT: u8 = 2;
+pub const METHOD_PATCH: u8 = 3;
+pub const METHOD_DELETE: u8 = 4;
+/// Uninhabited method sentinel (`> 4`) making a `Plan` mathematically unissuable.
+pub const METHOD_NONE: u8 = 255;
+
+pub const CREDENTIALS_OMIT: u8 = 0;
+pub const CREDENTIALS_SAME_ORIGIN: u8 = 1;
+/// Uninhabited credentials sentinel (`> 1`) paired with `METHOD_NONE` on local-only plans.
+pub const CREDENTIALS_NONE: u8 = 255;
+
 // Error status codes (< 0).
 pub const ERR_UNINITIALIZED: i32 = -1;
 pub const ERR_BAD_INPUT_LEN: i32 = -2;
@@ -896,6 +915,81 @@ pub fn encode_trace_report(out: &mut Vec<u8>, complete: bool, observations: &[Ob
     for &obs in observations {
         encode_observation(out, obs);
     }
+}
+
+/// Returns the canonical uninhabited local-only broker [`Plan`] sentinel
+/// (`origin = 0`, `method = 255`, `credentials = 255`, `request_bytes = 0`,
+/// `fields = []`).
+///
+/// Local-only capabilities retain mediated `Call` / `Return` / `Deliver` /
+/// `Cancel` grants pointing at this plan while
+/// `fetch_boundary_checked::dispatch::check_request` unconditionally denies
+/// every `Issue` attempt (`plan.method > 4 || plan.credentials > 1`).
+pub fn unissuable_local_plan() -> Plan {
+    Plan {
+        origin: ORIGIN_NONE,
+        method: METHOD_NONE,
+        credentials: CREDENTIALS_NONE,
+        request_bytes: 0,
+        fields: Vec::new(),
+    }
+}
+
+/// Appends the canonical two-field broker `FieldRule` pair binding BOTH a query
+/// parameter's exact case-sensitive name (`fixed: Some(param_name.as_bytes())`)
+/// and its bounded value (`fixed: fixed_value`) on `CHANNEL_QUERY`, advancing
+/// `next_field_id` by 2.
+///
+/// For optional query parameters that are omitted at call time, callers still
+/// supply the fixed name field paired with an empty value (`b""`) so
+/// `request.fields.len() == plan.fields.len()`, while omitting the parameter
+/// from the serialized URL query string.
+pub fn push_query_field_rules(
+    rules: &mut Vec<FieldRule>,
+    next_field_id: &mut usize,
+    param_name: &str,
+    max_value_bytes: usize,
+    fixed_value: Option<&[u8]>,
+) {
+    let name_bytes = param_name.as_bytes().to_vec();
+    let name_len = name_bytes.len();
+    rules.push(FieldRule {
+        name: *next_field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: name_len,
+        fixed: Some(name_bytes),
+    });
+    *next_field_id += 1;
+    rules.push(FieldRule {
+        name: *next_field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: max_value_bytes,
+        fixed: fixed_value.map(<[u8]>::to_vec),
+    });
+    *next_field_id += 1;
+}
+
+/// Appends the canonical two-field broker `Field` pair binding BOTH a query
+/// parameter's exact name and its value (or `b""` when omitted) on
+/// `CHANNEL_QUERY`, advancing `next_field_id` by 2.
+pub fn push_query_fields(
+    fields: &mut Vec<Field>,
+    next_field_id: &mut usize,
+    param_name: &str,
+    param_value: &[u8],
+) {
+    fields.push(Field {
+        name: *next_field_id,
+        channel: CHANNEL_QUERY,
+        value: param_name.as_bytes().to_vec(),
+    });
+    *next_field_id += 1;
+    fields.push(Field {
+        name: *next_field_id,
+        channel: CHANNEL_QUERY,
+        value: param_value.to_vec(),
+    });
+    *next_field_id += 1;
 }
 
 /// Appends the canonical two-field broker `FieldRule` pair binding BOTH an HTTP
