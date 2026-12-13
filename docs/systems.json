@@ -30,6 +30,7 @@
                                           "src/providers/neutral/binding.rs",
                                           "src/providers/neutral/fetch_effects.rs",
                                           "src/providers/neutral/fetch_profile.rs",
+                                          "src/providers/neutral/fetch_profile/sources.rs",
                                           "src/main.rs",
                                           "src/server.rs",
                                           "crates/actor-wasm-runtime/src/lib.rs",
