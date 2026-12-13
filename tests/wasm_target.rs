@@ -5358,6 +5358,555 @@ fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallba
     );
 }
 
+#[test]
+fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+
+    // 1. WASM stream non-2xx neutral path must NOT synthesize httpRefusalCode/unavailable
+    //    and MUST fail closed immediately if cap_on_response is not a function.
+    let stream_err_start = shell
+        .find("if (!resp.ok) {\n            if (neutralEval) {")
+        .expect("WASM stream non-2xx neutral branch");
+    let stream_err_end = shell[stream_err_start..]
+        .find("if (neutralEval) {\n            const streamStart = evaluateNeutralStreamStart")
+        .expect("end of WASM stream non-2xx branch");
+    let stream_err_block = &shell[stream_err_start..stream_err_start + stream_err_end];
+    assert!(
+        !stream_err_block.contains("let compPayload = httpRefusalCode(resp.status)"),
+        "WASM stream non-2xx neutral path must never synthesize httpRefusalCode fallback"
+    );
+    assert!(
+        stream_err_block.contains("if (typeof capEx.cap_on_response !== 'function')"),
+        "WASM stream non-2xx neutral path must check typeof capEx.cap_on_response !== 'function'"
+    );
+    assert!(
+        stream_err_block
+            .contains("stream capability missing cap_on_response for non-2xx neutral receipt"),
+        "missing cap_on_response error message missing"
+    );
+    let missing_guard_pos = stream_err_block
+        .find("if (typeof capEx.cap_on_response !== 'function')")
+        .unwrap();
+    let eval_pos = stream_err_block
+        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .unwrap();
+    assert!(
+        missing_guard_pos < eval_pos,
+        "missing cap_on_response must fail closed BEFORE evaluateNeutralResponse"
+    );
+
+    // 2. Trusted-host JS exception path MUST require explicit non-null errCode matching
+    //    the approved neutral completion rule (never accept errCode === null as refused).
+    assert!(
+        !shell.contains("errCode === null || matchesNeutralCompletion("),
+        "trusted-host JS catch block must never treat codeless exceptions as refused"
+    );
+    assert!(
+        shell.contains(
+            "errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)"
+        ),
+        "trusted-host JS catch block must require explicit non-null matching errCode"
+    );
+}
+
+#[test]
+fn pass6_finding_2_non2xx_neutral_stream_enforces_staging_and_chunk_limits() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+
+    assert!(
+        shell.contains(
+            "async function readBoundedStreamBytes(resp, remainingBodyBytes, streamLimits"
+        ),
+        "shared readBoundedStreamBytes helper missing"
+    );
+    let helper_start = shell
+        .find("async function readBoundedStreamBytes(")
+        .unwrap();
+    let helper_end = shell[helper_start..]
+        .find("async function readBoundedResponseBytes(")
+        .expect("end of readBoundedStreamBytes");
+    let helper_body = &shell[helper_start..helper_start + helper_end];
+    assert!(helper_body.contains("STREAM_STAGING_EXCEEDED"));
+    assert!(helper_body.contains("STREAM_CHUNKS_EXCEEDED"));
+    assert!(helper_body.contains("RESPONSE_BUDGET_EXCEEDED"));
+    assert!(helper_body.contains("resp.body.getReader"));
+    assert!(helper_body.contains("resp.arrayBuffer()"));
+
+    // Non-2xx neutral stream branch must read via readBoundedStreamBytes BEFORE cap_on_response & evaluateNeutralResponse.
+    let stream_err_start = shell
+        .find("if (!resp.ok) {\n            if (neutralEval) {")
+        .expect("WASM stream non-2xx neutral branch");
+    let stream_err_end = shell[stream_err_start..]
+        .find("if (neutralEval) {\n            const streamStart = evaluateNeutralStreamStart")
+        .expect("end of WASM stream non-2xx branch");
+    let stream_err_block = &shell[stream_err_start..stream_err_start + stream_err_end];
+    let bounded_pos = stream_err_block
+        .find("await readBoundedStreamBytes(")
+        .expect("readBoundedStreamBytes call in non-2xx neutral stream branch");
+    let cap_resp_pos = stream_err_block
+        .find("callCapWasm2(capEx, 'cap_on_response', resp.status, errBuf)")
+        .expect("cap_on_response after readBoundedStreamBytes");
+    let eval_pos = stream_err_block
+        .find("evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload)")
+        .expect("evaluateNeutralResponse after cap_on_response");
+    assert!(bounded_pos < cap_resp_pos && cap_resp_pos < eval_pos);
+
+    // runWasmCapability catch block must classify STREAM_STAGING_EXCEEDED & STREAM_CHUNKS_EXCEEDED
+    // as budget (for queries/streams) while preserving unknown_completion on dispatched mutations.
+    assert!(shell.contains("msg.includes('STREAM_STAGING_EXCEEDED')"));
+    assert!(shell.contains("msg.includes('STREAM_CHUNKS_EXCEEDED')"));
+}
+
+#[test]
+fn pass6_finding_3_wire_budget_compatibility_and_neutral_v2_uncapped_zero_limits() {
+    // 1. Wire route with tight request_bytes=32, response_bytes=24, optional query param + PATCH body:
+    //    RouteRule keeps exact wire_cfg.request_bytes=32 while broker Plan adds ONLY deterministic
+    //    absent-optional-query + fixed-header overhead so broker admits valid Wire requests.
+    let wire_src = r#"
+app "Pass6 Wire Budget Compat" {
+  layout main;
+  record PatchBody { v: number; }
+  record PatchIn { id: text; tag: option<text>; changes: patch<PatchBody>; }
+  record PatchOut { ok: bool; }
+  union PatchRes { Saved(PatchOut); Rejected; }
+  capability patch_item mutation(PatchIn) -> PatchRes;
+  actor main {
+    uses patch_item;
+    state done: bool = false;
+    action save() {
+      let r = await patch_item(PatchIn { id: "7", tag: null, changes: changes(PatchBody { v: 0 }, PatchBody { v: 1 }) });
+      match (r) {
+        Saved(o) => { set done = o.ok; }
+        Rejected => { set done = false; }
+      }
+    }
+    view { <button on:click={save()}>{done}</button> }
+  }
+}
+"#;
+    let wire_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "PatchBody": { "v": "number" },
+    "PatchIn": { "id": "text", "tag": { "option": "text" }, "changes": { "patch": { "record": "PatchBody" } } },
+    "PatchOut": { "ok": "bool" }
+  },
+  "unions": {
+    "PatchRes": {
+      "Saved": { "record": "PatchOut" },
+      "Rejected": null
+    }
+  },
+  "providers": {
+    "patch_item": {
+      "transport": "wire",
+      "path": "/api/items/{id}",
+      "configuration": {
+        "schema_version": 2,
+        "operation_id": "items.patch",
+        "method": "PATCH",
+        "parameters": [
+          { "field": "id", "location": "path", "name": "id" },
+          { "field": "tag", "location": "query", "name": "tag" }
+        ],
+        "body": { "field": "changes", "nonempty": true },
+        "responses": [
+          { "status": 200, "variant": "Saved", "body": "json", "effect": "applied" },
+          { "status": 409, "variant": "Rejected", "body": "empty", "effect": "not_applied" }
+        ],
+        "request_bytes": 32,
+        "response_bytes": 24
+      }
+    }
+  },
+  "operations": {
+    "patch_item": { "kind": "mutation", "input": { "record": "PatchIn" }, "output": { "record": "PatchRes" }, "binding": "patch_item" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["patch_item"] } }
+}"#,
+    )
+    .unwrap();
+    let wire_bundle = compile_wasm(
+        wire_src,
+        &wire_pol,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile pass6 wire budget compat app");
+    let wire_route = &wire_bundle.manifest.routes[0];
+    assert_eq!(wire_route.request_bytes, 32);
+    assert_eq!(wire_route.response_bytes, 24);
+    assert_eq!(wire_route.max_response_headers, None);
+    // Broker overhead: optional query "tag" (3 + 1 = 4 B) + fixed "content-type: application/json" (12 + 16 = 28 B) = 32 B.
+    assert_eq!(wire_route.plan.request_bytes, 64);
+    assert_eq!(wire_bundle.broker_plans[0].request_bytes, 64);
+
+    // Real Verus-verified broker trace admits valid Wire request whose fields+body=48 B > 32 B
+    // while Wire's own pathname+search+body = 12 + 7 = 19 B <= 32 B!
+    let ag = &wire_bundle.manifest.actor_grants[0];
+    let grant = wire_bundle.broker_policy.declared[ag.declared_slot];
+    let actor = Owner::Actor {
+        actor: grant.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let wire_req = Request {
+        origin: wire_route.plan.origin,
+        method: 3, // PATCH
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 0,
+                channel: 0,
+                value: b"api".to_vec(),
+            },
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"items".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 0,
+                value: b"7".to_vec(),
+            },
+            Field {
+                name: 3,
+                channel: 1,
+                value: b"tag".to_vec(),
+            },
+            Field {
+                name: 4,
+                channel: 1,
+                value: b"-".to_vec(),
+            },
+            Field {
+                name: 5,
+                channel: 2,
+                value: b"content-type".to_vec(),
+            },
+            Field {
+                name: 6,
+                channel: 2,
+                value: b"application/json".to_vec(),
+            },
+        ],
+        has_body: true,
+        body: br#"{"v":1}"#.to_vec(),
+    };
+    let frames = vec![
+        Frame {
+            caller: actor,
+            command: Command::Enter,
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        Frame {
+            caller: Owner::Adapter {
+                grant,
+                instance: 1,
+                generation: 0,
+                invocation: 0,
+            },
+            command: Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                request: wire_req,
+            },
+        },
+    ];
+    let report = execute(
+        &wire_bundle.broker_policy,
+        &wire_bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        100_000,
+    );
+    assert!(report.complete);
+    assert!(
+        matches!(report.observations[2], Observation::Dispatch { .. }),
+        "valid Wire request with tight request_bytes=32 must be admitted by broker: {:?}",
+        report.observations
+    );
+
+    // 2. Neutral revision-2 buffered plan with uncapped request_bytes=0, response_bytes=0:
+    //    RouteRule preserves 0 (uncapped in dom-shell) while broker Plan uses u32::MAX ceiling!
+    let v2_src = r#"
+app "Pass6 Neutral V2 Uncapped" {
+  layout main;
+  capability fetch_v2 query(text) -> text;
+  actor main {
+    uses fetch_v2;
+    resource r: text = fetch_v2("ok");
+    view { <p>{value_or(r.data, "")}</p> }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43603";
+    let v2_plan = json!({
+        "schema_version": 2,
+        "family": "transport",
+        "audience": "v2-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"v2"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 0,
+            "response_bytes": 0,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                ]
+            }
+        }
+    });
+    let checked_v2_plan =
+        neutral_plans::parse(&v2_plan.to_string()).expect("parse rev-2 neutral plan");
+    let v2_plan_digest = checked_v2_plan.digest().to_owned();
+    let inv_plan = neutral_plans::parse(
+        r#"{"schema_version":1,"family":"invocation","audience":"current_invocation","destination":"host:invocation"}"#,
+    )
+    .unwrap();
+    let inv_digest = inv_plan.digest().to_owned();
+    let v2_ports = json!([
+        {"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}},
+        {"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}},
+        {"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}},
+        {"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}
+    ]);
+    let v2_grants = json!({
+        "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+        "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+        "request": {"direction":"egress","family":"transport","audience":"v2-api","destination":origin,"plan_digest":&v2_plan_digest},
+        "response": {"direction":"ingress","family":"transport","audience":"v2-api","destination":origin,"plan_digest":&v2_plan_digest}
+    });
+    let v2_limits = NeutralLimits {
+        bytes: 0,
+        nodes: 0,
+        depth: 8,
+        items: 0,
+    };
+    let v2_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 2,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {},
+        "operations": {
+            "fetch_v2": {
+                "kind": "query",
+                "input": {"kind":"text"},
+                "output": {"kind":"text"},
+                "ports": v2_ports,
+                "limits": v2_limits,
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_v2_contract = neutral_contract::validate(v2_contract.clone()).unwrap();
+    let v2_contract_digest = checked_v2_contract.digest();
+    let dummy_digest = "a".repeat(64);
+    let v2_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "v2.wasm_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &dummy_digest,
+        "source_digest": &dummy_digest,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &v2_contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "fetch_v2": {
+                "contract_digest": &v2_contract_digest,
+                "operation": "fetch_v2",
+                "ports": v2_grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_v2_binding = neutral_binding::validate(
+        v2_manifest.clone(),
+        &BTreeMap::from([(v2_contract_digest.clone(), checked_v2_contract)]),
+    )
+    .unwrap();
+    let v2_inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(v2_contract_digest.clone(), v2_contract)]),
+        bindings: BTreeMap::from([("v2.wasm_cap".into(), v2_manifest)]),
+    })
+    .unwrap();
+    let v2_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "v2.wasm_cap": {
+                "digest": checked_v2_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "fetch_v2": {
+                        "contract_digest": &v2_contract_digest,
+                        "operation": "fetch_v2",
+                        "kind": "query",
+                        "limits": v2_limits,
+                        "ports": v2_grants
+                    }
+                }
+            }
+        },
+        "actors": { "main": { "fetch_v2": { "binding": "v2.wasm_cap", "export": "fetch_v2" } } }
+    }))
+    .unwrap();
+    let v2_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {},
+        "actors": { "main": { "reads": [], "uses": ["fetch_v2"] } },
+        "operations": {
+            "fetch_v2": { "kind": "query", "input": "text", "output": "text", "binding": "fetch_v2" }
+        },
+        "providers": {
+            "fetch_v2": { "transport": "neutral", "configuration": { "binding": "v2.wasm_cap", "export": "fetch_v2" } }
+        }
+    }))
+    .unwrap();
+    let v2_bundle = compile_wasm_neutral(
+        v2_src,
+        &v2_pol,
+        Profile::Legacy,
+        &v2_inputs,
+        &v2_approval,
+        &WasmEmitOptions {
+            neutral_plans: BTreeMap::from([(v2_plan_digest, checked_v2_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pass6 rev-2 uncapped neutral bundle");
+
+    let v2_route = &v2_bundle.manifest.routes[0];
+    assert_eq!(v2_route.request_bytes, 0);
+    assert_eq!(v2_route.response_bytes, 0);
+    assert_eq!(v2_route.plan.request_bytes, u32::MAX as usize);
+    assert_eq!(v2_bundle.broker_plans[0].request_bytes, u32::MAX as usize);
+    assert_eq!(
+        v2_route.max_response_headers,
+        Some(wodget::limits::provider_headers())
+    );
+
+    // Real Verus-verified broker trace admits request against rev-2 uncapped neutral plan!
+    let v2_ag = &v2_bundle.manifest.actor_grants[0];
+    let v2_grant = v2_bundle.broker_policy.declared[v2_ag.declared_slot];
+    let v2_actor = Owner::Actor {
+        actor: v2_grant.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let v2_req = Request {
+        origin: v2_route.plan.origin,
+        method: 0,
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 0,
+                channel: 0,
+                value: b"api".to_vec(),
+            },
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"v2".to_vec(),
+            },
+        ],
+        has_body: false,
+        body: vec![],
+    };
+    let v2_frames = vec![
+        Frame {
+            caller: v2_actor,
+            command: Command::Enter,
+        },
+        Frame {
+            caller: v2_actor,
+            command: Command::Call {
+                api: 0,
+                grant: v2_grant,
+                declared_slot: v2_ag.declared_slot,
+                approved_slot: v2_ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        Frame {
+            caller: Owner::Adapter {
+                grant: v2_grant,
+                instance: 1,
+                generation: 0,
+                invocation: 0,
+            },
+            command: Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: v2_ag.declared_slot,
+                approved_slot: v2_ag.approved_slot,
+                request: v2_req,
+            },
+        },
+    ];
+    let v2_report = execute(
+        &v2_bundle.broker_policy,
+        &v2_bundle.broker_plans,
+        1,
+        0,
+        &v2_frames,
+        100_000,
+    );
+    assert!(v2_report.complete);
+    assert!(
+        matches!(v2_report.observations[2], Observation::Dispatch { .. }),
+        "rev-2 uncapped neutral plan (request_bytes=0) must admit request in broker: {:?}",
+        v2_report.observations
+    );
+
+    // 3. dom-shell.mjs Wire accounting & rev-2 neutral zero-uncapped checks.
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    assert!(shell.contains("const WIRE_MAX_ROUTE_URL_BYTES = 8192;"));
+    assert!(shell.contains("if (route.transport === 'wire') {"));
+    assert!(shell.contains("parsedUrl.pathname + parsedUrl.search"));
+    assert!(shell.contains("return relUrlBytes + bodyBytes <= route.request_bytes;"));
+    assert!(shell.contains("if (route && route.transport === 'wire') {"));
+    assert!(shell.contains("route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.request_bytes === 0"));
+    assert!(shell.contains("route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.response_bytes === 0"));
+}
+
 // ============================================================================
 // REAL HEADLESS CHROMIUM CDP TEST (DUAL INJECTED WASM + JS CAPABILITIES)
 // ============================================================================
@@ -5388,6 +5937,24 @@ fn build_synthetic_cap_wasm(
     on_chunk_rc: i32,
     on_chunk_bytes: &[u8],
 ) -> Vec<u8> {
+    build_synthetic_cap_wasm_opts(
+        start_json,
+        Some((on_response_rc, on_response_bytes)),
+        on_chunk_rc,
+        on_chunk_bytes,
+    )
+}
+
+fn build_synthetic_cap_wasm_opts(
+    start_json: &[u8],
+    on_response: Option<(i32, &[u8])>,
+    on_chunk_rc: i32,
+    on_chunk_bytes: &[u8],
+) -> Vec<u8> {
+    let (export_on_response, on_response_rc, on_response_bytes) = match on_response {
+        Some((rc, bytes)) => (true, rc, bytes),
+        None => (false, 0, &[][..]),
+    };
     fn uleb(mut v: u32, out: &mut Vec<u8>) {
         loop {
             let mut b = (v & 0x7f) as u8;
@@ -5462,8 +6029,8 @@ fn build_synthetic_cap_wasm(
     ];
     push_sec(&mut wasm, 6, &globals);
 
-    // Export section (id=7): memory + 9 ABI functions
-    let exports_spec: &[(&str, u8, u32)] = &[
+    // Export section (id=7): memory + 9 (or 8 without cap_on_response) ABI functions
+    let mut exports_spec: Vec<(&str, u8, u32)> = vec![
         ("memory", 0x02, 0),
         ("cap_abi_version", 0x00, 0),
         ("cap_input_ptr", 0x00, 1),
@@ -5471,12 +6038,14 @@ fn build_synthetic_cap_wasm(
         ("cap_output_len", 0x00, 3),
         ("cap_init_plan", 0x00, 4),
         ("cap_start", 0x00, 5),
-        ("cap_on_response", 0x00, 6),
-        ("cap_on_chunk", 0x00, 7),
-        ("cap_dispose", 0x00, 8),
     ];
+    if export_on_response {
+        exports_spec.push(("cap_on_response", 0x00, 6));
+    }
+    exports_spec.push(("cap_on_chunk", 0x00, 7));
+    exports_spec.push(("cap_dispose", 0x00, 8));
     let mut exports = vec![exports_spec.len() as u8];
-    for &(name, kind, idx) in exports_spec {
+    for &(name, kind, idx) in &exports_spec {
         uleb(name.len() as u32, &mut exports);
         exports.extend_from_slice(name.as_bytes());
         exports.push(kind);
@@ -8423,6 +8992,716 @@ app "Pass5 Strict Cap Failure App" {
     assert_eq!(p5_strict_err_bundle.manifest.origins[&neutral_origin], 2);
 
     // ------------------------------------------------------------------------
+    // Pass 6 Live Bundles (#1 WASM stream missing cap_on_response + trusted-host
+    // JS codeless exception, #2 non-2xx neutral stream staging/chunks limits,
+    // #3 Wire tight budgets + neutral rev-2 uncapped 0/0 budgets)
+    // ------------------------------------------------------------------------
+    let p6_stream_src = r#"
+app "Pass6 Stream Non2xx App" {
+  layout main;
+  record R { out: text; }
+  capability mut_no_resp mutation(text) -> R;
+  capability query_no_resp query(text) -> R;
+  capability mut_bounded mutation(text) -> R;
+  capability query_bounded query(text) -> R;
+  actor main {
+    uses mut_no_resp, query_no_resp, mut_bounded, query_bounded;
+    state mut_no_out: text = "idle";
+    state q_no_out: text = "idle";
+    state mut_bnd_out: text = "idle";
+    state q_bnd_out: text = "idle";
+    action run_mut_no() {
+      set mut_no_out = "pending";
+      await settled r = mut_no_resp("x");
+      match (r) {
+        Returned(v) => { set mut_no_out = "ok:" + v.out; }
+        Failed(_) => { set mut_no_out = "refused"; }
+        Unknown(_) => { set mut_no_out = "unknown"; }
+        Cancelled => { set mut_no_out = "cancelled"; }
+      }
+    }
+    action run_q_no() {
+      set q_no_out = "pending";
+      await settled r = query_no_resp("x");
+      match (r) {
+        Returned(v) => { set q_no_out = "ok:" + v.out; }
+        Failed(_) => { set q_no_out = "failed"; }
+        Unknown(_) => { set q_no_out = "unknown"; }
+        Cancelled => { set q_no_out = "cancelled"; }
+      }
+    }
+    action run_mut_bnd() {
+      set mut_bnd_out = "pending";
+      await settled r = mut_bounded("x");
+      match (r) {
+        Returned(v) => { set mut_bnd_out = "ok:" + v.out; }
+        Failed(_) => { set mut_bnd_out = "refused"; }
+        Unknown(_) => { set mut_bnd_out = "unknown"; }
+        Cancelled => { set mut_bnd_out = "cancelled"; }
+      }
+    }
+    action run_q_bnd() {
+      set q_bnd_out = "pending";
+      await settled r = query_bounded("x");
+      match (r) {
+        Returned(v) => { set q_bnd_out = "ok:" + v.out; }
+        Failed(_) => { set q_bnd_out = "failed"; }
+        Unknown(_) => { set q_bnd_out = "unknown"; }
+        Cancelled => { set q_bnd_out = "cancelled"; }
+      }
+    }
+    view {
+      <button class="btn-p6-mut-no" on:click={run_mut_no()}>MutNo</button>
+      <button class="btn-p6-q-no" on:click={run_q_no()}>QNo</button>
+      <button class="btn-p6-mut-bnd" on:click={run_mut_bnd()}>MutBnd</button>
+      <button class="btn-p6-q-bnd" on:click={run_q_bnd()}>QBnd</button>
+      <span class="p6-mut-no-out">{mut_no_out}</span>
+      <span class="p6-q-no-out">{q_no_out}</span>
+      <span class="p6-mut-bnd-out">{mut_bnd_out}</span>
+      <span class="p6-q-bnd-out">{q_bnd_out}</span>
+    }
+  }
+}
+"#;
+    let p6_stream_start_json = serde_json::to_vec(&json!({
+        "method": 1,
+        "path_segments": ["api", "p6", "stream"],
+        "query_pairs": [],
+        "header_pairs": [["content-type", "application/json"]],
+        "has_body": true,
+        "body_bytes": [123, 125],
+        "credentials": 0,
+        "origin_id": 2,
+        "origin": neutral_origin
+    }))
+    .unwrap();
+    let p6_no_on_resp_wasm = build_synthetic_cap_wasm_opts(&p6_stream_start_json, None, 2, b"");
+    let p6_no_on_resp_digest = sha256_hex(&p6_no_on_resp_wasm);
+    let p6_forbid_on_resp_wasm = build_synthetic_cap_wasm(
+        &p6_stream_start_json,
+        3,
+        br#"{"code":"forbidden","message":"explicit-stream-forbidden"}"#,
+        2,
+        b"",
+    );
+    let p6_forbid_on_resp_digest = sha256_hex(&p6_forbid_on_resp_wasm);
+    let p6_small_err_sha256 = sha256_hex(br#"{"err":"no"}"#);
+    let p6_staging_err_sha256 = sha256_hex(&[b'S'; 40]);
+    let mut p6_chunks_body = vec![b'C'; 20];
+    p6_chunks_body.extend(std::iter::repeat_n(b'D', 20));
+    let p6_chunks_err_sha256 = sha256_hex(&p6_chunks_body);
+    let p6_stream_plan_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "p6-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"p6"},{"kind":"literal","value":"stream"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": {"kind":"fixed","value":"application/json"} },
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 256,
+            "response_bytes": 256,
+            "deadline_ms": 5000,
+            "stream": {
+                "abi": "pn_stream1",
+                "chunk_bytes": 16,
+                "chunks": 2,
+                "staging_bytes": 32
+            },
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"end"}},
+                    {"status":403,"body_sha256":p6_small_err_sha256,"headers":{"x-p6-refused":"forbidden"},"verdict":"not_applied","completion":{"tag":"failed","code":"forbidden"}},
+                    {"status":403,"body_sha256":p6_staging_err_sha256,"headers":{"x-p6-refused":"forbidden"},"verdict":"not_applied","completion":{"tag":"failed","code":"forbidden"}},
+                    {"status":403,"body_sha256":p6_chunks_err_sha256,"headers":{"x-p6-refused":"forbidden"},"verdict":"not_applied","completion":{"tag":"failed","code":"forbidden"}}
+                ]
+            }
+        }
+    });
+    let checked_p6_stream_plan = neutral_plans::parse(&p6_stream_plan_json.to_string()).unwrap();
+    let p6_stream_plan_digest = checked_p6_stream_plan.digest().to_owned();
+    let p6_stream_grants = make_grants(&p6_stream_plan_digest);
+    let p6_stream_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": { "R": {"kind":"record","fields":{"out":{"kind":"text"}}} },
+        "operations": {
+            "op_mut": {
+                "kind": "mutation",
+                "input": {"kind":"text"},
+                "output": {"kind":"named","name":"R"},
+                "ports": neutral_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            },
+            "op_q": {
+                "kind": "query",
+                "input": {"kind":"text"},
+                "output": {"kind":"named","name":"R"},
+                "ports": neutral_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p6_stream_contract =
+        neutral_contract::validate(p6_stream_contract.clone()).unwrap();
+    let p6_stream_contract_digest = checked_p6_stream_contract.digest();
+    let make_p6_stream_binding = |id: &str, digest: &str| -> (NeutralManifest, String) {
+        let m: NeutralManifest = serde_json::from_value(json!({
+            "schema_version": 1,
+            "id": id,
+            "abi": "pn2",
+            "codec": "pn_value1",
+            "delivery": Delivery::Runtime,
+            "trust": Trust::ConfinedWasm,
+            "instance_scope": "invocation",
+            "implementation_digest": digest,
+            "source_digest": digest,
+            "allowed_imports": [],
+            "configuration": {
+                "contract_digest": &p6_stream_contract_digest,
+                "schema": {"kind":"bool"},
+                "custody": "browser",
+                "value": {"tag":"bool","value":false}
+            },
+            "exports": {
+                "op_mut": {
+                    "contract_digest": &p6_stream_contract_digest,
+                    "operation": "op_mut",
+                    "ports": p6_stream_grants
+                },
+                "op_q": {
+                    "contract_digest": &p6_stream_contract_digest,
+                    "operation": "op_q",
+                    "ports": p6_stream_grants
+                }
+            }
+        }))
+        .unwrap();
+        let b = neutral_binding::validate(
+            m.clone(),
+            &BTreeMap::from([(
+                p6_stream_contract_digest.clone(),
+                neutral_contract::validate(p6_stream_contract.clone()).unwrap(),
+            )]),
+        )
+        .unwrap();
+        (m, b.digest().to_owned())
+    };
+    let (p6_no_manifest, p6_no_b_digest) =
+        make_p6_stream_binding("p6.no_on_resp_cap", &p6_no_on_resp_digest);
+    let (p6_forbid_manifest, p6_forbid_b_digest) =
+        make_p6_stream_binding("p6.forbid_cap", &p6_forbid_on_resp_digest);
+    let p6_stream_inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(p6_stream_contract_digest.clone(), p6_stream_contract)]),
+        bindings: BTreeMap::from([
+            ("p6.no_on_resp_cap".into(), p6_no_manifest),
+            ("p6.forbid_cap".into(), p6_forbid_manifest),
+        ]),
+    })
+    .unwrap();
+    let p6_stream_export_grants = json!({
+        "op_mut": {
+            "contract_digest": &p6_stream_contract_digest,
+            "operation": "op_mut",
+            "kind": "mutation",
+            "limits": NeutralLimits::default(),
+            "ports": p6_stream_grants
+        },
+        "op_q": {
+            "contract_digest": &p6_stream_contract_digest,
+            "operation": "op_q",
+            "kind": "query",
+            "limits": NeutralLimits::default(),
+            "ports": p6_stream_grants
+        }
+    });
+    let p6_stream_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "p6.no_on_resp_cap": { "digest": p6_no_b_digest, "delivery": Delivery::Runtime, "trust": Trust::ConfinedWasm, "exports": p6_stream_export_grants },
+            "p6.forbid_cap": { "digest": p6_forbid_b_digest, "delivery": Delivery::Runtime, "trust": Trust::ConfinedWasm, "exports": p6_stream_export_grants }
+        },
+        "actors": {
+            "main": {
+                "mut_no_resp": { "binding": "p6.no_on_resp_cap", "export": "op_mut" },
+                "query_no_resp": { "binding": "p6.no_on_resp_cap", "export": "op_q" },
+                "mut_bounded": { "binding": "p6.forbid_cap", "export": "op_mut" },
+                "query_bounded": { "binding": "p6.forbid_cap", "export": "op_q" }
+            }
+        }
+    }))
+    .unwrap();
+    let p6_stream_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": { "R": { "out": "text" } },
+        "actors": { "main": { "reads": [], "uses": ["mut_no_resp", "query_no_resp", "mut_bounded", "query_bounded"] } },
+        "operations": {
+            "mut_no_resp": { "kind": "mutation", "input": "text", "output": { "record": "R" }, "binding": "mut_no_resp" },
+            "query_no_resp": { "kind": "query", "input": "text", "output": { "record": "R" }, "binding": "query_no_resp" },
+            "mut_bounded": { "kind": "mutation", "input": "text", "output": { "record": "R" }, "binding": "mut_bounded" },
+            "query_bounded": { "kind": "query", "input": "text", "output": { "record": "R" }, "binding": "query_bounded" }
+        },
+        "providers": {
+            "mut_no_resp": { "transport": "neutral", "configuration": { "binding": "p6.no_on_resp_cap", "export": "op_mut" } },
+            "query_no_resp": { "transport": "neutral", "configuration": { "binding": "p6.no_on_resp_cap", "export": "op_q" } },
+            "mut_bounded": { "transport": "neutral", "configuration": { "binding": "p6.forbid_cap", "export": "op_mut" } },
+            "query_bounded": { "transport": "neutral", "configuration": { "binding": "p6.forbid_cap", "export": "op_q" } }
+        }
+    }))
+    .unwrap();
+    let p6_stream_bundle = compile_wasm_neutral(
+        p6_stream_src,
+        &p6_stream_pol,
+        Profile::Legacy,
+        &p6_stream_inputs,
+        &p6_stream_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: BTreeMap::from([(p6_stream_plan_digest, checked_p6_stream_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pass6 p6_stream_bundle");
+    assert_eq!(p6_stream_bundle.manifest.origins[&neutral_origin], 2);
+
+    // Pass 6 #1b: Trusted-host JS capability throwing codeless Error vs explicit { code: 'forbidden' }
+    let p6_js_src = r#"
+app "Pass6 TrustedHost JS Exception App" {
+  layout main;
+  record R { out: text; }
+  capability mut_js mutation(text) -> R;
+  actor main {
+    uses mut_js;
+    state js_out: text = "idle";
+    action run_js(mode: text) {
+      set js_out = "pending";
+      await settled r = mut_js(mode);
+      match (r) {
+        Returned(v) => { set js_out = "ok:" + v.out; }
+        Failed(_) => { set js_out = "refused"; }
+        Unknown(_) => { set js_out = "unknown"; }
+        Cancelled => { set js_out = "cancelled"; }
+      }
+    }
+    view {
+      <button class="btn-p6-js-boom" on:click={run_js("boom")}>Boom</button>
+      <button class="btn-p6-js-forbid" on:click={run_js("forbidden")}>Forbid</button>
+      <span class="p6-js-out">{js_out}</span>
+    }
+  }
+}
+"#;
+    let p6_js_forbid_sha256 = sha256_hex(br#"{"err":"forbid"}"#);
+    let p6_js_plan_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "p6-js-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"p6"},{"kind":"literal","value":"js"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": {"kind":"fixed","value":"application/json"} },
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 256,
+            "response_bytes": 256,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}},
+                    {"status":403,"body_sha256":p6_js_forbid_sha256,"headers":{"x-p6-refused":"forbidden"},"verdict":"not_applied","completion":{"tag":"failed","code":"forbidden"}}
+                ]
+            }
+        }
+    });
+    let checked_p6_js_plan = neutral_plans::parse(&p6_js_plan_json.to_string()).unwrap();
+    let p6_js_plan_digest = checked_p6_js_plan.digest().to_owned();
+    let p6_js_grants = make_grants(&p6_js_plan_digest);
+    let p6_js_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": { "R": {"kind":"record","fields":{"out":{"kind":"text"}}} },
+        "operations": {
+            "mut_js": {
+                "kind": "mutation",
+                "input": {"kind":"text"},
+                "output": {"kind":"named","name":"R"},
+                "ports": neutral_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p6_js_contract = neutral_contract::validate(p6_js_contract.clone()).unwrap();
+    let p6_js_contract_digest = checked_p6_js_contract.digest();
+    let p6_js_impl_digest = "b".repeat(64);
+    let p6_js_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "p6.js_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::TrustedHost,
+        "instance_scope": "invocation",
+        "implementation_digest": &p6_js_impl_digest,
+        "configuration": {
+            "contract_digest": &p6_js_contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "mut_js": {
+                "contract_digest": &p6_js_contract_digest,
+                "operation": "mut_js",
+                "ports": p6_js_grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p6_js_binding = neutral_binding::validate(
+        p6_js_manifest.clone(),
+        &BTreeMap::from([(p6_js_contract_digest.clone(), checked_p6_js_contract)]),
+    )
+    .unwrap();
+    let p6_js_inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(p6_js_contract_digest.clone(), p6_js_contract)]),
+        bindings: BTreeMap::from([("p6.js_cap".into(), p6_js_manifest)]),
+    })
+    .unwrap();
+    let p6_js_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "p6.js_cap": {
+                "digest": checked_p6_js_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::TrustedHost,
+                "exports": {
+                    "mut_js": {
+                        "contract_digest": &p6_js_contract_digest,
+                        "operation": "mut_js",
+                        "kind": "mutation",
+                        "limits": NeutralLimits::default(),
+                        "ports": p6_js_grants
+                    }
+                }
+            }
+        },
+        "actors": { "main": { "mut_js": { "binding": "p6.js_cap", "export": "mut_js" } } }
+    }))
+    .unwrap();
+    let p6_js_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": { "R": { "out": "text" } },
+        "actors": { "main": { "reads": [], "uses": ["mut_js"] } },
+        "operations": {
+            "mut_js": { "kind": "mutation", "input": "text", "output": { "record": "R" }, "binding": "mut_js" }
+        },
+        "providers": {
+            "mut_js": { "transport": "neutral", "configuration": { "binding": "p6.js_cap", "export": "mut_js" } }
+        }
+    }))
+    .unwrap();
+    let p6_js_bundle = compile_wasm_neutral(
+        p6_js_src,
+        &p6_js_pol,
+        Profile::Legacy,
+        &p6_js_inputs,
+        &p6_js_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: BTreeMap::from([(p6_js_plan_digest, checked_p6_js_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pass6 p6_js_bundle");
+
+    // Pass 6 #3a: Wire tight request_bytes=32 & response_bytes=24 (body-only response, relative URL+body request)
+    let p6_wire_src = r#"
+app "Pass6 Wire Tight Budget App" {
+  layout main;
+  record PatchBody { v: text; }
+  record PatchIn { id: text; tag: option<text>; changes: patch<PatchBody>; }
+  record PatchOut { ok: bool; }
+  union PatchRes { Saved(PatchOut); Rejected; }
+  capability patch_p6 mutation(PatchIn) -> PatchRes;
+  actor main {
+    uses patch_p6;
+    state w_out: text = "idle";
+    action run_ok() {
+      set w_out = "pending";
+      await settled r = patch_p6(PatchIn { id: "7", tag: null, changes: changes(PatchBody { v: "" }, PatchBody { v: "a" }) });
+      match (r) {
+        Returned(res) => {
+          match (res) {
+            Saved(v) => { set w_out = if v.ok then "ok" else "false"; }
+            Rejected => { set w_out = "rejected"; }
+          }
+        }
+        Failed(_) => { set w_out = "failed"; }
+        Unknown(_) => { set w_out = "unknown"; }
+        Cancelled => { set w_out = "cancelled"; }
+      }
+    }
+    action run_big() {
+      set w_out = "pending";
+      await settled r = patch_p6(PatchIn { id: "7", tag: null, changes: changes(PatchBody { v: "" }, PatchBody { v: "01234567890123456789" }) });
+      match (r) {
+        Returned(_) => { set w_out = "ok"; }
+        Failed(_) => { set w_out = "failed"; }
+        Unknown(_) => { set w_out = "unknown"; }
+        Cancelled => { set w_out = "cancelled"; }
+      }
+    }
+    view {
+      <button class="btn-p6-wire-ok" on:click={run_ok()}>Ok</button>
+      <button class="btn-p6-wire-big" on:click={run_big()}>Big</button>
+      <span class="p6-wire-out">{w_out}</span>
+    }
+  }
+}
+"#;
+    let p6_wire_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "PatchBody": { "v": "text" },
+    "PatchIn": { "id": "text", "tag": { "option": "text" }, "changes": { "patch": { "record": "PatchBody" } } },
+    "PatchOut": { "ok": "bool" }
+  },
+  "unions": {
+    "PatchRes": {
+      "Saved": { "record": "PatchOut" },
+      "Rejected": null
+    }
+  },
+  "providers": {
+    "patch_p6": {
+      "transport": "wire",
+      "path": "/api/p6/items/{id}",
+      "configuration": {
+        "schema_version": 2,
+        "operation_id": "p6.patch",
+        "method": "PATCH",
+        "parameters": [
+          { "field": "id", "location": "path", "name": "id" },
+          { "field": "tag", "location": "query", "name": "tag" }
+        ],
+        "body": { "field": "changes", "nonempty": true },
+        "responses": [
+          { "status": 200, "variant": "Saved", "body": "json", "effect": "applied" },
+          { "status": 409, "variant": "Rejected", "body": "empty", "effect": "not_applied" }
+        ],
+        "request_bytes": 32,
+        "response_bytes": 24
+      }
+    }
+  },
+  "operations": {
+    "patch_p6": { "kind": "mutation", "input": { "record": "PatchIn" }, "output": { "record": "PatchRes" }, "binding": "patch_p6" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["patch_p6"] } }
+}"#,
+    )
+    .unwrap();
+    let p6_wire_bundle = compile_wasm_embed(p6_wire_src, &p6_wire_pol, Profile::Legacy)
+        .expect("compile pass6 p6_wire_bundle");
+
+    // Pass 6 #3b: Neutral rev-2 buffered plan with uncapped request_bytes=0 & response_bytes=0
+    let p6_v2_src = r#"
+app "Pass6 Neutral V2 Uncapped App" {
+  layout main;
+  record R { out: text; }
+  capability fetch_v2 query(text) -> R;
+  actor main {
+    uses fetch_v2;
+    state v2_out: text = "idle";
+    action run_v2() {
+      set v2_out = "pending";
+      await settled r = fetch_v2("go");
+      match (r) {
+        Returned(v) => { set v2_out = "ok:" + v.out; }
+        Failed(_) => { set v2_out = "failed"; }
+        Unknown(_) => { set v2_out = "unknown"; }
+        Cancelled => { set v2_out = "cancelled"; }
+      }
+    }
+    view {
+      <button class="btn-p6-v2-go" on:click={run_v2()}>V2</button>
+      <span class="p6-v2-out">{v2_out}</span>
+    }
+  }
+}
+"#;
+    let p6_v2_plan_json = json!({
+        "schema_version": 2,
+        "family": "transport",
+        "audience": "p6-v2-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"p6"},{"kind":"literal","value":"v2"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 0,
+            "response_bytes": 0,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                ]
+            }
+        }
+    });
+    let checked_p6_v2_plan = neutral_plans::parse(&p6_v2_plan_json.to_string()).unwrap();
+    let p6_v2_plan_digest = checked_p6_v2_plan.digest().to_owned();
+    let p6_v2_grants = make_grants(&p6_v2_plan_digest);
+    let p6_v2_limits = NeutralLimits {
+        bytes: 0,
+        nodes: 0,
+        depth: 8,
+        items: 0,
+    };
+    let p6_v2_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 2,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": { "R": {"kind":"record","fields":{"out":{"kind":"text"}}} },
+        "operations": {
+            "fetch_v2": {
+                "kind": "query",
+                "input": {"kind":"text"},
+                "output": {"kind":"named","name":"R"},
+                "ports": neutral_ports,
+                "limits": p6_v2_limits,
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p6_v2_contract = neutral_contract::validate(p6_v2_contract.clone()).unwrap();
+    let p6_v2_contract_digest = checked_p6_v2_contract.digest();
+    let p6_v2_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "p6.v2_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &cap_digest,
+        "source_digest": &cap_digest,
+        "allowed_imports": &pinned_wasi_imports,
+        "configuration": {
+            "contract_digest": &p6_v2_contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "fetch_v2": {
+                "contract_digest": &p6_v2_contract_digest,
+                "operation": "fetch_v2",
+                "ports": p6_v2_grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_p6_v2_binding = neutral_binding::validate(
+        p6_v2_manifest.clone(),
+        &BTreeMap::from([(p6_v2_contract_digest.clone(), checked_p6_v2_contract)]),
+    )
+    .unwrap();
+    let p6_v2_inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(p6_v2_contract_digest.clone(), p6_v2_contract)]),
+        bindings: BTreeMap::from([("p6.v2_cap".into(), p6_v2_manifest)]),
+    })
+    .unwrap();
+    let p6_v2_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "p6.v2_cap": {
+                "digest": checked_p6_v2_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "fetch_v2": {
+                        "contract_digest": &p6_v2_contract_digest,
+                        "operation": "fetch_v2",
+                        "kind": "query",
+                        "limits": p6_v2_limits,
+                        "ports": p6_v2_grants
+                    }
+                }
+            }
+        },
+        "actors": { "main": { "fetch_v2": { "binding": "p6.v2_cap", "export": "fetch_v2" } } }
+    }))
+    .unwrap();
+    let p6_v2_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": { "R": { "out": "text" } },
+        "actors": { "main": { "reads": [], "uses": ["fetch_v2"] } },
+        "operations": {
+            "fetch_v2": { "kind": "query", "input": "text", "output": { "record": "R" }, "binding": "fetch_v2" }
+        },
+        "providers": {
+            "fetch_v2": { "transport": "neutral", "configuration": { "binding": "p6.v2_cap", "export": "fetch_v2" } }
+        }
+    }))
+    .unwrap();
+    let p6_v2_bundle = compile_wasm_neutral(
+        p6_v2_src,
+        &p6_v2_pol,
+        Profile::Legacy,
+        &p6_v2_inputs,
+        &p6_v2_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: BTreeMap::from([(p6_v2_plan_digest, checked_p6_v2_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pass6 p6_v2_bundle");
+    let p6_v2_origin_id = p6_v2_bundle.manifest.origins[&neutral_origin];
+
+    // ------------------------------------------------------------------------
     // Bundle D (Finding #9 + Pass 3 #8): Real `wodget serve` standalone WASM
     // bundle WITH approved third-party origin in manifest.origins + HTTP CSP!
     // ------------------------------------------------------------------------
@@ -8713,6 +9992,10 @@ import {{ mount as mountP5Budget }} from '/p5-budget/dom-shell.mjs';
 import {{ mount as mountP5Stream }} from '/p5-stream/dom-shell.mjs';
 import {{ mount as mountP5EarlyEof }} from '/p5-early-eof/dom-shell.mjs';
 import {{ mount as mountP5StrictErr }} from '/p5-strict-err/dom-shell.mjs';
+import {{ mount as mountP6Stream }} from '/p6-stream/dom-shell.mjs';
+import {{ mount as mountP6Js }} from '/p6-js/dom-shell.mjs';
+import {{ mount as mountP6Wire }} from '/p6-wire/dom-shell.mjs';
+import {{ mount as mountP6V2 }} from '/p6-v2/dom-shell.mjs';
 
 const p4Handle = await mountP4(document.getElementById('p4-root'), {{
   config: '/p4/manifest.json',
@@ -9701,6 +10984,259 @@ async function runPass5LiveChecks() {{
   }};
 }}
 
+async function runPass6LiveChecks() {{
+  const waitFor = async (pred, timeoutMs = 4000) => {{
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {{
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 15));
+    }}
+    return false;
+  }};
+  const encUtf8 = new TextEncoder();
+
+  // --- Pass 6 #1a & #2: WASM stream non-2xx missing cap_on_response AND staging/chunks enforcement ---
+  let streamMode = 'small';
+  const sHost = document.createElement('div');
+  sHost.hidden = true;
+  document.body.appendChild(sHost);
+  const sH = await mountP6Stream(sHost, {{
+    config: '/p6-stream/manifest.json',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/p6/stream')) {{
+          let chunks;
+          if (streamMode === 'staging') chunks = ['S'.repeat(40)];
+          else if (streamMode === 'chunks') chunks = ['C'.repeat(20), 'D'.repeat(20)];
+          else chunks = ['{{"err":"no"}}'];
+          const body = new ReadableStream({{
+            start(controller) {{
+              for (const c of chunks) controller.enqueue(encUtf8.encode(c));
+              controller.close();
+            }},
+          }});
+          return new Response(body, {{
+            status: 403,
+            headers: {{ 'x-p6-refused': 'forbidden' }},
+          }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+    capabilities: {{
+      'p6.no_on_resp_cap': {{ kind: 'wasm', url: '/p6-stream/no_on_resp_cap.wasm', opId: 0, stream: true }},
+      'p6.forbid_cap': {{ kind: 'wasm', url: '/p6-stream/forbid_cap.wasm', opId: 0, stream: true }},
+    }},
+  }});
+
+  streamMode = 'small';
+  sHost.querySelector('.btn-p6-mut-no').click();
+  await waitFor(() => !['idle', 'pending'].includes(sHost.querySelector('.p6-mut-no-out')?.textContent || ''));
+  const mutNoRespOut = sHost.querySelector('.p6-mut-no-out')?.textContent || '';
+
+  sHost.querySelector('.btn-p6-q-no').click();
+  await waitFor(() => !['idle', 'pending'].includes(sHost.querySelector('.p6-q-no-out')?.textContent || ''));
+  const qNoRespOut = sHost.querySelector('.p6-q-no-out')?.textContent || '';
+  const noRespErrors = sH.getStats().lastErrors.slice();
+
+  streamMode = 'staging';
+  sHost.querySelector('.btn-p6-mut-bnd').click();
+  await waitFor(() => !['idle', 'pending'].includes(sHost.querySelector('.p6-mut-bnd-out')?.textContent || ''));
+  const mutStagingOut = sHost.querySelector('.p6-mut-bnd-out')?.textContent || '';
+
+  streamMode = 'chunks';
+  sHost.querySelector('.btn-p6-mut-bnd').click();
+  await waitFor(() => !['idle', 'pending'].includes(sHost.querySelector('.p6-mut-bnd-out')?.textContent || ''));
+  const mutChunksOut = sHost.querySelector('.p6-mut-bnd-out')?.textContent || '';
+
+  streamMode = 'staging';
+  sHost.querySelector('.btn-p6-q-bnd').click();
+  await waitFor(() => !['idle', 'pending'].includes(sHost.querySelector('.p6-q-bnd-out')?.textContent || ''));
+  const qStagingOut = sHost.querySelector('.p6-q-bnd-out')?.textContent || '';
+
+  streamMode = 'small';
+  sHost.querySelector('.btn-p6-mut-bnd').click();
+  await waitFor(() => !['idle', 'pending'].includes(sHost.querySelector('.p6-mut-bnd-out')?.textContent || ''));
+  const mutValidRefusedOut = sHost.querySelector('.p6-mut-bnd-out')?.textContent || '';
+  const streamStats = sH.getStats();
+  sH.unmount();
+  sHost.remove();
+
+  // --- Pass 6 #1b: Trusted-host JS exception with no .code vs explicit {{ code: 'forbidden' }} ---
+  const jHost = document.createElement('div');
+  jHost.hidden = true;
+  document.body.appendChild(jHost);
+  const jH = await mountP6Js(jHost, {{
+    config: '/p6-js/manifest.json',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/p6/js')) {{
+          return new Response('{{"err":"forbid"}}', {{
+            status: 403,
+            headers: {{ 'x-p6-refused': 'forbidden' }},
+          }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+    capabilities: {{
+      'p6.js_cap': {{
+        kind: 'js',
+        create: (ctx) => ({{
+          invoke: async (arg) => {{
+            await ctx.transport.fetch('{neutral_origin}/api/p6/js', {{
+              method: 'POST',
+              headers: {{ 'content-type': 'application/json' }},
+              body: '{{}}',
+            }});
+            if (arg === 'boom') throw new Error('boom');
+            const e = new Error('explicit-forbidden');
+            e.code = 'forbidden';
+            throw e;
+          }},
+        }}),
+      }},
+    }},
+  }});
+  jHost.querySelector('.btn-p6-js-boom').click();
+  await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
+  const jsBoomOut = jHost.querySelector('.p6-js-out')?.textContent || '';
+  jHost.querySelector('.btn-p6-js-forbid').click();
+  await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
+  const jsForbidOut = jHost.querySelector('.p6-js-out')?.textContent || '';
+  jH.unmount();
+  jHost.remove();
+
+  // --- Pass 6 #3a: Wire tight request_bytes=32 & response_bytes=24 with long origin + extra headers ---
+  let wireFetchHits = 0;
+  let wireRespMode = 'small';
+  const wHost = document.createElement('div');
+  wHost.hidden = true;
+  document.body.appendChild(wHost);
+  const wH = await mountP6Wire(wHost, {{
+    config: '/p6-wire/manifest.json',
+    wir: '/p6-wire/app.wir',
+    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/p6/items/')) {{
+          wireFetchHits += 1;
+          const bodyText = wireRespMode === 'big'
+            ? '{{"ok":true,"extra":"01234567890123456789"}}'
+            : '{{"ok":true}}';
+          return new Response(bodyText, {{
+            status: 200,
+            headers: {{
+              'content-type': 'application/json',
+              'x-wire-pad': 'W'.repeat(120),
+            }},
+          }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+  }});
+  wHost.querySelector('.btn-p6-wire-ok').click();
+  await waitFor(() => !['idle', 'pending'].includes(wHost.querySelector('.p6-wire-out')?.textContent || ''));
+  const wireOkOut = wHost.querySelector('.p6-wire-out')?.textContent || '';
+  const wireOkHits = wireFetchHits;
+
+  wHost.querySelector('.btn-p6-wire-big').click();
+  await waitFor(() => !['idle', 'pending'].includes(wHost.querySelector('.p6-wire-out')?.textContent || ''));
+  const wireBigReqOut = wHost.querySelector('.p6-wire-out')?.textContent || '';
+  const wireBigReqHits = wireFetchHits;
+
+  wireRespMode = 'big';
+  wHost.querySelector('.btn-p6-wire-ok').click();
+  await waitFor(() => !['idle', 'pending'].includes(wHost.querySelector('.p6-wire-out')?.textContent || ''));
+  const wireBigRespOut = wHost.querySelector('.p6-wire-out')?.textContent || '';
+  const wireStats = wH.getStats();
+  wH.unmount();
+  wHost.remove();
+
+  // --- Pass 6 #3b: Neutral rev-2 buffered plan with request_bytes=0 & response_bytes=0 (uncapped) ---
+  const v2Host = document.createElement('div');
+  v2Host.hidden = true;
+  document.body.appendChild(v2Host);
+  const v2H = await mountP6V2(v2Host, {{
+    config: '/p6-v2/manifest.json',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/p6/v2')) {{
+          return new Response(JSON.stringify({{ out: 'V2UncappedOK' }}), {{
+            status: 200,
+            headers: {{
+              'content-type': 'application/json',
+              'x-v2-pad': 'V'.repeat(80),
+            }},
+          }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+    capabilities: {{
+      'p6.v2_cap': {{
+        kind: 'wasm',
+        url: '/nested/sub/app/gateway_capability_wasm.wasm',
+        plan: {{
+          version: 1,
+          ops: [{{
+            op_id: 0,
+            kind: 'http',
+            origin_id: {p6_v2_origin_id},
+            method: 'GET',
+            credentials: 0,
+            path_template: '/api/p6/v2',
+            fixed_headers: [],
+            body_mode: 'none',
+            max_body_bytes: 0,
+            max_response_bytes: 4096,
+          }}],
+        }},
+        opId: 0,
+      }},
+    }},
+  }});
+  v2Host.querySelector('.btn-p6-v2-go').click();
+  await waitFor(() => !['idle', 'pending'].includes(v2Host.querySelector('.p6-v2-out')?.textContent || ''));
+  const v2UncappedOut = v2Host.querySelector('.p6-v2-out')?.textContent || '';
+  const v2WasmCapCalls = v2H.getStats().wasmCapCalls;
+  v2H.unmount();
+  v2Host.remove();
+
+  return {{
+    finding1: {{
+      mutNoRespOut,
+      qNoRespOut,
+      qNoRespProtocolErr: noRespErrors.some((e) => e.code === 'protocol' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
+      mutNoRespUnknownErr: noRespErrors.some((e) => e.code === 'unknown_completion' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
+      jsBoomOut,
+      jsForbidOut,
+    }},
+    finding2: {{
+      mutStagingOut,
+      mutChunksOut,
+      qStagingOut,
+      mutValidRefusedOut,
+      hasStagingErr: streamStats.lastErrors.some((e) => String(e.message || '').includes('STREAM_STAGING_EXCEEDED')),
+      hasChunksErr: streamStats.lastErrors.some((e) => String(e.message || '').includes('STREAM_CHUNKS_EXCEEDED')),
+      qStagingBudgetCode: streamStats.lastErrors.some((e) => e.code === 'budget' && String(e.message || '').includes('STREAM_STAGING_EXCEEDED')),
+    }},
+    finding3: {{
+      wireOkOut,
+      wireOkHits,
+      wireBigReqOut,
+      wireBigReqHits,
+      wireReqBudgetErr: wireStats.lastErrors.some((e) => String(e.message || '').includes('REQUEST_BUDGET_EXCEEDED')),
+      wireBigRespOut,
+      wireRespBudgetErr: wireStats.lastErrors.some((e) => String(e.message || '').includes('RESPONSE_BUDGET_EXCEEDED')),
+      v2UncappedOut,
+      v2WasmCapCalls,
+    }},
+  }};
+}}
+
 globalThis.__REM_HARNESS__ = Object.freeze({{
   p4Handle,
   multiHandle,
@@ -9711,6 +11247,7 @@ globalThis.__REM_HARNESS__ = Object.freeze({{
   runOver4100BrokerFrames,
   runPass4LiveChecks,
   runPass5LiveChecks,
+  runPass6LiveChecks,
 }});
 document.documentElement.dataset.ready = 'true';
 "#
@@ -9978,6 +11515,114 @@ document.documentElement.dataset.ready = 'true';
     static_files.insert(
         "/p5-strict-err/codeless_err_cap.wasm".to_owned(),
         ("application/wasm", codeless_err_cap_wasm),
+    );
+    static_files.insert(
+        "/p6-stream/app.wir".to_owned(),
+        ("application/octet-stream", p6_stream_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/p6-stream/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p6_stream_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p6-stream/manifest.json".to_owned(),
+        (
+            "application/json",
+            p6_stream_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p6-stream/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/p6-stream/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm.clone()),
+    );
+    static_files.insert(
+        "/p6-stream/no_on_resp_cap.wasm".to_owned(),
+        ("application/wasm", p6_no_on_resp_wasm),
+    );
+    static_files.insert(
+        "/p6-stream/forbid_cap.wasm".to_owned(),
+        ("application/wasm", p6_forbid_on_resp_wasm),
+    );
+    static_files.insert(
+        "/p6-js/app.wir".to_owned(),
+        ("application/octet-stream", p6_js_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/p6-js/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p6_js_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p6-js/manifest.json".to_owned(),
+        (
+            "application/json",
+            p6_js_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p6-js/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/p6-js/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm.clone()),
+    );
+    static_files.insert(
+        "/p6-wire/app.wir".to_owned(),
+        ("application/octet-stream", p6_wire_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/p6-wire/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p6_wire_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p6-wire/manifest.json".to_owned(),
+        (
+            "application/json",
+            p6_wire_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/runtime/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/p6-v2/app.wir".to_owned(),
+        ("application/octet-stream", p6_v2_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/p6-v2/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p6_v2_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p6-v2/manifest.json".to_owned(),
+        (
+            "application/json",
+            p6_v2_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p6-v2/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/p6-v2/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm.clone()),
     );
     static_files.insert(
         "/p5-strict-err/explicit_unavail_cap.wasm".to_owned(),
@@ -11204,6 +12849,121 @@ document.documentElement.dataset.ready = 'true';
             "Pass 5 #3: expected 2 malformed capability failure payload errors (malformed + codeless): {p5_live}"
         );
 
+        // --- Pass 6 Live Chromium Checks (Findings #1, #2, #3) ---
+        let p6_live = cdp.eval_promise("window.__REM_HARNESS__.runPass6LiveChecks()")?;
+        assert_eq!(
+            p6_live["finding1"]["mutNoRespOut"].as_str(),
+            Some("unknown"),
+            "Pass 6 #1a: non-2xx neutral stream mutation missing cap_on_response must settle as Outcome::Unknown (never refused): {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding1"]["mutNoRespUnknownErr"].as_bool(),
+            Some(true),
+            "Pass 6 #1a: expected unknown_completion missing cap_on_response error: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding1"]["qNoRespOut"].as_str(),
+            Some("failed"),
+            "Pass 6 #1a: non-2xx neutral stream query missing cap_on_response must fail: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding1"]["qNoRespProtocolErr"].as_bool(),
+            Some(true),
+            "Pass 6 #1a: expected protocol missing cap_on_response error on query: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding1"]["jsBoomOut"].as_str(),
+            Some("unknown"),
+            "Pass 6 #1b: trusted-host JS codeless Error('boom') on dispatched mutation must settle as Outcome::Unknown (never refused): {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding1"]["jsForbidOut"].as_str(),
+            Some("refused"),
+            "Pass 6 #1b: trusted-host JS explicit matching {{ code: 'forbidden' }} must settle as refused: {p6_live}"
+        );
+
+        assert_eq!(
+            p6_live["finding2"]["mutStagingOut"].as_str(),
+            Some("unknown"),
+            "Pass 6 #2a: non-2xx neutral stream exceeding staging_bytes on mutation must settle as Outcome::Unknown (never refused): {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding2"]["mutChunksOut"].as_str(),
+            Some("unknown"),
+            "Pass 6 #2b: non-2xx neutral stream exceeding max_chunks via chunk_bytes split on mutation must settle as Outcome::Unknown (never refused): {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding2"]["qStagingOut"].as_str(),
+            Some("failed"),
+            "Pass 6 #2c: non-2xx neutral stream exceeding staging_bytes on query must fail: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding2"]["qStagingBudgetCode"].as_bool(),
+            Some(true),
+            "Pass 6 #2c: non-2xx neutral stream staging violation on query must settle with code='budget': {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding2"]["mutValidRefusedOut"].as_str(),
+            Some("refused"),
+            "Pass 6 #2d: non-2xx neutral stream within staging/chunks limits with matching cap_on_response must settle as refused: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding2"]["hasStagingErr"].as_bool(),
+            Some(true),
+            "Pass 6 #2: expected STREAM_STAGING_EXCEEDED error: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding2"]["hasChunksErr"].as_bool(),
+            Some(true),
+            "Pass 6 #2: expected STREAM_CHUNKS_EXCEEDED error: {p6_live}"
+        );
+
+        assert_eq!(
+            p6_live["finding3"]["wireOkOut"].as_str(),
+            Some("ok"),
+            "Pass 6 #3a: valid Wire call with tight request_bytes=32 and response_bytes=24 must succeed despite origin + extra headers: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["wireOkHits"].as_u64(),
+            Some(1),
+            "Pass 6 #3a: expected 1 fetch hit for valid Wire call: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["wireBigReqOut"].as_str(),
+            Some("failed"),
+            "Pass 6 #3a: Wire request with pathname+search+body > 32 must fail: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["wireBigReqHits"].as_u64(),
+            Some(1),
+            "Pass 6 #3a: oversized Wire request must be rejected BEFORE fetch (0 new hits): {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["wireReqBudgetErr"].as_bool(),
+            Some(true),
+            "Pass 6 #3a: expected REQUEST_BUDGET_EXCEEDED on oversized Wire request: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["wireBigRespOut"].as_str(),
+            Some("unknown"),
+            "Pass 6 #3a: Wire response body > 24 B on dispatched mutation must settle as Outcome::Unknown: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["wireRespBudgetErr"].as_bool(),
+            Some(true),
+            "Pass 6 #3a: expected RESPONSE_BUDGET_EXCEEDED on oversized Wire response body: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["v2UncappedOut"].as_str(),
+            Some("ok:V2UncappedOK"),
+            "Pass 6 #3b: neutral rev-2 buffered plan with request_bytes=0 & response_bytes=0 must succeed: {p6_live}"
+        );
+        assert_eq!(
+            p6_live["finding3"]["v2WasmCapCalls"].as_u64(),
+            Some(1),
+            "Pass 6 #3b: expected 1 wasmCapCall for rev-2 uncapped neutral route: {p6_live}"
+        );
+
         assert_eq!(
             rem_state.unauthorized_hits.load(Ordering::SeqCst),
             0,
@@ -11304,7 +13064,7 @@ document.documentElement.dataset.ready = 'true';
         );
 
         println!(
-            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS pass3QueryPresence=PASS pass3NeutralEvalAndDeadline=PASS pass3ActorDocLinks=PASS pass3ConfinedAdapterDenied=PASS pass3WireV2RawAndDupKey=PASS pass3ActorPrefsAndMaxBytes=PASS pass3VerifySnapshotToctou=PASS pass3ServeThirdPartyCsp=PASS pass4Preload=PASS pass4BrokerLifecycle=PASS pass4WireReqQuery=PASS pass4EmptyGrants=PASS pass4NeutralTypedAndStream=PASS pass5Budgets=PASS pass5StreamEofStagingSplit=PASS pass5StrictCapFailure=PASS"
+            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS pass3QueryPresence=PASS pass3NeutralEvalAndDeadline=PASS pass3ActorDocLinks=PASS pass3ConfinedAdapterDenied=PASS pass3WireV2RawAndDupKey=PASS pass3ActorPrefsAndMaxBytes=PASS pass3VerifySnapshotToctou=PASS pass3ServeThirdPartyCsp=PASS pass4Preload=PASS pass4BrokerLifecycle=PASS pass4WireReqQuery=PASS pass4EmptyGrants=PASS pass4NeutralTypedAndStream=PASS pass5Budgets=PASS pass5StreamEofStagingSplit=PASS pass5StrictCapFailure=PASS pass6TypedNon2xxAndJsExc=PASS pass6Non2xxStreamBounds=PASS pass6WireAndNeutralV2Budgets=PASS"
         );
         Ok(())
     })();

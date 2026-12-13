@@ -239,16 +239,6 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
   const preloadedWasmCaps = new Map();
   const compiledWasmCaps = new Map();
 
-  function concatByteChunks(chunks, totalBytes) {
-    const out = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const c of chunks) {
-      out.set(c, offset);
-      offset += c.byteLength;
-    }
-    return out;
-  }
-
   function findApprovedManifestCap(bindingName, opName, capKey = null) {
     const approvedCaps = Array.isArray(config.capabilities && config.capabilities.approved)
       ? config.capabilities.approved
@@ -730,34 +720,49 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
 
           if (!resp.ok) {
             if (neutralEval) {
-              const errBuf = await readBoundedResponseBytes(resp, remainingBodyBytes);
-              if (!isEffectLive(ef.id, ctrl)) {
+              if (typeof capEx.cap_on_response !== 'function') {
+                try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+                cancelBrokerEffect(ef.id);
+                deliverError(
+                  ef.id,
+                  isMutation ? 'unknown_completion' : 'protocol',
+                  'stream capability missing cap_on_response for non-2xx neutral receipt',
+                );
+                return;
+              }
+              const errRead = await readBoundedStreamBytes(
+                resp,
+                remainingBodyBytes,
+                streamLimits,
+                () => isEffectLive(ef.id, ctrl),
+                maxRespBytes,
+              );
+              if (errRead.cancelled || !isEffectLive(ef.id, ctrl)) {
                 cancelBrokerEffect(ef.id);
                 return;
               }
-              let compKind = 'failed';
-              let compPayload = httpRefusalCode(resp.status) || 'unavailable';
+              const errBuf = errRead.bytes;
+              let compKind;
+              let compPayload;
               let errMessage = `HTTP ${resp.status}`;
-              if (typeof capEx.cap_on_response === 'function') {
-                const onErrResp = callCapWasm2(capEx, 'cap_on_response', resp.status, errBuf);
-                if (onErrResp.rc === 3) {
-                  const decoded = decodeStrictCapFailure(onErrResp.out);
-                  if (!decoded.ok) {
-                    cancelBrokerEffect(ef.id);
-                    deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'malformed capability failure payload');
-                    return;
-                  }
-                  compKind = 'failed';
-                  compPayload = decoded.code;
-                  errMessage = decoded.message || `HTTP ${resp.status}`;
-                } else if (onErrResp.rc === 2) {
-                  compKind = 'ok';
-                  compPayload = dec.decode(onErrResp.out);
-                } else {
+              const onErrResp = callCapWasm2(capEx, 'cap_on_response', resp.status, errBuf);
+              if (onErrResp.rc === 3) {
+                const decoded = decodeStrictCapFailure(onErrResp.out);
+                if (!decoded.ok) {
                   cancelBrokerEffect(ef.id);
-                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', `cap_on_response unexpected rc=${onErrResp.rc}`);
+                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'malformed capability failure payload');
                   return;
                 }
+                compKind = 'failed';
+                compPayload = decoded.code;
+                errMessage = decoded.message || `HTTP ${resp.status}`;
+              } else if (onErrResp.rc === 2) {
+                compKind = 'ok';
+                compPayload = dec.decode(onErrResp.out);
+              } else {
+                cancelBrokerEffect(ef.id);
+                deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', `cap_on_response unexpected rc=${onErrResp.rc}`);
+                return;
               }
               const evalRes = await evaluateNeutralResponse(route, resp, errBuf, compKind, compPayload);
               if (!isEffectLive(ef.id, ctrl)) {
@@ -1164,7 +1169,10 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
       cancelBrokerEffect(ef.id);
       if (!wasLive) return;
       const msg = String(err && err.message || err);
-      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED') || msg.includes('REQUEST_BUDGET_EXCEEDED');
+      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED')
+        || msg.includes('REQUEST_BUDGET_EXCEEDED')
+        || msg.includes('STREAM_STAGING_EXCEEDED')
+        || msg.includes('STREAM_CHUNKS_EXCEEDED');
       const code = (isMutation && dispatched && !refused)
         ? 'unknown_completion'
         : (isBudget ? 'budget' : 'unavailable');
@@ -1422,7 +1430,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         const errCode = (err && typeof err.code === 'string' && err.code) ? err.code : null;
         if (lastNeutralEval && lastNeutralEval.matched && lastNeutralEval.rule.verdict === 'not_applied'
           && lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'failed'
-          && (errCode === null || matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode))) {
+          && errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)) {
           refused = true;
           deliverError(ef.id, lastNeutralEval.rule.completion.code || 'denied', msg);
           return;
@@ -1609,8 +1617,22 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
 
   const DEFAULT_MAX_RESPONSE_HEADERS = 1024;
   const NEUTRAL_MAX_TRANSPORT_URL_BYTES = 65536;
+  const WIRE_MAX_ROUTE_URL_BYTES = 8192;
+
+  function concatByteChunks(chunks, totalBytes) {
+    const out = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return out;
+  }
 
   function getRouteResponseLimit(route) {
+    if (route && route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.response_bytes === 0) {
+      return null;
+    }
     if (route && typeof route.response_bytes === 'number' && Number.isFinite(route.response_bytes) && route.response_bytes >= 0) {
       return route.response_bytes;
     }
@@ -1628,8 +1650,17 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
   }
 
   function measureResponseHeaders(resp, route, maxRespBytes = getRouteResponseLimit(route)) {
-    const maxHeaders = getRouteMaxResponseHeaders(route);
     const hasByteLimit = typeof maxRespBytes === 'number' && Number.isFinite(maxRespBytes) && maxRespBytes >= 0;
+    if (route && route.transport === 'wire') {
+      return {
+        ok: true,
+        headerCount: 0,
+        headerBytes: 0,
+        remainingBodyBytes: hasByteLimit ? maxRespBytes : null,
+        reason: null,
+      };
+    }
+    const maxHeaders = getRouteMaxResponseHeaders(route);
     let headerCount = 0;
     let headerBytes = 0;
     if (resp && resp.headers) {
@@ -1703,13 +1734,31 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       return true;
     }
     const wireReq = canonical && canonical.wireReq ? canonical.wireReq : canonical;
+    const bodyBytes = wireReq && wireReq.body ? wireReq.body.byteLength : 0;
+    if (route.transport === 'wire') {
+      let relUrlBytes = 0;
+      if (canonical && typeof canonical.url === 'string' && canonical.url.length > 0) {
+        try {
+          const parsedUrl = new URL(canonical.url);
+          relUrlBytes = enc.encode(parsedUrl.pathname + parsedUrl.search).byteLength;
+        } catch {
+          return false;
+        }
+      }
+      if (relUrlBytes > WIRE_MAX_ROUTE_URL_BYTES) {
+        return false;
+      }
+      return relUrlBytes + bodyBytes <= route.request_bytes;
+    }
     const urlBytes = canonical && typeof canonical.url === 'string'
       ? enc.encode(canonical.url).byteLength
       : 0;
     if (route.transport === 'neutral' && urlBytes > NEUTRAL_MAX_TRANSPORT_URL_BYTES) {
       return false;
     }
-    const bodyBytes = wireReq && wireReq.body ? wireReq.body.byteLength : 0;
+    if (route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.request_bytes === 0) {
+      return true;
+    }
     let headerBytes = 0;
     const hdrs = canonical && canonical.init ? canonical.init.headers : null;
     if (hdrs) {
@@ -1728,6 +1777,88 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       fieldTotal += f.value ? f.value.byteLength : 0;
     }
     return fieldTotal <= route.request_bytes;
+  }
+
+  async function readBoundedStreamBytes(resp, remainingBodyBytes, streamLimits, isLive = () => true, maxRespBytes = remainingBodyBytes) {
+    const hasBodyLimit = typeof remainingBodyBytes === 'number' && Number.isFinite(remainingBodyBytes) && remainingBodyBytes >= 0;
+    const maxChunks = streamLimits && typeof streamLimits.max_chunks === 'number' && streamLimits.max_chunks > 0
+      ? streamLimits.max_chunks
+      : null;
+    const maxChunkBytes = streamLimits && typeof streamLimits.max_chunk_bytes === 'number' && streamLimits.max_chunk_bytes > 0
+      ? streamLimits.max_chunk_bytes
+      : null;
+    const stagingBytes = streamLimits && typeof streamLimits.staging_bytes === 'number' && streamLimits.staging_bytes > 0
+      ? streamLimits.staging_bytes
+      : null;
+    const displayMaxBytes = (typeof maxRespBytes === 'number' && Number.isFinite(maxRespBytes) && maxRespBytes >= 0)
+      ? maxRespBytes
+      : remainingBodyBytes;
+    let receivedChunks = 0;
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (!isLive()) {
+            try { await reader.cancel(); } catch {}
+            return { cancelled: true, bytes: null };
+          }
+          if (done) break;
+          if (value === undefined || value === null) continue;
+          const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
+          if (u8.byteLength === 0) {
+            receivedChunks += 1;
+            if (maxChunks !== null && receivedChunks > maxChunks) {
+              try { await reader.cancel(); } catch {}
+              throw new Error(`STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+            }
+            continue;
+          }
+          if (stagingBytes !== null && u8.byteLength > stagingBytes) {
+            try { await reader.cancel(); } catch {}
+            throw new Error(`STREAM_STAGING_EXCEEDED: native chunk ${u8.byteLength} exceeded ${stagingBytes} staging_bytes`);
+          }
+          total += u8.byteLength;
+          if (hasBodyLimit && total > remainingBodyBytes) {
+            try { await reader.cancel(); } catch {}
+            throw new Error(`RESPONSE_BUDGET_EXCEEDED: stream exceeded ${displayMaxBytes} bytes`);
+          }
+          const sliceSize = maxChunkBytes !== null ? maxChunkBytes : u8.byteLength;
+          for (let off = 0; off < u8.byteLength; off += sliceSize) {
+            receivedChunks += 1;
+            if (maxChunks !== null && receivedChunks > maxChunks) {
+              try { await reader.cancel(); } catch {}
+              throw new Error(`STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+            }
+          }
+          chunks.push(u8.slice());
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      return { cancelled: false, bytes: concatByteChunks(chunks, total) };
+    }
+    const ab = await resp.arrayBuffer();
+    if (!isLive()) return { cancelled: true, bytes: null };
+    const out = new Uint8Array(ab);
+    if (hasBodyLimit && out.byteLength > remainingBodyBytes) {
+      throw new Error(`RESPONSE_BUDGET_EXCEEDED: stream exceeded ${displayMaxBytes} bytes`);
+    }
+    if (stagingBytes !== null && out.byteLength > stagingBytes) {
+      throw new Error(`STREAM_STAGING_EXCEEDED: native chunk ${out.byteLength} exceeded ${stagingBytes} staging_bytes`);
+    }
+    if (out.byteLength > 0) {
+      const sliceSize = maxChunkBytes !== null ? maxChunkBytes : out.byteLength;
+      for (let off = 0; off < out.byteLength; off += sliceSize) {
+        receivedChunks += 1;
+        if (maxChunks !== null && receivedChunks > maxChunks) {
+          throw new Error(`STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+        }
+      }
+    }
+    return { cancelled: false, bytes: out };
   }
 
   async function readBoundedResponseBytes(resp, maxBytes) {

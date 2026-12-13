@@ -901,8 +901,12 @@ pub fn derive_broker_with_neutral(
                         },
                     })
                     .collect();
+                let complete_buffered_v2 =
+                    checked_plan.plan().schema_version == 2 && t.stream.is_none();
                 let req_bytes = t.request_bytes;
-                let resp_bytes = if t.response_bytes > 0 {
+                let resp_bytes = if complete_buffered_v2 && t.response_bytes == 0 {
+                    0
+                } else if t.response_bytes > 0 {
                     t.response_bytes
                 } else {
                     contract_limits.map(|l| l.bytes).unwrap_or(0)
@@ -1384,11 +1388,48 @@ pub fn derive_broker_with_neutral(
                     .and_then(|o| origins.get(o).copied())
                     .unwrap_or(ORIGIN_SAME);
 
+                let plan_request_bytes = if group.transport == "neutral" {
+                    if group.request_bytes == 0 {
+                        // Revision-2 buffered neutral plans use 0 for uncapped transport
+                        // `request_bytes`; use `u32::MAX` for the broker's u32-encoded
+                        // `Plan.request_bytes` while `checkRequestByteBudget` still enforces
+                        // `NEUTRAL_MAX_TRANSPORT_URL_BYTES = 65536`.
+                        u32::MAX as usize
+                    } else {
+                        group.request_bytes.min(u32::MAX as usize)
+                    }
+                } else if group.transport == "wire" {
+                    // Wire charges `utf8(pathname + search) + utf8(body) <= wire_cfg.request_bytes`
+                    // without charging fixed headers (`content-type: application/json`) or absent
+                    // optional query presence tags (`name` + `'-'`). Add only that deterministic
+                    // broker-field overhead to `Plan.request_bytes` while keeping
+                    // `RouteRule.request_bytes` equal to exact `wire_cfg.request_bytes`.
+                    let wire_broker_overhead: usize = group
+                        .query_rules
+                        .iter()
+                        .filter(|q| !q.required)
+                        .map(|q| q.name.len().saturating_add(1))
+                        .sum::<usize>()
+                        .saturating_add(
+                            group
+                                .header_rules
+                                .iter()
+                                .map(|h| h.name.len().saturating_add(h.max_bytes))
+                                .sum::<usize>(),
+                        );
+                    group
+                        .request_bytes
+                        .saturating_add(wire_broker_overhead)
+                        .min(u32::MAX as usize)
+                } else {
+                    group.request_bytes.min(u32::MAX as usize)
+                };
+
                 (
                     origin_id,
                     group.method_code,
                     group.credentials,
-                    group.request_bytes,
+                    plan_request_bytes,
                     fields,
                     wire_fields,
                 )
@@ -1443,7 +1484,7 @@ pub fn derive_broker_with_neutral(
             },
             ndjson: group.is_ndjson,
             operations: group.ops.into_iter().collect(),
-            request_bytes: plan_request_bytes,
+            request_bytes: group.request_bytes,
             response_bytes: group.response_bytes,
             max_response_headers: group.max_response_headers,
             query_params: group.query_rules,

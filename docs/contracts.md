@@ -145,28 +145,41 @@ admission, including denying `print_page`):
   (`!matches!(field_ty, Type::Option(_))`), using printable-ASCII `-`/`=`
   presence tags for `option<T>` Wire query params vs. `required: true` for
   non-optional Wire and neutral query keys that reject missing/`null` before
-  broker `Issue` and preserve empty `""` as `?q=` — and `CHANNEL_HEADER`, exact
-  neutral `request_bytes` over serialized absolute URL + headers + body before
-  `fetch` (`checkRequestByteBudget`), `deadline_ms` abort timers, response
-  header count (`max_response_headers` / 1024, skipping `set-cookie`) and
-  header+body `response_bytes` accounting (`measureResponseHeaders`,
-  subtracting header bytes from remaining body bytes across buffered and
-  streaming reads), split `stream_limits` (`staging_bytes` ->
-  `STREAM_STAGING_EXCEEDED`, splitting native chunks `<= staging_bytes` into
-  `<= max_chunk_bytes` slices counted against `max_chunks`, plus optional
-  contract `max_items` and `max_bytes`), browser `readerDone === true` EOF
-  verification (rejecting early capability `eof` with unread trailing bytes),
-  and `redirect: 'error'` on every fetch path), lowers full Wire plans (path
+  broker `Issue` and preserve empty `""` as `?q=` — and `CHANNEL_HEADER`,
+  transport-accurate request/response budgets (`checkRequestByteBudget`: neutral
+  charges serialized absolute URL + headers + body with the 65,536-byte URL
+  ceiling and revision-2 buffered uncapped `request_bytes: 0` /
+  `response_bytes: 0` with broker `Plan.request_bytes = u32::MAX`, while Wire
+  charges relative `pathname + search` + body against `route.request_bytes`
+  with the 8,192-byte URL ceiling and adds only deterministic
+  optional-query/fixed-header broker-field overhead to `Plan.request_bytes`),
+  `deadline_ms` abort timers, neutral response header count
+  (`max_response_headers` / 1024, skipping `set-cookie`) and header+body
+  `response_bytes` accounting (`measureResponseHeaders`, subtracting header
+  bytes from remaining body bytes across buffered and streaming neutral reads
+  while keeping Wire `response_bytes` body-only), split `stream_limits`
+  (`staging_bytes` -> `STREAM_STAGING_EXCEEDED`, splitting native chunks
+  `<= staging_bytes` into `<= max_chunk_bytes` slices counted against
+  `max_chunks`, plus optional contract `max_items` and `max_bytes`, enforced on
+  both 2xx and non-2xx neutral stream responses via `readBoundedStreamBytes`
+  before receipt evaluation), browser `readerDone === true` EOF verification
+  (rejecting early capability `eof` with unread trailing bytes), and
+  `redirect: 'error'` on every fetch path), lowers full Wire plans (path
   `{param}` substitution with traversal rejection, query mappings, body
   projection/`changes`, Wire v2 response receipts delivered raw through
   `actor_deliver_tagged_response` without JS `JSON.parse`/`JSON.stringify`,
   bodyless `GET`) and verified `CheckedPlan::digest()` `Transport::Neutral`
-  plans (including lowered `neutral_responses` evaluators that run
-  `cap_on_response` first with strict failure decoding
-  (`decodeStrictCapFailure`, rejecting malformed/codeless `rc = 3` payloads
-  with no `'unavailable'` fallback) to verify typed completion before settling
-  a `not_applied` refusal and verify stream EOF `body_sha256`/`end` rules over
-  complete browser-EOF bytes before `brokerReturn`/`completeStream`,
+  plans (including lowered `neutral_responses` evaluators that require an
+  explicit typed failure completion before settling any `not_applied` refusal —
+  running `cap_on_response` first on WASM buffered and non-2xx stream
+  responses, failing closed immediately when a stream capability omits
+  `cap_on_response` rather than synthesizing `httpRefusalCode`, rejecting
+  malformed/codeless `rc = 3` payloads via `decodeStrictCapFailure` with no
+  `'unavailable'` fallback, and requiring an explicit non-null matching
+  `err.code` on trusted-host JS exceptions so codeless throws retain
+  `Outcome::Unknown` on dispatched mutations — and verify stream EOF
+  `body_sha256`/`end` rules over complete browser-EOF bytes before
+  `brokerReturn`/`completeStream`,
   `--provider-plan` CLI flag; `--flow-contract` fails closed on `--target=wasm
   providers-compile`), issues synchronous idempotent broker `Cancel` on
   `ef.k === 2` and `unmount()`, invokes broker `Dispose` (`Owner::Host`,
