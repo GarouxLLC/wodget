@@ -8,6 +8,41 @@ use std::{
     time::Duration,
 };
 
+const WASM_BUNDLE_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
+const WASM_BUNDLE_CSP_WITH_FONTS: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'";
+
+fn is_regular_non_symlink(path: &std::path::Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    let reparse = {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    };
+    #[cfg(not(windows))]
+    let reparse = false;
+    meta.is_file() && !meta.file_type().is_symlink() && !reparse
+}
+
+/// Validates a root-level `.wasm` filename (`/<ASCII [A-Za-z0-9._-]+>.wasm`)
+/// without path separators, backslashes, null bytes, leading dots, or `..`.
+fn safe_root_wasm_filename(path: &str) -> Option<&str> {
+    let name = path.strip_prefix('/')?;
+    let stem = name.strip_suffix(".wasm")?;
+    if stem.is_empty()
+        || name.len() > 255
+        || name.starts_with('.')
+        || name.contains("..")
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(name)
+}
+
 pub fn serve(directory: PathBuf, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     serve_mode(directory, listener, false, Some("Wodget"))
@@ -22,6 +57,16 @@ pub fn serve_crm(directory: PathBuf, port: u16) -> std::io::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     serve_mode(directory, listener, true, Some("Synthetic CRM"))
 }
+struct ServeState {
+    directory: PathBuf,
+    port: u16,
+    fixture: Option<std::sync::Mutex<crate::fixture::Fixture>>,
+    routes: Vec<crate::web::navigation::Plan>,
+    assets: std::collections::BTreeMap<String, crate::assets::delivery::ServedAsset>,
+    base: crate::web::ApplicationBase,
+    wasm_csp: Option<&'static str>,
+}
+
 fn serve_mode(
     directory: PathBuf,
     listener: TcpListener,
@@ -29,14 +74,44 @@ fn serve_mode(
     announce: Option<&str>,
 ) -> std::io::Result<()> {
     let fixture = if crm {
-        Some(Arc::new(std::sync::Mutex::new(
-            crate::fixture::Fixture::default(),
-        )))
+        Some(std::sync::Mutex::new(crate::fixture::Fixture::default()))
     } else {
         None
     };
-    let directory = Arc::new(directory.canonicalize()?);
-    let assets = Arc::new(crate::assets::delivery::capture(&directory)?);
+    let directory = directory.canonicalize()?;
+    let assets = crate::assets::delivery::capture(&directory)?;
+    let wasm_manifest_file = directory.join("manifest.json");
+    let wasm_bundle = (is_regular_non_symlink(&directory.join("dom-shell.mjs"))
+        || is_regular_non_symlink(&wasm_manifest_file))
+        && !directory.join("app.js").is_file();
+    let wasm_csp: Option<&'static str> = if wasm_bundle {
+        if assets.values().any(|asset| asset.mime.starts_with("font/")) {
+            Some(WASM_BUNDLE_CSP_WITH_FONTS)
+        } else {
+            Some(WASM_BUNDLE_CSP)
+        }
+    } else {
+        None
+    };
+    #[derive(serde::Deserialize)]
+    struct WasmServeManifest {
+        #[serde(default)]
+        base_path: Option<String>,
+        #[serde(default)]
+        navigation_routes: Vec<crate::web::navigation::Plan>,
+    }
+    let wasm_manifest = if wasm_bundle && is_regular_non_symlink(&wasm_manifest_file) {
+        let mut bytes = Vec::new();
+        fs::File::open(&wasm_manifest_file)?
+            .take(2_000_001)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 2_000_000 {
+            return Err(std::io::Error::other("wasm manifest too large"));
+        }
+        Some(serde_json::from_slice::<WasmServeManifest>(&bytes).map_err(std::io::Error::other)?)
+    } else {
+        None
+    };
     let application = directory.join("application.json");
     let base = if application.exists() {
         #[derive(serde::Deserialize)]
@@ -58,10 +133,14 @@ fn serve_mode(
             return Err(std::io::Error::other("unsupported application manifest"));
         }
         crate::web::ApplicationBase::parse(&application.base).map_err(std::io::Error::other)?
+    } else if let Some(base_path) = wasm_manifest
+        .as_ref()
+        .and_then(|manifest| manifest.base_path.as_deref())
+    {
+        crate::web::ApplicationBase::parse(base_path).map_err(std::io::Error::other)?
     } else {
         crate::web::ApplicationBase::default()
     };
-    let base = Arc::new(base);
     let feature_file = directory.join("features.json");
     if feature_file.exists() {
         let mut bytes = Vec::new();
@@ -85,10 +164,11 @@ fn serve_mode(
             return Err(std::io::Error::other("route manifest too large"));
         }
         serde_json::from_slice(&fs::read(route_file)?).map_err(std::io::Error::other)?
+    } else if let Some(manifest) = wasm_manifest {
+        manifest.navigation_routes
     } else {
         vec![]
     };
-    let routes = Arc::new(routes);
     let port = listener.local_addr()?.port();
     if let Some(name) = announce {
         println!(
@@ -97,29 +177,26 @@ fn serve_mode(
             base.as_str()
         );
     }
+    let state = Arc::new(ServeState {
+        directory,
+        port,
+        fixture,
+        routes,
+        assets,
+        base,
+        wasm_csp,
+    });
     let (tx, rx) = std::sync::mpsc::sync_channel::<TcpStream>(8);
     let rx = Arc::new(std::sync::Mutex::new(rx));
     for _ in 0..4 {
         let rx = rx.clone();
-        let root = directory.clone();
-        let fixture = fixture.clone();
-        let routes = routes.clone();
-        let assets = assets.clone();
-        let base = base.clone();
+        let state = state.clone();
         std::thread::spawn(move || {
             loop {
                 let stream = { rx.lock().expect("receiver lock").recv() };
                 match stream {
                     Ok(stream) => {
-                        let _ = handle(
-                            stream,
-                            root.clone(),
-                            port,
-                            fixture.clone(),
-                            routes.clone(),
-                            assets.clone(),
-                            base.clone(),
-                        );
+                        let _ = handle(stream, state.clone());
                     }
                     Err(_) => break,
                 }
@@ -131,15 +208,14 @@ fn serve_mode(
     }
     Ok(())
 }
-fn handle(
-    mut stream: TcpStream,
-    directory: Arc<PathBuf>,
-    port: u16,
-    fixture: Option<Arc<std::sync::Mutex<crate::fixture::Fixture>>>,
-    routes: Arc<Vec<crate::web::navigation::Plan>>,
-    assets: Arc<std::collections::BTreeMap<String, crate::assets::delivery::ServedAsset>>,
-    base: Arc<crate::web::ApplicationBase>,
-) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> {
+    let directory = &state.directory;
+    let port = state.port;
+    let fixture = state.fixture.as_ref();
+    let routes = &state.routes;
+    let assets = &state.assets;
+    let base = &state.base;
+    let wasm_csp = state.wasm_csp;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(3)))?;
     let mut header = Vec::new();
@@ -198,7 +274,7 @@ fn handle(
         && !(method == "PATCH"
             || method == "DELETE"
             || method == "POST" && path.ends_with("/restore"))
-        && let Some(fixture) = fixture.as_ref()
+        && let Some(fixture) = fixture
     {
         if method != "GET" {
             return response(
@@ -351,31 +427,57 @@ fn handle(
         );
     };
     if let Some(asset) = path.strip_prefix('/').and_then(|path| assets.get(path)) {
-        return response(
+        return response_with_csp(
             &mut stream,
             "200 OK",
             &asset.mime,
             &asset.bytes,
             method == "HEAD",
+            wasm_csp,
         );
     }
-    let (file, mime) = match path {
-        "/" | "/index.html" => ("index.html", "text/html; charset=utf-8"),
-        "/app.js" => ("app.js", "text/javascript; charset=utf-8"),
-        "/app.mjs" if directory.join("app.mjs").is_file() => {
-            ("app.mjs", "text/javascript; charset=utf-8")
+    if let Some(wasm_file) = safe_root_wasm_filename(path) {
+        let full = directory.join(wasm_file);
+        if is_regular_non_symlink(&full)
+            && let Ok(body) = fs::read(full)
+        {
+            return response_with_csp(
+                &mut stream,
+                "200 OK",
+                "application/wasm",
+                &body,
+                method == "HEAD",
+                wasm_csp,
+            );
         }
-        "/ir.json" => ("ir.json", "application/json; charset=utf-8"),
-        "/modules.json" => ("modules.json", "application/json; charset=utf-8"),
-        "/ses.js" => ("ses.js", "text/javascript; charset=utf-8"),
-        "/app.css" => ("app.css", "text/css; charset=utf-8"),
-        "/ast.json" => ("ast.json", "application/json"),
+        return response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            b"Not found",
+            method == "HEAD",
+        );
+    }
+    let (file, mime, reject_symlink) = match path {
+        "/" | "/index.html" => ("index.html", "text/html; charset=utf-8", false),
+        "/app.js" => ("app.js", "text/javascript; charset=utf-8", false),
+        "/app.mjs" if directory.join("app.mjs").is_file() => {
+            ("app.mjs", "text/javascript; charset=utf-8", false)
+        }
+        "/dom-shell.mjs" => ("dom-shell.mjs", "text/javascript; charset=utf-8", true),
+        "/manifest.json" => ("manifest.json", "application/json; charset=utf-8", true),
+        "/app.wir" => ("app.wir", "application/octet-stream", true),
+        "/ir.json" => ("ir.json", "application/json; charset=utf-8", false),
+        "/modules.json" => ("modules.json", "application/json; charset=utf-8", false),
+        "/ses.js" => ("ses.js", "text/javascript; charset=utf-8", false),
+        "/app.css" => ("app.css", "text/css; charset=utf-8", false),
+        "/ast.json" => ("ast.json", "application/json", false),
         // Only present in the isolated real-browser test build.
-        "/browser-test.js" => ("browser-test.js", "text/javascript; charset=utf-8"),
-        "/routes.json" => ("routes.json", "application/json"),
-        "/features.json" => ("features.json", "application/json"),
+        "/browser-test.js" => ("browser-test.js", "text/javascript; charset=utf-8", false),
+        "/routes.json" => ("routes.json", "application/json", false),
+        "/features.json" => ("features.json", "application/json", false),
         _ if routes.iter().any(|r| r.matches_path(path)) => {
-            ("index.html", "text/html; charset=utf-8")
+            ("index.html", "text/html; charset=utf-8", false)
         }
         _ => {
             return response(
@@ -387,8 +489,25 @@ fn handle(
             );
         }
     };
-    match fs::read(directory.join(file)) {
-        Ok(body) => response(&mut stream, "200 OK", mime, &body, method == "HEAD"),
+    let full = directory.join(file);
+    if reject_symlink && !is_regular_non_symlink(&full) {
+        return response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            b"Not found",
+            method == "HEAD",
+        );
+    }
+    match fs::read(full) {
+        Ok(body) => response_with_csp(
+            &mut stream,
+            "200 OK",
+            mime,
+            &body,
+            method == "HEAD",
+            wasm_csp,
+        ),
         Err(_) => response(
             &mut stream,
             "404 Not Found",
@@ -405,13 +524,70 @@ fn response(
     body: &[u8],
     head: bool,
 ) -> std::io::Result<()> {
+    response_with_csp(stream, status, mime, body, head, None)
+}
+fn response_with_csp(
+    stream: &mut TcpStream,
+    status: &str,
+    mime: &str,
+    body: &[u8],
+    head: bool,
+    csp: Option<&str>,
+) -> std::io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n",
         body.len()
     )?;
+    if let Some(policy) = csp {
+        write!(stream, "Content-Security-Policy: {policy}\r\n")?;
+    }
+    write!(stream, "Connection: close\r\n\r\n")?;
     if !head {
         stream.write_all(body)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_root_wasm_filename;
+
+    #[test]
+    fn root_wasm_filename_validation_accepts_safe_ascii_and_rejects_traversal() {
+        for valid in [
+            "/actor_wasm_runtime.wasm",
+            "/actor_wasm_runtime_core.wasm",
+            "/fetch_broker_wasm.wasm",
+            "/gateway_capability_wasm.wasm",
+            "/cap-v1.0.wasm",
+            "/A9_z-0.1.wasm",
+        ] {
+            assert_eq!(safe_root_wasm_filename(valid), Some(&valid[1..]), "{valid}");
+        }
+        let too_long = format!("/{}.wasm", "a".repeat(251));
+        for rejected in [
+            "",
+            "actor_wasm_runtime.wasm",
+            "/.wasm",
+            "/.hidden.wasm",
+            "/..wasm",
+            "/a..b.wasm",
+            "/a..wasm",
+            "/nested/secret.wasm",
+            "//actor_wasm_runtime.wasm",
+            "/../secret.wasm",
+            "/..\\secret.wasm",
+            "/sub\\secret.wasm",
+            "/evil\0.wasm",
+            "/%2e%2e/secret.wasm",
+            "/space name.wasm",
+            "/evil.WASM",
+            "/evil.wasm.js",
+            "/café.wasm",
+            too_long.as_str(),
+        ] {
+            assert_eq!(safe_root_wasm_filename(rejected), None, "{rejected:?}");
+        }
+    }
 }
