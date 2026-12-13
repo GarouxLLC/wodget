@@ -22,35 +22,55 @@ The WebAssembly target replaces compiled actor JavaScript (`app.js`) and Secure
 ECMAScript (`ses.js`) with two isolated WebAssembly linear-memory planes plus an
 ultra-thin ES module DOM shell (`dom-shell.mjs`):
 
-1. **Actor Plane (`actor_wasm_runtime.wasm` + `app.wir`)**:
+1. **Actor Plane (`actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` + `app.wir`)**:
    - The compiler lowers checked Wodget programs (`crate::check::Checked`)
-     directly into deterministic `WIR1` v3 binary IR (`app.wir`, no `ir.json`
-     round-trip), including event activation metadata and stream EOF support.
-   - `actor_wasm_runtime.wasm` (`wasm32-wasip1 --release`, `560,587 B` raw /
-     `201,730 B` gzip, `#[forbid(unsafe_code)]` core) executes actor state,
-     derived values, `$fn`, actions, resumable `await`, resource families,
-     incremental streams, keyed VDOM diffing, and the pure-Rust in-WASM
-     document engine (`crates/actor-wasm-runtime/src/doc_engine.rs` — Markdown
-     and plain-text parsing, selection/block/inline/table editor sessions, and
-     export) inside isolated WASM linear memory.
+     directly into deterministic `WIR1` v4 binary IR (`app.wir`, single encoder
+     in `src/backends/wasm/ir_encode.rs`, no `ir.json` round-trip) with a
+     deduplicated `StringTable` (`u32` string indices, backwards-compatible with
+     v1/v2/v3), event activation metadata, and stream EOF support.
+   - `crates/actor-wasm-runtime/` (`wasm32-wasip1 --release`,
+     `#[forbid(unsafe_code)]` core, zero external crate dependencies,
+     `-zstack-size=131072` -> `192 KiB` / 3-page initial linear memory) builds
+     in two feature-gated profiles (`default = ["doc-engine"]`):
+     - **`actor_wasm_runtime_core.wasm`** (`--no-default-features`,
+       `395,490 B` raw / `145,480 B` gzip, `-29.5%` raw vs. full baseline) for
+       apps that do not use document engine features (`runtime_profile: "core"`,
+       `needs_doc_engine: false`).
+     - **`actor_wasm_runtime.wasm`** (full, `611,379 B` raw / `216,524 B` gzip)
+       for apps using the pure-Rust in-WASM document engine
+       (`crates/actor-wasm-runtime/src/doc_engine.rs` — Markdown and plain-text
+       parsing, selection/block/inline/table editor sessions, and export).
+   - Executes actor state, derived values (with cross-commit memoization),
+     `$fn`, actions, resumable `await`, resource families, incremental streams,
+     and keyed VDOM diffing (`Arc<Program>` zero-clone view rendering, `O(log n)`
+     `IndexedMap`/`IndexedSet` keyed-`{#each}`/listener indexing, and
+     `Arc`-shared `Value::List`/`Value::Record`/`locals` snapshots) inside
+     isolated WASM linear memory.
    - Imports only 4 no-op WASI preview1 shims (`environ_get`,
      `environ_sizes_get`, `fd_write`, `proc_exit`) — **zero** `fetch`, DOM,
      `window`, or `eval` imports.
 2. **Verified Security Broker Plane (`fetch_broker_wasm.wasm`)**:
    - Compiles the unmodified Verus-verified `O(1)` incremental `Machine::step`
-     from `crates/fetch-boundary-checked/` into a separate WASM instance.
+     from `crates/fetch-boundary-checked/` into a separate WASM instance
+     (`65,107 B` raw / `24,761 B` gzip, `-zstack-size=65536` -> `128 KiB` /
+     2-page initial linear memory, `-88.2%` vs. default 1,088 KiB stack floor).
    - Enforces declared/approved grants, one-shot invocation custody,
      lifetime/generation retirement, request shape/origin/method/field rules,
      and `broker_check_data` data-only return verification.
-3. **Ultra-Thin DOM Shell (`dom-shell.mjs`)**:
+3. **Modular, Tree-Shaken DOM Shell (`dom-shell.mjs`)**:
+   - Emitted per-app from 8 focused Rust submodules
+     (`src/backends/wasm/dom_shell/{core,drag,canvas,timers,history,services,documents,caps}.rs`)
+     guided by `DomShellFeatures::from_checked` (`dom_shell::emit_for`),
+     omitting unused adapters (cutting `dom-shell.mjs` by **18–72% raw**, down
+     to `42.4 KB` raw / `11.9 KB` gzip for `ui-controls`).
    - Clean ES module exporting `mount(rootEl, hostEnv)` and
      `verifyWasmCapability(spec)` with **zero** `app.js`, **zero** `ses.js`, and
      **zero** `eval`/`Function`/`innerHTML`.
-   - Implements **26/26 `HostAdapter` parity** with the Classic web target:
-     binary `WFRM` DOM patching, controlled-input caret/IME preservation,
-     synchronous `preventDefault()`/`stopPropagation()` policy flags,
-     user-activation-gated `clipboard_write` and `print_page` (with
-     `compile-wasm-embed` rejecting `print_page` under shared-document
+   - Implements **26/26 `HostAdapter` parity** (`dom_shell::emit_all()`) with
+     the Classic web target: binary `WFRM` DOM patching, controlled-input
+     caret/IME preservation, synchronous `preventDefault()`/`stopPropagation()`
+     policy flags, user-activation-gated `clipboard_write` and `print_page`
+     (with `compile-wasm-embed` rejecting `print_page` under shared-document
      admission), `external_open`, `visibility`, `range` snapping, bundled binary
      image and `@font-face` asset resolution, document reader/editor DOM
      bridges, Classic-parity pointer & keyboard Kanban drag-and-drop
@@ -78,14 +98,14 @@ wodget [--root DIR] [--target-profile=web-legacy|web-uix-1] [--runtime-dir=DIR] 
 
 | Artifact | Standalone (`compile-wasm`) | Embed (`compile-wasm-embed`) | Purpose |
 |---|---:|---:|---|
-| `app.wir` | Yes | Yes | Deterministic `WIR1` v3 binary IR |
+| `app.wir` | Yes | Yes | Deterministic `WIR1` v4 binary IR (`StringTable` deduplication) |
 | `app.css` | Yes | Yes | Compiled stylesheets (including drag/focus rules & `@font-face`) |
 | `assets/*` | Optional (when declared) | Optional (when declared) | Bundled binary image and font assets, recorded with SHA-256 digests in `manifest.json` (`assets`) |
-| `dom-shell.mjs` | Yes | Yes | Thin ES module DOM shell (`mount`, `verifyWasmCapability`, 26/26 host adapters, NDJSON streaming) |
-| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, bundled `assets`, `ses_required: false`, `fetch_profile` (`pn3.embed.wasm.confined.v1`), verified broker routes/plans (including `ndjson: true` stream routes), capability manifest, `op_to_binding`, `flow_contract` digest & status |
+| `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell (`mount`, `verifyWasmCapability`, feature-gated adapters up to 26/26 parity, NDJSON streaming) |
+| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `wir_version: 4`, `runtime_profile` (`"core" \| "full"`), `needs_doc_engine`, `dom_shell_features`, bundled `assets`, `ses_required: false`, `fetch_profile` (`pn3.embed.wasm.confined.v1`), verified broker routes/plans (including `ndjson: true` stream routes), capability manifest, `op_to_binding`, `flow_contract` digest & status |
 | `flow-contract.evidence.json` | Yes | Yes | Flow-contract canonical identity and `not_requested` / `checked` status |
 | `index.html` | Yes | No | Minimal standalone host page with strict CSP and zero inline scripts |
-| `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm` | Optional (`--runtime-dir`) | Optional (`--runtime-dir`) | Prebuilt WASM runtime binaries copied into bundle & hashed in `manifest.json` |
+| `actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm` | Optional (`--runtime-dir`) | Optional (`--runtime-dir`) | Prebuilt WASM runtime binaries copied into bundle & hashed in `manifest.json` (`--runtime-dir` selects `actor_wasm_runtime_core.wasm` automatically for `"core"` bundles when present) |
 | `app.js`, `ses.js` | **Never (0 B)** | **Never (0 B)** | Completely eliminated |
 
 ### Standalone Content Security Policy (CSP)
@@ -131,8 +151,9 @@ without loading `ses.js`:
     `cap_on_response` / `cap_on_chunk` -> `broker_step(Return)` ->
     `cap_dispose`).
   - Reference declarative REST/JSON gateway runtime:
-    `crates/gateway-capability-wasm/` (`72,105 B` raw / `28,654 B` gzip on
-    `wasm32-wasip1 --release`, zero external crate dependencies,
+    `crates/gateway-capability-wasm/` (`72,102 B` raw / `28,654 B` gzip on
+    `wasm32-wasip1 --release`, `128 KiB` / 2-page initial linear memory via
+    `-zstack-size=65536`, zero external crate dependencies,
     `#[forbid(unsafe_code)]` core, 4 WASI preview1 shims only, 0 DOM/fetch
     imports).
 
@@ -173,8 +194,8 @@ is conditional on four explicit, unproved runtime/host premises (analogous to
 
 | Premise | Statement | Evidence / Limitation |
 |---|---|---|
-| **W-A1** | The browser WebAssembly engine isolates linear memory and enforces verified import tables (`WebAssembly.Module.imports` allowlist; zero ambient `fetch`/DOM/`window` imports) for `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`, and all `confined_wasm` capability modules. | Pre-instantiation digest & import-table checks (`verifyWasmCapability`) + Chromium negative tests; WASM engine is not proved. |
-| **W-A2** | Compiler IR encoding (`WIR1` v3), `actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core, including `doc_engine.rs`), and broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority. | Deterministic compiler/runtime unit tests (`tests/wasm_parity.rs`, `LAB-048`) + `fetch-boundary-checked::effect_plan::check_plan`; IR lowering and actor VM remain unproved. |
+| **W-A1** | The browser WebAssembly engine isolates linear memory and enforces verified import tables (`WebAssembly.Module.imports` allowlist; zero ambient `fetch`/DOM/`window` imports) for `actor_wasm_runtime_core.wasm`/`actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`, and all `confined_wasm` capability modules. | Pre-instantiation digest & import-table checks (`verifyWasmCapability`) + Chromium negative tests; WASM engine is not proved. |
+| **W-A2** | Compiler IR encoding (`WIR1` v4 `StringTable`), `actor_wasm_runtime_core.wasm`/`actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core, optional `doc-engine`), and broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority. | Deterministic compiler/runtime unit tests (`tests/wasm_parity.rs`, `LAB-048`) + `fetch-boundary-checked::effect_plan::check_plan`; IR lowering and actor VM remain unproved. |
 | **W-A3** | `dom-shell.mjs` faithfully enforces digest/import checks, encodes wire requests for `fetch_broker_wasm.wasm`, gates snapshotted `fetch()` strictly behind `Observation::Dispatch`, enforces one-shot transport handles and `broker_check_data` on JS returns, and introduces no `eval`/`Function`/`innerHTML`. | Static/unit/Chromium CDP tests including tamper/import/replay/unauthorized negative controls; JS shell refinement remains unproved. |
 | **W-A4** | The host authenticates the complete admitted bundle (`manifest.json` digests and independent approval), enforces strict CSP (`script-src 'self' 'wasm-unsafe-eval'`), supplies conforming transport/capabilities, and relies on browser/Rust/Verus/SMT platform soundness; backends retain server-side authorization. | Artifact digests and host contract tests; a malicious host or unverified platform is excluded. |
 
@@ -182,47 +203,77 @@ is conditional on four explicit, unproved runtime/host premises (analogous to
 
 ## 5. Verified Compiler & Browser Runtime Benchmarks
 
-Independently measured against release `wodget.exe` and real headless Chromium
-CDP across `crm`, `wodget-site` (`web-uix-1`), `crm-board`, and
-`interactive-map` (Wave 1 verification, C1 test evidence):
+Independently measured against release `wodget.exe`, freshly built
+`wasm32-wasip1 --release` modules, and real headless Chromium CDP across
+`crm`, `crm-board`, `interactive-map`, `plan-review`, `ui-controls`, and
+`wodget-site` (C1 test evidence only).
 
-### Compiler Speed & Peak Memory (`release` `wodget.exe`, 1 warmup + 5 measured runs, Win32 `K32GetProcessMemoryInfo`)
+### Compiler Release Speed & Peak Memory (`dc2038d` -> `5fa6035`, interleaved A/B, 1 warmup + 5 pairs, Win32 `K32GetProcessMemoryInfo`)
 
-| App | `compile-web` Mean (Median) | `compile-wasm` Mean (Median) | Speedup | `compile-web` Peak RSS (Commit) | `compile-wasm` Peak RSS (Commit) | Peak RSS Delta |
-|---|---:|---:|---:|---:|---:|---:|
-| `crm` | 604.0 ms (593.3 ms) | **256.4 ms (250.8 ms)** | **2.36x faster** | 175.23 MB (211.20 MB) | **82.81 MB (76.72 MB)** | **-52.7%** |
-| `wodget-site` (`web-uix-1`) | 719.5 ms (734.5 ms) | **276.4 ms (276.1 ms)** | **2.60x faster** | 192.06 MB (249.88 MB) | **59.20 MB (52.61 MB)** | **-69.2%** |
-| `crm-board` | 83.7 ms (81.7 ms) | **46.6 ms (47.0 ms)** | **1.80x faster** | 20.08 MB (13.99 MB) | **12.34 MB (5.00 MB)** | **-38.5%** |
-| `interactive-map` | 94.7 ms (89.0 ms) | **54.8 ms (53.5 ms)** | **1.73x faster** | 16.71 MB (11.30 MB) | **11.32 MB (4.62 MB)** | **-32.3%** |
+Compact copy-on-write `DepMap`/`NameSet` IR metadata (`size_of::<ir::Expr>()`
+`280 B -> 240 B`, `size_of::<ir::Dependency>()` `160 B -> 144 B`), frontend
+clone elimination, and interned `flow_contract` lowering (`Sym(u32)` +
+`PreparedGraph`) preserve **100% byte-for-byte `ir.json` SHA-256 identity**
+across all five benchmark apps while reducing peak RSS up to **-34.6%** and
+commit up to **-38.5%**:
 
-### Browser Runtime Memory (Real Headless Chromium CDP `Performance.getMetrics` + WASM Linear Memory, fresh profile per app/mode after ready render)
+| App | Mode | Median Time (Before -> After) | Peak RSS (Before -> After) | Peak Commit (Before -> After) |
+|---|---|---:|---:|---:|
+| `crm` | `compile-wasm` | 291.1 -> **264.6 ms (-9.1%)** | 82.60 -> **54.04 MB (-34.6%)** | 76.32 -> **46.91 MB (-38.5%)** |
+| `crm` | `compile-web` | 876.8 -> **811.8 ms (-7.4%)** | 174.66 -> **146.07 MB (-16.4%)** | 210.75 -> **180.13 MB (-14.5%)** |
+| `crm-board` | `compile-wasm` | 59.3 -> **53.2 ms (-10.2%)** | 12.57 -> **10.72 MB (-14.8%)** | 5.06 -> **3.18 MB (-37.2%)** |
+| `crm-board` | `compile-web` | 106.1 -> **97.5 ms (-8.2%)** | 19.86 -> **17.30 MB (-12.9%)** | 13.71 -> **10.89 MB (-20.6%)** |
+| `interactive-map` | `compile-wasm` | 41.5 -> **40.0 ms (-3.7%)** | 11.58 -> **10.55 MB (-8.9%)** | 4.69 -> **3.65 MB (-22.2%)** |
+| `interactive-map` | `compile-web` | 123.1 -> **114.3 ms (-7.2%)** | 16.73 -> **15.86 MB (-5.2%)** | 11.30 -> **10.32 MB (-8.7%)** |
+| `plan-review` | `compile-wasm` | 91.4 -> 98.3 ms (+7.6%) | 20.22 -> **15.65 MB (-22.6%)** | 12.40 -> **7.67 MB (-38.1%)** |
+| `plan-review` | `compile-web` | 248.3 -> **219.7 ms (-11.5%)** | 41.02 -> **36.10 MB (-12.0%)** | 41.28 -> **35.64 MB (-13.7%)** |
+| `ui-controls` | `compile-wasm` | 54.5 -> **51.8 ms (-5.0%)** | 11.50 -> **10.92 MB (-5.1%)** | 3.98 -> **3.37 MB (-15.3%)** |
+| `ui-controls` | `compile-web` | 127.3 -> 129.9 ms (+2.0%) | 17.74 -> 17.91 MB (+0.9%) | 11.03 -> 11.21 MB (+1.7%) |
 
-| App | Mode | JS Heap Used (Pre-GC -> Post-GC) | JS Heap Total (Pre-GC -> Post-GC) | Actor WASM Mem | Broker WASM Mem | Total Live (Post-GC JS + WASM) |
-|---|---|---:|---:|---:|---:|---:|
-| `crm` | Classic JS+SES | 7.92 -> 6.14 MB | 14.46 -> 6.96 MB | 0 MB | 0 MB | 6.14 MB |
-| `crm` | **WASM-Actor** | **1.11 -> 0.96 MB (-84.4%)** | **3.00 -> 1.50 MB** | 3.94 MB (4,128,768 B) | 1.06 MB (1,114,112 B) | **5.96 MB (-2.9%)** |
-| `wodget-site` | Classic JS+SES | 5.65 -> 3.84 MB | 9.93 -> 4.18 MB | 0 MB | 0 MB | 3.84 MB |
-| `wodget-site` | **WASM-Actor** | **0.81 -> 0.79 MB (-79.4%)** | **2.50 -> 1.50 MB** | 2.62 MB (2,752,512 B) | 1.06 MB (1,114,112 B) | 4.48 MB |
-| `crm-board` | Classic JS+SES | 4.52 -> 2.61 MB | 9.25 -> 3.75 MB | 0 MB | 0 MB | 2.61 MB |
-| `crm-board` | **WASM-Actor** | **1.35 -> 0.80 MB (-69.3%)** | **2.50 -> 1.50 MB** | 1.44 MB (1,507,328 B) | 1.06 MB (1,114,112 B) | 3.30 MB |
-| `interactive-map` | Classic JS+SES | 3.72 -> 2.24 MB | 5.75 -> 2.75 MB | 0 MB | 0 MB | 2.24 MB |
-| `interactive-map` | **WASM-Actor** | **0.86 -> 0.84 MB (-62.5%)** | **2.75 -> 1.75 MB** | 1.38 MB (1,441,792 B) | 1.06 MB (1,114,112 B) | 3.27 MB |
+On the 11-actor `crm` app, `compile-wasm` is **3.07x faster** than `compile-web`
+(`264.6 ms` vs. `811.8 ms` median) with **-63.0% lower peak RSS** (`54.04 MB`
+vs. `146.07 MB`).
 
-Across all four apps, WASM-Actor cuts V8 JS heap usage by **62–86%**. Each Rust
-`wasm32-wasip1` module carries a ~1.06 MB default stack floor
-(`fetch_broker_wasm.wasm` = 17 pages), so on small single-actor apps post-GC
-combined JS+WASM memory is +0.6–1.0 MB above Classic post-GC (still well below
-Classic pre-GC total heap), while on the larger 11-actor `crm` app WASM-Actor
-uses less live memory than Classic JS+SES even after GC (`5.96 MB` vs.
-`6.14 MB`).
+### Per-App `.wir` (`WIR1` v3 -> v4 `StringTable`) & Tree-Shaken `dom-shell.mjs`
+
+| App | Runtime Profile | `.wir` Raw (Before -> After) | `.wir` Gz (Before -> After) | `dom-shell.mjs` Raw (Before -> After) | `dom-shell.mjs` Gz (Before -> After) |
+|---|---|---:|---:|---:|---:|
+| `ui-controls` | `core` | 10,660 -> **7,651 B (-28.2%)** | 2,004 -> 2,176 B | 149,987 -> **42,436 B (-71.7%)** | 36,000 -> **11,949 B (-66.8%)** |
+| `interactive-map` | `core` | 12,856 -> **11,019 B (-14.3%)** | 3,307 -> 3,678 B | 149,987 -> **74,381 B (-50.4%)** | 36,000 -> **19,828 B (-44.9%)** |
+| `crm-board` | `core` | 11,571 -> **9,225 B (-20.3%)** | 3,161 -> 3,363 B | 149,987 -> **82,146 B (-45.2%)** | 36,000 -> **21,561 B (-40.1%)** |
+| `crm` | `core` | 380,758 -> **209,779 B (-44.9%)** | 57,394 -> **31,240 B (-45.6%)** | 149,987 -> **94,142 B (-37.2%)** | 36,000 -> **24,561 B (-31.8%)** |
+| `plan-review` | `full` | 38,182 -> **25,784 B (-32.5%)** | 7,439 -> 7,968 B | 149,987 -> **123,018 B (-18.0%)** | 36,000 -> **29,428 B (-18.3%)** |
+| `wodget-site` | `core` | 206,214 -> **139,885 B (-32.2%)** | 45,213 -> **43,753 B (-3.2%)**\* | *(prototype `dom-shell.js` 51,702 B)* | — |
+
+\*`wodget-site` gzip measured via prototype fixed-Huffman `gzip.rs`; all other apps measured via standard Deflate.
+
+### Browser Linear Memory & `Event->Patch` Latency (Real Headless Chromium CDP)
+
+Stack-size tuning (`-zstack-size=65536` for `fetch-broker-wasm` and
+`gateway-capability-wasm`; `-zstack-size=131072` for `actor-wasm-runtime`)
+eliminates Rust's default 1 MiB WASM stack floor, while `Arc<Program>`,
+`IndexedMap`/`IndexedSet`, `Arc`-shared values/locals, and cross-commit derived
+memoization cut browser `Event->Patch` latency by **15–67%**:
+
+- **Broker WASM linear memory** (`wasm_target` CDP): `1,114,112 B` (1.06 MB) -> **`131,072 B` (128 KiB, -88.2%)**
+- **Actor WASM linear memory** (`wasm_target` CDP, `core` runtime): **`262,144 B` (256 KiB)**
+- **V8 JS heap reduction vs. Classic JS+SES** (Wave 1 CDP baseline): **-62% to -84%** post-GC (`0.79–0.96 MB` vs. `2.24–6.14 MB` across `crm`, `wodget-site`, `crm-board`, `interactive-map`)
+- **1,000-row keyed `{#each}` scaling** (`actor-wasm-runtime --release`): reorder + 1,000 text updates in **0.03 s** (`0` recreated rows, `999` in-place moves)
+- **Browser `Event->Patch` avg latency** (`wasm_actor_prototype` CDP on `actor_wasm_runtime_core.wasm`):
+  - `crm`: `795 -> 455 µs` (**-42.8%**; `wasm_ready` `121.1 ms` vs. Classic `248.6 ms`)
+  - `wodget-site`: `1,183 -> 767 µs` (**-35.2%**; `wasm_ready` `60.8 ms` vs. Classic `158.9 ms`)
+  - `crm-board`: `1,700 -> 563 µs` (**-66.9%**)
+  - `interactive-map`: `571 -> 486 µs` (**-14.9%**)
+  - `ui-controls`: `267 -> 217 µs` (**-18.7%**)
 
 ### Shared WASM Runtime Footprint (`wasm32-wasip1 --release`)
 
-| Module | Raw Size | Gzip Size | Imports |
-|---|---:|---:|---|
-| `actor_wasm_runtime.wasm` | 560,587 B (547.45 KB) | 201,730 B (197.00 KB) | 4 WASI preview1 shims only (0 DOM/fetch/window; includes in-WASM `doc_engine`) |
-| `fetch_broker_wasm.wasm` | 65,078 B (63.55 KB) | 24,749 B (24.17 KB) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
-| `gateway_capability_wasm.wasm` | 72,105 B (70.42 KB) | 28,654 B (27.98 KB) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
+| Module | Raw Size | Gzip Size | Initial Linear Memory | Imports |
+|---|---:|---:|---:|---|
+| `actor_wasm_runtime_core.wasm` | 395,490 B (386.22 KiB) | 145,480 B (142.07 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; `--no-default-features`) |
+| `actor_wasm_runtime.wasm` (full) | 611,379 B (597.05 KiB) | 216,524 B (211.45 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; includes in-WASM `doc_engine`) |
+| `fetch_broker_wasm.wasm` | 65,107 B (63.58 KiB) | 24,761 B (24.18 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
+| `gateway_capability_wasm.wasm` | 72,102 B (70.41 KiB) | 28,654 B (27.98 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
 
 ### Parity Verification (`LAB-048`, C1 Test Evidence)
 

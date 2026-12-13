@@ -270,6 +270,70 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/canvas.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/canvas.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/caps.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/caps.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/core.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/core.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/documents.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/documents.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/drag.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/drag.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/history.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/history.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/services.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/services.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/timers.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/timers.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/ir_encode.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
