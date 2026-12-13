@@ -4394,24 +4394,33 @@ fn real_chromium_remediation_all_ten_findings_live_in_browser() {
         .expect("compile p4-company to WASM embed");
 
     // ------------------------------------------------------------------------
-    // Bundle B (Findings #1, #2, #6, #7, #8): Two-actor app + redirect probe +
-    // schema/malformed JSON settlement + scope-generation unmount cancellation
-    // + >4,100 live broker frames on one mount.
+    // Bundle B (Findings #1, #2, #6, #7, #8 + Pass 2 #2/#4/#5/#7/#8/#9):
+    // Two-actor app + redirect probe + Wire query-name spoofing + exact 64-bit
+    // integer `9007199254740993` + schema/malformed JSON settlement (both query
+    // error and dispatched mutation `Outcome::Unknown`) + DOM-install external
+    // link href validation + scope-generation unmount cancellation + >4,100
+    // live broker frames on one mount.
     // ------------------------------------------------------------------------
     let multi_source = r#"
 app "Live Remediation Suite" {
   layout main;
+  type BigInt64 = integer { bits: 64; signed: true; };
   record Key { id: text; }
-  record Doc { id: text; title: text; }
+  record Doc { id: text; title: text; seq: BigInt64; }
   record SaveReq { id: text; title: text; }
   record SaveOk { ok: bool; }
   record ChildReq { tag: text; }
   record ChildResp { label: text; }
+  record SearchReq { q: text; }
+  record SearchResp { found: text; }
+  record Opened {}
 
   capability read_doc query(Key) -> Doc;
   capability write_doc mutation(SaveReq) -> SaveOk;
   capability redir_probe query(Key) -> Doc;
   capability slow_child query(ChildReq) -> ChildResp;
+  capability search_docs query(SearchReq) -> SearchResp;
+  capability open_ext mutation(text) -> Opened;
 
   component ChildPanel {
     event trigger: bool;
@@ -4423,11 +4432,14 @@ app "Live Remediation Suite" {
   }
 
   actor reader {
-    uses read_doc, redir_probe, slow_child;
+    uses read_doc, redir_probe, slow_child, search_docs, open_ext;
     state show_child: bool = true;
     state child_label: text = "idle";
     state redir_status: text = "idle";
+    state good_href: text = "https://docs.example.test/ok";
+    state bad_href: text = "https://evil.example.test/phish";
     resource doc: Doc = read_doc(Key { id: "d1" });
+    resource search_res: SearchResp = search_docs(SearchReq { q: "alpha" });
 
     action reload_doc() {
       refresh doc;
@@ -4460,7 +4472,11 @@ app "Live Remediation Suite" {
     view {
       <section class="reader-box">
         <span class="doc-status">{doc.status}</span>
-        <span class="doc-title">{value_or(doc.data, Doc { id: "", title: "none" }).title}</span>
+        <span class="doc-title">{value_or(doc.data, Doc { id: "", title: "none", seq: BigInt64::literal("0") }).title}</span>
+        <span class="doc-seq">{text(value_or(doc.data, Doc { id: "", title: "none", seq: BigInt64::literal("0") }).seq)}</span>
+        <span class="search-out">{value_or(search_res.data, SearchResp { found: "pending" }).found}</span>
+        <a class="ext-good" external:open_ext={good_href}>Good External</a>
+        <a class="ext-bad" external:open_ext={bad_href}>Bad External</a>
         <button class="btn-reload-doc" on:click={reload_doc()}>Reload Doc</button>
         <button class="btn-redir" on:click={probe_redirect()}>Probe Redirect</button>
         <span class="redir-status">{redir_status}</span>
@@ -4499,34 +4515,61 @@ app "Live Remediation Suite" {
   "schema_version": 3,
   "data": {},
   "capabilities": {},
+  "scalars": {
+    "BigInt64": { "kind": "integer", "bits": 64, "signed": true }
+  },
   "records": {
     "Key": { "id": "text" },
-    "Doc": { "id": "text", "title": "text" },
+    "Doc": { "id": "text", "title": "text", "seq": { "record": "BigInt64" } },
     "SaveReq": { "id": "text", "title": "text" },
     "SaveOk": { "ok": "bool" },
     "ChildReq": { "tag": "text" },
-    "ChildResp": { "label": "text" }
+    "ChildResp": { "label": "text" },
+    "SearchReq": { "q": "text" },
+    "SearchResp": { "found": "text" },
+    "Opened": {}
   },
   "providers": {
     "docs_read": { "transport": "json", "path": "/api/rem/doc" },
     "docs_write": { "transport": "json", "path": "/api/rem/write" },
     "redir_api": { "transport": "json", "path": "/api/rem/redirect" },
-    "slow_api": { "transport": "json", "path": "/api/rem/slow" }
+    "slow_api": { "transport": "json", "path": "/api/rem/slow" },
+    "search_api": {
+      "transport": "wire",
+      "path": "/api/rem/search",
+      "configuration": {
+        "schema_version": 1,
+        "operation_id": "rem.search_docs",
+        "method": "GET",
+        "parameters": [
+          { "location": "query", "field": "q", "name": "q" }
+        ],
+        "request_bytes": 1024,
+        "response_bytes": 4096
+      }
+    },
+    "open_ext": {
+      "transport": "host",
+      "adapter": "external_open",
+      "configuration": { "hosts": ["docs.example.test"] }
+    }
   },
   "operations": {
     "read_doc": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "docs_read" },
     "write_doc": { "kind": "mutation", "input": { "record": "SaveReq" }, "output": { "record": "SaveOk" }, "binding": "docs_write" },
     "redir_probe": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "redir_api" },
-    "slow_child": { "kind": "query", "input": { "record": "ChildReq" }, "output": { "record": "ChildResp" }, "binding": "slow_api" }
+    "slow_child": { "kind": "query", "input": { "record": "ChildReq" }, "output": { "record": "ChildResp" }, "binding": "slow_api" },
+    "search_docs": { "kind": "query", "input": { "record": "SearchReq" }, "output": { "record": "SearchResp" }, "binding": "search_api" },
+    "open_ext": { "kind": "mutation", "input": "text", "output": { "record": "Opened" }, "binding": "open_ext" }
   },
   "actors": {
-    "reader": { "reads": [], "uses": ["read_doc", "redir_probe", "slow_child"] },
+    "reader": { "reads": [], "uses": ["read_doc", "redir_probe", "slow_child", "search_docs", "open_ext"] },
     "editor": { "reads": [], "uses": ["read_doc", "write_doc"] }
   }
 }"#,
     )
     .expect("parse multi remediation policy");
-    let multi_bundle = compile_wasm_embed(multi_source, &multi_policy, Profile::Legacy)
+    let multi_bundle = compile_wasm_embed(multi_source, &multi_policy, Profile::Uix1)
         .expect("compile multi remediation bundle");
 
     // ------------------------------------------------------------------------
@@ -4551,10 +4594,14 @@ app "Live Remediation Suite" {
     let neutral_origin = format!("http://127.0.0.1:{}", api_addr.port());
 
     let api_notes_hits = Arc::new(AtomicUsize::new(0));
+    let api_oversize_mode = Arc::new(AtomicBool::new(false));
+    let api_oversize_hits = Arc::new(AtomicUsize::new(0));
     let api_unauthorized_hits = Arc::new(AtomicUsize::new(0));
     let stop_api = Arc::new(AtomicBool::new(false));
     let stop_api_bg = stop_api.clone();
     let api_notes_bg = api_notes_hits.clone();
+    let api_oversize_mode_bg = api_oversize_mode.clone();
+    let api_oversize_hits_bg = api_oversize_hits.clone();
     let api_unauth_bg = api_unauthorized_hits.clone();
     let cors_origin = app_origin.clone();
     let api_thread = thread::spawn(move || {
@@ -4562,6 +4609,8 @@ app "Live Remediation Suite" {
             match api_listener.accept() {
                 Ok((mut stream, _)) => {
                     let notes_hits = api_notes_bg.clone();
+                    let oversize_mode = api_oversize_mode_bg.clone();
+                    let oversize_hits = api_oversize_hits_bg.clone();
                     let unauth_hits = api_unauth_bg.clone();
                     let allow_origin = cors_origin.clone();
                     thread::spawn(move || {
@@ -4602,13 +4651,22 @@ app "Live Remediation Suite" {
                         }
                         if method == "GET" && path == "/api/rem/notes" {
                             notes_hits.fetch_add(1, Ordering::SeqCst);
-                            let payload = br#"[{"id":"n1","body":"Confined Neutral Subpath OK"}]"#;
+                            let payload: Vec<u8> = if oversize_mode.load(Ordering::SeqCst) {
+                                oversize_hits.fetch_add(1, Ordering::SeqCst);
+                                format!(
+                                    r#"[{{"id":"n-big","body":"OVERSIZED_{}"}}]"#,
+                                    "X".repeat(512)
+                                )
+                                .into_bytes()
+                            } else {
+                                br#"[{"id":"n1","body":"Confined Neutral Subpath OK"}]"#.to_vec()
+                            };
                             let resp = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 payload.len()
                             );
                             let _ = stream.write_all(resp.as_bytes());
-                            let _ = stream.write_all(payload);
+                            let _ = stream.write_all(&payload);
                             return;
                         }
                         unauth_hits.fetch_add(1, Ordering::SeqCst);
@@ -4634,9 +4692,13 @@ app "Neutral Subpath App" {
   actor notes {
     uses list_notes;
     resource all_notes: list<Note> = list_notes("");
+    action reload_notes() {
+      refresh all_notes;
+    }
     view {
       <section class="neutral-box">
         <span class="neutral-status">{all_notes.status}</span>
+        <button class="btn-neutral-refresh" on:click={reload_notes()}>Reload Notes</button>
         {#if has_value(all_notes.data)}
           {#each value_or(all_notes.data, []) as n key n.id}
             <p class="neutral-note">{n.body}</p>
@@ -4663,7 +4725,7 @@ app "Neutral Subpath App" {
             "credential_headers": {},
             "credentials": "omit",
             "request_bytes": 65536,
-            "response_bytes": 65536,
+            "response_bytes": 128,
             "deadline_ms": 10000,
             "evaluator": {
                 "schema_version": 1,
@@ -4895,6 +4957,9 @@ app "Served Standalone WASM" {
         create_mode: AtomicUsize,                       // 0=403 Refused, 1=500 Unknown
         doc_call_count: AtomicUsize,                    // 1=malformed, 2=wrong-shape, >=3=valid
         write_hits: AtomicUsize,
+        write_mode: AtomicUsize, // 0=200 ok, 1=200 malformed JSON, 2=200 wrong-schema JSON
+        search_valid_hits: AtomicUsize,
+        search_spoof_hits: AtomicUsize,
         redirect_target_hits: AtomicUsize,
         slow_hits: AtomicUsize,
         release_slow: AtomicBool,
@@ -4935,6 +5000,7 @@ const p4Handle = await mountP4(document.getElementById('p4-root'), {{
 
 let headerSpoofError = '';
 let schemeRelError = '';
+let querySpoofError = '';
 const multiHandle = await mountMulti(document.getElementById('multi-root'), {{
   config: '/multi/manifest.json',
   wir: '/multi/app.wir',
@@ -4957,7 +5023,7 @@ const neutralPlan = {{
       fixed_headers: [],
       body_mode: 'none',
       max_body_bytes: 0,
-      max_response_bytes: 65536,
+      max_response_bytes: 128,
     }},
   ],
 }};
@@ -4975,7 +5041,8 @@ const neutralHandle = await mountNeutral(document.getElementById('neutral-root')
 }});
 
 async function runHeaderSpoofAndPinChecks() {{
-  // Finding #1 & Pass 2 #4: JS cap attempting spoofed header name AND scheme-relative //evil.com/path must be Denied!
+  // Finding #1 & Pass 2 #4/#5: JS cap attempting spoofed header name, scheme-relative
+  // //evil.com/path, AND spoofed query parameter name (?evil=alpha) must all be Denied!
   const s1 = document.createElement('div');
   s1.hidden = true;
   document.body.appendChild(s1);
@@ -5008,7 +5075,24 @@ async function runHeaderSpoofAndPinChecks() {{
               }} catch (e) {{
                 schemeRelError = String(e && e.message || e);
               }}
-              return {{ id: 'd1', title: 'fallback' }};
+              return {{ id: 'd1', title: 'fallback', seq: 1 }};
+            }},
+          }};
+        }},
+      }},
+      search_api: {{
+        kind: 'js',
+        create(ctx) {{
+          return {{
+            async invoke() {{
+              try {{
+                await ctx.transport.fetch('/api/rem/search?evil=alpha', {{
+                  method: 'GET',
+                }});
+              }} catch (e) {{
+                querySpoofError = String(e && e.message || e);
+              }}
+              return {{ found: 'fallback' }};
             }},
           }};
         }},
@@ -5030,6 +5114,31 @@ async function runHeaderSpoofAndPinChecks() {{
   const missingCapStats = missingCapHandle.getStats();
   missingCapHandle.unmount();
   s0.remove();
+
+  // Pass 2 #3b: Supplying wrong-kind (`kind: 'js'`) for confined_wasm MUST fail closed (no direct fetch / no JS execution)!
+  const sWrong = document.createElement('div');
+  sWrong.hidden = true;
+  document.body.appendChild(sWrong);
+  const wrongKindHandle = await mountNeutral(sWrong, {{
+    config: '/nested/sub/app/manifest.json',
+    capabilities: {{
+      'notes.wasm_cap': {{
+        kind: 'js',
+        create() {{
+          return {{
+            async invoke() {{
+              return [{{ id: 'spoof', body: 'WRONG_KIND_RAN' }}];
+            }},
+          }};
+        }},
+      }},
+    }},
+  }});
+  await new Promise((r) => setTimeout(r, 80));
+  const wrongKindStats = wrongKindHandle.getStats();
+  const wrongKindText = sWrong.textContent || '';
+  wrongKindHandle.unmount();
+  sWrong.remove();
 
   // Finding #5 Neg A: tampered bytes + lying JS `expectedDigest` must STILL be rejected by manifest pin!
   const rawCapResp = await fetch('/nested/sub/app/gateway_capability_wasm.wasm');
@@ -5085,7 +5194,10 @@ async function runHeaderSpoofAndPinChecks() {{
     headerSpoofError,
     schemeRelDenied: schemeRelError.includes('WASM_BROKER_DENIED'),
     schemeRelError,
+    querySpoofDenied: querySpoofError.includes('WASM_BROKER_DENIED'),
+    querySpoofError,
     missingConfinedWasmDenied: missingCapStats.blockedAttacks >= 1 && missingCapStats.directBrokerCalls === 0,
+    wrongKindConfinedWasmDenied: wrongKindStats.blockedAttacks >= 1 && wrongKindStats.directBrokerCalls === 0 && wrongKindStats.jsCapCalls === 0 && !wrongKindText.includes('WRONG_KIND_RAN'),
     tamperDigestRejected: tamperStats.digestRejections >= 1,
     widenImportRejected: widenStats.importRejections >= 1,
   }};
@@ -5210,6 +5322,9 @@ document.documentElement.dataset.ready = 'true';
         create_mode: AtomicUsize::new(0),
         doc_call_count: AtomicUsize::new(0),
         write_hits: AtomicUsize::new(0),
+        write_mode: AtomicUsize::new(0),
+        search_valid_hits: AtomicUsize::new(0),
+        search_spoof_hits: AtomicUsize::new(0),
         redirect_target_hits: AtomicUsize::new(0),
         slow_hits: AtomicUsize::new(0),
         release_slow: AtomicBool::new(false),
@@ -5254,7 +5369,7 @@ document.documentElement.dataset.ready = 'true';
                         let req_line = lines.next().unwrap_or("");
                         let mut parts = req_line.split_whitespace();
                         let method = parts.next().unwrap_or("GET").to_owned();
-                        let raw_target = parts.next().unwrap_or("/");
+                        let raw_target = parts.next().unwrap_or("/").to_owned();
                         let path = raw_target.split('?').next().unwrap_or("/").to_owned();
                         let mut content_len = 0usize;
                         let mut had_ct = false;
@@ -5359,14 +5474,65 @@ document.documentElement.dataset.ready = 'true';
                                     &mut stream,
                                     200,
                                     "application/json",
-                                    format!(r#"{{"id":"d1","title":"Valid Doc #{n}"}}"#).as_bytes(),
+                                    format!(
+                                        r#"{{"id":"d1","title":"Valid Doc #{n}","seq":9007199254740993}}"#
+                                    )
+                                    .as_bytes(),
+                                );
+                            }
+                            return;
+                        }
+                        if method == "GET" && path == "/api/rem/search" {
+                            let query = raw_target.split_once('?').map(|(_, q)| q).unwrap_or("");
+                            if query == "q=alpha" {
+                                st.search_valid_hits.fetch_add(1, Ordering::SeqCst);
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    br#"{"found":"Found:alpha"}"#,
+                                );
+                            } else {
+                                st.search_spoof_hits.fetch_add(1, Ordering::SeqCst);
+                                write_http(
+                                    &mut stream,
+                                    403,
+                                    "application/json",
+                                    br#"{"error":"spoofed-query"}"#,
                                 );
                             }
                             return;
                         }
                         if method == "POST" && path == "/api/rem/write" {
                             st.write_hits.fetch_add(1, Ordering::SeqCst);
-                            write_http(&mut stream, 200, "application/json", br#"{"ok":true}"#);
+                            match st.write_mode.load(Ordering::SeqCst) {
+                                1 => {
+                                    // Malformed JSON on 200 OK dispatched mutation -> Outcome::Unknown!
+                                    write_http(
+                                        &mut stream,
+                                        200,
+                                        "application/json",
+                                        b"{not-valid-json",
+                                    );
+                                }
+                                2 => {
+                                    // Wrong-schema JSON on 200 OK dispatched mutation -> Outcome::Unknown!
+                                    write_http(
+                                        &mut stream,
+                                        200,
+                                        "application/json",
+                                        br#"{"wrong":123}"#,
+                                    );
+                                }
+                                _ => {
+                                    write_http(
+                                        &mut stream,
+                                        200,
+                                        "application/json",
+                                        br#"{"ok":true}"#,
+                                    );
+                                }
+                            }
                             return;
                         }
                         if method == "POST" && path == "/api/rem/redirect" {
@@ -5588,8 +5754,62 @@ document.documentElement.dataset.ready = 'true';
             0,
             "unexpected unauthorized hit on API server!"
         );
+        // Pass 2 #5: Oversized response (>128 B `response_bytes`) rejected by bounded streaming read!
+        api_oversize_mode.store(true, Ordering::SeqCst);
+        cdp.eval_json(
+            "document.querySelector('#neutral-root .btn-neutral-refresh').click(); true",
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-status')?.textContent === 'error'",
+            "oversized response exceeding response_bytes was not rejected by bounded streaming read",
+        )?;
+        assert!(
+            api_oversize_hits.load(Ordering::SeqCst) >= 1,
+            "expected API server to serve oversized response probe"
+        );
+        let neutral_text =
+            cdp.eval_json("document.querySelector('#neutral-root')?.textContent || ''")?;
+        assert!(
+            !neutral_text
+                .as_str()
+                .unwrap_or("")
+                .contains("OVERSIZED_XXXX"),
+            "oversized response payload must never be delivered to actor: {neutral_text}"
+        );
+        api_oversize_mode.store(false, Ordering::SeqCst);
 
-        // --- Finding #6 (Malformed JSON + wrong-shape JSON settle cleanly without stranding) ---
+        // --- Pass 2 #9 (Unapproved external-link href NEVER installed in DOM) ---
+        let ext_links = cdp.eval_json(
+            r#"(() => ({
+              goodHref: document.querySelector('#multi-root .ext-good')?.getAttribute('href'),
+              badHasHref: document.querySelector('#multi-root .ext-bad')?.hasAttribute('href'),
+              badHref: document.querySelector('#multi-root .ext-bad')?.getAttribute('href'),
+            }))()"#,
+        )?;
+        assert_eq!(
+            ext_links["goodHref"].as_str(),
+            Some("https://docs.example.test/ok"),
+            "approved external link href missing: {ext_links}"
+        );
+        assert_eq!(
+            ext_links["badHasHref"].as_bool(),
+            Some(false),
+            "unapproved external link href was installed in DOM: {ext_links}"
+        );
+
+        // --- Pass 2 #5 (Legitimate Wire GET query param `q=alpha` succeeds live) ---
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .search-out')?.textContent === 'Found:alpha'",
+            "legitimate Wire GET query param q=alpha did not succeed",
+        )?;
+        assert!(
+            rem_state.search_valid_hits.load(Ordering::SeqCst) >= 1,
+            "expected valid Wire GET /api/rem/search?q=alpha hit"
+        );
+
+        // --- Finding #6 & Pass 2 #8 (Malformed + wrong-shape settle cleanly; exact 64-bit integer verbatim!) ---
         wait_until(
             &mut cdp,
             "document.querySelector('#multi-root .doc-status')?.textContent === 'error'",
@@ -5613,8 +5833,8 @@ document.documentElement.dataset.ready = 'true';
         cdp.eval_json("document.querySelector('#multi-root .btn-reload-doc').click(); true")?;
         wait_until(
             &mut cdp,
-            "document.querySelector('#multi-root .doc-status')?.textContent === 'ready' && document.querySelector('#multi-root .doc-title')?.textContent === 'Valid Doc #3'",
-            "valid retry after malformed + wrong-shape responses did not recover cleanly",
+            "document.querySelector('#multi-root .doc-status')?.textContent === 'ready' && document.querySelector('#multi-root .doc-title')?.textContent === 'Valid Doc #3' && document.querySelector('#multi-root .doc-seq')?.textContent === '9007199254740993'",
+            "valid retry did not recover cleanly or 64-bit integer 9007199254740993 was rounded",
         )?;
 
         // --- Finding #1 (`redirect: 'error'` + 2-field header-name binding) & #5 Negative Pins ---
@@ -5641,9 +5861,24 @@ document.documentElement.dataset.ready = 'true';
             "scheme-relative //evil.com URL was not denied by broker: {checks}"
         );
         assert_eq!(
+            checks["querySpoofDenied"].as_bool(),
+            Some(true),
+            "spoofed query param ?evil=alpha was not denied by 2-field CHANNEL_QUERY: {checks}"
+        );
+        assert_eq!(
+            rem_state.search_spoof_hits.load(Ordering::SeqCst),
+            0,
+            "spoofed query param ?evil=alpha reached server!"
+        );
+        assert_eq!(
             checks["missingConfinedWasmDenied"].as_bool(),
             Some(true),
             "omitted confined_wasm capability must fail closed without direct fetch fallback: {checks}"
+        );
+        assert_eq!(
+            checks["wrongKindConfinedWasmDenied"].as_bool(),
+            Some(true),
+            "wrong-kind (js) confined_wasm capability must fail closed without direct fetch fallback: {checks}"
         );
         assert_eq!(
             checks["tamperDigestRejected"].as_bool(),
@@ -5656,7 +5891,7 @@ document.documentElement.dataset.ready = 'true';
             "widened allowedImports was not rejected by manifest pin: {checks}"
         );
 
-        // --- Finding #2 (Per-actor broker grants: reader cannot invoke editor's write_doc) ---
+        // --- Finding #2 & Pass 2 #7 (Per-actor broker grants + dispatched mutation malformed/wrong-schema 200 => Outcome::Unknown) ---
         cdp.eval_json("document.querySelector('#multi-root .btn-editor-save').click(); true")?;
         wait_until(
             &mut cdp,
@@ -5664,6 +5899,32 @@ document.documentElement.dataset.ready = 'true';
             "editor actor could not execute its own write_doc grant",
         )?;
         assert_eq!(rem_state.write_hits.load(Ordering::SeqCst), 1);
+        // Pass 2 #7a: Malformed JSON on 200 OK dispatched mutation MUST settle as Outcome::Unknown (NOT Failed)!
+        rem_state.write_mode.store(1, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#multi-root .btn-editor-save').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .editor-status')?.textContent === 'editor_unknown'",
+            "malformed 200 JSON on dispatched mutation did not settle as Outcome::Unknown",
+        )?;
+        assert_eq!(rem_state.write_hits.load(Ordering::SeqCst), 2);
+        // Reset back to saved, then test Pass 2 #7b: wrong-schema 200 OK on dispatched mutation => Outcome::Unknown!
+        rem_state.write_mode.store(0, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#multi-root .btn-editor-save').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .editor-status')?.textContent === 'editor_saved'",
+            "valid write_doc after unknown did not succeed",
+        )?;
+        rem_state.write_mode.store(2, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#multi-root .btn-editor-save').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .editor-status')?.textContent === 'editor_unknown'",
+            "wrong-schema 200 JSON on dispatched mutation did not settle as Outcome::Unknown",
+        )?;
+        assert_eq!(rem_state.write_hits.load(Ordering::SeqCst), 4);
+        rem_state.write_mode.store(0, Ordering::SeqCst);
         let cross_actor =
             cdp.eval_json("window.__REM_HARNESS__.multiHandle.testCrossActorCall(1, 'write_doc')")?;
         assert_eq!(
@@ -5771,7 +6032,7 @@ document.documentElement.dataset.ready = 'true';
         );
 
         println!(
-            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS neutralPinAndSubpath=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS"
+            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS"
         );
         Ok(())
     })();

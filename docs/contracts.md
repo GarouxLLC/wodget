@@ -118,29 +118,43 @@ admission, including denying `print_page`):
 - **WASM linear-memory planes & single-mount multi-actor boundary:** All actors
   in a single mount currently run inside **one shared
   `actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` VM instance**
-  (`414,089 B` core / `630,128 B` full with pure-Rust `doc_engine`,
+  (`415,129 B` core / `631,185 B` full with pure-Rust `doc_engine`,
   `#[forbid(unsafe_code)]` core, C1 unproved) interpreting `app.wir` bytecode
   with only no-op WASI preview1 shims and zero `fetch`/DOM/`window` imports.
   The WASM linear-memory isolation boundary separates **Actor VM <-> Fetch
-  Broker WASM (`fetch_broker_wasm.wasm`) <-> Confined Capability WASM** (fresh
-  per-invocation WASM instance). Actor-to-actor isolation within a single mount
-  relies on the Rust interpreter's per-actor state/scope tables plus
-  **per-actor broker grants** (`actor_id = actor_idx + 1`, with actor-declared
-  `uses` separated from operator-approved grants in `fetch_broker_wasm.wasm`,
-  compiled from the unmodified Verus-verified `O(1)` `Machine::step` in
+  Broker WASM (`fetch_broker_wasm.wasm`, `65,093 B`) <-> Confined Capability
+  WASM (`gateway_capability_wasm.wasm`, `74,558 B`, fresh per-invocation WASM
+  instance)**. Actor-to-actor isolation within a single mount relies on the
+  Rust interpreter's per-actor state/scope tables plus **per-actor broker
+  grants** (`actor_id = actor_idx + 1`, with actor-declared `uses` separated
+  from operator-approved grants in `fetch_broker_wasm.wasm`, compiled from the
+  unmodified Verus-verified `O(1)` `Machine::step` in
   `crates/fetch-boundary-checked/`, `FM-01..03`).
 - **Hardened transport, Wire/Neutral lowering, and runtime settlement:**
-  `dom-shell.mjs` builds one canonical request per call (numeric method codes
-  only, 2-field lowercase header-name + value binding on `CHANNEL_HEADER`,
-  `redirect: 'error'` on every fetch path), lowers full Wire plans (path
-  `{param}` substitution with traversal rejection, query mappings, body
-  projection/`changes`, Wire v2 response receipts, bodyless `GET`) and admitted
-  `Transport::Neutral` plans, settles dispatched mutation failures without
-  explicit HTTP refusal evidence as `Outcome::Unknown` (`unknown_completion`),
-  checks non-zero `actor_deliver_response`/`actor_deliver_error` return codes
-  with `.catch()` guards on every async effect, and resolves relative
-  bundle/runtime/capability URLs via `assetBase`. `actor-wasm-runtime` enforces
-  `WIR1` v5 output schemas (pre-parse effect removal without stranding) and
+  `manifest.origins` assigns distinct `origin_id >= 2` entries to approved
+  third-party origins (`ORIGIN_SAME = 1`, `ORIGIN_NONE = 0` fail-closed
+  sentinel), while local-only exports without transport ports receive
+  `unissuable_local_plan` (`local_only: true`, zero transport authority).
+  `dom-shell.mjs` builds one canonical request with a validated absolute
+  `parsed.href` per call (rejecting scheme-relative `//` URLs, numeric method
+  codes only, 2-field name + value binding on both `CHANNEL_QUERY` and
+  `CHANNEL_HEADER`, exact operator `request_bytes` and bounded streaming
+  `response_bytes` enforcement, and `redirect: 'error'` on every fetch path),
+  lowers full Wire plans (path `{param}` substitution with traversal rejection,
+  query mappings, body projection/`changes`, Wire v2 response receipts,
+  bodyless `GET`) and verified `CheckedPlan::digest()` `Transport::Neutral`
+  plans (`--provider-plan` CLI flag; `--flow-contract` fails closed on
+  `--target=wasm providers-compile`), validates `external_open` link `href`s at
+  DOM install/update time so unapproved URLs are never installed in the DOM,
+  settles dispatched mutation failures and malformed/wrong-schema success
+  bodies without explicit HTTP refusal evidence as `Outcome::Unknown`
+  (`unknown_completion`), checks non-zero
+  `actor_deliver_response`/`actor_deliver_error` return codes with `.catch()`
+  guards on every async effect, and resolves relative bundle/runtime/capability
+  URLs via `assetBase`. `actor-wasm-runtime` enforces `WIR1` v5 output schemas
+  (including exact 64-bit raw JSON integer validation for `Scalar::Integer`
+  without `f64` rounding, pre-parse effect removal without stranding, and
+  `Outcome::Unknown` on corrupt dispatched-mutation success bodies) and
   per-scope generation unmount cancellation; `fetch-broker-wasm` supports
   unlimited live sessions up to `u32::MAX` `step_count`; `wodget serve`
   (`src/server.rs`, `tests/wasm_serve.rs`) serves standalone WASM bundles under
@@ -157,15 +171,17 @@ admission, including denying `print_page`):
 - **`Trust::ConfinedWasm` and dual injected capabilities:** Provider-neutral
   admission (`compile_wasm_neutral` / `--target=wasm providers-compile`) admits
   `trust: "confined_wasm"` bindings with mandatory `source_digest` (SHA-256 of
-  `.wasm` bytes) and optional `allowed_imports` allowlists (rejected on
-  non-WASM bindings) through the unmodified verified `effect_plan::check_plan`.
-  At runtime `dom-shell.mjs` enforces authoritative manifest `source_digest`
-  and `allowed_imports` pins over injected WASM capability specs (failing
-  closed on conflict or pin widening), instantiates a fresh per-invocation
-  WASM instance (State-Machine ABI v1 such as `crates/gateway-capability-wasm/`),
-  and also supports host-trusted injected JS capabilities (`kind: "js"`, deeply
-  frozen args, one-shot brokered `ctx.transport.fetch`, and `broker_check_data`
-  return checks).
+  `.wasm` bytes), optional `allowed_imports` allowlists (rejected on non-WASM
+  bindings), and verified `CheckedPlan::digest()` transport plans through the
+  unmodified verified `effect_plan::check_plan`. At runtime `dom-shell.mjs`
+  enforces manifest trust-kind dispatch (`confined_wasm` fails closed without
+  direct-fetch or JS fallback when missing or wrong-kind) and authoritative
+  manifest `source_digest` and `allowed_imports` pins over injected WASM
+  capability specs (failing closed on conflict or pin widening), instantiates a
+  fresh per-invocation WASM instance (State-Machine ABI v1 such as
+  `crates/gateway-capability-wasm/`), and also supports host-trusted injected
+  JS capabilities (`kind: "js"`, deeply frozen args, one-shot brokered
+  `ctx.transport.fetch`, and `broker_check_data` return checks).
 - **Closed applicability and claim hygiene:** Pure `confined_wasm` (or
   zero-external-provider) WASM bundles with fetch-free host adapters and no
   legacy transports classify as `applicable_conditional` under
