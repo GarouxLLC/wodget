@@ -299,12 +299,17 @@ export async function mount(rootEl, hostEnv = {}) {
     digestRejections: 0,
     importRejections: 0,
     dataOnlyRejections: 0,
+    wasmCapPreloaded: 0,
+    brokerCancelledCount: 0,
+    brokerDisposed: false,
     inFlight: 0,
     telemetry: [0, 0, 0, 0, 0, 0, 0],
     lastErrors: [],
   };
 
   const actorApiSlots = new Map();
+  let brokerDisposed = false;
+  const liveBrokerCalls = new Map();
   let lastDisp = null;
   let activeNativeEvent = null;
 
@@ -320,6 +325,7 @@ export async function mount(rootEl, hostEnv = {}) {
   }
 
   function brokerStep(w) {
+    if (brokerDisposed) return { obs: { t: 0 }, us: 0 };
     const r = callWasm(brokerEx, 'broker', 'broker_step', w.out());
     if (r.rc < 0) throw new Error(`broker_step rc=${r.rc}`);
     stats.brokerSteps += 1;
@@ -397,11 +403,42 @@ export async function mount(rootEl, hostEnv = {}) {
   }
 
   function brokerCancel(opened) {
+    if (brokerDisposed || !opened || !opened.call) return { obs: { t: 0 }, us: 0 };
     const kw = new BW(32);
     kw.owner({ k: 0 });
     kw.u8(6);
     kw.u32(opened.call.inv);
     return brokerStep(kw);
+  }
+
+  function brokerDispose() {
+    if (brokerDisposed) return { obs: { t: 8 }, us: 0 };
+    const dw = new BW(16);
+    dw.owner({ k: 0 });
+    dw.u8(7);
+    const res = brokerStep(dw);
+    brokerDisposed = true;
+    stats.brokerDisposed = true;
+    return res;
+  }
+
+  function cancelBrokerEffect(effectId) {
+    const entry = liveBrokerCalls.get(effectId);
+    if (!entry) return false;
+    liveBrokerCalls.delete(effectId);
+    if (entry.cancelled) return false;
+    entry.cancelled = true;
+    if (!brokerDisposed) {
+      try {
+        const res = brokerCancel(entry.opened);
+        if (res && res.obs && res.obs.t === 7) stats.brokerCancelledCount += 1;
+      } catch {}
+    }
+    return true;
+  }
+
+  function isEffectLive(efId, ctrl) {
+    return !stats.disposed && !brokerDisposed && !(ctrl && ctrl.signal && ctrl.signal.aborted) && liveBrokerCalls.has(efId);
   }
 
   // Initialize Verus-verified O(1) fetch_broker_wasm.wasm with independent
@@ -432,13 +469,17 @@ export async function mount(rootEl, hostEnv = {}) {
     if (originToId.has(originStr)) return originToId.get(originStr);
     return ORIGIN_NONE;
   }
+  const hasExplicitGrants = Array.isArray(config.actor_grants)
+    || Array.isArray(config.broker_declared)
+    || Array.isArray(config.broker_approved)
+    || Number(config.schema_version) >= 2;
   const actorGrantsList = Array.isArray(config.actor_grants) ? config.actor_grants : [];
   const actorGrantMap = new Map();
   for (const ag of actorGrantsList) {
     actorGrantMap.set(`${ag.actor}:${ag.operation}`, ag);
   }
   function findActorGrant(actorId, opName, routeFallback) {
-    if (actorGrantsList.length > 0) {
+    if (hasExplicitGrants) {
       return actorGrantMap.get(`${actorId}:${opName}`) || null;
     }
     if (!routeFallback) return null;
@@ -452,11 +493,11 @@ export async function mount(rootEl, hostEnv = {}) {
     };
   }
   {
-    const declaredGrants = Array.isArray(config.broker_declared) && (config.broker_declared.length > 0 || actorGrantsList.length > 0)
-      ? config.broker_declared
+    const declaredGrants = hasExplicitGrants
+      ? (Array.isArray(config.broker_declared) ? config.broker_declared : [])
       : routes.map((r) => r.grant);
-    const approvedGrants = Array.isArray(config.broker_approved) && (config.broker_approved.length > 0 || actorGrantsList.length > 0)
-      ? config.broker_approved
+    const approvedGrants = hasExplicitGrants
+      ? (Array.isArray(config.broker_approved) ? config.broker_approved : [])
       : routes.map((r) => r.grant);
     const iw = new BW(1024);
     iw.u32(1);
@@ -484,7 +525,7 @@ export async function mount(rootEl, hostEnv = {}) {
     if (callWasm(brokerEx, 'broker', 'broker_init', iw.out()).rc !== 0) {
       throw new Error('broker_init failed');
     }
-    const planEffects = actorGrantsList.length > 0
+    const planEffects = hasExplicitGrants
       ? actorGrantsList.map((ag) => ({ grant: ag.grant, d: ag.declared_slot, a: ag.approved_slot }))
       : routes.map((r) => ({ grant: r.grant, d: r.slot, a: r.slot }));
     const pw = new BW(256);
@@ -1228,7 +1269,8 @@ pub(super) const MOUNT_RUN_EFFECT_OPEN: &str = r#"
     if (ef.k === 2) {
 "#;
 
-pub(super) const MOUNT_RUN_EFFECT_MID: &str = r#"      const c = inFlightCtrl.get(ef.id); if (c) { c.abort(); inFlightCtrl.delete(ef.id); }
+pub(super) const MOUNT_RUN_EFFECT_MID: &str = r#"      cancelBrokerEffect(ef.id);
+      const c = inFlightCtrl.get(ef.id); if (c) { c.abort(); inFlightCtrl.delete(ef.id); }
       const t = timers.get(ef.id); if (t) { clearTimeout(t); timers.delete(ef.id); }
       return;
     }
@@ -1255,7 +1297,7 @@ pub(super) const MOUNT_PROBES: &str = r#"
   }
 
   function testUnauthorizedFetch(path = '/admin/secret') {
-    const entry = actorGrantsList[0] || routes[0];
+    const entry = hasExplicitGrants ? actorGrantsList[0] : (actorGrantsList[0] || routes[0]);
     if (!entry) return { ...runAmbient(), path };
     const actorId = entry.grant ? entry.grant.actor : ACTOR_ID;
     const opened = brokerOpenCall(actorId, entry);
@@ -1306,6 +1348,12 @@ pub(super) const MOUNT_BOOT_AND_UNMOUNT_OPEN: &str = r#"
   function unmount() {
     if (stats.disposed) return;
     stats.disposed = true;
+    for (const effectId of Array.from(liveBrokerCalls.keys())) {
+      cancelBrokerEffect(effectId);
+    }
+    liveBrokerCalls.clear();
+    brokerDispose();
+    actorApiSlots.clear();
 "#;
 
 pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c of inFlightCtrl.values()) c.abort();

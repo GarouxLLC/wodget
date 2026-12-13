@@ -3933,8 +3933,9 @@ app "Pass3 Finding2 Neutral Evaluator" {
     assert_eq!(
         stream_route.stream_limits,
         Some(NeutralStreamLimits {
+            max_chunks: 10,
             max_chunk_bytes: 64,
-            max_items: 10,
+            max_items: Some(NeutralLimits::default().items),
             max_bytes: 256,
             staging_bytes: 128,
         })
@@ -3948,13 +3949,16 @@ app "Pass3 Finding2 Neutral Evaluator" {
     assert!(shell_code.contains("function withRouteDeadline(route, parentCtrl)"));
     assert!(shell_code.contains("DEADLINE_EXCEEDED"));
     assert!(shell_code.contains("deadline.clear();"));
-    assert!(shell_code.contains("async function evaluateNeutralResponse(route, resp, rawBytes)"));
+    assert!(shell_code.contains("async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null)"));
     assert!(shell_code.contains("if (matches.length !== 1)"));
     assert!(shell_code.contains("matched 0 approved evaluator rules"));
     assert!(shell_code.contains("ambiguous evaluator rules"));
     assert!(shell_code.contains("await sha256Hex(rawBytes)"));
     assert!(shell_code.contains("neutralHeadersMatch(r.headers, resp.headers)"));
-    assert!(shell_code.contains("matchesNeutralCompletion(matchedNeutralRule, 'ok', outText)"));
+    assert!(
+        shell_code.contains("matchesNeutralCompletion(rule, completionKind, completionPayload)")
+    );
+    assert!(shell_code.contains("STREAM_CHUNKS_EXCEEDED"));
     assert!(shell_code.contains("STREAM_CHUNK_EXCEEDED"));
     assert!(shell_code.contains("STREAM_ITEMS_EXCEEDED"));
     assert!(shell_code.contains(
@@ -4443,6 +4447,640 @@ app "Pure State Pin Check" {
             .reasons
             .contains(&FetchProfileReason::SourceInventory)
     );
+}
+
+#[test]
+fn pass4_item_1_preload_wasm_capabilities_before_actor_mount_and_zero_actor_fetch() {
+    let source = r#"
+app "Pass4 Item1 Preload" {
+  layout main;
+  capability load_data query(text) -> text;
+  actor main {
+    uses load_data;
+    resource d: text = load_data("");
+    view { <p>{value_or(d.data, "")}</p> }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43401";
+    let plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "preload-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"data"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 64,
+            "response_bytes": 128,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}]
+            }
+        }
+    });
+    let (inputs, _pkg_json, approval, policy, plans, _) = build_neutral_test_fixture(
+        &[("load_data", "query", Some(origin), Some(plan))],
+        Trust::ConfinedWasm,
+    );
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            neutral_plans: plans,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile neutral preload app");
+    let shell = strip_js_comments(&bundle.dom_shell_mjs);
+
+    let preload_call = shell
+        .find("await preloadWasmCapabilities();")
+        .expect("preloadWasmCapabilities() must be awaited in mount()");
+    let actor_load = shell
+        .find("'actor_load_program'")
+        .expect("actor_load_program in mount()");
+    let actor_mount = shell.find("'actor_mount'").expect("actor_mount in mount()");
+    assert!(
+        preload_call < actor_load && preload_call < actor_mount,
+        "preloadWasmCapabilities() must execute BEFORE actor_load_program and actor_mount"
+    );
+
+    let run_wasm_start = shell
+        .find("async function runWasmCapability(")
+        .expect("runWasmCapability");
+    let run_wasm_end = shell[run_wasm_start..]
+        .find("async function runHostOp(")
+        .or_else(|| shell[run_wasm_start..].find("function brokerCheckData("))
+        .expect("end of runWasmCapability");
+    let run_wasm_body = &shell[run_wasm_start..run_wasm_start + run_wasm_end];
+    assert!(
+        !run_wasm_body.contains("loadBinaryResource"),
+        "runWasmCapability must NEVER call loadBinaryResource / fetch capability modules"
+    );
+    assert!(run_wasm_body.contains("preloadedWasmCaps.get(capSpec)"));
+    assert!(run_wasm_body.contains("CAP_NOT_PRELOADED"));
+    assert!(shell.contains("const preloadedWasmCaps = new Map();"));
+}
+
+#[test]
+fn pass4_item_2_synchronous_broker_cancel_dispose_and_post_await_liveness_guards() {
+    let source = r#"
+app "Pass4 Item2 Broker Lifecycle" {
+  layout main;
+  record R { ok: bool; }
+  capability fetch_r query(text) -> R;
+  actor main {
+    uses fetch_r;
+    resource r: R = fetch_r("go");
+    view { <p>{r.status}</p> }
+  }
+}
+"#;
+    let pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": { "R": { "ok": "bool" } },
+  "providers": { "fetch_r": { "transport": "json", "path": "/api/r" } },
+  "operations": { "fetch_r": { "kind": "query", "input": "text", "output": { "record": "R" }, "binding": "fetch_r" } },
+  "actors": { "main": { "reads": [], "uses": ["fetch_r"] } }
+}"#,
+    )
+    .unwrap();
+    let bundle = compile_wasm(source, &pol, Profile::Legacy, &WasmEmitOptions::default())
+        .expect("compile broker lifecycle app");
+    let shell = strip_js_comments(&bundle.dom_shell_mjs);
+
+    assert!(shell.contains("let brokerDisposed = false;"));
+    assert!(shell.contains("const liveBrokerCalls = new Map();"));
+    assert!(shell.contains("if (brokerDisposed) return { obs: { t: 0 }, us: 0 };"));
+    assert!(shell.contains("function brokerDispose()"));
+    assert!(shell.contains("dw.owner({ k: 0 });"));
+    assert!(shell.contains("dw.u8(7);"));
+    assert!(shell.contains("function cancelBrokerEffect(effectId)"));
+    assert!(shell.contains("function isEffectLive(efId, ctrl)"));
+    assert!(shell.contains("if (ef.k === 2) {\n      cancelBrokerEffect(ef.id);"));
+
+    // Verify unmount synchronously cancels liveBrokerCalls and disposes the broker.
+    let unmount_start = shell.find("function unmount()").expect("unmount");
+    let unmount_body = &shell[unmount_start..(unmount_start + 500).min(shell.len())];
+    let cancel_pos = unmount_body
+        .find("cancelBrokerEffect(effectId)")
+        .expect("unmount cancels liveBrokerCalls");
+    let dispose_pos = unmount_body
+        .find("brokerDispose()")
+        .expect("unmount calls brokerDispose");
+    assert!(
+        cancel_pos < dispose_pos,
+        "unmount must cancel live broker calls before brokerDispose()"
+    );
+
+    // Run real Verus-verified broker trace proving Cancel + Dispose reject subsequent Issue/Deliver/Return!
+    let ag = &bundle.manifest.actor_grants[0];
+    let grant = bundle.broker_policy.declared[ag.declared_slot];
+    let actor = Owner::Actor {
+        actor: grant.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let req = Request {
+        origin: bundle.manifest.routes[0].plan.origin,
+        method: 1,
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 0,
+                channel: 0,
+                value: b"api".to_vec(),
+            },
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"r".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 2,
+                value: b"content-type".to_vec(),
+            },
+            Field {
+                name: 3,
+                channel: 2,
+                value: b"application/json".to_vec(),
+            },
+        ],
+        has_body: true,
+        body: b"{}".to_vec(),
+    };
+    let adapter0 = Owner::Adapter {
+        grant,
+        instance: 1,
+        generation: 0,
+        invocation: 0,
+    };
+    let frames = vec![
+        Frame {
+            caller: actor,
+            command: Command::Enter,
+        },
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+        // Cancel invocation 0 synchronously by Host -> Observation::Cancelled(0)
+        Frame {
+            caller: Owner::Host,
+            command: Command::Cancel { invocation: 0 },
+        },
+        // Late Issue on cancelled invocation 0 -> Denied
+        Frame {
+            caller: adapter0,
+            command: Command::Issue {
+                handle: 1,
+                invocation: 0,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                request: req,
+            },
+        },
+        // Host Dispose -> Observation::Disposed
+        Frame {
+            caller: Owner::Host,
+            command: Command::Dispose,
+        },
+        // Post-dispose Call -> Denied
+        Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        },
+    ];
+    let report = execute(
+        &bundle.broker_policy,
+        &bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        100_000,
+    );
+    assert!(report.complete);
+    assert_eq!(
+        report.observations[2],
+        Observation::Cancelled { invocation: 0 }
+    );
+    assert_eq!(report.observations[3], Observation::Denied);
+    assert_eq!(report.observations[4], Observation::Disposed);
+    assert_eq!(report.observations[5], Observation::Denied);
+}
+
+#[test]
+fn pass4_item_3_wire_query_required_derived_from_input_field_type() {
+    let wire_src = r#"
+app "Pass4 Item3 Wire Required And Optional Query" {
+  layout main;
+  record Q { q: text; tag: option<text>; }
+  record R { name: text; }
+  capability search_items query(Q) -> R;
+  actor main {
+    uses search_items;
+    resource r: R = search_items(Q { q: "rust", tag: null });
+    view { <p>{value_or(r.data, R { name: "" }).name}</p> }
+  }
+}
+"#;
+    let wire_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Q": { "q": "text", "tag": { "option": "text" } },
+    "R": { "name": "text" }
+  },
+  "providers": {
+    "search_items": {
+      "transport": "wire",
+      "path": "/api/items",
+      "configuration": {
+        "schema_version": 1,
+        "operation_id": "items.search",
+        "method": "GET",
+        "parameters": [
+          { "field": "q", "location": "query", "name": "q" },
+          { "field": "tag", "location": "query", "name": "tag" }
+        ],
+        "request_bytes": 512,
+        "response_bytes": 256
+      }
+    }
+  },
+  "operations": {
+    "search_items": { "kind": "query", "input": { "record": "Q" }, "output": { "record": "R" }, "binding": "search_items" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["search_items"] } }
+}"#,
+    )
+    .unwrap();
+    let bundle = compile_wasm(
+        wire_src,
+        &wire_pol,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile wire required+optional query app");
+
+    let route = &bundle.manifest.routes[0];
+    assert_eq!(
+        route.query_params,
+        vec![
+            QueryParamSpec {
+                name: "q".to_owned(),
+                required: true,
+                max_bytes: 256,
+            },
+            QueryParamSpec {
+                name: "tag".to_owned(),
+                required: false,
+                max_bytes: 256,
+            },
+        ],
+        "non-optional Wire query field must be required: true; option<T> must be required: false"
+    );
+
+    let q_fields: Vec<_> = bundle.broker_plans[0]
+        .fields
+        .iter()
+        .filter(|f| f.channel == 1)
+        .collect();
+    assert_eq!(q_fields.len(), 4);
+    assert_eq!(q_fields[0].fixed.as_deref(), Some(b"q".as_slice()));
+    assert_eq!(
+        q_fields[1].max_bytes, 256,
+        "required Wire query value FieldRule must use exact max_bytes (NO +1 optional prefix)"
+    );
+    assert_eq!(q_fields[2].fixed.as_deref(), Some(b"tag".as_slice()));
+    assert_eq!(
+        q_fields[3].max_bytes, 257,
+        "optional Wire query value FieldRule must reserve +1 byte for '-'/'=' prefix"
+    );
+
+    // Verify real broker enforces exact 256B bound on required `q` and 257B bound on optional `tag`.
+    let ag = &bundle.manifest.actor_grants[0];
+    let grant = bundle.broker_policy.declared[ag.declared_slot];
+    let actor = Owner::Actor {
+        actor: grant.actor,
+        instance: 1,
+        generation: 0,
+    };
+    let make_req = |q_val: Vec<u8>, tag_val: Vec<u8>| Request {
+        origin: route.plan.origin,
+        method: 0,
+        credentials: 0,
+        fields: vec![
+            Field {
+                name: 0,
+                channel: 0,
+                value: b"api".to_vec(),
+            },
+            Field {
+                name: 1,
+                channel: 0,
+                value: b"items".to_vec(),
+            },
+            Field {
+                name: 2,
+                channel: 1,
+                value: b"q".to_vec(),
+            },
+            Field {
+                name: 3,
+                channel: 1,
+                value: q_val,
+            },
+            Field {
+                name: 4,
+                channel: 1,
+                value: b"tag".to_vec(),
+            },
+            Field {
+                name: 5,
+                channel: 1,
+                value: tag_val,
+            },
+        ],
+        has_body: false,
+        body: vec![],
+    };
+    let mut frames = vec![Frame {
+        caller: actor,
+        command: Command::Enter,
+    }];
+    let cases = [
+        // 256-byte required q + absent optional tag ("-") -> Dispatch
+        (vec![b'a'; 256], b"-".to_vec()),
+        // 257-byte required q -> Denied (no +1 slack!)
+        (vec![b'a'; 257], b"-".to_vec()),
+        // present-empty required q ("") + present 256-byte optional tag ("=" + 256 bytes) -> Dispatch
+        (vec![], {
+            let mut v = vec![b'='];
+            v.extend(std::iter::repeat_n(b'b', 256));
+            v
+        }),
+    ];
+    for (inv, (qv, tv)) in cases.into_iter().enumerate() {
+        frames.push(Frame {
+            caller: actor,
+            command: Command::Call {
+                api: 0,
+                grant,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                arguments: vec![Atom::Data],
+            },
+        });
+        frames.push(Frame {
+            caller: Owner::Adapter {
+                grant,
+                instance: 1,
+                generation: 0,
+                invocation: inv,
+            },
+            command: Command::Issue {
+                handle: inv + 1,
+                invocation: inv,
+                declared_slot: ag.declared_slot,
+                approved_slot: ag.approved_slot,
+                request: make_req(qv, tv),
+            },
+        });
+        frames.push(Frame {
+            caller: Owner::Host,
+            command: Command::Cancel { invocation: inv },
+        });
+    }
+    let report = execute(
+        &bundle.broker_policy,
+        &bundle.broker_plans,
+        1,
+        0,
+        &frames,
+        200_000,
+    );
+    assert!(report.complete);
+    assert!(matches!(
+        report.observations[2],
+        Observation::Dispatch { .. }
+    ));
+    assert_eq!(report.observations[5], Observation::Denied);
+    assert!(matches!(
+        report.observations[8],
+        Observation::Dispatch { .. }
+    ));
+
+    let shell = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(shell.contains("missing required wire query parameter"));
+}
+
+#[test]
+fn pass4_item_4_preserve_explicit_empty_grant_tables_without_route_fallback() {
+    let source = r#"
+app "Pass4 Item4 Empty Grants" {
+  layout main;
+  actor main {
+    state n: number = 0;
+    view { <p>{n}</p> }
+  }
+}
+"#;
+    let pol = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let bundle = compile_wasm(source, &pol, Profile::Legacy, &WasmEmitOptions::default())
+        .expect("compile zero-grant app");
+
+    // Emitted manifest.json MUST explicitly serialize empty grant arrays (never omit them).
+    let raw_manifest: Value = serde_json::from_str(&bundle.manifest_json).unwrap();
+    assert_eq!(raw_manifest["broker_declared"], json!([]));
+    assert_eq!(raw_manifest["broker_approved"], json!([]));
+    assert_eq!(raw_manifest["actor_grants"], json!([]));
+
+    let shell = strip_js_comments(&bundle.dom_shell_mjs);
+    assert!(shell.contains("const hasExplicitGrants = Array.isArray(config.actor_grants)"));
+    assert!(shell.contains("|| Array.isArray(config.broker_declared)"));
+    assert!(shell.contains("|| Array.isArray(config.broker_approved)"));
+    assert!(shell.contains("|| Number(config.schema_version) >= 2;"));
+    assert!(shell.contains(
+        "if (hasExplicitGrants) {\n      return actorGrantMap.get(`${actorId}:${opName}`) || null;"
+    ));
+    assert!(shell.contains("const declaredGrants = hasExplicitGrants\n      ? (Array.isArray(config.broker_declared) ? config.broker_declared : [])"));
+    assert!(shell.contains("const approvedGrants = hasExplicitGrants\n      ? (Array.isArray(config.broker_approved) ? config.broker_approved : [])"));
+}
+
+#[test]
+fn pass4_item_5_neutral_typed_completion_stream_eof_sha256_and_max_chunks_vs_max_items() {
+    let source = r#"
+app "Pass4 Item5 Neutral Stream Hash And Typed Completion" {
+  layout main;
+  capability mut_op mutation(text) -> text;
+  capability feed_op stream(text) -> text;
+  actor main {
+    uses mut_op, feed_op;
+    state out: text = "";
+    action go() {
+      let r = await mut_op("x");
+      set out = r;
+    }
+    view { <button on:click={go()}>Go</button><p>{out}</p> }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43405";
+    let err_hash = sha256_hex(br#"{"err":"conflict"}"#);
+    let stream_hash = sha256_hex(b"{\"v\":1}\n{\"v\":2}\n");
+    let mut_plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "mut-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"mut"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": {"kind":"fixed","value":"application/json"} },
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 128,
+            "response_bytes": 128,
+            "deadline_ms": 2000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}},
+                    {"status":409,"body_sha256":err_hash,"headers":{},"verdict":"not_applied","completion":{"tag":"failed","code":"conflict"}}
+                ]
+            }
+        }
+    });
+    let stream_plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "feed-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"feed"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 128,
+            "response_bytes": 256,
+            "deadline_ms": 4000,
+            "stream": {
+                "abi": "pn_stream1",
+                "chunk_bytes": 64,
+                "chunks": 2,
+                "staging_bytes": 128
+            },
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {
+                        "status": 200,
+                        "body_sha256": stream_hash,
+                        "headers": { "content-type": "application/x-ndjson" },
+                        "verdict": "applied",
+                        "completion": { "tag": "end" }
+                    }
+                ]
+            }
+        }
+    });
+    let (inputs, _pkg_json, approval, policy, plans, _) = build_neutral_test_fixture(
+        &[
+            ("mut_op", "mutation", Some(origin), Some(mut_plan)),
+            ("feed_op", "stream", Some(origin), Some(stream_plan)),
+        ],
+        Trust::ConfinedWasm,
+    );
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            neutral_plans: plans,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile neutral stream body_sha256 app");
+
+    let stream_slot = bundle.manifest.op_to_slot["feed_op"];
+    let stream_route = &bundle.manifest.routes[stream_slot];
+    assert_eq!(
+        stream_route.stream_limits,
+        Some(NeutralStreamLimits {
+            max_chunks: 2,
+            max_chunk_bytes: 64,
+            max_items: Some(NeutralLimits::default().items),
+            max_bytes: 256,
+            staging_bytes: 128,
+        })
+    );
+    assert_eq!(
+        stream_route.neutral_responses[0].body_sha256.as_deref(),
+        Some(stream_hash.as_str())
+    );
+
+    let shell = strip_js_comments(&bundle.dom_shell_mjs);
+    // Non-stream neutral evaluation MUST run cap_on_response FIRST before evaluateNeutralResponse!
+    let cap_on_resp_pos = shell
+        .find("const onResp = callCapWasm2(capEx, 'cap_on_response', resp.status, rawBuf);")
+        .expect("cap_on_response call");
+    let eval_ok_pos = shell[cap_on_resp_pos..]
+        .find("evaluateNeutralResponse(route, resp, rawBuf, 'ok', outText)")
+        .expect("evaluateNeutralResponse for ok after cap_on_response");
+    let eval_failed_pos = shell[cap_on_resp_pos..]
+        .find("evaluateNeutralResponse(route, resp, rawBuf, 'failed', capCode)")
+        .expect("evaluateNeutralResponse for failed after cap_on_response");
+    assert!(eval_ok_pos > 0 && eval_failed_pos > eval_ok_pos);
+
+    // Stream EOF evaluation MUST evaluate `body_sha256` + `'end'` BEFORE brokerReturn + completeStream!
+    let eof_eval_pos = shell
+        .find("const eofEval = await evaluateNeutralResponse(route, resp, allStreamBytes, 'end');")
+        .expect("stream EOF evaluateNeutralResponse");
+    let complete_pos = shell[eof_eval_pos..]
+        .find("completeStream(ef.id);")
+        .expect("completeStream after EOF eval");
+    assert!(complete_pos > 0);
+    assert!(shell.contains("STREAM_CHUNKS_EXCEEDED"));
+    assert!(shell.contains("STREAM_ITEMS_EXCEEDED"));
 }
 
 // ============================================================================
@@ -5893,6 +6531,18 @@ app "Live Remediation Suite" {
                                     let _ = stream.write_all(resp.as_bytes());
                                     let _ = stream.write_all(payload);
                                 }
+                                5 => {
+                                    // Pass 4 #5a: HTTP 409 matches status + header + body_sha256 for a `not_applied`
+                                    // rule expecting `failed(denied)`, while gateway_capability_wasm emits
+                                    // `failed(conflict)` -> typed completion mismatch MUST settle as Outcome::Unknown!
+                                    let payload = br#"{"error":"code-mismatch-409"}"#;
+                                    let resp = format!(
+                                        "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nx-app-refused: mismatch\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Expose-Headers: x-app-applied, x-app-refused\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        payload.len()
+                                    );
+                                    let _ = stream.write_all(resp.as_bytes());
+                                    let _ = stream.write_all(payload);
+                                }
                                 _ => {
                                     // Matched 200 (with x-app-applied: yes) -> Returned!
                                     let payload = br#"{"id":"m1","body":"MutatedOK"}"#;
@@ -6045,6 +6695,7 @@ app "Neutral Subpath App" {
     let search_plan_digest = checked_search_plan.digest().to_owned();
 
     let matched_403_sha256 = sha256_hex(br#"{"error":"matched-403"}"#);
+    let mismatch_409_sha256 = sha256_hex(br#"{"error":"code-mismatch-409"}"#);
     let mutate_transport_json = json!({
         "schema_version": 1,
         "family": "transport",
@@ -6065,7 +6716,8 @@ app "Neutral Subpath App" {
                 "schema_version": 1,
                 "rules": [
                     {"status":200,"body_sha256":null,"headers":{"x-app-applied":"yes"},"verdict":"applied","completion":{"tag":"ok","variant":null}},
-                    {"status":403,"body_sha256":matched_403_sha256,"headers":{"x-app-refused":"yes"},"verdict":"not_applied","completion":{"tag":"failed","code":"denied"}}
+                    {"status":403,"body_sha256":matched_403_sha256,"headers":{"x-app-refused":"yes"},"verdict":"not_applied","completion":{"tag":"failed","code":"forbidden"}},
+                    {"status":409,"body_sha256":mismatch_409_sha256,"headers":{"x-app-refused":"mismatch"},"verdict":"not_applied","completion":{"tag":"failed","code":"denied"}}
                 ]
             }
         }
@@ -6323,6 +6975,275 @@ app "Neutral Subpath App" {
         .copied()
         .expect("approved API origin_id in manifest.origins");
     assert!(neutral_origin_id >= 2);
+
+    // ------------------------------------------------------------------------
+    // Pass 4 Helper Bundles (Item #3 Wire required+optional query + Item #5b Neutral stream)
+    // ------------------------------------------------------------------------
+    let wire_q_src = r#"
+app "Pass4 Wire Query App" {
+  layout main;
+  record Q { req_q: text; opt_q: option<text>; }
+  record R { out: text; }
+  capability fetch_q query(Q) -> R;
+  actor main {
+    uses fetch_q;
+    state res_out: text = "idle";
+    action run_absent() {
+      await settled r = fetch_q(Q { req_q: "hi", opt_q: null });
+      match (r) {
+        Returned(v) => { set res_out = v.out; }
+        Failed(_) => { set res_out = "failed"; }
+        Unknown(_) => { set res_out = "unknown"; }
+        Cancelled => { set res_out = "cancelled"; }
+      }
+    }
+    action run_empty_opt() {
+      await settled r = fetch_q(Q { req_q: "hi", opt_q: "" });
+      match (r) {
+        Returned(v) => { set res_out = v.out; }
+        Failed(_) => { set res_out = "failed"; }
+        Unknown(_) => { set res_out = "unknown"; }
+        Cancelled => { set res_out = "cancelled"; }
+      }
+    }
+    view {
+      <button class="btn-absent" on:click={run_absent()}>Absent</button>
+      <button class="btn-empty-opt" on:click={run_empty_opt()}>EmptyOpt</button>
+      <span class="wire-q-out">{res_out}</span>
+    }
+  }
+}
+"#;
+    let wire_q_pol = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Q": { "req_q": "text", "opt_q": { "option": "text" } },
+    "R": { "out": "text" }
+  },
+  "providers": {
+    "fetch_q": {
+      "transport": "wire",
+      "path": "/api/wire-q",
+      "configuration": {
+        "schema_version": 1,
+        "operation_id": "wireq.fetch",
+        "method": "GET",
+        "parameters": [
+          { "field": "req_q", "location": "query", "name": "req_q" },
+          { "field": "opt_q", "location": "query", "name": "opt_q" }
+        ],
+        "request_bytes": 64,
+        "response_bytes": 256
+      }
+    }
+  },
+  "operations": {
+    "fetch_q": { "kind": "query", "input": { "record": "Q" }, "output": { "record": "R" }, "binding": "fetch_q" }
+  },
+  "actors": { "main": { "reads": [], "uses": ["fetch_q"] } }
+}"#,
+    )
+    .unwrap();
+    let wire_q_bundle = compile_wasm_embed(wire_q_src, &wire_q_pol, Profile::Legacy)
+        .expect("compile pass4 wire_q_bundle");
+
+    let stream_p4_src = r#"
+app "Pass4 Neutral Stream App" {
+  layout main;
+  record Note { id: text; body: text; }
+  capability feed_notes stream(text) -> Note;
+  actor streamer {
+    uses feed_notes;
+    state items_log: text = "";
+    resource feed: Note = feed_notes("") ready on_item;
+    action on_item(n: Note) {
+      set items_log = items_log + n.body + ";";
+    }
+    view {
+      <span class="stream-status">{feed.status}</span>
+      <span class="stream-items">{items_log}</span>
+    }
+  }
+}
+"#;
+    let good_stream_body = "{\"id\":\"s1\",\"body\":\"One\"}\n{\"id\":\"s2\",\"body\":\"Two\"}\n";
+    let good_stream_sha256 = sha256_hex(good_stream_body.as_bytes());
+    let stream_p4_plan_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "notes-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"rem"},{"kind":"literal","value":"notes"},{"kind":"literal","value":"stream"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 128,
+            "response_bytes": 256,
+            "deadline_ms": 5000,
+            "stream": {
+                "abi": "pn_stream1",
+                "chunk_bytes": 128,
+                "chunks": 2,
+                "staging_bytes": 256
+            },
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {
+                        "status": 200,
+                        "body_sha256": good_stream_sha256,
+                        "headers": { "content-type": "application/x-ndjson" },
+                        "verdict": "applied",
+                        "completion": { "tag": "end" }
+                    }
+                ]
+            }
+        }
+    });
+    let checked_stream_p4_plan = neutral_plans::parse(&stream_p4_plan_json.to_string()).unwrap();
+    let stream_p4_plan_digest = checked_stream_p4_plan.digest().to_owned();
+    let stream_p4_grants = make_grants(&stream_p4_plan_digest);
+    let stream_p4_limits = NeutralLimits {
+        items: 4,
+        ..NeutralLimits::default()
+    };
+    let raw_stream_p4_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {
+            "Note": {"kind":"record","fields":{"id":{"kind":"text"},"body":{"kind":"text"}}}
+        },
+        "operations": {
+            "feed_notes": {
+                "kind": "stream",
+                "input": {"kind":"text"},
+                "output": {"kind":"named","name":"Note"},
+                "ports": neutral_ports,
+                "limits": stream_p4_limits,
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_stream_p4_contract =
+        neutral_contract::validate(raw_stream_p4_contract.clone()).unwrap();
+    let stream_p4_contract_digest = checked_stream_p4_contract.digest();
+    let stream_p4_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "stream.wasm_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &cap_digest,
+        "source_digest": &cap_digest,
+        "allowed_imports": &pinned_wasi_imports,
+        "configuration": {
+            "contract_digest": &stream_p4_contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "feed_notes": {
+                "contract_digest": &stream_p4_contract_digest,
+                "operation": "feed_notes",
+                "ports": stream_p4_grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_stream_p4_binding = neutral_binding::validate(
+        stream_p4_manifest.clone(),
+        &BTreeMap::from([(
+            stream_p4_contract_digest.clone(),
+            checked_stream_p4_contract,
+        )]),
+    )
+    .unwrap();
+    let stream_p4_inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(stream_p4_contract_digest.clone(), raw_stream_p4_contract)]),
+        bindings: BTreeMap::from([("stream.wasm_cap".into(), stream_p4_manifest)]),
+    })
+    .unwrap();
+    let stream_p4_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "stream.wasm_cap": {
+                "digest": checked_stream_p4_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "feed_notes": {
+                        "contract_digest": &stream_p4_contract_digest,
+                        "operation": "feed_notes",
+                        "kind": "stream",
+                        "limits": stream_p4_limits,
+                        "ports": stream_p4_grants
+                    }
+                }
+            }
+        },
+        "actors": {
+            "streamer": {
+                "feed_notes": { "binding": "stream.wasm_cap", "export": "feed_notes" }
+            }
+        }
+    }))
+    .unwrap();
+    let stream_p4_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": { "Note": { "id": "text", "body": "text" } },
+        "actors": { "streamer": { "reads": [], "uses": ["feed_notes"] } },
+        "operations": {
+            "feed_notes": {
+                "kind": "stream",
+                "input": "text",
+                "output": { "record": "Note" },
+                "binding": "feed_notes"
+            }
+        },
+        "providers": {
+            "feed_notes": {
+                "transport": "neutral",
+                "configuration": { "binding": "stream.wasm_cap", "export": "feed_notes" }
+            }
+        }
+    }))
+    .unwrap();
+    let stream_p4_bundle = compile_wasm_neutral(
+        stream_p4_src,
+        &stream_p4_pol,
+        Profile::Legacy,
+        &stream_p4_inputs,
+        &stream_p4_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: BTreeMap::from([(stream_p4_plan_digest, checked_stream_p4_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile pass4 stream_p4_bundle");
+    let stream_p4_origin_id = stream_p4_bundle
+        .manifest
+        .origins
+        .get(&neutral_origin)
+        .copied()
+        .expect("stream_p4 origin_id");
 
     // ------------------------------------------------------------------------
     // Bundle D (Finding #9 + Pass 3 #8): Real `wodget serve` standalone WASM
@@ -6609,6 +7530,8 @@ import {{ mount as mountP4 }} from '/p4/dom-shell.mjs';
 import {{ mount as mountMulti }} from '/multi/dom-shell.mjs';
 import {{ mount as mountNeutral, verifyWasmCapability }} from '/nested/sub/app/dom-shell.mjs';
 import {{ mount as mountDocIso }} from '/doc-iso/dom-shell.mjs';
+import {{ mount as mountWireQ }} from '/wire-q/dom-shell.mjs';
+import {{ mount as mountStreamP4 }} from '/stream-p4/dom-shell.mjs';
 
 const p4Handle = await mountP4(document.getElementById('p4-root'), {{
   config: '/p4/manifest.json',
@@ -6937,6 +7860,352 @@ function runOver4100BrokerFrames() {{
   return {{ iterations: 1400, frames: 4200, deniedCount }};
 }}
 
+async function runPass4LiveChecks() {{
+  const waitFor = async (pred, timeoutMs = 4000) => {{
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {{
+      if (pred()) return true;
+      await new Promise((r) => setTimeout(r, 20));
+    }}
+    return false;
+  }};
+
+  // --- Pass 4 Item #1: Preload URL-backed WASM cap BEFORE actor_mount + 0 actor module fetches + CAP_NOT_PRELOADED ---
+  let moduleFetchesBefore = 0;
+  let moduleFetchesAfter = 0;
+  let mountReturned = false;
+  const countingFetch = async (url, init) => {{
+    const u = String(url);
+    if (u.includes('gateway_capability_wasm.wasm') || u.includes('unpreloaded.wasm')) {{
+      if (mountReturned) moduleFetchesAfter += 1;
+      else moduleFetchesBefore += 1;
+    }}
+    return fetch(url, init);
+  }};
+  const capObj = {{
+    kind: 'wasm',
+    url: './gateway_capability_wasm.wasm',
+    plan: neutralPlan,
+    opIds: {{ list_notes: 0, search_notes: 1, mutate_note: 2 }},
+  }};
+  const p4Host1 = document.createElement('div');
+  p4Host1.hidden = true;
+  document.body.appendChild(p4Host1);
+  const p4CapHandle = await mountNeutral(p4Host1, {{
+    config: '/nested/sub/app/manifest.json',
+    transport: {{ fetch: countingFetch }},
+    capabilities: {{ 'notes.wasm_cap': capObj }},
+  }});
+  mountReturned = true;
+  const loadedWarm = await waitFor(() => p4Host1.querySelector('.neutral-note')?.textContent === 'Confined Neutral Subpath OK');
+  const fetchesAfterFirstCall = moduleFetchesAfter;
+  // Trigger a second warm-cache invocation -> must execute 0 module fetches!
+  p4Host1.querySelector('.btn-neutral-refresh').click();
+  await waitFor(() => p4CapHandle.getStats().wasmCapCalls >= 2);
+  const fetchesAfterWarmReload = moduleFetchesAfter;
+  // Mutate capSpec.url after mount -> must fail closed with CAP_NOT_PRELOADED and 0 fetches!
+  capObj.url = './unpreloaded.wasm';
+  p4Host1.querySelector('.btn-neutral-refresh').click();
+  await waitFor(() => p4CapHandle.getStats().lastErrors.some((e) => String(e.message || '').includes('CAP_NOT_PRELOADED')));
+  const p4CapStats = p4CapHandle.getStats();
+  const fetchesAfterUnpreloaded = moduleFetchesAfter;
+  p4CapHandle.unmount();
+  p4Host1.remove();
+
+  // Tampered URL-backed WASM cap during preload must NOT throw out of mount(), and must reject cleanly with 0 actor fetches!
+  const rawCapBytes = new Uint8Array(await (await fetch('/nested/sub/app/gateway_capability_wasm.wasm')).arrayBuffer());
+  const tamperedCapBytes = new Uint8Array(rawCapBytes);
+  tamperedCapBytes[tamperedCapBytes.length - 1] ^= 0xff;
+  let tamperedAfterMountFetches = 0;
+  let tamperedMountDone = false;
+  const p4Host1b = document.createElement('div');
+  p4Host1b.hidden = true;
+  document.body.appendChild(p4Host1b);
+  const tamperedUrlHandle = await mountNeutral(p4Host1b, {{
+    config: '/nested/sub/app/manifest.json',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('gateway_capability_wasm.wasm')) {{
+          if (tamperedMountDone) tamperedAfterMountFetches += 1;
+          return new Response(tamperedCapBytes, {{ status: 200, headers: {{ 'content-type': 'application/wasm' }} }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+    capabilities: {{
+      'notes.wasm_cap': {{
+        kind: 'wasm',
+        url: './gateway_capability_wasm.wasm',
+        plan: neutralPlan,
+        opIds: {{ list_notes: 0, search_notes: 1, mutate_note: 2 }},
+      }},
+    }},
+  }});
+  tamperedMountDone = true;
+  await waitFor(() => tamperedUrlHandle.getStats().digestRejections >= 1);
+  const tamperedUrlStats = tamperedUrlHandle.getStats();
+  tamperedUrlHandle.unmount();
+  p4Host1b.remove();
+
+  // --- Pass 4 Item #2: Synchronous broker Cancel + Dispose on unmount + zero post-unmount broker steps ---
+  let releasePendingFetch = null;
+  let pendingFetchStarted = false;
+  const p4Host2 = document.createElement('div');
+  p4Host2.hidden = true;
+  document.body.appendChild(p4Host2);
+  const disposeHandle = await mountMulti(p4Host2, {{
+    config: '/multi/manifest.json',
+    wir: '/multi/app.wir',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/rem/doc')) {{
+          pendingFetchStarted = true;
+          return new Promise((resolve) => {{
+            releasePendingFetch = () => resolve(new Response(JSON.stringify({{ id: 'd1', title: 'Late', seq: 1 }}), {{
+              status: 200,
+              headers: {{ 'content-type': 'application/json' }},
+            }}));
+          }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+  }});
+  await waitFor(() => pendingFetchStarted && disposeHandle.getStats().inFlight >= 1);
+  disposeHandle.unmount();
+  // Immediately (synchronously) check brokerDisposed & brokerCancelledCount!
+  const statsAtUnmount = disposeHandle.getStats();
+  if (releasePendingFetch) releasePendingFetch();
+  await new Promise((r) => setTimeout(r, 80));
+  const statsAfterLateResolve = disposeHandle.getStats();
+  const postDisposeReplay = disposeHandle.testReplayAttack();
+  const postDisposeAmbient = disposeHandle.testAmbientAttack();
+  const statsAfterProbes = disposeHandle.getStats();
+  p4Host2.remove();
+
+  // --- Pass 4 Item #3: Wire required vs optional query params live ---
+  const wireQManifest = await (await fetch('/wire-q/manifest.json')).json();
+  const wireQUrls = [];
+  const p4Host3 = document.createElement('div');
+  p4Host3.hidden = true;
+  document.body.appendChild(p4Host3);
+  const wireQHandle = await mountWireQ(p4Host3, {{
+    config: wireQManifest,
+    assetBase: new URL('/wire-q/', location.href).href,
+    wir: '/wire-q/app.wir',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    transport: {{
+      fetch: async (url, init) => {{
+        const u = String(url);
+        if (u.includes('/api/wire-q')) {{
+          const parsed = new URL(u);
+          wireQUrls.push(parsed.pathname + parsed.search);
+          return new Response(JSON.stringify({{ out: 'url:' + parsed.search }}), {{
+            status: 200,
+            headers: {{ 'content-type': 'application/json' }},
+          }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+  }});
+  p4Host3.querySelector('.btn-absent').click();
+  await waitFor(() => p4Host3.querySelector('.wire-q-out')?.textContent === 'url:?req_q=hi');
+  p4Host3.querySelector('.btn-empty-opt').click();
+  await waitFor(() => p4Host3.querySelector('.wire-q-out')?.textContent === 'url:?req_q=hi&opt_q=');
+  wireQHandle.unmount();
+  p4Host3.remove();
+
+  // Negative check: missing required Wire query parameter rejected BEFORE broker Issue (0 fetch hits)
+  const missingReqManifest = JSON.parse(JSON.stringify(wireQManifest));
+  missingReqManifest.routes[0].wire_plan.parameters[0].field = 'nonexistent_field';
+  let missingReqFetchHits = 0;
+  const p4Host3b = document.createElement('div');
+  p4Host3b.hidden = true;
+  document.body.appendChild(p4Host3b);
+  const missingReqHandle = await mountWireQ(p4Host3b, {{
+    config: missingReqManifest,
+    assetBase: new URL('/wire-q/', location.href).href,
+    wir: '/wire-q/app.wir',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/wire-q')) {{
+          missingReqFetchHits += 1;
+          return new Response(JSON.stringify({{ out: 'should_not_run' }}), {{ status: 200 }});
+        }}
+        return fetch(url, init);
+      }},
+    }},
+  }});
+  p4Host3b.querySelector('.btn-absent').click();
+  await waitFor(() => p4Host3b.querySelector('.wire-q-out')?.textContent === 'failed');
+  const missingReqStats = missingReqHandle.getStats();
+  missingReqHandle.unmount();
+  p4Host3b.remove();
+
+  // --- Pass 4 Item #4: Explicit empty grant tables NEVER fall back to routes[].grant ---
+  const multiManifestOrig = await (await fetch('/multi/manifest.json')).json();
+  const emptyGrantsManifest = JSON.parse(JSON.stringify(multiManifestOrig));
+  emptyGrantsManifest.broker_declared = [];
+  emptyGrantsManifest.broker_approved = [];
+  emptyGrantsManifest.actor_grants = [];
+  let emptyGrantsFetchHits = 0;
+  const p4Host4 = document.createElement('div');
+  p4Host4.hidden = true;
+  document.body.appendChild(p4Host4);
+  const emptyGrantsHandle = await mountMulti(p4Host4, {{
+    config: emptyGrantsManifest,
+    wir: '/multi/app.wir',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    transport: {{
+      fetch: async (url, init) => {{
+        if (String(url).includes('/api/rem/')) emptyGrantsFetchHits += 1;
+        return fetch(url, init);
+      }},
+    }},
+  }});
+  await new Promise((r) => setTimeout(r, 80));
+  const emptyGrantsStats = emptyGrantsHandle.getStats();
+  emptyGrantsHandle.unmount();
+  p4Host4.remove();
+
+  // --- Pass 4 Item #5b: Neutral stream body_sha256 at EOF + separate max_chunks vs max_items ---
+  const streamPlan = {{
+    version: 1,
+    ops: [{{
+      op_id: 0,
+      kind: 'stream',
+      origin_id: {stream_p4_origin_id},
+      method: 'GET',
+      credentials: 0,
+      path_template: '/api/rem/notes/stream',
+      fixed_headers: [],
+      body_mode: 'none',
+      max_body_bytes: 0,
+      max_response_bytes: 256,
+    }}],
+  }};
+  const runStreamCase = async (chunksList) => {{
+    const host = document.createElement('div');
+    host.hidden = true;
+    document.body.appendChild(host);
+    const encUtf8 = new TextEncoder();
+    const h = await mountStreamP4(host, {{
+      config: '/stream-p4/manifest.json',
+      transport: {{
+        fetch: async (url, init) => {{
+          if (String(url).includes('/api/rem/notes/stream')) {{
+            const body = new ReadableStream({{
+              start(controller) {{
+                for (const chunkStr of chunksList) {{
+                  controller.enqueue(encUtf8.encode(chunkStr));
+                }}
+                controller.close();
+              }},
+            }});
+            return new Response(body, {{
+              status: 200,
+              headers: {{ 'content-type': 'application/x-ndjson' }},
+            }});
+          }}
+          return fetch(url, init);
+        }},
+      }},
+      capabilities: {{
+        'stream.wasm_cap': {{
+          kind: 'wasm',
+          url: '/nested/sub/app/gateway_capability_wasm.wasm',
+          plan: streamPlan,
+          opIds: {{ feed_notes: 0 }},
+          stream: true,
+        }},
+      }},
+    }});
+    await waitFor(() => {{
+      const st = host.querySelector('.stream-status')?.textContent || '';
+      return st === 'ready' || st === 'error';
+    }});
+    const out = {{
+      status: host.querySelector('.stream-status')?.textContent || '',
+      items: host.querySelector('.stream-items')?.textContent || '',
+      stats: h.getStats(),
+    }};
+    h.unmount();
+    host.remove();
+    return out;
+  }};
+  const streamGood = await runStreamCase([
+    '{{"id":"s1","body":"One"}}\n',
+    '{{"id":"s2","body":"Two"}}\n',
+  ]);
+  const streamBadHash = await runStreamCase([
+    '{{"id":"s1","body":"Tampered"}}\n',
+  ]);
+  // 3 transport chunks (> max_chunks=2), only 3 items (<= max_items=4) -> STREAM_CHUNKS_EXCEEDED
+  const streamTooManyChunks = await runStreamCase([
+    '{{"id":"s1","body":"A"}}\n',
+    '{{"id":"s2","body":"B"}}\n',
+    '{{"id":"s3","body":"C"}}\n',
+  ]);
+  // 1 transport chunk (<= max_chunks=2), containing 5 items (> max_items=4) -> STREAM_ITEMS_EXCEEDED
+  const streamTooManyItems = await runStreamCase([
+    '{{"id":"1","body":"1"}}\n{{"id":"2","body":"2"}}\n{{"id":"3","body":"3"}}\n{{"id":"4","body":"4"}}\n{{"id":"5","body":"5"}}\n',
+  ]);
+
+  return {{
+    item1: {{
+      moduleFetchesBefore,
+      fetchesAfterFirstCall,
+      fetchesAfterWarmReload,
+      fetchesAfterUnpreloaded,
+      loadedWarm,
+      wasmCapPreloaded: p4CapStats.wasmCapPreloaded,
+      hasNotPreloadedErr: p4CapStats.lastErrors.some((e) => String(e.message || '').includes('CAP_NOT_PRELOADED')),
+      tamperedDigestRejections: tamperedUrlStats.digestRejections,
+      tamperedAfterMountFetches,
+    }},
+    item2: {{
+      brokerDisposedAtUnmount: statsAtUnmount.brokerDisposed,
+      brokerCancelledAtUnmount: statsAtUnmount.brokerCancelledCount,
+      stepsAtUnmount: statsAtUnmount.brokerSteps,
+      stepsAfterLateResolve: statsAfterLateResolve.brokerSteps,
+      stepsAfterProbes: statsAfterProbes.brokerSteps,
+      postDisposeReplayDenied: Boolean(postDisposeReplay && postDisposeReplay.denied),
+      postDisposeAmbientDenied: Boolean(postDisposeAmbient && postDisposeAmbient.denied),
+    }},
+    item3: {{
+      reqQRequired: wireQManifest.routes[0].query_params[0].required,
+      optQRequired: wireQManifest.routes[0].query_params[1].required,
+      wireQUrls,
+      missingReqFetchHits,
+      missingReqErr: missingReqStats.lastErrors.some((e) => String(e.message || '').includes('missing required wire query parameter')),
+    }},
+    item4: {{
+      emptyGrantsFetchHits,
+      emptyGrantsDispatches: emptyGrantsStats.dispatches,
+      emptyGrantsBlocked: emptyGrantsStats.blockedAttacks,
+      emptyGrantsCallDenied: emptyGrantsStats.lastErrors.some((e) => String(e.message || '').includes('broker Call denied')),
+    }},
+    item5Stream: {{
+      goodStatus: streamGood.status,
+      goodItems: streamGood.items,
+      goodWasmCapCalls: streamGood.stats.wasmCapCalls,
+      badHashStatus: streamBadHash.status,
+      badHashErr: streamBadHash.stats.lastErrors.some((e) => String(e.message || '').includes('matched 0 approved evaluator rules')),
+      tooManyChunksStatus: streamTooManyChunks.status,
+      tooManyChunksErr: streamTooManyChunks.stats.lastErrors.some((e) => String(e.message || '').includes('STREAM_CHUNKS_EXCEEDED')),
+      tooManyItemsStatus: streamTooManyItems.status,
+      tooManyItemsErr: streamTooManyItems.stats.lastErrors.some((e) => String(e.message || '').includes('STREAM_ITEMS_EXCEEDED')),
+    }},
+  }};
+}}
+
 globalThis.__REM_HARNESS__ = Object.freeze({{
   p4Handle,
   multiHandle,
@@ -6945,6 +8214,7 @@ globalThis.__REM_HARNESS__ = Object.freeze({{
   docIsoOpened,
   runHeaderSpoofAndPinChecks,
   runOver4100BrokerFrames,
+  runPass4LiveChecks,
 }});
 document.documentElement.dataset.ready = 'true';
 "#
@@ -7046,6 +8316,50 @@ document.documentElement.dataset.ready = 'true';
             "application/json",
             doc_iso_bundle.manifest_json.as_bytes().to_vec(),
         ),
+    );
+    static_files.insert(
+        "/wire-q/app.wir".to_owned(),
+        ("application/octet-stream", wire_q_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/wire-q/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            wire_q_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/wire-q/manifest.json".to_owned(),
+        (
+            "application/json",
+            wire_q_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/stream-p4/app.wir".to_owned(),
+        ("application/octet-stream", stream_p4_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/stream-p4/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            stream_p4_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/stream-p4/manifest.json".to_owned(),
+        (
+            "application/json",
+            stream_p4_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/stream-p4/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/stream-p4/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm.clone()),
     );
     static_files.insert(
         "/runtime/actor_wasm_runtime.wasm".to_owned(),
@@ -7768,7 +9082,24 @@ document.documentElement.dataset.ready = 'true';
             "Pass 3 #2e: deadline_ms abort took too long ({:?}), expected abort before 750ms server delay",
             t_deadline.elapsed()
         );
-        assert!(api_mut_hits.load(Ordering::SeqCst) >= 5);
+        // Pass 4 #5a: Matched HTTP 409 status + header + body_sha256 for a `not_applied` rule
+        // expecting `failed(denied)`, while gateway_capability_wasm actually returns `failed(conflict)`:
+        // typed completion mismatch MUST settle as Outcome::Unknown (NOT safe refusal)!
+        api_mut_mode.store(4, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#neutral-root .btn-neutral-mutate').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-mut-status')?.textContent === 'mut_ok:MutatedOK'",
+            "Pass 4 #5a setup: reset mut_status to mut_ok before 409 mismatch test",
+        )?;
+        api_mut_mode.store(5, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#neutral-root .btn-neutral-mutate').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-mut-status')?.textContent === 'mut_unknown'",
+            "Pass 4 #5a: HTTP 409 with matching body_sha256/header but mismatched cap_on_response failure code must settle as Outcome::Unknown",
+        )?;
+        assert!(api_mut_hits.load(Ordering::SeqCst) >= 7);
 
         // --- Pass 3 #3: Actor-scoped document link isolation (actor_a cannot open actor_b's external_open domain) ---
         wait_until(
@@ -7948,6 +9279,185 @@ document.documentElement.dataset.ready = 'true';
             "live broker session failed to dispatch after 4,200+ frames",
         )?;
 
+        // --- Pass 4 Live Chromium Checks (Items #1-#5) ---
+        let multi_cancelled =
+            cdp.eval_json("window.__REM_HARNESS__.multiHandle.getStats().brokerCancelledCount")?;
+        assert!(
+            multi_cancelled.as_u64().unwrap_or(0) >= 1,
+            "Pass 4 #2: scope unmount cancel did not synchronously increment brokerCancelledCount: {multi_cancelled}"
+        );
+        let p4_live = cdp.eval_promise("window.__REM_HARNESS__.runPass4LiveChecks()")?;
+        assert_eq!(
+            p4_live["item1"]["moduleFetchesBefore"].as_u64(),
+            Some(1),
+            "Pass 4 #1: expected 1 pre-mount WASM cap fetch: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item1"]["fetchesAfterFirstCall"].as_u64(),
+            Some(0),
+            "Pass 4 #1: expected 0 actor-triggered module fetches on first call: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item1"]["fetchesAfterWarmReload"].as_u64(),
+            Some(0),
+            "Pass 4 #1: expected 0 module fetches on warm-cache reload: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item1"]["fetchesAfterUnpreloaded"].as_u64(),
+            Some(0),
+            "Pass 4 #1: unpreloaded URL capability must make 0 fetches: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item1"]["loadedWarm"].as_bool(),
+            Some(true),
+            "Pass 4 #1: preloaded WASM cap did not load notes: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item1"]["wasmCapPreloaded"].as_u64(),
+            Some(1),
+            "Pass 4 #1: expected wasmCapPreloaded === 1: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item1"]["hasNotPreloadedErr"].as_bool(),
+            Some(true),
+            "Pass 4 #1: unpreloaded URL capability must fail with CAP_NOT_PRELOADED: {p4_live}"
+        );
+        assert!(
+            p4_live["item1"]["tamperedDigestRejections"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "Pass 4 #1: tampered URL-backed WASM cap preload must record digestRejection: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item1"]["tamperedAfterMountFetches"].as_u64(),
+            Some(0),
+            "Pass 4 #1: tampered URL-backed WASM cap must make 0 post-mount fetches: {p4_live}"
+        );
+
+        assert_eq!(
+            p4_live["item2"]["brokerDisposedAtUnmount"].as_bool(),
+            Some(true),
+            "Pass 4 #2: unmount must synchronously dispose broker: {p4_live}"
+        );
+        assert!(
+            p4_live["item2"]["brokerCancelledAtUnmount"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1,
+            "Pass 4 #2: unmount must synchronously cancel live broker invocations: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item2"]["stepsAfterLateResolve"], p4_live["item2"]["stepsAtUnmount"],
+            "Pass 4 #2: late resolved fetch after unmount must execute 0 broker steps: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item2"]["stepsAfterProbes"], p4_live["item2"]["stepsAtUnmount"],
+            "Pass 4 #2: probes after unmount must execute 0 broker steps on disposed broker: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item2"]["postDisposeReplayDenied"].as_bool(),
+            Some(true),
+            "Pass 4 #2: replay attack after dispose must be denied: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item2"]["postDisposeAmbientDenied"].as_bool(),
+            Some(true),
+            "Pass 4 #2: ambient attack after dispose must be denied: {p4_live}"
+        );
+
+        assert_eq!(
+            p4_live["item3"]["reqQRequired"].as_bool(),
+            Some(true),
+            "Pass 4 #3: non-optional Wire query param must be required: true: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item3"]["optQRequired"].as_bool(),
+            Some(false),
+            "Pass 4 #3: option<T> Wire query param must be required: false: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item3"]["wireQUrls"],
+            json!(["/api/wire-q?req_q=hi", "/api/wire-q?req_q=hi&opt_q="]),
+            "Pass 4 #3: Wire required + optional query URLs mismatch: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item3"]["missingReqFetchHits"].as_u64(),
+            Some(0),
+            "Pass 4 #3: missing required Wire query param must be rejected before fetch: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item3"]["missingReqErr"].as_bool(),
+            Some(true),
+            "Pass 4 #3: missing required Wire query param error missing: {p4_live}"
+        );
+
+        assert_eq!(
+            p4_live["item4"]["emptyGrantsFetchHits"].as_u64(),
+            Some(0),
+            "Pass 4 #4: explicit empty grant tables must not dispatch any fetch: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item4"]["emptyGrantsDispatches"].as_u64(),
+            Some(0),
+            "Pass 4 #4: explicit empty grant tables must record 0 dispatches: {p4_live}"
+        );
+        assert!(
+            p4_live["item4"]["emptyGrantsBlocked"].as_u64().unwrap_or(0) >= 1,
+            "Pass 4 #4: explicit empty grant tables must fail closed and increment blockedAttacks: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item4"]["emptyGrantsCallDenied"].as_bool(),
+            Some(true),
+            "Pass 4 #4: explicit empty grant tables must deny broker Call: {p4_live}"
+        );
+
+        assert_eq!(
+            p4_live["item5Stream"]["goodStatus"].as_str(),
+            Some("ready"),
+            "Pass 4 #5b: valid neutral stream with matching body_sha256 did not complete: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["goodItems"].as_str(),
+            Some("One;Two;"),
+            "Pass 4 #5b: valid neutral stream items mismatch: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["goodWasmCapCalls"].as_u64(),
+            Some(1),
+            "Pass 4 #5b: valid neutral stream did not complete brokerReturn: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["badHashStatus"].as_str(),
+            Some("error"),
+            "Pass 4 #5b: stream with mismatched EOF body_sha256 must fail instead of completing: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["badHashErr"].as_bool(),
+            Some(true),
+            "Pass 4 #5b: stream EOF body_sha256 mismatch error missing: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["tooManyChunksStatus"].as_str(),
+            Some("error"),
+            "Pass 4 #5b: stream exceeding max_chunks (2) must fail: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["tooManyChunksErr"].as_bool(),
+            Some(true),
+            "Pass 4 #5b: stream exceeding max_chunks must report STREAM_CHUNKS_EXCEEDED: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["tooManyItemsStatus"].as_str(),
+            Some("error"),
+            "Pass 4 #5b: stream exceeding max_items (4) in 1 chunk must fail: {p4_live}"
+        );
+        assert_eq!(
+            p4_live["item5Stream"]["tooManyItemsErr"].as_bool(),
+            Some(true),
+            "Pass 4 #5b: stream exceeding max_items must report STREAM_ITEMS_EXCEEDED: {p4_live}"
+        );
+
         assert_eq!(
             rem_state.unauthorized_hits.load(Ordering::SeqCst),
             0,
@@ -8048,7 +9558,7 @@ document.documentElement.dataset.ready = 'true';
         );
 
         println!(
-            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS pass3QueryPresence=PASS pass3NeutralEvalAndDeadline=PASS pass3ActorDocLinks=PASS pass3ConfinedAdapterDenied=PASS pass3WireV2RawAndDupKey=PASS pass3ActorPrefsAndMaxBytes=PASS pass3VerifySnapshotToctou=PASS pass3ServeThirdPartyCsp=PASS"
+            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS mutationCorrupt200Unknown=PASS neutralTwoOrigins=PASS responseBudgetBounded=PASS queryNameSpoofDenied=PASS missingAndWrongKindCapDenied=PASS exactInt64=9007199254740993 extLinkInstallGuarded=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS pass3QueryPresence=PASS pass3NeutralEvalAndDeadline=PASS pass3ActorDocLinks=PASS pass3ConfinedAdapterDenied=PASS pass3WireV2RawAndDupKey=PASS pass3ActorPrefsAndMaxBytes=PASS pass3VerifySnapshotToctou=PASS pass3ServeThirdPartyCsp=PASS pass4Preload=PASS pass4BrokerLifecycle=PASS pass4WireReqQuery=PASS pass4EmptyGrants=PASS pass4NeutralTypedAndStream=PASS"
         );
         Ok(())
     })();

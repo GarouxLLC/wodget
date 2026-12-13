@@ -408,6 +408,9 @@ pub fn emit_for(features: DomShellFeatures) -> String {
             "\n  const onPopState = () => notifyHistoryWatchers();\n  window.addEventListener('popstate', onPopState);\n",
         );
     }
+    if features.has_wasm_caps {
+        out.push_str("\n  await preloadWasmCapabilities();\n");
+    }
     out.push_str(core::MOUNT_BOOT_AND_UNMOUNT_OPEN);
     if features.has_drag {
         out.push_str("    cancelDragSession();\n");

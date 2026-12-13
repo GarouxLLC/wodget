@@ -3,7 +3,7 @@
 
 use crate::{
     Diagnostic,
-    ast::OperationKind,
+    ast::{OperationKind, Type},
     backends::wasm::{dom_shell::DomShellFeatures, ir_encode::WIR_VERSION},
     backends::web::{ApplicationBase, navigation, profile::Profile},
     boundary::{admission as boundary, model::FailureCode},
@@ -208,9 +208,10 @@ pub struct WireRequestPlan {
 /// Canonical query parameter specification carried on [`RouteRule`] so both
 /// broker `FieldRule`s and `URLSearchParams` derive from one finalized descriptor.
 ///
-/// - Neutral plan query keys are `required: true` (missing/`null` rejected before
-///   broker `Issue`; present empty `""` sends `b""` and appends `k=`).
-/// - Wire optional query keys are `required: false` (absent sends printable ASCII
+/// - Neutral plan query keys and non-optional Wire query keys are `required: true`
+///   (missing/`null` rejected before broker `Issue`; present empty `""` sends `b""`
+///   and appends `k=`).
+/// - Wire `option<T>` query keys are `required: false` (absent sends printable ASCII
 ///   `b"-"` and omits from URL; present incl. `""` sends `b"=" + utf8(val)` and
 ///   appends `k=val`; broker `FieldRule.max_bytes = 1 + max_bytes`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,11 +248,15 @@ pub struct NeutralResponseRule {
 }
 
 /// Lowered approved neutral stream bounds matching
-/// `crate::providers::neutral::plans::StreamPlan` plus total response byte bound.
+/// `crate::providers::neutral::plans::StreamPlan` (transport chunk count & chunk
+/// byte limits), optional contract decoded item bound (`max_items`), and total
+/// response byte bound.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NeutralStreamLimits {
+    pub max_chunks: usize,
     pub max_chunk_bytes: usize,
-    pub max_items: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
     pub max_bytes: usize,
     pub staging_bytes: usize,
 }
@@ -337,11 +342,11 @@ pub struct WasmManifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origins: BTreeMap<String, usize>,
     pub routes: Vec<RouteRule>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub broker_declared: Vec<WireGrant>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub broker_approved: Vec<WireGrant>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub actor_grants: Vec<ActorGrantEntry>,
     pub host_ops: BTreeMap<String, HostOpConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -901,9 +906,11 @@ pub fn derive_broker_with_neutral(
                 };
                 let is_ndjson = op_kind == OperationKind::Stream || t.stream.is_some();
                 let deadline_ms = Some(t.deadline_ms);
+                let max_items = contract_limits.and_then(|l| (l.items > 0).then_some(l.items));
                 let stream_limits = t.stream.as_ref().map(|s| NeutralStreamLimits {
+                    max_chunks: s.chunks,
                     max_chunk_bytes: s.chunk_bytes,
-                    max_items: s.chunks,
+                    max_items,
                     max_bytes: resp_bytes,
                     staging_bytes: s.staging_bytes,
                 });
@@ -1048,14 +1055,47 @@ pub fn derive_broker_with_neutral(
                 })?;
             let method_code = parse_method_code(&wire_cfg.method);
             let path_segments = parse_path_segments(&binding.path);
+            let input_ty = checked
+                .authority
+                .operations
+                .get(op_name)
+                .map(|op| &op.input)
+                .or_else(|| {
+                    checked
+                        .program
+                        .operations
+                        .iter()
+                        .find(|op| op.name == *op_name)
+                        .map(|op| &op.input)
+                });
+            let wire_input_fields = input_ty.and_then(|ty| match ty {
+                Type::Record(rec_name) => checked.schemas.get(rec_name),
+                _ => None,
+            });
+            let wire_input_record = input_ty.and_then(|ty| match ty {
+                Type::Record(rec_name) => {
+                    checked.program.records.iter().find(|r| &r.name == rec_name)
+                }
+                _ => None,
+            });
             let query_rules: Vec<QueryParamSpec> = wire_cfg
                 .parameters
                 .iter()
                 .filter(|p| p.location == wire::Location::Query)
-                .map(|p| QueryParamSpec {
-                    name: p.name.clone(),
-                    required: false,
-                    max_bytes: wire_cfg.request_bytes.min(256),
+                .map(|p| {
+                    let field_ty = wire_input_fields
+                        .and_then(|fields| fields.get(&p.field))
+                        .or_else(|| {
+                            wire_input_record.and_then(|rec| {
+                                rec.fields.iter().find(|f| f.name == p.field).map(|f| &f.ty)
+                            })
+                        });
+                    let required = !matches!(field_ty, Some(Type::Option(_)));
+                    QueryParamSpec {
+                        name: p.name.clone(),
+                        required,
+                        max_bytes: wire_cfg.request_bytes.min(256),
+                    }
                 })
                 .collect();
             let has_body = method_code != METHOD_GET && wire_cfg.body.is_some();
