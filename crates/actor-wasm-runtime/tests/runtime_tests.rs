@@ -4307,3 +4307,34 @@ fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses()
         PatchOp::SetText { text, .. } if text == "true|false|true|false"
     )));
 }
+
+#[test]
+fn integer_scalar_wire_validation_accepts_exact_numbers_and_canonical_strings() {
+    use actor_wasm_runtime::{
+        ir_bin::TypeSpec,
+        value::{ScalarSpec, validate_value},
+    };
+    let scalars = vec![(
+        "Int32".to_owned(),
+        ScalarSpec::Integer {
+            bits: 32,
+            signed: true,
+        },
+    )];
+    let ty = TypeSpec::Scalar("Int32".to_owned());
+    assert_eq!(
+        validate_value(&Value::Num(42.0), &ty, &scalars),
+        Ok(Value::Text("42".to_owned()))
+    );
+    assert_eq!(
+        validate_value(&Value::Num(-7.0), &ty, &scalars),
+        Ok(Value::Text("-7".to_owned()))
+    );
+    assert_eq!(
+        validate_value(&Value::Text("42".to_owned()), &ty, &scalars),
+        Ok(Value::Text("42".to_owned()))
+    );
+    assert!(validate_value(&Value::Text("not-an-int".to_owned()), &ty, &scalars).is_err());
+    assert!(validate_value(&Value::Num(42.5), &ty, &scalars).is_err());
+    assert!(validate_value(&Value::Num(3_000_000_000.0), &ty, &scalars).is_err());
+}

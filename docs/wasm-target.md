@@ -24,39 +24,56 @@ ultra-thin ES module DOM shell (`dom-shell.mjs`):
 
 1. **Actor Plane (`actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` + `app.wir`)**:
    - The compiler lowers checked Wodget programs (`crate::check::Checked`)
-     directly into deterministic `WIR1` v4 binary IR (`app.wir`, single encoder
+     directly into deterministic `WIR1` v5 binary IR (`app.wir`, single encoder
      in `src/backends/wasm/ir_encode.rs`, no `ir.json` round-trip) with a
-     deduplicated `StringTable` (`u32` string indices, backwards-compatible with
-     v1/v2/v3), event activation metadata, and stream EOF support.
+     deduplicated `StringTable` (`u32` string indices), checked per-operation
+     output and stream-item `TypeSpec` schemas (backwards-compatible with
+     v1/v2/v3/v4), event activation metadata, and stream EOF support.
+   - **Isolation boundary & multi-actor sharing**: All actors in a single mount
+     currently run inside **one shared `actor_wasm_runtime.wasm` (or
+     `actor_wasm_runtime_core.wasm`) VM instance** interpreting `app.wir`
+     bytecode. The WebAssembly linear-memory isolation boundary separates
+     **Actor VM <-> Fetch Broker WASM <-> Confined Capability WASM** (each
+     confined capability invocation instantiates a fresh linear-memory WASM
+     instance). Actor-to-actor isolation within a single mount relies on the
+     Rust interpreter's per-actor state/scope tables plus **per-actor broker
+     grants** (`actor_id = actor_idx + 1`, with declared `uses` separated from
+     operator-approved grants).
    - `crates/actor-wasm-runtime/` (`wasm32-wasip1 --release`,
      `#[forbid(unsafe_code)]` core, zero external crate dependencies,
      `-zstack-size=131072` -> `192 KiB` / 3-page initial linear memory) builds
      in two feature-gated profiles (`default = ["doc-engine"]`):
      - **`actor_wasm_runtime_core.wasm`** (`--no-default-features`,
-       `395,490 B` raw / `145,480 B` gzip, `-29.5%` raw vs. full baseline) for
-       apps that do not use document engine features (`runtime_profile: "core"`,
-       `needs_doc_engine: false`).
-     - **`actor_wasm_runtime.wasm`** (full, `611,379 B` raw / `216,524 B` gzip)
+       `414,089 B` raw / `152,478 B` gzip) for apps that do not use document
+       engine features (`runtime_profile: "core"`, `needs_doc_engine: false`).
+     - **`actor_wasm_runtime.wasm`** (full, `630,128 B` raw / `223,173 B` gzip)
        for apps using the pure-Rust in-WASM document engine
        (`crates/actor-wasm-runtime/src/doc_engine.rs` — Markdown and plain-text
        parsing, selection/block/inline/table editor sessions, and export).
-   - Executes actor state, derived values (with cross-commit memoization),
+   - Executes actor state, per-scope state/generations (cancelling scope-owned
+     effects and blocking late responses when a scope unmounts while preserving
+     `lifetime actor` work), derived values (with cross-commit memoization),
      `$fn`, actions, resumable `await`, resource families, incremental streams,
-     and keyed VDOM diffing (`Arc<Program>` zero-clone view rendering, `O(log n)`
-     `IndexedMap`/`IndexedSet` keyed-`{#each}`/listener indexing, and
-     `Arc`-shared `Value::List`/`Value::Record`/`locals` snapshots) inside
-     isolated WASM linear memory.
+     checked JSON/schema validation (with pre-parse effect removal and clean
+     error settlement), and keyed VDOM diffing (`Arc<Program>` zero-clone view
+     rendering, `O(log n)` `IndexedMap`/`IndexedSet` keyed-`{#each}`/listener
+     indexing, and `Arc`-shared `Value::List`/`Value::Record`/`locals`
+     snapshots) inside isolated WASM linear memory.
    - Imports only 4 no-op WASI preview1 shims (`environ_get`,
      `environ_sizes_get`, `fd_write`, `proc_exit`) — **zero** `fetch`, DOM,
      `window`, or `eval` imports.
 2. **Verified Security Broker Plane (`fetch_broker_wasm.wasm`)**:
    - Compiles the unmodified Verus-verified `O(1)` incremental `Machine::step`
      from `crates/fetch-boundary-checked/` into a separate WASM instance
-     (`65,107 B` raw / `24,761 B` gzip, `-zstack-size=65536` -> `128 KiB` /
+     (`65,093 B` raw / `24,717 B` gzip, `-zstack-size=65536` -> `128 KiB` /
      2-page initial linear memory, `-88.2%` vs. default 1,088 KiB stack floor).
-   - Enforces declared/approved grants, one-shot invocation custody,
-     lifetime/generation retirement, request shape/origin/method/field rules,
-     and `broker_check_data` data-only return verification.
+   - Enforces independent declared vs. operator-approved per-actor grants
+     (`actor_id = actor_idx + 1`), one-shot invocation custody,
+     lifetime/generation retirement, request shape/origin/method/field rules
+     (including 2-field lowercase header-name + value binding on
+     `CHANNEL_HEADER`), unlimited live broker sessions (bounded by `u32::MAX`
+     `step_count`, with no 4,096-frame truncation), and `broker_check_data`
+     data-only return verification.
 3. **Modular, Tree-Shaken DOM Shell (`dom-shell.mjs`)**:
    - Emitted per-app from 8 focused Rust submodules
      (`src/backends/wasm/dom_shell/{core,drag,canvas,timers,history,services,documents,caps}.rs`)
@@ -66,6 +83,16 @@ ultra-thin ES module DOM shell (`dom-shell.mjs`):
    - Clean ES module exporting `mount(rootEl, hostEnv)` and
      `verifyWasmCapability(spec)` with **zero** `app.js`, **zero** `ses.js`, and
      **zero** `eval`/`Function`/`innerHTML`.
+   - Builds one canonical `{ wireReq, url, init }` request object per mediated
+     call (deriving HTTP method strictly from broker-checked numeric method
+     codes, setting `redirect: 'error'` on every fetch path, lowering full Wire
+     path/query/body/receipt plans and bodyless `GET` requests), enforces
+     authoritative manifest `source_digest` and `allowed_imports` pins over
+     injected WASM specs, settles dispatched mutation failures without explicit
+     HTTP refusal evidence as `Outcome::Unknown` (`unknown_completion`), checks
+     non-zero `actor_deliver_response`/`actor_deliver_error` return codes,
+     attaches `.catch()` guards to every async effect dispatch, and resolves
+     relative bundle/runtime/capability URLs against `assetBase`.
    - Implements **26/26 `HostAdapter` parity** (`dom_shell::emit_all()`) with
      the Classic web target: binary `WFRM` DOM patching, controlled-input
      caret/IME preservation, synchronous `preventDefault()`/`stopPropagation()`
@@ -90,25 +117,31 @@ wodget [--root DIR] [--target-profile=web-legacy|web-uix-1] [--runtime-dir=DIR] 
 # Equivalent flag form
 wodget --target=wasm [--embed] [--runtime-dir=DIR] [--flow-contract=FILE] compile SOURCE POLICY OUT
 
+# Provider-neutral WASM admission (Transport::Neutral + ConfinedWasm approval)
+wodget --target=wasm [--embed] [--runtime-dir=DIR] [--flow-contract=FILE] providers-compile SOURCE POLICY PACKAGE APPROVAL OUT
+
 # Embeddable module bundle (omits index.html; ready for host mount(rootEl, hostEnv))
 wodget [--root DIR] [--target-profile=web-legacy|web-uix-1] [--runtime-dir=DIR] [--flow-contract=FILE] compile-wasm-embed SOURCE POLICY OUT
+
+# Local static server for standalone WASM bundles (strict allowlist + CSP)
+wodget serve OUT [PORT]
 ```
 
 ### Emitted Files
 
 | Artifact | Standalone (`compile-wasm`) | Embed (`compile-wasm-embed`) | Purpose |
 |---|---:|---:|---|
-| `app.wir` | Yes | Yes | Deterministic `WIR1` v4 binary IR (`StringTable` deduplication) |
+| `app.wir` | Yes | Yes | Deterministic `WIR1` v5 binary IR (`StringTable` deduplication + checked output/stream-item `TypeSpec` schemas) |
 | `app.css` | Yes | Yes | Compiled stylesheets (including drag/focus rules & `@font-face`) |
 | `assets/*` | Optional (when declared) | Optional (when declared) | Bundled binary image and font assets, recorded with SHA-256 digests in `manifest.json` (`assets`) |
-| `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell (`mount`, `verifyWasmCapability`, feature-gated adapters up to 26/26 parity, NDJSON streaming) |
-| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `wir_version: 4`, `runtime_profile` (`"core" \| "full"`), `needs_doc_engine`, `dom_shell_features`, bundled `assets`, `ses_required: false`, `fetch_profile` (`pn3.embed.wasm.confined.v1`), verified broker routes/plans (including `ndjson: true` stream routes), capability manifest, `op_to_binding`, `flow_contract` digest & status |
+| `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell (`mount`, `verifyWasmCapability`, feature-gated adapters up to 26/26 parity, Wire/Neutral/NDJSON lowering, `assetBase` resolution) |
+| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `wir_version: 5`, `runtime_profile` (`"core" \| "full"`), `needs_doc_engine`, `dom_shell_features`, bundled `assets`, `ses_required: false`, `fetch_profile` (`pn3.embed.wasm.confined.v1`), independent `broker_declared` / `broker_approved` / `actor_grants` per-actor tables, verified broker routes/plans (Wire plans, Neutral plans, `ndjson: true` stream routes), authoritative capability pins (`source_digest`, `allowed_imports`), `op_to_binding`, `flow_contract` digest & status |
 | `flow-contract.evidence.json` | Yes | Yes | Flow-contract canonical identity and `not_requested` / `checked` status |
 | `index.html` | Yes | No | Minimal standalone host page with strict CSP and zero inline scripts |
 | `actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm` | Optional (`--runtime-dir`) | Optional (`--runtime-dir`) | Prebuilt WASM runtime binaries copied into bundle & hashed in `manifest.json` (`--runtime-dir` selects `actor_wasm_runtime_core.wasm` automatically for `"core"` bundles when present) |
 | `app.js`, `ses.js` | **Never (0 B)** | **Never (0 B)** | Completely eliminated |
 
-### Standalone Content Security Policy (CSP)
+### Standalone Content Security Policy (CSP) & `wodget serve`
 
 `index.html` ships a strict meta CSP with zero inline scripts and zero JS
 `unsafe-eval`:
@@ -118,7 +151,29 @@ default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; conn
 ```
 
 `'wasm-unsafe-eval'` permits WebAssembly compilation without enabling JavaScript
-`eval()` or `new Function()`.
+`eval()` or `new Function()`. `wodget serve` (`src/server.rs`, tested in
+`tests/wasm_serve.rs`) detects standalone WASM bundles (`manifest.json` +
+`app.wir` + `dom-shell.mjs`), serves strictly allowlisted bundle artifacts,
+root `.wasm` runtimes/capabilities (`application/wasm`), and manifest-declared
+assets/licenses (rejecting unlisted files and traversal attempts), and emits
+the matching HTTP `Content-Security-Policy` (`script-src 'self' 'wasm-unsafe-eval'`)
+without `'unsafe-eval'`.
+
+### Security & Correctness Hardening Summary (C1 Test Evidence)
+
+All ten boundary hardenings are verified by deterministic unit tests and live
+headless Chromium CDP assertions (`tests/wasm_target.rs`, `tests/wasm_serve.rs`):
+
+1. **Canonical request construction, 2-field header binding, and `redirect: 'error'`**: `dom-shell.mjs` derives HTTP methods strictly from broker-checked numeric method codes (never unchecked `method_name`), binds every header as two consecutive `CHANNEL_HEADER` broker fields (lowercase header name + value), and sets `redirect: 'error'` on every `fetch()` call so redirects cannot bypass brokered origin/path checks.
+2. **Per-actor broker grants & independent approval tables**: Broker grants retain exact per-actor identity (`actor_id = actor_idx + 1`), separating actor-declared `uses` (`broker_declared`) from operator-approved policy grants (`broker_approved`) and rejecting cross-actor grant misuse.
+3. **Full Wire plan lowering & bodyless `GET`**: `manifest.rs` and `dom-shell.mjs` lower Wire `{param}` path templates (with path-segment traversal/control-char rejection), query parameter mappings, body field projection (e.g. `PATCH` `changes` with `nonempty` checks), Wire v2 response receipts, and bodyless `GET` requests (no `{}` body or `Content-Type` header).
+4. **Dispatched mutation `Outcome::Unknown` semantics**: Once a mutation has been dispatched via `fetch()`, network errors, 5xx responses, malformed bodies, or unmatched Wire statuses without explicit refusal evidence settle as `Outcome::Unknown` (`unknown_completion`), while explicit HTTP refusals (`400/401/403/404/405/409/412/413/415/422/429` or Wire `not_applied` receipts) settle as `Outcome::Failed` / refused variants.
+5. **Provider-neutral `Transport::Neutral` WASM admission & authoritative manifest pins**: `compile_wasm_neutral` and `wodget --target=wasm providers-compile` admit `Transport::Neutral` + `Trust::ConfinedWasm` bindings and lower exact neutral transport plans into broker routes; at runtime `resolveAuthoritativeWasmSpec` enforces operator-pinned `source_digest` and `allowed_imports` from `manifest.json` so JS injection specs cannot override or widen pins.
+6. **`WIR1` v5 checked output schemas & non-stranding settlement**: `ir_encode.rs` encodes per-operation output and stream-item `TypeSpec` schemas (including exact JSON integer tokens for `Scalar::Integer`); `actor-wasm-runtime` removes pending effects before JSON parsing/validation and settles parse or schema failures cleanly to error states while `dom-shell.mjs` checks non-zero `actor_deliver_response`/`actor_deliver_error` return codes.
+7. **Scope-generation unmount cancellation**: `actor-wasm-runtime` tracks monotonic per-scope generations (`scope_generations`), emitting `EffectIntent::Cancel` for scope-owned effects and ignoring late responses when a scope unmounts or remounts while preserving `lifetime actor` continuations.
+8. **Unlimited live broker sessions & unhandled-rejection guards**: `fetch-broker-wasm` removes the fixed 4,096-frame session cap (supporting live sessions up to `u32::MAX` `step_count` in constant per-step time), and `applyFrame` attaches `.catch()` handlers to every async `runEffect` dispatch.
+9. **`wodget serve` standalone WASM allowlist & CSP**: `src/server.rs` serves standalone WASM bundles under a strict path allowlist and `script-src 'self' 'wasm-unsafe-eval'` CSP (preserving Classic bundle serving and path-traversal protections).
+10. **`assetBase` subpath URL resolution**: `dom-shell.mjs` resolves `./app.wir`, `./actor_wasm_runtime*.wasm`, `./fetch_broker_wasm.wasm`, bundled assets, and relative injected capability `.wasm` URLs against `assetBase` derived from the manifest/base URL so subpath mounts work without root-relative assumptions.
 
 ---
 
@@ -151,11 +206,12 @@ without loading `ses.js`:
     `cap_on_response` / `cap_on_chunk` -> `broker_step(Return)` ->
     `cap_dispose`).
   - Reference declarative REST/JSON gateway runtime:
-    `crates/gateway-capability-wasm/` (`72,102 B` raw / `28,654 B` gzip on
+    `crates/gateway-capability-wasm/` (`72,312 B` raw / `28,770 B` gzip on
     `wasm32-wasip1 --release`, `128 KiB` / 2-page initial linear memory via
     `-zstack-size=65536`, zero external crate dependencies,
     `#[forbid(unsafe_code)]` core, 4 WASI preview1 shims only, 0 DOM/fetch
-    imports).
+    imports; emits numeric method codes only and rejects forbidden/duplicate
+    headers).
 
 ### B. Injected JS Capabilities (`Trust::TrustedHost`, `kind: "js"`)
 
@@ -195,8 +251,8 @@ is conditional on four explicit, unproved runtime/host premises (analogous to
 | Premise | Statement | Evidence / Limitation |
 |---|---|---|
 | **W-A1** | The browser WebAssembly engine isolates linear memory and enforces verified import tables (`WebAssembly.Module.imports` allowlist; zero ambient `fetch`/DOM/`window` imports) for `actor_wasm_runtime_core.wasm`/`actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm`, and all `confined_wasm` capability modules. | Pre-instantiation digest & import-table checks (`verifyWasmCapability`) + Chromium negative tests; WASM engine is not proved. |
-| **W-A2** | Compiler IR encoding (`WIR1` v4 `StringTable`), `actor_wasm_runtime_core.wasm`/`actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core, optional `doc-engine`), and broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority. | Deterministic compiler/runtime unit tests (`tests/wasm_parity.rs`, `LAB-048`) + `fetch-boundary-checked::effect_plan::check_plan`; IR lowering and actor VM remain unproved. |
-| **W-A3** | `dom-shell.mjs` faithfully enforces digest/import checks, encodes wire requests for `fetch_broker_wasm.wasm`, gates snapshotted `fetch()` strictly behind `Observation::Dispatch`, enforces one-shot transport handles and `broker_check_data` on JS returns, and introduces no `eval`/`Function`/`innerHTML`. | Static/unit/Chromium CDP tests including tamper/import/replay/unauthorized negative controls; JS shell refinement remains unproved. |
+| **W-A2** | Compiler IR encoding (`WIR1` v5 `StringTable` + checked `TypeSpec` schemas), `actor_wasm_runtime_core.wasm`/`actor_wasm_runtime.wasm` (`#[forbid(unsafe_code)]` core, optional `doc-engine`, shared single-mount VM with per-actor state/scope tables), and per-actor broker policy/plan derivation faithfully implement the admitted program and policy without introducing ambient authority. | Deterministic compiler/runtime unit tests (`tests/wasm_target.rs`, `tests/wasm_parity.rs`, `LAB-048`) + `fetch-boundary-checked::effect_plan::check_plan`; IR lowering and actor VM remain unproved. |
+| **W-A3** | `dom-shell.mjs` faithfully enforces authoritative manifest digest/import pins, builds one canonical request with 2-field header binding and `redirect: 'error'` for `fetch_broker_wasm.wasm`, gates snapshotted `fetch()` strictly behind `Observation::Dispatch`, enforces one-shot transport handles and `broker_check_data` on JS returns, settles dispatched mutations as `Outcome::Unknown` without refusal evidence, and introduces no `eval`/`Function`/`innerHTML`. | Static/unit/Chromium CDP tests including tamper/import/replay/unauthorized/redirect/cross-actor negative controls; JS shell refinement remains unproved. |
 | **W-A4** | The host authenticates the complete admitted bundle (`manifest.json` digests and independent approval), enforces strict CSP (`script-src 'self' 'wasm-unsafe-eval'`), supplies conforming transport/capabilities, and relies on browser/Rust/Verus/SMT platform soundness; backends retain server-side authorization. | Artifact digests and host contract tests; a malicious host or unverified platform is excluded. |
 
 ---
@@ -270,10 +326,10 @@ memoization cut browser `Event->Patch` latency by **15–67%**:
 
 | Module | Raw Size | Gzip Size | Initial Linear Memory | Imports |
 |---|---:|---:|---:|---|
-| `actor_wasm_runtime_core.wasm` | 395,490 B (386.22 KiB) | 145,480 B (142.07 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; `--no-default-features`) |
-| `actor_wasm_runtime.wasm` (full) | 611,379 B (597.05 KiB) | 216,524 B (211.45 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; includes in-WASM `doc_engine`) |
-| `fetch_broker_wasm.wasm` | 65,107 B (63.58 KiB) | 24,761 B (24.18 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
-| `gateway_capability_wasm.wasm` | 72,102 B (70.41 KiB) | 28,654 B (27.98 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
+| `actor_wasm_runtime_core.wasm` | 414,089 B (404.38 KiB) | 152,478 B (148.90 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; `--no-default-features`) |
+| `actor_wasm_runtime.wasm` (full) | 630,128 B (615.36 KiB) | 223,173 B (217.94 KiB) | 192 KiB (3 pages, `-zstack-size=131072`) | 4 WASI preview1 shims only (0 DOM/fetch/window; includes in-WASM `doc_engine`) |
+| `fetch_broker_wasm.wasm` | 65,093 B (63.57 KiB) | 24,717 B (24.14 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
+| `gateway_capability_wasm.wasm` | 72,312 B (70.62 KiB) | 28,770 B (28.10 KiB) | 128 KiB (2 pages, `-zstack-size=65536`) | 4 WASI preview1 shims only (0 DOM/fetch/window) |
 
 ### Parity Verification (`LAB-048`, C1 Test Evidence)
 

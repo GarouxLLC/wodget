@@ -105,24 +105,46 @@ must authenticate alongside the complete bundle before mounting.
 ## First-class WebAssembly target (`pn3.embed.wasm.confined.v1`)
 
 The WebAssembly backend (`compile-wasm`, `compile-wasm-embed`, `--target=wasm`,
-`src/backends/wasm/`) compiles checked Wodget programs directly into
-deterministic `WIR1` v3 binary IR (`app.wir`), compiled styles (`app.css`),
-bundled binary image/font assets (hashed in `manifest.json`), an ultra-thin ES
-module DOM shell (`dom-shell.mjs`), `manifest.json`,
-`flow-contract.evidence.json`, and an optional standalone `index.html` with CSP
-`script-src 'self' 'wasm-unsafe-eval'`, emitting **zero** `app.js` and **zero**
-`ses.js` (`compile-wasm-embed` enforces shared-document admission, including
-denying `print_page`):
+`--target=wasm providers-compile`, `src/backends/wasm/`) compiles checked Wodget
+programs directly into deterministic `WIR1` v5 binary IR (`app.wir`, with
+`StringTable` interning and checked per-operation output/stream-item `TypeSpec`
+schemas), compiled styles (`app.css`), bundled binary image/font assets (hashed
+in `manifest.json`), a modular tree-shaken ES module DOM shell (`dom-shell.mjs`),
+`manifest.json`, `flow-contract.evidence.json`, and an optional standalone
+`index.html` with CSP `script-src 'self' 'wasm-unsafe-eval'`, emitting **zero**
+`app.js` and **zero** `ses.js` (`compile-wasm-embed` enforces shared-document
+admission, including denying `print_page`):
 
-- **Two-WASM-module isolation and in-WASM document engine:** Actor execution
-  runs in `actor_wasm_runtime.wasm` (`560,587 B` raw / `201,730 B` gzip,
-  `#[forbid(unsafe_code)]` core, C1 unproved), including the pure-Rust in-WASM
-  document engine (`crates/actor-wasm-runtime/src/doc_engine.rs`) for Markdown
-  and plain-text parsing, editor sessions, and export, with only no-op WASI
-  preview1 shims and zero `fetch`/DOM/`window` imports; network mediation runs
-  in a separate `fetch_broker_wasm.wasm` instance compiled from the unmodified
-  Verus-verified `O(1)` `Machine::step` in `crates/fetch-boundary-checked/`
-  (`FM-01..03`).
+- **WASM linear-memory planes & single-mount multi-actor boundary:** All actors
+  in a single mount currently run inside **one shared
+  `actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` VM instance**
+  (`414,089 B` core / `630,128 B` full with pure-Rust `doc_engine`,
+  `#[forbid(unsafe_code)]` core, C1 unproved) interpreting `app.wir` bytecode
+  with only no-op WASI preview1 shims and zero `fetch`/DOM/`window` imports.
+  The WASM linear-memory isolation boundary separates **Actor VM <-> Fetch
+  Broker WASM (`fetch_broker_wasm.wasm`) <-> Confined Capability WASM** (fresh
+  per-invocation WASM instance). Actor-to-actor isolation within a single mount
+  relies on the Rust interpreter's per-actor state/scope tables plus
+  **per-actor broker grants** (`actor_id = actor_idx + 1`, with actor-declared
+  `uses` separated from operator-approved grants in `fetch_broker_wasm.wasm`,
+  compiled from the unmodified Verus-verified `O(1)` `Machine::step` in
+  `crates/fetch-boundary-checked/`, `FM-01..03`).
+- **Hardened transport, Wire/Neutral lowering, and runtime settlement:**
+  `dom-shell.mjs` builds one canonical request per call (numeric method codes
+  only, 2-field lowercase header-name + value binding on `CHANNEL_HEADER`,
+  `redirect: 'error'` on every fetch path), lowers full Wire plans (path
+  `{param}` substitution with traversal rejection, query mappings, body
+  projection/`changes`, Wire v2 response receipts, bodyless `GET`) and admitted
+  `Transport::Neutral` plans, settles dispatched mutation failures without
+  explicit HTTP refusal evidence as `Outcome::Unknown` (`unknown_completion`),
+  checks non-zero `actor_deliver_response`/`actor_deliver_error` return codes
+  with `.catch()` guards on every async effect, and resolves relative
+  bundle/runtime/capability URLs via `assetBase`. `actor-wasm-runtime` enforces
+  `WIR1` v5 output schemas (pre-parse effect removal without stranding) and
+  per-scope generation unmount cancellation; `fetch-broker-wasm` supports
+  unlimited live sessions up to `u32::MAX` `step_count`; `wodget serve`
+  (`src/server.rs`, `tests/wasm_serve.rs`) serves standalone WASM bundles under
+  a strict path allowlist and `script-src 'self' 'wasm-unsafe-eval'` CSP.
 - **26/26 host-adapter, asset, and NDJSON streaming parity:** `dom-shell.mjs`
   implements all 26 `HostAdapter` surfaces (including activation-gated
   `clipboard_write` and `print_page`, `external_open`, `visibility`, `range`
@@ -130,18 +152,20 @@ denying `print_page`):
   resolves bundled binary image and `@font-face` assets recorded in
   `manifest.json`, and delivers incremental NDJSON `Kind::Stream` responses
   (`ndjson: true` routes) with chunked `cap_on_chunk` transport and actor
-  stream EOF signaling (C1 test evidence in `tests/wasm_parity.rs` under
-  `LAB-048`).
+  stream EOF signaling (C1 test evidence in `tests/wasm_parity.rs` and
+  `tests/wasm_target.rs` under `LAB-048`).
 - **`Trust::ConfinedWasm` and dual injected capabilities:** Provider-neutral
-  admission admits `trust: "confined_wasm"` bindings with mandatory
-  `source_digest` (SHA-256 of `.wasm` bytes) and optional `allowed_imports`
-  allowlists (rejected on non-WASM bindings) through the unmodified verified
-  `effect_plan::check_plan`. At runtime `dom-shell.mjs` supports intermixed
-  injected WASM capabilities (`kind: "wasm"`, pre-instantiation SHA-256 digest
-  and `WebAssembly.Module.imports` checks, fresh per-invocation instantiation,
-  State-Machine ABI v1 such as `crates/gateway-capability-wasm/`) and injected
-  JS capabilities (`kind: "js"`, deeply frozen args, one-shot brokered
-  `ctx.transport.fetch`, and `broker_check_data` return checks).
+  admission (`compile_wasm_neutral` / `--target=wasm providers-compile`) admits
+  `trust: "confined_wasm"` bindings with mandatory `source_digest` (SHA-256 of
+  `.wasm` bytes) and optional `allowed_imports` allowlists (rejected on
+  non-WASM bindings) through the unmodified verified `effect_plan::check_plan`.
+  At runtime `dom-shell.mjs` enforces authoritative manifest `source_digest`
+  and `allowed_imports` pins over injected WASM capability specs (failing
+  closed on conflict or pin widening), instantiates a fresh per-invocation
+  WASM instance (State-Machine ABI v1 such as `crates/gateway-capability-wasm/`),
+  and also supports host-trusted injected JS capabilities (`kind: "js"`, deeply
+  frozen args, one-shot brokered `ctx.transport.fetch`, and `broker_check_data`
+  return checks).
 - **Closed applicability and claim hygiene:** Pure `confined_wasm` (or
   zero-external-provider) WASM bundles with fetch-free host adapters and no
   legacy transports classify as `applicable_conditional` under
@@ -151,7 +175,8 @@ denying `print_page`):
   (`trusted_provider`) for unconditional fetch-impossibility; `confined_adapter`
   in WASM or `confined_wasm` in SES classifies as `ineligible`
   (`incompatible_trust`). No whole-compiler, IR-lowering, JS-refinement,
-  noninterference, or production-security claim follows from this target.
+  noninterference, or production-security claim follows from this target;
+  backends always retain server-side authorization.
 
 ## Host and server duties
 

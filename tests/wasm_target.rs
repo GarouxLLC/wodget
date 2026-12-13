@@ -3143,6 +3143,1299 @@ document.documentElement.dataset.ready = 'true';
     }
 }
 
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + actor_wasm_runtime_core.wasm + fetch_broker_wasm.wasm + gateway_capability_wasm.wasm"]
+fn real_chromium_remediation_all_ten_findings_live_in_browser() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm_path = locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    );
+    let actor_core_wasm_path = actor_wasm_path.with_file_name("actor_wasm_runtime_core.wasm");
+    assert!(
+        actor_core_wasm_path.is_file(),
+        "missing built actor_wasm_runtime_core.wasm at {}",
+        actor_core_wasm_path.display()
+    );
+    let broker_wasm_path = locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    );
+    let cap_wasm_path = locate_or_build_wasm(
+        &repo_root,
+        "WODGET_CAP_WASM",
+        "crates/gateway-capability-wasm",
+        "gateway_capability_wasm.wasm",
+    );
+
+    let actor_wasm = fs::read(&actor_wasm_path).unwrap();
+    let actor_core_wasm = fs::read(&actor_core_wasm_path).unwrap();
+    let broker_wasm = fs::read(&broker_wasm_path).unwrap();
+    let cap_wasm = fs::read(&cap_wasm_path).unwrap();
+    let cap_digest = sha256_hex(&cap_wasm);
+
+    // ------------------------------------------------------------------------
+    // Bundle A (Findings #3 & #4): Real `examples/p4-company.wodget` (Wire GET
+    // bodyless `/api/companies/{id}`, Wire PATCH `changes` body projection,
+    // `Outcome::Unknown` on HTTP 500 vs `Outcome::Failed` on HTTP 403).
+    // ------------------------------------------------------------------------
+    let p4_source = fs::read_to_string(repo_root.join("examples/p4-company.wodget")).unwrap();
+    let p4_policy = WodgetPolicy::from_json(
+        &fs::read_to_string(repo_root.join("examples/p4-company-policy.json")).unwrap(),
+    )
+    .unwrap();
+    let p4_bundle = compile_wasm_embed(&p4_source, &p4_policy, Profile::Legacy)
+        .expect("compile p4-company to WASM embed");
+
+    // ------------------------------------------------------------------------
+    // Bundle B (Findings #1, #2, #6, #7, #8): Two-actor app + redirect probe +
+    // schema/malformed JSON settlement + scope-generation unmount cancellation
+    // + >4,100 live broker frames on one mount.
+    // ------------------------------------------------------------------------
+    let multi_source = r#"
+app "Live Remediation Suite" {
+  layout main;
+  record Key { id: text; }
+  record Doc { id: text; title: text; }
+  record SaveReq { id: text; title: text; }
+  record SaveOk { ok: bool; }
+  record ChildReq { tag: text; }
+  record ChildResp { label: text; }
+
+  capability read_doc query(Key) -> Doc;
+  capability write_doc mutation(SaveReq) -> SaveOk;
+  capability redir_probe query(Key) -> Doc;
+  capability slow_child query(ChildReq) -> ChildResp;
+
+  component ChildPanel {
+    event trigger: bool;
+    view {
+      <div class="child-panel">
+        <button class="child-run" on:click={trigger(true)}>Run Scoped</button>
+      </div>
+    }
+  }
+
+  actor reader {
+    uses read_doc, redir_probe, slow_child;
+    state show_child: bool = true;
+    state child_label: text = "idle";
+    state redir_status: text = "idle";
+    resource doc: Doc = read_doc(Key { id: "d1" });
+
+    action reload_doc() {
+      refresh doc;
+    }
+
+    action probe_redirect() {
+      await settled r = redir_probe(Key { id: "r1" });
+      match (r) {
+        Returned(_) => { set redir_status = "followed"; }
+        Failed(_) => { set redir_status = "blocked"; }
+        Unknown(_) => { set redir_status = "unknown"; }
+        Cancelled => { set redir_status = "cancelled"; }
+      }
+    }
+
+    action toggle_child() {
+      set show_child = !show_child;
+    }
+
+    action run_scoped() concurrency drop lifetime scope {
+      await settled r = slow_child(ChildReq { tag: "scoped" });
+      match (r) {
+        Returned(v) => { set child_label = v.label; }
+        Failed(_) => { set child_label = "failed"; }
+        Unknown(_) => { set child_label = "unknown"; }
+        Cancelled => { set child_label = "cancelled"; }
+      }
+    }
+
+    view {
+      <section class="reader-box">
+        <span class="doc-status">{doc.status}</span>
+        <span class="doc-title">{value_or(doc.data, Doc { id: "", title: "none" }).title}</span>
+        <button class="btn-reload-doc" on:click={reload_doc()}>Reload Doc</button>
+        <button class="btn-redir" on:click={probe_redirect()}>Probe Redirect</button>
+        <span class="redir-status">{redir_status}</span>
+        <button class="btn-toggle-child" on:click={toggle_child()}>Toggle Child</button>
+        <span class="child-label">{child_label}</span>
+        {#if show_child}
+          <ChildPanel on:trigger={run_scoped()}></ChildPanel>
+        {/if}
+      </section>
+    }
+  }
+
+  actor editor {
+    uses read_doc, write_doc;
+    state saved_msg: text = "unsaved";
+    action do_save() {
+      await settled r = write_doc(SaveReq { id: "d1", title: "By Editor" });
+      match (r) {
+        Returned(v) => { set saved_msg = if v.ok then "editor_saved" else "not_ok"; }
+        Failed(_) => { set saved_msg = "editor_failed"; }
+        Unknown(_) => { set saved_msg = "editor_unknown"; }
+        Cancelled => { set saved_msg = "editor_cancelled"; }
+      }
+    }
+    view {
+      <section class="editor-box">
+        <button class="btn-editor-save" on:click={do_save()}>Editor Save</button>
+        <span class="editor-status">{saved_msg}</span>
+      </section>
+    }
+  }
+}
+"#;
+    let multi_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Key": { "id": "text" },
+    "Doc": { "id": "text", "title": "text" },
+    "SaveReq": { "id": "text", "title": "text" },
+    "SaveOk": { "ok": "bool" },
+    "ChildReq": { "tag": "text" },
+    "ChildResp": { "label": "text" }
+  },
+  "providers": {
+    "docs_read": { "transport": "json", "path": "/api/rem/doc" },
+    "docs_write": { "transport": "json", "path": "/api/rem/write" },
+    "redir_api": { "transport": "json", "path": "/api/rem/redirect" },
+    "slow_api": { "transport": "json", "path": "/api/rem/slow" }
+  },
+  "operations": {
+    "read_doc": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "docs_read" },
+    "write_doc": { "kind": "mutation", "input": { "record": "SaveReq" }, "output": { "record": "SaveOk" }, "binding": "docs_write" },
+    "redir_probe": { "kind": "query", "input": { "record": "Key" }, "output": { "record": "Doc" }, "binding": "redir_api" },
+    "slow_child": { "kind": "query", "input": { "record": "ChildReq" }, "output": { "record": "ChildResp" }, "binding": "slow_api" }
+  },
+  "actors": {
+    "reader": { "reads": [], "uses": ["read_doc", "redir_probe", "slow_child"] },
+    "editor": { "reads": [], "uses": ["read_doc", "write_doc"] }
+  }
+}"#,
+    )
+    .expect("parse multi remediation policy");
+    let multi_bundle = compile_wasm_embed(multi_source, &multi_policy, Profile::Legacy)
+        .expect("compile multi remediation bundle");
+
+    // ------------------------------------------------------------------------
+    // Bundle C (Findings #5 & #10): Admitted `Transport::Neutral` ConfinedWasm
+    // bundle pinned to the real `gateway_capability_wasm.wasm` SHA-256 & WASI
+    // imports, served from a nested subpath `/nested/sub/app/` so `assetBase`
+    // resolves `./app.wir`, `./actor_wasm_runtime_core.wasm`,
+    // `./fetch_broker_wasm.wasm`, and `./gateway_capability_wasm.wasm`!
+    // ------------------------------------------------------------------------
+    let neutral_source = r#"
+app "Neutral Subpath App" {
+  layout main;
+  record Note { id: text; body: text; }
+  capability list_notes query(text) -> list<Note>;
+  actor notes {
+    uses list_notes;
+    resource all_notes: list<Note> = list_notes("");
+    view {
+      <section class="neutral-box">
+        <span class="neutral-status">{all_notes.status}</span>
+        {#if has_value(all_notes.data)}
+          {#each value_or(all_notes.data, []) as n key n.id}
+            <p class="neutral-note">{n.body}</p>
+          {/each}
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+    let neutral_origin = "http://127.0.0.1:43211";
+    let inv_plan = json!({"schema_version":1,"family":"invocation","audience":"current_invocation","destination":"host:invocation"});
+    let inv_digest = sha256_hex(&serde_json::to_vec(&inv_plan).unwrap());
+    let transport_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "notes-api",
+        "destination": neutral_origin,
+        "transport": {
+            "origin": neutral_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"rem"},{"kind":"literal","value":"notes"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 65536,
+            "response_bytes": 65536,
+            "deadline_ms": 10000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                ]
+            }
+        }
+    });
+    let checked_neutral_plan = neutral_plans::parse(&transport_json.to_string()).unwrap();
+    let neutral_plan_digest = checked_neutral_plan.digest().to_owned();
+    let neutral_ports = vec![
+        json!({"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}}),
+        json!({"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}}),
+        json!({"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}}),
+        json!({"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}),
+    ];
+    let neutral_grants = json!({
+        "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+        "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+        "request": {"direction":"egress","family":"transport","audience":"notes-api","destination":neutral_origin,"plan_digest":&neutral_plan_digest},
+        "response": {"direction":"ingress","family":"transport","audience":"notes-api","destination":neutral_origin,"plan_digest":&neutral_plan_digest}
+    });
+    let mut neutral_ops = serde_json::Map::new();
+    neutral_ops.insert(
+        "list_notes".into(),
+        json!({
+            "kind": "query",
+            "input": {"kind":"text"},
+            "output": {"kind":"list","item":{"kind":"named","name":"Note"}},
+            "ports": neutral_ports,
+            "limits": NeutralLimits::default(),
+            "errors": "host_failure1",
+            "retry": "no_automatic_retry"
+        }),
+    );
+    let raw_neutral_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {
+            "Note": {"kind":"record","fields":{"id":{"kind":"text"},"body":{"kind":"text"}}}
+        },
+        "operations": neutral_ops
+    }))
+    .unwrap();
+    let checked_neutral_contract =
+        neutral_contract::validate(raw_neutral_contract.clone()).unwrap();
+    let neutral_contract_digest = checked_neutral_contract.digest();
+    let pinned_wasi_imports = vec![
+        "wasi_snapshot_preview1.environ_get".to_owned(),
+        "wasi_snapshot_preview1.environ_sizes_get".to_owned(),
+        "wasi_snapshot_preview1.fd_write".to_owned(),
+        "wasi_snapshot_preview1.proc_exit".to_owned(),
+        "wasi_snapshot_preview1.fd_close".to_owned(),
+        "wasi_snapshot_preview1.fd_seek".to_owned(),
+    ];
+    let neutral_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "notes.wasm_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &cap_digest,
+        "source_digest": &cap_digest,
+        "allowed_imports": &pinned_wasi_imports,
+        "configuration": {
+            "contract_digest": &neutral_contract_digest,
+            "schema": {"kind":"bool"},
+            "custody": "browser",
+            "value": {"tag":"bool","value":false}
+        },
+        "exports": {
+            "list_notes": {
+                "contract_digest": &neutral_contract_digest,
+                "operation": "list_notes",
+                "ports": neutral_grants
+            }
+        }
+    }))
+    .unwrap();
+    let checked_neutral_binding = neutral_binding::validate(
+        neutral_manifest.clone(),
+        &BTreeMap::from([(neutral_contract_digest.clone(), checked_neutral_contract)]),
+    )
+    .unwrap();
+    let neutral_pkg = NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(neutral_contract_digest.clone(), raw_neutral_contract)]),
+        bindings: BTreeMap::from([("notes.wasm_cap".into(), neutral_manifest)]),
+    };
+    let neutral_inputs = NeutralInputs::validate(neutral_pkg).unwrap();
+    let neutral_approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "notes.wasm_cap": {
+                "digest": checked_neutral_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "list_notes": {
+                        "contract_digest": &neutral_contract_digest,
+                        "operation": "list_notes",
+                        "kind": "query",
+                        "limits": NeutralLimits::default(),
+                        "ports": neutral_grants
+                    }
+                }
+            }
+        },
+        "actors": {
+            "notes": {
+                "list_notes": { "binding": "notes.wasm_cap", "export": "list_notes" }
+            }
+        }
+    }))
+    .unwrap();
+    let neutral_pol = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": { "Note": { "id": "text", "body": "text" } },
+        "actors": { "notes": { "reads": [], "uses": ["list_notes"] } },
+        "operations": {
+            "list_notes": {
+                "kind": "query",
+                "input": "text",
+                "output": { "list": { "record": "Note" } },
+                "binding": "list_notes"
+            }
+        },
+        "providers": {
+            "list_notes": {
+                "transport": "neutral",
+                "configuration": { "binding": "notes.wasm_cap", "export": "list_notes" }
+            }
+        }
+    }))
+    .unwrap();
+    let runtime_stage = unique_temp_dir("rem-runtimes");
+    fs::write(
+        runtime_stage.join("actor_wasm_runtime_core.wasm"),
+        &actor_core_wasm,
+    )
+    .unwrap();
+    fs::write(runtime_stage.join("actor_wasm_runtime.wasm"), &actor_wasm).unwrap();
+    fs::write(runtime_stage.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+
+    let neutral_bundle = compile_wasm_neutral(
+        neutral_source,
+        &neutral_pol,
+        Profile::Legacy,
+        &neutral_inputs,
+        &neutral_approval,
+        &WasmEmitOptions {
+            embed: true,
+            runtime_dir: Some(runtime_stage.clone()),
+            neutral_plans: BTreeMap::from([(neutral_plan_digest, checked_neutral_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile neutral subpath bundle");
+    assert_eq!(
+        neutral_bundle.manifest.runtime.actor_wasm,
+        "./actor_wasm_runtime_core.wasm"
+    );
+
+    // ------------------------------------------------------------------------
+    // Bundle D (Finding #9): Real `wodget serve` standalone WASM bundle!
+    // ------------------------------------------------------------------------
+    let standalone_dir = unique_temp_dir("rem-serve");
+    let standalone_src = r#"
+app "Served Standalone WASM" {
+  layout main;
+  actor hello {
+    state count: number = 0;
+    action inc() { set count = count + 1; }
+    view {
+      <section>
+        <h1>Standalone WASM Served</h1>
+        <button class="inc-btn" on:click={inc()}>Count: {count}</button>
+      </section>
+    }
+  }
+}
+"#;
+    let standalone_pol = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"hello":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let standalone_bundle = compile_wasm(
+        standalone_src,
+        &standalone_pol,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            runtime_dir: Some(runtime_stage.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile standalone served bundle");
+    standalone_bundle.write_to(&standalone_dir).unwrap();
+    fs::write(standalone_dir.join("secret.txt"), "must-not-be-served").unwrap();
+
+    let serve_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let serve_port = serve_listener.local_addr().unwrap().port();
+    let serve_dir_bg = standalone_dir.clone();
+    thread::spawn(move || {
+        let _ = wodget::server::serve_listener(serve_dir_bg, serve_listener);
+    });
+
+    // ------------------------------------------------------------------------
+    // Dynamic loopback server for Findings #1..#8 and #10!
+    // ------------------------------------------------------------------------
+    struct RemServer {
+        static_files: BTreeMap<String, (&'static str, Vec<u8>)>,
+        company_name: Mutex<String>,
+        get_records: Mutex<Vec<(String, usize, bool)>>, // (path, body_len, had_content_type)
+        patch_records: Mutex<Vec<(String, String)>>,    // (path, raw_body)
+        patch_mode: AtomicUsize,                        // 0=200 Saved, 1=500 Unknown
+        create_mode: AtomicUsize,                       // 0=403 Refused, 1=500 Unknown
+        doc_call_count: AtomicUsize,                    // 1=malformed, 2=wrong-shape, >=3=valid
+        write_hits: AtomicUsize,
+        redirect_target_hits: AtomicUsize,
+        slow_hits: AtomicUsize,
+        release_slow: AtomicBool,
+        unauthorized_hits: AtomicUsize,
+    }
+
+    let host_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>WASM Remediation Live Browser Suite</title>
+</head>
+<body>
+<div id="p4-root"></div>
+<div id="multi-root"></div>
+<div id="neutral-root"></div>
+<script type="module" src="/host/remediation.mjs"></script>
+</body>
+</html>
+"#;
+
+    let host_mjs = r#"
+import { mount as mountP4 } from '/p4/dom-shell.mjs';
+import { mount as mountMulti } from '/multi/dom-shell.mjs';
+import { mount as mountNeutral } from '/nested/sub/app/dom-shell.mjs';
+
+const p4Handle = await mountP4(document.getElementById('p4-root'), {
+  config: '/p4/manifest.json',
+  wir: '/p4/app.wir',
+  actorWasm: '/runtime/actor_wasm_runtime.wasm',
+  brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+});
+
+let headerSpoofError = '';
+const multiHandle = await mountMulti(document.getElementById('multi-root'), {
+  config: '/multi/manifest.json',
+  wir: '/multi/app.wir',
+  actorWasm: '/runtime/actor_wasm_runtime.wasm',
+  brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+});
+
+// Mount Transport::Neutral bundle from `/nested/sub/app/` WITHOUT overriding
+// `wir`, `actorWasm`, `brokerWasm`, or `expectedDigest` — proving BOTH
+// Finding #5 (manifest pin enforcement) AND Finding #10 (`assetBase` subpath resolution)!
+const neutralPlan = {
+  version: 1,
+  ops: [
+    {
+      op_id: 0,
+      kind: 'http',
+      origin_id: 1,
+      method: 'GET',
+      credentials: 0,
+      path_template: '/api/rem/notes',
+      fixed_headers: [],
+      body_mode: 'none',
+      max_body_bytes: 0,
+      max_response_bytes: 65536,
+    },
+  ],
+};
+
+const neutralHandle = await mountNeutral(document.getElementById('neutral-root'), {
+  config: '/nested/sub/app/manifest.json',
+  capabilities: {
+    'notes.wasm_cap': {
+      kind: 'wasm',
+      url: './gateway_capability_wasm.wasm',
+      plan: neutralPlan,
+      opId: 0,
+    },
+  },
+});
+
+async function runHeaderSpoofAndPinChecks() {
+  // Finding #1: JS cap attempting spoofed header name (`x-evil: application/json`) must be Denied!
+  const s1 = document.createElement('div');
+  s1.hidden = true;
+  document.body.appendChild(s1);
+  const spoofHandle = await mountMulti(s1, {
+    config: '/multi/manifest.json',
+    wir: '/multi/app.wir',
+    actorWasm: '/runtime/actor_wasm_runtime.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    capabilities: {
+      docs_read: {
+        kind: 'js',
+        create(ctx) {
+          return {
+            async invoke() {
+              try {
+                await ctx.transport.fetch('/api/rem/doc', {
+                  method: 'POST',
+                  headers: { 'x-evil': 'application/json' },
+                  body: '{}',
+                });
+              } catch (e) {
+                headerSpoofError = String(e && e.message || e);
+              }
+              return { id: 'd1', title: 'fallback' };
+            },
+          };
+        },
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  spoofHandle.unmount();
+  s1.remove();
+
+  // Finding #5 Neg A: tampered bytes + lying JS `expectedDigest` must STILL be rejected by manifest pin!
+  const rawCapResp = await fetch('/nested/sub/app/gateway_capability_wasm.wasm');
+  const rawCapBytes = new Uint8Array(await rawCapResp.arrayBuffer());
+  const tampered = new Uint8Array(rawCapBytes);
+  tampered[tampered.length - 1] ^= 0xff;
+  const fakeDigestBuf = await crypto.subtle.digest('SHA-256', tampered);
+  const fakeDigest = Array.from(new Uint8Array(fakeDigestBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+
+  const s2 = document.createElement('div');
+  s2.hidden = true;
+  document.body.appendChild(s2);
+  const tamperHandle = await mountNeutral(s2, {
+    config: '/nested/sub/app/manifest.json',
+    capabilities: {
+      'notes.wasm_cap': {
+        kind: 'wasm',
+        bytes: tampered,
+        expectedDigest: fakeDigest,
+        plan: neutralPlan,
+        opId: 0,
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const tamperStats = tamperHandle.getStats();
+  tamperHandle.unmount();
+  s2.remove();
+
+  // Finding #5 Neg B: JS `allowedImports` widening manifest pin (`env.fetch`) must be rejected!
+  const s3 = document.createElement('div');
+  s3.hidden = true;
+  document.body.appendChild(s3);
+  const widenHandle = await mountNeutral(s3, {
+    config: '/nested/sub/app/manifest.json',
+    capabilities: {
+      'notes.wasm_cap': {
+        kind: 'wasm',
+        bytes: rawCapBytes,
+        allowedImports: ['wasi_snapshot_preview1.fd_write', 'env.fetch'],
+        plan: neutralPlan,
+        opId: 0,
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+  const widenStats = widenHandle.getStats();
+  widenHandle.unmount();
+  s3.remove();
+
+  return {
+    headerSpoofDenied: headerSpoofError.includes('WASM_BROKER_DENIED'),
+    headerSpoofError,
+    tamperDigestRejected: tamperStats.digestRejections >= 1,
+    widenImportRejected: widenStats.importRejections >= 1,
+  };
+}
+
+function runOver4100BrokerFrames() {
+  // Each testUnauthorizedFetch executes 3 broker frames (Call + Issue + Cancel).
+  // 1400 * 3 = 4200 live broker frames on one mounted session (>4096 old cap)!
+  let deniedCount = 0;
+  for (let i = 0; i < 1400; i++) {
+    const r = multiHandle.testUnauthorizedFetch('/admin/secret');
+    if (r && r.denied) deniedCount += 1;
+  }
+  return { iterations: 1400, frames: 4200, deniedCount };
+}
+
+globalThis.__REM_HARNESS__ = Object.freeze({
+  p4Handle,
+  multiHandle,
+  neutralHandle,
+  runHeaderSpoofAndPinChecks,
+  runOver4100BrokerFrames,
+});
+document.documentElement.dataset.ready = 'true';
+"#;
+
+    let mut static_files: BTreeMap<String, (&'static str, Vec<u8>)> = BTreeMap::new();
+    static_files.insert(
+        "/host/page".to_owned(),
+        ("text/html; charset=utf-8", host_html.as_bytes().to_vec()),
+    );
+    static_files.insert(
+        "/host/remediation.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            host_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p4/app.wir".to_owned(),
+        ("application/octet-stream", p4_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/p4/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            p4_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/p4/manifest.json".to_owned(),
+        (
+            "application/json",
+            p4_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/multi/app.wir".to_owned(),
+        ("application/octet-stream", multi_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/multi/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            multi_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/multi/manifest.json".to_owned(),
+        (
+            "application/json",
+            multi_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    // Nested subpath `/nested/sub/app/` for Finding #5 + #10!
+    static_files.insert(
+        "/nested/sub/app/app.wir".to_owned(),
+        ("application/octet-stream", neutral_bundle.app_wir.clone()),
+    );
+    static_files.insert(
+        "/nested/sub/app/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8",
+            neutral_bundle.dom_shell_mjs.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/nested/sub/app/manifest.json".to_owned(),
+        (
+            "application/json",
+            neutral_bundle.manifest_json.as_bytes().to_vec(),
+        ),
+    );
+    static_files.insert(
+        "/nested/sub/app/actor_wasm_runtime_core.wasm".to_owned(),
+        ("application/wasm", actor_core_wasm.clone()),
+    );
+    static_files.insert(
+        "/nested/sub/app/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm.clone()),
+    );
+    static_files.insert(
+        "/nested/sub/app/gateway_capability_wasm.wasm".to_owned(),
+        ("application/wasm", cap_wasm.clone()),
+    );
+    static_files.insert(
+        "/runtime/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm", actor_wasm),
+    );
+    static_files.insert(
+        "/runtime/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm", broker_wasm),
+    );
+
+    let rem_state = Arc::new(RemServer {
+        static_files,
+        company_name: Mutex::new("Initial Wire Co".to_owned()),
+        get_records: Mutex::new(Vec::new()),
+        patch_records: Mutex::new(Vec::new()),
+        patch_mode: AtomicUsize::new(0),
+        create_mode: AtomicUsize::new(0),
+        doc_call_count: AtomicUsize::new(0),
+        write_hits: AtomicUsize::new(0),
+        redirect_target_hits: AtomicUsize::new(0),
+        slow_hits: AtomicUsize::new(0),
+        release_slow: AtomicBool::new(false),
+        unauthorized_hits: AtomicUsize::new(0),
+    });
+
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let rem_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_rem = Arc::new(AtomicBool::new(false));
+    let stop_rem_bg = stop_rem.clone();
+    let state_bg = rem_state.clone();
+    let rem_thread = thread::spawn(move || {
+        while !stop_rem_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let st = state_bg.clone();
+                    thread::spawn(move || {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end;
+                        loop {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => {
+                                    buf.extend_from_slice(&tmp[..n]);
+                                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                    {
+                                        header_end = pos + 4;
+                                        break;
+                                    }
+                                    if buf.len() > 65_536 {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                        let mut lines = header_str.lines();
+                        let req_line = lines.next().unwrap_or("");
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("GET").to_owned();
+                        let raw_target = parts.next().unwrap_or("/");
+                        let path = raw_target.split('?').next().unwrap_or("/").to_owned();
+                        let mut content_len = 0usize;
+                        let mut had_ct = false;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                } else if k.eq_ignore_ascii_case("content-type") {
+                                    had_ct = true;
+                                }
+                            }
+                        }
+                        while buf.len() < header_end + content_len {
+                            match stream.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                        let body = &buf[header_end..(header_end + content_len).min(buf.len())];
+
+                        if method == "GET"
+                            && path == "/api/companies/00000000-0000-4000-8000-000000000001"
+                        {
+                            st.get_records
+                                .lock()
+                                .unwrap()
+                                .push((path.clone(), body.len(), had_ct));
+                            let name = st.company_name.lock().unwrap().clone();
+                            let payload = serde_json::to_vec(&json!({
+                                "id": "00000000-0000-4000-8000-000000000001",
+                                "name": name,
+                                "domain_name": null,
+                                "employees": 42,
+                                "annual_recurring_revenue": "1200.00",
+                                "address": null,
+                                "linkedin_url": null,
+                                "ideal_customer_profile": true,
+                                "account_owner_id": null,
+                                "created_by": "seed",
+                                "created_at": "2026-01-01T00:00:00Z"
+                            }))
+                            .unwrap();
+                            write_http(&mut stream, 200, "application/json", &payload);
+                            return;
+                        }
+                        if method == "PATCH"
+                            && path == "/api/companies/00000000-0000-4000-8000-000000000001"
+                        {
+                            let body_str = String::from_utf8_lossy(body).into_owned();
+                            st.patch_records
+                                .lock()
+                                .unwrap()
+                                .push((path.clone(), body_str.clone()));
+                            if st.patch_mode.load(Ordering::SeqCst) == 1 {
+                                let hdr = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"boom\"}";
+                                let _ = stream.write_all(hdr.as_bytes());
+                                return;
+                            }
+                            if let Ok(v) = serde_json::from_str::<Value>(&body_str)
+                                && let Some(n) = v["name"].as_str()
+                            {
+                                *st.company_name.lock().unwrap() = n.to_owned();
+                            }
+                            let payload = br#"{"id":"00000000-0000-4000-8000-000000000001"}"#;
+                            write_http(&mut stream, 200, "application/json", payload);
+                            return;
+                        }
+                        if method == "POST" && path == "/demo-api/create_company" {
+                            if st.create_mode.load(Ordering::SeqCst) == 0 {
+                                write_http(
+                                    &mut stream,
+                                    403,
+                                    "application/json",
+                                    br#"{"error":"forbidden"}"#,
+                                );
+                            } else {
+                                let hdr = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"error\":\"boom\"}";
+                                let _ = stream.write_all(hdr.as_bytes());
+                            }
+                            return;
+                        }
+                        if method == "POST" && path == "/api/rem/doc" {
+                            let n = st.doc_call_count.fetch_add(1, Ordering::SeqCst) + 1;
+                            if n == 1 {
+                                // Malformed JSON
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    b"{not-valid-json",
+                                );
+                            } else if n == 2 {
+                                // Wrong schema shape (missing id/title)
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    br#"{"wrong":123}"#,
+                                );
+                            } else {
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    format!(r#"{{"id":"d1","title":"Valid Doc #{n}"}}"#).as_bytes(),
+                                );
+                            }
+                            return;
+                        }
+                        if method == "POST" && path == "/api/rem/write" {
+                            st.write_hits.fetch_add(1, Ordering::SeqCst);
+                            write_http(&mut stream, 200, "application/json", br#"{"ok":true}"#);
+                            return;
+                        }
+                        if method == "POST" && path == "/api/rem/redirect" {
+                            let hdr = "HTTP/1.1 302 Found\r\nLocation: /api/rem/redirect-target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(hdr.as_bytes());
+                            return;
+                        }
+                        if path == "/api/rem/redirect-target" {
+                            st.redirect_target_hits.fetch_add(1, Ordering::SeqCst);
+                            write_http(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                br#"{"id":"x","title":"STOLEN"}"#,
+                            );
+                            return;
+                        }
+                        if method == "POST" && path == "/api/rem/slow" {
+                            let hit = st.slow_hits.fetch_add(1, Ordering::SeqCst) + 1;
+                            if hit == 1 {
+                                let t0 = Instant::now();
+                                while !st.release_slow.load(Ordering::SeqCst)
+                                    && t0.elapsed() < Duration::from_secs(8)
+                                {
+                                    thread::sleep(Duration::from_millis(15));
+                                }
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    br#"{"label":"STALE_LATE_RESPONSE"}"#,
+                                );
+                            } else {
+                                write_http(
+                                    &mut stream,
+                                    200,
+                                    "application/json",
+                                    br#"{"label":"FRESH_REMOUNT_VALUE"}"#,
+                                );
+                            }
+                            return;
+                        }
+                        if method == "GET" && path == "/api/rem/notes" {
+                            write_http(
+                                &mut stream,
+                                200,
+                                "application/json",
+                                br#"[{"id":"n1","body":"Confined Neutral Subpath OK"}]"#,
+                            );
+                            return;
+                        }
+                        if let Some((mime, bytes)) = st.static_files.get(&path) {
+                            write_http(&mut stream, 200, mime, bytes);
+                            return;
+                        }
+                        if path != "/favicon.ico" {
+                            st.unauthorized_hits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        write_http(
+                            &mut stream,
+                            403,
+                            "application/json",
+                            br#"{"error":"forbidden"}"#,
+                        );
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let origin = format!("http://127.0.0.1:{}", rem_addr.port());
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir("cdp-rem10");
+    let profile_dir = work_dir.join("profile");
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-background-mode",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-breakpad",
+            "--window-size=1280,860",
+            "--remote-debugging-port=0",
+        ])
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            fs::File::create(work_dir.join("browser.stderr.log")).unwrap(),
+        ))
+        .spawn()
+        .expect("launch Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let test_res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Runtime.enable", json!({}))?;
+        cdp.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        )?;
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("{origin}/host/page") }),
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.documentElement.dataset.ready === 'true'",
+            "remediation host page did not become ready",
+        )?;
+
+        // --- Finding #3 (Wire GET bodyless + PATCH `changes` body projection) ---
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#p4-root .name')?.value === 'Initial Wire Co' && document.querySelector('#p4-root .status')?.textContent === 'Ready'",
+            "p4-company Wire GET did not load company",
+        )?;
+        {
+            let gets = rem_state.get_records.lock().unwrap();
+            assert!(!gets.is_empty(), "expected Wire GET hit");
+            assert_eq!(gets[0].1, 0, "Wire GET must send 0-byte body");
+            assert!(!gets[0].2, "Wire GET must NOT send Content-Type header");
+        }
+        cdp.eval_json(
+            r#"(() => {
+              const inp = document.querySelector('#p4-root .name');
+              inp.value = 'Edited Wire Co';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              document.querySelector('#p4-root .save').click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#p4-root .status')?.textContent === 'Saved. Newer edits are preserved.'",
+            "p4-company Wire PATCH did not save and refresh",
+        )?;
+        {
+            let patches = rem_state.patch_records.lock().unwrap();
+            assert_eq!(patches.len(), 1);
+            let body_val: Value = serde_json::from_str(&patches[0].1)?;
+            assert_eq!(
+                body_val,
+                json!({ "name": "Edited Wire Co" }),
+                "Wire PATCH must project ONLY `changes` patch body, got {body_val}"
+            );
+        }
+
+        // --- Finding #4 (Dispatched mutation -> Outcome::Unknown on 500 vs Outcome::Failed on 403) ---
+        rem_state.patch_mode.store(1, Ordering::SeqCst);
+        cdp.eval_json(
+            r#"(() => {
+              const inp = document.querySelector('#p4-root .name');
+              inp.value = 'Uncertain Wire Co';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              document.querySelector('#p4-root .save').click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#p4-root .status')?.textContent === 'Write unconfirmed. Reconcile before retrying.' && document.querySelector('#p4-root .save')?.disabled === true",
+            "dispatched Wire PATCH 500 did not settle as Outcome::Unknown",
+        )?;
+        // JSON mutation: 403 refusal -> Failed, 500 -> Unknown!
+        rem_state.create_mode.store(0, Ordering::SeqCst);
+        cdp.eval_json(
+            r#"(() => {
+              const inp = document.querySelector('#p4-root .create-name');
+              inp.value = 'New Co';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+              document.querySelector('#p4-root .create').click();
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#p4-root .status')?.textContent === 'Create failed.'",
+            "HTTP 403 mutation refusal did not settle as Outcome::Failed",
+        )?;
+        rem_state.create_mode.store(1, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('#p4-root .create').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#p4-root .status')?.textContent === 'Create unconfirmed; do not retry automatically.'",
+            "HTTP 500 JSON mutation did not settle as Outcome::Unknown",
+        )?;
+
+        // --- Findings #5 & #10 (Neutral ConfinedWasm manifest pin + subpath `assetBase`) ---
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#neutral-root .neutral-note')?.textContent === 'Confined Neutral Subpath OK'",
+            "Transport::Neutral subpath bundle did not resolve relative ./ assets and render via confined WASM cap",
+        )?;
+
+        // --- Finding #6 (Malformed JSON + wrong-shape JSON settle cleanly without stranding) ---
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .doc-status')?.textContent === 'error'",
+            "malformed JSON response did not settle cleanly to error",
+        )?;
+        assert_eq!(rem_state.doc_call_count.load(Ordering::SeqCst), 1);
+        cdp.eval_json("document.querySelector('#multi-root .btn-reload-doc').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .doc-status')?.textContent === 'error' && document.querySelector('#multi-root .doc-title')?.textContent === 'none'",
+            "wrong-shape JSON response did not settle cleanly via WIR v5 schema check",
+        )?;
+        // Wait for doc_call_count to reach 2 before clicking reload a third time.
+        let t0 = Instant::now();
+        while rem_state.doc_call_count.load(Ordering::SeqCst) < 2
+            && t0.elapsed() < Duration::from_secs(3)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rem_state.doc_call_count.load(Ordering::SeqCst), 2);
+        cdp.eval_json("document.querySelector('#multi-root .btn-reload-doc').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .doc-status')?.textContent === 'ready' && document.querySelector('#multi-root .doc-title')?.textContent === 'Valid Doc #3'",
+            "valid retry after malformed + wrong-shape responses did not recover cleanly",
+        )?;
+
+        // --- Finding #1 (`redirect: 'error'` + 2-field header-name binding) & #5 Negative Pins ---
+        cdp.eval_json("document.querySelector('#multi-root .btn-redir').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .redir-status')?.textContent === 'blocked'",
+            "302 redirect was not blocked by redirect: 'error'",
+        )?;
+        assert_eq!(
+            rem_state.redirect_target_hits.load(Ordering::SeqCst),
+            0,
+            "fetch followed 302 redirect despite redirect: 'error'!"
+        );
+        let checks = cdp.eval_promise("window.__REM_HARNESS__.runHeaderSpoofAndPinChecks()")?;
+        assert_eq!(
+            checks["headerSpoofDenied"].as_bool(),
+            Some(true),
+            "spoofed header name was not denied by broker: {checks}"
+        );
+        assert_eq!(
+            checks["tamperDigestRejected"].as_bool(),
+            Some(true),
+            "tampered WASM with lying expectedDigest was not rejected by manifest pin: {checks}"
+        );
+        assert_eq!(
+            checks["widenImportRejected"].as_bool(),
+            Some(true),
+            "widened allowedImports was not rejected by manifest pin: {checks}"
+        );
+
+        // --- Finding #2 (Per-actor broker grants: reader cannot invoke editor's write_doc) ---
+        cdp.eval_json("document.querySelector('#multi-root .btn-editor-save').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .editor-status')?.textContent === 'editor_saved'",
+            "editor actor could not execute its own write_doc grant",
+        )?;
+        assert_eq!(rem_state.write_hits.load(Ordering::SeqCst), 1);
+        let cross_actor =
+            cdp.eval_json("window.__REM_HARNESS__.multiHandle.testCrossActorCall(1, 'write_doc')")?;
+        assert_eq!(
+            cross_actor["denied"].as_bool(),
+            Some(true),
+            "reader actor (id=1) was NOT denied editor's write_doc grant: {cross_actor}"
+        );
+
+        // --- Finding #7 (Scope-generation unmount cancellation) ---
+        cdp.eval_json("document.querySelector('#multi-root .child-run').click(); true")?;
+        let wait_hit = Instant::now();
+        while rem_state.slow_hits.load(Ordering::SeqCst) < 1
+            && wait_hit.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rem_state.slow_hits.load(Ordering::SeqCst), 1);
+        // Unmount child scope while request #1 is in flight!
+        cdp.eval_json("document.querySelector('#multi-root .btn-toggle-child').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .child-panel') === null",
+            "child panel did not unmount",
+        )?;
+        // Release stale response #1 and verify it NEVER mutates actor state!
+        rem_state.release_slow.store(true, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(120));
+        let stale_check =
+            cdp.eval_json("document.querySelector('#multi-root .child-label')?.textContent || ''")?;
+        assert_ne!(
+            stale_check.as_str(),
+            Some("STALE_LATE_RESPONSE"),
+            "late response from unmounted scope mutated state!"
+        );
+        // Remount child scope and run fresh request #2 -> must succeed!
+        cdp.eval_json("document.querySelector('#multi-root .btn-toggle-child').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .child-run') !== null",
+            "child panel did not remount",
+        )?;
+        cdp.eval_json("document.querySelector('#multi-root .child-run').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .child-label')?.textContent === 'FRESH_REMOUNT_VALUE'",
+            "remounted scope request did not succeed",
+        )?;
+
+        // --- Finding #8 (>4,100 live broker frames on single mount without cap exhaustion) ---
+        let high_vol = cdp.eval_json("window.__REM_HARNESS__.runOver4100BrokerFrames()")?;
+        assert_eq!(high_vol["deniedCount"].as_u64(), Some(1400));
+        assert_eq!(high_vol["frames"].as_u64(), Some(4200));
+        // Prove a legitimate brokered query STILL succeeds after 4,200+ broker frames!
+        cdp.eval_json("document.querySelector('#multi-root .btn-reload-doc').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('#multi-root .doc-title')?.textContent === 'Valid Doc #4'",
+            "live broker session failed to dispatch after 4,200+ frames",
+        )?;
+
+        assert_eq!(
+            rem_state.unauthorized_hits.load(Ordering::SeqCst),
+            0,
+            "unexpected unauthorized server hit!"
+        );
+        assert!(
+            cdp.console_errors.is_empty(),
+            "unexpected console errors on remediation host page: {:?}",
+            cdp.console_errors
+        );
+
+        // --- Finding #9 (`wodget serve` standalone WASM auto-boot + allowlist + CSP) ---
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{serve_port}/") }),
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.body.innerText.includes('Standalone WASM Served') && document.querySelector('.inc-btn')?.textContent === 'Count: 0'",
+            "wodget serve standalone WASM bundle did not auto-boot under CSP",
+        )?;
+        cdp.eval_json("document.querySelector('.inc-btn').click(); true")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.inc-btn')?.textContent === 'Count: 1'",
+            "served standalone WASM app did not handle click event",
+        )?;
+        let mut secret_sock = TcpStream::connect(("127.0.0.1", serve_port))?;
+        secret_sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+        write!(
+            secret_sock,
+            "GET /secret.txt HTTP/1.1\r\nHost: 127.0.0.1:{serve_port}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut secret_resp = Vec::new();
+        secret_sock.read_to_end(&mut secret_resp)?;
+        let secret_hdr = String::from_utf8_lossy(&secret_resp);
+        assert!(
+            secret_hdr.starts_with("HTTP/1.1 403 ") || secret_hdr.starts_with("HTTP/1.1 404 "),
+            "wodget serve leaked unallowlisted /secret.txt: {secret_hdr}"
+        );
+        assert!(
+            cdp.console_errors.is_empty(),
+            "unexpected console errors on wodget serve page: {:?}",
+            cdp.console_errors
+        );
+
+        println!(
+            "WASM_REMEDIATION_ALL_10_CDP_PASS: wireGetBody=0B wirePatch=changes unknownOutcome=PASS neutralPinAndSubpath=PASS schemaRecovery=PASS redirectBlocked=PASS crossActorDenied=PASS scopeUnmountCancel=PASS brokerFrames=4200+ wodgetServeCsp=PASS"
+        );
+        Ok(())
+    })();
+
+    stop_rem.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(rem_addr);
+    let _ = rem_thread.join();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+    let _ = fs::remove_dir_all(&runtime_stage);
+    let _ = fs::remove_dir_all(&standalone_dir);
+    if let Err(err) = test_res {
+        panic!("real Chromium 10-finding remediation suite failed: {err}");
+    }
+}
+
 // ---- Minimal Loopback CDP Helpers (Zero External Dependencies) ----
 
 fn wait_until(

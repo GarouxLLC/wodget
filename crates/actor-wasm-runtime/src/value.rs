@@ -1276,15 +1276,28 @@ fn validate_value_depth(
             _ => Err("expected text"),
         },
         TypeSpec::Scalar(name) => {
-            let Value::Text(s) = val else {
-                return Err("expected scalar string");
-            };
             let Some((_, spec)) = scalars.iter().find(|(k, _)| k == name) else {
                 return Err("unknown scalar schema");
             };
-            spec.normalize(s)
-                .map(Value::Text)
-                .ok_or("scalar validation failed")
+            match (spec, val) {
+                (ScalarSpec::Integer { .. }, Value::Num(n))
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && *n >= (i64::MIN as f64)
+                        && *n <= (u64::MAX as f64) =>
+                {
+                    let formatted = format!("{}", *n as i128);
+                    spec.normalize(&formatted)
+                        .map(Value::Text)
+                        .ok_or("scalar validation failed")
+                }
+                (_, Value::Text(s)) => spec
+                    .normalize(s)
+                    .map(Value::Text)
+                    .ok_or("scalar validation failed"),
+                (ScalarSpec::Integer { .. }, _) => Err("expected integer scalar"),
+                _ => Err("expected scalar string"),
+            }
         }
         TypeSpec::Option(inner) => {
             if val.is_null() {
