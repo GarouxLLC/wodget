@@ -658,11 +658,11 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         deliverError(ef.id, errCode, canonical.invalidReason);
         return;
       }
-      if (!checkRequestByteBudget(canonical.wireReq, route)) {
+      if (!checkRequestByteBudget(canonical, route)) {
         deadline.clear();
         cancelBrokerEffect(ef.id);
         stats.blockedAttacks += 1;
-        deliverError(ef.id, 'budget', 'WASM capability request exceeds route request_bytes');
+        deliverError(ef.id, 'budget', 'REQUEST_BUDGET_EXCEEDED: WASM capability request exceeds route request_bytes');
         return;
       }
       if (!isEffectLive(ef.id, ctrl)) {
@@ -709,6 +709,9 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           const maxChunkBytes = streamLimits && typeof streamLimits.max_chunk_bytes === 'number' && streamLimits.max_chunk_bytes > 0
             ? streamLimits.max_chunk_bytes
             : null;
+          const stagingBytes = streamLimits && typeof streamLimits.staging_bytes === 'number' && streamLimits.staging_bytes > 0
+            ? streamLimits.staging_bytes
+            : null;
           const maxStreamItems = streamLimits && typeof streamLimits.max_items === 'number' && streamLimits.max_items > 0
             ? streamLimits.max_items
             : null;
@@ -716,10 +719,18 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           const maxRespBytes = (streamLimits && streamLimits.max_bytes > 0)
             ? (routeRespLimit !== null ? Math.min(routeRespLimit, streamLimits.max_bytes) : streamLimits.max_bytes)
             : routeRespLimit;
+          const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+          if (!hdrBudget.ok) {
+            try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+            cancelBrokerEffect(ef.id);
+            deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+            return;
+          }
+          const remainingBodyBytes = hdrBudget.remainingBodyBytes;
 
           if (!resp.ok) {
             if (neutralEval) {
-              const errBuf = await readBoundedResponseBytes(resp, maxRespBytes);
+              const errBuf = await readBoundedResponseBytes(resp, remainingBodyBytes);
               if (!isEffectLive(ef.id, ctrl)) {
                 cancelBrokerEffect(ef.id);
                 return;
@@ -730,11 +741,15 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               if (typeof capEx.cap_on_response === 'function') {
                 const onErrResp = callCapWasm2(capEx, 'cap_on_response', resp.status, errBuf);
                 if (onErrResp.rc === 3) {
-                  let errObj = { code: 'unavailable', message: `HTTP ${resp.status}` };
-                  try { errObj = JSON.parse(dec.decode(onErrResp.out)); } catch {}
+                  const decoded = decodeStrictCapFailure(onErrResp.out);
+                  if (!decoded.ok) {
+                    cancelBrokerEffect(ef.id);
+                    deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'malformed capability failure payload');
+                    return;
+                  }
                   compKind = 'failed';
-                  compPayload = typeof errObj.code === 'string' && errObj.code ? errObj.code : 'unavailable';
-                  errMessage = errObj.message || `HTTP ${resp.status}`;
+                  compPayload = decoded.code;
+                  errMessage = decoded.message || `HTTP ${resp.status}`;
                 } else if (onErrResp.rc === 2) {
                   compKind = 'ok';
                   compPayload = dec.decode(onErrResp.out);
@@ -796,7 +811,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                 emittedItems += 1;
                 if (maxStreamItems !== null && emittedItems > maxStreamItems) {
                   cancelBrokerEffect(ef.id);
-                  deliverError(ef.id, 'budget', `STREAM_ITEMS_EXCEEDED: stream exceeded ${maxStreamItems} items`);
+                  deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_ITEMS_EXCEEDED: stream exceeded ${maxStreamItems} items`);
                   return 'error';
                 }
                 const itemText = dec.decode(res.out);
@@ -819,18 +834,22 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               if (res.rc === 2) return 'eof';
               if (res.rc === 3) {
                 cancelBrokerEffect(ef.id);
-                let errObj = { code: 'unavailable', message: 'stream error' };
-                try { errObj = JSON.parse(dec.decode(res.out)); } catch {}
-                deliverError(ef.id, errObj.code || 'unavailable', errObj.message || 'stream error');
+                const decoded = decodeStrictCapFailure(res.out);
+                if (!decoded.ok) {
+                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'malformed capability failure payload');
+                  return 'error';
+                }
+                deliverError(ef.id, isMutation ? 'unknown_completion' : decoded.code, decoded.message || 'stream error');
                 return 'error';
               }
               cancelBrokerEffect(ef.id);
-              deliverError(ef.id, 'protocol', `cap_on_chunk unexpected rc=${res.rc}`);
+              deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', `cap_on_chunk unexpected rc=${res.rc}`);
               return 'error';
             }
           };
           let streamBytes = 0;
           let streamOutcome = 'more';
+          let readerDone = false;
           if (resp.body && typeof resp.body.getReader === 'function') {
             const reader = resp.body.getReader();
             try {
@@ -843,39 +862,106 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                   break;
                 }
                 if (done) {
+                  readerDone = true;
                   streamOutcome = drainChunk(empty, 1);
                   break;
                 }
-                if (value && value.length) {
-                  receivedChunks += 1;
-                  if (maxChunks !== null && receivedChunks > maxChunks) {
-                    try { await reader.cancel(); } catch {}
-                    cancelBrokerEffect(ef.id);
-                    deliverError(ef.id, 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
-                    streamOutcome = 'error';
-                    break;
-                  }
+                if (value !== undefined && value !== null) {
                   const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
-                  if (maxChunkBytes !== null && u8.byteLength > maxChunkBytes) {
+                  if (u8.byteLength === 0) {
+                    receivedChunks += 1;
+                    if (maxChunks !== null && receivedChunks > maxChunks) {
+                      try { await reader.cancel(); } catch {}
+                      cancelBrokerEffect(ef.id);
+                      deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+                      streamOutcome = 'error';
+                      break;
+                    }
+                    continue;
+                  }
+                  if (stagingBytes !== null && u8.byteLength > stagingBytes) {
                     try { await reader.cancel(); } catch {}
                     cancelBrokerEffect(ef.id);
-                    deliverError(ef.id, 'budget', `STREAM_CHUNK_EXCEEDED: chunk ${u8.byteLength} exceeded ${maxChunkBytes} bytes`);
+                    deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_STAGING_EXCEEDED: native chunk ${u8.byteLength} exceeded ${stagingBytes} staging_bytes`);
                     streamOutcome = 'error';
                     break;
                   }
                   streamBytes += u8.byteLength;
-                  if (maxRespBytes !== null && streamBytes > maxRespBytes) {
+                  if (remainingBodyBytes !== null && streamBytes > remainingBodyBytes) {
                     try { await reader.cancel(); } catch {}
                     cancelBrokerEffect(ef.id);
-                    deliverError(ef.id, 'budget', `RESPONSE_BUDGET_EXCEEDED: stream exceeded ${maxRespBytes} bytes`);
+                    deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `RESPONSE_BUDGET_EXCEEDED: stream exceeded ${maxRespBytes} bytes`);
                     streamOutcome = 'error';
                     break;
                   }
                   if (rawStreamChunks) rawStreamChunks.push(u8.slice());
-                  streamOutcome = drainChunk(u8, 0);
-                  if (streamOutcome !== 'more') {
-                    if (streamOutcome !== 'eof') {
+                  const sliceSize = maxChunkBytes !== null ? maxChunkBytes : u8.byteLength;
+                  let unreadTrailingBytes = false;
+                  for (let off = 0; off < u8.byteLength; off += sliceSize) {
+                    receivedChunks += 1;
+                    if (maxChunks !== null && receivedChunks > maxChunks) {
                       try { await reader.cancel(); } catch {}
+                      cancelBrokerEffect(ef.id);
+                      deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+                      streamOutcome = 'error';
+                      break;
+                    }
+                    const nextOff = Math.min(off + sliceSize, u8.byteLength);
+                    const slice = (off === 0 && nextOff === u8.byteLength)
+                      ? u8
+                      : u8.subarray(off, nextOff);
+                    streamOutcome = drainChunk(slice, 0);
+                    if (streamOutcome !== 'more') {
+                      if (streamOutcome === 'eof' && nextOff < u8.byteLength) {
+                        unreadTrailingBytes = true;
+                      }
+                      break;
+                    }
+                  }
+                  if (streamOutcome === 'error' || streamOutcome === 'cancelled') {
+                    try { await reader.cancel(); } catch {}
+                    break;
+                  }
+                  if (streamOutcome === 'eof') {
+                    while (!readerDone && !unreadTrailingBytes) {
+                      const tail = await reader.read();
+                      if (!isEffectLive(ef.id, ctrl)) {
+                        try { await reader.cancel(); } catch {}
+                        cancelBrokerEffect(ef.id);
+                        streamOutcome = 'cancelled';
+                        break;
+                      }
+                      if (tail.done) {
+                        readerDone = true;
+                        break;
+                      }
+                      const tailU8 = tail.value instanceof Uint8Array
+                        ? tail.value
+                        : (tail.value ? new Uint8Array(tail.value) : empty);
+                      if (tailU8.byteLength > 0) {
+                        unreadTrailingBytes = true;
+                        break;
+                      }
+                      receivedChunks += 1;
+                      if (maxChunks !== null && receivedChunks > maxChunks) {
+                        try { await reader.cancel(); } catch {}
+                        cancelBrokerEffect(ef.id);
+                        deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+                        streamOutcome = 'error';
+                        break;
+                      }
+                    }
+                    if (streamOutcome === 'error' || streamOutcome === 'cancelled') break;
+                    if (unreadTrailingBytes || !readerDone) {
+                      try { await reader.cancel(); } catch {}
+                      cancelBrokerEffect(ef.id);
+                      deliverError(
+                        ef.id,
+                        isMutation ? 'unknown_completion' : 'protocol',
+                        'capability ended stream before browser EOF with unread bytes remaining',
+                      );
+                      streamOutcome = 'error';
+                      break;
                     }
                     break;
                   }
@@ -885,33 +971,62 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               try { reader.releaseLock(); } catch {}
             }
           } else {
-            const rawBuf = await readBoundedResponseBytes(resp, maxRespBytes);
+            const rawBuf = await readBoundedResponseBytes(resp, remainingBodyBytes);
             if (!isEffectLive(ef.id, ctrl)) {
               cancelBrokerEffect(ef.id);
               return;
             }
-            if (rawBuf.byteLength > 0) {
-              receivedChunks = 1;
-              if (maxChunks !== null && receivedChunks > maxChunks) {
-                cancelBrokerEffect(ef.id);
-                deliverError(ef.id, 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
-                return;
-              }
-            }
-            if (maxChunkBytes !== null && rawBuf.byteLength > maxChunkBytes) {
+            readerDone = true;
+            if (stagingBytes !== null && rawBuf.byteLength > stagingBytes) {
               cancelBrokerEffect(ef.id);
-              deliverError(ef.id, 'budget', `STREAM_CHUNK_EXCEEDED: chunk ${rawBuf.byteLength} exceeded ${maxChunkBytes} bytes`);
+              deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_STAGING_EXCEEDED: native chunk ${rawBuf.byteLength} exceeded ${stagingBytes} staging_bytes`);
               return;
             }
             streamBytes = rawBuf.byteLength;
             if (rawStreamChunks && rawBuf.byteLength > 0) rawStreamChunks.push(rawBuf);
-            streamOutcome = drainChunk(rawBuf, 1);
-            if (streamOutcome === 'more') streamOutcome = drainChunk(empty, 1);
+            if (rawBuf.byteLength === 0) {
+              streamOutcome = drainChunk(empty, 1);
+            } else {
+              const sliceSize = maxChunkBytes !== null ? maxChunkBytes : rawBuf.byteLength;
+              for (let off = 0; off < rawBuf.byteLength; off += sliceSize) {
+                receivedChunks += 1;
+                if (maxChunks !== null && receivedChunks > maxChunks) {
+                  cancelBrokerEffect(ef.id);
+                  deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+                  return;
+                }
+                const nextOff = Math.min(off + sliceSize, rawBuf.byteLength);
+                const isLastSlice = nextOff === rawBuf.byteLength;
+                const slice = (off === 0 && isLastSlice)
+                  ? rawBuf
+                  : rawBuf.subarray(off, nextOff);
+                streamOutcome = drainChunk(slice, isLastSlice ? 1 : 0);
+                if (streamOutcome !== 'more') {
+                  if (streamOutcome === 'eof' && !isLastSlice) {
+                    cancelBrokerEffect(ef.id);
+                    deliverError(
+                      ef.id,
+                      isMutation ? 'unknown_completion' : 'protocol',
+                      'capability ended stream before browser EOF with unread bytes remaining',
+                    );
+                    return;
+                  }
+                  break;
+                }
+              }
+              if (streamOutcome === 'more') streamOutcome = drainChunk(empty, 1);
+            }
           }
           if (streamOutcome === 'error' || streamOutcome === 'cancelled') return;
-          if (streamOutcome !== 'eof') {
+          if (!readerDone || streamOutcome !== 'eof') {
             cancelBrokerEffect(ef.id);
-            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'stream ended without capability completion');
+            deliverError(
+              ef.id,
+              isMutation ? 'unknown_completion' : 'protocol',
+              !readerDone
+                ? 'capability ended stream before browser EOF with unread bytes remaining'
+                : 'stream ended without capability completion',
+            );
             return;
           }
           if (neutralEval) {
@@ -948,7 +1063,15 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           completeStream(ef.id);
           return;
         }
-        const rawBuf = await readBoundedResponseBytes(resp, getRouteResponseLimit(route));
+        const maxRespBytes = getRouteResponseLimit(route);
+        const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+        if (!hdrBudget.ok) {
+          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+          return;
+        }
+        const rawBuf = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
         if (!isEffectLive(ef.id, ctrl)) {
           cancelBrokerEffect(ef.id);
           return;
@@ -990,9 +1113,14 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           stats.wasmCapCalls += 1;
           deliverJson(ef.id, outText);
         } else if (onResp.rc === 3) {
-          let errObj = { code: 'unavailable', message: `HTTP ${resp.status}` };
-          try { errObj = JSON.parse(dec.decode(onResp.out)); } catch {}
-          const capCode = typeof errObj.code === 'string' && errObj.code ? errObj.code : 'unavailable';
+          const decoded = decodeStrictCapFailure(onResp.out);
+          if (!decoded.ok) {
+            cancelBrokerEffect(ef.id);
+            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'malformed capability failure payload');
+            return;
+          }
+          const capCode = decoded.code;
+          const capMessage = decoded.message || `HTTP ${resp.status}`;
           if (neutralEval) {
             const evalRes = await evaluateNeutralResponse(route, resp, rawBuf, 'failed', capCode);
             if (!isEffectLive(ef.id, ctrl)) {
@@ -1009,11 +1137,11 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               && matchedNeutralRule.completion
               && matchedNeutralRule.completion.tag === 'failed') {
               refused = true;
-              deliverError(ef.id, capCode, errObj.message || `HTTP ${resp.status}`);
+              deliverError(ef.id, capCode, capMessage);
               return;
             }
             const code = isMutation ? 'unknown_completion' : capCode;
-            deliverError(ef.id, code, errObj.message || `HTTP ${resp.status}`);
+            deliverError(ef.id, code, capMessage);
           } else {
             cancelBrokerEffect(ef.id);
             const refusalCode = httpRefusalCode(resp.status);
@@ -1021,7 +1149,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
             const code = (isMutation && !refused)
               ? 'unknown_completion'
               : (capCode || refusalCode || 'unavailable');
-            deliverError(ef.id, code, errObj.message || `HTTP ${resp.status}`);
+            deliverError(ef.id, code, capMessage);
           }
         } else {
           cancelBrokerEffect(ef.id);
@@ -1088,6 +1216,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     const neutralEval = hasNeutralEvaluator(route);
     let lastNeutralEval = null;
     let evalFailure = null;
+    let budgetFailure = null;
     const mediatedFetch = async (reqOrUrl, maybeInit) => {
       if (!opened || (route && route.local_only)) {
         stats.blockedAttacks += 1;
@@ -1119,7 +1248,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         stats.blockedAttacks += 1;
         throw new Error(`WASM_BROKER_DENIED: ${canonical.invalidReason}`);
       }
-      if (!checkRequestByteBudget(canonical.wireReq, route)) {
+      if (!checkRequestByteBudget(canonical, route)) {
         deadline.clear();
         stats.blockedAttacks += 1;
         throw new Error('REQUEST_BUDGET_EXCEEDED: JS capability request exceeds route request_bytes');
@@ -1155,7 +1284,29 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           cancelBrokerEffect(ef.id);
           throw new Error('EFFECT_CANCELLED');
         }
-        const rawU8 = await readBoundedResponseBytes(resp, getRouteResponseLimit(route));
+        const maxRespBytes = getRouteResponseLimit(route);
+        const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+        if (!hdrBudget.ok) {
+          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+          budgetFailure = {
+            code: isMutation && dispatched && !refused ? 'unknown_completion' : 'budget',
+            message: hdrBudget.reason,
+          };
+          throw new Error(hdrBudget.reason);
+        }
+        let rawU8;
+        try {
+          rawU8 = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
+        } catch (readErr) {
+          const readMsg = String(readErr && readErr.message || readErr);
+          if (readMsg.includes('RESPONSE_BUDGET_EXCEEDED')) {
+            budgetFailure = {
+              code: isMutation && dispatched && !refused ? 'unknown_completion' : 'budget',
+              message: readMsg,
+            };
+          }
+          throw readErr;
+        }
         if (!isEffectLive(ef.id, ctrl)) {
           cancelBrokerEffect(ef.id);
           throw new Error('EFFECT_CANCELLED');
@@ -1208,6 +1359,11 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         cancelBrokerEffect(ef.id);
         return;
       }
+      if (budgetFailure) {
+        cancelBrokerEffect(ef.id);
+        deliverError(ef.id, budgetFailure.code, budgetFailure.message);
+        return;
+      }
       if (neutralEval && dispatched) {
         if (evalFailure) {
           cancelBrokerEffect(ef.id);
@@ -1254,6 +1410,10 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       if (!wasLive) return;
       const msg = String(err && err.message || err);
       const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED') || msg.includes('REQUEST_BUDGET_EXCEEDED');
+      if (budgetFailure) {
+        deliverError(ef.id, budgetFailure.code, budgetFailure.message);
+        return;
+      }
       if (neutralEval && dispatched) {
         if (evalFailure) {
           deliverError(ef.id, evalFailure.code, evalFailure.message);
@@ -1447,6 +1607,9 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return true;
   }
 
+  const DEFAULT_MAX_RESPONSE_HEADERS = 1024;
+  const NEUTRAL_MAX_TRANSPORT_URL_BYTES = 65536;
+
   function getRouteResponseLimit(route) {
     if (route && typeof route.response_bytes === 'number' && Number.isFinite(route.response_bytes) && route.response_bytes >= 0) {
       return route.response_bytes;
@@ -1457,15 +1620,114 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return null;
   }
 
-  function checkRequestByteBudget(wireReq, route) {
+  function getRouteMaxResponseHeaders(route) {
+    if (route && typeof route.max_response_headers === 'number' && Number.isFinite(route.max_response_headers) && route.max_response_headers >= 0) {
+      return route.max_response_headers;
+    }
+    return DEFAULT_MAX_RESPONSE_HEADERS;
+  }
+
+  function measureResponseHeaders(resp, route, maxRespBytes = getRouteResponseLimit(route)) {
+    const maxHeaders = getRouteMaxResponseHeaders(route);
+    const hasByteLimit = typeof maxRespBytes === 'number' && Number.isFinite(maxRespBytes) && maxRespBytes >= 0;
+    let headerCount = 0;
+    let headerBytes = 0;
+    if (resp && resp.headers) {
+      const entries = typeof resp.headers.entries === 'function'
+        ? resp.headers.entries()
+        : (typeof resp.headers[Symbol.iterator] === 'function'
+          ? resp.headers
+          : Object.entries(resp.headers));
+      for (const [rawK, rawV] of entries) {
+        const k = String(rawK).toLowerCase();
+        if (k === 'set-cookie') continue;
+        const v = String(rawV);
+        headerCount += 1;
+        if (headerCount > maxHeaders) {
+          return {
+            ok: false,
+            headerCount,
+            headerBytes,
+            remainingBodyBytes: 0,
+            reason: `RESPONSE_BUDGET_EXCEEDED: response header count ${headerCount} exceeded ${maxHeaders}`,
+          };
+        }
+        headerBytes += enc.encode(k).byteLength + enc.encode(v).byteLength;
+        if (hasByteLimit && headerBytes > maxRespBytes) {
+          return {
+            ok: false,
+            headerCount,
+            headerBytes,
+            remainingBodyBytes: 0,
+            reason: `RESPONSE_BUDGET_EXCEEDED: response headers (${headerBytes} bytes) exceeded ${maxRespBytes} bytes`,
+          };
+        }
+      }
+    }
+    return {
+      ok: true,
+      headerCount,
+      headerBytes,
+      remainingBodyBytes: hasByteLimit ? (maxRespBytes - headerBytes) : null,
+      reason: null,
+    };
+  }
+
+  function decodeStrictCapFailure(outBytes) {
+    if (!outBytes || outBytes.byteLength === 0) {
+      return { ok: false, code: null, message: null };
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(dec.decode(outBytes));
+    } catch {
+      return { ok: false, code: null, message: null };
+    }
+    if (
+      parsed === null
+      || typeof parsed !== 'object'
+      || Array.isArray(parsed)
+      || typeof parsed.code !== 'string'
+      || parsed.code.length === 0
+    ) {
+      return { ok: false, code: null, message: null };
+    }
+    const message = typeof parsed.message === 'string' && parsed.message.length > 0
+      ? parsed.message
+      : null;
+    return { ok: true, code: parsed.code, message };
+  }
+
+  function checkRequestByteBudget(canonical, route) {
     if (!route || typeof route.request_bytes !== 'number' || !Number.isFinite(route.request_bytes) || route.request_bytes < 0) {
       return true;
     }
-    let total = wireReq.body ? wireReq.body.byteLength : 0;
-    for (const f of wireReq.fields || []) {
-      total += f.value ? f.value.byteLength : 0;
+    const wireReq = canonical && canonical.wireReq ? canonical.wireReq : canonical;
+    const urlBytes = canonical && typeof canonical.url === 'string'
+      ? enc.encode(canonical.url).byteLength
+      : 0;
+    if (route.transport === 'neutral' && urlBytes > NEUTRAL_MAX_TRANSPORT_URL_BYTES) {
+      return false;
     }
-    return total <= route.request_bytes;
+    const bodyBytes = wireReq && wireReq.body ? wireReq.body.byteLength : 0;
+    let headerBytes = 0;
+    const hdrs = canonical && canonical.init ? canonical.init.headers : null;
+    if (hdrs) {
+      const entries = hdrs instanceof Headers
+        ? Array.from(hdrs.entries())
+        : (Array.isArray(hdrs) ? hdrs : Object.entries(hdrs));
+      for (const [k, v] of entries) {
+        headerBytes += enc.encode(String(k)).byteLength + enc.encode(String(v)).byteLength;
+      }
+    }
+    if (urlBytes + headerBytes + bodyBytes > route.request_bytes) {
+      return false;
+    }
+    let fieldTotal = bodyBytes;
+    for (const f of (wireReq && wireReq.fields) || []) {
+      fieldTotal += f.value ? f.value.byteLength : 0;
+    }
+    return fieldTotal <= route.request_bytes;
   }
 
   async function readBoundedResponseBytes(resp, maxBytes) {
@@ -1691,11 +1953,11 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     }
     const canonical = built.canonical;
 
-    if (!checkRequestByteBudget(canonical.wireReq, route)) {
+    if (!checkRequestByteBudget(canonical, route)) {
       deadline.clear();
       cancelBrokerEffect(ef.id);
       stats.blockedAttacks += 1;
-      deliverError(ef.id, 'budget', 'request exceeds route request_bytes');
+      deliverError(ef.id, 'budget', 'REQUEST_BUDGET_EXCEEDED: request exceeds route request_bytes');
       return;
     }
 
@@ -1733,6 +1995,9 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const maxChunkBytes = streamLimits && typeof streamLimits.max_chunk_bytes === 'number' && streamLimits.max_chunk_bytes > 0
       ? streamLimits.max_chunk_bytes
       : null;
+    const stagingBytes = streamLimits && typeof streamLimits.staging_bytes === 'number' && streamLimits.staging_bytes > 0
+      ? streamLimits.staging_bytes
+      : null;
     const maxStreamItems = streamLimits && typeof streamLimits.max_items === 'number' && streamLimits.max_items > 0
       ? streamLimits.max_items
       : null;
@@ -1755,7 +2020,14 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           return;
         }
         refused = receipt.effect === 'not_applied';
-        const rawBytes = await readBoundedResponseBytes(resp, maxRespBytes);
+        const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+        if (!hdrBudget.ok) {
+          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+          return;
+        }
+        const rawBytes = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
         if (!isEffectLive(ef.id, ctrl)) {
           cancelBrokerEffect(ef.id);
           return;
@@ -1801,6 +2073,14 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         deliverError(ef.id, code, `HTTP ${resp.status}`);
         return;
       }
+      const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+      if (!hdrBudget.ok) {
+        try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+        cancelBrokerEffect(ef.id);
+        deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+        return;
+      }
+      const remainingBodyBytes = hdrBudget.remainingBodyBytes;
       if (isStream) {
         let emittedItems = 0;
         let receivedChunks = 0;
@@ -1810,7 +2090,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           emittedItems += 1;
           if (maxStreamItems !== null && emittedItems > maxStreamItems) {
             cancelBrokerEffect(ef.id);
-            deliverError(ef.id, 'budget', `STREAM_ITEMS_EXCEEDED: stream exceeded ${maxStreamItems} items`);
+            deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_ITEMS_EXCEEDED: stream exceeded ${maxStreamItems} items`);
             return false;
           }
           if (!isEffectLive(ef.id, ctrl)) {
@@ -1848,41 +2128,60 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
                 if (buf.trim() && !deliverLine(buf)) failed = true;
                 break;
               }
-              if (value && value.length) {
-                receivedChunks += 1;
-                if (maxChunks !== null && receivedChunks > maxChunks) {
-                  try { await reader.cancel(); } catch {}
-                  cancelBrokerEffect(ef.id);
-                  deliverError(ef.id, 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
-                  failed = true;
-                  break;
-                }
+              if (value !== undefined && value !== null) {
                 const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
-                if (maxChunkBytes !== null && u8.byteLength > maxChunkBytes) {
+                if (u8.byteLength === 0) {
+                  receivedChunks += 1;
+                  if (maxChunks !== null && receivedChunks > maxChunks) {
+                    try { await reader.cancel(); } catch {}
+                    cancelBrokerEffect(ef.id);
+                    deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+                    failed = true;
+                    break;
+                  }
+                  continue;
+                }
+                if (stagingBytes !== null && u8.byteLength > stagingBytes) {
                   try { await reader.cancel(); } catch {}
                   cancelBrokerEffect(ef.id);
-                  deliverError(ef.id, 'budget', `STREAM_CHUNK_EXCEEDED: chunk ${u8.byteLength} exceeded ${maxChunkBytes} bytes`);
+                  deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_STAGING_EXCEEDED: native chunk ${u8.byteLength} exceeded ${stagingBytes} staging_bytes`);
                   failed = true;
                   break;
                 }
                 streamBytes += u8.byteLength;
-                if (maxRespBytes !== null && streamBytes > maxRespBytes) {
+                if (remainingBodyBytes !== null && streamBytes > remainingBodyBytes) {
                   try { await reader.cancel(); } catch {}
                   cancelBrokerEffect(ef.id);
-                  deliverError(ef.id, 'budget', `RESPONSE_BUDGET_EXCEEDED: stream exceeded ${maxRespBytes} bytes`);
+                  deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `RESPONSE_BUDGET_EXCEEDED: stream exceeded ${maxRespBytes} bytes`);
                   failed = true;
                   break;
                 }
-                buf += streamDec.decode(u8, { stream: true });
-              }
-              let nl;
-              while ((nl = buf.indexOf('\n')) !== -1) {
-                const line = buf.slice(0, nl);
-                buf = buf.slice(nl + 1);
-                if (!deliverLine(line)) {
-                  try { await reader.cancel(); } catch {}
-                  failed = true;
-                  break;
+                const sliceSize = maxChunkBytes !== null ? maxChunkBytes : u8.byteLength;
+                for (let off = 0; off < u8.byteLength; off += sliceSize) {
+                  receivedChunks += 1;
+                  if (maxChunks !== null && receivedChunks > maxChunks) {
+                    try { await reader.cancel(); } catch {}
+                    cancelBrokerEffect(ef.id);
+                    deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+                    failed = true;
+                    break;
+                  }
+                  const nextOff = Math.min(off + sliceSize, u8.byteLength);
+                  const slice = (off === 0 && nextOff === u8.byteLength)
+                    ? u8
+                    : u8.subarray(off, nextOff);
+                  buf += streamDec.decode(slice, { stream: true });
+                  let nl;
+                  while ((nl = buf.indexOf('\n')) !== -1) {
+                    const line = buf.slice(0, nl);
+                    buf = buf.slice(nl + 1);
+                    if (!deliverLine(line)) {
+                      try { await reader.cancel(); } catch {}
+                      failed = true;
+                      break;
+                    }
+                  }
+                  if (failed) break;
                 }
               }
               if (failed) break;
@@ -1892,23 +2191,25 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           }
           if (failed) return;
         } else {
-          const rawBytes = await readBoundedResponseBytes(resp, maxRespBytes);
+          const rawBytes = await readBoundedResponseBytes(resp, remainingBodyBytes);
           if (!isEffectLive(ef.id, ctrl)) {
             cancelBrokerEffect(ef.id);
             return;
           }
+          if (stagingBytes !== null && rawBytes.byteLength > stagingBytes) {
+            cancelBrokerEffect(ef.id);
+            deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_STAGING_EXCEEDED: native chunk ${rawBytes.byteLength} exceeded ${stagingBytes} staging_bytes`);
+            return;
+          }
           if (rawBytes.byteLength > 0) {
-            receivedChunks = 1;
+            const sliceSize = maxChunkBytes !== null ? maxChunkBytes : rawBytes.byteLength;
+            const totalSlices = Math.ceil(rawBytes.byteLength / sliceSize);
+            receivedChunks = totalSlices;
             if (maxChunks !== null && receivedChunks > maxChunks) {
               cancelBrokerEffect(ef.id);
-              deliverError(ef.id, 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
+              deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_CHUNKS_EXCEEDED: stream exceeded ${maxChunks} chunks`);
               return;
             }
-          }
-          if (maxChunkBytes !== null && rawBytes.byteLength > maxChunkBytes) {
-            cancelBrokerEffect(ef.id);
-            deliverError(ef.id, 'budget', `STREAM_CHUNK_EXCEEDED: chunk ${rawBytes.byteLength} exceeded ${maxChunkBytes} bytes`);
-            return;
           }
           const text = dec.decode(rawBytes);
           for (const line of text.split('\n')) {
@@ -1930,7 +2231,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         completeStream(ef.id);
         return;
       }
-      const rawBytes = await readBoundedResponseBytes(resp, maxRespBytes);
+      const rawBytes = await readBoundedResponseBytes(resp, remainingBodyBytes);
       if (!isEffectLive(ef.id, ctrl)) {
         cancelBrokerEffect(ef.id);
         return;

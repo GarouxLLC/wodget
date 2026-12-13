@@ -287,6 +287,8 @@ pub struct RouteRule {
     pub request_bytes: usize,
     #[serde(default)]
     pub response_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_headers: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub query_params: Vec<QueryParamSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,6 +392,7 @@ struct RouteSpec {
     is_ndjson: bool,
     request_bytes: usize,
     response_bytes: usize,
+    max_response_headers: Option<usize>,
     deadline_ms: Option<u32>,
     stream_limits: Option<NeutralStreamLimits>,
     neutral_responses: Vec<NeutralResponseRule>,
@@ -1013,6 +1016,7 @@ pub fn derive_broker_with_neutral(
                 is_ndjson,
                 request_bytes,
                 response_bytes,
+                max_response_headers: (!local_only).then(crate::limits::provider_headers),
                 deadline_ms,
                 stream_limits,
                 neutral_responses,
@@ -1174,6 +1178,7 @@ pub fn derive_broker_with_neutral(
                 is_ndjson: false,
                 request_bytes,
                 response_bytes,
+                max_response_headers: None,
                 deadline_ms: None,
                 stream_limits: None,
                 neutral_responses: Vec::new(),
@@ -1225,6 +1230,7 @@ pub fn derive_broker_with_neutral(
             is_ndjson,
             request_bytes,
             response_bytes: DEFAULT_JSON_RESPONSE_BYTES,
+            max_response_headers: None,
             deadline_ms: None,
             stream_limits: None,
             neutral_responses: Vec::new(),
@@ -1439,6 +1445,7 @@ pub fn derive_broker_with_neutral(
             operations: group.ops.into_iter().collect(),
             request_bytes: plan_request_bytes,
             response_bytes: group.response_bytes,
+            max_response_headers: group.max_response_headers,
             query_params: group.query_rules,
             deadline_ms: group.deadline_ms,
             stream_limits: group.stream_limits,

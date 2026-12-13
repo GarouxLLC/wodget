@@ -146,17 +146,27 @@ admission, including denying `print_page`):
   presence tags for `option<T>` Wire query params vs. `required: true` for
   non-optional Wire and neutral query keys that reject missing/`null` before
   broker `Issue` and preserve empty `""` as `?q=` — and `CHANNEL_HEADER`, exact
-  operator `request_bytes`, `deadline_ms` abort timers, bounded streaming
-  `response_bytes` / split `stream_limits` (`max_chunks` vs. optional contract
-  `max_items`, plus `max_chunk_bytes` and `max_bytes`), and `redirect: 'error'`
-  on every fetch path), lowers full Wire plans (path `{param}` substitution with
-  traversal rejection, query mappings, body projection/`changes`, Wire v2
-  response receipts delivered raw through `actor_deliver_tagged_response`
-  without JS `JSON.parse`/`JSON.stringify`, bodyless `GET`) and verified
-  `CheckedPlan::digest()` `Transport::Neutral` plans (including lowered
-  `neutral_responses` evaluators that run `cap_on_response` first to verify
-  typed completion before settling a `not_applied` refusal and verify stream
-  EOF `body_sha256`/`end` rules before `brokerReturn`/`completeStream`,
+  neutral `request_bytes` over serialized absolute URL + headers + body before
+  `fetch` (`checkRequestByteBudget`), `deadline_ms` abort timers, response
+  header count (`max_response_headers` / 1024, skipping `set-cookie`) and
+  header+body `response_bytes` accounting (`measureResponseHeaders`,
+  subtracting header bytes from remaining body bytes across buffered and
+  streaming reads), split `stream_limits` (`staging_bytes` ->
+  `STREAM_STAGING_EXCEEDED`, splitting native chunks `<= staging_bytes` into
+  `<= max_chunk_bytes` slices counted against `max_chunks`, plus optional
+  contract `max_items` and `max_bytes`), browser `readerDone === true` EOF
+  verification (rejecting early capability `eof` with unread trailing bytes),
+  and `redirect: 'error'` on every fetch path), lowers full Wire plans (path
+  `{param}` substitution with traversal rejection, query mappings, body
+  projection/`changes`, Wire v2 response receipts delivered raw through
+  `actor_deliver_tagged_response` without JS `JSON.parse`/`JSON.stringify`,
+  bodyless `GET`) and verified `CheckedPlan::digest()` `Transport::Neutral`
+  plans (including lowered `neutral_responses` evaluators that run
+  `cap_on_response` first with strict failure decoding
+  (`decodeStrictCapFailure`, rejecting malformed/codeless `rc = 3` payloads
+  with no `'unavailable'` fallback) to verify typed completion before settling
+  a `not_applied` refusal and verify stream EOF `body_sha256`/`end` rules over
+  complete browser-EOF bytes before `brokerReturn`/`completeStream`,
   `--provider-plan` CLI flag; `--flow-contract` fails closed on `--target=wasm
   providers-compile`), issues synchronous idempotent broker `Cancel` on
   `ef.k === 2` and `unmount()`, invokes broker `Dispose` (`Owner::Host`,
@@ -190,10 +200,12 @@ admission, including denying `print_page`):
   drag-and-drop), resolves bundled binary image and `@font-face` assets
   recorded in `manifest.json`, and delivers incremental NDJSON `Kind::Stream`
   responses (`ndjson: true` routes) with chunked `cap_on_chunk` transport,
-  split `stream_limits` (`max_chunks` vs. optional `max_items`, plus
-  `max_chunk_bytes`/`max_bytes`), stream EOF `body_sha256`/`end` verification,
-  and actor stream EOF signaling (C1 test evidence in `tests/wasm_parity.rs`
-  and `tests/wasm_target.rs` under `LAB-048`).
+  split `stream_limits` (`staging_bytes` enforcement + `<= max_chunk_bytes`
+  native chunk splitting counted against `max_chunks`, plus optional `max_items`
+  and `max_bytes`), browser-EOF (`readerDone === true`) + stream EOF
+  `body_sha256`/`end` verification, and actor stream EOF signaling (C1 test
+  evidence in `tests/wasm_parity.rs` and `tests/wasm_target.rs` under
+  `LAB-048`).
 - **`Trust::ConfinedWasm` and dual injected capabilities:** Provider-neutral
   admission (`compile_wasm_neutral` / `--target=wasm providers-compile`) admits
   `trust: "confined_wasm"` bindings with mandatory 64-hex `source_digest`
