@@ -235,25 +235,44 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
 
   // Builds ONE canonical request object from a WASM capability's normalized JSON.
   // Method is derived strictly from broker-checked numeric `method` (`METHOD_NAMES[wireReq.method]`),
-  // never an unchecked `method_name`. Every header binds BOTH lowercase name and value
-  // via two consecutive channel=2 `Field` entries.
-  function buildCanonicalCapRequest(capReq, signal) {
+  // never an unchecked `method_name`. Every query parameter binds BOTH name and value via
+  // two consecutive channel=1 `Field` entries; every header binds BOTH lowercase name and
+  // value via two consecutive channel=2 `Field` entries. URL is ALWAYS one validated
+  // absolute `parsed.href` against the route's approved origin (`route.origin || location.origin`).
+  function buildCanonicalCapRequest(capReq, route, signal) {
     const rawMethod = Number(capReq.method);
     const methodCode = (Number.isInteger(rawMethod) && rawMethod >= 0 && rawMethod < METHOD_NAMES.length)
       ? rawMethod
       : 99;
     const method = METHOD_NAMES[methodCode] || 'GET';
     const pathSegs = (capReq.path_segments || []).map((s) => String(s));
-    const queryPairs = (capReq.query_pairs || []).map(([k, v]) => [String(k), String(v)]);
+    const rawQueryPairs = Array.isArray(capReq.query_pairs) ? capReq.query_pairs : [];
     const headerPairs = (capReq.header_pairs || []).map(([k, v]) => [String(k).toLowerCase(), String(v)]);
 
     const fields = [];
     let idx = 0;
+    let invalidReason = null;
+    if (route && route.local_only) {
+      invalidReason = 'local-only capability has no transport authority';
+    }
     for (const seg of pathSegs) {
+      if (!isSafeWirePathSegment(seg)) {
+        invalidReason = invalidReason || 'unsafe capability path segment';
+      }
       fields.push({ name: idx++, channel: 0, value: enc.encode(seg) });
     }
-    for (const [k, v] of queryPairs) {
-      fields.push({ name: idx++, channel: 1, value: enc.encode(`${k}=${v}`) });
+    const qsParams = new URLSearchParams();
+    for (const pair of rawQueryPairs) {
+      const qk = String(pair && pair[0] !== undefined ? pair[0] : '');
+      const qv = pair ? pair[1] : null;
+      fields.push({ name: idx++, channel: 1, value: enc.encode(qk) });
+      if (qv === null || qv === undefined) {
+        fields.push({ name: idx++, channel: 1, value: new Uint8Array(0) });
+      } else {
+        const sv = String(qv);
+        fields.push({ name: idx++, channel: 1, value: enc.encode(sv) });
+        qsParams.append(qk, sv);
+      }
     }
     const headers = Object.create(null);
     for (const [k, v] of headerPairs) {
@@ -265,20 +284,47 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     const hasBody = Boolean(capReq.has_body);
     const body = hasBody ? new Uint8Array(capReq.body_bytes || []) : new Uint8Array(0);
     const credentialsCode = Number(capReq.credentials) & 0xff;
+    const rawOriginId = Number(capReq.origin_id);
+    const capOriginId = (Number.isInteger(rawOriginId) && rawOriginId >= 0) ? rawOriginId : ORIGIN_NONE;
+    const approvedOrigin = (route && route.origin) ? route.origin : location.origin;
+    const resolvedOrigin = (capOriginId === ORIGIN_SAME && !(route && route.origin))
+      ? location.origin
+      : (idToOrigin.has(capOriginId) ? idToOrigin.get(capOriginId) : null);
+
+    if (!invalidReason) {
+      if (!resolvedOrigin) {
+        invalidReason = `unapproved capability origin_id ${capOriginId}`;
+      } else if (resolvedOrigin !== approvedOrigin) {
+        invalidReason = `capability origin_id ${capOriginId} (${resolvedOrigin}) does not match approved origin ${approvedOrigin}`;
+      } else if (typeof capReq.origin === 'string' && capReq.origin.length > 0 && capReq.origin !== approvedOrigin) {
+        invalidReason = `capability origin ${capReq.origin} does not match approved origin ${approvedOrigin}`;
+      }
+    }
+
+    let relUrl = '/' + pathSegs.map((s) => encodeURIComponent(s)).join('/');
+    const qs = qsParams.toString();
+    if (qs) relUrl += `?${qs}`;
+
+    let parsed = null;
+    if (!invalidReason) {
+      try {
+        parsed = new URL(relUrl, approvedOrigin);
+        if (parsed.origin !== approvedOrigin || resolveOriginId(parsed.origin, route) !== capOriginId) {
+          invalidReason = 'constructed capability URL origin mismatch';
+        }
+      } catch {
+        invalidReason = 'malformed canonical capability URL';
+      }
+    }
+
     const wireReq = {
-      origin: Number(capReq.origin_id) || ORIGIN_SAME,
+      origin: invalidReason ? ORIGIN_NONE : capOriginId,
       method: methodCode,
       credentials: credentialsCode,
       fields,
       hasBody,
       body,
     };
-
-    let url = '/' + pathSegs.map((s) => encodeURIComponent(s)).join('/');
-    if (queryPairs.length) {
-      const qs = new URLSearchParams(queryPairs).toString();
-      if (qs) url += `?${qs}`;
-    }
     const init = {
       method,
       headers,
@@ -287,7 +333,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
       redirect: 'error',
       signal,
     };
-    return { wireReq, url, init };
+    return { wireReq, url: parsed ? parsed.href : '', init, invalidReason };
   }
 
   // Strictly enforces operator-approved manifest `source_digest` and `allowed_imports`
@@ -439,13 +485,32 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         return;
       }
 
-      if (!opened) {
+      if (!opened || (route && route.local_only)) {
+        if (opened) brokerCancel(opened);
         stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `no broker route for WASM capability ${bindingName || ef.op}`);
+        deliverError(
+          ef.id,
+          'denied',
+          route && route.local_only
+            ? `local-only capability ${bindingName || ef.op} has no transport authority`
+            : `no broker route for WASM capability ${bindingName || ef.op}`,
+        );
         return;
       }
       const capReq = JSON.parse(dec.decode(startRes.out));
-      const canonical = buildCanonicalCapRequest(capReq, ctrl.signal);
+      const canonical = buildCanonicalCapRequest(capReq, route, ctrl.signal);
+      if (canonical.invalidReason) {
+        brokerCancel(opened);
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', canonical.invalidReason);
+        return;
+      }
+      if (!checkRequestByteBudget(canonical.wireReq, route)) {
+        brokerCancel(opened);
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'budget', 'WASM capability request exceeds route request_bytes');
+        return;
+      }
       const issued = brokerIssue(opened, canonical.wireReq);
       if (!issued.ok) {
         brokerCancel(opened);
@@ -522,6 +587,8 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               return 'error';
             }
           };
+          const maxRespBytes = getRouteResponseLimit(route);
+          let streamBytes = 0;
           if (resp.body && typeof resp.body.getReader === 'function') {
             const reader = resp.body.getReader();
             try {
@@ -532,7 +599,15 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                   break;
                 }
                 if (value && value.length) {
-                  const st = drainChunk(value instanceof Uint8Array ? value : new Uint8Array(value), 0);
+                  const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
+                  streamBytes += u8.byteLength;
+                  if (maxRespBytes !== null && streamBytes > maxRespBytes) {
+                    try { await reader.cancel(); } catch {}
+                    brokerCancel(opened);
+                    deliverError(ef.id, 'budget', `RESPONSE_BUDGET_EXCEEDED: stream exceeded ${maxRespBytes} bytes`);
+                    break;
+                  }
+                  const st = drainChunk(u8, 0);
                   if (st !== 'more') break;
                 }
               }
@@ -540,13 +615,13 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               try { reader.releaseLock(); } catch {}
             }
           } else {
-            const rawBuf = new Uint8Array(await resp.arrayBuffer());
+            const rawBuf = await readBoundedResponseBytes(resp, maxRespBytes);
             const st = drainChunk(rawBuf, 1);
             if (st === 'more') drainChunk(empty, 1);
           }
           return;
         }
-        const rawBuf = new Uint8Array(await resp.arrayBuffer());
+        const rawBuf = await readBoundedResponseBytes(resp, getRouteResponseLimit(route));
         const onResp = callCapWasm2(capEx, 'cap_on_response', resp.status, rawBuf);
         if (onResp.rc === 2) {
           const outText = dec.decode(onResp.out);
@@ -578,7 +653,10 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
     } catch (err) {
       if (opened) { try { brokerCancel(opened); } catch {} }
       const msg = String(err && err.message || err);
-      const code = (isMutation && dispatched && !refused) ? 'unknown_completion' : 'unavailable';
+      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED') || msg.includes('REQUEST_BUDGET_EXCEEDED');
+      const code = (isMutation && dispatched && !refused)
+        ? 'unknown_completion'
+        : (isBudget ? 'budget' : 'unavailable');
       deliverError(ef.id, code, msg);
     } finally {
       if (capEx && typeof capEx.cap_dispose === 'function') {
@@ -621,9 +699,13 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     const frozenArg = deepFreeze(decodedArg);
 
     const mediatedFetch = async (reqOrUrl, maybeInit) => {
-      if (!opened) {
+      if (!opened || (route && route.local_only)) {
         stats.blockedAttacks += 1;
-        throw new Error('WASM_BROKER_DENIED: no declared route for JS capability');
+        throw new Error(
+          route && route.local_only
+            ? 'WASM_BROKER_DENIED: local-only capability has no transport authority'
+            : 'WASM_BROKER_DENIED: no declared route for JS capability',
+        );
       }
       const isObj = reqOrUrl && typeof reqOrUrl === 'object';
       const urlStr = isObj ? String(reqOrUrl.url || '') : String(reqOrUrl || '');
@@ -635,7 +717,16 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       const rawHeaders = initObj.headers
         ? initObj.headers
         : (hasBody ? { 'content-type': 'application/json' } : {});
-      const canonical = buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, rawHeaders, 0, ctrl.signal);
+      const credentialsCode = route && route.plan ? (Number(route.plan.credentials) & 0xff) : 0;
+      const canonical = buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, rawHeaders, credentialsCode, ctrl.signal, route);
+      if (canonical.invalidReason) {
+        stats.blockedAttacks += 1;
+        throw new Error(`WASM_BROKER_DENIED: ${canonical.invalidReason}`);
+      }
+      if (!checkRequestByteBudget(canonical.wireReq, route)) {
+        stats.blockedAttacks += 1;
+        throw new Error('REQUEST_BUDGET_EXCEEDED: JS capability request exceeds route request_bytes');
+      }
       const issued = brokerIssue(opened, canonical.wireReq);
       if (!issued.ok) {
         stats.blockedAttacks += 1;
@@ -657,15 +748,15 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       try {
         dispatched = true;
         const resp = await baseFetch(canonical.url, canonical.init);
-        const rawBuf = await resp.arrayBuffer();
-        const text = dec.decode(new Uint8Array(rawBuf));
+        const rawU8 = await readBoundedResponseBytes(resp, getRouteResponseLimit(route));
+        const text = dec.decode(rawU8);
         if (!resp.ok && httpRefusalCode(resp.status)) refused = true;
         return Object.freeze({
           ok: resp.ok,
           status: resp.status,
           text: async () => text,
           json: async () => JSON.parse(text),
-          arrayBuffer: async () => rawBuf.slice(0),
+          arrayBuffer: async () => rawU8.buffer.slice(rawU8.byteOffset, rawU8.byteOffset + rawU8.byteLength),
         });
       } finally {
         stats.inFlight -= 1;
@@ -714,9 +805,12 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     } catch (err) {
       if (opened) { try { brokerCancel(opened); } catch {} }
       const msg = String(err && err.message || err);
+      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED') || msg.includes('REQUEST_BUDGET_EXCEEDED');
       const code = msg.includes('WASM_BROKER_DENIED')
         ? 'denied'
-        : ((isMutation && dispatched && !refused) ? 'unknown_completion' : 'unavailable');
+        : ((isMutation && dispatched && !refused)
+          ? 'unknown_completion'
+          : (isBudget ? 'budget' : 'unavailable'));
       deliverError(ef.id, code, msg);
     } finally {
       if (inst && typeof inst.dispose === 'function') {
@@ -763,15 +857,78 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return true;
   }
 
-  // Lowers Wire plan (path `{param}` substitution, query mappings, body projection)
-  // and JSON/NDJSON routes into ONE canonical `{ wireReq, url, init }` request.
+  function getRouteResponseLimit(route) {
+    if (route && typeof route.response_bytes === 'number' && Number.isFinite(route.response_bytes) && route.response_bytes >= 0) {
+      return route.response_bytes;
+    }
+    if (route && route.wire_plan && typeof route.wire_plan.response_bytes === 'number' && Number.isFinite(route.wire_plan.response_bytes) && route.wire_plan.response_bytes >= 0) {
+      return route.wire_plan.response_bytes;
+    }
+    return null;
+  }
+
+  function checkRequestByteBudget(wireReq, route) {
+    if (!route || typeof route.request_bytes !== 'number' || !Number.isFinite(route.request_bytes) || route.request_bytes < 0) {
+      return true;
+    }
+    let total = wireReq.body ? wireReq.body.byteLength : 0;
+    for (const f of wireReq.fields || []) {
+      total += f.value ? f.value.byteLength : 0;
+    }
+    return total <= route.request_bytes;
+  }
+
+  async function readBoundedResponseBytes(resp, maxBytes) {
+    const hasLimit = typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes >= 0;
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || !value.length) continue;
+          const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
+          total += u8.byteLength;
+          if (hasLimit && total > maxBytes) {
+            try { await reader.cancel(); } catch {}
+            throw new Error(`RESPONSE_BUDGET_EXCEEDED: response exceeded ${maxBytes} bytes`);
+          }
+          chunks.push(u8);
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      const out = new Uint8Array(total);
+      let offset = 0;
+      for (const c of chunks) {
+        out.set(c, offset);
+        offset += c.byteLength;
+      }
+      return out;
+    }
+    const ab = await resp.arrayBuffer();
+    const out = new Uint8Array(ab);
+    if (hasLimit && out.byteLength > maxBytes) {
+      throw new Error(`RESPONSE_BUDGET_EXCEEDED: response exceeded ${maxBytes} bytes`);
+    }
+    return out;
+  }
+
+  // Lowers Wire plan (path `{param}` substitution, 2-field query mappings, body projection)
+  // and JSON/NDJSON routes into ONE canonical `{ wireReq, url, init }` absolute-URL request.
   function buildDirectCanonicalRequest(ef, route, signal) {
+    if (route.local_only) {
+      return { error: { code: 'denied', message: 'local-only capability has no transport authority' } };
+    }
     const rawMethod = Number(route.plan.method);
     const methodCode = (Number.isInteger(rawMethod) && rawMethod >= 0 && rawMethod < METHOD_NAMES.length)
       ? rawMethod
       : 99;
     const method = METHOD_NAMES[methodCode] || 'GET';
     const wirePlan = route.wire_plan || null;
+    const approvedOrigin = route.origin || location.origin;
 
     if (wirePlan) {
       let arg = {};
@@ -810,6 +967,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       for (const p of params) {
         if (p.location !== 'query') continue;
         const rawVal = arg && Object.prototype.hasOwnProperty.call(arg, p.field) ? arg[p.field] : null;
+        fields.push({ name: idx++, channel: 1, value: enc.encode(p.name) });
         if (rawVal === null || rawVal === undefined) {
           fields.push({ name: idx++, channel: 1, value: new Uint8Array(0) });
         } else if (typeof rawVal === 'object') {
@@ -817,7 +975,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         } else {
           const strVal = String(rawVal);
           qsParams.append(p.name, strVal);
-          fields.push({ name: idx++, channel: 1, value: enc.encode(`${p.name}=${strVal}`) });
+          fields.push({ name: idx++, channel: 1, value: enc.encode(strVal) });
         }
       }
 
@@ -849,12 +1007,19 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         headers[k] = v;
       }
 
-      let url = '/' + urlSegs.join('/');
+      let relUrl = '/' + urlSegs.join('/');
       const qs = qsParams.toString();
-      if (qs) url += `?${qs}`;
+      if (qs) relUrl += `?${qs}`;
+      let parsed;
+      try { parsed = new URL(relUrl, approvedOrigin); } catch {
+        return { error: { code: 'denied', message: 'invalid canonical wire URL' } };
+      }
+      if (parsed.origin !== approvedOrigin) {
+        return { error: { code: 'denied', message: 'wire URL origin mismatch' } };
+      }
 
       const wireReq = {
-        origin: route.plan.origin || ORIGIN_SAME,
+        origin: resolveOriginId(parsed.origin, route),
         method: methodCode,
         credentials: Number(route.plan.credentials) & 0xff,
         fields,
@@ -869,7 +1034,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         redirect: 'error',
         signal,
       };
-      return { canonical: { wireReq, url, init } };
+      return { canonical: { wireReq, url: parsed.href, init } };
     }
 
     const hasBody = methodCode !== 0;
@@ -883,7 +1048,11 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       headers,
       route.plan.credentials || 0,
       signal,
+      route,
     );
+    if (canonical.invalidReason) {
+      return { error: { code: 'denied', message: canonical.invalidReason } };
+    }
     return { canonical };
   }
 
@@ -893,6 +1062,12 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const isMutation = ef.opKind === 1 || route.kind === 'mutation';
     let dispatched = false;
     let refused = false;
+
+    if (route.local_only) {
+      stats.blockedAttacks += 1;
+      deliverError(ef.id, 'denied', 'local-only capability has no transport authority');
+      return;
+    }
 
     const grantEntry = findActorGrant(actorId, ef.op, route);
     const opened = grantEntry ? brokerOpenCall(actorId, grantEntry) : null;
@@ -910,6 +1085,13 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       return;
     }
     const canonical = built.canonical;
+
+    if (!checkRequestByteBudget(canonical.wireReq, route)) {
+      brokerCancel(opened);
+      stats.blockedAttacks += 1;
+      deliverError(ef.id, 'budget', 'request exceeds route request_bytes');
+      return;
+    }
 
     const issued = brokerIssue(opened, canonical.wireReq);
     if (!issued.ok) {
@@ -932,6 +1114,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     stats.dispatches += 1;
     stats.inFlight += 1;
     const isStream = ef.opKind === 2 || Boolean(route.ndjson);
+    const maxRespBytes = getRouteResponseLimit(route);
     try {
       dispatched = true;
       const resp = await baseFetch(canonical.url, canonical.init);
@@ -943,7 +1126,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           return;
         }
         refused = receipt.effect === 'not_applied';
-        const rawText = await resp.text();
+        const rawBytes = await readBoundedResponseBytes(resp, maxRespBytes);
+        const rawText = dec.decode(rawBytes);
         let payloadVal = null;
         if (receipt.body === 'empty') {
           if (rawText.trim()) {
@@ -997,6 +1181,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           const streamDec = new TextDecoder();
           let buf = '';
           let failed = false;
+          let streamBytes = 0;
           try {
             while (true) {
               const { done, value } = await reader.read();
@@ -1005,7 +1190,18 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
                 if (buf.trim() && !deliverLine(buf)) failed = true;
                 break;
               }
-              buf += streamDec.decode(value, { stream: true });
+              if (value && value.length) {
+                const u8 = value instanceof Uint8Array ? value : new Uint8Array(value);
+                streamBytes += u8.byteLength;
+                if (maxRespBytes !== null && streamBytes > maxRespBytes) {
+                  try { await reader.cancel(); } catch {}
+                  brokerCancel(opened);
+                  deliverError(ef.id, 'budget', `RESPONSE_BUDGET_EXCEEDED: stream exceeded ${maxRespBytes} bytes`);
+                  failed = true;
+                  break;
+                }
+                buf += streamDec.decode(u8, { stream: true });
+              }
               let nl;
               while ((nl = buf.indexOf('\n')) !== -1) {
                 const line = buf.slice(0, nl);
@@ -1019,7 +1215,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           }
           if (failed) return;
         } else {
-          const text = await resp.text();
+          const rawBytes = await readBoundedResponseBytes(resp, maxRespBytes);
+          const text = dec.decode(rawBytes);
           for (const line of text.split('\n')) {
             if (!deliverLine(line)) return;
           }
@@ -1034,7 +1231,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         completeStream(ef.id);
         return;
       }
-      const text = await resp.text();
+      const rawBytes = await readBoundedResponseBytes(resp, maxRespBytes);
+      const text = dec.decode(rawBytes);
       const retObs = brokerReturn(opened, [{ tag: 0 }]);
       if (retObs.obs.t !== 5) {
         stats.blockedAttacks += 1;
@@ -1046,7 +1244,10 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     } catch (err) {
       brokerCancel(opened);
       const msg = String(err && err.message || err);
-      const code = (isMutation && dispatched && !refused) ? 'unknown_completion' : 'unavailable';
+      const isBudget = msg.includes('RESPONSE_BUDGET_EXCEEDED');
+      const code = (isMutation && dispatched && !refused)
+        ? 'unknown_completion'
+        : (isBudget ? 'budget' : 'unavailable');
       deliverError(ef.id, code, msg);
     } finally {
       stats.inFlight -= 1;

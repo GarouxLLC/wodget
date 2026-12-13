@@ -32,6 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Schema version for `manifest.json` emitted by the first-class WASM backend.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
+pub const ORIGIN_NONE: usize = 0;
 pub const ORIGIN_SAME: usize = 1;
 pub const ACTOR_DEFAULT: usize = 1;
 
@@ -44,6 +45,11 @@ pub const METHOD_POST: u8 = 1;
 pub const METHOD_PUT: u8 = 2;
 pub const METHOD_PATCH: u8 = 3;
 pub const METHOD_DELETE: u8 = 4;
+pub const METHOD_NONE: u8 = 255;
+
+pub const CREDENTIALS_NONE: u8 = 255;
+
+const DEFAULT_JSON_RESPONSE_BYTES: usize = 1_048_576;
 
 pub const KIND_QUERY: u8 = 0;
 pub const KIND_MUTATION: u8 = 1;
@@ -205,6 +211,10 @@ pub struct RouteRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_digest: Option<String>,
     pub path: String,
     pub method: String,
@@ -214,6 +224,8 @@ pub struct RouteRule {
     pub ndjson: bool,
     pub operations: Vec<String>,
     pub request_bytes: usize,
+    #[serde(default)]
+    pub response_bytes: usize,
     pub grant: WireGrant,
     pub plan: WirePlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,6 +266,8 @@ pub struct WasmManifest {
     pub capabilities: CapabilityManifest,
     pub op_to_slot: BTreeMap<String, usize>,
     pub op_to_binding: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<String, usize>,
     pub routes: Vec<RouteRule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub broker_declared: Vec<WireGrant>,
@@ -272,6 +286,7 @@ pub struct DerivedBroker {
     pub plans: Vec<Plan>,
     pub op_to_slot: BTreeMap<String, usize>,
     pub op_to_binding: BTreeMap<String, String>,
+    pub origins: BTreeMap<String, usize>,
     pub routes: Vec<RouteRule>,
     pub actor_grants: Vec<ActorGrantEntry>,
     pub host_ops: BTreeMap<String, HostOpConfig>,
@@ -290,6 +305,8 @@ struct RouteSpec {
     export: Option<String>,
     transport: String,
     destination: Option<String>,
+    origin: Option<String>,
+    local_only: bool,
     plan_digest: Option<String>,
     path: String,
     method_code: u8,
@@ -297,8 +314,9 @@ struct RouteSpec {
     kind_code: u8,
     is_ndjson: bool,
     request_bytes: usize,
+    response_bytes: usize,
     path_segments: Vec<(bool, String)>, // (is_dynamic, literal_or_placeholder)
-    query_rules: Vec<(String, usize)>,  // (name, max_total_bytes)
+    query_rules: Vec<(String, usize)>,  // (name, max_value_bytes)
     header_rules: Vec<HeaderSpec>,
     wire_plan: Option<WireRequestPlan>,
     ops: BTreeSet<String>,
@@ -311,8 +329,59 @@ fn http_method_name(code: u8) -> &'static str {
         METHOD_PUT => "PUT",
         METHOD_PATCH => "PATCH",
         METHOD_DELETE => "DELETE",
+        METHOD_NONE => "NONE",
         _ => "POST",
     }
+}
+
+fn is_canonical_origin(s: &str) -> bool {
+    let (https, authority) = if let Some(a) = s.strip_prefix("https://") {
+        (true, a)
+    } else if let Some(a) = s.strip_prefix("http://") {
+        (false, a)
+    } else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || authority.bytes().any(|b| b <= 32 || b >= 127)
+    {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if !https && !matches!(host, "localhost" | "127.0.0.1") {
+        return false;
+    }
+    if host.is_empty()
+        || host.ends_with('.')
+        || host.split('.').any(|p| {
+            p.is_empty()
+                || p.len() > 63
+                || p.starts_with('-')
+                || p.ends_with('-')
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return false;
+    }
+    if let Some(p) = port {
+        let Ok(n) = p.parse::<u16>() else {
+            return false;
+        };
+        if n == 0 || n.to_string() != p || n == if https { 443 } else { 80 } {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_method_code(method: &str) -> u8 {
@@ -376,6 +445,46 @@ fn profile_str(checked: &Checked<'_>) -> &'static str {
         Profile::Legacy => "web-legacy",
         Profile::Uix1 => "web-uix-1",
     }
+}
+
+/// Appends the canonical two-field query rule pair (`name` then `value`) on
+/// `CHANNEL_QUERY` so `fetch-boundary-checked` binds BOTH query parameter names
+/// and query values mathematically.
+fn push_query_rules(
+    fields: &mut Vec<FieldRule>,
+    wire_fields: &mut Vec<WireFieldRule>,
+    field_id: &mut usize,
+    name: &str,
+    max_val_bytes: usize,
+) {
+    let name_len = name.len();
+    fields.push(FieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: name_len,
+        fixed: Some(name.as_bytes().to_vec()),
+    });
+    wire_fields.push(WireFieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: name_len,
+        fixed: Some(name.to_owned()),
+    });
+    *field_id += 1;
+
+    fields.push(FieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: max_val_bytes,
+        fixed: None,
+    });
+    wire_fields.push(WireFieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: max_val_bytes,
+        fixed: None,
+    });
+    *field_id += 1;
 }
 
 /// Appends the canonical two-field header rule pair (`name` then `value`) on
@@ -449,7 +558,7 @@ pub fn derive_broker_with_neutral(
     approval: Option<&boundary::Policy>,
     neutral_plans: &BTreeMap<String, CheckedPlan>,
 ) -> Result<DerivedBroker, Diagnostic> {
-    let mut grouped: BTreeMap<(String, String, String, String, String), RouteSpec> =
+    let mut grouped: BTreeMap<(String, String, String, String, String, String), RouteSpec> =
         BTreeMap::new();
     let mut host_ops: BTreeMap<String, HostOpConfig> = BTreeMap::new();
     let mut op_to_binding: BTreeMap<String, String> = BTreeMap::new();
@@ -552,141 +661,155 @@ pub fn derive_broker_with_neutral(
                 method_code,
                 credentials,
                 request_bytes,
+                response_bytes,
                 path_segments,
                 query_rules,
                 header_rules,
                 is_ndjson,
                 destination,
+                origin,
+                local_only,
                 plan_digest,
             ) = if let Some(port) = transport_port {
-                if let Some(checked_plan) = neutral_plans.get(&port.plan_digest)
-                    && let Some(t) = &checked_plan.plan().transport
-                {
-                    let method_code = neutral_method_code(t.method);
-                    let credentials = match t.credentials {
-                        NeutralCredentials::Omit => 0,
-                        NeutralCredentials::SameOrigin => 1,
-                    };
-                    let mut segs = Vec::with_capacity(t.path.len());
-                    let mut path_str = String::new();
-                    for seg in &t.path {
-                        match seg {
-                            NeutralSegment::Literal { value } => {
-                                path_str.push('/');
-                                path_str.push_str(value);
-                                segs.push((false, value.clone()));
-                            }
-                            NeutralSegment::Parameter { name } => {
-                                path_str.push_str("/{");
-                                path_str.push_str(name);
-                                path_str.push('}');
-                                segs.push((true, format!("{{{name}}}")));
-                            }
-                        }
-                    }
-                    let query_rules: Vec<(String, usize)> = t
-                        .query
-                        .iter()
-                        .map(|(k, &max_val)| (k.clone(), k.len().saturating_add(1 + max_val)))
-                        .collect();
-                    let header_rules: Vec<HeaderSpec> = t
-                        .headers
-                        .iter()
-                        .map(|(k, h)| match h {
-                            NeutralHeader::Fixed { value } => HeaderSpec {
-                                name: k.to_ascii_lowercase(),
-                                max_bytes: value.len().max(64),
-                                fixed: Some(value.clone()),
-                            },
-                            NeutralHeader::Text { max_bytes } => HeaderSpec {
-                                name: k.to_ascii_lowercase(),
-                                max_bytes: *max_bytes,
-                                fixed: None,
-                            },
-                        })
-                        .collect();
-                    let header_name_bytes: usize = header_rules.iter().map(|h| h.name.len()).sum();
-                    let base_bytes = if t.request_bytes == 0 {
-                        1_048_576
-                    } else {
-                        t.request_bytes
-                    };
-                    let req_bytes = base_bytes.saturating_add(header_name_bytes).max(1024);
-                    let is_ndjson = op_kind == OperationKind::Stream || t.stream.is_some();
-                    (
-                        path_str,
-                        method_code,
-                        credentials,
-                        req_bytes,
-                        segs,
-                        query_rules,
-                        header_rules,
-                        is_ndjson,
-                        Some(port.destination.clone()),
-                        Some(port.plan_digest.clone()),
-                    )
-                } else {
-                    // Admitted neutral transport port without an inline CheckedPlan:
-                    // derive a real broker route pinned to the binding/export & plan_digest.
-                    let method_code = match op_kind {
-                        OperationKind::Mutation => METHOD_POST,
-                        OperationKind::Query | OperationKind::Stream | OperationKind::View => {
-                            METHOD_GET
-                        }
-                    };
-                    let path = format!("/{}", resolution.export);
-                    let path_segments = parse_path_segments(&path);
-                    let mut header_rules = Vec::new();
-                    if method_code != METHOD_GET {
-                        header_rules.push(HeaderSpec {
-                            name: "content-type".to_owned(),
-                            max_bytes: 64,
-                            fixed: Some("application/json".to_owned()),
-                        });
-                    }
-                    let req_bytes = contract_limits
-                        .map(|l| l.bytes)
-                        .filter(|&b| b > 0)
-                        .unwrap_or(65_536)
-                        .max(65_536);
-                    (
-                        path,
-                        method_code,
+                let checked_plan = neutral_plans.get(&port.plan_digest).ok_or_else(|| {
+                    Diagnostic::new(
+                        "WASM_NEUTRAL_PLAN_REQUIRED",
+                        format!(
+                            "operation `{op_name}` (export `{}` on binding `{}`) requires an explicit approved neutral transport plan with digest `{}`",
+                            resolution.export, resolution.binding, port.plan_digest
+                        ),
                         0,
-                        req_bytes,
-                        path_segments,
-                        Vec::new(),
-                        header_rules,
-                        op_kind == OperationKind::Stream,
-                        Some(port.destination.clone()),
-                        Some(port.plan_digest.clone()),
+                        0,
                     )
+                })?;
+                if checked_plan.digest() != port.plan_digest {
+                    return Err(Diagnostic::new(
+                        "WASM_NEUTRAL_PLAN_DIGEST_MISMATCH",
+                        format!(
+                            "neutral transport plan digest mismatch for operation `{op_name}`: expected `{}`, got `{}`",
+                            port.plan_digest,
+                            checked_plan.digest()
+                        ),
+                        0,
+                        0,
+                    ));
                 }
-            } else {
-                // Local-only neutral capability (no transport port): still assign a broker
-                // call grant so brokerOpenCall / brokerReturn work cleanly, with a closed
-                // zero-body GET route that admits no arbitrary external traffic.
-                let path = format!("/local/{}", resolution.export);
-                let path_segments = parse_path_segments(&path);
+                let t = checked_plan.plan().transport.as_ref().ok_or_else(|| {
+                    Diagnostic::new(
+                        "WASM_NEUTRAL_PLAN_REQUIRED",
+                        format!(
+                            "neutral plan `{}` for operation `{op_name}` does not declare a transport section",
+                            port.plan_digest
+                        ),
+                        0,
+                        0,
+                    )
+                })?;
+                if !is_canonical_origin(&t.origin) || t.origin != port.destination {
+                    return Err(Diagnostic::new(
+                        "WASM_NEUTRAL_ORIGIN_INVALID",
+                        format!(
+                            "neutral transport plan origin `{}` for operation `{op_name}` is invalid or does not match approved destination `{}`",
+                            t.origin, port.destination
+                        ),
+                        0,
+                        0,
+                    ));
+                }
+                let method_code = neutral_method_code(t.method);
+                let credentials = match t.credentials {
+                    NeutralCredentials::Omit => 0,
+                    NeutralCredentials::SameOrigin => 1,
+                };
+                let mut segs = Vec::with_capacity(t.path.len());
+                let mut path_str = String::new();
+                for seg in &t.path {
+                    match seg {
+                        NeutralSegment::Literal { value } => {
+                            path_str.push('/');
+                            path_str.push_str(value);
+                            segs.push((false, value.clone()));
+                        }
+                        NeutralSegment::Parameter { name } => {
+                            path_str.push_str("/{");
+                            path_str.push_str(name);
+                            path_str.push('}');
+                            segs.push((true, format!("{{{name}}}")));
+                        }
+                    }
+                }
+                let query_rules: Vec<(String, usize)> = t
+                    .query
+                    .iter()
+                    .map(|(k, &max_val)| (k.clone(), max_val))
+                    .collect();
+                let header_rules: Vec<HeaderSpec> = t
+                    .headers
+                    .iter()
+                    .map(|(k, h)| match h {
+                        NeutralHeader::Fixed { value } => HeaderSpec {
+                            name: k.to_ascii_lowercase(),
+                            max_bytes: value.len(),
+                            fixed: Some(value.clone()),
+                        },
+                        NeutralHeader::Text { max_bytes } => HeaderSpec {
+                            name: k.to_ascii_lowercase(),
+                            max_bytes: *max_bytes,
+                            fixed: None,
+                        },
+                    })
+                    .collect();
+                let req_bytes = t.request_bytes;
+                let resp_bytes = if t.response_bytes > 0 {
+                    t.response_bytes
+                } else {
+                    contract_limits.map(|l| l.bytes).unwrap_or(0)
+                };
+                let is_ndjson = op_kind == OperationKind::Stream || t.stream.is_some();
                 (
-                    path,
-                    METHOD_GET,
+                    path_str,
+                    method_code,
+                    credentials,
+                    req_bytes,
+                    resp_bytes,
+                    segs,
+                    query_rules,
+                    header_rules,
+                    is_ndjson,
+                    Some(port.destination.clone()),
+                    Some(t.origin.clone()),
+                    false,
+                    Some(port.plan_digest.clone()),
+                )
+            } else {
+                // Local-only neutral capability (no transport port): confer ZERO transport
+                // authority using the uninhabited broker plan sentinel (`method=255`,
+                // `credentials=255`, `origin=0`, `request_bytes=0`) so Call/Return work
+                // while `Issue` is mathematically impossible.
+                (
+                    String::new(),
+                    METHOD_NONE,
+                    CREDENTIALS_NONE,
                     0,
-                    1024,
-                    path_segments,
+                    contract_limits.map(|l| l.bytes).unwrap_or(0),
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     op_kind == OperationKind::Stream,
                     None,
                     None,
+                    true,
+                    None,
                 )
             };
 
             let method_str = http_method_name(method_code).to_owned();
+            let origin_key = origin.clone().unwrap_or_default();
             let key = (
                 "neutral".to_owned(),
                 resolution.binding.clone(),
                 resolution.export.clone(),
+                origin_key,
                 method_str,
                 path.clone(),
             );
@@ -695,6 +818,8 @@ pub fn derive_broker_with_neutral(
                 export: Some(resolution.export.clone()),
                 transport: "neutral".to_owned(),
                 destination,
+                origin,
+                local_only,
                 plan_digest,
                 path,
                 method_code,
@@ -702,6 +827,7 @@ pub fn derive_broker_with_neutral(
                 kind_code,
                 is_ndjson,
                 request_bytes,
+                response_bytes,
                 path_segments,
                 query_rules,
                 header_rules,
@@ -745,22 +871,19 @@ pub fn derive_broker_with_neutral(
                 .parameters
                 .iter()
                 .filter(|p| p.location == wire::Location::Query)
-                .map(|p| (p.name.clone(), p.name.len().saturating_add(1 + 256)))
+                .map(|p| (p.name.clone(), wire_cfg.request_bytes.min(256)))
                 .collect();
             let has_body = method_code != METHOD_GET && wire_cfg.body.is_some();
             let mut header_rules = Vec::new();
             if has_body {
                 header_rules.push(HeaderSpec {
                     name: "content-type".to_owned(),
-                    max_bytes: 64,
+                    max_bytes: "application/json".len(),
                     fixed: Some("application/json".to_owned()),
                 });
             }
-            let header_name_bytes: usize = header_rules.iter().map(|h| h.name.len()).sum();
-            let request_bytes = wire_cfg
-                .request_bytes
-                .saturating_add(header_name_bytes)
-                .max(1024);
+            let request_bytes = wire_cfg.request_bytes;
+            let response_bytes = wire_cfg.response_bytes;
             let lowered_wire = WireRequestPlan {
                 schema_version: wire_cfg.schema_version,
                 path_template: binding.path.clone(),
@@ -807,6 +930,7 @@ pub fn derive_broker_with_neutral(
                 "wire".to_owned(),
                 binding_name.clone(),
                 op_name.clone(),
+                String::new(),
                 method_str,
                 binding.path.clone(),
             );
@@ -815,6 +939,8 @@ pub fn derive_broker_with_neutral(
                 export: Some(op_name.clone()),
                 transport: "wire".to_owned(),
                 destination: None,
+                origin: None,
+                local_only: false,
                 plan_digest: None,
                 path: binding.path.clone(),
                 method_code,
@@ -822,6 +948,7 @@ pub fn derive_broker_with_neutral(
                 kind_code,
                 is_ndjson: false,
                 request_bytes,
+                response_bytes,
                 path_segments,
                 query_rules,
                 header_rules,
@@ -843,13 +970,14 @@ pub fn derive_broker_with_neutral(
         let path_segments = parse_path_segments(&binding.path);
         let header_rules = vec![HeaderSpec {
             name: "content-type".to_owned(),
-            max_bytes: 64,
+            max_bytes: "application/json".len(),
             fixed: Some("application/json".to_owned()),
         }];
         let method_str = http_method_name(method_code).to_owned();
         let key = (
             transport_name.clone(),
             binding_name.clone(),
+            String::new(),
             String::new(),
             method_str,
             binding.path.clone(),
@@ -859,6 +987,8 @@ pub fn derive_broker_with_neutral(
             export: None,
             transport: transport_name,
             destination: None,
+            origin: None,
+            local_only: false,
             plan_digest: None,
             path: binding.path.clone(),
             method_code,
@@ -866,6 +996,7 @@ pub fn derive_broker_with_neutral(
             kind_code,
             is_ndjson,
             request_bytes,
+            response_bytes: DEFAULT_JSON_RESPONSE_BYTES,
             path_segments,
             query_rules: Vec::new(),
             header_rules,
@@ -931,72 +1062,97 @@ pub fn derive_broker_with_neutral(
         .map(|(i, pair)| (pair, 2000 + i))
         .collect();
 
+    // Assign deterministic injective numeric origin IDs (`2, 3, ...`) for every
+    // distinct approved third-party origin. `ORIGIN_SAME = 1` is reserved strictly
+    // for same-origin routes, and `ORIGIN_NONE = 0` for unapproved / local-only.
+    let distinct_origins: BTreeSet<String> =
+        grouped.values().filter_map(|g| g.origin.clone()).collect();
+    let origins: BTreeMap<String, usize> = distinct_origins
+        .into_iter()
+        .enumerate()
+        .map(|(i, orig)| (orig, ORIGIN_SAME + 1 + i))
+        .collect();
+
     // Build concrete dispatch Plans and RouteRules.
     let mut plans = Vec::new();
     let mut routes = Vec::new();
     let mut op_to_slot = BTreeMap::new();
 
     for (slot, (_, group)) in grouped.into_iter().enumerate() {
-        let mut fields = Vec::new();
-        let mut wire_fields = Vec::new();
-        let mut field_id = 0usize;
+        let (origin_id, plan_method, plan_credentials, plan_request_bytes, fields, wire_fields) =
+            if group.local_only {
+                (
+                    ORIGIN_NONE,
+                    METHOD_NONE,
+                    CREDENTIALS_NONE,
+                    0usize,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                let mut fields = Vec::new();
+                let mut wire_fields = Vec::new();
+                let mut field_id = 0usize;
 
-        for (dynamic_seg, seg) in &group.path_segments {
-            let max_bytes = if *dynamic_seg { 256 } else { seg.len().max(64) };
-            let fixed = (!dynamic_seg).then(|| seg.clone());
-            fields.push(FieldRule {
-                name: field_id,
-                channel: CHANNEL_PATH,
-                max_bytes,
-                fixed: fixed.as_ref().map(|s| s.as_bytes().to_vec()),
-            });
-            wire_fields.push(WireFieldRule {
-                name: field_id,
-                channel: CHANNEL_PATH,
-                max_bytes,
-                fixed,
-            });
-            field_id += 1;
-        }
+                for (dynamic_seg, seg) in &group.path_segments {
+                    let max_bytes = if *dynamic_seg { 256 } else { seg.len() };
+                    let fixed = (!dynamic_seg).then(|| seg.clone());
+                    fields.push(FieldRule {
+                        name: field_id,
+                        channel: CHANNEL_PATH,
+                        max_bytes,
+                        fixed: fixed.as_ref().map(|s| s.as_bytes().to_vec()),
+                    });
+                    wire_fields.push(WireFieldRule {
+                        name: field_id,
+                        channel: CHANNEL_PATH,
+                        max_bytes,
+                        fixed,
+                    });
+                    field_id += 1;
+                }
 
-        for (_, max_bytes) in &group.query_rules {
-            fields.push(FieldRule {
-                name: field_id,
-                channel: CHANNEL_QUERY,
-                max_bytes: *max_bytes,
-                fixed: None,
-            });
-            wire_fields.push(WireFieldRule {
-                name: field_id,
-                channel: CHANNEL_QUERY,
-                max_bytes: *max_bytes,
-                fixed: None,
-            });
-            field_id += 1;
-        }
+                for (q_name, max_val_bytes) in &group.query_rules {
+                    push_query_rules(
+                        &mut fields,
+                        &mut wire_fields,
+                        &mut field_id,
+                        q_name,
+                        *max_val_bytes,
+                    );
+                }
 
-        for hdr in &group.header_rules {
-            push_header_rules(
-                &mut fields,
-                &mut wire_fields,
-                &mut field_id,
-                &hdr.name,
-                hdr.max_bytes,
-                hdr.fixed.as_deref(),
-            );
-        }
+                for hdr in &group.header_rules {
+                    push_header_rules(
+                        &mut fields,
+                        &mut wire_fields,
+                        &mut field_id,
+                        &hdr.name,
+                        hdr.max_bytes,
+                        hdr.fixed.as_deref(),
+                    );
+                }
 
-        // Ensure plan.request_bytes covers at least all fixed field bytes + header name bytes.
-        let fixed_bytes: usize = fields
-            .iter()
-            .map(|r| r.fixed.as_ref().map_or(0, Vec::len))
-            .sum();
-        let plan_request_bytes = group.request_bytes.max(fixed_bytes.saturating_add(256));
+                let origin_id = group
+                    .origin
+                    .as_ref()
+                    .and_then(|o| origins.get(o).copied())
+                    .unwrap_or(ORIGIN_SAME);
+
+                (
+                    origin_id,
+                    group.method_code,
+                    group.credentials,
+                    group.request_bytes,
+                    fields,
+                    wire_fields,
+                )
+            };
 
         plans.push(Plan {
-            origin: ORIGIN_SAME,
-            method: group.method_code,
-            credentials: group.credentials,
+            origin: origin_id,
+            method: plan_method,
+            credentials: plan_credentials,
             request_bytes: plan_request_bytes,
             fields,
         });
@@ -1027,10 +1183,12 @@ pub fn derive_broker_with_neutral(
             export: group.export,
             transport: Some(group.transport),
             destination: group.destination,
+            origin: group.origin,
+            local_only: group.local_only,
             plan_digest: group.plan_digest,
             path: group.path,
-            method: http_method_name(group.method_code).to_owned(),
-            method_code: group.method_code,
+            method: http_method_name(plan_method).to_owned(),
+            method_code: plan_method,
             kind: if group.is_ndjson {
                 "stream".to_owned()
             } else if group.kind_code == KIND_MUTATION {
@@ -1041,6 +1199,7 @@ pub fn derive_broker_with_neutral(
             ndjson: group.is_ndjson,
             operations: group.ops.into_iter().collect(),
             request_bytes: plan_request_bytes,
+            response_bytes: group.response_bytes,
             // Representative grant updated below once per-actor grants are derived.
             grant: WireGrant {
                 actor: ACTOR_DEFAULT,
@@ -1051,9 +1210,9 @@ pub fn derive_broker_with_neutral(
                 kind: group.kind_code,
             },
             plan: WirePlan {
-                origin: ORIGIN_SAME,
-                method: group.method_code,
-                credentials: group.credentials,
+                origin: origin_id,
+                method: plan_method,
+                credentials: plan_credentials,
                 request_bytes: plan_request_bytes,
                 fields: wire_fields,
             },
@@ -1355,6 +1514,7 @@ pub fn derive_broker_with_neutral(
         plans,
         op_to_slot,
         op_to_binding,
+        origins,
         routes,
         actor_grants,
         host_ops,
@@ -1462,6 +1622,7 @@ pub fn build_manifest(
         capabilities: derived.capabilities.clone(),
         op_to_slot: derived.op_to_slot.clone(),
         op_to_binding: derived.op_to_binding.clone(),
+        origins: derived.origins.clone(),
         routes: derived.routes.clone(),
         broker_declared,
         broker_approved,

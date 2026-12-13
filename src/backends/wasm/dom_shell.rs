@@ -106,7 +106,12 @@ impl DomShellFeatures {
             scan_nodes(&actor.view, &mut features);
         }
 
-        for cap in &derived.capabilities.declared {
+        for cap in derived
+            .capabilities
+            .declared
+            .iter()
+            .chain(&derived.capabilities.approved)
+        {
             match cap.trust.as_str() {
                 "confined_wasm" => features.has_wasm_caps = true,
                 "confined_adapter" | "trusted_host" => features.has_js_caps = true,
@@ -222,6 +227,12 @@ pub fn emit_for(features: DomShellFeatures) -> String {
 
     // 5. Event encoder & frame patcher
     out.push_str(core::MOUNT_EVENT_AND_APPLY_PREFIX);
+    if features.has_clipboard_print {
+        out.push_str(
+            "          } else if (k === 'href' && el.hasAttribute('data-external-op')) {\n            el._rawExternalHref = v;\n            syncExternalLink(el);\n",
+        );
+    }
+    out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
     if features.has_drag {
         out.push_str(
             "            if (k === 'data-drag-source' || k === 'data-drag-target') bindDrag(el, id);\n",
@@ -234,6 +245,12 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     }
     if features.has_clipboard_print {
         out.push_str("            if (k === 'data-external-op') syncExternalLink(el);\n");
+    }
+    out.push_str(core::MOUNT_APPLY_REMOVE_ATTR_PREFIX);
+    if features.has_clipboard_print {
+        out.push_str(
+            "          else if (k === 'href') { el._rawExternalHref = null; el.removeAttribute('href'); if (el.hasAttribute('data-external-op')) syncExternalLink(el); }\n          else if (k === 'data-external-op') { el.removeAttribute(k); syncExternalLink(el); }\n",
+        );
     }
     out.push_str(core::MOUNT_APPLY_SUFFIX_AND_WIRE);
 
@@ -279,35 +296,91 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     const slot = config.op_to_slot ? config.op_to_slot[ef.op] : undefined;
     const route = slot !== undefined ? routes[slot] : null;
     const capSpec = capabilities[ef.op] || (bindingName ? capabilities[bindingName] : null);
+    const approvedCaps = Array.isArray(config.capabilities && config.capabilities.approved)
+      ? config.capabilities.approved
+      : [];
+    const approvedCap = approvedCaps.find((c) =>
+      (bindingName && c.binding === bindingName)
+      || (Array.isArray(c.operations) && c.operations.includes(ef.op))
+    ) || null;
+    const approvedTrust = approvedCap ? approvedCap.trust : null;
 
     const ctrl = new AbortController();
     inFlightCtrl.set(ef.id, ctrl);
     try {
+      if (approvedTrust === 'confined_wasm') {
 "#,
+        );
+        if features.has_wasm_caps {
+            out.push_str(
+                r#"        if (capSpec && capSpec.kind === 'wasm') {
+          await runWasmCapability(ef, bindingName, capSpec, route, ctrl);
+        } else {
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'denied', `approved trust confined_wasm requires wasm capability for ${bindingName || ef.op}`);
+        }
+"#,
+            );
+        } else {
+            out.push_str(
+                r#"        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', `approved trust confined_wasm requires wasm capability for ${bindingName || ef.op}`);
+"#,
+            );
+        }
+        out.push_str(
+            "      } else if (approvedTrust === 'confined_adapter' || approvedTrust === 'trusted_host') {\n",
+        );
+        if features.has_js_caps {
+            out.push_str(
+                r#"        if (capSpec && capSpec.kind === 'js') {
+          await runJsCapability(ef, bindingName, capSpec, route, ctrl);
+        } else {
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'denied', `approved trust ${approvedTrust} requires js capability for ${bindingName || ef.op}`);
+        }
+"#,
+            );
+        } else {
+            out.push_str(
+                r#"        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', `approved trust ${approvedTrust} requires js capability for ${bindingName || ef.op}`);
+"#,
+            );
+        }
+        out.push_str(
+            "      } else if (approvedTrust === 'direct_broker' || (approvedTrust === null && route)) {\n",
         );
         let mut first_branch = true;
         if features.has_wasm_caps {
             out.push_str(
-                "      if (capSpec && capSpec.kind === 'wasm') {\n        await runWasmCapability(ef, bindingName, capSpec, route, ctrl);\n      }",
+                "        if (capSpec && capSpec.kind === 'wasm') {\n          await runWasmCapability(ef, bindingName, capSpec, route, ctrl);\n        }",
             );
             first_branch = false;
         }
         if features.has_js_caps {
             if first_branch {
-                out.push_str("      if");
+                out.push_str("        if");
             } else {
                 out.push_str(" else if");
             }
             out.push_str(
-                " (capSpec && capSpec.kind === 'js') {\n        await runJsCapability(ef, bindingName, capSpec, route, ctrl);\n      }",
+                " (capSpec && capSpec.kind === 'js') {\n          await runJsCapability(ef, bindingName, capSpec, route, ctrl);\n        }",
             );
         }
         out.push_str(
-            r#" else if (route) {
-        await runDirectBrokerFetch(ef, route, ctrl);
+            r#" else if (capSpec) {
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'denied', `unsupported capability kind for ${bindingName || ef.op}`);
+        } else if (route) {
+          await runDirectBrokerFetch(ef, route, ctrl);
+        } else {
+          stats.blockedAttacks += 1;
+          deliverError(ef.id, 'denied', `undeclared operation ${ef.op}`);
+        }
       } else {
         stats.blockedAttacks += 1;
-        deliverError(ef.id, 'denied', `undeclared operation ${ef.op}`);
+        deliverError(ef.id, 'denied', `undeclared or unapproved operation ${ef.op}`);
       }
     } finally {
       inFlightCtrl.delete(ef.id);
@@ -350,4 +423,46 @@ pub fn emit_all() -> String {
 /// Backwards-compatible alias for [`emit_all`].
 pub fn emit() -> String {
     emit_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emitted_dom_shell_parses_cleanly_as_es_module_across_feature_combinations() {
+        let cases = [
+            DomShellFeatures::default(),
+            DomShellFeatures::all(),
+            DomShellFeatures {
+                has_wasm_caps: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_js_caps: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_clipboard_print: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_clipboard_print: true,
+                has_history: true,
+                has_drag: true,
+                ..DomShellFeatures::default()
+            },
+        ];
+        for features in cases {
+            let src = emit_for(features);
+            let allocator = oxc_allocator::Allocator::default();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, &src, oxc_span::SourceType::mjs()).parse();
+            assert!(
+                parsed.errors.is_empty(),
+                "dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                parsed.errors
+            );
+        }
+    }
 }

@@ -63,24 +63,60 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
   }
 
   function syncExternalLink(el) {
-    if (el._externalClickBound) return;
-    el._externalClickBound = true;
-    el.addEventListener('click', (e) => {
-      if (listeners.has(`${el._wid}:click`)) return;
-      e.preventDefault();
-      stats.syncPreventCount += 1;
-      const op = el.dataset.externalOp;
-      const hOp = op && config.host_ops && config.host_ops[op];
-      if (!hOp || hOp.adapter !== 'external_open') return;
-      const href = el.getAttribute('href') || '';
-      const validHref = validateExternalUrl(hOp.configuration, href);
-      if (!validHref) { stats.blockedAttacks += 1; recordError('denied', 'EXTERNAL_URL'); return; }
-      void (async () => {
-        if (!(await allowNavigation())) return;
-        if (typeof hostEnv.externalOpen === 'function') hostEnv.externalOpen(validHref);
-        else window.open(validHref, '_blank', 'noopener,noreferrer');
-      })();
-    });
+    if (!el._externalClickBound) {
+      el._externalClickBound = true;
+      el.addEventListener('click', (e) => {
+        if (listeners.has(`${el._wid}:click`)) return;
+        const op = el.dataset.externalOp;
+        if (!op) return;
+        e.preventDefault();
+        stats.syncPreventCount += 1;
+        const hOp = config.host_ops && config.host_ops[op];
+        if (!hOp || hOp.adapter !== 'external_open') {
+          el.removeAttribute('href');
+          stats.blockedAttacks += 1;
+          recordError('denied', 'EXTERNAL_URL');
+          return;
+        }
+        const rawHref = el._rawExternalHref !== undefined ? el._rawExternalHref : (el.getAttribute('href') || '');
+        const validHref = validateExternalUrl(hOp.configuration, rawHref);
+        if (!validHref) {
+          el.removeAttribute('href');
+          stats.blockedAttacks += 1;
+          recordError('denied', 'EXTERNAL_URL');
+          return;
+        }
+        void (async () => {
+          if (!(await allowNavigation())) return;
+          if (typeof hostEnv.externalOpen === 'function') hostEnv.externalOpen(validHref);
+          else window.open(validHref, '_blank', 'noopener,noreferrer');
+        })();
+      });
+    }
+    const op = el.dataset.externalOp;
+    if (!op) {
+      if (el._rawExternalHref !== undefined) {
+        el.removeAttribute('href');
+      }
+      return;
+    }
+    const hOp = config.host_ops && config.host_ops[op];
+    const rawHref = el._rawExternalHref !== undefined ? el._rawExternalHref : el.getAttribute('href');
+    if (el._rawExternalHref === undefined && rawHref !== null) {
+      el._rawExternalHref = rawHref;
+    }
+    const validHref = (hOp && hOp.adapter === 'external_open' && typeof rawHref === 'string')
+      ? validateExternalUrl(hOp.configuration, rawHref)
+      : null;
+    if (validHref) {
+      el.setAttribute('href', validHref);
+    } else {
+      el.removeAttribute('href');
+      if (typeof rawHref === 'string' && rawHref.length > 0) {
+        stats.blockedAttacks += 1;
+        recordError('denied', 'EXTERNAL_URL');
+      }
+    }
   }
 "#;
 

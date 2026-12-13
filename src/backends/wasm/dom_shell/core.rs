@@ -10,8 +10,8 @@ const dec = new TextDecoder();
 
 const WFRM = 0x5746524d;
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const ORIGIN_NONE = 0;
 const ORIGIN_SAME = 1;
-const ORIGIN_OTHER = 2;
 const ACTOR_ID = 1;
 const WORK_LIMIT = 500_000;
 const METHOD_NAMES = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
@@ -407,6 +407,31 @@ export async function mount(rootEl, hostEnv = {}) {
   // Initialize Verus-verified O(1) fetch_broker_wasm.wasm with independent
   // declared & approved grant tables keyed by actual actor_id = actor_idx + 1.
   const routes = Array.isArray(config.routes) ? config.routes : [];
+  const originToId = new Map();
+  const idToOrigin = new Map();
+  if (config.origins && typeof config.origins === 'object') {
+    for (const [origUrl, origId] of Object.entries(config.origins)) {
+      const idNum = Number(origId);
+      if (typeof origUrl === 'string' && Number.isInteger(idNum) && idNum >= 2) {
+        originToId.set(origUrl, idNum);
+        idToOrigin.set(idNum, origUrl);
+      }
+    }
+  }
+  function resolveOriginId(originStr, route = null) {
+    if (route && route.origin) {
+      if (originStr === route.origin) {
+        const expected = Number(route.plan && route.plan.origin);
+        return Number.isInteger(expected) && expected >= 1 ? expected : ORIGIN_NONE;
+      }
+      if (originToId.has(originStr)) return originToId.get(originStr);
+      if (originStr === location.origin) return ORIGIN_SAME;
+      return ORIGIN_NONE;
+    }
+    if (originStr === location.origin) return ORIGIN_SAME;
+    if (originToId.has(originStr)) return originToId.get(originStr);
+    return ORIGIN_NONE;
+  }
   const actorGrantsList = Array.isArray(config.actor_grants) ? config.actor_grants : [];
   const actorGrantMap = new Map();
   for (const ag of actorGrantsList) {
@@ -818,12 +843,14 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
             el.multiple = (v === '' || v === 'true' || v === 'multiple');
             if (el.multiple) el.setAttribute('multiple', '');
             else el.removeAttribute('multiple');
-          } else {
+"#;
+
+pub(super) const MOUNT_APPLY_SET_ATTR_ELSE: &str = r#"          } else {
             if (el.tagName === 'OPTION' && k === 'value') el._optKey = v;
             el.setAttribute(k, v);
 "#;
 
-pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          }
+pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }
         }
       } else if (op === 5) {
         const el = nodes.get(r.u32()), k = r.str();
@@ -832,7 +859,9 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          }
           else if (k === 'native:range') el._rangePlan = null;
           else if (k === 'multiple') { el.multiple = false; el.removeAttribute('multiple'); }
           else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
-          else el.removeAttribute(k);
+"#;
+
+pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.removeAttribute(k);
         }
       } else if (op === 6) {
         const el = nodes.get(r.u32()), pk = r.u8v();
@@ -991,15 +1020,74 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          }
     }
   }
 
-  function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined) {
-    const parsed = new URL(urlStr, location.href);
-    const rawP = String(urlStr).split('?')[0].split('#')[0];
-    const segs = (rawP.includes('..') || rawP.includes('\\') ? rawP : parsed.pathname).split('/').filter(Boolean);
+  function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined, route = null) {
+    const rawInput = String(urlStr ?? '');
+    const baseHref = (route && route.origin) ? route.origin : location.href;
+    const methodCode = typeof methodInput === 'number'
+      ? (Number.isInteger(methodInput) && methodInput >= 0 && methodInput <= 4 ? methodInput : 99)
+      : (METHODS[String(methodInput || 'GET').toUpperCase()] ?? 99);
+    const method = METHOD_NAMES[methodCode] || 'GET';
+    const body = hasBody ? (bodyBytes || new Uint8Array(0)) : new Uint8Array(0);
+
+    let invalidReason = null;
+    const noFragQuery = rawInput.split('#')[0].split('?')[0];
+    if (!rawInput || /[\u0000-\u001f\u007f\\]/.test(rawInput)) {
+      invalidReason = 'invalid control character or backslash in URL';
+    } else if (noFragQuery.startsWith('//')) {
+      invalidReason = 'scheme-relative URL rejected';
+    }
+
+    let rawPath = noFragQuery;
+    if (!invalidReason) {
+      const schemeMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(noFragQuery);
+      if (schemeMatch) {
+        const pathStart = noFragQuery.indexOf('/', schemeMatch[0].length);
+        rawPath = pathStart === -1 ? '/' : noFragQuery.slice(pathStart);
+      }
+    }
+
+    let parsed = null;
+    if (!invalidReason) {
+      try { parsed = new URL(rawInput, baseHref); } catch {
+        invalidReason = 'malformed URL';
+      }
+    }
+    if (!invalidReason && parsed && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      invalidReason = 'disallowed URL protocol';
+    }
+
+    let segs = [];
+    if (!invalidReason) {
+      if (rawPath === '' || rawPath === '/') {
+        segs = [];
+      } else {
+        const trimmed = rawPath.startsWith('/') ? rawPath.slice(1) : rawPath;
+        segs = trimmed.split('/');
+        for (const s of segs) {
+          if (s === '' || s === '.' || s === '..' || s.includes('\\')) {
+            invalidReason = 'empty, dot, or backslash path segment rejected';
+            break;
+          }
+        }
+      }
+    }
+    if (!invalidReason && parsed) {
+      const parsedSegs = parsed.pathname === '/' ? [] : parsed.pathname.slice(1).split('/');
+      if (parsedSegs.length !== segs.length) {
+        invalidReason = 'normalized URL path diverged from raw path segments';
+      }
+    }
+
     const fields = [];
     let idx = 0;
-    for (const s of segs) fields.push({ name: idx++, channel: 0, value: enc.encode(s) });
-    for (const [qk, qv] of parsed.searchParams.entries()) {
-      fields.push({ name: idx++, channel: 1, value: enc.encode(`${qk}=${qv}`) });
+    for (const s of segs) {
+      fields.push({ name: idx++, channel: 0, value: enc.encode(s) });
+    }
+    if (parsed) {
+      for (const [qk, qv] of parsed.searchParams.entries()) {
+        fields.push({ name: idx++, channel: 1, value: enc.encode(qk) });
+        fields.push({ name: idx++, channel: 1, value: enc.encode(qv) });
+      }
     }
     const headers = Object.create(null);
     if (headersObj) {
@@ -1014,20 +1102,23 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          }
         headers[lk] = sv;
       }
     }
-    const methodCode = typeof methodInput === 'number'
-      ? (Number.isInteger(methodInput) && methodInput >= 0 && methodInput <= 4 ? methodInput : 99)
-      : (METHODS[String(methodInput || 'GET').toUpperCase()] ?? 99);
-    const method = METHOD_NAMES[methodCode] || 'GET';
-    const body = hasBody ? (bodyBytes || new Uint8Array(0)) : new Uint8Array(0);
+
+    const approvedOrigin = (route && route.origin) ? route.origin : location.origin;
+    let originId = (!invalidReason && parsed) ? resolveOriginId(parsed.origin, route) : ORIGIN_NONE;
+    if (!invalidReason && parsed && route && route.origin && parsed.origin !== approvedOrigin) {
+      originId = ORIGIN_NONE;
+      invalidReason = `origin ${parsed.origin} does not match approved origin ${approvedOrigin}`;
+    }
+
     const wireReq = {
-      origin: parsed.origin === location.origin ? ORIGIN_SAME : ORIGIN_OTHER,
+      origin: invalidReason ? ORIGIN_NONE : originId,
       method: methodCode,
       credentials: Number(credentialsCode) & 0xff,
       fields,
       hasBody: Boolean(hasBody),
       body,
     };
-    const canonicalUrl = parsed.pathname + parsed.search;
+    const canonicalUrl = parsed ? parsed.href : '';
     const init = {
       method,
       headers,
@@ -1036,7 +1127,7 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          }
       redirect: 'error',
       signal,
     };
-    return { wireReq, url: canonicalUrl, init };
+    return { wireReq, url: canonicalUrl, init, invalidReason };
   }
 
   function buildWireReq(urlStr, methodStr, hasBody, bodyBytes, headersObj) {
