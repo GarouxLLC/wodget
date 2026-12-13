@@ -326,10 +326,10 @@ fn parse_op_plan(val: &JsonValue, default_id: u32) -> Result<OpPlan, PlanError> 
             if arg_field.is_empty() {
                 return Err(PlanError::Invalid);
             }
-            let required = q
-                .get("required")
-                .and_then(JsonValue::as_bool)
-                .unwrap_or(false);
+            let required = match q.get("required") {
+                None | Some(JsonValue::Null) => true,
+                Some(v) => v.as_bool().ok_or(PlanError::Invalid)?,
+            };
             let max_bytes = q
                 .get("max_bytes")
                 .and_then(JsonValue::as_usize)

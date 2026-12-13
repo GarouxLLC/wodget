@@ -1758,3 +1758,149 @@ fn exact_request_bytes_accounting_across_path_query_header_and_body() {
         i32::from(wire::OBS_DISPATCH)
     );
 }
+
+#[test]
+fn optional_query_presence_tags_distinct_and_control_bytes_rejected() {
+    assert_eq!(wire::encode_optional_query_value(None), b"-");
+    assert_eq!(wire::encode_optional_query_value(Some(b"")), b"=");
+    assert_eq!(wire::encode_optional_query_value(Some(b"abc")), b"=abc");
+
+    let g = grant(0);
+    let mut rules = Vec::new();
+    let mut next_id = 0usize;
+    wire::push_query_field_rules(&mut rules, &mut next_id, "stage", 16, None);
+    wire::push_optional_query_field_rules(&mut rules, &mut next_id, "cursor", 16);
+    assert_eq!(rules[3].max_bytes, 17);
+
+    let plan = Plan {
+        origin: wire::ORIGIN_SAME,
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        request_bytes: 128,
+        fields: rules,
+    };
+
+    let build_opt_req = |stage: &[u8], cursor: Option<&[u8]>| {
+        let mut fields = Vec::new();
+        let mut fid = 0usize;
+        wire::push_query_fields(&mut fields, &mut fid, "stage", stage);
+        wire::push_optional_query_fields(&mut fields, &mut fid, "cursor", cursor);
+        Request {
+            origin: wire::ORIGIN_SAME,
+            method: wire::METHOD_GET,
+            credentials: wire::CREDENTIALS_OMIT,
+            fields,
+            has_body: false,
+            body: Vec::new(),
+        }
+    };
+
+    let mut broker = init_broker(g, &[plan], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+
+    // Control-byte prefixes (0x00 / 0x01) are rejected by verified field_bytes (b >= 32 && b != 127).
+    let (_, opened0) = step_frame(&mut broker, &call(g, 1, 0));
+    let Observation::Opened {
+        call: inv0,
+        slot: slot0,
+    } = opened0
+    else {
+        panic!("expected Opened");
+    };
+    for bad_cursor in [&[0x00u8][..], &[0x01u8, b'a'][..]] {
+        let mut fields = Vec::new();
+        let mut fid = 0usize;
+        wire::push_query_fields(&mut fields, &mut fid, "stage", b"open");
+        wire::push_query_fields(&mut fields, &mut fid, "cursor", bad_cursor);
+        let bad_req = Request {
+            origin: wire::ORIGIN_SAME,
+            method: wire::METHOD_GET,
+            credentials: wire::CREDENTIALS_OMIT,
+            fields,
+            has_body: false,
+            body: Vec::new(),
+        };
+        assert_eq!(
+            step_frame(
+                &mut broker,
+                &issue_req(g, 1, inv0.invocation, slot0, bad_req)
+            )
+            .1,
+            Observation::Denied
+        );
+    }
+
+    // Oversized optional value (17 raw bytes -> 18 encoded bytes > 17) is denied.
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(
+                g,
+                1,
+                inv0.invocation,
+                slot0,
+                build_opt_req(b"open", Some(&[b'x'; 17]))
+            )
+        )
+        .1,
+        Observation::Denied
+    );
+
+    // 1. Required present-empty (`""`) + optional absent (`None` -> `b"-"`) admitted!
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(g, 1, inv0.invocation, slot0, build_opt_req(b"", None))
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+
+    // 2. Optional present-empty (`Some(b"")` -> `b"="`) admitted on fresh invocation!
+    let (_, opened1) = step_frame(&mut broker, &call(g, 1, 0));
+    let Observation::Opened {
+        call: inv1,
+        slot: slot1,
+    } = opened1
+    else {
+        panic!("expected Opened");
+    };
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(
+                g,
+                1,
+                inv1.invocation,
+                slot1,
+                build_opt_req(b"open", Some(b""))
+            )
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+
+    // 3. Optional value at exact max_value_bytes (16 raw -> 17 encoded) admitted!
+    let (_, opened2) = step_frame(&mut broker, &call(g, 1, 0));
+    let Observation::Opened {
+        call: inv2,
+        slot: slot2,
+    } = opened2
+    else {
+        panic!("expected Opened");
+    };
+    assert_eq!(
+        step_frame(
+            &mut broker,
+            &issue_req(
+                g,
+                1,
+                inv2.invocation,
+                slot2,
+                build_opt_req(b"open", Some(&[b'x'; 16]))
+            )
+        )
+        .0,
+        i32::from(wire::OBS_DISPATCH)
+    );
+}

@@ -1490,6 +1490,15 @@ pub fn decode_deliver_response(bytes: &[u8]) -> Result<(u32, String), i32> {
     Ok((effect_id, json))
 }
 
+pub fn decode_deliver_tagged_response(bytes: &[u8]) -> Result<(u32, String, String), i32> {
+    let mut d = Decoder::new(bytes);
+    let effect_id = d.read_u32()?;
+    let variant = d.read_str()?;
+    let raw_json = d.read_str()?;
+    d.finish()?;
+    Ok((effect_id, variant, raw_json))
+}
+
 pub fn decode_deliver_error(bytes: &[u8]) -> Result<(u32, String, String), i32> {
     let mut d = Decoder::new(bytes);
     let effect_id = d.read_u32()?;
@@ -2468,6 +2477,18 @@ pub mod encode {
         let mut e = Encoder::new();
         e.write_u32(effect_id);
         e.write_str(json);
+        e.into_bytes()
+    }
+
+    pub fn encode_deliver_tagged_response(
+        effect_id: u32,
+        variant: &str,
+        raw_json: &str,
+    ) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.write_u32(effect_id);
+        e.write_str(variant);
+        e.write_str(raw_json);
         e.into_bytes()
     }
 

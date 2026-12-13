@@ -385,8 +385,20 @@ fn path_traversal_and_control_char_rejection() {
         );
     }
 
+    // Control byte in query param value must be denied.
+    let (q_rc, q_err) = start_op(&mut eng, 0, r#"{"id":"ok","q":"abc\nxyz"}"#);
+    assert_eq!(q_rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        q_err.get("code"),
+        Some(&JsonValue::Str("denied".to_owned()))
+    );
+
     // Control byte in header value must be denied.
-    let (h_rc, h_err) = start_op(&mut eng, 0, r#"{"id":"ok","tag":"abc\r\nevil: 1"}"#);
+    let (h_rc, h_err) = start_op(
+        &mut eng,
+        0,
+        r#"{"id":"ok","q":"ok","tag":"abc\r\nevil: 1"}"#,
+    );
     assert_eq!(h_rc, STATUS_COMPLETE_ERR);
     assert_eq!(
         h_err.get("code"),
@@ -642,4 +654,93 @@ fn approved_third_party_origin_propagation_and_omitted_optional_query_params() {
             "plan must be rejected: {bad_plan}"
         );
     }
+}
+
+#[test]
+fn required_query_params_default_true_reject_missing_and_preserve_empty_string() {
+    let plan = r#"{
+        "version": 1,
+        "ops": [
+            {
+                "op_id": 0,
+                "kind": "http",
+                "origin_id": 1,
+                "method": "GET",
+                "path_template": "/api/search",
+                "query_params": [
+                    { "name": "q", "arg_field": "q", "max_bytes": 64 },
+                    { "name": "tag", "arg_field": "tag", "required": true, "max_bytes": 32 },
+                    { "name": "cursor", "arg_field": "cursor", "required": false, "max_bytes": 64 }
+                ]
+            }
+        ]
+    }"#;
+
+    let mut eng = GatewayEngine::new();
+    init_plan(&mut eng, plan);
+
+    // Missing required query param (`q` omitted `required` in plan -> defaults to `true`) MUST fail with `rc = 3`, `protocol`.
+    let (rc_missing_default, err_missing_default) = start_op(&mut eng, 0, r#"{"tag":"v1"}"#);
+    assert_eq!(rc_missing_default, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        err_missing_default.get("code"),
+        Some(&JsonValue::Str("protocol".into()))
+    );
+
+    // Explicit JSON `null` for required query param MUST fail with `rc = 3`, `protocol`.
+    let (rc_null_default, err_null_default) = start_op(&mut eng, 0, r#"{"q":null,"tag":"v1"}"#);
+    assert_eq!(rc_null_default, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        err_null_default.get("code"),
+        Some(&JsonValue::Str("protocol".into()))
+    );
+    let (rc_null_explicit, err_null_explicit) = start_op(&mut eng, 0, r#"{"q":"ok","tag":null}"#);
+    assert_eq!(rc_null_explicit, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        err_null_explicit.get("code"),
+        Some(&JsonValue::Str("protocol".into()))
+    );
+
+    // Present empty string `""` for required query params MUST be emitted as `[name, ""]` (NOT omitted/null),
+    // while omitted optional `cursor` emits `["cursor", null]`.
+    let (rc_empty, req_empty) = start_op(&mut eng, 0, r#"{"q":"","tag":""}"#);
+    assert_eq!(rc_empty, STATUS_NEED_TRANSPORT);
+    assert_eq!(
+        req_empty.get("query_pairs"),
+        Some(&JsonValue::Array(vec![
+            JsonValue::Array(vec![JsonValue::Str("q".into()), JsonValue::Str("".into())]),
+            JsonValue::Array(vec![
+                JsonValue::Str("tag".into()),
+                JsonValue::Str("".into())
+            ]),
+            JsonValue::Array(vec![JsonValue::Str("cursor".into()), JsonValue::Null]),
+        ]))
+    );
+
+    // Optional `cursor` given explicit `""` emits `["cursor", ""]` (distinct from omitted `["cursor", null]`).
+    let (rc_opt_empty, req_opt_empty) =
+        start_op(&mut eng, 0, r#"{"q":"alpha","tag":"t","cursor":""}"#);
+    assert_eq!(rc_opt_empty, STATUS_NEED_TRANSPORT);
+    assert_eq!(
+        req_opt_empty.get("query_pairs"),
+        Some(&JsonValue::Array(vec![
+            JsonValue::Array(vec![
+                JsonValue::Str("q".into()),
+                JsonValue::Str("alpha".into()),
+            ]),
+            JsonValue::Array(vec![
+                JsonValue::Str("tag".into()),
+                JsonValue::Str("t".into()),
+            ]),
+            JsonValue::Array(vec![
+                JsonValue::Str("cursor".into()),
+                JsonValue::Str("".into()),
+            ]),
+        ]))
+    );
+
+    // Non-boolean `required` in plan JSON MUST be rejected with ERR_INVALID_PLAN.
+    let bad_plan = r#"{"version":1,"ops":[{"path_template":"/a","query_params":[{"name":"q","required":"yes"}]}]}"#;
+    let len = eng.set_input_bytes(bad_plan.as_bytes()).unwrap();
+    assert_eq!(eng.init_plan_from_input(len), ERR_INVALID_PLAN);
 }

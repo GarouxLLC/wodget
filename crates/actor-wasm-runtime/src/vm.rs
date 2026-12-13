@@ -15,8 +15,8 @@ use crate::{
         UnaryOp,
     },
     value::{
-        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, Value, parse_and_validate_json,
-        parse_json, push_u64,
+        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, ScalarSpec, Value,
+        parse_and_validate_json, parse_and_validate_tagged_json, parse_json, push_u64,
     },
 };
 use std::{
@@ -3262,6 +3262,29 @@ impl Vm {
     }
 
     pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
+        self.deliver_response_with(effect_id, |schema, scalars| match schema {
+            Some(schema) => parse_and_validate_json(json_str, &schema, scalars),
+            None => parse_json(json_str),
+        })
+    }
+
+    pub fn deliver_tagged_response(
+        &mut self,
+        effect_id: u32,
+        variant: &str,
+        raw_json: &str,
+    ) -> Result<(), &'static str> {
+        self.deliver_response_with(effect_id, |schema, scalars| match schema {
+            Some(schema) => parse_and_validate_tagged_json(variant, raw_json, &schema, scalars),
+            None => Err("missing tagged union output schema"),
+        })
+    }
+
+    fn deliver_response_with(
+        &mut self,
+        effect_id: u32,
+        decode: impl FnOnce(Option<TypeSpec>, &[(String, ScalarSpec)]) -> Result<Value, &'static str>,
+    ) -> Result<(), &'static str> {
         let is_stream = matches!(
             self.pending_effects.get(&effect_id),
             Some(PendingEffect::ResourceQuery {
@@ -3321,10 +3344,8 @@ impl Vm {
             "protocol"
         };
 
-        let decode_result = match self.operation_schema(&op_name, is_stream) {
-            Some(schema) => parse_and_validate_json(json_str, &schema, &self.program.scalars),
-            None => parse_json(json_str),
-        };
+        let schema = self.operation_schema(&op_name, is_stream);
+        let decode_result = decode(schema, &self.program.scalars);
         let validated = match decode_result {
             Ok(v) => v,
             Err(err_msg) => {

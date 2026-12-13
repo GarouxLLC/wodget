@@ -1046,6 +1046,33 @@ pub fn parse_and_validate_json(
     validate_raw_json_depth(&raw, ty, scalars, 0)
 }
 
+/// Panic-free, bounded schema-directed decoder for a host-tagged Wire v2
+/// response (`variant` + isolated standalone `raw_json`).
+///
+/// Parses `raw_json` strictly as a standalone RFC 8259 JSON document (rejecting
+/// trailing tokens, duplicate object keys, and excessive depth/size — with zero
+/// string concatenation so untrusted response text can never break out of the
+/// variant wrapper), looks up `variant` in `ty` (`TypeSpec::Union`), validates
+/// the standalone `RawJson` directly against the variant's payload `TypeSpec`
+/// (preserving exact 64-bit integer lexemes verbatim), and wraps the result as
+/// `Value::variant(variant, validated_payload)`.
+pub fn parse_and_validate_tagged_json(
+    variant: &str,
+    raw_json: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+) -> Result<Value, &'static str> {
+    let raw = parse_raw_json(raw_json, true)?;
+    let TypeSpec::Union(variants) = ty else {
+        return Err("expected tagged union output schema");
+    };
+    let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == variant) else {
+        return Err("unknown union variant");
+    };
+    let validated_payload = validate_raw_json_depth(&raw, payload_ty, scalars, 0)?;
+    Ok(Value::variant(variant.to_owned(), validated_payload))
+}
+
 fn parse_raw_json(input: &str, reject_duplicate_keys: bool) -> Result<RawJson<'_>, &'static str> {
     if input.len() > MAX_STR_BYTES {
         return Err("json exceeds size limit");

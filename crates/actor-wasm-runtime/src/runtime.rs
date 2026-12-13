@@ -4,8 +4,9 @@
 use crate::{
     ir_bin::{
         ERR_BAD_INPUT_LEN, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES,
-        PatchOp, TelemetryStats, decode_deliver_error, decode_deliver_response, decode_event_input,
-        decode_program, encode::encode_response_frame,
+        PatchOp, TelemetryStats, decode_deliver_error, decode_deliver_response,
+        decode_deliver_tagged_response, decode_event_input, decode_program,
+        encode::encode_response_frame,
     },
     vdom::VdomEngine,
     vm::Vm,
@@ -132,6 +133,34 @@ impl Runtime {
             return ERR_UNINITIALIZED;
         }
         if session.vm.deliver_response(effect_id, &json).is_err() {
+            return ERR_JSON_PARSE;
+        }
+        let patches = session.vdom.render_dirty(&mut session.vm);
+        self.write_frame(patches);
+        0
+    }
+
+    pub fn deliver_tagged_response_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let (effect_id, variant, raw_json) =
+            match decode_deliver_tagged_response(&self.input[..len]) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted {
+            return ERR_UNINITIALIZED;
+        }
+        if session
+            .vm
+            .deliver_tagged_response(effect_id, &variant, &raw_json)
+            .is_err()
+        {
             return ERR_JSON_PARSE;
         }
         let patches = session.vdom.render_dirty(&mut session.vm);

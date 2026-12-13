@@ -20,6 +20,18 @@ pub const CHANNEL_PATH: u8 = 0;
 pub const CHANNEL_QUERY: u8 = 1;
 pub const CHANNEL_HEADER: u8 = 2;
 
+/// Printable-ASCII presence-tag prefix (`'-'`, `0x2D`) encoding an omitted
+/// optional query parameter value on `CHANNEL_QUERY`.
+///
+/// `fetch_boundary_checked::dispatch::field_bytes` enforces `b >= 32 && b != 127`
+/// on every broker field value byte, so optional query parameters use printable
+/// ASCII prefixes (`b"-"` when absent vs `b"=" + utf8` when present, including
+/// `b"="` for `?k=`) so absent and present-empty can never be conflated.
+pub const QUERY_OPT_ABSENT_PREFIX: u8 = b'-';
+/// Printable-ASCII presence-tag prefix (`'='`, `0x3D`) prepended to UTF-8 value
+/// bytes for a present optional query parameter on `CHANNEL_QUERY`.
+pub const QUERY_OPT_PRESENT_PREFIX: u8 = b'=';
+
 /// Reserved origin sentinel for unapproved / local-only unissuable plans.
 pub const ORIGIN_NONE: usize = 0;
 /// Canonical origin ID for same-origin requests (`location.origin`).
@@ -935,15 +947,16 @@ pub fn unissuable_local_plan() -> Plan {
     }
 }
 
-/// Appends the canonical two-field broker `FieldRule` pair binding BOTH a query
-/// parameter's exact case-sensitive name (`fixed: Some(param_name.as_bytes())`)
-/// and its bounded value (`fixed: fixed_value`) on `CHANNEL_QUERY`, advancing
-/// `next_field_id` by 2.
+/// Appends the canonical two-field broker `FieldRule` pair binding BOTH a
+/// **required** query parameter's exact case-sensitive name
+/// (`fixed: Some(param_name.as_bytes())`) and its bounded raw UTF-8 value
+/// (`fixed: fixed_value`) on `CHANNEL_QUERY`, advancing `next_field_id` by 2.
 ///
-/// For optional query parameters that are omitted at call time, callers still
-/// supply the fixed name field paired with an empty value (`b""`) so
-/// `request.fields.len() == plan.fields.len()`, while omitting the parameter
-/// from the serialized URL query string.
+/// Required query parameters (all neutral plans) MUST be present in both the
+/// broker `Field` list (raw UTF-8 bytes, including `b""` for `?k=`) and the
+/// serialized `URLSearchParams`; missing/`null` values MUST be rejected before
+/// broker `Issue`. For optional Wire query parameters that may be omitted, use
+/// [`push_optional_query_field_rules`] and [`push_optional_query_fields`].
 pub fn push_query_field_rules(
     rules: &mut Vec<FieldRule>,
     next_field_id: &mut usize,
@@ -969,9 +982,10 @@ pub fn push_query_field_rules(
     *next_field_id += 1;
 }
 
-/// Appends the canonical two-field broker `Field` pair binding BOTH a query
-/// parameter's exact name and its value (or `b""` when omitted) on
-/// `CHANNEL_QUERY`, advancing `next_field_id` by 2.
+/// Appends the canonical two-field broker `Field` pair binding BOTH a
+/// **required** query parameter's exact name and its raw UTF-8 value (including
+/// `b""` when present-empty `?k=`) on `CHANNEL_QUERY`, advancing
+/// `next_field_id` by 2.
 pub fn push_query_fields(
     fields: &mut Vec<Field>,
     next_field_id: &mut usize,
@@ -990,6 +1004,61 @@ pub fn push_query_fields(
         value: param_value.to_vec(),
     });
     *next_field_id += 1;
+}
+
+/// Encodes an optional query parameter's presence-tagged broker value bytes:
+/// - `None` (absent, omitted from `URLSearchParams`) -> `vec![b'-']` (`0x2D`)
+/// - `Some(v)` (present, appended to `URLSearchParams`, including `Some(b"")`
+///   for `?k=`) -> `[b'=', ...v]` (`0x3D` followed by raw UTF-8 value bytes)
+pub fn encode_optional_query_value(value: Option<&[u8]>) -> Vec<u8> {
+    match value {
+        None => vec![QUERY_OPT_ABSENT_PREFIX],
+        Some(bytes) => {
+            let mut out = Vec::with_capacity(1 + bytes.len());
+            out.push(QUERY_OPT_PRESENT_PREFIX);
+            out.extend_from_slice(bytes);
+            out
+        }
+    }
+}
+
+/// Appends the canonical two-field broker `FieldRule` pair for an **optional**
+/// presence-tagged query parameter on `CHANNEL_QUERY`, advancing
+/// `next_field_id` by 2.
+///
+/// The value rule's `max_bytes` is `max_value_bytes.saturating_add(1)` to
+/// account for the 1-byte printable-ASCII presence prefix (`b'-'` absent vs
+/// `b'='` present).
+pub fn push_optional_query_field_rules(
+    rules: &mut Vec<FieldRule>,
+    next_field_id: &mut usize,
+    param_name: &str,
+    max_value_bytes: usize,
+) {
+    push_query_field_rules(
+        rules,
+        next_field_id,
+        param_name,
+        max_value_bytes.saturating_add(1),
+        None,
+    );
+}
+
+/// Appends the canonical two-field broker `Field` pair for an **optional**
+/// presence-tagged query parameter on `CHANNEL_QUERY`, advancing
+/// `next_field_id` by 2.
+///
+/// Absent (`None`) sends `b"-"` (and MUST be omitted from `URLSearchParams`);
+/// present (`Some(v)`, including `Some(b"")`) sends `[b'=', ...v]` (and MUST
+/// be appended to `URLSearchParams`).
+pub fn push_optional_query_fields(
+    fields: &mut Vec<Field>,
+    next_field_id: &mut usize,
+    param_name: &str,
+    param_value: Option<&[u8]>,
+) {
+    let encoded = encode_optional_query_value(param_value);
+    push_query_fields(fields, next_field_id, param_name, &encoded);
 }
 
 /// Appends the canonical two-field broker `FieldRule` pair binding BOTH an HTTP

@@ -102,6 +102,16 @@ pub extern "C" fn actor_deliver_response(len: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn actor_deliver_tagged_response(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.deliver_tagged_response_from_input(len)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn actor_deliver_error(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return ir_bin::ERR_BAD_INPUT_LEN;

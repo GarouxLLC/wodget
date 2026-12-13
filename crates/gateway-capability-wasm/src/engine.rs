@@ -434,8 +434,13 @@ fn build_normalized_request(
     // 2. Collect query pairs in canonical plan order.
     // Every declared `query_params` rule emits one entry so the shell's
     // 2-field `CHANNEL_QUERY` broker fields always match `plan.fields.len()`:
-    // `[name, value_str]` when present, `[name, null]` when an optional param
-    // is omitted (broker gets `(name, b"")`, URL query string omits the param).
+    // - Required (`required: true`, default): missing/`null` rejects with
+    //   `FailureCode::Protocol` (`rc = 3`); present (including empty `""`)
+    //   emits `[name, value_str]` and MUST appear in `URLSearchParams`.
+    // - Optional (`required: false`): omitted emits `[name, null]` (shell
+    //   encodes presence tag `b"-"` to broker and omits from URL); present
+    //   (including `""`) emits `[name, value_str]` (shell encodes `b"=" + utf8`
+    //   to broker and appends to URL).
     let mut query_pairs: Vec<(&str, Option<String>)> = Vec::with_capacity(op.query_params.len());
     for qp in &op.query_params {
         match arg.get(&qp.arg_field) {

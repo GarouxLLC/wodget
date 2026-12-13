@@ -6,9 +6,10 @@ use actor_wasm_runtime::{
         MatchArm, MatchPattern, Node, OP_MUTATION, OP_QUERY, OP_STREAM, OperationSpec,
         POLICY_ACTIVATION, POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION,
         POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue, Resource, ResponseFrame,
-        Stmt, decode_program, decode_response_frame,
+        Stmt, decode_deliver_tagged_response, decode_program, decode_response_frame,
         encode::{
-            encode_deliver_error, encode_deliver_response, encode_event_input, encode_program,
+            encode_deliver_error, encode_deliver_response, encode_deliver_tagged_response,
+            encode_event_input, encode_program,
         },
     },
     runtime::Runtime,
@@ -86,6 +87,18 @@ fn deliver_ok(rt: &mut Runtime, effect_id: u32, json: &str) -> ResponseFrame {
     let len = rt.set_input_bytes(&bytes).expect("set input");
     assert_eq!(rt.deliver_response_from_input(len), 0);
     decode_response_frame(rt.output()).expect("decode deliver frame")
+}
+
+fn deliver_tagged(
+    rt: &mut Runtime,
+    effect_id: u32,
+    variant: &str,
+    raw_json: &str,
+) -> ResponseFrame {
+    let bytes = encode_deliver_tagged_response(effect_id, variant, raw_json);
+    let len = rt.set_input_bytes(&bytes).expect("set input");
+    assert_eq!(rt.deliver_tagged_response_from_input(len), 0);
+    decode_response_frame(rt.output()).expect("decode tagged deliver frame")
 }
 
 fn deliver_err(rt: &mut Runtime, effect_id: u32, code: &str, msg: &str) -> ResponseFrame {
@@ -4802,4 +4815,412 @@ fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settl
     let eid6 = click(&mut rt, query_lid);
     let f6 = deliver_ok(&mut rt, eid6, r#"{"id": 9007199254740993}"#);
     assert_eq!(last_text(&f6), "6|returned:9007199254740993");
+}
+
+#[test]
+fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_garbage_and_bad_variants()
+ {
+    use actor_wasm_runtime::ir_bin::TypeSpec;
+
+    // 1. Wire codec roundtrip + malformed binary rejection.
+    let encoded = encode_deliver_tagged_response(42, "Updated", r#"{"id":9007199254740993}"#);
+    assert_eq!(
+        decode_deliver_tagged_response(&encoded),
+        Ok((
+            42,
+            "Updated".to_owned(),
+            r#"{"id":9007199254740993}"#.to_owned()
+        ))
+    );
+    assert_eq!(
+        decode_deliver_tagged_response(&encoded[..encoded.len() - 1]),
+        Err(ERR_TRUNCATED)
+    );
+    let mut with_trailing = encoded;
+    with_trailing.push(0);
+    assert_eq!(
+        decode_deliver_tagged_response(&with_trailing),
+        Err(ERR_TRAILING_BYTES)
+    );
+
+    // 2. Build actor testing Wire v2 tagged union receipts on mutation, non-union mutation, and query.
+    let mut actor = empty_actor("tagged_receipts");
+    actor
+        .state
+        .push(("status".into(), Value::Text("idle".into())));
+    actor.state.push(("seq".into(), Value::Num(0.0)));
+    let bump_seq = Stmt::Set {
+        scope: None,
+        path: vec!["seq".into()],
+        value: Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(state_expr(1, "seq")),
+            rhs: Box::new(lit_num(1.0)),
+        },
+    };
+    let receipt_match = Stmt::Match {
+        value: local("res"),
+        is_option: false,
+        arms: vec![
+            MatchArm {
+                pattern: MatchPattern::Named("Returned".into()),
+                binding: Some("u".into()),
+                body: vec![
+                    bump_seq.clone(),
+                    Stmt::Match {
+                        value: local("u"),
+                        is_option: false,
+                        arms: vec![
+                            MatchArm {
+                                pattern: MatchPattern::Named("Updated".into()),
+                                binding: Some("payload".into()),
+                                body: vec![Stmt::Set {
+                                    scope: None,
+                                    path: vec!["status".into()],
+                                    value: Expr::Binary {
+                                        op: BinaryOp::Add,
+                                        lhs: Box::new(lit_str("updated:")),
+                                        rhs: Box::new(Expr::Field {
+                                            base: Box::new(local("payload")),
+                                            name: "id".into(),
+                                        }),
+                                    },
+                                }],
+                            },
+                            MatchArm {
+                                pattern: MatchPattern::Named("NotFound".into()),
+                                binding: None,
+                                body: vec![Stmt::Set {
+                                    scope: None,
+                                    path: vec!["status".into()],
+                                    value: lit_str("not_found"),
+                                }],
+                            },
+                        ],
+                    },
+                ],
+            },
+            MatchArm {
+                pattern: MatchPattern::Named("Unknown".into()),
+                binding: Some("u".into()),
+                body: vec![
+                    bump_seq.clone(),
+                    Stmt::Set {
+                        scope: None,
+                        path: vec!["status".into()],
+                        value: Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(lit_str("unknown:")),
+                            rhs: Box::new(Expr::Field {
+                                base: Box::new(local("u")),
+                                name: "id".into(),
+                            }),
+                        },
+                    },
+                ],
+            },
+            MatchArm {
+                pattern: MatchPattern::Named("Failed".into()),
+                binding: Some("p".into()),
+                body: vec![
+                    bump_seq,
+                    Stmt::Set {
+                        scope: None,
+                        path: vec!["status".into()],
+                        value: Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(lit_str("failed:")),
+                            rhs: Box::new(Expr::Field {
+                                base: Box::new(local("p")),
+                                name: "code".into(),
+                            }),
+                        },
+                    },
+                ],
+            },
+        ],
+    };
+
+    actor.actions.push(Action {
+        name: "run_mut".into(),
+        scope: None,
+        params: vec![],
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        body: vec![
+            Stmt::Await {
+                effect: OP_MUTATION,
+                operation: "patch_company".into(),
+                argument: Expr::Record(vec![]),
+                settled: true,
+                name: Some("res".into()),
+            },
+            receipt_match.clone(),
+        ],
+    });
+    actor.actions.push(Action {
+        name: "run_non_union".into(),
+        scope: None,
+        params: vec![],
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        body: vec![
+            Stmt::Await {
+                effect: OP_MUTATION,
+                operation: "plain_mutation".into(),
+                argument: Expr::Record(vec![]),
+                settled: true,
+                name: Some("res".into()),
+            },
+            receipt_match.clone(),
+        ],
+    });
+    actor.actions.push(Action {
+        name: "run_query".into(),
+        scope: None,
+        params: vec![],
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        body: vec![
+            Stmt::Await {
+                effect: OP_QUERY,
+                operation: "query_union".into(),
+                argument: Expr::Record(vec![]),
+                settled: true,
+                name: Some("res".into()),
+            },
+            receipt_match,
+        ],
+    });
+
+    actor.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "btn_mut".into())],
+                binding: None,
+                events: vec![(
+                    "click".into(),
+                    EventBinding {
+                        action: "run_mut".into(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "btn_non_union".into())],
+                binding: None,
+                events: vec![(
+                    "click".into(),
+                    EventBinding {
+                        action: "run_non_union".into(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "btn_query".into())],
+                binding: None,
+                events: vec![(
+                    "click".into(),
+                    EventBinding {
+                        action: "run_query".into(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "span".into(),
+                attributes: vec![("id".into(), "out".into())],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Text {
+                    value: Expr::Call {
+                        name: "join".into(),
+                        args: vec![
+                            Expr::List(vec![state_expr(1, "seq"), state_expr(0, "status")]),
+                            lit_str("|"),
+                        ],
+                    },
+                }],
+            },
+        ],
+    });
+
+    let id_record = TypeSpec::Record(vec![(
+        "id".to_owned(),
+        TypeSpec::Scalar("Int64".to_owned()),
+    )]);
+    let union_schema = TypeSpec::Union(vec![
+        ("Updated".to_owned(), id_record.clone()),
+        ("NotFound".to_owned(), TypeSpec::Null),
+    ]);
+    let program = Program {
+        scalars: vec![(
+            "Int64".to_owned(),
+            ScalarSpec::Integer {
+                bits: 64,
+                signed: true,
+            },
+        )],
+        operations: vec![
+            OperationSpec {
+                name: "patch_company".into(),
+                kind: OP_MUTATION,
+                invalidates: vec![],
+                output_type: Some(union_schema.clone()),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "plain_mutation".into(),
+                kind: OP_MUTATION,
+                invalidates: vec![],
+                output_type: Some(id_record),
+                item_type: None,
+            },
+            OperationSpec {
+                name: "query_union".into(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: Some(union_schema),
+                item_type: None,
+            },
+        ],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+    };
+
+    let (mut rt, mount) = load_and_mount(&program);
+    let find_lid = |id_val: &str| -> u32 {
+        let nid = mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetAttr {
+                    node_id,
+                    name,
+                    value,
+                } if name == "id" && value == id_val => Some(*node_id),
+                _ => None,
+            })
+            .unwrap();
+        mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetEventListener {
+                    node_id,
+                    listener_id,
+                    ..
+                } if *node_id == nid => Some(*listener_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let click = |rt: &mut Runtime, lid: u32| -> u32 {
+        let frame = dispatch(
+            rt,
+            EventInput::DomEvent {
+                listener_id: lid,
+                payload: EventPayload::None { mods: 0 },
+            },
+        );
+        frame
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                EffectIntent::Fetch { effect_id, .. } => Some(*effect_id),
+                _ => None,
+            })
+            .expect("expected Fetch effect")
+    };
+    let last_text = |frame: &ResponseFrame| -> String {
+        frame
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetText { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .expect("expected SetText patch")
+    };
+
+    let mut_lid = find_lid("btn_mut");
+    let non_union_lid = find_lid("btn_non_union");
+    let query_lid = find_lid("btn_query");
+
+    // 1. Tagged receipt with 64-bit integer beyond 2^53 preserves exact string "9007199254740993"!
+    let eid1 = click(&mut rt, mut_lid);
+    let f1 = deliver_tagged(&mut rt, eid1, "Updated", r#"{"id": 9007199254740993}"#);
+    assert_eq!(last_text(&f1), "1|updated:9007199254740993");
+
+    // 2. Tagged receipt with null payload ("NotFound") succeeds cleanly!
+    let eid2 = click(&mut rt, mut_lid);
+    let f2 = deliver_tagged(&mut rt, eid2, "NotFound", "null");
+    assert_eq!(last_text(&f2), "2|not_found");
+
+    // 3. Tagged receipt with duplicate JSON keys is rejected -> mutation settles as Outcome::Unknown!
+    let eid3 = click(&mut rt, mut_lid);
+    let f3 = deliver_tagged(&mut rt, eid3, "Updated", r#"{"id":1,"id":2}"#);
+    assert_eq!(last_text(&f3), format!("3|unknown:effect-{eid3}"));
+
+    // 4. Tagged receipt with trailing garbage breakout attempt is rejected -> Outcome::Unknown!
+    let eid4 = click(&mut rt, mut_lid);
+    let f4 = deliver_tagged(
+        &mut rt,
+        eid4,
+        "NotFound",
+        r#"null},"tag":"Other","value":1"#,
+    );
+    assert_eq!(last_text(&f4), format!("4|unknown:effect-{eid4}"));
+
+    // 5. Tagged receipt with unknown variant is rejected -> Outcome::Unknown!
+    let eid5 = click(&mut rt, mut_lid);
+    let f5 = deliver_tagged(&mut rt, eid5, "BogusVariant", r#"{"id":1}"#);
+    assert_eq!(last_text(&f5), format!("5|unknown:effect-{eid5}"));
+
+    // 6. Tagged receipt on non-union output schema is rejected -> Outcome::Unknown!
+    let eid6 = click(&mut rt, non_union_lid);
+    let f6 = deliver_tagged(&mut rt, eid6, "Updated", r#"{"id":1}"#);
+    assert_eq!(last_text(&f6), format!("6|unknown:effect-{eid6}"));
+
+    // 7. Query tagged receipt with duplicate keys / unknown variant settles as Failed(protocol).
+    let eid7 = click(&mut rt, query_lid);
+    let f7 = deliver_tagged(&mut rt, eid7, "Updated", r#"{"id":1,"id":2}"#);
+    assert_eq!(last_text(&f7), "7|failed:protocol");
+
+    let eid8 = click(&mut rt, query_lid);
+    let f8 = deliver_tagged(&mut rt, eid8, "UnknownVariant", "null");
+    assert_eq!(last_text(&f8), "8|failed:protocol");
+
+    // 8. Query tagged receipt with exact 64-bit integer preserves verbatim digits!
+    let eid9 = click(&mut rt, query_lid);
+    let f9 = deliver_tagged(&mut rt, eid9, "Updated", r#"{"id": 9007199254740993}"#);
+    assert_eq!(last_text(&f9), "9|updated:9007199254740993");
+
+    // 9. C-ABI export smoke check (unloaded global runtime returns clean error without panicking).
+    assert_eq!(actor_wasm_runtime::actor_dispose(), 0);
+    assert!(actor_wasm_runtime::actor_deliver_tagged_response(0) < 0);
 }
