@@ -221,12 +221,13 @@ admission, including denying `print_page`):
   a strict path allowlist and validated HTTP `Content-Security-Policy`
   (`script-src 'self' 'wasm-unsafe-eval'` plus validated `manifest.origins` in
   `connect-src`).
-- **26/26 host-adapter, asset, and NDJSON streaming parity:** `dom-shell.mjs`
-  implements all 26 `HostAdapter` surfaces (including activation-gated
+- **27/27 host-adapter, asset, and NDJSON streaming parity:** `dom-shell.mjs`
+  implements all 27 `HostAdapter` surfaces (including activation-gated
   `clipboard_write` and `print_page`, actor-scoped `external_open` and
   `preference_read`/`preference_write` with `max_bytes`, `visibility`, `range`
-  snapping, actor-scoped document reader/editor DOM bridges, and Kanban
-  drag-and-drop), resolves bundled binary image and `@font-face` assets
+  snapping, actor-scoped document reader/editor DOM bridges, Kanban
+  drag-and-drop, and confined `canvas_points`/`force_graph` `B19` view
+  adapters), resolves bundled binary image and `@font-face` assets
   recorded in `manifest.json`, and delivers incremental NDJSON `Kind::Stream`
   responses (`ndjson: true` routes) with chunked `cap_on_chunk` transport,
   split `stream_limits` (`staging_bytes` enforcement + `<= max_chunk_bytes`

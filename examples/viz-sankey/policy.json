@@ -1,0 +1,199 @@
+{
+  "schema_version": 3,
+  "data": {
+    "sankey_state": {
+      "fields": {
+        "dataset_id": "text",
+        "scenario_id": "text",
+        "min_flow": "number",
+        "color_mode": "text",
+        "search_query": "text",
+        "selected_node_id": "text",
+        "selected_link_id": "text",
+        "ledger_sort": "text"
+      }
+    }
+  },
+  "records": {
+    "ScenarioQuery": {
+      "dataset_id": "text",
+      "scenario_id": "text"
+    },
+    "StageHeader": {
+      "index": "number",
+      "label": "text",
+      "sublabel": "text",
+      "x": "number"
+    },
+    "SankeyNode": {
+      "id": "text",
+      "label": "text",
+      "stage": "number",
+      "stage_name": "text",
+      "category": "text",
+      "flow_class": "text",
+      "value": "number",
+      "share_pct": "number",
+      "x": "number",
+      "y": "number",
+      "w": "number",
+      "h": "number",
+      "label_x": "number",
+      "label_y": "number",
+      "value_y": "number",
+      "label_align": "text",
+      "is_loss": "bool",
+      "upstream_node_ids": {
+        "list": "text"
+      },
+      "downstream_node_ids": {
+        "list": "text"
+      },
+      "upstream_link_ids": {
+        "list": "text"
+      },
+      "downstream_link_ids": {
+        "list": "text"
+      },
+      "description": "text"
+    },
+    "SankeyLink": {
+      "id": "text",
+      "source_id": "text",
+      "source_label": "text",
+      "target_id": "text",
+      "target_label": "text",
+      "stage_from": "number",
+      "stage_to": "number",
+      "category": "text",
+      "flow_class": "text",
+      "value": "number",
+      "pct_of_source": "number",
+      "pct_of_target": "number",
+      "pct_of_total": "number",
+      "is_loss": "bool",
+      "path": "text"
+    },
+    "SankeyModel": {
+      "dataset_id": "text",
+      "dataset_title": "text",
+      "scenario_id": "text",
+      "scenario_title": "text",
+      "scenario_summary": "text",
+      "unit": "text",
+      "total_throughput": "number",
+      "useful_output": "number",
+      "loss_total": "number",
+      "efficiency_pct": "number",
+      "loss_pct": "number",
+      "view_width": "number",
+      "view_height": "number",
+      "stages": {
+        "list": {
+          "record": "StageHeader"
+        }
+      },
+      "nodes": {
+        "list": {
+          "record": "SankeyNode"
+        }
+      },
+      "links": {
+        "list": {
+          "record": "SankeyLink"
+        }
+      }
+    }
+  },
+  "capabilities": {
+    "set_dataset_id": {
+      "store": "sankey_state",
+      "field": "dataset_id"
+    },
+    "set_scenario_id": {
+      "store": "sankey_state",
+      "field": "scenario_id"
+    },
+    "set_min_flow": {
+      "store": "sankey_state",
+      "field": "min_flow"
+    },
+    "set_color_mode": {
+      "store": "sankey_state",
+      "field": "color_mode"
+    },
+    "set_search_query": {
+      "store": "sankey_state",
+      "field": "search_query"
+    },
+    "set_selected_node_id": {
+      "store": "sankey_state",
+      "field": "selected_node_id"
+    },
+    "set_selected_link_id": {
+      "store": "sankey_state",
+      "field": "selected_link_id"
+    },
+    "set_ledger_sort": {
+      "store": "sankey_state",
+      "field": "ledger_sort"
+    }
+  },
+  "actors": {
+    "sankey_controls": {
+      "reads": [
+        "sankey_state"
+      ],
+      "uses": [
+        "load_sankey",
+        "set_dataset_id",
+        "set_scenario_id",
+        "set_min_flow",
+        "set_color_mode",
+        "set_search_query",
+        "set_selected_node_id",
+        "set_selected_link_id"
+      ]
+    },
+    "sankey_stage": {
+      "reads": [
+        "sankey_state"
+      ],
+      "uses": [
+        "load_sankey",
+        "set_selected_node_id",
+        "set_selected_link_id"
+      ]
+    },
+    "flow_inspector": {
+      "reads": [
+        "sankey_state"
+      ],
+      "uses": [
+        "load_sankey",
+        "set_selected_node_id",
+        "set_selected_link_id",
+        "set_ledger_sort"
+      ]
+    }
+  },
+  "operations": {
+    "load_sankey": {
+      "binding": "load_sankey",
+      "kind": "query",
+      "input": {
+        "record": "ScenarioQuery"
+      },
+      "output": {
+        "record": "SankeyModel"
+      },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "load_sankey": {
+      "transport": "json",
+      "path": "/api/sankey/scenario"
+    }
+  }
+}

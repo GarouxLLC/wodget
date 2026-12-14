@@ -14,6 +14,7 @@ mod caps;
 mod core;
 mod documents;
 mod drag;
+mod force_graph;
 mod history;
 mod services;
 mod timers;
@@ -30,6 +31,8 @@ use serde::{Deserialize, Serialize};
 pub struct DomShellFeatures {
     pub has_drag: bool,
     pub has_canvas: bool,
+    #[serde(default)]
+    pub has_force_graph: bool,
     pub has_documents: bool,
     pub has_history: bool,
     pub has_timers_shortcuts: bool,
@@ -45,6 +48,7 @@ impl DomShellFeatures {
         Self {
             has_drag: true,
             has_canvas: true,
+            has_force_graph: true,
             has_documents: true,
             has_history: true,
             has_timers_shortcuts: true,
@@ -79,6 +83,7 @@ impl DomShellFeatures {
                     features.has_documents = true
                 }
                 "canvas_points" => features.has_canvas = true,
+                "force_graph" => features.has_force_graph = true,
                 "history_watch" | "history_push" | "history_replace" | "navigation_guard" => {
                     features.has_history = true;
                 }
@@ -216,6 +221,9 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     out.push_str(core::MOUNT_HOST_VIEW_OPEN);
     if features.has_canvas {
         out.push_str(canvas::HOST_VIEW_CANVAS);
+    }
+    if features.has_force_graph {
+        out.push_str(force_graph::HOST_VIEW_FORCE_GRAPH);
     }
     if features.has_timers_shortcuts {
         out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);

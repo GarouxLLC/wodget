@@ -217,7 +217,7 @@ const fn assessment_for(id: &str) -> Assessment {
         ),
         b"B19" => assessment!(
             Surface,
-            "Fixed canvas_points schema and owned events",
+            "Fixed canvas_points and force_graph schemas and owned events",
             NotImplemented("custom map/chart renderer admission"),
             "canvas adapter",
             ["tests/composition.rs"]

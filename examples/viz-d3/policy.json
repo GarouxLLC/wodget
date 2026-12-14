@@ -1,0 +1,320 @@
+{
+  "schema_version": 3,
+  "data": {
+    "viz_state": {
+      "fields": {
+        "active_chart": "text",
+        "selected_chart": "text",
+        "selected_id": "text",
+        "highlight_division": "text",
+        "selection": {
+          "record": "SelectionDetail"
+        }
+      }
+    }
+  },
+  "records": {
+    "Empty": {},
+    "SelectionDetail": {
+      "chart_id": "text",
+      "chart_name": "text",
+      "item_id": "text",
+      "title": "text",
+      "subtitle": "text",
+      "tone": "text",
+      "m1_label": "text",
+      "m1_val": "text",
+      "m2_label": "text",
+      "m2_val": "text",
+      "m3_label": "text",
+      "m3_val": "text",
+      "m4_label": "text",
+      "m4_val": "text",
+      "note": "text"
+    },
+    "LinePoint": {
+      "id": "text",
+      "month": "text",
+      "month_idx": "number",
+      "half": "text",
+      "compute": "number",
+      "storage": "number",
+      "network": "number",
+      "x_full": "number",
+      "x_half": "number",
+      "y_compute": "number",
+      "y_storage": "number",
+      "y_network": "number",
+      "note": "text"
+    },
+    "LineSeriesPath": {
+      "window": "text",
+      "series": "text",
+      "label": "text",
+      "tone": "text",
+      "line_d": "text",
+      "area_d": "text"
+    },
+    "BarGroup": {
+      "id": "text",
+      "label": "text",
+      "division": "text",
+      "compute": "number",
+      "storage": "number",
+      "security": "number",
+      "total": "number",
+      "yoy_pct": "number",
+      "note": "text"
+    },
+    "ScatterPoint": {
+      "id": "text",
+      "name": "text",
+      "category": "text",
+      "tone": "text",
+      "efficiency": "number",
+      "reliability": "number",
+      "spend_k": "number",
+      "latency_ms": "number",
+      "growth_pct": "number",
+      "x": "number",
+      "y": "number",
+      "r": "number",
+      "note": "text"
+    },
+    "TreemapGroup": {
+      "division": "text",
+      "tone": "text",
+      "x": "number",
+      "y": "number",
+      "w": "number",
+      "h": "number",
+      "total_m": "number"
+    },
+    "TreemapTile": {
+      "id": "text",
+      "name": "text",
+      "short_name": "text",
+      "division": "text",
+      "tone": "text",
+      "value_m": "number",
+      "share_pct": "number",
+      "yoy_pct": "number",
+      "x": "number",
+      "y": "number",
+      "w": "number",
+      "h": "number",
+      "note": "text"
+    },
+    "DonutSlice": {
+      "id": "text",
+      "label": "text",
+      "tone": "text",
+      "value_m": "number",
+      "share_pct": "number",
+      "yoy_pct": "number",
+      "donut_path": "text",
+      "rose_path": "text",
+      "label_x": "number",
+      "label_y": "number",
+      "note": "text"
+    },
+    "ForceNode": {
+      "id": "text",
+      "label": "text",
+      "short_label": "text",
+      "community": "text",
+      "tone": "text",
+      "x": "number",
+      "y": "number",
+      "r": "number",
+      "degree": "number",
+      "centrality": "number",
+      "throughput_rps": "number",
+      "neighbors": {
+        "list": "text"
+      },
+      "note": "text"
+    },
+    "ForceEdge": {
+      "id": "text",
+      "source": "text",
+      "target": "text",
+      "d": "text",
+      "weight": "number",
+      "latency_ms": "number",
+      "same_community": "bool"
+    },
+    "HeatCell": {
+      "id": "text",
+      "day_label": "text",
+      "day_idx": "number",
+      "month_label": "text",
+      "month_idx": "number",
+      "value": "number",
+      "bucket": "number",
+      "deployments": "number",
+      "incidents": "number",
+      "x": "number",
+      "y": "number",
+      "note": "text"
+    },
+    "MapRegion": {
+      "id": "text",
+      "code": "text",
+      "name": "text",
+      "cluster": "text",
+      "path_d": "text",
+      "cx": "number",
+      "cy": "number",
+      "adoption_pct": "number",
+      "throughput_tb": "number",
+      "latency_ms": "number",
+      "adoption_bin": "number",
+      "throughput_bin": "number",
+      "latency_bin": "number",
+      "nodes_count": "number",
+      "note": "text"
+    },
+    "D3Dataset": {
+      "title": "text",
+      "updated_at": "text",
+      "line_points": {
+        "list": {
+          "record": "LinePoint"
+        }
+      },
+      "line_paths": {
+        "list": {
+          "record": "LineSeriesPath"
+        }
+      },
+      "bar_groups": {
+        "list": {
+          "record": "BarGroup"
+        }
+      },
+      "scatter_points": {
+        "list": {
+          "record": "ScatterPoint"
+        }
+      },
+      "scatter_trend_x1": "number",
+      "scatter_trend_y1": "number",
+      "scatter_trend_x2": "number",
+      "scatter_trend_y2": "number",
+      "treemap_groups": {
+        "list": {
+          "record": "TreemapGroup"
+        }
+      },
+      "treemap_tiles": {
+        "list": {
+          "record": "TreemapTile"
+        }
+      },
+      "donut_slices": {
+        "list": {
+          "record": "DonutSlice"
+        }
+      },
+      "force_nodes": {
+        "list": {
+          "record": "ForceNode"
+        }
+      },
+      "force_edges": {
+        "list": {
+          "record": "ForceEdge"
+        }
+      },
+      "heat_cells": {
+        "list": {
+          "record": "HeatCell"
+        }
+      },
+      "map_regions": {
+        "list": {
+          "record": "MapRegion"
+        }
+      }
+    }
+  },
+  "capabilities": {
+    "set_active_chart": {
+      "store": "viz_state",
+      "field": "active_chart"
+    },
+    "set_selected_chart": {
+      "store": "viz_state",
+      "field": "selected_chart"
+    },
+    "set_selected_id": {
+      "store": "viz_state",
+      "field": "selected_id"
+    },
+    "set_highlight_division": {
+      "store": "viz_state",
+      "field": "highlight_division"
+    },
+    "set_selection": {
+      "store": "viz_state",
+      "field": "selection"
+    }
+  },
+  "actors": {
+    "nav_bar": {
+      "reads": [
+        "viz_state"
+      ],
+      "uses": [
+        "set_active_chart",
+        "set_highlight_division"
+      ]
+    },
+    "d3_canvas": {
+      "reads": [
+        "viz_state"
+      ],
+      "uses": [
+        "load_d3_dataset",
+        "set_active_chart",
+        "set_selected_chart",
+        "set_selected_id",
+        "set_highlight_division",
+        "set_selection"
+      ]
+    },
+    "inspector_panel": {
+      "reads": [
+        "viz_state"
+      ],
+      "uses": [
+        "load_d3_dataset",
+        "set_active_chart",
+        "set_selected_chart",
+        "set_selected_id",
+        "set_highlight_division",
+        "set_selection"
+      ]
+    }
+  },
+  "operations": {
+    "load_d3_dataset": {
+      "binding": "load_d3_dataset",
+      "kind": "query",
+      "input": {
+        "record": "Empty"
+      },
+      "output": {
+        "record": "D3Dataset"
+      },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "load_d3_dataset": {
+      "transport": "json",
+      "path": "/api/d3/dataset"
+    }
+  }
+}

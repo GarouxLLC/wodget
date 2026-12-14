@@ -206,7 +206,8 @@
                 "history_watch",
                 "history_push",
                 "history_replace",
-                "canvas_points"
+                "canvas_points",
+                "force_graph"
               ]
             },
             "binding_digest": {

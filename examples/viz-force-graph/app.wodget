@@ -1,0 +1,784 @@
+// Interactive 60 fps D3-style Force-Directed Graph Studio in Wodget WASM.
+// Demonstrates the confined `force_graph` host view adapter (boundary B19)
+// paired with least-privilege WebAssembly actors and a brokered JSON dataset API.
+app "Wodget Force Graph Studio · Interactive 60 fps D3 Force Layout" {
+  import "./theme.wodget";
+
+  layout force-studio-root;
+
+  // --- Data & View Contracts ---
+  record DatasetQuery {
+    dataset_id: text;
+  }
+
+  record GraphNodeData {
+    id: text;
+    label: text;
+    group: text;
+    radius: number;
+    weight: number;
+    x: number;
+    y: number;
+    summary: text;
+  }
+
+  record GraphLinkData {
+    id: text;
+    source: text;
+    target: text;
+    weight: number;
+    label: text;
+  }
+
+  record GraphDataset {
+    dataset_id: text;
+    title: text;
+    subtitle: text;
+    groups: list<text>;
+    nodes: list<GraphNodeData>;
+    links: list<GraphLinkData>;
+  }
+
+  record ForceNode {
+    id: text;
+    label: text;
+    group: text;
+    radius: number;
+    weight: number;
+    x: number;
+    y: number;
+    pinned: bool;
+    highlighted: bool;
+    dimmed: bool;
+  }
+
+  record ForceLink {
+    id: text;
+    source: text;
+    target: text;
+    weight: number;
+    label: text;
+    highlighted: bool;
+    dimmed: bool;
+  }
+
+  record ForceGraphScene {
+    nodes: list<ForceNode>;
+    links: list<ForceLink>;
+    selected_node: text;
+    selected_link: text;
+    charge: number;
+    link_distance: number;
+    gravity: number;
+    collision: number;
+    show_labels: bool;
+    show_arrows: bool;
+    paused: bool;
+    command: text;
+    command_seq: number;
+  }
+
+  record ForceGraphEvent {
+    kind: text;
+    node_id: text;
+    link_id: text;
+    x: number;
+    y: number;
+    pinned: bool;
+  }
+
+  // --- Shared Application Store ---
+  data graph_state {
+    dataset_id: text = "mesh";
+    selected_node: text = "";
+    selected_link: text = "";
+    isolation_hops: number = 0;
+    active_group: text = "All";
+    search_query: text = "";
+    pinned_ids: list<text> = [];
+    added_nodes: list<GraphNodeData> = [];
+    added_links: list<GraphLinkData> = [];
+    command: text = "";
+    command_seq: number = 0;
+  }
+
+  capability set_dataset_id writes graph_state.dataset_id;
+  capability set_selected_node writes graph_state.selected_node;
+  capability set_selected_link writes graph_state.selected_link;
+  capability set_isolation_hops writes graph_state.isolation_hops;
+  capability set_active_group writes graph_state.active_group;
+  capability set_search_query writes graph_state.search_query;
+  capability set_pinned_ids writes graph_state.pinned_ids;
+  capability set_added_nodes writes graph_state.added_nodes;
+  capability set_added_links writes graph_state.added_links;
+  capability set_command writes graph_state.command;
+  capability set_command_seq writes graph_state.command_seq;
+
+  capability load_graph query(DatasetQuery) -> GraphDataset;
+  capability render_graph view(ForceGraphScene) -> ForceGraphEvent;
+
+  // --- Pure Graph Topology & Neighborhood Helpers ---
+  fn add_unique(ids: list<text>, id: text) -> list<text> =
+    if any(ids, x => x == id) then ids else append(ids, id);
+
+  fn remove_id(ids: list<text>, id: text) -> list<text> =
+    filter(ids, x => x != id);
+
+  fn concat_nodes(a: list<GraphNodeData>, b: list<GraphNodeData>) -> list<GraphNodeData> =
+    fold(b, a, (acc, n) => append(acc, n));
+
+  fn concat_links(a: list<GraphLinkData>, b: list<GraphLinkData>) -> list<GraphLinkData> =
+    fold(b, a, (acc, l) => append(acc, l));
+
+  fn direct_neighbors(links: list<GraphLinkData>, id: text) -> list<text> =
+    fold(
+      links,
+      [id],
+      (acc, l) =>
+        if l.source == id then add_unique(acc, l.target)
+        else if l.target == id then add_unique(acc, l.source)
+        else acc
+    );
+
+  fn two_hop_neighbors(links: list<GraphLinkData>, hop1: list<text>) -> list<text> =
+    fold(
+      links,
+      hop1,
+      (acc, l) =>
+        if any(hop1, h => h == l.source) then add_unique(acc, l.target)
+        else if any(hop1, h => h == l.target) then add_unique(acc, l.source)
+        else acc
+    );
+
+  fn node_degree(links: list<GraphLinkData>, id: text) -> number =
+    length(filter(links, l => l.source == id || l.target == id));
+
+  fn node_matches_search(n: GraphNodeData, q: text) -> bool =
+    if trim(q) == "" then true
+    else contains(lower_ascii(n.label), lower_ascii(trim(q)))
+      || contains(lower_ascii(n.id), lower_ascii(trim(q)))
+      || contains(lower_ascii(n.group), lower_ascii(trim(q)));
+
+  fn empty_dataset() -> GraphDataset = GraphDataset {
+    dataset_id: "mesh",
+    title: "Loading Graph…",
+    subtitle: "Fetching synthetic network topology via verified WASM broker.",
+    groups: [],
+    nodes: [],
+    links: []
+  };
+
+  fn empty_node() -> GraphNodeData = GraphNodeData {
+    id: "",
+    label: "",
+    group: "",
+    radius: 14,
+    weight: 0,
+    x: 0,
+    y: 0,
+    summary: ""
+  };
+
+  fn empty_link() -> GraphLinkData = GraphLinkData {
+    id: "",
+    source: "",
+    target: "",
+    weight: 0,
+    label: ""
+  };
+
+  // =========================================================================
+  // ACTOR 1: Top Header & Dataset Switcher (Zero Network Grants)
+  // =========================================================================
+  actor graph_header {
+    reads graph_state;
+    uses set_dataset_id, set_selected_node, set_selected_link, set_isolation_hops, set_active_group, set_search_query, set_pinned_ids, set_added_nodes, set_added_links;
+
+    action select_dataset(id: text) {
+      invoke set_dataset_id(id);
+      invoke set_selected_node("");
+      invoke set_selected_link("");
+      invoke set_isolation_hops(0);
+      invoke set_active_group("All");
+      invoke set_search_query("");
+      invoke set_pinned_ids([]);
+      invoke set_added_nodes([]);
+      invoke set_added_links([]);
+    }
+
+    view {
+      <header class="studio-header">
+        <div class="header-inner">
+          <div class="brand-group">
+            <div class="brand-icon">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="#ffffff" stroke-width="2">
+                <circle cx="6" cy="12" r="2.5"></circle>
+                <circle cx="18" cy="6" r="2.5"></circle>
+                <circle cx="18" cy="18" r="2.5"></circle>
+                <line x1="8.3" y1="10.9" x2="15.7" y2="7.1"></line>
+                <line x1="8.3" y1="13.1" x2="15.7" y2="16.9"></line>
+                <line x1="18" y1="8.5" x2="18" y2="15.5"></line>
+              </svg>
+            </div>
+            <div>
+              <div class="brand-title">D3 Force Graph Studio</div>
+              <div class="brand-sub">60 fps Verlet Physics · Confined B19 View Adapter · Pure WASM Actors</div>
+            </div>
+          </div>
+
+          <nav class="dataset-switch" aria-label="Graph datasets">
+            <button type="button" class={if graph_state.dataset_id == "mesh" then "ds-pill active" else "ds-pill"} on:click={select_dataset("mesh")}>
+              Microservice Mesh (38)
+            </button>
+            <button type="button" class={if graph_state.dataset_id == "citations" then "ds-pill active" else "ds-pill"} on:click={select_dataset("citations")}>
+              AI Research Citations (42)
+            </button>
+            <button type="button" class={if graph_state.dataset_id == "supply" then "ds-pill active" else "ds-pill"} on:click={select_dataset("supply")}>
+              Global Supply Network (36)
+            </button>
+          </nav>
+
+          <div class="header-badges">
+            <span class="meta-pill green">0 B app.js · 0 B ses.js</span>
+            <span class="meta-pill">Pinned: {length(graph_state.pinned_ids)}</span>
+          </div>
+        </div>
+      </header>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 2: Physics Controls, 60 fps Interactive Canvas & Live Inspector
+  // =========================================================================
+  actor graph_workspace {
+    reads graph_state;
+    uses load_graph, render_graph, set_selected_node, set_selected_link, set_isolation_hops, set_active_group, set_search_query, set_pinned_ids, set_added_nodes, set_added_links, set_command, set_command_seq;
+
+    // Live D3-style physics parameters
+    state charge: number = -340;
+    state link_distance: number = 105;
+    state gravity: number = 0.045;
+    state collision: number = 10;
+    state show_labels: bool = true;
+    state show_arrows: bool = true;
+    state paused: bool = false;
+    state last_gesture: text = "Ready — drag any node to pin, scroll to zoom, drag background to pan.";
+
+    // Live node creator form state
+    state new_label: text = "";
+    state new_group: text = "core";
+    state new_target: text = "";
+    state new_link_label: text = "rpc/stream";
+    state add_notice: text = "";
+    state next_custom_seq: number = 1;
+
+    resource dataset_res: GraphDataset = load_graph(DatasetQuery { dataset_id: graph_state.dataset_id });
+
+    derive ds: GraphDataset = value_or(dataset_res.data, empty_dataset());
+    derive all_nodes: list<GraphNodeData> = concat_nodes(ds.nodes, graph_state.added_nodes);
+    derive all_links: list<GraphLinkData> = concat_links(ds.links, graph_state.added_links);
+
+    derive visible_nodes_raw: list<GraphNodeData> =
+      filter(
+        all_nodes,
+        n => (graph_state.active_group == "All" || n.group == graph_state.active_group)
+          && node_matches_search(n, graph_state.search_query)
+      );
+
+    derive visible_links_raw: list<GraphLinkData> =
+      filter(
+        all_links,
+        l => any(visible_nodes_raw, n => n.id == l.source)
+          && any(visible_nodes_raw, n => n.id == l.target)
+      );
+
+    derive hop1_ids: list<text> =
+      if graph_state.selected_node != "" then direct_neighbors(visible_links_raw, graph_state.selected_node)
+      else [];
+
+    derive focus_ids: list<text> =
+      if graph_state.selected_node == "" || graph_state.isolation_hops == 0 then []
+      else if graph_state.isolation_hops == 1 then hop1_ids
+      else two_hop_neighbors(visible_links_raw, hop1_ids);
+
+    derive has_isolation: bool = graph_state.selected_node != "" && graph_state.isolation_hops > 0;
+
+    derive scene: ForceGraphScene = ForceGraphScene {
+      nodes: map(
+        visible_nodes_raw,
+        n => ForceNode {
+          id: n.id,
+          label: n.label,
+          group: n.group,
+          radius: n.radius,
+          weight: n.weight,
+          x: n.x,
+          y: n.y,
+          pinned: any(graph_state.pinned_ids, p => p == n.id),
+          highlighted: n.id == graph_state.selected_node || (has_isolation && any(focus_ids, f => f == n.id)),
+          dimmed: has_isolation && !any(focus_ids, f => f == n.id)
+        }
+      ),
+      links: map(
+        visible_links_raw,
+        l => ForceLink {
+          id: l.id,
+          source: l.source,
+          target: l.target,
+          weight: l.weight,
+          label: l.label,
+          highlighted: l.id == graph_state.selected_link
+            || (graph_state.selected_node != "" && (l.source == graph_state.selected_node || l.target == graph_state.selected_node))
+            || (has_isolation && any(focus_ids, f => f == l.source) && any(focus_ids, f => f == l.target)),
+          dimmed: has_isolation && !(any(focus_ids, f => f == l.source) && any(focus_ids, f => f == l.target))
+        }
+      ),
+      selected_node: graph_state.selected_node,
+      selected_link: graph_state.selected_link,
+      charge: charge,
+      link_distance: link_distance,
+      gravity: gravity,
+      collision: collision,
+      show_labels: show_labels,
+      show_arrows: show_arrows,
+      paused: paused,
+      command: graph_state.command,
+      command_seq: graph_state.command_seq
+    };
+
+    derive selected_node_opt: option<GraphNodeData> =
+      if graph_state.selected_node != "" then find(all_nodes, n => n.id == graph_state.selected_node)
+      else null;
+
+    derive active_node: GraphNodeData = value_or(selected_node_opt, empty_node());
+
+    derive selected_link_opt: option<GraphLinkData> =
+      if graph_state.selected_link != "" then find(all_links, l => l.id == graph_state.selected_link)
+      else null;
+
+    derive active_link: GraphLinkData = value_or(selected_link_opt, empty_link());
+
+    derive active_neighbors: list<GraphNodeData> =
+      if graph_state.selected_node == "" then []
+      else filter(
+        all_nodes,
+        n => n.id != graph_state.selected_node && any(hop1_ids, h => h == n.id)
+      );
+
+    derive top_hubs: list<GraphNodeData> =
+      take(sort_desc_by(visible_nodes_raw, n => n.weight), 6);
+
+    derive default_target_id: text =
+      if new_target != "" then new_target
+      else if graph_state.selected_node != "" then graph_state.selected_node
+      else value_or(item_at(all_nodes, 0), empty_node()).id;
+
+    // --- Event Handler from Confined 60 fps Canvas View ---
+    action handle_graph_event(ev: ForceGraphEvent) {
+      if (ev.kind == "select_node") {
+        invoke set_selected_node(ev.node_id);
+        invoke set_selected_link("");
+        set last_gesture = "Selected node " + ev.node_id + " at (" + text(ev.x) + ", " + text(ev.y) + ")";
+      } else {
+        if (ev.kind == "pin_node") {
+          invoke set_selected_node(ev.node_id);
+          invoke set_selected_link("");
+          invoke set_pinned_ids(add_unique(graph_state.pinned_ids, ev.node_id));
+          set last_gesture = "Dragged & pinned " + ev.node_id + " at (" + text(ev.x) + ", " + text(ev.y) + ")";
+        } else {
+          if (ev.kind == "unpin_node") {
+            invoke set_pinned_ids(remove_id(graph_state.pinned_ids, ev.node_id));
+            set last_gesture = "Unpinned " + ev.node_id + " — physics reheated";
+          } else {
+            if (ev.kind == "select_link") {
+              invoke set_selected_link(ev.link_id);
+              invoke set_selected_node("");
+              set last_gesture = "Selected link " + ev.link_id;
+            } else {
+              if (ev.kind == "clear") {
+                invoke set_selected_node("");
+                invoke set_selected_link("");
+                invoke set_isolation_hops(0);
+                set last_gesture = "Cleared selection";
+              }
+            }
+          }
+        }
+      }
+    }
+
+    action issue_cmd(cmd: text) {
+      invoke set_command(cmd);
+      invoke set_command_seq(graph_state.command_seq + 1);
+    }
+
+    action pick_group(g: text) {
+      invoke set_active_group(g);
+    }
+
+    action edit_search(v: text) {
+      invoke set_search_query(v);
+    }
+
+    action set_hops(h: number) {
+      invoke set_isolation_hops(h);
+    }
+
+    action select_and_focus(id: text) {
+      invoke set_selected_node(id);
+      invoke set_selected_link("");
+      invoke set_command("focus:" + id);
+      invoke set_command_seq(graph_state.command_seq + 1);
+      set last_gesture = "Focused camera on " + id;
+    }
+
+    action toggle_pin_selected() {
+      if (graph_state.selected_node != "") {
+        if (any(graph_state.pinned_ids, p => p == graph_state.selected_node)) {
+          invoke set_pinned_ids(remove_id(graph_state.pinned_ids, graph_state.selected_node));
+          invoke set_command("reheat");
+          invoke set_command_seq(graph_state.command_seq + 1);
+          set last_gesture = "Unpinned " + graph_state.selected_node;
+        } else {
+          invoke set_pinned_ids(add_unique(graph_state.pinned_ids, graph_state.selected_node));
+          set last_gesture = "Pinned " + graph_state.selected_node;
+        }
+      }
+    }
+
+    action unpin_all() {
+      invoke set_pinned_ids([]);
+      invoke set_command("unpin_all");
+      invoke set_command_seq(graph_state.command_seq + 1);
+      set last_gesture = "Released all pinned nodes & reheated simulation";
+    }
+
+    // Physics parameter steppers
+    action charge_more() { if (charge > -900) { set charge = charge - 80; } }
+    action charge_less() { if (charge < -100) { set charge = charge + 80; } }
+    action dist_more() { if (link_distance < 220) { set link_distance = link_distance + 15; } }
+    action dist_less() { if (link_distance > 55) { set link_distance = link_distance - 15; } }
+    action grav_more() { if (gravity < 0.14) { set gravity = gravity + 0.015; } }
+    action grav_less() { if (gravity > 0.015) { set gravity = gravity - 0.015; } }
+    action col_more() { if (collision < 32) { set collision = collision + 4; } }
+    action col_less() { if (collision > 0) { set collision = collision - 4; } }
+
+    action toggle_labels(c: bool) { set show_labels = c; }
+    action toggle_arrows(c: bool) { set show_arrows = c; }
+    action toggle_pause() { set paused = !paused; }
+
+    action reset_physics() {
+      set charge = -340;
+      set link_distance = 105;
+      set gravity = 0.045;
+      set collision = 10;
+      set paused = false;
+      invoke set_command("reheat");
+      invoke set_command_seq(graph_state.command_seq + 1);
+      set last_gesture = "Reset physics parameters & reheated simulation";
+    }
+
+    action edit_new_label(v: text) { set new_label = v; }
+    action edit_new_group(v: text) { set new_group = v; }
+    action edit_new_target(v: text) { set new_target = v; }
+    action edit_new_link_label(v: text) { set new_link_label = v; }
+
+    action add_live_node() {
+      set add_notice = "";
+      if (trim(new_label) != "" && default_target_id != "") {
+        invoke set_added_nodes(
+          append(
+            graph_state.added_nodes,
+            GraphNodeData {
+              id: "custom-" + text(next_custom_seq),
+              label: trim(new_label),
+              group: new_group,
+              radius: 17,
+              weight: 68,
+              x: 35,
+              y: -25,
+              summary: "User-injected live node connected to " + default_target_id + " via " + trim(new_link_label) + "."
+            }
+          )
+        );
+        invoke set_added_links(
+          append(
+            graph_state.added_links,
+            GraphLinkData {
+              id: "custom-link-" + text(next_custom_seq),
+              source: "custom-" + text(next_custom_seq),
+              target: default_target_id,
+              weight: 8,
+              label: if trim(new_link_label) == "" then "custom" else trim(new_link_label)
+            }
+          )
+        );
+        invoke set_selected_node("custom-" + text(next_custom_seq));
+        set add_notice = "Spawned " + trim(new_label) + " -> " + default_target_id;
+        set last_gesture = "Spawned live node " + trim(new_label) + " into Verlet simulation";
+        set next_custom_seq = next_custom_seq + 1;
+        set new_label = "";
+      }
+    }
+
+    view {
+      <main class="workspace-shell">
+        <aside class="panel rail" aria-label="Graph filters and physics controls">
+          <div>
+            <div class="section-label">Search &amp; Filter Nodes</div>
+            <label class="field-stack">
+              <input
+                type="search"
+                aria-label="Filter nodes by label or community"
+                placeholder="Filter nodes (e.g. gateway, auth)..."
+                value={graph_state.search_query}
+                on:input={edit_search(event.value)}
+              >
+            </label>
+          </div>
+
+          <div>
+            <div class="section-label">Community Cluster</div>
+            <div class="chip-wrap">
+              <button type="button" class={if graph_state.active_group == "All" then "chip-btn active" else "chip-btn"} on:click={pick_group("All")}>All</button>
+              {#each ds.groups as g key g}
+                <button type="button" class={if graph_state.active_group == g then "chip-btn active" else "chip-btn"} on:click={pick_group(g)}>
+                  <span class={"dot dot-" + g}></span>
+                  <span>{g}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <hr class="divider">
+
+          <div>
+            <div class="section-label">Verlet Force Physics</div>
+            <div class="slider-stack">
+              <div class="slider-row">
+                <div class="slider-head"><span>Charge Repulsion</span><span class="slider-val">{charge}</span></div>
+                <div class="step-controls">
+                  <button type="button" class="step-btn" aria-label="Increase repulsion" on:click={charge_more()}>−</button>
+                  <div class="meter-track"><div class="meter-fill"></div></div>
+                  <button type="button" class="step-btn" aria-label="Decrease repulsion" on:click={charge_less()}>+</button>
+                </div>
+              </div>
+
+              <div class="slider-row">
+                <div class="slider-head"><span>Link Distance</span><span class="slider-val">{link_distance} px</span></div>
+                <div class="step-controls">
+                  <button type="button" class="step-btn" aria-label="Shorter links" on:click={dist_less()}>−</button>
+                  <div class="meter-track"><div class="meter-fill"></div></div>
+                  <button type="button" class="step-btn" aria-label="Longer links" on:click={dist_more()}>+</button>
+                </div>
+              </div>
+
+              <div class="slider-row">
+                <div class="slider-head"><span>Center Gravity</span><span class="slider-val">{round(gravity * 1000)}%</span></div>
+                <div class="step-controls">
+                  <button type="button" class="step-btn" aria-label="Less gravity" on:click={grav_less()}>−</button>
+                  <div class="meter-track"><div class="meter-fill"></div></div>
+                  <button type="button" class="step-btn" aria-label="More gravity" on:click={grav_more()}>+</button>
+                </div>
+              </div>
+
+              <div class="slider-row">
+                <div class="slider-head"><span>Collision Padding</span><span class="slider-val">{collision} px</span></div>
+                <div class="step-controls">
+                  <button type="button" class="step-btn" aria-label="Less collision padding" on:click={col_less()}>−</button>
+                  <div class="meter-track"><div class="meter-fill"></div></div>
+                  <button type="button" class="step-btn" aria-label="More collision padding" on:click={col_more()}>+</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="toggle-list">
+            <label class="check-label">
+              <input type="checkbox" checked={show_labels} on:input={toggle_labels(event.checked)}>
+              <span>Show node labels</span>
+            </label>
+            <label class="check-label">
+              <input type="checkbox" checked={show_arrows} on:input={toggle_arrows(event.checked)}>
+              <span>Show directional arrows</span>
+            </label>
+          </div>
+
+          <div class="btn-grid">
+            <button type="button" class="btn-primary" on:click={issue_cmd("reheat")}>Reheat</button>
+            <button type="button" class="btn-secondary" on:click={toggle_pause()}>{if paused then "Resume" else "Pause"}</button>
+            <button type="button" class="btn-secondary" on:click={unpin_all()}>Unpin All</button>
+            <button type="button" class="btn-secondary" on:click={reset_physics()}>Defaults</button>
+          </div>
+        </aside>
+
+        <div>
+          <div class="kpi-strip">
+            <div class="kpi-box">
+              <div class="kpi-label">Visible Nodes</div>
+              <div class="kpi-val">{length(visible_nodes_raw)}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Active Links</div>
+              <div class="kpi-val">{length(visible_links_raw)}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Pinned Nodes</div>
+              <div class="kpi-val">{length(graph_state.pinned_ids)}</div>
+            </div>
+            <div class="kpi-box">
+              <div class="kpi-label">Isolation Mode</div>
+              <div class="kpi-val">{if graph_state.isolation_hops == 0 then "Full" else text(graph_state.isolation_hops) + "-Hop"}</div>
+            </div>
+          </div>
+
+          <section class="panel stage-card" aria-label="Interactive force graph stage">
+            <div class="stage-toolbar">
+              <div class="stage-title-wrap">
+                <h1 class="stage-title">{ds.title}</h1>
+                <p class="stage-sub">{ds.subtitle}</p>
+              </div>
+              <div class="stage-actions">
+                <button type="button" class="btn-secondary" on:click={issue_cmd("zoom_in")}>Zoom +</button>
+                <button type="button" class="btn-secondary" on:click={issue_cmd("zoom_out")}>Zoom −</button>
+                <button type="button" class="btn-secondary" on:click={issue_cmd("fit")}>Fit View</button>
+                <button type="button" class={if graph_state.isolation_hops == 0 then "chip-btn active" else "chip-btn"} on:click={set_hops(0)}>All</button>
+                <button type="button" class={if graph_state.isolation_hops == 1 then "chip-btn active" else "chip-btn"} on:click={set_hops(1)}>1-Hop</button>
+                <button type="button" class={if graph_state.isolation_hops == 2 then "chip-btn active" else "chip-btn"} on:click={set_hops(2)}>2-Hop</button>
+              </div>
+            </div>
+
+            <div class="canvas-host-wrap">
+              <host
+                capability="render_graph"
+                value={scene}
+                on:event={handle_graph_event(event)}
+                aria-label="Interactive D3 force-directed graph canvas"
+              ></host>
+            </div>
+
+            <div class="stage-footer">
+              <span>{last_gesture}</span>
+              <span>Confined B19 host canvas · Zero network access · Keyboard: ←/→ select, +/-/0 zoom</span>
+            </div>
+          </section>
+        </div>
+
+        <aside class="panel inspector-card" aria-label="Node inspector and live graph mutator">
+          <div>
+            <div class="section-label">Selection Inspector</div>
+            {#if has_value(selected_node_opt)}
+              <div class="inspector-box">
+                <div class="node-badge-row">
+                  <span class="node-name">{active_node.label}</span>
+                  <span class="group-tag">{active_node.group}</span>
+                </div>
+                <p class="stage-sub">{active_node.summary}</p>
+                <div class="stat-pair">
+                  <div class="mini-stat">
+                    <div class="mini-stat-label">Degree</div>
+                    <div class="mini-stat-num">{node_degree(all_links, active_node.id)} links</div>
+                  </div>
+                  <div class="mini-stat">
+                    <div class="mini-stat-label">Weight</div>
+                    <div class="mini-stat-num">{active_node.weight}</div>
+                  </div>
+                </div>
+                {#if any(graph_state.pinned_ids, p => p == active_node.id)}
+                  <span class="pin-tag">Pinned in place (double-click node to release)</span>
+                {/if}
+                <div class="btn-grid">
+                  <button type="button" class="btn-primary" on:click={select_and_focus(active_node.id)}>Focus Camera</button>
+                  <button type="button" class="btn-secondary" on:click={toggle_pin_selected()}>
+                    {if any(graph_state.pinned_ids, p => p == active_node.id) then "Unpin" else "Pin Node"}
+                  </button>
+                </div>
+
+                <div class="section-label">Connected Neighbors ({length(active_neighbors)})</div>
+                <div class="neighbor-list">
+                  {#each active_neighbors as nb key nb.id}
+                    <button type="button" class="neighbor-btn" on:click={select_and_focus(nb.id)}>
+                      <span>{nb.label}</span>
+                      <span class="group-tag">{nb.group}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {:else}
+              {#if has_value(selected_link_opt)}
+                <div class="inspector-box">
+                  <div class="node-badge-row">
+                    <span class="node-name">{active_link.label}</span>
+                    <span class="group-tag">Weight {active_link.weight}</span>
+                  </div>
+                  <p class="stage-sub">Directed flow from <strong>{active_link.source}</strong> to <strong>{active_link.target}</strong>.</p>
+                  <div class="btn-grid">
+                    <button type="button" class="btn-secondary" on:click={select_and_focus(active_link.source)}>Go to Source</button>
+                    <button type="button" class="btn-secondary" on:click={select_and_focus(active_link.target)}>Go to Target</button>
+                  </div>
+                </div>
+              {:else}
+                <div class="inspector-box">
+                  <div class="node-name">No node or edge selected</div>
+                  <p class="stage-sub">Click or drag any node on the canvas to inspect its neighborhood, pin coordinates, or isolate 1-hop / 2-hop clusters.</p>
+                </div>
+              {/if}
+            {/if}
+          </div>
+
+          <hr class="divider">
+
+          <div>
+            <div class="section-label">Inject Live Node into Physics</div>
+            <div class="inspector-box">
+              <label class="field-stack">
+                <span>Node Name</span>
+                <input type="text" placeholder="e.g. Zero-Trust Proxy" value={new_label} on:input={edit_new_label(event.value)}>
+              </label>
+              <label class="field-stack">
+                <span>Community</span>
+                <select value={new_group} on:change={edit_new_group(event.value)}>
+                  {#each ds.groups as g key g}
+                    <option value={g}>{g}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field-stack">
+                <span>Connect to Hub</span>
+                <select value={default_target_id} on:change={edit_new_target(event.value)}>
+                  {#each top_hubs as h key h.id}
+                    <option value={h.id}>{h.label}</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="field-stack">
+                <span>Edge Label</span>
+                <input type="text" value={new_link_label} on:input={edit_new_link_label(event.value)}>
+              </label>
+              {#if add_notice != ""}
+                <div class="notice-ok">{add_notice}</div>
+              {/if}
+              <button type="button" class="btn-primary" disabled={trim(new_label) == ""} on:click={add_live_node()}>
+                Spawn &amp; Connect Node
+              </button>
+            </div>
+          </div>
+
+          <hr class="divider">
+
+          <div>
+            <div class="section-label">Top Network Hubs</div>
+            <div class="neighbor-list">
+              {#each top_hubs as hub key hub.id}
+                <button type="button" class="neighbor-btn" on:click={select_and_focus(hub.id)}>
+                  <span>{hub.label}</span>
+                  <span class="group-tag">{hub.weight}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        </aside>
+      </main>
+    }
+  }
+}

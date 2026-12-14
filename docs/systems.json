@@ -22,6 +22,7 @@
                                           "src/backends/wasm/dom_shell/core.rs",
                                           "src/backends/wasm/dom_shell/documents.rs",
                                           "src/backends/wasm/dom_shell/drag.rs",
+                                          "src/backends/wasm/dom_shell/force_graph.rs",
                                           "src/backends/wasm/dom_shell/history.rs",
                                           "src/backends/wasm/dom_shell/services.rs",
                                           "src/backends/wasm/dom_shell/timers.rs",

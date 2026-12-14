@@ -1,0 +1,1446 @@
+// Scientific-grade Plotly Visualization Studio compiled to pure WebAssembly (0 B app.js, 0 B ses.js).
+app "Plotly Studio · Scientific WASM Visualization Gallery" {
+  import "./theme.wodget";
+
+  layout plotly-root;
+
+  // --- Shared typed domain records ---
+  record Empty {}
+
+  record InspectionCard {
+    chart: text;
+    item_id: text;
+    trace: text;
+    title: text;
+    summary: text;
+    k1: text;
+    v1: text;
+    k2: text;
+    v2: text;
+    k3: text;
+    v3: text;
+    k4: text;
+    v4: text;
+  }
+
+  record CandleBar {
+    id: text;
+    idx: number;
+    date: text;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    volume: number;
+    pct_change: number;
+    sma7: number;
+    sma20: number;
+    is_up: bool;
+  }
+
+  record BoxCohort {
+    id: text;
+    label: text;
+    n: number;
+    min_v: number;
+    q1: number;
+    median: number;
+    q3: number;
+    max_v: number;
+    mean_v: number;
+    iqr: number;
+    std_dev: number;
+    cx: number;
+    y_min: number;
+    y_q1: number;
+    y_med: number;
+    y_q3: number;
+    y_max: number;
+    y_mean: number;
+    color_class: text;
+  }
+
+  record BoxSample {
+    id: text;
+    cohort_id: text;
+    jx: number;
+    jy: number;
+    val: number;
+    is_outlier: bool;
+    color_class: text;
+  }
+
+  record HeatmapCell {
+    id: text;
+    row: number;
+    col: number;
+    x_val: number;
+    y_val: number;
+    z_val: number;
+    grad: number;
+    bin: number;
+    rx: number;
+    ry: number;
+  }
+
+  record ContourLine {
+    id: text;
+    level: text;
+    path_d: text;
+  }
+
+  record RadarAxis {
+    id: text;
+    label: text;
+    unit: text;
+    x2: number;
+    y2: number;
+    lx: number;
+    ly: number;
+    wasm_score: number;
+    ses_score: number;
+    spa_score: number;
+    wasm_raw: text;
+    ses_raw: text;
+    spa_raw: text;
+  }
+
+  record RadarTrace {
+    id: text;
+    name: text;
+    polygon_points: text;
+    avg_score: number;
+    css_class: text;
+  }
+
+  record RadarVertex {
+    id: text;
+    trace_id: text;
+    axis_id: text;
+    cx: number;
+    cy: number;
+    score: number;
+  }
+
+  record WaterfallStep {
+    id: text;
+    scenario: text;
+    idx: number;
+    label: text;
+    kind: text;
+    delta: number;
+    start_val: number;
+    end_val: number;
+    delta_label: text;
+    pct_impact: text;
+    bx: number;
+    by: number;
+    bh: number;
+    label_y: number;
+    connector_d: text;
+  }
+
+  record FunnelStage {
+    id: text;
+    segment: text;
+    idx: number;
+    label: text;
+    count: number;
+    count_label: text;
+    step_pct: number;
+    cum_pct: number;
+    drop_count: number;
+    median_time: text;
+    poly_points: text;
+    cy: number;
+    css_class: text;
+  }
+
+  record SurfaceEdge {
+    id: text;
+    x1: number;
+    y1: number;
+    z1: number;
+    x2: number;
+    y2: number;
+    z2: number;
+    band: text;
+  }
+
+  record Scatter3dPoint {
+    id: text;
+    label: text;
+    cluster: text;
+    x: number;
+    y: number;
+    z: number;
+    energy: number;
+    css_class: text;
+  }
+
+  record GaugeMetric {
+    id: text;
+    mode: text;
+    label: text;
+    value_label: text;
+    target_label: text;
+    delta_label: text;
+    status: text;
+    cx: number;
+    cy: number;
+    track_d: text;
+    fill_d: text;
+    target_x1: number;
+    target_y1: number;
+    target_x2: number;
+    target_y2: number;
+    sla_note: text;
+  }
+
+  record BulletMetric {
+    id: text;
+    mode: text;
+    label: text;
+    value_label: text;
+    target_label: text;
+    delta_label: text;
+    status: text;
+    ry: number;
+    band_low_w: number;
+    band_mid_w: number;
+    band_high_w: number;
+    bar_w: number;
+    target_x: number;
+    sla_note: text;
+  }
+
+  record PlotlyDataset {
+    dataset_version: text;
+    generated_note: text;
+    candles: list<CandleBar>;
+    box_cohorts: list<BoxCohort>;
+    box_samples: list<BoxSample>;
+    heatmap_cells: list<HeatmapCell>;
+    contour_lines: list<ContourLine>;
+    radar_rings: list<text>;
+    radar_axes: list<RadarAxis>;
+    radar_traces: list<RadarTrace>;
+    radar_vertices: list<RadarVertex>;
+    waterfall_steps: list<WaterfallStep>;
+    funnel_stages: list<FunnelStage>;
+    surface_edges: list<SurfaceEdge>;
+    scatter3d_points: list<Scatter3dPoint>;
+    gauges: list<GaugeMetric>;
+    bullets: list<BulletMetric>;
+  }
+
+  // --- Shared least-privilege studio store ---
+  data studio_state {
+    layout_mode: text = "grid";
+    active_chart: text = "all";
+    colorscale: text = "viridis";
+    inspection: InspectionCard = {
+      chart: "candlestick",
+      item_id: "D-90",
+      trace: "go.Candlestick + go.Bar",
+      title: "Plotly WASM Studio · Ready",
+      summary: "Click any candlestick session, box cohort, contour cell, radar vertex, waterfall step, funnel stage, 3D point, or indicator to inspect live trace data.",
+      k1: "Families",
+      v1: "8 Plotly Charts",
+      k2: "Runtime",
+      v2: "0 B app.js",
+      k3: "Colorscale",
+      v3: "Viridis",
+      k4: "Transport",
+      v4: "Brokered JSON"
+    };
+  }
+
+  // --- Scoped write & network capabilities ---
+  capability set_layout_mode writes studio_state.layout_mode;
+  capability set_active_chart writes studio_state.active_chart;
+  capability set_colorscale writes studio_state.colorscale;
+  capability set_inspection writes studio_state.inspection;
+
+  capability load_plotly_dataset query(Empty) -> PlotlyDataset;
+
+  // --- Pure scientific & geometric helpers (compiled to WASM) ---
+  fn min_n(a: number, b: number) -> number = if a < b then a else b;
+  fn max_n(a: number, b: number) -> number = if a > b then a else b;
+
+  fn empty_dataset() -> PlotlyDataset = PlotlyDataset {
+    dataset_version: "loading",
+    generated_note: "",
+    candles: [],
+    box_cohorts: [],
+    box_samples: [],
+    heatmap_cells: [],
+    contour_lines: [],
+    radar_rings: [],
+    radar_axes: [],
+    radar_traces: [],
+    radar_vertices: [],
+    waterfall_steps: [],
+    funnel_stages: [],
+    surface_edges: [],
+    scatter3d_points: [],
+    gauges: [],
+    bullets: []
+  };
+
+  fn default_inspection() -> InspectionCard = InspectionCard {
+    chart: "candlestick",
+    item_id: "D-90",
+    trace: "go.Candlestick + go.Bar",
+    title: "Plotly WASM Studio · Ready",
+    summary: "Click any SVG chart mark across all 8 Plotly visualization families to inspect exact coordinates and statistics.",
+    k1: "Families",
+    v1: "8 Plotly Charts",
+    k2: "Runtime",
+    v2: "0 B app.js",
+    k3: "Sandbox",
+    v3: "0 B ses.js",
+    k4: "Transport",
+    v4: "Brokered JSON"
+  };
+
+  // Chart 1: Candlestick coordinate mappers
+  fn tf_start(tf: text) -> number =
+    if tf == "30D" then 60
+    else if tf == "60D" then 30
+    else 0;
+
+  fn tf_step(tf: text) -> number =
+    if tf == "30D" then 17.4
+    else if tf == "60D" then 8.7
+    else 5.8;
+
+  fn tf_bar_w(tf: text) -> number =
+    if tf == "30D" then 10.6
+    else if tf == "60D" then 5.4
+    else 3.6;
+
+  fn candle_cx(idx: number, tf: text) -> number =
+    56 + (idx - tf_start(tf)) * tf_step(tf) + tf_step(tf) / 2;
+
+  fn price_y(p: number) -> number =
+    220 - ((p - 130) / 32) * 196;
+
+  fn vol_h(v: number) -> number =
+    max_n(2, (v / 7.2) * 54);
+
+  fn build_sma7_poly(items: list<CandleBar>, tf: text) -> text =
+    fold(items, "", (acc, c) =>
+      (if acc == "" then "" else acc + " ")
+      + text(round(candle_cx(c.idx, tf) * 10) / 10)
+      + ","
+      + text(round(price_y(c.sma7) * 10) / 10)
+    );
+
+  fn build_sma20_poly(items: list<CandleBar>, tf: text) -> text =
+    fold(items, "", (acc, c) =>
+      (if acc == "" then "" else acc + " ")
+      + text(round(candle_cx(c.idx, tf) * 10) / 10)
+      + ","
+      + text(round(price_y(c.sma20) * 10) / 10)
+    );
+
+  // Chart 7: Live 3D Isometric Camera Projection in pure WASM
+  fn cos_yaw(yaw: text) -> number =
+    if yaw == "-30" then 0.866025
+    else if yaw == "30" then 0.866025
+    else 1.0;
+
+  fn sin_yaw(yaw: text) -> number =
+    if yaw == "-30" then -0.5
+    else if yaw == "30" then 0.5
+    else 0.0;
+
+  fn cos_tilt(tilt: text) -> number =
+    if tilt == "low" then 0.939693
+    else if tilt == "high" then 0.573576
+    else 0.819152;
+
+  fn sin_tilt(tilt: text) -> number =
+    if tilt == "low" then 0.342020
+    else if tilt == "high" then 0.819152
+    else 0.573576;
+
+  fn proj3d_x(x: number, y: number, yaw: text) -> number =
+    300 + (x * cos_yaw(yaw) - y * sin_yaw(yaw)) * 138;
+
+  fn proj3d_y(x: number, y: number, z: number, yaw: text, tilt: text) -> number =
+    182 + (x * sin_yaw(yaw) + y * cos_yaw(yaw)) * sin_tilt(tilt) * 96 - z * cos_tilt(tilt) * 112;
+
+  fn proj3d_r(x: number, y: number, yaw: text, selected: bool) -> number =
+    max_n(3.2, (if selected then 7.4 else 4.7) + (x * sin_yaw(yaw) + y * cos_yaw(yaw)) * 1.1);
+
+  fn colorscale_label(cs: text) -> text =
+    if cs == "plasma" then "Plasma"
+    else if cs == "cividis" then "Cividis"
+    else "Viridis";
+
+  fn chart_visible(active: text, key: text) -> bool =
+    active == "all" || active == key;
+
+  // =========================================================================
+  // ACTOR 1: Scientific Studio Masthead, Colorscale & Layout Controller
+  // =========================================================================
+  actor plotly_header {
+    reads studio_state;
+    uses set_layout_mode, set_active_chart, set_colorscale;
+
+    action choose_layout(mode: text) {
+      invoke set_layout_mode(mode);
+      if (mode == "grid" && studio_state.active_chart != "all") {
+        invoke set_active_chart("all");
+      }
+    }
+
+    action choose_chart(chart: text) {
+      invoke set_active_chart(chart);
+      if (chart == "all") {
+        invoke set_layout_mode("grid");
+      } else {
+        invoke set_layout_mode("focus");
+      }
+    }
+
+    action choose_colorscale(cs: text) {
+      invoke set_colorscale(cs);
+    }
+
+    view {
+      <header class="studio-header">
+        <div class="header-top">
+          <div class="brand-group">
+            <svg class="brand-mark" viewBox="0 0 36 36" width="34" height="34" fill="none" aria-label="Plotly WASM Studio emblem">
+              <rect x="2" y="2" width="32" height="32" fill="#0f172a"></rect>
+              <circle cx="10" cy="24" r="3" fill="#38bdf8"></circle>
+              <circle cx="18" cy="18" r="3" fill="#2563eb"></circle>
+              <circle cx="26" cy="11" r="3" fill="#10b981"></circle>
+              <polyline points="10,24 18,18 26,11" stroke="#93c5fd" stroke-width="2" fill="none"></polyline>
+              <rect x="8" y="28" width="4" height="3" fill="#64748b"></rect>
+              <rect x="16" y="25" width="4" height="6" fill="#64748b"></rect>
+              <rect x="24" y="21" width="4" height="10" fill="#64748b"></rect>
+            </svg>
+            <div class="brand-text">
+              <span class="brand-title">Plotly Studio · Wodget WASM</span>
+              <span class="brand-sub">8 Scientific &amp; Financial Visualization Families · Synthetic Local Telemetry</span>
+            </div>
+          </div>
+
+          <div class="header-controls">
+            <span class="wasm-badge">0 B app.js · 0 B ses.js · Pure WASM Actors</span>
+
+            <div class="segmented" role="group" aria-label="Global colorscale">
+              <button type="button" class={if studio_state.colorscale == "viridis" then "seg-btn active" else "seg-btn"} on:click={choose_colorscale("viridis")}>Viridis</button>
+              <button type="button" class={if studio_state.colorscale == "plasma" then "seg-btn active" else "seg-btn"} on:click={choose_colorscale("plasma")}>Plasma</button>
+              <button type="button" class={if studio_state.colorscale == "cividis" then "seg-btn active" else "seg-btn"} on:click={choose_colorscale("cividis")}>Cividis</button>
+            </div>
+
+            <div class="segmented" role="group" aria-label="Canvas layout mode">
+              <button type="button" class={if studio_state.layout_mode == "grid" then "seg-btn active" else "seg-btn"} on:click={choose_layout("grid")}>2-Col Grid</button>
+              <button type="button" class={if studio_state.layout_mode == "focus" then "seg-btn active" else "seg-btn"} on:click={choose_layout("focus")}>Focus View</button>
+            </div>
+          </div>
+        </div>
+
+        <nav class="header-nav-bar" aria-label="Plotly chart families">
+          <div class="header-nav-inner">
+            <span class="nav-label">Traces</span>
+            <button type="button" class={if studio_state.active_chart == "all" then "nav-chip active" else "nav-chip"} on:click={choose_chart("all")}>All 8 Charts</button>
+            <button type="button" class={if studio_state.active_chart == "candlestick" then "nav-chip active" else "nav-chip"} on:click={choose_chart("candlestick")}>1. Candlestick</button>
+            <button type="button" class={if studio_state.active_chart == "boxplot" then "nav-chip active" else "nav-chip"} on:click={choose_chart("boxplot")}>2. Box &amp; Strip</button>
+            <button type="button" class={if studio_state.active_chart == "contour" then "nav-chip active" else "nav-chip"} on:click={choose_chart("contour")}>3. 2D Contour</button>
+            <button type="button" class={if studio_state.active_chart == "radar" then "nav-chip active" else "nav-chip"} on:click={choose_chart("radar")}>4. Scatterpolar</button>
+            <button type="button" class={if studio_state.active_chart == "waterfall" then "nav-chip active" else "nav-chip"} on:click={choose_chart("waterfall")}>5. Waterfall</button>
+            <button type="button" class={if studio_state.active_chart == "funnel" then "nav-chip active" else "nav-chip"} on:click={choose_chart("funnel")}>6. Funnel</button>
+            <button type="button" class={if studio_state.active_chart == "scatter3d" then "nav-chip active" else "nav-chip"} on:click={choose_chart("scatter3d")}>7. 3D Surface</button>
+            <button type="button" class={if studio_state.active_chart == "indicator" then "nav-chip active" else "nav-chip"} on:click={choose_chart("indicator")}>8. Indicators</button>
+          </div>
+        </nav>
+      </header>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 2: Live Scientific Trace & Point Inspector Dock
+  // =========================================================================
+  actor trace_inspector {
+    reads studio_state;
+    uses load_plotly_dataset, set_active_chart, set_layout_mode, set_inspection;
+
+    resource dataset: PlotlyDataset = load_plotly_dataset(Empty {});
+    derive ds: PlotlyDataset = value_or(dataset.data, empty_dataset());
+    derive insp: InspectionCard = studio_state.inspection;
+
+    action focus_inspected_chart() {
+      invoke set_active_chart(insp.chart);
+      invoke set_layout_mode("focus");
+    }
+
+    action reset_inspector() {
+      invoke set_active_chart("all");
+      invoke set_layout_mode("grid");
+      invoke set_inspection(default_inspection());
+    }
+
+    view {
+      <section class="inspector-wrap" aria-label="Live trace inspector">
+        <div class="inspector-panel">
+          <div class="inspector-head">
+            <div class="inspector-title-row">
+              <span class="trace-pill">{insp.trace}</span>
+              <span class="inspector-title">{insp.title}</span>
+            </div>
+            <p class="inspector-summary">{insp.summary}</p>
+          </div>
+
+          <div class="metric-grid">
+            <div class="metric-box">
+              <span class="metric-k">{insp.k1}</span>
+              <span class="metric-v">{insp.v1}</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-k">{insp.k2}</span>
+              <span class="metric-v">{insp.v2}</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-k">{insp.k3}</span>
+              <span class="metric-v">{insp.v3}</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-k">{insp.k4}</span>
+              <span class="metric-v">{insp.v4}</span>
+            </div>
+          </div>
+
+          <div class="inspector-actions">
+            <button type="button" class="inspector-btn" on:click={focus_inspected_chart()}>Focus Chart</button>
+            <button type="button" class="inspector-btn" on:click={reset_inspector()}>
+              Reset ({text(length(ds.candles))}d · {text(length(ds.heatmap_cells))} cells)
+            </button>
+          </div>
+        </div>
+      </section>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 3: Main Plotly Studio Canvas (8 Interactive Visualization Families)
+  // =========================================================================
+  actor plotly_studio {
+    reads studio_state;
+    uses load_plotly_dataset, set_colorscale, set_inspection, set_active_chart, set_layout_mode;
+
+    // Chart 1: Candlestick state
+    state candle_tf: text = "60D";
+    state show_sma7: bool = true;
+    state show_sma20: bool = true;
+    state sel_candle_id: text = "D-90";
+
+    // Chart 2: Box plot state
+    state show_jitter: bool = true;
+    state show_mean: bool = true;
+    state sel_cohort_id: text = "prod";
+
+    // Chart 3: 2D Contour / Heatmap state
+    state show_contours: bool = true;
+    state show_cell_vals: bool = false;
+    state sel_cell_id: text = "hm-4-4";
+
+    // Chart 4: Radar / Scatterpolar state
+    state show_wasm: bool = true;
+    state show_ses: bool = true;
+    state show_spa: bool = true;
+    state sel_radar_axis: text = "determinism";
+
+    // Chart 5: Waterfall state
+    state wf_scenario: text = "base";
+    state sel_wf_id: text = "wf-base-1";
+
+    // Chart 6: Funnel state
+    state funnel_seg: text = "all";
+    state sel_funnel_id: text = "fn-all-3";
+
+    // Chart 7: 3D Isometric Scatter & Surface state
+    state cam_yaw: text = "-30";
+    state cam_tilt: text = "mid";
+    state show_wireframe: bool = true;
+    state show_stems: bool = true;
+    state sel_3d_id: text = "P3-01";
+
+    // Chart 8: Indicator Gauges & Bullets state
+    state ind_mode: text = "normal";
+    state sel_ind_id: text = "g-norm-frame";
+
+    resource dataset: PlotlyDataset = load_plotly_dataset(Empty {});
+    derive ds: PlotlyDataset = value_or(dataset.data, empty_dataset());
+
+    // Derived slices for Chart 1 (Candlestick)
+    derive visible_candles: list<CandleBar> =
+      filter(ds.candles, c => c.idx >= tf_start(candle_tf));
+    derive sma7_points: text = build_sma7_poly(visible_candles, candle_tf);
+    derive sma20_points: text = build_sma20_poly(visible_candles, candle_tf);
+    derive active_candle: CandleBar =
+      value_or(find(ds.candles, c => c.id == sel_candle_id), CandleBar {
+        id: "D-90", idx: 89, date: "Nov 09", open: 150, high: 154, low: 148, close: 152,
+        volume: 3.4, pct_change: 1.33, sma7: 151, sma20: 149, is_up: true
+      });
+
+    // Derived slices for Chart 2 (Box Plot)
+    derive active_cohort: BoxCohort =
+      value_or(find(ds.box_cohorts, b => b.id == sel_cohort_id), BoxCohort {
+        id: "prod", label: "Production", n: 15, min_v: 18, q1: 23, median: 26.8, q3: 30,
+        max_v: 36, mean_v: 26.8, iqr: 7, std_dev: 4.8, cx: 524,
+        y_min: 226, y_q1: 214, y_med: 204, y_q3: 196, y_max: 182, y_mean: 204, color_class: "trace-4"
+      });
+    derive jitter_samples: list<BoxSample> = filter(ds.box_samples, s => !s.is_outlier);
+    derive outlier_samples: list<BoxSample> = filter(ds.box_samples, s => s.is_outlier);
+
+    // Derived slices for Chart 3 (Contour / Heatmap)
+    derive active_cell: HeatmapCell =
+      value_or(find(ds.heatmap_cells, c => c.id == sel_cell_id), HeatmapCell {
+        id: "hm-4-4", row: 4, col: 4, x_val: -0.82, y_val: 0.82, z_val: 0.94, grad: 0.08, bin: 9, rx: 192, ry: 112
+      });
+
+    // Derived slices for Chart 4 (Radar)
+    derive active_axis: RadarAxis =
+      value_or(find(ds.radar_axes, a => a.id == sel_radar_axis), RadarAxis {
+        id: "determinism", label: "Determinism", unit: "replay", x2: 128, y2: 218, lx: 103, ly: 232,
+        wasm_score: 99, ses_score: 86, spa_score: 41,
+        wasm_raw: "100% Pure IR", ses_raw: "92% Checked", spa_raw: "Non-det JS"
+      });
+    derive wasm_verts: list<RadarVertex> = filter(ds.radar_vertices, v => v.trace_id == "wasm");
+    derive ses_verts: list<RadarVertex> = filter(ds.radar_vertices, v => v.trace_id == "ses");
+    derive spa_verts: list<RadarVertex> = filter(ds.radar_vertices, v => v.trace_id == "spa");
+
+    // Derived slices for Chart 5 (Waterfall)
+    derive active_wf_steps: list<WaterfallStep> =
+      filter(ds.waterfall_steps, w => w.scenario == wf_scenario);
+    derive active_wf_step: WaterfallStep =
+      value_or(find(active_wf_steps, w => w.id == sel_wf_id), value_or(find(active_wf_steps, w => w.idx == 1), WaterfallStep {
+        id: "wf-base-1", scenario: "base", idx: 1, label: "New Logos", kind: "up", delta: 44.5,
+        start_val: 120, end_val: 164.5, delta_label: "+$44.5M", pct_impact: "+37.1% ARR",
+        bx: 128, by: 103.6, bh: 43.4, label_y: 97.6, connector_d: ""
+      }));
+
+    // Derived slices for Chart 6 (Funnel)
+    derive active_funnel_stages: list<FunnelStage> =
+      filter(ds.funnel_stages, f => f.segment == funnel_seg);
+    derive active_funnel_stage: FunnelStage =
+      value_or(find(active_funnel_stages, f => f.id == sel_funnel_id), value_or(find(active_funnel_stages, f => f.idx == 3), FunnelStage {
+        id: "fn-all-3", segment: "all", idx: 3, label: "Activated", count: 14350, count_label: "14.4k",
+        step_pct: 48.0, cum_pct: 12.0, drop_count: 15540, median_time: "1.8d",
+        poly_points: "240,162 344,162 330,201 254,201", cy: 185, css_class: "funnel-3"
+      }));
+
+    // Derived slices for Chart 7 (3D Isometric)
+    derive active_3d_pt: Scatter3dPoint =
+      value_or(find(ds.scatter3d_points, p => p.id == sel_3d_id), Scatter3dPoint {
+        id: "P3-01", label: "Peak Core #1", cluster: "Peak Core", x: 0.05, y: 0.08, z: 0.72, energy: 85.4, css_class: "pt3d-a"
+      });
+
+    // Derived slices for Chart 8 (KPI Indicators)
+    derive active_gauges: list<GaugeMetric> = filter(ds.gauges, g => g.mode == ind_mode);
+    derive active_bullets: list<BulletMetric> = filter(ds.bullets, b => b.mode == ind_mode);
+
+    // --- Actions ---
+    action set_tf(tf: text) { set candle_tf = tf; }
+    action toggle_sma7() { set show_sma7 = !show_sma7; }
+    action toggle_sma20() { set show_sma20 = !show_sma20; }
+    action pick_candle(c: CandleBar) {
+      set sel_candle_id = c.id;
+      invoke set_inspection(InspectionCard {
+        chart: "candlestick",
+        item_id: c.id,
+        trace: "go.Candlestick + go.Bar",
+        title: "NVX Synthetic Equity · " + c.id + " (" + c.date + ")",
+        summary: "OHLC session inspected with SMA-7 (" + text(c.sma7) + ") & SMA-20 (" + text(c.sma20) + ") moving averages.",
+        k1: "Open / Close",
+        v1: "$" + text(c.open) + " / $" + text(c.close),
+        k2: "High / Low",
+        v2: "$" + text(c.high) + " / $" + text(c.low),
+        k3: "Session Delta",
+        v3: (if c.pct_change >= 0 then "+" else "") + text(c.pct_change) + "%",
+        k4: "Volume",
+        v4: text(c.volume) + "M sh"
+      });
+    }
+
+    action toggle_jitter() { set show_jitter = !show_jitter; }
+    action toggle_mean() { set show_mean = !show_mean; }
+    action pick_cohort(b: BoxCohort) {
+      set sel_cohort_id = b.id;
+      invoke set_inspection(InspectionCard {
+        chart: "boxplot",
+        item_id: b.id,
+        trace: "go.Box (Quartiles + Strip)",
+        title: "Cohort Distribution · " + b.label,
+        summary: "Inference latency quantile summary across n=" + text(b.n) + " synthetic benchmark runs (SD " + text(b.std_dev) + " ms).",
+        k1: "Median",
+        v1: text(b.median) + " ms",
+        k2: "Q1 – Q3 (IQR)",
+        v2: text(b.q1) + " – " + text(b.q3) + " (" + text(b.iqr) + ")",
+        k3: "Min / Max",
+        v3: text(b.min_v) + " / " + text(b.max_v) + " ms",
+        k4: "Mean",
+        v4: text(b.mean_v) + " ms"
+      });
+    }
+
+    action toggle_contours() { set show_contours = !show_contours; }
+    action toggle_cell_vals() { set show_cell_vals = !show_cell_vals; }
+    action set_cs(cs: text) { invoke set_colorscale(cs); }
+    action pick_cell(c: HeatmapCell) {
+      set sel_cell_id = c.id;
+      invoke set_inspection(InspectionCard {
+        chart: "contour",
+        item_id: c.id,
+        trace: "go.Heatmap + go.Contour",
+        title: "Scalar Field Cell [" + text(c.row) + ", " + text(c.col) + "]",
+        summary: "Bimodal 2D Gaussian + saddle surface rendered with " + colorscale_label(studio_state.colorscale) + " palette and marching-squares isolines.",
+        k1: "Coord (x, y)",
+        v1: "(" + text(c.x_val) + ", " + text(c.y_val) + ")",
+        k2: "Field z(x,y)",
+        v2: text(c.z_val),
+        k3: "Gradient |∇z|",
+        v3: text(c.grad),
+        k4: "Scale Bin",
+        v4: "Bin " + text(c.bin) + " / 9"
+      });
+    }
+
+    action toggle_wasm() { set show_wasm = !show_wasm; }
+    action toggle_ses() { set show_ses = !show_ses; }
+    action toggle_spa() { set show_spa = !show_spa; }
+    action pick_radar_axis(a: RadarAxis) {
+      set sel_radar_axis = a.id;
+      invoke set_inspection(InspectionCard {
+        chart: "radar",
+        item_id: a.id,
+        trace: "go.Scatterpolar (3 Traces)",
+        title: "Polar Dimension · " + a.label,
+        summary: "Normalized 0–100 architecture benchmark (" + a.unit + ") comparing Wodget WASM against JS+SES and Legacy SPA.",
+        k1: "Wodget WASM",
+        v1: text(a.wasm_score) + " (" + a.wasm_raw + ")",
+        k2: "Classic JS+SES",
+        v2: text(a.ses_score) + " (" + a.ses_raw + ")",
+        k3: "Legacy SPA",
+        v3: text(a.spa_score) + " (" + a.spa_raw + ")",
+        k4: "WASM Lead",
+        v4: "+" + text(a.wasm_score - a.spa_score) + " pts"
+      });
+    }
+
+    action pick_radar_axis_id(axis_id: text) {
+      set sel_radar_axis = axis_id;
+      invoke set_inspection(InspectionCard {
+        chart: "radar",
+        item_id: axis_id,
+        trace: "go.Scatterpolar (3 Traces)",
+        title: "Polar Dimension · " + value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).label,
+        summary: "Normalized 0–100 architecture benchmark comparing Wodget WASM against Classic JS+SES and Legacy SPA.",
+        k1: "Wodget WASM",
+        v1: text(value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).wasm_score) + " (" + value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).wasm_raw + ")",
+        k2: "Classic JS+SES",
+        v2: text(value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).ses_score) + " (" + value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).ses_raw + ")",
+        k3: "Legacy SPA",
+        v3: text(value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).spa_score) + " (" + value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).spa_raw + ")",
+        k4: "WASM Lead",
+        v4: "+" + text(value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).wasm_score - value_or(find(ds.radar_axes, a => a.id == axis_id), active_axis).spa_score) + " pts"
+      });
+    }
+
+    action set_wf_scenario(sc: text) {
+      set wf_scenario = sc;
+      set sel_wf_id = "wf-" + sc + "-7";
+    }
+    action pick_wf_step(w: WaterfallStep) {
+      set sel_wf_id = w.id;
+      invoke set_inspection(InspectionCard {
+        chart: "waterfall",
+        item_id: w.id,
+        trace: "go.Waterfall Bridge",
+        title: "ARR Bridge · " + w.label,
+        summary: "Scenario " + upper_ascii(w.scenario) + " cumulative bridge step (" + w.kind + ") with dashed level connectors.",
+        k1: "Step Delta",
+        v1: w.delta_label,
+        k2: "Start Total",
+        v2: "$" + text(w.start_val) + "M",
+        k3: "End Total",
+        v3: "$" + text(w.end_val) + "M",
+        k4: "ARR Impact",
+        v4: w.pct_impact
+      });
+    }
+
+    action set_funnel_seg(seg: text) {
+      set funnel_seg = seg;
+      set sel_funnel_id = "fn-" + seg + "-3";
+    }
+    action pick_funnel_stage(f: FunnelStage) {
+      set sel_funnel_id = f.id;
+      invoke set_inspection(InspectionCard {
+        chart: "funnel",
+        item_id: f.id,
+        trace: "go.Funnel Cohort",
+        title: "Funnel Stage " + text(f.idx + 1) + " · " + f.label,
+        summary: "Segment " + upper_ascii(f.segment) + " conversion trapezoid; drop-off from prior stage is " + text(f.drop_count) + " accounts.",
+        k1: "Volume",
+        v1: f.count_label + " (" + text(f.count) + ")",
+        k2: "Step Conv",
+        v2: text(f.step_pct) + "%",
+        k3: "Cumulative",
+        v3: text(f.cum_pct) + "%",
+        k4: "Median Time",
+        v4: f.median_time
+      });
+    }
+
+    action set_yaw(y: text) { set cam_yaw = y; }
+    action set_tilt(t: text) { set cam_tilt = t; }
+    action toggle_wireframe() { set show_wireframe = !show_wireframe; }
+    action toggle_stems() { set show_stems = !show_stems; }
+    action pick_3d_pt(p: Scatter3dPoint) {
+      set sel_3d_id = p.id;
+      invoke set_inspection(InspectionCard {
+        chart: "scatter3d",
+        item_id: p.id,
+        trace: "go.Scatter3d + go.Surface",
+        title: "3D Point " + p.id + " · " + p.label,
+        summary: "Projected live in WASM at Yaw " + cam_yaw + " deg, Tilt " + upper_ascii(cam_tilt) + " over 7x7 surface wireframe.",
+        k1: "Cluster",
+        v1: p.cluster,
+        k2: "Coords (x,y,z)",
+        v2: text(p.x) + ", " + text(p.y) + ", " + text(p.z),
+        k3: "Scalar Energy",
+        v3: text(p.energy) + " eV",
+        k4: "Screen (px)",
+        v4: text(round(proj3d_x(p.x, p.y, cam_yaw))) + ", " + text(round(proj3d_y(p.x, p.y, p.z, cam_yaw, cam_tilt)))
+      });
+    }
+
+    action set_ind_mode(m: text) { set ind_mode = m; }
+    action pick_gauge(g: GaugeMetric) {
+      set sel_ind_id = g.id;
+      invoke set_inspection(InspectionCard {
+        chart: "indicator",
+        item_id: g.id,
+        trace: "go.Indicator (Gauge)",
+        title: "KPI Gauge · " + g.label,
+        summary: g.sla_note,
+        k1: "Observed",
+        v1: g.value_label,
+        k2: "Target SLA",
+        v2: g.target_label,
+        k3: "Delta",
+        v3: g.delta_label,
+        k4: "Mode",
+        v4: upper_ascii(g.mode)
+      });
+    }
+    action pick_bullet(b: BulletMetric) {
+      set sel_ind_id = b.id;
+      invoke set_inspection(InspectionCard {
+        chart: "indicator",
+        item_id: b.id,
+        trace: "go.Indicator (Bullet)",
+        title: "Target Bullet · " + b.label,
+        summary: b.sla_note,
+        k1: "Observed",
+        v1: b.value_label,
+        k2: "Threshold",
+        v2: b.target_label,
+        k3: "Delta",
+        v3: b.delta_label,
+        k4: "Status",
+        v4: upper_ascii(b.status)
+      });
+    }
+
+    view {
+      <main class="studio-body">
+        {#if dataset.pending && length(ds.candles) == 0}
+          <div class="loading-banner">
+            <h2>Loading Plotly Scientific Dataset…</h2>
+            <p>Fetching verified synthetic JSON telemetry from /api/plotly/dataset through fetch_broker_wasm.</p>
+          </div>
+        {:else}
+          <div class={if studio_state.layout_mode == "focus" then "charts-grid focus-mode" else "charts-grid"}>
+
+            {#if chart_visible(studio_state.active_chart, "candlestick")}
+              <article class={if studio_state.inspection.chart == "candlestick" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">01 · go.Candlestick + go.Bar</span>
+                    <h2 class="card-title">OHLC Financial Candles &amp; Volume Subplot</h2>
+                    <span class="card-sub">NVX synthetic equity · interactive SMA overlays &amp; session crosshair</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if candle_tf == "30D" then "mode-pill active" else "mode-pill"} on:click={set_tf("30D")}>30D</button>
+                    <button type="button" class={if candle_tf == "60D" then "mode-pill active" else "mode-pill"} on:click={set_tf("60D")}>60D</button>
+                    <button type="button" class={if candle_tf == "90D" then "mode-pill active" else "mode-pill"} on:click={set_tf("90D")}>90D</button>
+                    <button type="button" class={if show_sma7 then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_sma7()}>SMA-7</button>
+                    <button type="button" class={if show_sma20 then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_sma20()}>SMA-20</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 330" width="600" height="330" fill="none" aria-label="Candlestick OHLC chart with volume subplot">
+                    <rect class="svg-bg" x="54" y="20" width="528" height="202"></rect>
+                    <rect class="svg-bg" x="54" y="242" width="528" height="60"></rect>
+
+                    <line class="svg-grid" x1="54" y1="36" x2="582" y2="36"></line>
+                    <line class="svg-grid" x1="54" y1="85" x2="582" y2="85"></line>
+                    <line class="svg-grid" x1="54" y1="134" x2="582" y2="134"></line>
+                    <line class="svg-grid" x1="54" y1="183" x2="582" y2="183"></line>
+                    <line class="svg-axis" x1="54" y1="222" x2="582" y2="222"></line>
+                    <line class="svg-axis" x1="54" y1="302" x2="582" y2="302"></line>
+
+                    <text class="svg-tick" x="48" y="40" text-anchor="end">$160</text>
+                    <text class="svg-tick" x="48" y="89" text-anchor="end">$152</text>
+                    <text class="svg-tick" x="48" y="138" text-anchor="end">$144</text>
+                    <text class="svg-tick" x="48" y="187" text-anchor="end">$136</text>
+                    <text class="svg-tick" x="48" y="254" text-anchor="end">VOL</text>
+                    <text class="svg-tick" x="48" y="302" text-anchor="end">0M</text>
+
+                    {#each visible_candles as c key c.id}
+                      <g class="svg-clickable" on:click={pick_candle(c)}>
+                        {#if c.id == sel_candle_id}
+                          <line class="svg-crosshair" x1={candle_cx(c.idx, candle_tf)} y1="20" x2={candle_cx(c.idx, candle_tf)} y2="302"></line>
+                        {/if}
+                        <line
+                          class={if c.is_up then "up" else "down"}
+                          x1={candle_cx(c.idx, candle_tf)}
+                          y1={price_y(c.high)}
+                          x2={candle_cx(c.idx, candle_tf)}
+                          y2={price_y(c.low)}
+                          stroke-width="1.3"
+                        ></line>
+                        <rect
+                          class={if c.id == sel_candle_id then (if c.is_up then "up candle-sel" else "down candle-sel") else (if c.is_up then "up" else "down")}
+                          x={candle_cx(c.idx, candle_tf) - tf_bar_w(candle_tf) / 2}
+                          y={price_y(max_n(c.open, c.close))}
+                          width={tf_bar_w(candle_tf)}
+                          height={max_n(2, price_y(min_n(c.open, c.close)) - price_y(max_n(c.open, c.close)))}
+                        ></rect>
+                        <rect
+                          class={if c.is_up then "vol-up" else "vol-down"}
+                          x={candle_cx(c.idx, candle_tf) - tf_bar_w(candle_tf) / 2}
+                          y={302 - vol_h(c.volume)}
+                          width={tf_bar_w(candle_tf)}
+                          height={vol_h(c.volume)}
+                        ></rect>
+                        <rect
+                          class="svg-hit"
+                          x={candle_cx(c.idx, candle_tf) - tf_step(candle_tf) / 2}
+                          y="20"
+                          width={tf_step(candle_tf)}
+                          height="282"
+                        ></rect>
+                      </g>
+                    {/each}
+
+                    {#if show_sma20 && sma20_points != ""}
+                      <polyline class="sma20-line" points={sma20_points}></polyline>
+                    {/if}
+                    {#if show_sma7 && sma7_points != ""}
+                      <polyline class="sma7-line" points={sma7_points}></polyline>
+                    {/if}
+
+                    <text class="svg-tick" x="58" y="320" text-anchor="start">Window: {candle_tf} ({text(length(visible_candles))} sessions)</text>
+                    <text class="svg-tick" x="580" y="320" text-anchor="end">Blue: SMA-7 · Amber: SMA-20</text>
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <span class="readout-strong">{active_candle.id} ({active_candle.date})</span>
+                  <span class="readout-mono">O {text(active_candle.open)} · H {text(active_candle.high)} · L {text(active_candle.low)} · C {text(active_candle.close)}</span>
+                  <span class={if active_candle.pct_change >= 0 then "readout-tag pos" else "readout-tag neg"}>
+                    {if active_candle.pct_change >= 0 then "+" else ""}{text(active_candle.pct_change)}% · {text(active_candle.volume)}M vol
+                  </span>
+                </div>
+              </article>
+            {/if}
+
+            {#if chart_visible(studio_state.active_chart, "boxplot")}
+              <article class={if studio_state.inspection.chart == "boxplot" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">02 · go.Box + Strip Points</span>
+                    <h2 class="card-title">Cohort Quantile Box Plot &amp; Distribution Strip</h2>
+                    <span class="card-sub">Inference latency (ms) across 5 experimental cohorts with IQR &amp; outliers</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if show_jitter then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_jitter()}>Jitter Strip</button>
+                    <button type="button" class={if show_mean then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_mean()}>Mean Marker</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 320" width="600" height="320" fill="none" aria-label="Box plot comparing 5 experimental cohorts">
+                    <rect class="svg-bg" x="54" y="22" width="524" height="250"></rect>
+                    <line class="svg-grid" x1="54" y1="26" x2="578" y2="26"></line>
+                    <line class="svg-grid" x1="54" y1="87" x2="578" y2="87"></line>
+                    <line class="svg-grid" x1="54" y1="148" x2="578" y2="148"></line>
+                    <line class="svg-grid" x1="54" y1="209" x2="578" y2="209"></line>
+                    <line class="svg-axis" x1="54" y1="270" x2="578" y2="270"></line>
+
+                    <text class="svg-tick" x="48" y="30" text-anchor="end">100ms</text>
+                    <text class="svg-tick" x="48" y="91" text-anchor="end">75ms</text>
+                    <text class="svg-tick" x="48" y="152" text-anchor="end">50ms</text>
+                    <text class="svg-tick" x="48" y="213" text-anchor="end">25ms</text>
+                    <text class="svg-tick" x="48" y="274" text-anchor="end">0ms</text>
+
+                    {#if show_jitter}
+                      {#each jitter_samples as sp key sp.id}
+                        <circle class={sp.color_class + " jitter-dot"} cx={sp.jx} cy={sp.jy} r="2.8"></circle>
+                      {/each}
+                    {/if}
+
+                    {#each ds.box_cohorts as b key b.id}
+                      <g class="svg-clickable" on:click={pick_cohort(b)}>
+                        <line class={b.color_class} x1={b.cx} y1={b.y_max} x2={b.cx} y2={b.y_q3}></line>
+                        <line class={b.color_class} x1={b.cx} y1={b.y_q1} x2={b.cx} y2={b.y_min}></line>
+                        <line class={b.color_class} x1={b.cx - 12} y1={b.y_max} x2={b.cx + 12} y2={b.y_max}></line>
+                        <line class={b.color_class} x1={b.cx - 12} y1={b.y_min} x2={b.cx + 12} y2={b.y_min}></line>
+                        <rect
+                          class={if b.id == sel_cohort_id then b.color_class + " box-selected" else b.color_class}
+                          x={b.cx - 18}
+                          y={b.y_q3}
+                          width="36"
+                          height={max_n(4, b.y_q1 - b.y_q3)}
+                        ></rect>
+                        <line class="box-median" x1={b.cx - 18} y1={b.y_med} x2={b.cx + 18} y2={b.y_med}></line>
+                        {#if show_mean}
+                          <circle class="box-mean" cx={b.cx} cy={b.y_mean} r="4.2"></circle>
+                        {/if}
+                        <text class={if b.id == sel_cohort_id then "svg-label-strong" else "svg-label"} x={b.cx} y="292" text-anchor="middle">{b.label}</text>
+                        <text class="svg-tick" x={b.cx} y="307" text-anchor="middle">med {text(b.median)}</text>
+                        <rect class="svg-hit" x={b.cx - 38} y="22" width="76" height="252"></rect>
+                      </g>
+                    {/each}
+
+                    {#each outlier_samples as op key op.id}
+                      <circle class="outlier-dot" cx={op.jx} cy={op.jy} r="3.6"></circle>
+                    {/each}
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <span class="readout-strong">{active_cohort.label} (n={text(active_cohort.n)})</span>
+                  <span class="readout-mono">Min {text(active_cohort.min_v)} · Q1 {text(active_cohort.q1)} · Med {text(active_cohort.median)} · Q3 {text(active_cohort.q3)} · Max {text(active_cohort.max_v)}</span>
+                  <span class="readout-tag">IQR {text(active_cohort.iqr)} ms</span>
+                </div>
+              </article>
+            {/if}
+
+            {#if chart_visible(studio_state.active_chart, "contour")}
+              <article class={if studio_state.inspection.chart == "contour" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">03 · go.Heatmap + go.Contour</span>
+                    <h2 class="card-title">2D Scalar Density Field &amp; Isoline Contours</h2>
+                    <span class="card-sub">12×12 bimodal scalar grid with switchable scientific colorscales</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if studio_state.colorscale == "viridis" then "mode-pill active" else "mode-pill"} on:click={set_cs("viridis")}>Viridis</button>
+                    <button type="button" class={if studio_state.colorscale == "plasma" then "mode-pill active" else "mode-pill"} on:click={set_cs("plasma")}>Plasma</button>
+                    <button type="button" class={if studio_state.colorscale == "cividis" then "mode-pill active" else "mode-pill"} on:click={set_cs("cividis")}>Cividis</button>
+                    <button type="button" class={if show_contours then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_contours()}>Isolines</button>
+                    <button type="button" class={if show_cell_vals then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_cell_vals()}>Z Text</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 330" width="600" height="330" fill="none" aria-label="12 by 12 contour density heatmap with colorbar">
+                    {#each ds.heatmap_cells as cell key cell.id}
+                      <g class="svg-clickable" on:click={pick_cell(cell)}>
+                        <rect
+                          class={"hm-cell scale-" + studio_state.colorscale + "-" + text(cell.bin) + (if cell.id == sel_cell_id then " hm-cell-selected" else "")}
+                          x={cell.rx}
+                          y={cell.ry}
+                          width="34"
+                          height="22"
+                        ></rect>
+                        {#if show_cell_vals}
+                          <text class={if cell.bin >= 7 then "hm-num-dark" else "hm-num"} x={cell.rx + 17} y={cell.ry + 14} text-anchor="middle">{text(round(cell.z_val * 100))}</text>
+                        {/if}
+                      </g>
+                    {/each}
+
+                    {#if show_contours}
+                      {#each ds.contour_lines as iso key iso.id}
+                        <path class="contour-path" d={iso.path_d}></path>
+                      {/each}
+                    {/if}
+
+                    <text class="svg-tick" x="48" y="38" text-anchor="end">+3.0</text>
+                    <text class="svg-tick" x="48" y="158" text-anchor="end">0.0</text>
+                    <text class="svg-tick" x="48" y="282" text-anchor="end">-3.0</text>
+                    <text class="svg-tick" x="72" y="305" text-anchor="middle">-3.0</text>
+                    <text class="svg-tick" x="260" y="305" text-anchor="middle">X Coordinate (0.0)</text>
+                    <text class="svg-tick" x="448" y="305" text-anchor="middle">+3.0</text>
+
+                    <rect class={"scale-" + studio_state.colorscale + "-9"} x="492" y="24" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-8"} x="492" y="50.4" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-7"} x="492" y="76.8" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-6"} x="492" y="103.2" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-5"} x="492" y="129.6" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-4"} x="492" y="156.0" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-3"} x="492" y="182.4" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-2"} x="492" y="208.8" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-1"} x="492" y="235.2" width="22" height="26.4"></rect>
+                    <rect class={"scale-" + studio_state.colorscale + "-0"} x="492" y="261.6" width="22" height="26.4"></rect>
+                    <rect x="492" y="24" width="22" height="264" fill="none" stroke="#cbd5e1" stroke-width="1"></rect>
+
+                    <text class="svg-label" x="522" y="16" text-anchor="start">{colorscale_label(studio_state.colorscale)}</text>
+                    <text class="svg-tick" x="522" y="34" text-anchor="start">1.00</text>
+                    <text class="svg-tick" x="522" y="96" text-anchor="start">0.75</text>
+                    <text class="svg-tick" x="522" y="160" text-anchor="start">0.50</text>
+                    <text class="svg-tick" x="522" y="224" text-anchor="start">0.25</text>
+                    <text class="svg-tick" x="522" y="286" text-anchor="start">0.00</text>
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <span class="readout-strong">Cell [{text(active_cell.row)}, {text(active_cell.col)}]</span>
+                  <span class="readout-mono">x={text(active_cell.x_val)} · y={text(active_cell.y_val)} · z={text(active_cell.z_val)} · |∇z|={text(active_cell.grad)}</span>
+                  <span class="readout-tag">{colorscale_label(studio_state.colorscale)}</span>
+                </div>
+              </article>
+            {/if}
+
+            {#if chart_visible(studio_state.active_chart, "radar")}
+              <article class={if studio_state.inspection.chart == "radar" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">04 · go.Scatterpolar</span>
+                    <h2 class="card-title">Multi-Trace Polar Architecture Radar</h2>
+                    <span class="card-sub">6 normalized system axes comparing 3 client runtime architectures</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if show_wasm then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_wasm()}>Wodget WASM</button>
+                    <button type="button" class={if show_ses then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_ses()}>JS+SES</button>
+                    <button type="button" class={if show_spa then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_spa()}>Legacy SPA</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 320" width="600" height="320" fill="none" aria-label="Hexagonal polar radar chart with 3 runtime traces">
+                    {#each ds.radar_rings as ring key ring}
+                      <polygon class="polar-ring" points={ring}></polygon>
+                    {/each}
+
+                    {#each ds.radar_axes as ax key ax.id}
+                      <g class="svg-clickable" on:click={pick_radar_axis(ax)}>
+                        <line class="polar-spoke" x1="225" y1="162" x2={ax.x2} y2={ax.y2}></line>
+                        <text class={if ax.id == sel_radar_axis then "svg-label-strong" else "svg-label"} x={ax.lx} y={ax.ly} text-anchor="middle">{ax.label}</text>
+                      </g>
+                    {/each}
+
+                    <text class="svg-tick" x="229" y="142" text-anchor="start">20</text>
+                    <text class="svg-tick" x="229" y="120" text-anchor="start">40</text>
+                    <text class="svg-tick" x="229" y="98" text-anchor="start">60</text>
+                    <text class="svg-tick" x="229" y="75" text-anchor="start">80</text>
+                    <text class="svg-tick" x="229" y="54" text-anchor="start">100</text>
+
+                    {#each ds.radar_traces as tr key tr.id}
+                      {#if (tr.id == "wasm" && show_wasm) || (tr.id == "ses" && show_ses) || (tr.id == "spa" && show_spa)}
+                        <polygon class={tr.css_class} points={tr.polygon_points}></polygon>
+                      {/if}
+                    {/each}
+
+                    {#if show_spa}
+                      {#each spa_verts as v key v.id}
+                        <circle class={if v.axis_id == sel_radar_axis then "dot-spa dot-selected" else "dot-spa"} cx={v.cx} cy={v.cy} r="4.2" on:click={pick_radar_axis_id(v.axis_id)}></circle>
+                      {/each}
+                    {/if}
+                    {#if show_ses}
+                      {#each ses_verts as v key v.id}
+                        <circle class={if v.axis_id == sel_radar_axis then "dot-ses dot-selected" else "dot-ses"} cx={v.cx} cy={v.cy} r="4.2" on:click={pick_radar_axis_id(v.axis_id)}></circle>
+                      {/each}
+                    {/if}
+                    {#if show_wasm}
+                      {#each wasm_verts as v key v.id}
+                        <circle class={if v.axis_id == sel_radar_axis then "dot-wasm dot-selected" else "dot-wasm"} cx={v.cx} cy={v.cy} r="4.8" on:click={pick_radar_axis_id(v.axis_id)}></circle>
+                      {/each}
+                    {/if}
+
+                    <rect class="svg-bg" x="394" y="34" width="190" height="252" stroke="#dce3ee" stroke-width="1"></rect>
+                    <text class="svg-label-strong" x="410" y="58" text-anchor="start">Dimension Breakdown</text>
+                    <text class="svg-tick" x="410" y="74" text-anchor="start">Click any axis label on left</text>
+
+                    <text class="svg-label-strong" x="410" y="106" text-anchor="start">{active_axis.label}</text>
+                    <text class="svg-tick" x="570" y="106" text-anchor="end">{active_axis.unit}</text>
+                    <line class="svg-grid" x1="410" y1="116" x2="570" y2="116"></line>
+
+                    <circle cx="416" cy="138" r="4.5" fill="#2563eb"></circle>
+                    <text class="svg-label" x="428" y="142" text-anchor="start">Wodget WASM</text>
+                    <text class="svg-label-strong" x="570" y="142" text-anchor="end">{text(active_axis.wasm_score)}</text>
+                    <text class="svg-tick" x="428" y="157" text-anchor="start">{active_axis.wasm_raw}</text>
+
+                    <circle cx="416" cy="184" r="4.5" fill="#0d9488"></circle>
+                    <text class="svg-label" x="428" y="188" text-anchor="start">Classic JS+SES</text>
+                    <text class="svg-label-strong" x="570" y="188" text-anchor="end">{text(active_axis.ses_score)}</text>
+                    <text class="svg-tick" x="428" y="203" text-anchor="start">{active_axis.ses_raw}</text>
+
+                    <circle cx="416" cy="230" r="4.5" fill="#ea580c"></circle>
+                    <text class="svg-label" x="428" y="234" text-anchor="start">Legacy SPA</text>
+                    <text class="svg-label-strong" x="570" y="234" text-anchor="end">{text(active_axis.spa_score)}</text>
+                    <text class="svg-tick" x="428" y="249" text-anchor="start">{active_axis.spa_raw}</text>
+
+                    <line class="svg-grid" x1="410" y1="264" x2="570" y2="264"></line>
+                    <text class="svg-tick" x="410" y="278" text-anchor="start">Composite Mean: WASM 95.5</text>
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <div class="radar-legend-row">
+                    <span class="legend-swatch"><span class="swatch-dot sw-wasm"></span>Wodget WASM (95.5)</span>
+                    <span class="legend-swatch"><span class="swatch-dot sw-ses"></span>JS+SES (74.0)</span>
+                    <span class="legend-swatch"><span class="swatch-dot sw-spa"></span>Legacy SPA (44.7)</span>
+                  </div>
+                  <span class="readout-tag pos">Axis: {active_axis.label}</span>
+                </div>
+              </article>
+            {/if}
+
+            {#if chart_visible(studio_state.active_chart, "waterfall")}
+              <article class={if studio_state.inspection.chart == "waterfall" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">05 · go.Waterfall</span>
+                    <h2 class="card-title">Financial ARR Waterfall Bridge</h2>
+                    <span class="card-sub">Cascading positive, negative, and subtotal bars with dashed connectors</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if wf_scenario == "base" then "mode-pill active" else "mode-pill"} on:click={set_wf_scenario("base")}>FY26 Base</button>
+                    <button type="button" class={if wf_scenario == "growth" then "mode-pill active" else "mode-pill"} on:click={set_wf_scenario("growth")}>High Growth</button>
+                    <button type="button" class={if wf_scenario == "cost" then "mode-pill active" else "mode-pill"} on:click={set_wf_scenario("cost")}>Cost Disciplined</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 320" width="600" height="320" fill="none" aria-label="Financial waterfall bridge chart">
+                    <rect class="svg-bg" x="54" y="24" width="528" height="240"></rect>
+                    <line class="svg-grid" x1="54" y1="30" x2="582" y2="30"></line>
+                    <line class="svg-grid" x1="54" y1="88.5" x2="582" y2="88.5"></line>
+                    <line class="svg-grid" x1="54" y1="147" x2="582" y2="147"></line>
+                    <line class="svg-grid" x1="54" y1="205.5" x2="582" y2="205.5"></line>
+                    <line class="svg-axis" x1="54" y1="264" x2="582" y2="264"></line>
+
+                    <text class="svg-tick" x="48" y="34" text-anchor="end">$240M</text>
+                    <text class="svg-tick" x="48" y="92" text-anchor="end">$180M</text>
+                    <text class="svg-tick" x="48" y="151" text-anchor="end">$120M</text>
+                    <text class="svg-tick" x="48" y="209" text-anchor="end">$60M</text>
+                    <text class="svg-tick" x="48" y="268" text-anchor="end">$0M</text>
+
+                    {#each active_wf_steps as w key w.id}
+                      <g class="svg-clickable" on:click={pick_wf_step(w)}>
+                        {#if w.connector_d != ""}
+                          <path class="wf-connector" d={w.connector_d}></path>
+                        {/if}
+                        <rect
+                          class={w.kind + (if w.id == sel_wf_id then " wf-bar-selected" else "")}
+                          x={w.bx}
+                          y={w.by}
+                          width="42"
+                          height={w.bh}
+                        ></rect>
+                        <text class="svg-val-sm" x={w.bx + 21} y={w.label_y} text-anchor="middle">{w.delta_label}</text>
+                        <text class={if w.id == sel_wf_id then "svg-label-strong" else "svg-tick"} x={w.bx + 21} y="286" text-anchor="middle">{w.label}</text>
+                        <rect class="svg-hit" x={w.bx - 8} y="24" width="58" height="244"></rect>
+                      </g>
+                    {/each}
+
+                    <text class="svg-tick" x="58" y="310" text-anchor="start">Green: Positive · Red: Negative · Blue: Subtotal</text>
+                    <text class="svg-tick" x="580" y="310" text-anchor="end">Scenario: {upper_ascii(wf_scenario)}</text>
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <span class="readout-strong">{active_wf_step.label}</span>
+                  <span class="readout-mono">Start ${text(active_wf_step.start_val)}M → End ${text(active_wf_step.end_val)}M</span>
+                  <span class={if active_wf_step.kind == "down" then "readout-tag neg" else "readout-tag pos"}>{active_wf_step.delta_label} ({active_wf_step.pct_impact})</span>
+                </div>
+              </article>
+            {/if}
+
+            {#if chart_visible(studio_state.active_chart, "funnel")}
+              <article class={if studio_state.inspection.chart == "funnel" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">06 · go.Funnel</span>
+                    <h2 class="card-title">Acquisition &amp; Cohort Conversion Funnel</h2>
+                    <span class="card-sub">6 centered trapezoidal stages with live traffic segment switching</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if funnel_seg == "all" then "mode-pill active" else "mode-pill"} on:click={set_funnel_seg("all")}>All Traffic</button>
+                    <button type="button" class={if funnel_seg == "enterprise" then "mode-pill active" else "mode-pill"} on:click={set_funnel_seg("enterprise")}>Enterprise</button>
+                    <button type="button" class={if funnel_seg == "selfserve" then "mode-pill active" else "mode-pill"} on:click={set_funnel_seg("selfserve")}>Self-Serve</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 320" width="600" height="320" fill="none" aria-label="Six stage cohort conversion funnel chart">
+                    <line class="svg-grid" x1="292" y1="16" x2="292" y2="306"></line>
+
+                    {#each active_funnel_stages as st key st.id}
+                      <g class="svg-clickable" on:click={pick_funnel_stage(st)}>
+                        <text class={if st.id == sel_funnel_id then "svg-label-strong" else "svg-label"} x="132" y={st.cy} text-anchor="end">{st.label}</text>
+                        <polygon
+                          class={"funnel-poly " + st.css_class + (if st.id == sel_funnel_id then " funnel-selected" else "")}
+                          points={st.poly_points}
+                        ></polygon>
+                        <text class="svg-val-light" x="292" y={st.cy + 1} text-anchor="middle">{st.count_label}</text>
+                        <text class="svg-label-strong" x="456" y={st.cy - 2} text-anchor="start">{text(st.step_pct)}% step</text>
+                        <text class="svg-tick" x="456" y={st.cy + 11} text-anchor="start">{text(st.cum_pct)}% cum · {st.median_time}</text>
+                      </g>
+                    {/each}
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <span class="readout-strong">Stage {text(active_funnel_stage.idx + 1)}: {active_funnel_stage.label}</span>
+                  <span class="readout-mono">{text(active_funnel_stage.count)} accts · Step {text(active_funnel_stage.step_pct)}% · Cum {text(active_funnel_stage.cum_pct)}%</span>
+                  <span class="readout-tag">Median {active_funnel_stage.median_time}</span>
+                </div>
+              </article>
+            {/if}
+
+            {#if chart_visible(studio_state.active_chart, "scatter3d")}
+              <article class={if studio_state.inspection.chart == "scatter3d" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">07 · go.Scatter3d + go.Surface</span>
+                    <h2 class="card-title">3D Isometric Surface &amp; Cluster Scatter</h2>
+                    <span class="card-sub">Live 3D camera yaw/tilt matrix projection computed in pure WASM</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if cam_yaw == "-30" then "mode-pill active" else "mode-pill"} on:click={set_yaw("-30")}>Yaw −30°</button>
+                    <button type="button" class={if cam_yaw == "0" then "mode-pill active" else "mode-pill"} on:click={set_yaw("0")}>Yaw 0°</button>
+                    <button type="button" class={if cam_yaw == "30" then "mode-pill active" else "mode-pill"} on:click={set_yaw("30")}>Yaw +30°</button>
+                    <button type="button" class={if cam_tilt == "low" then "mode-pill active" else "mode-pill"} on:click={set_tilt("low")}>Tilt Low</button>
+                    <button type="button" class={if cam_tilt == "mid" then "mode-pill active" else "mode-pill"} on:click={set_tilt("mid")}>Mid</button>
+                    <button type="button" class={if cam_tilt == "high" then "mode-pill active" else "mode-pill"} on:click={set_tilt("high")}>High</button>
+                    <button type="button" class={if show_wireframe then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_wireframe()}>Mesh</button>
+                    <button type="button" class={if show_stems then "mode-pill toggle-on" else "mode-pill"} on:click={toggle_stems()}>Stems</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 330" width="600" height="330" fill="none" aria-label="Interactive 3D isometric scatter and surface grid">
+                    <rect class="svg-bg" x="18" y="14" width="564" height="296"></rect>
+
+                    <line class="axis-3d"
+                      x1={proj3d_x(-1.05, -1.05, cam_yaw)} y1={proj3d_y(-1.05, -1.05, -0.58, cam_yaw, cam_tilt)}
+                      x2={proj3d_x(1.15, -1.05, cam_yaw)}  y2={proj3d_y(1.15, -1.05, -0.58, cam_yaw, cam_tilt)}
+                    ></line>
+                    <line class="axis-3d"
+                      x1={proj3d_x(-1.05, -1.05, cam_yaw)} y1={proj3d_y(-1.05, -1.05, -0.58, cam_yaw, cam_tilt)}
+                      x2={proj3d_x(-1.05, 1.15, cam_yaw)}  y2={proj3d_y(-1.05, 1.15, -0.58, cam_yaw, cam_tilt)}
+                    ></line>
+                    <line class="axis-3d"
+                      x1={proj3d_x(-1.05, -1.05, cam_yaw)} y1={proj3d_y(-1.05, -1.05, -0.58, cam_yaw, cam_tilt)}
+                      x2={proj3d_x(-1.05, -1.05, cam_yaw)} y2={proj3d_y(-1.05, -1.05, 0.95, cam_yaw, cam_tilt)}
+                    ></line>
+
+                    <text class="svg-label" x={proj3d_x(1.22, -1.05, cam_yaw)} y={proj3d_y(1.22, -1.05, -0.58, cam_yaw, cam_tilt) + 4} text-anchor="middle">X</text>
+                    <text class="svg-label" x={proj3d_x(-1.05, 1.22, cam_yaw)} y={proj3d_y(-1.05, 1.22, -0.58, cam_yaw, cam_tilt) + 4} text-anchor="middle">Y</text>
+                    <text class="svg-label" x={proj3d_x(-1.05, -1.05, cam_yaw)} y={proj3d_y(-1.05, -1.05, 1.05, cam_yaw, cam_tilt)} text-anchor="middle">Z</text>
+
+                    {#if show_wireframe}
+                      {#each ds.surface_edges as ed key ed.id}
+                        <line
+                          class={ed.band}
+                          x1={proj3d_x(ed.x1, ed.y1, cam_yaw)}
+                          y1={proj3d_y(ed.x1, ed.y1, ed.z1, cam_yaw, cam_tilt)}
+                          x2={proj3d_x(ed.x2, ed.y2, cam_yaw)}
+                          y2={proj3d_y(ed.x2, ed.y2, ed.z2, cam_yaw, cam_tilt)}
+                        ></line>
+                      {/each}
+                    {/if}
+
+                    {#each ds.scatter3d_points as pt key pt.id}
+                      <g class="svg-clickable" on:click={pick_3d_pt(pt)}>
+                        {#if show_stems}
+                          <line
+                            class="stem-3d"
+                            x1={proj3d_x(pt.x, pt.y, cam_yaw)}
+                            y1={proj3d_y(pt.x, pt.y, pt.z, cam_yaw, cam_tilt)}
+                            x2={proj3d_x(pt.x, pt.y, cam_yaw)}
+                            y2={proj3d_y(pt.x, pt.y, -0.58, cam_yaw, cam_tilt)}
+                          ></line>
+                        {/if}
+                        <circle
+                          class={pt.css_class + (if pt.id == sel_3d_id then " pt3d-selected" else "")}
+                          cx={proj3d_x(pt.x, pt.y, cam_yaw)}
+                          cy={proj3d_y(pt.x, pt.y, pt.z, cam_yaw, cam_tilt)}
+                          r={proj3d_r(pt.x, pt.y, cam_yaw, pt.id == sel_3d_id)}
+                        ></circle>
+                      </g>
+                    {/each}
+
+                    <text class="svg-tick" x="30" y="302" text-anchor="start">Camera: Yaw {cam_yaw}° · Tilt {upper_ascii(cam_tilt)} · 84 mesh edges · 30 points</text>
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <span class="readout-strong">{active_3d_pt.id} · {active_3d_pt.label}</span>
+                  <span class="readout-mono">({text(active_3d_pt.x)}, {text(active_3d_pt.y)}, {text(active_3d_pt.z)})</span>
+                  <span class="readout-tag">{text(active_3d_pt.energy)} eV</span>
+                </div>
+              </article>
+            {/if}
+
+            {#if chart_visible(studio_state.active_chart, "indicator")}
+              <article class={if studio_state.inspection.chart == "indicator" then "chart-card card-selected" else "chart-card"}>
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-kicker">08 · go.Indicator</span>
+                    <h2 class="card-title">KPI Radial Gauges &amp; Target Bullet Meters</h2>
+                    <span class="card-sub">Live SLA operating-mode simulation across radial arcs &amp; bullet ranges</span>
+                  </div>
+                  <div class="modebar">
+                    <button type="button" class={if ind_mode == "normal" then "mode-pill active" else "mode-pill"} on:click={set_ind_mode("normal")}>Normal</button>
+                    <button type="button" class={if ind_mode == "peak" then "mode-pill active" else "mode-pill"} on:click={set_ind_mode("peak")}>Peak Load</button>
+                    <button type="button" class={if ind_mode == "degraded" then "mode-pill active" else "mode-pill"} on:click={set_ind_mode("degraded")}>Degraded</button>
+                  </div>
+                </div>
+                <div class="chart-stage">
+                  <svg class="chart-svg" viewBox="0 0 600 320" width="600" height="320" fill="none" aria-label="KPI radial gauges and horizontal target bullet indicators">
+                    {#each active_gauges as g key g.id}
+                      <g class="svg-clickable" on:click={pick_gauge(g)}>
+                        <path class="gauge-track" d={g.track_d} stroke-linecap="round"></path>
+                        <path class={"gauge-arc ind-" + g.status} d={g.fill_d} stroke-linecap="round"></path>
+                        <line class="gauge-target" x1={g.target_x1} y1={g.target_y1} x2={g.target_x2} y2={g.target_y2}></line>
+                        <text class="gauge-val" x={g.cx} y={g.cy - 6} text-anchor="middle">{g.value_label}</text>
+                        <text class="svg-label-strong" x={g.cx} y={g.cy + 16} text-anchor="middle">{g.label}</text>
+                        <text class="svg-tick" x={g.cx} y={g.cy + 31} text-anchor="middle">{g.delta_label} vs {g.target_label}</text>
+                        <rect class="svg-hit" x={g.cx - 80} y="24" width="160" height="128"></rect>
+                      </g>
+                    {/each}
+
+                    <line class="svg-grid" x1="20" y1="162" x2="580" y2="162"></line>
+
+                    {#each active_bullets as b key b.id}
+                      <g class="svg-clickable" on:click={pick_bullet(b)}>
+                        {#if b.id == sel_ind_id}
+                          <rect class="bullet-row-sel" x="14" y={b.ry - 14} width="572" height="36"></rect>
+                        {/if}
+                        <text class="svg-label" x="154" y={b.ry + 4} text-anchor="end">{b.label}</text>
+                        <rect class="bullet-band-high" x="166" y={b.ry - 9} width={b.band_high_w} height="22"></rect>
+                        <rect class="bullet-band-mid" x="166" y={b.ry - 9} width={b.band_mid_w} height="22"></rect>
+                        <rect class="bullet-band-low" x="166" y={b.ry - 9} width={b.band_low_w} height="22"></rect>
+                        <rect class={"ind-" + b.status} x="166" y={b.ry - 4} width={b.bar_w} height="12"></rect>
+                        <line class="bullet-target" x1={b.target_x} y1={b.ry - 11} x2={b.target_x} y2={b.ry + 15}></line>
+                        <text class="svg-label-strong" x="506" y={b.ry + 2} text-anchor="start">{b.value_label}</text>
+                        <text class="svg-tick" x="506" y={b.ry + 14} text-anchor="start">{b.delta_label} ({b.target_label})</text>
+                        <rect class="svg-hit" x="14" y={b.ry - 14} width="572" height="36"></rect>
+                      </g>
+                    {/each}
+                  </svg>
+                </div>
+                <div class="card-readout">
+                  <span class="readout-strong">Operating Mode: {upper_ascii(ind_mode)}</span>
+                  <span class="readout-mono">3 Radial Arc Gauges · 3 SLA Target Bullet Meters</span>
+                  <span class={if ind_mode == "degraded" then "readout-tag neg" else "readout-tag pos"}>{upper_ascii(ind_mode)}</span>
+                </div>
+              </article>
+            {/if}
+
+          </div>
+        {/if}
+      </main>
+    }
+  }
+}

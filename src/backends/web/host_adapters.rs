@@ -56,7 +56,13 @@ pub(crate) fn focusable_view(binding: &crate::providers::Binding, kind: Operatio
         && binding.path.is_empty()
         && matches!(
             binding.adapter.as_deref(),
-            Some("canvas_points" | "document_reader" | "document_reader_v2" | "document_editor")
+            Some(
+                "canvas_points"
+                    | "force_graph"
+                    | "document_reader"
+                    | "document_reader_v2"
+                    | "document_editor",
+            )
         )
 }
 
@@ -75,6 +81,7 @@ pub(crate) fn events_observe_modality(
             binding.adapter.as_deref(),
             Some(
                 "canvas_points"
+                    | "force_graph"
                     | "shortcut"
                     | "document_reader"
                     | "document_reader_v2"
@@ -96,6 +103,7 @@ pub(crate) fn changes_browser_defaults(
             binding.adapter.as_deref(),
             Some(
                 "canvas_points"
+                    | "force_graph"
                     | "shortcut"
                     | "document_reader"
                     | "document_reader_v2"
@@ -207,6 +215,7 @@ pub(crate) fn validate(
             return super::navigation::admit(program, op, binding);
         }
         Some(H::CanvasPoints) => (),
+        Some(H::ForceGraph) => return admit_force_graph(program, op, binding),
         None => {
             return Err(Diagnostic::new(
                 "PROVIDER_BINDING",
@@ -274,6 +283,113 @@ pub(crate) fn validate(
     }
     Ok(binding.clone())
 }
+
+fn admit_force_graph(
+    program: &Program,
+    op: &Operation,
+    binding: &crate::providers::Binding,
+) -> Result<crate::providers::Binding, Diagnostic> {
+    if op.kind != OperationKind::View || binding.configuration.is_some() {
+        return Err(Diagnostic::new(
+            "PROVIDER_BINDING",
+            "unknown host adapter",
+            1,
+            1,
+        ));
+    }
+    let required = BTreeMap::from([
+        (
+            "ForceNode",
+            BTreeMap::from([
+                ("id", Type::Text),
+                ("label", Type::Text),
+                ("group", Type::Text),
+                ("radius", Type::Number),
+                ("weight", Type::Number),
+                ("x", Type::Number),
+                ("y", Type::Number),
+                ("pinned", Type::Bool),
+                ("highlighted", Type::Bool),
+                ("dimmed", Type::Bool),
+            ]),
+        ),
+        (
+            "ForceLink",
+            BTreeMap::from([
+                ("id", Type::Text),
+                ("source", Type::Text),
+                ("target", Type::Text),
+                ("weight", Type::Number),
+                ("label", Type::Text),
+                ("highlighted", Type::Bool),
+                ("dimmed", Type::Bool),
+            ]),
+        ),
+        (
+            "ForceGraphScene",
+            BTreeMap::from([
+                (
+                    "nodes",
+                    Type::List(Box::new(Type::Record("ForceNode".into()))),
+                ),
+                (
+                    "links",
+                    Type::List(Box::new(Type::Record("ForceLink".into()))),
+                ),
+                ("selected_node", Type::Text),
+                ("selected_link", Type::Text),
+                ("charge", Type::Number),
+                ("link_distance", Type::Number),
+                ("gravity", Type::Number),
+                ("collision", Type::Number),
+                ("show_labels", Type::Bool),
+                ("show_arrows", Type::Bool),
+                ("paused", Type::Bool),
+                ("command", Type::Text),
+                ("command_seq", Type::Number),
+            ]),
+        ),
+        (
+            "ForceGraphEvent",
+            BTreeMap::from([
+                ("kind", Type::Text),
+                ("node_id", Type::Text),
+                ("link_id", Type::Text),
+                ("x", Type::Number),
+                ("y", Type::Number),
+                ("pinned", Type::Bool),
+            ]),
+        ),
+    ]);
+    if op.input != Type::Record("ForceGraphScene".into())
+        || op.output != Type::Record("ForceGraphEvent".into())
+    {
+        return Err(Diagnostic::new(
+            "HOST_SCHEMA",
+            "force_graph requires ForceGraphScene -> ForceGraphEvent",
+            1,
+            1,
+        ));
+    }
+    for (name, fields) in required {
+        let actual = program.records.iter().find(|r| r.name == name).map(|r| {
+            r.fields
+                .iter()
+                .map(|f| (f.name.as_str(), f.ty.clone()))
+                .collect()
+        });
+        if actual.as_ref() != Some(&fields) {
+            return Err(Diagnostic::new(
+                "HOST_SCHEMA",
+                format!("invalid adapter schema {name}"),
+                1,
+                1,
+            ));
+        }
+    }
+    Ok(binding.clone())
+}
+
 pub(crate) const SOURCE: &str = r#"
 const hostAdapters={canvas_points:{validate(value){const ids=new Set();for(const p of value.points){if(ids.has(p.id))fail('DUPLICATE_KEY');ids.add(p.id);}},create:(root,emit,scope)=>{
  const {signal,onDispose}=scope;
@@ -288,6 +404,41 @@ const hostAdapters={canvas_points:{validate(value){const ids=new Set();for(const
  return {update(value){scene=value;active=Math.max(0,scene.points.findIndex(p=>p.id===scene.selected));draw();},dispose(){live=false;observer.disconnect();canvas.remove();}};
 }}};
 "#;
+pub(crate) const FORCE_GRAPH_SOURCE: &str = r#"
+const hostAdapters={force_graph:{validate(value){const ids=new Set();for(const n of value.nodes){if(ids.has(n.id))fail('DUPLICATE_KEY');ids.add(n.id);}},create:(root,emit,scope)=>{
+ const {signal,onDispose}=scope;
+ const canvas=document.createElement('canvas');canvas.tabIndex=0;canvas.style.width='100%';canvas.style.height='540px';canvas.style.display='block';root.append(canvas);onDispose(()=>canvas.remove());
+ const ctx=canvas.getContext('2d');if(!ctx)fail('HOST_UNAVAILABLE');let scene={nodes:[],links:[],selected_node:'',selected_link:'',charge:-340,link_distance:105,gravity:0.045,collision:10,show_labels:true,show_arrows:true,paused:false,command:'',command_seq:0},live=true,active=0;
+ const draw=()=>{if(!live)return;canvas.width=Math.max(320,Math.min(2048,root.clientWidth||800));canvas.height=540;ctx.fillStyle='#f8fafc';ctx.fillRect(0,0,canvas.width,canvas.height);const byId=new Map(scene.nodes.map(n=>[n.id,n]));const cx=canvas.width/2,cy=canvas.height/2;ctx.strokeStyle='#94a3b8';for(const l of scene.links){const a=byId.get(l.source),b=byId.get(l.target);if(!a||!b)continue;ctx.beginPath();ctx.moveTo(cx+a.x,cy+a.y);ctx.lineTo(cx+b.x,cy+b.y);ctx.stroke();}ctx.font='600 11px system-ui';for(const n of scene.nodes){ctx.beginPath();ctx.arc(cx+n.x,cy+n.y,n.radius||12,0,Math.PI*2);ctx.fillStyle=n.id===scene.selected_node?'#0f172a':'#2563eb';ctx.fill();ctx.fillStyle='#0f172a';ctx.fillText(n.label,cx+n.x+14,cy+n.y+4);}};
+ canvas.addEventListener('click',e=>{const r=canvas.getBoundingClientRect(),x=(e.clientX-r.left)*canvas.width/r.width-canvas.width/2,y=(e.clientY-r.top)*canvas.height/r.height-canvas.height/2;let best=null,dist=Infinity;for(const n of scene.nodes){const d=Math.hypot(x-n.x,y-n.y);if(d<=(n.radius||14)+8&&d<dist){dist=d;best=n;}}if(best)emit({kind:'select_node',node_id:best.id,link_id:'',x:Math.round(best.x),y:Math.round(best.y),pinned:!!best.pinned});},{signal});
+ canvas.addEventListener('keydown',e=>{if(!scene.nodes.length)return;if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();active=(active+(e.key==='ArrowRight'?1:-1)+scene.nodes.length)%scene.nodes.length;const n=scene.nodes[active];emit({kind:'select_node',node_id:n.id,link_id:'',x:Math.round(n.x),y:Math.round(n.y),pinned:!!n.pinned});}},{signal});
+ const observer=new ResizeObserver(draw);onDispose(()=>observer.disconnect());observer.observe(root);
+ return {update(v){scene=v;draw();},dispose(){live=false;observer.disconnect();canvas.remove();}};
+}}};
+"#;
+pub(crate) const BOTH_SOURCE: &str = r#"
+const hostAdapters={canvas_points:{validate(value){const ids=new Set();for(const p of value.points){if(ids.has(p.id))fail('DUPLICATE_KEY');ids.add(p.id);}},create:(root,emit,scope)=>{
+ const {signal,onDispose}=scope;
+ const canvas=document.createElement('canvas');canvas.tabIndex=0;canvas.setAttribute('aria-label','Point plot. Use left and right arrows to select a point.');canvas.style.width='100%';canvas.style.height='240px';root.append(canvas);onDispose(()=>canvas.remove());
+ const context=canvas.getContext('2d');if(!context)fail('HOST_UNAVAILABLE');let scene={points:[],selected:''},active=0,live=true;
+ const position=p=>[20+Math.min(100,Math.max(0,p.x))*(canvas.width-40)/100,20+Math.min(100,Math.max(0,p.y))*(canvas.height-40)/100];
+ const draw=()=>{if(!live)return;canvas.width=Math.max(100,Math.min(2048,root.clientWidth||480));canvas.height=240;context.fillStyle='#edf4ee';context.fillRect(0,0,canvas.width,canvas.height);context.font='12px system-ui';for(const p of scene.points){const [x,y]=position(p);context.beginPath();context.arc(x,y,p.id===scene.selected?9:6,0,Math.PI*2);context.fillStyle=p.id===scene.selected?'#1d4ed8':'#477f5a';context.fill();context.fillStyle='#21352e';context.fillText(p.label,x+12,y+4);}};
+ const choose=index=>{if(!live||!scene.points.length)return;active=(index+scene.points.length)%scene.points.length;emit({id:scene.points[active].id});};
+ canvas.addEventListener('keydown',e=>{if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();choose(active+(e.key==='ArrowRight'?1:-1));}else if(e.key==='Enter')choose(active);},{signal});
+ canvas.addEventListener('click',e=>{const rect=canvas.getBoundingClientRect(),x=(e.clientX-rect.left)*canvas.width/rect.width,y=(e.clientY-rect.top)*canvas.height/rect.height;let nearest=-1,distance=Infinity;scene.points.forEach((p,i)=>{const [px,py]=position(p),d=(x-px)**2+(y-py)**2;if(d<distance){distance=d;nearest=i;}});if(nearest>=0)choose(nearest);},{signal});
+ const observer=new ResizeObserver(draw);onDispose(()=>observer.disconnect());observer.observe(root);
+ return {update(value){scene=value;active=Math.max(0,scene.points.findIndex(p=>p.id===scene.selected));draw();},dispose(){live=false;observer.disconnect();canvas.remove();}};
+}},force_graph:{validate(value){const ids=new Set();for(const n of value.nodes){if(ids.has(n.id))fail('DUPLICATE_KEY');ids.add(n.id);}},create:(root,emit,scope)=>{
+ const {signal,onDispose}=scope;
+ const canvas=document.createElement('canvas');canvas.tabIndex=0;canvas.style.width='100%';canvas.style.height='540px';canvas.style.display='block';root.append(canvas);onDispose(()=>canvas.remove());
+ const ctx=canvas.getContext('2d');if(!ctx)fail('HOST_UNAVAILABLE');let scene={nodes:[],links:[],selected_node:'',selected_link:'',charge:-340,link_distance:105,gravity:0.045,collision:10,show_labels:true,show_arrows:true,paused:false,command:'',command_seq:0},live=true,active=0;
+ const draw=()=>{if(!live)return;canvas.width=Math.max(320,Math.min(2048,root.clientWidth||800));canvas.height=540;ctx.fillStyle='#f8fafc';ctx.fillRect(0,0,canvas.width,canvas.height);const byId=new Map(scene.nodes.map(n=>[n.id,n]));const cx=canvas.width/2,cy=canvas.height/2;ctx.strokeStyle='#94a3b8';for(const l of scene.links){const a=byId.get(l.source),b=byId.get(l.target);if(!a||!b)continue;ctx.beginPath();ctx.moveTo(cx+a.x,cy+a.y);ctx.lineTo(cx+b.x,cy+b.y);ctx.stroke();}ctx.font='600 11px system-ui';for(const n of scene.nodes){ctx.beginPath();ctx.arc(cx+n.x,cy+n.y,n.radius||12,0,Math.PI*2);ctx.fillStyle=n.id===scene.selected_node?'#0f172a':'#2563eb';ctx.fill();ctx.fillStyle='#0f172a';ctx.fillText(n.label,cx+n.x+14,cy+n.y+4);}};
+ canvas.addEventListener('click',e=>{const r=canvas.getBoundingClientRect(),x=(e.clientX-r.left)*canvas.width/r.width-canvas.width/2,y=(e.clientY-r.top)*canvas.height/r.height-canvas.height/2;let best=null,dist=Infinity;for(const n of scene.nodes){const d=Math.hypot(x-n.x,y-n.y);if(d<=(n.radius||14)+8&&d<dist){dist=d;best=n;}}if(best)emit({kind:'select_node',node_id:best.id,link_id:'',x:Math.round(best.x),y:Math.round(best.y),pinned:!!best.pinned});},{signal});
+ canvas.addEventListener('keydown',e=>{if(!scene.nodes.length)return;if(e.key==='ArrowRight'||e.key==='ArrowLeft'){e.preventDefault();active=(active+(e.key==='ArrowRight'?1:-1)+scene.nodes.length)%scene.nodes.length;const n=scene.nodes[active];emit({kind:'select_node',node_id:n.id,link_id:'',x:Math.round(n.x),y:Math.round(n.y),pinned:!!n.pinned});}},{signal});
+ const observer=new ResizeObserver(draw);onDispose(()=>observer.disconnect());observer.observe(root);
+ return {update(v){scene=v;draw();},dispose(){live=false;observer.disconnect();canvas.remove();}};
+}}};
+"#;
 
 #[cfg(test)]
 mod commit_observation_tests {
@@ -298,6 +449,7 @@ mod commit_observation_tests {
     fn only_registered_native_input_views_observe_modality_at_event_delivery() {
         for adapter in [
             "canvas_points",
+            "force_graph",
             "document_reader",
             "shortcut",
             "relative_clock",
@@ -330,16 +482,26 @@ mod commit_observation_tests {
                             transport == Transport::Host
                                 && kind == OperationKind::View
                                 && path.is_empty()
-                                && ["canvas_points", "shortcut", "document_reader"]
-                                    .contains(&adapter)
+                                && [
+                                    "canvas_points",
+                                    "force_graph",
+                                    "shortcut",
+                                    "document_reader"
+                                ]
+                                .contains(&adapter)
                         );
                         assert_eq!(
                             changes_browser_defaults(&binding, kind),
                             transport == Transport::Host
                                 && kind == OperationKind::View
                                 && path.is_empty()
-                                && ["canvas_points", "shortcut", "document_reader"]
-                                    .contains(&adapter)
+                                && [
+                                    "canvas_points",
+                                    "force_graph",
+                                    "shortcut",
+                                    "document_reader"
+                                ]
+                                .contains(&adapter)
                         );
                         assert_eq!(
                             changes_browser_focus(&binding, kind),
@@ -353,7 +515,8 @@ mod commit_observation_tests {
                             transport == Transport::Host
                                 && kind == OperationKind::View
                                 && path.is_empty()
-                                && ["canvas_points", "document_reader"].contains(&adapter)
+                                && ["canvas_points", "force_graph", "document_reader"]
+                                    .contains(&adapter)
                         );
                     }
                 }

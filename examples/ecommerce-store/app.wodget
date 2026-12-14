@@ -1,0 +1,1761 @@
+// Synthetic local content-heavy e-commerce storefront compiled to WebAssembly.
+app "Northridge Field & Studio · Synthetic E-Commerce Store" {
+  import "./theme.wodget";
+  import {
+    BrandMark,
+    SearchGlyph,
+    BagGlyph,
+    HeartGlyph,
+    HeroScene,
+    ProductArt
+  } from "./artwork.wodget";
+
+  layout storefront-root;
+
+  // --- Shared typed domain records ---
+  record Empty {}
+
+  record Product {
+    sku: text;
+    name: text;
+    brand: text;
+    category: text;
+    tagline: text;
+    description: text;
+    price: number;
+    compare_at: number;
+    rating: number;
+    review_count: number;
+    stock: number;
+    badge: text;
+    art_kind: text;
+    accent: text;
+    trim: text;
+    weight: text;
+    dimensions: text;
+    materials: text;
+    weather: text;
+    warranty: text;
+    variant_a: text;
+    variant_b: text;
+    variant_c: text;
+    featured_rank: number;
+  }
+
+  record CatalogResponse {
+    items: list<Product>;
+    total: number;
+  }
+
+  record Review {
+    id: text;
+    sku: text;
+    author: text;
+    rating: number;
+    title: text;
+    body: text;
+    date: text;
+    verified: bool;
+  }
+
+  record ReviewsResponse {
+    items: list<Review>;
+  }
+
+  record ReviewDraft {
+    sku: text;
+    author: text;
+    rating: number;
+    title: text;
+    body: text;
+  }
+
+  record ReviewReceipt {
+    id: text;
+    sku: text;
+    accepted: bool;
+    message: text;
+  }
+
+  record CartItem {
+    sku: text;
+    name: text;
+    variant: text;
+    category: text;
+    price: number;
+    qty: number;
+  }
+
+  record OrderRequest {
+    customer_name: text;
+    email: text;
+    address: text;
+    city_zip: text;
+    shipping_speed: text;
+    promo_code: text;
+    subtotal: number;
+    discount: number;
+    shipping: number;
+    tax: number;
+    total: number;
+    items: list<CartItem>;
+  }
+
+  record OrderReceipt {
+    order_id: text;
+    status: text;
+    estimated_delivery: text;
+    total: number;
+    item_count: number;
+  }
+
+  record NewsletterInput {
+    email: text;
+    interest: text;
+  }
+
+  record NewsletterReceipt {
+    subscribed: bool;
+    message: text;
+  }
+
+  // --- Shared least-privilege application stores ---
+  data store_state {
+    search: text = "";
+    category: text = "All";
+    selected_sku: option<text> = null;
+    cart_open: bool = false;
+    section: text = "all";
+  }
+
+  data cart_state {
+    items: list<CartItem> = [
+      {
+        sku: "NR-PK-28",
+        name: "Ridgepack 28L Technical Daypack",
+        variant: "Pine Ripstop",
+        category: "Carry",
+        price: 245,
+        qty: 1
+      }
+    ];
+    wishlist: list<text> = ["NR-OP-832", "NR-AU-REF"];
+    promo_code: text = "";
+    last_order: option<OrderReceipt> = null;
+  }
+
+  // --- Scoped write & network capabilities ---
+  capability set_search writes store_state.search;
+  capability set_category writes store_state.category;
+  capability set_selected_sku writes store_state.selected_sku;
+  capability set_cart_open writes store_state.cart_open;
+  capability set_section writes store_state.section;
+
+  capability set_cart_items writes cart_state.items;
+  capability set_wishlist writes cart_state.wishlist;
+  capability set_promo_code writes cart_state.promo_code;
+  capability set_last_order writes cart_state.last_order;
+
+  capability list_catalog query(Empty) -> CatalogResponse;
+  capability list_reviews query(Empty) -> ReviewsResponse;
+  capability submit_review mutation(ReviewDraft) -> ReviewReceipt invalidates list_reviews;
+  capability place_order mutation(OrderRequest) -> OrderReceipt;
+  capability subscribe_newsletter mutation(NewsletterInput) -> NewsletterReceipt;
+
+  // --- Pure domain helpers ---
+  fn cart_count(items: list<CartItem>) -> number =
+    fold(items, 0, (acc, item) => acc + item.qty);
+
+  fn cart_subtotal(items: list<CartItem>) -> number =
+    fold(items, 0, (acc, item) => acc + item.price * item.qty);
+
+  fn normalized_promo(code: text) -> text = upper_ascii(trim(code));
+
+  fn promo_discount(subtotal: number, code: text) -> number =
+    if normalized_promo(code) == "NORTH15" then round(subtotal * 0.15)
+    else if normalized_promo(code) == "FIELD25" && subtotal >= 200 then 25
+    else 0;
+
+  fn shipping_fee(subtotal: number, code: text, speed: text) -> number =
+    if subtotal == 0 then 0
+    else if speed == "overnight" then 28
+    else if speed == "express" then (if subtotal >= 150 || normalized_promo(code) == "FREESHIP" then 0 else 14)
+    else if subtotal >= 150 || normalized_promo(code) == "FREESHIP" then 0
+    else 9;
+
+  fn matches_price(price: number, tier: text) -> bool =
+    if tier == "under100" then price < 100
+    else if tier == "mid" then price >= 100 && price <= 250
+    else if tier == "premium" then price > 250
+    else true;
+
+  fn matches_rating(rating: number, min_rating: text) -> bool =
+    if min_rating == "4.9" then rating >= 4.9
+    else if min_rating == "4.7" then rating >= 4.7
+    else true;
+
+  fn matches_search(p: Product, q: text) -> bool =
+    if trim(q) == "" then true
+    else contains(lower_ascii(p.name), lower_ascii(trim(q)))
+      || contains(lower_ascii(p.brand), lower_ascii(trim(q)))
+      || contains(lower_ascii(p.category), lower_ascii(trim(q)))
+      || contains(lower_ascii(p.tagline), lower_ascii(trim(q)))
+      || contains(lower_ascii(p.materials), lower_ascii(trim(q)))
+      || contains(lower_ascii(p.sku), lower_ascii(trim(q)));
+
+  fn upsert_cart(items: list<CartItem>, prod: Product, chosen_variant: text, add_qty: number) -> list<CartItem> =
+    if any(items, it => it.sku == prod.sku && it.variant == chosen_variant) then
+      map(items, it => if it.sku == prod.sku && it.variant == chosen_variant then CartItem {
+        sku: it.sku,
+        name: it.name,
+        variant: it.variant,
+        category: it.category,
+        price: it.price,
+        qty: it.qty + add_qty
+      } else it)
+    else
+      append(items, CartItem {
+        sku: prod.sku,
+        name: prod.name,
+        variant: chosen_variant,
+        category: prod.category,
+        price: prod.price,
+        qty: add_qty
+      });
+
+  fn update_item_qty(items: list<CartItem>, sku: text, variant: text, delta: number) -> list<CartItem> =
+    filter(
+      map(items, it => if it.sku == sku && it.variant == variant then CartItem {
+        sku: it.sku,
+        name: it.name,
+        variant: it.variant,
+        category: it.category,
+        price: it.price,
+        qty: it.qty + delta
+      } else it),
+      it => it.qty > 0
+    );
+
+  fn toggle_wish_list(ids: list<text>, sku: text) -> list<text> =
+    if any(ids, x => x == sku) then filter(ids, x => x != sku) else append(ids, sku);
+
+  fn category_count(items: list<Product>, cat: text) -> number =
+    if cat == "All" then length(items) else length(filter(items, p => p.category == cat));
+
+  fn badge_class(badge: text) -> text =
+    if badge == "STAFF PICK" || badge == "NEW DROP" then "badge-pill pick"
+    else if contains(badge, "SAVE") || badge == "LOW STOCK" then "badge-pill sale"
+    else "badge-pill";
+
+  fn empty_product() -> Product = Product {
+    sku: "",
+    name: "",
+    brand: "",
+    category: "",
+    tagline: "",
+    description: "",
+    price: 0,
+    compare_at: 0,
+    rating: 0,
+    review_count: 0,
+    stock: 0,
+    badge: "",
+    art_kind: "pack",
+    accent: "#1b4d3e",
+    trim: "#266451",
+    weight: "",
+    dimensions: "",
+    materials: "",
+    weather: "",
+    warranty: "",
+    variant_a: "Standard",
+    variant_b: "",
+    variant_c: "",
+    featured_rank: 99
+  };
+
+  // =========================================================================
+  // ACTOR 1: Sticky Header, Search, Navigation & Bag Summary
+  // =========================================================================
+  actor header_bar {
+    reads store_state, cart_state;
+    uses set_search, set_category, set_cart_open, set_section;
+
+    derive total_items: number = cart_count(cart_state.items);
+    derive subtotal: number = cart_subtotal(cart_state.items);
+    derive wish_count: number = length(cart_state.wishlist);
+
+    action change_search(value: text) {
+      invoke set_search(value);
+      if (store_state.section != "all" && store_state.section != "shop") {
+        invoke set_section("shop");
+      }
+    }
+
+    action choose_category(cat: text) {
+      invoke set_category(cat);
+      if (store_state.section != "all" && store_state.section != "shop") {
+        invoke set_section("shop");
+      }
+    }
+
+    action choose_section(sec: text) {
+      invoke set_section(sec);
+    }
+
+    action reset_home() {
+      invoke set_category("All");
+      invoke set_search("");
+      invoke set_section("all");
+    }
+
+    action open_bag() {
+      invoke set_cart_open(true);
+    }
+
+    view {
+      <div>
+        <div class="promo-ribbon">
+          Complimentary Express Ground over $150 · Use code <strong>NORTH15</strong> for 15% off or <strong>FIELD25</strong> for $25 off $200+ · Synthetic Local WASM Store
+        </div>
+        <header class="site-header">
+          <div class="header-inner">
+            <button type="button" class="brand-btn" on:click={reset_home()}>
+              <BrandMark></BrandMark>
+              <span class="brand-wordmark">
+                <span class="brand-title">NORTHRIDGE</span>
+                <span class="brand-sub">Field &amp; Studio Supply</span>
+              </span>
+            </button>
+
+            <nav class="header-nav" aria-label="Primary sections">
+              <button type="button" class={if store_state.section == "all" then "nav-pill active" else "nav-pill"} on:click={choose_section("all")}>Storefront</button>
+              <button type="button" class={if store_state.section == "shop" then "nav-pill active" else "nav-pill"} on:click={choose_section("shop")}>Catalog</button>
+              <button type="button" class={if store_state.section == "guides" then "nav-pill active" else "nav-pill"} on:click={choose_section("guides")}>Buying Guides</button>
+              <button type="button" class={if store_state.section == "compare" then "nav-pill active" else "nav-pill"} on:click={choose_section("compare")}>Compare</button>
+              <button type="button" class={if store_state.section == "faq" then "nav-pill active" else "nav-pill"} on:click={choose_section("faq")}>Care &amp; FAQ</button>
+            </nav>
+
+            <div class="header-search">
+              <span class="header-search-icon"><SearchGlyph></SearchGlyph></span>
+              <input
+                type="search"
+                aria-label="Search gear, materials, or SKU"
+                placeholder="Search packs, ED optics, titanium, headphones..."
+                value={store_state.search}
+                on:input={change_search(event.value)}
+              >
+            </div>
+
+            <div class="header-actions">
+              <button type="button" class="ghost-btn" aria-label="Saved wishlist items" on:click={open_bag()}>
+                <HeartGlyph filled={wish_count > 0}></HeartGlyph>
+                <span>Saved ({wish_count})</span>
+              </button>
+              <button type="button" class="bag-btn" aria-label="Open shopping bag" on:click={open_bag()}>
+                <BagGlyph></BagGlyph>
+                <span>Bag · ${subtotal}</span>
+                <span class="bag-badge">{total_items}</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="cat-strip">
+            <div class="cat-strip-inner">
+              <button type="button" class={if store_state.category == "All" then "cat-chip active" else "cat-chip"} on:click={choose_category("All")}>All Gear</button>
+              <button type="button" class={if store_state.category == "Carry" then "cat-chip active" else "cat-chip"} on:click={choose_category("Carry")}>Carry &amp; Packs</button>
+              <button type="button" class={if store_state.category == "Optics" then "cat-chip active" else "cat-chip"} on:click={choose_category("Optics")}>Field Optics</button>
+              <button type="button" class={if store_state.category == "Audio" then "cat-chip active" else "cat-chip"} on:click={choose_category("Audio")}>Studio Audio</button>
+              <button type="button" class={if store_state.category == "Camp" then "cat-chip active" else "cat-chip"} on:click={choose_category("Camp")}>Camp &amp; Power</button>
+              <button type="button" class={if store_state.category == "Desk" then "cat-chip active" else "cat-chip"} on:click={choose_category("Desk")}>Desk &amp; Studio</button>
+              <span class="wasm-pill">WASM Actors · 0 B app.js · Brokered API</span>
+            </div>
+          </div>
+        </header>
+      </div>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 2: Hero, Collections, Faceted Product Catalog & Product Detail Modal
+  // =========================================================================
+  actor catalog_store {
+    reads store_state, cart_state;
+    uses list_catalog, list_reviews, submit_review, set_category, set_search, set_selected_sku, set_cart_items, set_wishlist, set_cart_open, set_section;
+
+    state price_tier: text = "all";
+    state min_rating: text = "all";
+    state in_stock_only: bool = false;
+    state sort_mode: text = "featured";
+    state visible_limit: number = 12;
+
+    // Product detail modal local state
+    state active_variant: text = "";
+    state pdp_qty: number = 1;
+    state review_author: text = "";
+    state review_rating: number = 5;
+    state review_title: text = "";
+    state review_body: text = "";
+    state review_notice: text = "";
+    state review_error: text = "";
+
+    resource catalog: CatalogResponse = list_catalog(Empty {});
+    resource reviews: ReviewsResponse = list_reviews(Empty {});
+
+    derive all_products: list<Product> =
+      value_or(catalog.data, CatalogResponse { items: [], total: 0 }).items;
+
+    derive filtered_products: list<Product> =
+      filter(
+        all_products,
+        p => (store_state.category == "All" || p.category == store_state.category)
+          && matches_price(p.price, price_tier)
+          && matches_rating(p.rating, min_rating)
+          && (!in_stock_only || p.stock > 0)
+          && matches_search(p, store_state.search)
+      );
+
+    derive sorted_products: list<Product> =
+      if sort_mode == "price_asc" then sort_by(filtered_products, p => p.price)
+      else if sort_mode == "price_desc" then sort_desc_by(filtered_products, p => p.price)
+      else if sort_mode == "rating" then sort_desc_by(filtered_products, p => p.rating)
+      else if sort_mode == "reviews" then sort_desc_by(filtered_products, p => p.review_count)
+      else sort_by(filtered_products, p => p.featured_rank);
+
+    derive visible_products: list<Product> = take(sorted_products, visible_limit);
+    derive has_more: bool = length(sorted_products) > visible_limit;
+    derive has_active_filters: bool =
+      store_state.category != "All"
+        || trim(store_state.search) != ""
+        || price_tier != "all"
+        || min_rating != "all"
+        || in_stock_only;
+
+    derive selected_product: option<Product> =
+      if has_value(store_state.selected_sku) then
+        find(all_products, p => p.sku == value_or(store_state.selected_sku, ""))
+      else null;
+
+    derive pdp_item: Product = value_or(selected_product, empty_product());
+
+    derive pdp_variant: text =
+      if active_variant != "" && (active_variant == pdp_item.variant_a || active_variant == pdp_item.variant_b || active_variant == pdp_item.variant_c)
+      then active_variant
+      else pdp_item.variant_a;
+
+    derive product_reviews: list<Review> =
+      filter(
+        value_or(reviews.data, ReviewsResponse { items: [] }).items,
+        r => r.sku == pdp_item.sku
+      );
+
+    derive show_catalog: bool = store_state.section == "all" || store_state.section == "shop";
+
+    action pick_category(cat: text) {
+      invoke set_category(cat);
+      set visible_limit = 12;
+    }
+
+    action pick_price(tier: text) {
+      set price_tier = tier;
+      set visible_limit = 12;
+    }
+
+    action pick_rating(min_r: text) {
+      set min_rating = min_r;
+      set visible_limit = 12;
+    }
+
+    action toggle_stock(checked: bool) {
+      set in_stock_only = checked;
+      set visible_limit = 12;
+    }
+
+    action change_sort(mode: text) {
+      set sort_mode = mode;
+    }
+
+    action clear_filters() {
+      invoke set_category("All");
+      invoke set_search("");
+      set price_tier = "all";
+      set min_rating = "all";
+      set in_stock_only = false;
+      set sort_mode = "featured";
+      set visible_limit = 12;
+    }
+
+    action show_more() {
+      set visible_limit = visible_limit + 12;
+    }
+
+    action show_all_items() {
+      set visible_limit = 64;
+    }
+
+    action open_product(sku: text, default_variant: text) {
+      set active_variant = default_variant;
+      set pdp_qty = 1;
+      set review_notice = "";
+      set review_error = "";
+      invoke set_selected_sku(sku);
+    }
+
+    action close_product() {
+      invoke set_selected_sku(null);
+    }
+
+    action choose_variant(v: text) {
+      set active_variant = v;
+    }
+
+    action dec_qty() {
+      if (pdp_qty > 1) {
+        set pdp_qty = pdp_qty - 1;
+      }
+    }
+
+    action inc_qty() {
+      if (pdp_qty < 10) {
+        set pdp_qty = pdp_qty + 1;
+      }
+    }
+
+    action quick_add(prod: Product) {
+      if (prod.stock > 0) {
+        invoke set_cart_items(upsert_cart(cart_state.items, prod, prod.variant_a, 1));
+      }
+    }
+
+    action add_from_modal() {
+      if (pdp_item.stock > 0 && pdp_item.sku != "") {
+        invoke set_cart_items(upsert_cart(cart_state.items, pdp_item, pdp_variant, pdp_qty));
+        invoke set_selected_sku(null);
+        invoke set_cart_open(true);
+      }
+    }
+
+    action toggle_wish(sku: text) {
+      invoke set_wishlist(toggle_wish_list(cart_state.wishlist, sku));
+    }
+
+    action open_guides() {
+      invoke set_section("guides");
+    }
+
+    action set_rev_author(v: text) { set review_author = v; }
+    action set_rev_rating(v: text) {
+      set review_rating =
+        if v == "5" then 5
+        else if v == "4" then 4
+        else if v == "3" then 3
+        else if v == "2" then 2
+        else 1;
+    }
+    action set_rev_title(v: text) { set review_title = v; }
+    action set_rev_body(v: text) { set review_body = v; }
+
+    action post_review() lifetime actor {
+      set review_notice = "";
+      set review_error = "";
+      if (trim(review_author) == "" || trim(review_title) == "" || trim(review_body) == "") {
+        set review_error = "Please enter your name, headline, and review text.";
+      } else {
+        let res = await submit_review(ReviewDraft {
+          sku: pdp_item.sku,
+          author: trim(review_author),
+          rating: review_rating,
+          title: trim(review_title),
+          body: trim(review_body)
+        });
+        if (res.accepted) {
+          set review_notice = res.message;
+          set review_author = "";
+          set review_title = "";
+          set review_body = "";
+          set review_rating = 5;
+        } else {
+          set review_error = res.message;
+        }
+      }
+    }
+
+    view {
+      <main class="container">
+        {#if show_catalog}
+          {#if store_state.section == "all" && !has_active_filters}
+            <section class="hero-band" aria-label="Featured seasonal collection">
+              <div>
+                <span class="eyebrow">Autumn Field Dispatch · Issue 14</span>
+                <h1 class="hero-title">Instruments for long routes and quiet studios.</h1>
+                <p class="hero-lead">
+                  Thirty-two small-batch essentials engineered across weatherproof technical carry,
+                  extra-low-dispersion field optics, reference studio acoustics, and modular camp power.
+                  Every interaction runs inside compiled WebAssembly actors with a verified fetch broker.
+                </p>
+                <div class="hero-ctas">
+                  <button type="button" class="btn-primary" on:click={open_product("NR-PK-28", "Pine Ripstop")}>
+                    Inspect Ridgepack 28L — $245
+                  </button>
+                  <button type="button" class="btn-secondary" on:click={open_guides()}>
+                    Read the Autumn Buying Guides
+                  </button>
+                </div>
+                <div class="hero-pillars">
+                  <div>
+                    <div class="pillar-title">Lifetime Field Repair</div>
+                    <div class="pillar-desc">Zippers, buckles, and optical collimation serviced in-house.</div>
+                  </div>
+                  <div>
+                    <div class="pillar-title">45-Day Field Trial</div>
+                    <div class="pillar-desc">Carry it on trail or in studio; free prepaid returns.</div>
+                  </div>
+                  <div>
+                    <div class="pillar-title">Direct Workshop Stock</div>
+                    <div class="pillar-desc">Numbered batches shipped from Portland within 24 hours.</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="hero-visual-card">
+                <HeroScene></HeroScene>
+                <div class="hero-caption-row">
+                  <div>
+                    <div class="hero-caption-name">Ridgepack 28L + Horizon 8×32 ED</div>
+                    <div class="hero-caption-meta">420D Recycled Ripstop · Magnesium ED Roof Prism · IPX7</div>
+                  </div>
+                  <button type="button" class="inspect-btn" on:click={open_product("NR-OP-832", "Matte Forest")}>
+                    View Optics
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section class="collections-grid" aria-label="Curated collections">
+              <button type="button" class="collection-card" on:click={pick_category("Carry")}>
+                <span class="collection-tag">Collection 01 · 7 Models</span>
+                <span class="collection-title">Alpine &amp; Commuter Carry</span>
+                <span class="collection-desc">Seam-sealed daypacks, 60L expedition duffles, and modular camera inserts built from 420D sailcloth.</span>
+                <span class="collection-link">Explore Carry →</span>
+              </button>
+              <button type="button" class="collection-card" on:click={pick_category("Optics")}>
+                <span class="collection-tag">Collection 02 · 6 Models</span>
+                <span class="collection-title">ED Glass Field Optics</span>
+                <span class="collection-desc">Phase-coated roof-prism binoculars, pocket monoculars, and laser rangefinders purged with argon.</span>
+                <span class="collection-link">Explore Optics →</span>
+              </button>
+              <button type="button" class="collection-card" on:click={pick_category("Desk")}>
+                <span class="collection-tag">Collection 03 · 6 Models</span>
+                <span class="collection-title">Tactile Desk &amp; Studio</span>
+                <span class="collection-desc">High-CRI articulated task lighting, machined aluminum macro pads, and acoustic desk architecture.</span>
+                <span class="collection-link">Explore Desk →</span>
+              </button>
+            </section>
+          {/if}
+
+          <section class="catalog-layout" aria-label="Product catalog">
+            <aside class="filter-rail" aria-label="Catalog filters">
+              <div class="filter-group">
+                <div class="filter-heading">Department</div>
+                <button type="button" class={if store_state.category == "All" then "facet-btn active" else "facet-btn"} on:click={pick_category("All")}>
+                  <span>All Departments</span>
+                  <span class="facet-count">{category_count(all_products, "All")}</span>
+                </button>
+                <button type="button" class={if store_state.category == "Carry" then "facet-btn active" else "facet-btn"} on:click={pick_category("Carry")}>
+                  <span>Carry &amp; Packs</span>
+                  <span class="facet-count">{category_count(all_products, "Carry")}</span>
+                </button>
+                <button type="button" class={if store_state.category == "Optics" then "facet-btn active" else "facet-btn"} on:click={pick_category("Optics")}>
+                  <span>Field Optics</span>
+                  <span class="facet-count">{category_count(all_products, "Optics")}</span>
+                </button>
+                <button type="button" class={if store_state.category == "Audio" then "facet-btn active" else "facet-btn"} on:click={pick_category("Audio")}>
+                  <span>Studio Audio</span>
+                  <span class="facet-count">{category_count(all_products, "Audio")}</span>
+                </button>
+                <button type="button" class={if store_state.category == "Camp" then "facet-btn active" else "facet-btn"} on:click={pick_category("Camp")}>
+                  <span>Camp &amp; Power</span>
+                  <span class="facet-count">{category_count(all_products, "Camp")}</span>
+                </button>
+                <button type="button" class={if store_state.category == "Desk" then "facet-btn active" else "facet-btn"} on:click={pick_category("Desk")}>
+                  <span>Desk &amp; Studio</span>
+                  <span class="facet-count">{category_count(all_products, "Desk")}</span>
+                </button>
+              </div>
+
+              <div class="filter-group">
+                <div class="filter-heading">Price Range</div>
+                <button type="button" class={if price_tier == "all" then "facet-btn active" else "facet-btn"} on:click={pick_price("all")}><span>Any Price</span></button>
+                <button type="button" class={if price_tier == "under100" then "facet-btn active" else "facet-btn"} on:click={pick_price("under100")}><span>Under $100</span></button>
+                <button type="button" class={if price_tier == "mid" then "facet-btn active" else "facet-btn"} on:click={pick_price("mid")}><span>$100 – $250</span></button>
+                <button type="button" class={if price_tier == "premium" then "facet-btn active" else "facet-btn"} on:click={pick_price("premium")}><span>$250 &amp; Above</span></button>
+              </div>
+
+              <div class="filter-group">
+                <div class="filter-heading">Field Rating</div>
+                <button type="button" class={if min_rating == "all" then "facet-btn active" else "facet-btn"} on:click={pick_rating("all")}><span>All Ratings</span></button>
+                <button type="button" class={if min_rating == "4.7" then "facet-btn active" else "facet-btn"} on:click={pick_rating("4.7")}><span>★ 4.7 &amp; up</span></button>
+                <button type="button" class={if min_rating == "4.9" then "facet-btn active" else "facet-btn"} on:click={pick_rating("4.9")}><span>★ 4.9 Flagship Only</span></button>
+              </div>
+
+              <div class="filter-group">
+                <div class="filter-heading">Availability</div>
+                <label class="check-row">
+                  <input type="checkbox" checked={in_stock_only} on:input={toggle_stock(event.checked)}>
+                  <span>In stock &amp; ready to ship</span>
+                </label>
+              </div>
+
+              {#if has_active_filters}
+                <button type="button" class="btn-secondary" on:click={clear_filters()}>Reset All Filters</button>
+              {/if}
+            </aside>
+
+            <div>
+              <div class="catalog-toolbar">
+                <div class="catalog-title-row">
+                  <h2 class="catalog-title">
+                    {if store_state.category == "All" then "Complete Catalog" else store_state.category + " Collection"}
+                  </h2>
+                  <span class="result-count">
+                    Showing {length(visible_products)} of {length(sorted_products)} instruments
+                  </span>
+                </div>
+
+                <div class="toolbar-controls">
+                  <label>
+                    <span>Sort</span>
+                    <select value={sort_mode} on:change={change_sort(event.value)}>
+                      <option value="featured">Featured Order</option>
+                      <option value="price_asc">Price: Low to High</option>
+                      <option value="price_desc">Price: High to Low</option>
+                      <option value="rating">Highest Rated</option>
+                      <option value="reviews">Most Reviewed</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              {#if has_active_filters}
+                <div class="active-chips">
+                  {#if store_state.category != "All"}
+                    <span class="active-chip">Dept: {store_state.category}</span>
+                  {/if}
+                  {#if trim(store_state.search) != ""}
+                    <span class="active-chip">Query: "{trim(store_state.search)}"</span>
+                  {/if}
+                  {#if price_tier != "all"}
+                    <span class="active-chip">Price: {price_tier}</span>
+                  {/if}
+                  {#if min_rating != "all"}
+                    <span class="active-chip">Rating: {min_rating}+</span>
+                  {/if}
+                  {#if in_stock_only}
+                    <span class="active-chip">In Stock Only</span>
+                  {/if}
+                  <button type="button" class="clear-link" on:click={clear_filters()}>Clear all</button>
+                </div>
+              {/if}
+
+              {#if catalog.pending && length(all_products) == 0}
+                <div class="empty-state">
+                  <h3>Loading workshop inventory…</h3>
+                  <p>Fetching verified catalog from local brokered JSON endpoint.</p>
+                </div>
+              {:else}
+                {#if length(visible_products) == 0}
+                  <div class="empty-state">
+                    <h3>No gear matches those filters</h3>
+                    <p>Try widening your price tier, clearing your search terms, or switching departments.</p>
+                    <button type="button" class="btn-primary" on:click={clear_filters()}>Show All {length(all_products)} Instruments</button>
+                  </div>
+                {:else}
+                  <div class="product-grid">
+                    {#each visible_products as prod key prod.sku}
+                      <article class="product-card">
+                        <div class="product-stage">
+                          {#if prod.badge != ""}
+                            <span class={badge_class(prod.badge)}>{prod.badge}</span>
+                          {/if}
+                          <button
+                            type="button"
+                            class={if any(cart_state.wishlist, w => w == prod.sku) then "wish-btn saved" else "wish-btn"}
+                            aria-label={"Save " + prod.name}
+                            on:click={toggle_wish(prod.sku)}
+                          >
+                            <HeartGlyph filled={any(cart_state.wishlist, w => w == prod.sku)}></HeartGlyph>
+                          </button>
+                          <button type="button" class="product-stage-btn" aria-label={"Inspect " + prod.name} on:click={open_product(prod.sku, prod.variant_a)}>
+                            <ProductArt kind={prod.art_kind} tone={prod.accent} large={false}></ProductArt>
+                          </button>
+                        </div>
+
+                        <div class="product-body">
+                          <div class="product-meta-top">
+                            <span>{prod.brand} · {prod.category}</span>
+                            <span class="rating-inline"><span class="star-gold">★</span> {prod.rating} ({prod.review_count})</span>
+                          </div>
+                          <button type="button" class="product-name-btn" on:click={open_product(prod.sku, prod.variant_a)}>
+                            {prod.name}
+                          </button>
+                          <p class="product-tagline">{prod.tagline}</p>
+                          <div class="spec-chips">
+                            <span class="spec-chip">{prod.weight}</span>
+                            <span class="spec-chip">{prod.weather}</span>
+                            <span class="spec-chip">{prod.variant_a}</span>
+                          </div>
+
+                          <div class="product-footer">
+                            <div>
+                              <div class="price-block">
+                                <span class="price-now">${prod.price}</span>
+                                {#if prod.compare_at > prod.price}
+                                  <span class="price-was">${prod.compare_at}</span>
+                                {/if}
+                              </div>
+                              {#if prod.stock == 0}
+                                <span class="stock-out">Backordered</span>
+                              {:else}
+                                {#if prod.stock <= 5}
+                                  <span class="stock-low">Only {prod.stock} left</span>
+                                {/if}
+                              {/if}
+                            </div>
+
+                            <div class="card-actions">
+                              <button type="button" class="inspect-btn" on:click={open_product(prod.sku, prod.variant_a)}>Details</button>
+                              <button type="button" class="quick-add" disabled={prod.stock == 0} on:click={quick_add(prod)}>
+                                {if prod.stock == 0 then "Sold Out" else "Add"}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </article>
+                    {/each}
+                  </div>
+
+                  {#if has_more}
+                    <div class="load-more-wrap">
+                      <button type="button" class="btn-primary" on:click={show_more()}>
+                        Load More Gear ({length(sorted_products) - visible_limit} remaining)
+                      </button>
+                      <button type="button" class="btn-secondary" on:click={show_all_items()}>
+                        View All {length(sorted_products)}
+                      </button>
+                    </div>
+                  {/if}
+                {/if}
+              {/if}
+            </div>
+          </section>
+        {/if}
+
+        {#if has_value(selected_product)}
+          <div class="modal-backdrop">
+            <section class="product-modal" role="region" aria-label={pdp_item.name}>
+              <div class="modal-topbar">
+                <span class="modal-crumb">{pdp_item.category} / {pdp_item.brand} / {pdp_item.sku}</span>
+                <button type="button" class="modal-close" on:click={close_product()}>Close ✕</button>
+              </div>
+
+              <div class="modal-content">
+                <div class="pdp-grid">
+                  <div class="pdp-gallery">
+                    <ProductArt kind={pdp_item.art_kind} tone={pdp_item.accent} large={true}></ProductArt>
+                    <div class="spec-chips">
+                      <span class="spec-chip">Finish: {pdp_variant}</span>
+                      <span class="spec-chip">{pdp_item.warranty}</span>
+                    </div>
+                  </div>
+
+                  <div class="pdp-info">
+                    <div class="product-meta-top">
+                      <span>{pdp_item.brand} · {pdp_item.sku}</span>
+                      <span class="rating-inline"><span class="star-gold">★</span> {pdp_item.rating} · {pdp_item.review_count} field ratings</span>
+                    </div>
+                    <h2 class="pdp-title">{pdp_item.name}</h2>
+                    <div class="pdp-price-row">
+                      <span class="pdp-price">${pdp_item.price}</span>
+                      {#if pdp_item.compare_at > pdp_item.price}
+                        <span class="price-was">${pdp_item.compare_at}</span>
+                      {/if}
+                      {#if pdp_item.stock > 0}
+                        <span class="spec-chip">In Stock ({pdp_item.stock} units)</span>
+                      {:else}
+                        <span class="stock-out">Currently Backordered</span>
+                      {/if}
+                    </div>
+
+                    <p class="product-tagline">{pdp_item.description}</p>
+
+                    <div>
+                      <div class="filter-heading">Select Finish / Configuration</div>
+                      <div class="variant-row">
+                        <button type="button" class={if pdp_variant == pdp_item.variant_a then "variant-pill active" else "variant-pill"} on:click={choose_variant(pdp_item.variant_a)}>{pdp_item.variant_a}</button>
+                        {#if pdp_item.variant_b != ""}
+                          <button type="button" class={if pdp_variant == pdp_item.variant_b then "variant-pill active" else "variant-pill"} on:click={choose_variant(pdp_item.variant_b)}>{pdp_item.variant_b}</button>
+                        {/if}
+                        {#if pdp_item.variant_c != ""}
+                          <button type="button" class={if pdp_variant == pdp_item.variant_c then "variant-pill active" else "variant-pill"} on:click={choose_variant(pdp_item.variant_c)}>{pdp_item.variant_c}</button>
+                        {/if}
+                      </div>
+                    </div>
+
+                    <div class="qty-bar">
+                      <div class="qty-stepper">
+                        <button type="button" aria-label="Decrease quantity" on:click={dec_qty()}>−</button>
+                        <span>{pdp_qty}</span>
+                        <button type="button" aria-label="Increase quantity" on:click={inc_qty()}>+</button>
+                      </div>
+                      <button type="button" class="btn-primary" disabled={pdp_item.stock == 0} on:click={add_from_modal()}>
+                        {if pdp_item.stock == 0 then "Currently Backordered" else "Add to Bag — $" + text(pdp_item.price * pdp_qty)}
+                      </button>
+                      <button type="button" class="btn-secondary" on:click={toggle_wish(pdp_item.sku)}>
+                        {if any(cart_state.wishlist, w => w == pdp_item.sku) then "Saved ♥" else "Save ♡"}
+                      </button>
+                    </div>
+
+                    <table class="spec-table">
+                      <tbody>
+                        <tr><th>Weight</th><td>{pdp_item.weight}</td></tr>
+                        <tr><th>Dimensions</th><td>{pdp_item.dimensions}</td></tr>
+                        <tr><th>Materials</th><td>{pdp_item.materials}</td></tr>
+                        <tr><th>Weather Rating</th><td>{pdp_item.weather}</td></tr>
+                        <tr><th>Service Warranty</th><td>{pdp_item.warranty}</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+
+                <div class="reviews-section">
+                  <div>
+                    <h3>Verified Field Reviews ({length(product_reviews)})</h3>
+                    <div class="review-list">
+                      {#if length(product_reviews) == 0}
+                        <p class="product-tagline">No written dispatches for this instrument yet. Share your first field report.</p>
+                      {:else}
+                        {#each product_reviews as rev key rev.id}
+                          <article class="review-card">
+                            <div class="review-head">
+                              <span class="review-author">{rev.author} {if rev.verified then "· Verified Owner" else ""}</span>
+                              <span class="review-date"><span class="star-gold">★ {rev.rating}.0</span> · {rev.date}</span>
+                            </div>
+                            <div class="review-title">{rev.title}</div>
+                            <p class="review-body">{rev.body}</p>
+                          </article>
+                        {/each}
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="review-form">
+                    <h3>Submit a Field Review</h3>
+                    <label class="field-stack">
+                      <span>Your Name</span>
+                      <input type="text" placeholder="e.g. Elena Vasquez" value={review_author} on:input={set_rev_author(event.value)}>
+                    </label>
+                    <label class="field-stack">
+                      <span>Rating</span>
+                      <select value={text(review_rating)} on:change={set_rev_rating(event.value)}>
+                        <option value="5">★★★★★ (5 — Exceptional)</option>
+                        <option value="4">★★★★☆ (4 — Very Good)</option>
+                        <option value="3">★★★☆☆ (3 — Solid)</option>
+                        <option value="2">★★☆☆☆ (2 — Fair)</option>
+                        <option value="1">★☆☆☆☆ (1 — Poor)</option>
+                      </select>
+                    </label>
+                    <label class="field-stack">
+                      <span>Headline</span>
+                      <input type="text" placeholder="Concise summary of performance" value={review_title} on:input={set_rev_title(event.value)}>
+                    </label>
+                    <label class="field-stack">
+                      <span>Field Notes</span>
+                      <textarea placeholder="Describe build quality, weather sealing, ergonomics, or real-world durability..." value={review_body} on:input={set_rev_body(event.value)}></textarea>
+                    </label>
+                    {#if review_error != ""}
+                      <div class="notice-err">{review_error}</div>
+                    {/if}
+                    {#if review_notice != ""}
+                      <div class="notice-ok">{review_notice}</div>
+                    {/if}
+                    <button type="button" class="btn-primary" disabled={post_review.pending} on:click={post_review()}>
+                      {if post_review.pending then "Submitting via Broker…" else "Publish Review"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        {/if}
+      </main>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 3: Editorial Buying Guides, Spec Comparison Matrix, FAQ & Footer
+  // =========================================================================
+  actor editorial_hub {
+    reads store_state;
+    uses list_catalog, subscribe_newsletter, set_category, set_selected_sku, set_section;
+
+    state guide_tab: text = "carry";
+    state compare_cat: text = "Carry";
+    state open_faq: number = 1;
+    state nl_email: text = "";
+    state nl_interest: text = "All Dispatches";
+    state nl_notice: text = "";
+    state nl_error: text = "";
+
+    resource catalog: CatalogResponse = list_catalog(Empty {});
+
+    derive all_products: list<Product> =
+      value_or(catalog.data, CatalogResponse { items: [], total: 0 }).items;
+
+    derive compare_rows: list<Product> =
+      take(filter(all_products, p => p.category == compare_cat), 5);
+
+    derive show_guides: bool = store_state.section == "all" || store_state.section == "guides";
+    derive show_compare: bool = store_state.section == "all" || store_state.section == "compare";
+    derive show_faq: bool = store_state.section == "all" || store_state.section == "faq";
+
+    action pick_guide(tab: text) { set guide_tab = tab; }
+    action pick_compare(cat: text) { set compare_cat = cat; }
+    action toggle_faq(idx: number) { set open_faq = if open_faq == idx then 0 else idx; }
+    action inspect_sku(sku: text) { invoke set_selected_sku(sku); }
+    action jump_category(cat: text) {
+      invoke set_category(cat);
+      invoke set_section("shop");
+    }
+    action jump_section(sec: text) { invoke set_section(sec); }
+
+    action edit_email(v: text) { set nl_email = v; }
+    action edit_interest(v: text) { set nl_interest = v; }
+
+    action submit_newsletter() lifetime actor {
+      set nl_notice = "";
+      set nl_error = "";
+      if (!contains(trim(nl_email), "@")) {
+        set nl_error = "Enter a valid synthetic email address (for example, alex@example.local).";
+      } else {
+        let receipt = await subscribe_newsletter(NewsletterInput {
+          email: trim(nl_email),
+          interest: nl_interest
+        });
+        if (receipt.subscribed) {
+          set nl_notice = receipt.message;
+          set nl_email = "";
+        } else {
+          set nl_error = receipt.message;
+        }
+      }
+    }
+
+    view {
+      <div>
+        <div class="container">
+          {#if show_guides}
+            <section class="editorial-section" aria-label="In-depth buying guides">
+              <div class="section-header">
+                <div>
+                  <span class="eyebrow">Workshop Journal · Technical Buying Guides</span>
+                  <h2 class="section-title">Long-Form Gear Guides</h2>
+                  <p class="section-sub">Deep engineering primers written by our Portland repair technicians to help match volume, glass dispersion, and acoustic profiles to real workloads.</p>
+                </div>
+                <div class="tab-strip">
+                  <button type="button" class={if guide_tab == "carry" then "tab-btn active" else "tab-btn"} on:click={pick_guide("carry")}>01 · Sizing Technical Packs</button>
+                  <button type="button" class={if guide_tab == "optics" then "tab-btn active" else "tab-btn"} on:click={pick_guide("optics")}>02 · ED Glass &amp; Exit Pupil</button>
+                  <button type="button" class={if guide_tab == "studio" then "tab-btn active" else "tab-btn"} on:click={pick_guide("studio")}>03 · Quiet Tactile Desks</button>
+                </div>
+              </div>
+
+              {#if guide_tab == "carry"}
+                <div class="guide-shell">
+                  <article class="guide-article">
+                    <h3>How to Size a Technical Pack: 18L Commuter vs. 28L Daypack vs. 45L Expedition</h3>
+                    <div class="guide-byline">By Mara Lindholm, Lead Softgoods Patternmaker · 6 min read · Updated Autumn 2026</div>
+                    <p>
+                      Most pack discomfort comes not from total payload weight, but from mismatched internal volume.
+                      When a 40-liter bag is carried half-empty, heavy camera bodies and 16-inch workstations settle to the bottom
+                      lumbar seam, pulling your center of gravity backward. Conversely, over-packing an 18-liter commuter stresses
+                      aqua-guard zipper teeth and collapses the ventilated back panel.
+                    </p>
+                    <h4>The 18L–22L Urban &amp; Studio Window</h4>
+                    <p>
+                      Choose a compact 18L to 22L chassis if your daily carry stays under 5.5 kilograms: laptop, compact charger,
+                      headphones, sketchbook, and a lightweight rain shell. A narrower 29 cm profile moves effortlessly through commuter
+                      rail doors and fits under regional jet seats without sacrificing padded laptop suspension.
+                    </p>
+                    <h4>Why 28L Is the Universal One-Bag Sweet Spot</h4>
+                    <p>
+                      Our Ridgepack 28L represents sixty percent of studio-to-trail orders because full clamshell access lets the same
+                      frame transition from a workday workstation into a two-night alpine kit. Internal compression straps pin camera
+                      cubes close to your thoracic spine so the load tracks naturally when scrambling steep switchbacks.
+                    </p>
+                    <div class="guide-callout">
+                      <strong>Workshop Rule of Thumb</strong>
+                      <p>If your packed weight regularly crosses 9 kg, step up to an aluminum frame sheet with a removable 38 mm load-bearing hip belt rather than relying solely on shoulder foam.</p>
+                    </div>
+                  </article>
+
+                  <aside class="guide-sidebar">
+                    <h4>Referenced Instruments</h4>
+                    <div class="guide-rec-card">
+                      <div class="guide-rec-row">
+                        <span class="guide-rec-name">Courier 20L Rolltop</span>
+                        <span class="guide-rec-price">$168</span>
+                      </div>
+                      <p class="guide-rec-why">Slim 20L weatherproof commuter with magnetic Fidlock closure.</p>
+                      <button type="button" class="inspect-btn" on:click={inspect_sku("NR-PK-20")}>Inspect Specs</button>
+                    </div>
+                    <div class="guide-rec-card">
+                      <div class="guide-rec-row">
+                        <span class="guide-rec-name">Ridgepack 28L Daypack</span>
+                        <span class="guide-rec-price">$245</span>
+                      </div>
+                      <p class="guide-rec-why">Flagship clamshell 420D ripstop pack with removable aluminum stay.</p>
+                      <button type="button" class="inspect-btn" on:click={inspect_sku("NR-PK-28")}>Inspect Specs</button>
+                    </div>
+                    <div class="guide-rec-card">
+                      <div class="guide-rec-row">
+                        <span class="guide-rec-name">Glacier 60L Haul Duffle</span>
+                        <span class="guide-rec-price">$295</span>
+                      </div>
+                      <p class="guide-rec-why">TPU-laminated 900D basecamp duffle with stowable alpine harness.</p>
+                      <button type="button" class="inspect-btn" on:click={inspect_sku("NR-DF-60")}>Inspect Specs</button>
+                    </div>
+                    <h4>Pre-Trip Fit Checklist</h4>
+                    <ul class="guide-checklist">
+                      <li>Measure C7 vertebra to iliac crest before selecting harness torso height.</li>
+                      <li>Keep dense optics and power stations centered between shoulder blades.</li>
+                      <li>Re-wax or rinse salt spray from urethane-coated zippers every season.</li>
+                    </ul>
+                  </aside>
+                </div>
+              {:else}
+                {#if guide_tab == "optics"}
+                  <div class="guide-shell">
+                    <article class="guide-article">
+                      <h3>ED Glass, Exit Pupil &amp; Dielectric Coatings: Choosing Field Optics That Last Decades</h3>
+                      <div class="guide-byline">By Dr. Kenji Takahashi, Optical Bench Engineer · 7 min read · Updated Autumn 2026</div>
+                      <p>
+                        Magnification numbers dominate spec sheets, yet seasoned naturalists and coastal observers look first at
+                        exit pupil diameter, field of view, and chromatic aberration control. A jittery 12× glass with dim coatings
+                        reveals far less feather detail at dusk than a tack-sharp 8×32 or 8×42 extra-low-dispersion roof prism.
+                      </p>
+                      <h4>Reading the Exit Pupil Formula</h4>
+                      <p>
+                        Divide objective lens diameter by magnification: an 8×42 binocular delivers a generous 5.25 mm exit pupil,
+                        flooding the human retina during twilight canopy observation and forgiving slight hand motion on a rocking
+                        vessel. A compact 8×32 yields a 4.0 mm exit pupil while trimming nearly 220 grams from your neck strap.
+                      </p>
+                      <h4>Why Argon Purging Beats Dry Nitrogen</h4>
+                      <p>
+                        Every Northridge chassis is O-ring sealed and purged with larger-molecule argon gas rather than nitrogen.
+                        Argon diffuses out of magnesium housings dramatically slower across high-altitude pressure swings, preventing
+                        internal fogging for decades of winter dawn glassing.
+                      </p>
+                      <div class="guide-callout">
+                        <strong>Collimation Guarantee</strong>
+                        <p>If a hard trail impact ever knocks twin barrels out of optical alignment, our Portland collimator restores factory parallelism free of charge under our lifetime optical service.</p>
+                      </div>
+                    </article>
+
+                    <aside class="guide-sidebar">
+                      <h4>Referenced Instruments</h4>
+                      <div class="guide-rec-card">
+                        <div class="guide-rec-row">
+                          <span class="guide-rec-name">Horizon 8×32 ED Binocular</span>
+                          <span class="guide-rec-price">$385</span>
+                        </div>
+                        <p class="guide-rec-why">540 g magnesium body, 142 m field of view, argon-purged IPX7.</p>
+                        <button type="button" class="inspect-btn" on:click={inspect_sku("NR-OP-832")}>Inspect Specs</button>
+                      </div>
+                      <div class="guide-rec-card">
+                        <div class="guide-rec-row">
+                          <span class="guide-rec-name">Solstice 10×42 Pro ED</span>
+                          <span class="guide-rec-price">$520</span>
+                        </div>
+                        <p class="guide-rec-why">Long-range dielectric coated glass with locking diopter wheel.</p>
+                        <button type="button" class="inspect-btn" on:click={inspect_sku("NR-OP-1042")}>Inspect Specs</button>
+                      </div>
+                      <div class="guide-rec-card">
+                        <div class="guide-rec-row">
+                          <span class="guide-rec-name">Kestrel 8×25 Pocket Mono</span>
+                          <span class="guide-rec-price">$145</span>
+                        </div>
+                        <p class="guide-rec-why">170 g jacket-pocket monocular with 1.5 m close focus for flora.</p>
+                        <button type="button" class="inspect-btn" on:click={inspect_sku("NR-OP-MONO")}>Inspect Specs</button>
+                      </div>
+                    </aside>
+                  </div>
+                {:else}
+                  <div class="guide-shell">
+                    <article class="guide-article">
+                      <h3>Building a Quiet, Tactile Desk: Reference Acoustics, CRI 97+ Lighting &amp; Modular Power</h3>
+                      <div class="guide-byline">By Devon Alverez, Industrial Design Director · 5 min read · Updated Autumn 2026</div>
+                      <p>
+                        Deep analytical work suffers death by a thousand micro-frictions: harsh 5000K overhead glare, fatiguing
+                        V-shaped headphone tuning, and tangled charging bricks. Treating the studio desk with the same material
+                        discipline as an expedition kit transforms eight-hour sessions.
+                      </p>
+                      <h4>Open-Back Planar Reference vs. Closed Field Monitoring</h4>
+                      <p>
+                        In a quiet room, neutral open-back headphones eliminate ear-cup heat and deliver uncolored midrange imaging
+                        for dialogue editing and long-form listening. When sharing space or recording outdoors, switch to closed
+                        lambskin isolation paired with a 32-bit float pocket recorder that never clips unexpected transients.
+                      </p>
+                      <h4>Why High-CRI Asymmetric Task Lighting Matters</h4>
+                      <p>
+                        Standard LED strips peak sharply in blue wavelengths while starving red R9 values, making paper proofs and
+                        fabric swatches look muddy. Our Arc Task Lamp combines CRI 97+ warm-to-neutral emitters with an optical louver
+                        that lights your notebook without casting reflections onto matte monitors.
+                      </p>
+                      <div class="guide-callout">
+                        <strong>Zero Plastic Contact Surfaces</strong>
+                        <p>Every studio switch, dimmer knob, and encoder wheel in our Desk line is CNC-milled from bead-blasted 6061 aluminum or solid brass for repairable decade-long feel.</p>
+                      </div>
+                    </article>
+
+                    <aside class="guide-sidebar">
+                      <h4>Referenced Instruments</h4>
+                      <div class="guide-rec-card">
+                        <div class="guide-rec-row">
+                          <span class="guide-rec-name">Studio Ref-1 Open Monitor</span>
+                          <span class="guide-rec-price">$340</span>
+                        </div>
+                        <p class="guide-rec-why">Neutral 45 mm reference drivers with replaceable velour pads.</p>
+                        <button type="button" class="inspect-btn" on:click={inspect_sku("NR-AU-REF")}>Inspect Specs</button>
+                      </div>
+                      <div class="guide-rec-card">
+                        <div class="guide-rec-row">
+                          <span class="guide-rec-name">Arc CRI-97 Architect Lamp</span>
+                          <span class="guide-rec-price">$225</span>
+                        </div>
+                        <p class="guide-rec-why">Stepless 2700K–5000K brass rotary dimmer with weighted cast base.</p>
+                        <button type="button" class="inspect-btn" on:click={inspect_sku("NR-DK-LAMP")}>Inspect Specs</button>
+                      </div>
+                      <div class="guide-rec-card">
+                        <div class="guide-rec-row">
+                          <span class="guide-rec-name">Tactile-12 Aluminum Pad</span>
+                          <span class="guide-rec-price">$155</span>
+                        </div>
+                        <p class="guide-rec-why">Hot-swap mechanical macro deck with knurled detent rotary dial.</p>
+                        <button type="button" class="inspect-btn" on:click={inspect_sku("NR-DK-PAD")}>Inspect Specs</button>
+                      </div>
+                    </aside>
+                  </div>
+                {/if}
+              {/if}
+            </section>
+          {/if}
+
+          {#if show_compare}
+            <section class="editorial-section" aria-label="Side-by-side specification comparison">
+              <div class="section-header">
+                <div>
+                  <span class="eyebrow">Engineering Spec Matrix</span>
+                  <h2 class="section-title">Compare Flagship Instruments Side by Side</h2>
+                  <p class="section-sub">Switch departments to benchmark weight, weather sealing, primary materials, ratings, and pricing in one compact table.</p>
+                </div>
+                <div class="tab-strip">
+                  <button type="button" class={if compare_cat == "Carry" then "tab-btn active" else "tab-btn"} on:click={pick_compare("Carry")}>Carry</button>
+                  <button type="button" class={if compare_cat == "Optics" then "tab-btn active" else "tab-btn"} on:click={pick_compare("Optics")}>Optics</button>
+                  <button type="button" class={if compare_cat == "Audio" then "tab-btn active" else "tab-btn"} on:click={pick_compare("Audio")}>Audio</button>
+                  <button type="button" class={if compare_cat == "Camp" then "tab-btn active" else "tab-btn"} on:click={pick_compare("Camp")}>Camp &amp; Power</button>
+                  <button type="button" class={if compare_cat == "Desk" then "tab-btn active" else "tab-btn"} on:click={pick_compare("Desk")}>Desk &amp; Studio</button>
+                </div>
+              </div>
+
+              <div class="table-card">
+                <table class="compare-table">
+                  <thead>
+                    <tr>
+                      <th>Instrument</th>
+                      <th>Price</th>
+                      <th>Weight</th>
+                      <th>Primary Materials</th>
+                      <th>Weather Rating</th>
+                      <th>Field Rating</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {#each compare_rows as row key row.sku}
+                      <tr>
+                        <td>
+                          <div class="compare-name">{row.name}</div>
+                          <div class="compare-sub">{row.sku} · {row.dimensions}</div>
+                        </td>
+                        <td><strong>${row.price}</strong></td>
+                        <td>{row.weight}</td>
+                        <td>{row.materials}</td>
+                        <td>{row.weather}</td>
+                        <td><span class="star-gold">★</span> {row.rating} ({row.review_count})</td>
+                        <td>
+                          <button type="button" class="inspect-btn" on:click={inspect_sku(row.sku)}>Inspect</button>
+                        </td>
+                      </tr>
+                    {/each}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          {/if}
+
+          {#if store_state.section == "all"}
+            <section class="manifesto-band" aria-label="Workshop architecture and craft metrics">
+              <div>
+                <span class="eyebrow">Built to Be Inspected</span>
+                <h3>Content-heavy commerce with zero application JavaScript.</h3>
+                <p>
+                  This entire 32-product storefront—faceted filtering, dynamic sorting, multi-actor bag &amp; wishlist sync,
+                  long-form editorial guides, comparison tables, product modals, review publishing, and order checkout—is written
+                  purely in Wodget and compiled into deterministic WebAssembly bytecode (<strong>app.wir</strong>). Every HTTP
+                  call passes through the verified Rust fetch broker compiled to WebAssembly.
+                </p>
+              </div>
+              <div class="stat-grid">
+                <div class="stat-box">
+                  <div class="stat-num">0 B</div>
+                  <div class="stat-label">Application JS &amp; SES runtime emitted</div>
+                </div>
+                <div class="stat-box">
+                  <div class="stat-num">4 Actors</div>
+                  <div class="stat-label">Least-privilege scoped UI compartments</div>
+                </div>
+                <div class="stat-box">
+                  <div class="stat-num">32 SKUs</div>
+                  <div class="stat-label">Rich specs, 10 SVG archetypes &amp; live reviews</div>
+                </div>
+                <div class="stat-box">
+                  <div class="stat-num">5 Routes</div>
+                  <div class="stat-label">Broker-mediated JSON queries &amp; mutations</div>
+                </div>
+              </div>
+            </section>
+          {/if}
+
+          {#if show_faq}
+            <section class="editorial-section" aria-label="Customer support FAQ and dispatch newsletter">
+              <div class="section-header">
+                <div>
+                  <span class="eyebrow">Customer Care &amp; Workshop Policies</span>
+                  <h2 class="section-title">Frequently Asked Questions</h2>
+                  <p class="section-sub">Straight answers on shipping thresholds, lifetime hardware repair, promo codes, and how this synthetic local storefront works.</p>
+                </div>
+              </div>
+
+              <div class="faq-grid">
+                <div class="faq-list">
+                  <div class="faq-item">
+                    <button type="button" class="faq-trigger" on:click={toggle_faq(1)}>
+                      <span>How does free shipping and Express Ground delivery work?</span>
+                      <span>{if open_faq == 1 then "−" else "+"}</span>
+                    </button>
+                    {#if open_faq == 1}
+                      <div class="faq-answer">Orders of $150 or more automatically unlock complimentary Express Ground shipping (2–4 business days). Smaller orders ship via $9 Standard Ground or $14 Express, or you can apply promo code FREESHIP inside the shopping bag drawer.</div>
+                    {/if}
+                  </div>
+
+                  <div class="faq-item">
+                    <button type="button" class="faq-trigger" on:click={toggle_faq(2)}>
+                      <span>Which promo codes work in this synthetic storefront?</span>
+                      <span>{if open_faq == 2 then "−" else "+"}</span>
+                    </button>
+                    {#if open_faq == 2}
+                      <div class="faq-answer">Try NORTH15 for 15% off your entire bag, FIELD25 for $25 off orders of $200 or more, or FREESHIP for complimentary Express Ground on any order size. All discount math is calculated deterministically inside the cart WASM actor.</div>
+                    {/if}
+                  </div>
+
+                  <div class="faq-item">
+                    <button type="button" class="faq-trigger" on:click={toggle_faq(3)}>
+                      <span>What is covered under the Lifetime Field Repair warranty?</span>
+                      <span>{if open_faq == 3 then "−" else "+"}</span>
+                    </button>
+                    {#if open_faq == 3}
+                      <div class="faq-answer">Every pack zipper, aluminum buckle, optical prism alignment, headphone cable jack, and CNC switch assembly is backed for functional life. Wear-and-tear replacements are stocked in our workshop so gear stays out of landfills.</div>
+                    {/if}
+                  </div>
+
+                  <div class="faq-item">
+                    <button type="button" class="faq-trigger" on:click={toggle_faq(4)}>
+                      <span>How do I submit a product review or place a test order?</span>
+                      <span>{if open_faq == 4 then "−" else "+"}</span>
+                    </button>
+                    {#if open_faq == 4}
+                      <div class="faq-answer">Click any product card to open its Product Detail modal, scroll to Submit a Field Review, and publish—the brokered mutation persists to the local Rust server and refreshes the review list immediately. Likewise, add items to your Bag and complete the synthetic checkout form to receive an instant order receipt.</div>
+                    {/if}
+                  </div>
+
+                  <div class="faq-item">
+                    <button type="button" class="faq-trigger" on:click={toggle_faq(5)}>
+                      <span>Is any payment card or external network call processed here?</span>
+                      <span>{if open_faq == 5 then "−" else "+"}</span>
+                    </button>
+                    {#if open_faq == 5}
+                      <div class="faq-answer">No. All products, reviews, newsletter signups, and checkout orders are 100% synthetic and handled exclusively by the local loopback Rust server with zero third-party network traffic.</div>
+                    {/if}
+                  </div>
+
+                  <div class="faq-item">
+                    <button type="button" class="faq-trigger" on:click={toggle_faq(6)}>
+                      <span>Why does the storefront use inline SVG artwork instead of external CDN images?</span>
+                      <span>{if open_faq == 6 then "−" else "+"}</span>
+                    </button>
+                    {#if open_faq == 6}
+                      <div class="faq-answer">Wodget enforces strict origin and asset admission policies with zero unverified external fetches. Inline vector product illustrations render sharply on every display density, respond dynamically to colorway props, and keep the entire site self-contained offline.</div>
+                    {/if}
+                  </div>
+                </div>
+
+                <aside class="newsletter-card">
+                  <span class="eyebrow">Workshop Dispatch</span>
+                  <h3>Field Notes &amp; Small-Batch Drops</h3>
+                  <p>Receive quarterly engineering notes, optical testing essays, and early access to numbered workshop runs. Synthetic local subscription—no external mailers.</p>
+                  <label class="field-stack">
+                    <span>Email Address</span>
+                    <input type="email" placeholder="alex@example.local" value={nl_email} on:input={edit_email(event.value)}>
+                  </label>
+                  <label class="field-stack">
+                    <span>Primary Interest</span>
+                    <select value={nl_interest} on:change={edit_interest(event.value)}>
+                      <option value="All Dispatches">All Dispatches</option>
+                      <option value="Carry and Softgoods">Carry &amp; Softgoods</option>
+                      <option value="Field Optics">Field Optics</option>
+                      <option value="Studio Audio and Desk">Studio Audio &amp; Desk</option>
+                    </select>
+                  </label>
+                  {#if nl_error != ""}
+                    <div class="notice-err">{nl_error}</div>
+                  {/if}
+                  {#if nl_notice != ""}
+                    <div class="notice-ok">{nl_notice}</div>
+                  {/if}
+                  <button type="button" class="btn-primary" disabled={submit_newsletter.pending} on:click={submit_newsletter()}>
+                    {if submit_newsletter.pending then "Subscribing…" else "Join the Dispatch"}
+                  </button>
+                </aside>
+              </div>
+            </section>
+          {/if}
+        </div>
+
+        <footer class="site-footer">
+          <div class="footer-inner">
+            <div class="footer-col">
+              <h4>Northridge Field &amp; Studio</h4>
+              <p>Synthetic editorial commerce experiment authored 100% in Wodget and compiled via the first-class WebAssembly actor target with brokered JSON transport.</p>
+            </div>
+            <div class="footer-col">
+              <h4>Departments</h4>
+              <div class="footer-links">
+                <button type="button" class="footer-link" on:click={jump_category("Carry")}>Carry &amp; Packs</button>
+                <button type="button" class="footer-link" on:click={jump_category("Optics")}>Field Optics</button>
+                <button type="button" class="footer-link" on:click={jump_category("Audio")}>Studio Audio</button>
+                <button type="button" class="footer-link" on:click={jump_category("Camp")}>Camp &amp; Power</button>
+                <button type="button" class="footer-link" on:click={jump_category("Desk")}>Desk &amp; Studio</button>
+              </div>
+            </div>
+            <div class="footer-col">
+              <h4>Editorial &amp; Specs</h4>
+              <div class="footer-links">
+                <button type="button" class="footer-link" on:click={jump_section("guides")}>Technical Buying Guides</button>
+                <button type="button" class="footer-link" on:click={jump_section("compare")}>Spec Comparison Matrix</button>
+                <button type="button" class="footer-link" on:click={jump_section("faq")}>Warranty &amp; Repair FAQ</button>
+              </div>
+            </div>
+            <div class="footer-col">
+              <h4>WASM Architecture</h4>
+              <p>Zero emitted app.js · Zero SES runtime · Deterministic WIR1 bytecode · Verified fetch-boundary-checked broker.</p>
+            </div>
+          </div>
+          <div class="footer-bottom">
+            <span>© 2026 Northridge Field &amp; Studio (Synthetic Local Experiment)</span>
+            <span>Wodget WASM Target · Local Loopback Server</span>
+          </div>
+        </footer>
+      </div>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 4: Slide-Over Shopping Bag, Saved Wishlist & Brokered Checkout
+  // =========================================================================
+  actor cart_drawer {
+    reads store_state, cart_state;
+    uses list_catalog, place_order, set_cart_open, set_cart_items, set_wishlist, set_promo_code, set_last_order, set_selected_sku;
+
+    state drawer_tab: text = "bag";
+    state promo_draft: text = "";
+    state promo_feedback: text = "";
+    state customer_name: text = "Jordan Ellis";
+    state email: text = "jordan@example.local";
+    state address: text = "742 NW Flanders St, Suite 300";
+    state city_zip: text = "Portland, OR 97209";
+    state shipping_speed: text = "express";
+    state checkout_error: text = "";
+
+    resource catalog: CatalogResponse = list_catalog(Empty {});
+
+    derive all_products: list<Product> =
+      value_or(catalog.data, CatalogResponse { items: [], total: 0 }).items;
+
+    derive saved_products: list<Product> =
+      filter(all_products, p => any(cart_state.wishlist, sku => sku == p.sku));
+
+    derive item_count: number = cart_count(cart_state.items);
+    derive subtotal: number = cart_subtotal(cart_state.items);
+    derive discount: number = promo_discount(subtotal, cart_state.promo_code);
+    derive shipping: number = shipping_fee(subtotal, cart_state.promo_code, shipping_speed);
+    derive taxable: number = if subtotal > discount then subtotal - discount else 0;
+    derive tax: number = round(taxable * 0.08);
+    derive grand_total: number = taxable + shipping + tax;
+    derive remaining_for_free: number = if subtotal >= 150 then 0 else 150 - subtotal;
+
+    action close_drawer() { invoke set_cart_open(false); }
+    action pick_tab(tab: text) { set drawer_tab = tab; }
+    action inc_item(sku: text, variant: text) {
+      invoke set_cart_items(update_item_qty(cart_state.items, sku, variant, 1));
+    }
+    action dec_item(sku: text, variant: text) {
+      invoke set_cart_items(update_item_qty(cart_state.items, sku, variant, -1));
+    }
+    action remove_item(sku: text, variant: text) {
+      invoke set_cart_items(filter(cart_state.items, it => !(it.sku == sku && it.variant == variant)));
+    }
+    action move_wish_to_bag(prod: Product) {
+      if (prod.stock > 0) {
+        invoke set_cart_items(upsert_cart(cart_state.items, prod, prod.variant_a, 1));
+        set drawer_tab = "bag";
+      }
+    }
+    action remove_wish(sku: text) {
+      invoke set_wishlist(filter(cart_state.wishlist, x => x != sku));
+    }
+    action inspect_saved(sku: text) {
+      invoke set_cart_open(false);
+      invoke set_selected_sku(sku);
+    }
+
+    action edit_promo(v: text) { set promo_draft = v; }
+    action apply_promo() {
+      if (normalized_promo(promo_draft) == "NORTH15") {
+        invoke set_promo_code("NORTH15");
+        set promo_feedback = "Applied NORTH15: 15% off subtotal.";
+      } else {
+        if (normalized_promo(promo_draft) == "FIELD25") {
+          invoke set_promo_code("FIELD25");
+          set promo_feedback = "Applied FIELD25: $25 off orders $200+.";
+        } else {
+          if (normalized_promo(promo_draft) == "FREESHIP") {
+            invoke set_promo_code("FREESHIP");
+            set promo_feedback = "Applied FREESHIP: complimentary Express Ground.";
+          } else {
+            if (normalized_promo(promo_draft) == "") {
+              invoke set_promo_code("");
+              set promo_feedback = "Promo code cleared.";
+            } else {
+              set promo_feedback = "Unknown code. Try NORTH15, FIELD25, or FREESHIP.";
+            }
+          }
+        }
+      }
+    }
+
+    action edit_name(v: text) { set customer_name = v; }
+    action edit_email(v: text) { set email = v; }
+    action edit_address(v: text) { set address = v; }
+    action edit_city(v: text) { set city_zip = v; }
+    action edit_speed(v: text) { set shipping_speed = v; }
+
+    action submit_order() lifetime actor {
+      set checkout_error = "";
+      if (length(cart_state.items) == 0) {
+        set checkout_error = "Your bag is empty.";
+      } else {
+        if (trim(customer_name) == "" || !contains(trim(email), "@") || trim(address) == "") {
+          set checkout_error = "Please complete your name, valid email, and shipping street address.";
+        } else {
+          let receipt = await place_order(OrderRequest {
+            customer_name: trim(customer_name),
+            email: trim(email),
+            address: trim(address),
+            city_zip: trim(city_zip),
+            shipping_speed: shipping_speed,
+            promo_code: cart_state.promo_code,
+            subtotal: subtotal,
+            discount: discount,
+            shipping: shipping,
+            tax: tax,
+            total: grand_total,
+            items: cart_state.items
+          });
+          invoke set_last_order(receipt);
+          invoke set_cart_items([]);
+          invoke set_promo_code("");
+          set promo_draft = "";
+          set promo_feedback = "";
+        }
+      }
+    }
+
+    view {
+      <div>
+        {#if store_state.cart_open}
+          <div class="drawer-backdrop">
+            <aside class="cart-drawer" role="region" aria-label="Shopping bag and checkout">
+              <div class="drawer-head">
+                <h2>Workshop Bag</h2>
+                <button type="button" class="modal-close" on:click={close_drawer()}>Close ✕</button>
+              </div>
+
+              <div class="drawer-tabs">
+                <button type="button" class={if drawer_tab == "bag" then "drawer-tab active" else "drawer-tab"} on:click={pick_tab("bag")}>
+                  Shopping Bag ({item_count})
+                </button>
+                <button type="button" class={if drawer_tab == "saved" then "drawer-tab active" else "drawer-tab"} on:click={pick_tab("saved")}>
+                  Saved Wishlist ({length(saved_products)})
+                </button>
+              </div>
+
+              <div class="drawer-body">
+                {#if drawer_tab == "bag"}
+                  {#if has_value(cart_state.last_order) && length(cart_state.items) == 0}
+                    <div class="receipt-box">
+                      <span class="eyebrow">Order Confirmed · Synthetic Dispatch</span>
+                      <h3>Thank you for your order</h3>
+                      <div class="receipt-id">
+                        {value_or(cart_state.last_order, OrderReceipt { order_id: "", status: "", estimated_delivery: "", total: 0, item_count: 0 }).order_id}
+                      </div>
+                      <p>
+                        Status: <strong>{value_or(cart_state.last_order, OrderReceipt { order_id: "", status: "", estimated_delivery: "", total: 0, item_count: 0 }).status}</strong> ·
+                        Estimated arrival: <strong>{value_or(cart_state.last_order, OrderReceipt { order_id: "", status: "", estimated_delivery: "", total: 0, item_count: 0 }).estimated_delivery}</strong>
+                      </p>
+                      <p>
+                        Total charged (synthetic): <strong>${value_or(cart_state.last_order, OrderReceipt { order_id: "", status: "", estimated_delivery: "", total: 0, item_count: 0 }).total}</strong>
+                        for {value_or(cart_state.last_order, OrderReceipt { order_id: "", status: "", estimated_delivery: "", total: 0, item_count: 0 }).item_count} item(s).
+                      </p>
+                    </div>
+                  {/if}
+
+                  {#if length(cart_state.items) == 0}
+                    <div class="empty-state">
+                      <h3>Your shopping bag is empty</h3>
+                      <p>Add instruments from the catalog or move saved items from your wishlist.</p>
+                      <button type="button" class="btn-primary" on:click={close_drawer()}>Continue Exploring</button>
+                    </div>
+                  {:else}
+                    <div class="shipping-meter">
+                      {#if remaining_for_free == 0}
+                        Unlocked: Complimentary Express Ground Shipping
+                      {:else}
+                        Add ${remaining_for_free} more to unlock complimentary Express Ground shipping
+                      {/if}
+                    </div>
+
+                    {#each cart_state.items as it key it.sku + "::" + it.variant}
+                      <div class="cart-item">
+                        <div class="cart-item-top">
+                          <div>
+                            <div class="cart-item-name">{it.name}</div>
+                            <div class="cart-item-sub">{it.variant} · {it.sku} · ${it.price} each</div>
+                          </div>
+                          <button type="button" class="clear-link" on:click={remove_item(it.sku, it.variant)}>Remove</button>
+                        </div>
+                        <div class="cart-item-bottom">
+                          <div class="qty-stepper">
+                            <button type="button" aria-label="Decrease quantity" on:click={dec_item(it.sku, it.variant)}>−</button>
+                            <span>{it.qty}</span>
+                            <button type="button" aria-label="Increase quantity" on:click={inc_item(it.sku, it.variant)}>+</button>
+                          </div>
+                          <strong>${it.price * it.qty}</strong>
+                        </div>
+                      </div>
+                    {/each}
+
+                    <div class="promo-row">
+                      <input type="text" placeholder="Promo code (NORTH15, FIELD25, FREESHIP)" value={promo_draft} on:input={edit_promo(event.value)}>
+                      <button type="button" class="btn-secondary" on:click={apply_promo()}>Apply</button>
+                    </div>
+                    {#if promo_feedback != ""}
+                      <div class="notice-ok">{promo_feedback}</div>
+                    {/if}
+
+                    <div class="summary-box">
+                      <div class="summary-row"><span>Subtotal ({item_count} items)</span><span>${subtotal}</span></div>
+                      {#if discount > 0}
+                        <div class="summary-row"><span>Promo ({cart_state.promo_code})</span><span>−${discount}</span></div>
+                      {/if}
+                      <div class="summary-row"><span>Shipping ({shipping_speed})</span><span>{if shipping == 0 then "FREE" else "$" + text(shipping)}</span></div>
+                      <div class="summary-row"><span>Estimated Tax (8%)</span><span>${tax}</span></div>
+                      <div class="summary-row total"><span>Total</span><span>${grand_total}</span></div>
+                    </div>
+
+                    <div class="checkout-form">
+                      <h3>Synthetic Express Checkout</h3>
+                      <label class="field-stack">
+                        <span>Full Name</span>
+                        <input type="text" value={customer_name} on:input={edit_name(event.value)}>
+                      </label>
+                      <label class="field-stack">
+                        <span>Email for Dispatch Receipt</span>
+                        <input type="email" value={email} on:input={edit_email(event.value)}>
+                      </label>
+                      <label class="field-stack">
+                        <span>Shipping Street Address</span>
+                        <input type="text" value={address} on:input={edit_address(event.value)}>
+                      </label>
+                      <label class="field-stack">
+                        <span>City, State &amp; ZIP</span>
+                        <input type="text" value={city_zip} on:input={edit_city(event.value)}>
+                      </label>
+                      <label class="field-stack">
+                        <span>Shipping Speed</span>
+                        <select value={shipping_speed} on:change={edit_speed(event.value)}>
+                          <option value="standard">Standard Ground (5–7 days · Free over $150)</option>
+                          <option value="express">Express Ground (2–4 days · Free over $150)</option>
+                          <option value="overnight">Priority Air Overnight (+$28)</option>
+                        </select>
+                      </label>
+                      {#if checkout_error != ""}
+                        <div class="notice-err">{checkout_error}</div>
+                      {/if}
+                      <button type="button" class="btn-primary" disabled={submit_order.pending} on:click={submit_order()}>
+                        {if submit_order.pending then "Submitting Brokered Order…" else "Place Synthetic Order — $" + text(grand_total)}
+                      </button>
+                    </div>
+                  {/if}
+                {:else}
+                  {#if length(saved_products) == 0}
+                    <div class="empty-state">
+                      <h3>No saved instruments yet</h3>
+                      <p>Tap the heart icon on any product card to bookmark gear for later comparison.</p>
+                    </div>
+                  {:else}
+                    {#each saved_products as sp key sp.sku}
+                      <div class="cart-item">
+                        <div class="cart-item-top">
+                          <div>
+                            <div class="cart-item-name">{sp.name}</div>
+                            <div class="cart-item-sub">{sp.brand} · {sp.category} · ${sp.price}</div>
+                          </div>
+                          <button type="button" class="clear-link" on:click={remove_wish(sp.sku)}>Remove</button>
+                        </div>
+                        <div class="cart-item-bottom">
+                          <button type="button" class="inspect-btn" on:click={inspect_saved(sp.sku)}>Inspect</button>
+                          <button type="button" class="quick-add" disabled={sp.stock == 0} on:click={move_wish_to_bag(sp)}>
+                            {if sp.stock == 0 then "Backordered" else "Move to Bag"}
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+                  {/if}
+                {/if}
+              </div>
+            </aside>
+          </div>
+        {/if}
+      </div>
+    }
+  }
+}

@@ -76,6 +76,9 @@
     "focus": {
       "position": "no_outward_effect"
     },
+    "force_graph": {
+      "position": "no_outward_effect"
+    },
     "history_push": {
       "effect": "route_publish",
       "position": "selectable"
