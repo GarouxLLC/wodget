@@ -197,19 +197,24 @@ as written passes: `share()` posts only the count.
 
 ## Check, format, compile and run
 
-Run from the repository root:
+Run from the repository root (using the `dist-runtime` directory of local
+`.wasm` runtime modules built in [Setup](setup.md)):
 
 ```text
 cargo run --locked -- fmt --check examples/hello-world/app.wodget
 cargo run --locked -- --flow-contract=examples/hello-world/flow.contract.json check examples/hello-world/app.wodget examples/hello-world/policy.json
-cargo run --locked -- compile-web examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello
+cargo run --locked -- --runtime-dir=dist-runtime --flow-contract=examples/hello-world/flow.contract.json compile-wasm examples/hello-world/app.wodget examples/hello-world/policy.json dist-hello
 cargo run --locked -- serve dist-hello 4000
 ```
 
 The first command checks standard formatting. The second checks types,
-authority and the contract's rule, and reports `checked (1 rules)`. Without
-`--flow-contract` it checks no flow rule. Formatting does not substitute for
-admission. To apply formatting, use `fmt --write examples/hello-world/app.wodget`.
+authority and the contract's rule, and reports `checked (1 rules)`. The third
+emits the standalone WebAssembly bundle, checking the same flow contract and
+recording its identity and `checked` status in `manifest.json` and
+`flow-contract.evidence.json`. Without `--flow-contract`, neither `check` nor
+`compile-wasm` checks any flow rule (recording `not_requested`). Formatting
+does not substitute for admission. To apply formatting, use
+`fmt --write examples/hello-world/app.wodget`.
 
 Open [http://127.0.0.1:4000](http://127.0.0.1:4000). Type `Ada`: the heading becomes
 **Hello, Ada!**. Click **Add one** twice: the count becomes **2**. Click
@@ -217,10 +222,17 @@ Open [http://127.0.0.1:4000](http://127.0.0.1:4000). Type `Ada`: the heading bec
 **Reset**: the field becomes **World**, the greeting resets and the count becomes
 **0**. The board keeps the last post.
 
-`compile-web` produces the bare app. `compile` adds the lab's inspection chrome.
-The output directory contains `index.html`, `app.css`, `app.js`, the pinned SES
-runtime, and compiler inspection artifacts such as typed IR and the flow-contract
-evidence file.
+`compile-wasm` produces the standalone WebAssembly application with **0 B
+`app.js`** and **0 B `ses.js`**. The output directory contains `index.html`
+(strict `'wasm-unsafe-eval'` CSP, zero inline scripts), `app.css`, `app.wir`
+(deterministic binary IR), `dom-shell.mjs` (tree-shaken ES module DOM shell),
+`manifest.json` (SHA-256 artifact digests and broker metadata),
+`flow-contract.evidence.json`, `modules.json`, and — when `--runtime-dir` is
+supplied — the runtime `.wasm` modules (`actor_wasm_runtime_core.wasm` or
+`actor_wasm_runtime.wasm`, plus `fetch_broker_wasm.wasm`). Use `compile-wasm-embed`
+to omit `index.html` for host mounting, or see
+[Build, test and integrate](building.md#legacy-javascript--ses-target) for the
+legacy JavaScript + SES target (`compile-web` / `compile`).
 Do not edit generated files; change the `.wodget` source and compile again. The
 development server does not perform automatic rebuilds.
 
@@ -240,14 +252,14 @@ Now make the change the contract forbids. In `share()`, post the name:
 invoke post("Hello from " + name + "!");
 ```
 
-Run `check` with the contract again. It rejects the program with
-`FLOW_CONTRACT_VIOLATION`: the rule `name_stays_off_the_board` is violated
-through a value dependency, and the report lists each step from the input to
-the argument of `post`. Posting `greeting` instead is rejected too, because the
-greeting is computed from the name. Run `check` without `--flow-contract` and
-both edits are admitted: the policy grants `post`, and its argument is text.
-Only the contract states where the name must not go. Restore `share()` before
-continuing.
+Run `check` (or `compile-wasm`) with `--flow-contract` again. It rejects the
+program with `FLOW_CONTRACT_VIOLATION`: the rule `name_stays_off_the_board` is
+violated through a value dependency, and the report lists each step from the
+input to the argument of `post`. Posting `greeting` instead is rejected too,
+because the greeting is computed from the name. Run `check` or `compile-wasm`
+without `--flow-contract` and both edits are admitted: the policy grants
+`post`, and its argument is text. Only the contract states where the name must
+not go. Restore `share()` before continuing.
 
 Next, take the [language tour](language-tour.md) or build the
 [two-actor notebook and noticeboard](tutorial.md) to introduce modules,

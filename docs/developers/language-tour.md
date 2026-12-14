@@ -263,11 +263,18 @@ explicit generic composition and richer controls/content. Profile selection is
 explicit; consult [the release ledger](../releases/README.md) before using a
 particular advanced feature. Neither profile is the proposed strict AM/CB profile.
 
-For independently supplied services, the experimental provider-neutral path (ABI `pn2`) supports **runtime
-injection** and **compile-time bundling**. Operation schemas and independent policy
-are checked before either implementation is installed. Delivery is separate from
-trust: bundled code is not automatically confined, and trusted runtime code remains
-part of the host's trusted implementation.
+For independently supplied services, the primary WebAssembly target
+(`--target=wasm providers-compile`) supports dual injected capabilities without
+loading SES (`ses.js`): digest-pinned, import-checked WebAssembly capabilities
+(`Trust::ConfinedWasm`) and host-trusted JavaScript capabilities
+(`Trust::TrustedHost`), both mediated by the Verus-verified
+`fetch_broker_wasm.wasm` broker (see [the WebAssembly target reference](../wasm-target.md)).
+For legacy JavaScript + SES hosts, the experimental provider-neutral path (ABI
+`pn2`) continues to support **runtime injection** and **compile-time bundling**.
+In both paths, operation schemas and independent policy are checked before any
+implementation is installed. Delivery is separate from trust: bundled or
+injected JavaScript code is not automatically confined, and trusted runtime code
+remains part of the host's trusted implementation.
 
 Start with the [portable provider example](../../examples/provider-neutral/README.md),
 then the [build contract](../provider-neutral-building.md). It runs with a local

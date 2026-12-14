@@ -4,9 +4,18 @@ Wodget is a typed UI language built to let agents develop interfaces freely
 **inside explicit boundaries for authority and information flow**. Developers
 describe presentation, state and interaction in `.wodget` files. An independently
 authored policy defines which actors may read data and exercise capabilities. An
-optional flow contract states which sources must not reach which sinks. The Rust
-compiler checks the source against the policy before generating HTML, CSS and
-JavaScript, and `check` checks a flow contract when you pass one.
+optional flow contract states which sources must not reach which sinks.
+
+Wodget's primary target compiles checked programs directly to **WebAssembly**
+(`compile-wasm` / `--target=wasm`): actors lower to deterministic binary IR
+(`app.wir`) executed inside a zero-dependency WebAssembly actor VM mediated by
+the Verus-verified `O(1)` WebAssembly fetch broker (`fetch_broker_wasm.wasm`),
+paired with a thin, tree-shaken ES module DOM shell (`dom-shell.mjs`). The
+bundle emits **0 B `app.js`**, **0 B `ses.js`**, and a strict
+`'wasm-unsafe-eval'` Content Security Policy with zero JavaScript
+`'unsafe-eval'`. Both `check` and `compile-wasm` / `compile-wasm-embed` check a
+flow contract when you pass `--flow-contract=FILE`. Classic JavaScript + SES
+output (`compile-web`) remains available as a legacy compatibility target.
 
 The aim is to make rapid agent-driven development compatible with a small,
 reviewable effect surface. Changing a table layout, extracting a component, adding
@@ -15,10 +24,12 @@ new network destination, a database credential, or access to another actor's sta
 
 The compiler checks every program's types and capabilities and, for a supplied
 flow contract, the data- and control-flow rules that contract states. Without a
-flow contract no flow rule is checked. The flow-contract graph checker and a
-model of network access have Verus proofs; the rest of the compiler is covered by
-tests. [Authority and information flow](security.md) describes what each check
-covers.
+flow contract no flow rule is checked. Two narrow components have Verus proofs:
+the flow-contract graph checker (`FG-01..04`) and the fetch-boundary reference
+machine (`FM-01..03`, compiled unmodified into `fetch_broker_wasm.wasm`); the
+rest of the compiler, actor VM, DOM shell and browser runtime are covered by
+tests and remain conditional on explicit unproved runtime/host premises.
+[Authority and information flow](security.md) describes what each check covers.
 
 ## Read this guide in order
 
@@ -60,22 +71,29 @@ flowchart LR
   Source --> Check[Parse, link, typecheck and check grants]
   Policy --> Check
   Check --> Checked[Checked AST and typed IR]
-  Checked --> Web[Web backend]
-  Web --> Render[Host renderer]
-  Web --> Actors[Actor computations and actions]
-  Actors --> Broker[Capability broker]
+  Checked --> Wasm[WASM backend]
+  Wasm --> Shell[DOM shell]
+  Wasm --> ActorVM[WASM actor VM]
+  ActorVM --> Broker[Verified WASM fetch broker]
   Broker --> Services[Approved host and provider operations]
 ```
 
 A flow contract is a fourth, optional document. It selects sources and sinks and
-forbids edges between them. Only `check --flow-contract=FILE` reads it; the
-compile commands read no contract.
+forbids edges between them. Pass `--flow-contract=FILE` to `check`,
+`compile-wasm`, or `compile-wasm-embed` to check its rules; legacy
+`compile-web` / `compile` and `providers-compile` read no contract.
 
-The browser is not handed arbitrary author JavaScript as the application language.
-An action names an admitted operation; it does not construct a URL and call
-`fetch`. A component requests an effect through its owning actor; it does not
-become a new authority principal. The renderer consumes checked view plans;
-expressions do not receive DOM nodes or assign raw HTML.
+The browser is not handed arbitrary author JavaScript — or, under the primary
+WebAssembly target, compiled actor JavaScript (`app.js`) or a JavaScript
+sandbox (`ses.js`). Actors run from deterministic `app.wir` bytecode inside a
+zero-dependency WebAssembly VM, and mediated network calls pass through the
+Verus-verified `fetch_broker_wasm.wasm` broker. An action names an admitted
+operation; it does not construct a URL and call `fetch`. A component requests an
+effect through its owning actor; it does not become a new authority principal.
+The DOM shell (`dom-shell.mjs`) consumes checked view patches; expressions do
+not receive DOM nodes or assign raw HTML. See
+[the WebAssembly target reference](../wasm-target.md) for the full architecture
+and artifact layout.
 
 ## A small mental model
 
