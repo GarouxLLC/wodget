@@ -31,9 +31,11 @@ fn content_type(path: &Path) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("wasm") => "application/wasm",
+        Some("wir") => "application/octet-stream",
         Some("json") => "application/json",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("ttf") => "font/ttf",
         Some("woff2") => "font/woff2",
         _ => "text/plain; charset=utf-8",
     }
@@ -156,5 +158,19 @@ mod tests {
             assert_eq!(resolve(&root, target), None, "{target}");
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn content_types_cover_wasm_bundle_assets() {
+        assert_eq!(
+            content_type(Path::new("app.wir")),
+            "application/octet-stream"
+        );
+        assert_eq!(content_type(Path::new("actor.wasm")), "application/wasm");
+        assert_eq!(
+            content_type(Path::new("dom-shell.mjs")),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(content_type(Path::new("Outfit-Regular.ttf")), "font/ttf");
     }
 }

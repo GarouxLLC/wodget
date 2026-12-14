@@ -8,20 +8,23 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use wodget::artifacts::BundleManifest;
+use wodget::wasm::WasmManifest;
 use wodget_site::flow;
 use wodget_site::playground;
 use wodget_site::repo::Repo;
-use wodget_site::site::{self, AppBundle, DEMOS, Demo, Options};
+use wodget_site::site::{self, AppBundle, DEMOS, Demo, Options, WasmRuntimes};
 
 const USAGE: &str = "Usage:
-  wodget-site build REPOSITORY_ROOT OUTPUT_DIRECTORY --compiler=PATH --wasm=PATH [--repository=https://HOST/OWNER/REPO] [--revision=main] [--base=/]
+  wodget-site build REPOSITORY_ROOT OUTPUT_DIRECTORY --compiler=PATH --wasm=PATH [--runtime-dir=PATH] [--repository=https://HOST/OWNER/REPO] [--revision=main] [--base=/]
   wodget-site serve OUTPUT_DIRECTORY PORT
 
 build assembles the Wodget website. --compiler is a built compiler binary
 (for example target/debug/wodget); --wasm is the browser compiler,
-crates/wodget-wasm built for wasm32-wasip1. OUTPUT_DIRECTORY must be absent,
-empty, or a previous output of this command, which is replaced.
+crates/wodget-wasm built for wasm32-wasip1; --runtime-dir optionally locates
+prebuilt actor_wasm_runtime_core.wasm, actor_wasm_runtime.wasm and
+fetch_broker_wasm.wasm (otherwise discovered under crates/*/target/wasm32-wasip1/release/).
+OUTPUT_DIRECTORY must be absent, empty, or a previous output of this command,
+which is replaced.
 serve previews a built site on 127.0.0.1 only.";
 
 /// Upper bound on the compiled site app bundle read back from the compiler.
@@ -32,6 +35,7 @@ struct Arguments {
     out: PathBuf,
     compiler: PathBuf,
     wasm: PathBuf,
+    runtime_dir: Option<PathBuf>,
     options: Options,
 }
 
@@ -57,6 +61,7 @@ fn arguments() -> Result<Arguments, String> {
     let mut positional = Vec::new();
     let mut compiler = None;
     let mut wasm = None;
+    let mut runtime_dir = None;
     let mut options = Options {
         repository: None,
         revision: "main".into(),
@@ -67,6 +72,8 @@ fn arguments() -> Result<Arguments, String> {
             compiler = Some(PathBuf::from(value));
         } else if let Some(value) = argument.strip_prefix("--wasm=") {
             wasm = Some(PathBuf::from(value));
+        } else if let Some(value) = argument.strip_prefix("--runtime-dir=") {
+            runtime_dir = Some(PathBuf::from(value));
         } else if let Some(value) = argument.strip_prefix("--repository=") {
             options.repository = Some(value.to_owned());
         } else if let Some(value) = argument.strip_prefix("--revision=") {
@@ -88,43 +95,52 @@ fn arguments() -> Result<Arguments, String> {
     let compiler = compiler.ok_or_else(|| format!("--compiler=PATH is required\n\n{USAGE}"))?;
     let wasm = wasm.ok_or_else(|| format!("--wasm=PATH is required\n\n{USAGE}"))?;
     let absolute = |p: &Path| std::path::absolute(p).map_err(|e| format!("{}: {e}", p.display()));
+    let runtime_dir = runtime_dir.as_deref().map(absolute).transpose()?;
     Ok(Arguments {
         root: absolute(Path::new(root))?,
         out: absolute(Path::new(out))?,
         compiler: absolute(&compiler)?,
         wasm: absolute(&wasm)?,
+        runtime_dir,
         options,
     })
 }
 
-/// Bundle entries the host page loads: the module, its stylesheet, the pinned
-/// SES runtime, declared assets such as fonts, and their licenses. Inspection
-/// artifacts such as `ir.json` (which grows with every expanded library
-/// component) are not published.
+/// Bundle entries the host page loads from the WASM-compiled site app:
+/// the binary WIR program, its stylesheet, the tree-shaken ES module DOM
+/// shell, declared assets such as fonts, and their licenses. `manifest.json`
+/// is published alongside them; inspection artifacts such as `modules.json`
+/// are omitted.
 fn published(path: &str) -> bool {
-    matches!(path, "app.mjs" | "app.css" | "ses.js")
+    matches!(path, "app.wir" | "app.css" | "dom-shell.mjs")
         || path.starts_with("licenses/")
         || path.starts_with("assets/")
 }
 
-/// Read back the digest-checked runtime entries of the bundle just produced.
-fn read_bundle(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let manifest_bytes = fs::read(directory.join("bundle.json"))
-        .map_err(|e| format!("compiled app has no bundle.json: {e}"))?;
-    let manifest: BundleManifest =
-        serde_json::from_slice(&manifest_bytes).map_err(|e| format!("invalid bundle.json: {e}"))?;
-    manifest.validate().map_err(|e| e.to_string())?;
-    let entries: Vec<_> = manifest
-        .entries
-        .into_iter()
-        .filter(|e| published(&e.path))
-        .collect();
-    for required in ["app.mjs", "app.css", "ses.js"] {
-        if !entries.iter().any(|e| e.path == required) {
+/// Read back the digest-checked runtime entries of the WASM bundle just produced.
+fn read_bundle(directory: &Path) -> Result<AppBundle, String> {
+    let manifest_bytes = fs::read(directory.join("manifest.json"))
+        .map_err(|e| format!("compiled app has no manifest.json: {e}"))?;
+    let manifest: WasmManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("invalid manifest.json: {e}"))?;
+    for forbidden in ["app.js", "ses.js"] {
+        if manifest.artifacts.contains_key(forbidden) || directory.join(forbidden).exists() {
+            return Err(format!(
+                "compiled WASM app bundle unexpectedly contains {forbidden}"
+            ));
+        }
+    }
+    for required in ["app.wir", "app.css", "dom-shell.mjs"] {
+        if !manifest.artifacts.contains_key(required) {
             return Err(format!("compiled app bundle has no {required}"));
         }
     }
-    let total: usize = entries.iter().map(|e| e.bytes).sum();
+    let entries: Vec<_> = manifest
+        .artifacts
+        .iter()
+        .filter(|(path, _)| published(path))
+        .collect();
+    let total: usize = manifest_bytes.len() + entries.iter().map(|(_, d)| d.bytes).sum::<usize>();
     if total > BUNDLE_BYTES {
         return Err(format!(
             "published app files are {:.1} MiB, over the 64 MiB limit",
@@ -132,21 +148,104 @@ fn read_bundle(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
         ));
     }
     let mut files = BTreeMap::new();
-    for entry in entries {
-        let path = entry
-            .path
+    for (rel_path, digest) in entries {
+        let path = rel_path
             .split('/')
             .fold(directory.to_path_buf(), |p, s| p.join(s));
         let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if bytes.len() != entry.bytes || format!("{:x}", Sha256::digest(&bytes)) != entry.sha256 {
+        if bytes.len() != digest.bytes || format!("{:x}", Sha256::digest(&bytes)) != digest.sha256 {
             return Err(format!(
-                "compiled app entry {} does not match bundle.json",
-                entry.path
+                "compiled app entry {rel_path} does not match manifest.json"
             ));
         }
-        files.insert(entry.path, bytes);
+        files.insert(rel_path.clone(), bytes);
     }
-    Ok(files)
+    files.insert("manifest.json".to_owned(), manifest_bytes);
+    Ok(AppBundle {
+        files,
+        runtime_profile: manifest.runtime_profile,
+    })
+}
+
+fn read_wasm_module(path: &Path, label: &str, hint: &str) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(path).map_err(|e| {
+        format!(
+            "missing {label} at {} ({e}).\nBuild the WebAssembly runtimes or pass --runtime-dir=PATH:\n{hint}",
+            path.display()
+        )
+    })?;
+    if !bytes.starts_with(b"\0asm") {
+        return Err(format!("{} is not a WebAssembly module", path.display()));
+    }
+    Ok(bytes)
+}
+
+const RUNTIME_BUILD_HINT: &str = "  cargo build --locked --release --target wasm32-wasip1 --no-default-features --manifest-path crates/actor-wasm-runtime/Cargo.toml
+  cp crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm
+  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+  cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml";
+
+/// Load the three shared WebAssembly runtime modules from `--runtime-dir` or
+/// auto-discover them under `crates/*/target/wasm32-wasip1/release/`.
+fn load_runtimes(root: &Path, runtime_dir: Option<&Path>) -> Result<WasmRuntimes, String> {
+    let (core_path, full_path, broker_path) = match runtime_dir {
+        Some(dir) => (
+            dir.join("actor_wasm_runtime_core.wasm"),
+            dir.join("actor_wasm_runtime.wasm"),
+            dir.join("fetch_broker_wasm.wasm"),
+        ),
+        None => {
+            let actor_rel = root.join("crates/actor-wasm-runtime/target/wasm32-wasip1/release");
+            let broker_rel = root.join("crates/fetch-broker-wasm/target/wasm32-wasip1/release");
+            (
+                actor_rel.join("actor_wasm_runtime_core.wasm"),
+                actor_rel.join("actor_wasm_runtime.wasm"),
+                broker_rel.join("fetch_broker_wasm.wasm"),
+            )
+        }
+    };
+    Ok(WasmRuntimes {
+        actor_core: read_wasm_module(
+            &core_path,
+            "actor_wasm_runtime_core.wasm",
+            RUNTIME_BUILD_HINT,
+        )?,
+        actor_full: read_wasm_module(&full_path, "actor_wasm_runtime.wasm", RUNTIME_BUILD_HINT)?,
+        broker: read_wasm_module(&broker_path, "fetch_broker_wasm.wasm", RUNTIME_BUILD_HINT)?,
+    })
+}
+
+/// Point a compiled `play/*` demo's `manifest.json` runtime URLs to the shared
+/// site `{base}runtime/` binaries instead of duplicating `.wasm` files per demo.
+fn point_demo_to_shared_runtime(destination: &Path, base: &str, name: &str) -> Result<(), String> {
+    for required in ["index.html", "app.wir", "dom-shell.mjs", "manifest.json"] {
+        if !destination.join(required).is_file() {
+            return Err(format!("compile-wasm wrote no {required} for play/{name}"));
+        }
+    }
+    for forbidden in ["app.js", "ses.js"] {
+        if destination.join(forbidden).exists() {
+            return Err(format!(
+                "compile-wasm unexpectedly wrote {forbidden} for play/{name}"
+            ));
+        }
+    }
+    let manifest_path = destination.join("manifest.json");
+    let manifest_bytes =
+        fs::read(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let mut manifest: WasmManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+    let actor_file = if manifest.needs_doc_engine || manifest.runtime_profile == "full" {
+        "actor_wasm_runtime.wasm"
+    } else {
+        "actor_wasm_runtime_core.wasm"
+    };
+    manifest.runtime.actor_wasm = format!("{base}runtime/{actor_file}");
+    manifest.runtime.broker_wasm = format!("{base}runtime/fetch_broker_wasm.wasm");
+    let updated = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("failed to serialize {}: {e}", manifest_path.display()))?
+        + "\n";
+    fs::write(&manifest_path, updated).map_err(|e| format!("{}: {e}", manifest_path.display()))
 }
 
 /// Compile the site app (`site/app/`) with the real `providers-compile` CLI in
@@ -288,16 +387,13 @@ fn compile_standalone(
                 &path(&work),
                 "--target-profile=web-uix-1",
                 &format!("--application-base={}play/{name}/", arguments.options.base),
-                "compile-web",
+                "compile-wasm",
                 &path(&work.join("app.wodget")),
                 &path(&work.join("policy.json")),
                 &path(&destination),
             ],
         )?;
-        if !destination.join("index.html").is_file() {
-            return Err(format!("compile-web wrote no index.html for play/{name}"));
-        }
-        Ok(())
+        point_demo_to_shared_runtime(&destination, &arguments.options.base, name)
     })();
     let _ = fs::remove_dir_all(&work);
     result
@@ -410,6 +506,7 @@ fn compile_app(
         write_tree(&input_dir, assets)?;
         let path = |p: &Path| p.to_string_lossy().into_owned();
         let file = |name: &str| path(&input_dir.join(name));
+        let base_flag = format!("--application-base={}", arguments.options.base);
         let report = run_compiler(
             &arguments.compiler,
             root,
@@ -417,14 +514,14 @@ fn compile_app(
                 "--root",
                 &path(&input_dir),
                 "--target-profile=web-uix-1",
+                &base_flag,
+                "--target=wasm",
+                "--embed",
                 "providers-compile",
-                "--experimental",
                 &file("app.wodget"),
                 &file("policy.json"),
                 &file("package.json"),
                 &file("approval.json"),
-                &file("build.json"),
-                &path(&input_dir),
                 &path(&output_dir),
             ],
         )?;
@@ -434,10 +531,7 @@ fn compile_app(
         read_bundle(&output_dir)
     })();
     let _ = fs::remove_dir_all(&work);
-    Ok(AppBundle {
-        files: result?,
-        environment: inputs.environment.to_string(),
-    })
+    result
 }
 
 fn run_compiler(compiler: &Path, root: &Path, args: &[&str]) -> Result<String, String> {
@@ -488,6 +582,19 @@ fn build(arguments: &Arguments) -> Result<(), String> {
             root.display()
         ));
     }
+    let wasm = fs::read(&arguments.wasm).map_err(|e| {
+        format!(
+            "cannot read the browser compiler {}: {e}",
+            arguments.wasm.display()
+        )
+    })?;
+    if !wasm.starts_with(b"\0asm") {
+        return Err(format!(
+            "{} is not a WebAssembly module",
+            arguments.wasm.display()
+        ));
+    }
+    let runtimes = load_runtimes(root, arguments.runtime_dir.as_deref())?;
     // Hello World is checked against its flow contract, so the published
     // output reports the contract's rule as checked.
     let hello = &DEMOS[0];
@@ -510,18 +617,6 @@ fn build(arguments: &Arguments) -> Result<(), String> {
         &flow_outputs,
         &catalog,
     )?;
-    let wasm = fs::read(&arguments.wasm).map_err(|e| {
-        format!(
-            "cannot read the browser compiler {}: {e}",
-            arguments.wasm.display()
-        )
-    })?;
-    if !wasm.starts_with(b"\0asm") {
-        return Err(format!(
-            "{} is not a WebAssembly module",
-            arguments.wasm.display()
-        ));
-    }
     let site = site::build(
         &repo,
         &arguments.options,
@@ -529,6 +624,7 @@ fn build(arguments: &Arguments) -> Result<(), String> {
             check_output,
             app,
             wasm,
+            runtimes,
             catalog,
         },
     )?;
@@ -555,15 +651,13 @@ fn build(arguments: &Arguments) -> Result<(), String> {
             root,
             &[
                 &base,
-                "compile-web",
+                "compile-wasm",
                 demo.source,
                 demo.policy,
                 &destination_arg,
             ],
         )?;
-        if !destination.join("index.html").is_file() {
-            return Err(format!("compile-web wrote no index.html for {}", demo.name));
-        }
+        point_demo_to_shared_runtime(&destination, &arguments.options.base, demo.name)?;
     }
     compile_component_demos(arguments, &modules, &assets)?;
     compile_flow_example(arguments, &modules, &assets, &flow_outputs)?;

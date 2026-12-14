@@ -86,6 +86,15 @@ jobs:
           try {
             cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/wodget-wasm/Cargo.toml
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:CARGO_ENCODED_RUSTFLAGS = ($flags + @('-C', 'link-arg=-zstack-size=131072')) -join $sep
+            cargo build --locked --release --target wasm32-wasip1 --no-default-features --manifest-path crates/actor-wasm-runtime/Cargo.toml
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Copy-Item -Force crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime.wasm crates/actor-wasm-runtime/target/wasm32-wasip1/release/actor_wasm_runtime_core.wasm
+            cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/actor-wasm-runtime/Cargo.toml
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $env:CARGO_ENCODED_RUSTFLAGS = ($flags + @('-C', 'link-arg=-zstack-size=65536')) -join $sep
+            cargo build --locked --release --target wasm32-wasip1 --manifest-path crates/fetch-broker-wasm/Cargo.toml
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {
             $env:CARGO_ENCODED_RUSTFLAGS = $prevEncoded
           }

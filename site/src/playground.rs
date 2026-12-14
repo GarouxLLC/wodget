@@ -11,8 +11,8 @@
 //! transport port at all.
 //!
 //! The functions are pure: they return file contents. The command-line
-//! driver writes them, runs `providers-compile --experimental`, and passes the
-//! compiled bundle back into [`crate::site::build`].
+//! driver writes them, runs `--target=wasm --embed providers-compile`, and
+//! passes the compiled WASM bundle back into [`crate::site::build`].
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

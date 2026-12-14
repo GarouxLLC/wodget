@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use wodget_site::repo::Repo;
-use wodget_site::site::{self, AppBundle, Demo, Options};
+use wodget_site::site::{self, AppBundle, Demo, Options, WasmRuntimes};
 
 fn repository() -> Repo {
     Repo::new(
@@ -22,10 +22,20 @@ fn demo() -> Demo {
     Demo {
         check_output: "Admitted program; stand-in detail for tests\n".into(),
         app: AppBundle {
-            files: BTreeMap::from([stub("app.mjs"), stub("app.css"), stub("ses.js")]),
-            environment: r#"{"approval_digest":"a","implementation_digest":"b","plans":{}}"#.into(),
+            files: BTreeMap::from([
+                stub("manifest.json"),
+                stub("app.wir"),
+                stub("app.css"),
+                stub("dom-shell.mjs"),
+            ]),
+            runtime_profile: "core".into(),
         },
         wasm: b"\0asm".to_vec(),
+        runtimes: WasmRuntimes {
+            actor_core: b"\0asm".to_vec(),
+            actor_full: b"\0asm".to_vec(),
+            broker: b"\0asm".to_vec(),
+        },
         catalog: site::Catalog::read(&repository()).unwrap(),
     }
 }
@@ -53,7 +63,13 @@ fn guide_examples_and_notices_build_with_checked_links() {
         "overview.html",
         "host.js",
         "preview.html",
-        "app/app.mjs",
+        "app/manifest.json",
+        "app/app.wir",
+        "app/app.css",
+        "app/dom-shell.mjs",
+        "runtime/actor_wasm_runtime_core.wasm",
+        "runtime/actor_wasm_runtime.wasm",
+        "runtime/fetch_broker_wasm.wasm",
         "host/wodget.wasm",
         "host/provider.mjs",
         "404.html",
@@ -76,9 +92,48 @@ fn guide_examples_and_notices_build_with_checked_links() {
     ] {
         assert!(site.files.contains_key(page), "missing {page}");
     }
+    for forbidden in ["app/app.js", "app/app.mjs", "app/ses.js"] {
+        assert!(
+            !site.files.contains_key(forbidden),
+            "unexpected {forbidden}"
+        );
+    }
+    for page in ["index.html", "playground.html", "components.html"] {
+        let html = text(&site, page);
+        assert!(
+            html.contains("script-src 'self' 'wasm-unsafe-eval'"),
+            "{page} missing strict wasm-unsafe-eval CSP"
+        );
+        assert!(
+            !html.contains("'unsafe-eval'"),
+            "{page} must not allow unsafe-eval"
+        );
+        assert!(!html.contains("ses.js"), "{page} must not load ses.js");
+        assert!(html.contains("<main id=\"app\" class=\"workspace\"></main>"));
+    }
+    let preview = text(&site, "preview.html");
+    assert!(preview.contains("script-src 'self' blob: 'wasm-unsafe-eval'"));
+    assert!(!preview.contains("'unsafe-eval'"));
+    let preview_js = text(&site, "host/preview.js");
+    assert!(!preview_js.contains("eval("));
+    assert!(preview_js.contains("assetBase: 'https://preview.invalid/'"));
+    assert!(preview_js.contains("disableAmbientFetch: true"));
+    let provider_js = text(&site, "host/provider.mjs");
+    assert!(provider_js.contains("export function compilerCapability("));
+    assert!(provider_js.contains("binary_contents"));
+    assert!(!provider_js.contains("ses.js"));
+    let host_js = text(&site, "host.js");
+    assert!(!host_js.contains("lockdown("));
+    assert!(host_js.contains("import('/app/dom-shell.mjs')"));
+    assert!(host_js.contains("actorWasm: '/runtime/actor_wasm_runtime_core.wasm'"));
+    assert!(host_js.contains("brokerWasm: '/runtime/fetch_broker_wasm.wasm'"));
+    assert!(host_js.contains("compilerCapability"));
     let home = text(&site, "overview.html");
     assert!(home.contains("<span class=\"verdict-ok\">Admitted program</span>"));
     assert!(home.contains("src=\"play/hello-world/index.html\""));
+    assert!(home.contains("Built from this source by compile-wasm"));
+    assert!(home.contains("compile-wasm examples/hello-world/app.wodget"));
+    assert!(!home.contains("compile-web"));
     assert!(home.contains("Focus your review on the code that counts."));
     assert!(!home.contains("id=\"limits-title\""));
     assert!(!home.contains("isolation boundary") && !home.contains("exploratory"));
@@ -199,4 +254,8 @@ fn a_subpath_base_only_changes_absolute_host_pages() {
         text(&root, "component/tabs.html").contains("src=\"/host.js\"")
             && text(&nested, "component/tabs.html").contains("src=\"/wodget/host.js\"")
     );
+    let nested_host = text(&nested, "host.js");
+    assert!(nested_host.contains("import('/wodget/app/dom-shell.mjs')"));
+    assert!(nested_host.contains("actorWasm: '/wodget/runtime/actor_wasm_runtime_core.wasm'"));
+    assert!(nested_host.contains("brokerWasm: '/wodget/runtime/fetch_broker_wasm.wasm'"));
 }
