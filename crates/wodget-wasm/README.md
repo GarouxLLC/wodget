@@ -4,12 +4,40 @@
 request on standard input and writes one JSON response on standard output:
 
 ```json
-{"entry": "app.wodget", "sources": {"app.wodget": "app \"Hi\" { ... }"}, "policy": "{...}", "flow_contract": "{...}", "profile": "web-legacy", "application_base": "/"}
+{"target": "wasm", "entry": "app.wodget", "sources": {"app.wodget": "app \"Hi\" { ... }"}, "policy": "{...}", "flow_contract": "{...}", "profile": "web-legacy", "application_base": "/"}
 ```
 
-The response is `{"status": "compiled", "files": {...}, "binary_files": [...], "warnings": [...], "flow": {...}}`
-or `{"status": "rejected", "diagnostics": [...]}`. Diagnostics keep the
-compiler's codes, messages, lines, columns and byte ranges.
+`target` is optional and defaults to `"wasm"`:
+
+- `"wasm"` (default): compiles with the WebAssembly target (`compile-wasm`),
+  emitting text artifacts (`index.html`, `app.css`, `dom-shell.mjs`,
+  `manifest.json`, `flow-contract.evidence.json`, `modules.json`) into `files`
+  and binary `app.wir` (base64-encoded) into `binary_contents` and
+  `binary_files`, with zero `app.js`, zero `ses.js`, and a strict
+  `'wasm-unsafe-eval'` CSP.
+- `"web"`: compiles with the legacy JavaScript + SES web target
+  (`compile-web`), emitting `index.html`, `app.css`, `app.js`, `ses.js`,
+  `ir.json`, etc.
+- Any other value is rejected with `REQUEST_FORMAT`.
+
+The response is:
+
+```json
+{
+  "status": "compiled",
+  "target": "wasm",
+  "files": {"index.html": "...", "app.css": "...", "dom-shell.mjs": "...", "manifest.json": "...", "flow-contract.evidence.json": "...", "modules.json": "..."},
+  "binary_files": ["app.wir"],
+  "binary_contents": {"app.wir": "<base64>"},
+  "warnings": [],
+  "flow": {"identity": "...", "status": "not_requested", "rules": []}
+}
+```
+
+(`binary_contents` is omitted when there are no binary files.) On error, the
+response is `{"status": "rejected", "diagnostics": [...]}` (with `"flow"` when
+a flow rule failed). Diagnostics keep the compiler's codes, messages, lines,
+columns and byte ranges.
 
 `flow_contract` is optional. When it is present, the program is checked against
 the contract before it is compiled, as `check --flow-contract` does, and `flow`
@@ -26,10 +54,10 @@ shared write capability (`write`) and operation (`query`, `mutation`, `stream`
 or `view`). It proposes no flow rule. The playground's visual contract editor
 uses it.
 
-It calls the same linker, checker, flow-contract analysis and web backend as
-`check` and `compile-web`. Sources come from the request instead of the file
-system, so imports resolve only within `sources`. Programs that declare assets
-are rejected, because no asset bytes are supplied.
+It calls the same linker, checker, flow-contract analysis, WASM backend and web
+backend as `check`, `compile-wasm` and `compile-web`. Sources come from the
+request instead of the file system, so imports resolve only within `sources`.
+Programs that declare assets are rejected, because no asset bytes are supplied.
 
 ## Build
 

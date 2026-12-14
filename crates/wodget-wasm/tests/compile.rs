@@ -1,5 +1,6 @@
-//! The in-memory entry point produces the same kinds of artifacts as
-//! `compile-web` and reports rejections as structured diagnostics.
+//! The in-memory entry point compiles to the WASM target by default (and to
+//! the legacy JS+SES `web` target when requested) and reports rejections as
+//! structured diagnostics.
 
 use serde_json::{Value, json};
 
@@ -16,14 +17,119 @@ fn run(request: Value) -> Value {
     serde_json::from_slice(&output).unwrap()
 }
 
+fn decode_base64(input: &str) -> Vec<u8> {
+    assert_eq!(input.len() % 4, 0, "base64 length must be a multiple of 4");
+    let val = |b: u8| -> u8 {
+        match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            other => panic!("unexpected base64 byte {other}"),
+        }
+    };
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let (chunks, remainder) = input.as_bytes().as_chunks::<4>();
+    assert!(
+        remainder.is_empty(),
+        "base64 length must be a multiple of 4"
+    );
+    for chunk in chunks {
+        let a = val(chunk[0]);
+        let b = val(chunk[1]);
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]);
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]);
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    out
+}
+
+fn assert_hello_world_wasm(response: &Value) {
+    assert_eq!(response["status"], "compiled", "{response}");
+    assert_eq!(response["target"], "wasm", "{response}");
+    let files = response["files"].as_object().unwrap();
+    for name in [
+        "index.html",
+        "app.css",
+        "dom-shell.mjs",
+        "manifest.json",
+        "flow-contract.evidence.json",
+        "modules.json",
+    ] {
+        assert!(files.contains_key(name), "missing {name}");
+    }
+    assert!(
+        !files.contains_key("app.js"),
+        "WASM target must not emit app.js"
+    );
+    assert!(
+        !files.contains_key("ses.js"),
+        "WASM target must not emit ses.js"
+    );
+
+    let html = files["index.html"].as_str().unwrap();
+    assert!(html.contains("Hello, Wodget"));
+    assert!(
+        html.contains("'wasm-unsafe-eval'"),
+        "missing wasm-unsafe-eval CSP: {html}"
+    );
+    assert!(
+        !html.contains("'unsafe-eval'"),
+        "unexpected unsafe-eval CSP: {html}"
+    );
+
+    let binary_files = response["binary_files"].as_array().unwrap();
+    assert_eq!(binary_files, &[json!("app.wir")]);
+    let wir_b64 = response["binary_contents"]["app.wir"].as_str().unwrap();
+    assert!(!wir_b64.is_empty());
+    let wir = decode_base64(wir_b64);
+    assert!(wir.starts_with(b"WIR1"), "app.wir missing WIR1 magic");
+
+    let manifest: Value = serde_json::from_str(files["manifest.json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        manifest["artifacts"]["app.wir"]["bytes"].as_u64(),
+        Some(wir.len() as u64)
+    );
+}
+
 #[test]
-fn hello_world_compiles_to_web_files() {
+fn hello_world_compiles_to_wasm_files_by_default() {
     let response = run(json!({
         "entry": "app.wodget",
         "sources": {"app.wodget": read("examples/hello-world/app.wodget")},
         "policy": read("examples/hello-world/policy.json"),
     }));
+    assert_hello_world_wasm(&response);
+}
+
+#[test]
+fn hello_world_compiles_with_explicit_wasm_target() {
+    let response = run(json!({
+        "target": "wasm",
+        "entry": "app.wodget",
+        "sources": {"app.wodget": read("examples/hello-world/app.wodget")},
+        "policy": read("examples/hello-world/policy.json"),
+    }));
+    assert_hello_world_wasm(&response);
+}
+
+#[test]
+fn hello_world_compiles_to_legacy_web_files_when_requested() {
+    let response = run(json!({
+        "target": "web",
+        "entry": "app.wodget",
+        "sources": {"app.wodget": read("examples/hello-world/app.wodget")},
+        "policy": read("examples/hello-world/policy.json"),
+    }));
     assert_eq!(response["status"], "compiled", "{response}");
+    assert_eq!(response["target"], "web", "{response}");
     let files = response["files"].as_object().unwrap();
     for name in ["index.html", "app.css", "app.js", "ses.js", "ir.json"] {
         assert!(files.contains_key(name), "missing {name}");
@@ -34,6 +140,20 @@ fn hello_world_compiles_to_web_files() {
             .unwrap()
             .contains("Hello, Wodget")
     );
+    assert_eq!(response["binary_files"], json!([]));
+    assert!(response.get("binary_contents").is_none());
+}
+
+#[test]
+fn unknown_target_is_rejected_as_request_format() {
+    let response = run(json!({
+        "target": "native",
+        "entry": "app.wodget",
+        "sources": {"app.wodget": read("examples/hello-world/app.wodget")},
+        "policy": read("examples/hello-world/policy.json"),
+    }));
+    assert_eq!(response["status"], "rejected", "{response}");
+    assert_eq!(response["diagnostics"][0]["code"], "REQUEST_FORMAT");
 }
 
 #[test]
@@ -47,6 +167,8 @@ fn imports_resolve_within_the_supplied_sources() {
         "policy": read("examples/developer-guide/policy.json"),
     }));
     assert_eq!(response["status"], "compiled", "{response}");
+    assert_eq!(response["target"], "wasm", "{response}");
+    assert!(response["binary_contents"]["app.wir"].as_str().is_some());
 }
 
 #[test]
@@ -91,16 +213,28 @@ fn a_flow_contract_is_checked_before_compiling() {
 
     let unchecked = pii(&source, None);
     assert_eq!(unchecked["status"], "compiled", "{unchecked}");
+    assert_eq!(unchecked["target"], "wasm");
     assert_eq!(unchecked["flow"]["status"], "not_requested");
     assert_eq!(unchecked["flow"]["rules"], json!([]));
 
     let checked = pii(&source, Some(&contract));
     assert_eq!(checked["status"], "compiled", "{checked}");
+    assert_eq!(checked["target"], "wasm");
     assert_eq!(checked["flow"]["status"], "checked");
     assert_eq!(
         checked["flow"]["rules"],
         json!([{"id": "ssn_stays_off_the_lobby_screen", "status": "passed"}])
     );
+    let evidence: Value = serde_json::from_str(
+        checked["files"]["flow-contract.evidence.json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence["status"], "checked");
+    assert_eq!(evidence["contract_identity"], checked["flow"]["identity"]);
+    let wir = decode_base64(checked["binary_contents"]["app.wir"].as_str().unwrap());
+    assert!(wir.starts_with(b"WIR1"));
 
     let leak = source.replace(
         "invoke post_status(status);",
