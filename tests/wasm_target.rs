@@ -297,6 +297,58 @@ const DRAG_BOARD_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
+fn wasm_cli_value_profile_is_explicit_and_versioned() {
+    let out = unique_temp_dir("value-profile");
+    for (flags, expected) in [
+        (vec![], Some(("bounded", 5))),
+        (vec!["--value-profile=bounded"], Some(("bounded", 5))),
+        (vec!["--value-profile=complete"], Some(("complete", 6))),
+        (vec!["--value-profile=other"], None),
+        (
+            vec!["--value-profile=complete", "--value-profile=bounded"],
+            None,
+        ),
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(flags)
+            .args([
+                "compile-wasm-embed",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.success(),
+            expected.is_some(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        if let Some((profile, version)) = expected {
+            let manifest: Value =
+                serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+            let wir = fs::read(out.join("app.wir")).unwrap();
+            assert_eq!(manifest["value_profile"], profile);
+            assert_eq!(manifest["wir_version"], version);
+            assert_eq!(u32::from_le_bytes(wir[4..8].try_into().unwrap()), version);
+            if version == 6 {
+                assert_eq!(wir[8], 1);
+            }
+        }
+    }
+    let wrong_target = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args(["--value-profile=complete", "registry-check"])
+        .output()
+        .unwrap();
+    assert!(!wrong_target.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong_target.stderr).contains("requires a WASM compile target")
+    );
+    fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
 fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
@@ -10530,7 +10582,7 @@ app "Pass6 TrustedHost JS Exception App" {
       set js_out = "pending";
       await settled r = mut_js(mode);
       match (r) {
-        Returned(v) => { if (length(v.rows) == 6000) { set js_out = v.out; } else { set js_out = "wrong size"; } }
+        Returned(v) => { if ((mode == "complete" && length(v.rows) == 6000) || (mode == "large" && length(v.rows) == 12000)) { set js_out = v.out; } else { set js_out = "wrong size"; } }
         Failed(_) => { set js_out = "refused"; }
         Unknown(_) => { set js_out = "unknown"; }
         Cancelled => { set js_out = "cancelled"; }
@@ -10540,6 +10592,7 @@ app "Pass6 TrustedHost JS Exception App" {
       <button class="btn-p6-js-boom" on:click={run_js("boom")}>Boom</button>
       <button class="btn-p6-js-forbid" on:click={run_js("forbidden")}>Forbid</button>
       <button class="btn-complete-js" on:click={run_js("complete")}>Complete</button>
+      <button class="btn-large-js" on:click={run_js("large")}>Large</button>
       <button class="btn-invalid-js" on:click={run_js("invalid")}>Invalid</button>
       <span class="p6-js-out">{js_out}</span>
     }
@@ -10666,20 +10719,34 @@ app "Pass6 TrustedHost JS Exception App" {
         }
     }))
     .unwrap();
+    let js_options = WasmEmitOptions {
+        embed: true,
+        runtime_dir: Some(runtime_stage.clone()),
+        neutral_plans: BTreeMap::from([(p6_js_plan_digest, checked_p6_js_plan)]),
+        ..WasmEmitOptions::default()
+    };
     let p6_js_bundle = compile_wasm_neutral(
         p6_js_src,
         &p6_js_pol,
         Profile::Legacy,
         &p6_js_inputs,
         &p6_js_approval,
-        &WasmEmitOptions {
-            embed: true,
-            runtime_dir: Some(runtime_stage.clone()),
-            neutral_plans: BTreeMap::from([(p6_js_plan_digest, checked_p6_js_plan)]),
-            ..WasmEmitOptions::default()
-        },
+        &js_options,
     )
     .expect("compile pass6 p6_js_bundle");
+
+    let complete_js_bundle = compile_wasm_neutral(
+        p6_js_src,
+        &p6_js_pol,
+        Profile::Legacy,
+        &p6_js_inputs,
+        &p6_js_approval,
+        &WasmEmitOptions {
+            value_profile: Some(wodget::wasm::ValueProfile::Complete),
+            ..js_options
+        },
+    )
+    .expect("compile complete-value neutral actor");
 
     // Pass 6 #3a: Wire tight request_bytes=32 & response_bytes=24 (body-only response, relative URL+body request)
     let p6_wire_src = r#"
@@ -13209,12 +13276,18 @@ async function runPass6LiveChecks() {{
   const jHost = document.createElement('div');
   jHost.hidden = true;
   document.body.appendChild(jHost);
-  const jH = await mountP6Js(jHost, {{
-    config: '/p6-js/manifest.json',
+  const mountJsProfile = (config) => mountP6Js(jHost, {{
+    config,
+    wir: config.replace('manifest.json', 'app.wir'),
+    actorWasm: '/runtime/actor_wasm_runtime_core.wasm',
+    brokerWasm: '/runtime/fetch_broker_wasm.wasm',
     transport: {{
       fetch: async (url, init) => {{
         if (String(url).includes('/api/p6/js')) {{
           const mode = JSON.parse(new TextDecoder().decode(init.body));
+          if (mode === 'large') {{
+            return new Response(JSON.stringify({{ out: 'large', rows: Array(12000).fill('x'.repeat(128)) }}));
+          }}
           if (mode === 'complete' || mode === 'invalid') {{
             return new Response(JSON.stringify({{ out: 'complete', rows: Array(6000).fill('row') }}));
           }}
@@ -13252,6 +13325,7 @@ async function runPass6LiveChecks() {{
       }},
     }},
   }});
+  const jH = await mountJsProfile('/p6-js/manifest.json');
   jHost.querySelector('.btn-p6-js-boom').click();
   await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
   const jsBoomOut = jHost.querySelector('.p6-js-out')?.textContent || '';
@@ -13266,7 +13340,26 @@ async function runPass6LiveChecks() {{
   await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
   const invalidTail = jHost.querySelector('.p6-js-out').textContent;
   const rejectedData = jH.getStats().dataOnlyRejections;
+  async function getLargeResult() {{
+    jHost.querySelector('.btn-large-js').click();
+    await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
+    return jHost.querySelector('.p6-js-out').textContent;
+  }}
+  const boundedLarge = await getLargeResult();
   jH.unmount();
+  let mismatchRejected = false;
+  try {{
+    const unexpected = await mountP6Js(jHost, {{
+      config: '/p6-js/manifest.json', wir: '/complete-js/app.wir',
+      actorWasm: '/runtime/actor_wasm_runtime_core.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    }});
+    unexpected.unmount();
+  }} catch (e) {{
+    mismatchRejected = String(e).includes('WIR value profile differs from manifest');
+  }}
+  const completeHost = await mountJsProfile('/complete-js/manifest.json');
+  const completeLarge = await getLargeResult();
+  completeHost.unmount();
   jHost.remove();
 
   // --- Pass 6 #3a: Wire tight request_bytes=32 & response_bytes=24 with long origin + extra headers ---
@@ -13373,7 +13466,7 @@ async function runPass6LiveChecks() {{
       qNoRespOut,
       qNoRespProtocolErr: noRespErrors.some((e) => e.code === 'protocol' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
       mutNoRespUnknownErr: noRespErrors.some((e) => e.code === 'unknown_completion' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
-      completeRows, invalidTail, rejectedData, jsBoomOut,
+      mismatchRejected, boundedLarge, completeLarge, completeRows, invalidTail, rejectedData, jsBoomOut,
       jsForbidOut,
     }},
     finding2: {{
@@ -14068,6 +14161,17 @@ document.documentElement.dataset.ready = 'true';
     static_files.insert(
         "/p6-stream/forbid_cap.wasm".to_owned(),
         ("application/wasm", p6_forbid_on_resp_wasm),
+    );
+    static_files.insert(
+        "/complete-js/manifest.json".into(),
+        (
+            "application/json",
+            complete_js_bundle.manifest_json.into_bytes(),
+        ),
+    );
+    static_files.insert(
+        "/complete-js/app.wir".into(),
+        ("application/octet-stream", complete_js_bundle.app_wir),
     );
     static_files.insert(
         "/p6-js/app.wir".to_owned(),
@@ -15547,6 +15651,9 @@ document.documentElement.dataset.ready = 'true';
             Some(true),
             "Pass 6 #1a: expected protocol missing cap_on_response error on query: {p6_live}"
         );
+        assert_eq!(p6_live["finding1"]["mismatchRejected"], true);
+        assert_eq!(p6_live["finding1"]["boundedLarge"], "unknown");
+        assert_eq!(p6_live["finding1"]["completeLarge"], "large");
         assert_eq!(p6_live["finding1"]["completeRows"], "complete");
         assert_eq!(p6_live["finding1"]["invalidTail"], "unknown");
         assert_eq!(p6_live["finding1"]["rejectedData"], 1);

@@ -11,6 +11,7 @@
 //!
 //! Emits ZERO `app.js` and ZERO `ses.js`.
 
+pub use crate::providers::neutral::build::ValueProfile;
 pub mod bundle;
 pub mod dom_shell;
 pub mod ir_encode;

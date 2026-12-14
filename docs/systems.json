@@ -8,6 +8,7 @@
     "obligations":  [
                         {
                             "id":  "LAB-048",
+                            "wasm_value_profile":  "Compiler-selected bounded or complete policy corresponds across manifest, WIR, shell and actor instance. Complete typed values preserve all admitted elements; transport, depth, schema and execution guards still apply.",
                             "trusted_host_returns":  "Complete buffered neutral results require full data validation before actor delivery, including later broker batches.",
                             "level":  "C1",
                             "paths":  [

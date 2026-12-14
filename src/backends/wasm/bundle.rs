@@ -31,6 +31,8 @@ use std::{
 /// Options controlling WASM target emission.
 #[derive(Clone, Debug)]
 pub struct WasmEmitOptions {
+    /// Explicit application value policy. Omission inherits the admitted build or defaults to bounded.
+    pub value_profile: Option<super::ValueProfile>,
     /// Application base URL path (default `"/"`).
     pub base: ApplicationBase,
     /// When `true`, emit an embeddable module bundle (`app.wir`, `app.css`,
@@ -55,6 +57,7 @@ impl Default for WasmEmitOptions {
     fn default() -> Self {
         Self {
             base: ApplicationBase::default(),
+            value_profile: None,
             embed: false,
             runtime_dir: None,
             actor_wasm_url: "./actor_wasm_runtime.wasm".to_owned(),
@@ -358,7 +361,11 @@ fn emit_bundle_scoped(
     }
     let derived = derive_broker_with_neutral(checked, policy, approval, &options.neutral_plans)?;
     let dom_shell_features = DomShellFeatures::from_checked(checked, &derived);
-    let app_wir = ir_encode::encode_checked(checked)?;
+    let profile = options
+        .value_profile
+        .or_else(|| checked.neutral.as_ref().map(|n| n.value_profile))
+        .unwrap_or_default();
+    let app_wir = ir_encode::encode_with_profile(checked, profile)?;
     let app_css = emit_css(checked);
     let dom_shell_mjs = dom_shell::emit_for(dom_shell_features);
     let index_html = (!options.embed)
@@ -467,6 +474,7 @@ fn emit_bundle_scoped(
         runtime,
         &options.base,
         options.embed,
+        profile,
         options.source_pins.as_deref(),
     );
     let manifest_json = serde_json::to_string_pretty(&manifest)

@@ -235,10 +235,15 @@ admission, including denying `print_page`):
   `body_sha256`/`end` verification, and actor stream EOF signaling (C1 test
   evidence in `tests/wasm_parity.rs` and `tests/wasm_target.rs` under
   `LAB-048`).
+- WASM application value policy is selected at compilation and carried by WIR and the
+  approved manifest. Bounded programs and historical WIR retain their original VM limits.
+  Complete actors accept whole application JSON values through ordinary and tagged response
+  delivery and value-bearing events. Collection operations preserve complete lists subject
+  to explicit program and execution limits. Both profiles retain type and authority checks.
 - TrustedHost JS results from buffered neutral routes with revision-2 unlimited response bytes
   are inspected in broker-sized batches. The actor receives the entire data-only snapshot after
   every batch succeeds. An invalid member in a later batch rejects the entire result, and a
-  dispatched mutation without proven refusal stays unknown. Bounded and streaming routes retain
+  dispatched mutation without proven refusal stays unknown. Without an explicit complete application profile, bounded and streaming routes retain
   their return limits. The actor's WIR schema and VM resource limits still apply.
 - **`Trust::ConfinedWasm` and dual injected capabilities:** Provider-neutral
   admission (`compile_wasm_neutral` / `--target=wasm providers-compile`) admits

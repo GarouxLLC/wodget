@@ -43,7 +43,7 @@ pub extern "C" fn actor_abi_version() -> u32 {
 }
 
 /// Ensures the runtime's linear-memory input buffer holds at least `len` bytes
-/// (capped at `MAX_INPUT_BYTES` = 4 MiB) and returns its pointer, or `0` on error.
+/// and returns its pointer, or `0` on allocation or profile-limit failure.
 ///
 /// Hosts MUST construct their `Uint8Array` view over `exports.memory.buffer`
 /// *after* calling `actor_input_ptr`, because growing the buffer may grow WASM memory.

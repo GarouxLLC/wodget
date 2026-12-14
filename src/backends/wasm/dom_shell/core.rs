@@ -259,6 +259,14 @@ export async function mount(rootEl, hostEnv = {}) {
     loadWasmModule(brokerSrc, baseFetch),
   ]);
 
+  // The operator manifest and actor program must select the same value policy.
+  const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
+  const profileTag = wirHeader.getUint32(4, true) === 6 ? wirHeader.getUint8(8) : 0;
+  const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
+  if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
+    throw new Error('WIR value profile differs from manifest');
+  }
+
   if (hostEnv.disableAmbientFetch) {
     globalThis.fetch = () => Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'));
   }
