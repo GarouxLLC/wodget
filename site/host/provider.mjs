@@ -1,8 +1,10 @@
 // Trusted host provider for the site app's `compile_program`, `run_program`
 // and `describe_contract` capabilities (binding `wodget.compiler`). The app
-// sees only typed values. Compilation runs in this page through the
-// WebAssembly compiler; running a program hands its emitted files to a fresh
-// sandboxed, opaque-origin frame that has no network access.
+// sees only plain JSON values matching `types.wodget` records. Compilation runs
+// in this page through the WebAssembly compiler; running a program hands its
+// emitted WASM bundle (`manifest.json`, `dom-shell.mjs`, `app.wir`, CSS, HTML)
+// and preloaded shared WASM runtime binaries to a fresh sandboxed,
+// opaque-origin frame with zero JS `eval()` and no network access.
 //
 // `describe_contract` serves the playground's visual contract editor: it asks
 // the compiler which input sites and capabilities the program has, reads the
@@ -17,78 +19,145 @@ const compiler = () => {
   return compilerLoad;
 };
 
-const CONTRACT_FILE = 'flow.contract.json';
-const text = (value) => ({ tag: 'text', value: String(value) });
-const number = (value) => ({ tag: 'number', value });
-const bool = (value) => ({ tag: 'bool', value: Boolean(value) });
-const list = (items) => ({ tag: 'list', items });
-// Record fields are written in name order.
-const record = (type, fields) => ({
-  tag: 'record',
-  type: 'types.wodget::' + type,
-  fields: Object.keys(fields).sort().map((key) => [key, fields[key]]),
-});
+const runtimeCache = new Map();
+function loadRuntime(filename) {
+  if (!runtimeCache.has(filename)) {
+    const url = new URL('../runtime/' + filename, import.meta.url);
+    const pending = fetch(url, { credentials: 'omit' })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error('Cannot load runtime ' + filename + ' (' + response.status + ')');
+        }
+        return new Uint8Array(await response.arrayBuffer());
+      })
+      .catch((error) => {
+        runtimeCache.delete(filename);
+        throw error;
+      });
+    runtimeCache.set(filename, pending);
+  }
+  return runtimeCache.get(filename);
+}
 
-function member(value, name) {
-  if (!value || value.tag !== 'record') throw new Error('Expected a record');
-  const pair = value.fields.find(([key]) => key === name);
-  if (!pair) throw new Error('Missing field ' + name);
-  return pair[1];
+const CONTRACT_FILE = 'flow.contract.json';
+
+function finiteNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
 }
 
 function textField(value, name) {
-  const field = member(value, name);
-  if (field.tag !== 'text') throw new Error('Expected text in ' + name);
-  return field.value;
+  if (!value || typeof value !== 'object') throw new Error('Expected a record');
+  const field = value[name];
+  if (typeof field !== 'string') throw new Error('Expected text in ' + name);
+  return field;
 }
 
 // The entry source plus any modules the example compiles with it.
 function sources(value) {
   const files = { 'app.wodget': textField(value, 'source') };
-  const modules = member(value, 'modules');
-  if (modules.tag !== 'list') throw new Error('Expected a module list');
-  for (const file of modules.items) files[textField(file, 'path')] = textField(file, 'text');
+  const modules = value.modules;
+  if (!Array.isArray(modules)) throw new Error('Expected a module list');
+  for (const file of modules) {
+    files[textField(file, 'path')] = textField(file, 'text');
+  }
   return files;
 }
 
 function problem(diagnostic, index) {
-  return record('Problem', {
-    id: number(index),
-    code: text(diagnostic.code),
-    message: text(diagnostic.message),
-    file: text(diagnostic.source || 'app.wodget'),
-    line: number(Number(diagnostic.line) || 0),
-    column: number(Number(diagnostic.column) || 0),
-  });
+  return {
+    id: finiteNumber(index),
+    code: String((diagnostic && diagnostic.code) || ''),
+    message: String((diagnostic && diagnostic.message) || ''),
+    file: String((diagnostic && diagnostic.source) || 'app.wodget'),
+    line: finiteNumber(diagnostic && diagnostic.line),
+    column: finiteNumber(diagnostic && diagnostic.column),
+  };
 }
 
 function compiled(response) {
   const ok = response.status === 'compiled';
   const flow = response.flow || null;
-  return record('Compiled', {
-    ok: bool(ok),
-    problems: list((ok ? [] : response.diagnostics).map(problem)),
-    outputs: list(ok ? Object.keys(response.files).sort().map(text) : []),
-    flow_status: text(flow ? flow.status : 'not_reached'),
-    rules: list((flow ? flow.rules : []).map((rule) => record('RuleResult', { id: text(rule.id), status: text(rule.status) }))),
-  });
+  const outputNames = ok
+    ? Array.from(
+        new Set([
+          ...Object.keys(response.files || {}),
+          ...(Array.isArray(response.binary_files) ? response.binary_files : []),
+        ]),
+      ).sort()
+    : [];
+  return {
+    ok,
+    problems: ok ? [] : (Array.isArray(response.diagnostics) ? response.diagnostics : []).map(problem),
+    outputs: outputNames,
+    flow_status: String(flow && flow.status ? flow.status : 'not_reached'),
+    rules: (flow && Array.isArray(flow.rules) ? flow.rules : []).map((rule) => ({
+      id: String((rule && rule.id) || ''),
+      status: String((rule && rule.status) || ''),
+    })),
+  };
+}
+
+function decodeBase64(encoded) {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 // Each run gets a new frame, so no state, timers or listeners survive from an
 // earlier program. The frame is sandboxed without allow-same-origin.
-function preview(files) {
+async function preview(response) {
   const panel = document.getElementById('preview-panel');
   const slot = document.getElementById('preview-slot');
   if (!panel || !slot) return;
+
+  const files = response.files || {};
+  const binaryContents = response.binary_contents || {};
+  const manifestText = files['manifest.json'];
+  const domShellMjs = files['dom-shell.mjs'];
+  const wirBase64 = binaryContents['app.wir'];
+  if (
+    typeof files['index.html'] !== 'string' ||
+    typeof manifestText !== 'string' ||
+    typeof domShellMjs !== 'string' ||
+    typeof wirBase64 !== 'string'
+  ) {
+    throw new Error('protocol');
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestText);
+  } catch {
+    throw new Error('protocol');
+  }
+  const actorFile =
+    manifest && (manifest.runtime_profile === 'full' || manifest.needs_doc_engine)
+      ? 'actor_wasm_runtime.wasm'
+      : 'actor_wasm_runtime_core.wasm';
+  const [actorWasmBytes, brokerWasmBytes] = await Promise.all([
+    loadRuntime(actorFile),
+    loadRuntime('fetch_broker_wasm.wasm'),
+  ]);
+  const wirBytes = decodeBase64(wirBase64);
+
   const frame = document.createElement('iframe');
   frame.setAttribute('sandbox', 'allow-scripts');
   frame.setAttribute('title', 'Preview of the compiled program');
   frame.className = 'preview-frame';
   const program = {
     kind: 'wodget-program',
+    target: 'wasm',
     html: files['index.html'],
     css: files['app.css'] || '',
-    scripts: [files['ses.js'], files['app.js']],
+    manifest,
+    domShellMjs,
+    wirBytes,
+    actorWasmBytes,
+    brokerWasmBytes,
   };
   const ready = (event) => {
     if (event.source !== frame.contentWindow || !event.data || event.data.kind !== 'wodget-preview-ready') return;
@@ -147,25 +216,25 @@ function describeEndpoint(endpoint) {
 
 function endpointRecord(role, id, endpoint, known) {
   const shown = describeEndpoint(endpoint);
-  return record('ContractEndpoint', {
-    id: text(id),
-    role: text(role),
-    kind: text(endpoint.kind),
-    name: text(shown.name),
-    detail: text(shown.detail),
-    json: text(JSON.stringify(endpoint)),
-    known: bool(known),
-  });
+  return {
+    id: String(id),
+    role: String(role),
+    kind: String(endpoint.kind || ''),
+    name: String(shown.name),
+    detail: String(shown.detail),
+    json: JSON.stringify(endpoint),
+    known: Boolean(known),
+  };
 }
 
 function contractView(ok, problems, sourceList, sinkList, rules) {
-  return record('ContractView', {
-    ok: bool(ok),
-    problems: list(problems),
-    sources: list(sourceList),
-    sinks: list(sinkList),
-    rules: list(rules),
-  });
+  return {
+    ok: Boolean(ok),
+    problems,
+    sources: sourceList,
+    sinks: sinkList,
+    rules,
+  };
 }
 
 function hostProblem(code, message) {
@@ -223,11 +292,11 @@ function describe(discovered, contractText) {
       endpoints[role].push(endpointRecord(role, id, endpoint, true));
     }
   }
-  const rules = contract.edges.map((edge, index) => record('ContractRule', {
-    key: text('r' + index),
-    id: text(edge && edge.id),
-    source: text(edge && edge.from),
-    sink: text(edge && edge.to),
+  const rules = contract.edges.map((edge, index) => ({
+    key: 'r' + index,
+    id: String((edge && edge.id) || ''),
+    source: String((edge && edge.from) || ''),
+    sink: String((edge && edge.to) || ''),
   }));
   return contractView(true, [], endpoints.source, endpoints.sink, rules);
 }
@@ -248,28 +317,24 @@ async function compileProgram(input, run) {
     entry: 'app.wodget',
     sources: sources(input),
     policy: textField(input, 'policy'),
+    target: 'wasm',
   };
   if (contract.trim() !== '') request.flow_contract = contract;
   const response = (await compiler()).compile(request);
   if (response.status !== 'compiled' && response.status !== 'rejected') throw new Error('protocol');
-  if (run && response.status === 'compiled') preview(response.files);
+  if (run && response.status === 'compiled') await preview(response);
   return compiled(response);
 }
 
-export const compilerFactory = {
-  create({ export_id }) {
-    return {
-      async invoke(input) {
-        try {
-          const value = export_id === 'describe_contract'
-            ? await describeContract(input)
-            : await compileProgram(input, export_id === 'run_program');
-          return { tag: 'ok', value };
-        } catch (error) {
-          return { tag: 'failed', code: error && error.message === 'protocol' ? 'protocol' : 'unavailable' };
-        }
-      },
-      dispose() {},
-    };
-  },
-};
+export function compilerCapability(ctx) {
+  const operation = ctx && ctx.operation;
+  return {
+    async invoke(arg) {
+      if (operation === 'describe_contract') return describeContract(arg);
+      if (operation === 'compile_program') return compileProgram(arg, false);
+      if (operation === 'run_program') return compileProgram(arg, true);
+      throw new Error('Unknown compiler operation: ' + String(operation));
+    },
+    dispose() {},
+  };
+}
