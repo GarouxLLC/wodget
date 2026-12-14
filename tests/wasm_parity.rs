@@ -2168,3 +2168,167 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     }
     Ok(out)
 }
+
+#[test]
+#[ignore = "requires real Chromium and built target/ci-site (wodget-site build)"]
+fn chromium_wodget_site_runs_on_wasm_with_interactive_playground() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let site_dir = repo_root.join("target/ci-site");
+    assert!(
+        site_dir.join("site-manifest.json").is_file(),
+        "build site first into target/ci-site via wodget-site build"
+    );
+    let site_bin = repo_root.join(if cfg!(windows) {
+        "site/target/debug/wodget-site.exe"
+    } else {
+        "site/target/debug/wodget-site"
+    });
+    assert!(
+        site_bin.is_file(),
+        "missing built wodget-site binary at {}",
+        site_bin.display()
+    );
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut server = ProcessCommand::new(&site_bin)
+        .arg("serve")
+        .arg(&site_dir)
+        .arg(port.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn wodget-site serve");
+
+    let ready_start = Instant::now();
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(
+            ready_start.elapsed() < Duration::from_secs(10),
+            "wodget-site serve failed to listen on port {port}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let origin = format!("http://127.0.0.1:{port}");
+    let run_res = std::panic::catch_unwind(|| {
+        with_chromium("wodget-site-wasm", |cdp| {
+            // 1. Home page mounts in WASM with zero app.js / ses.js / unsafe-eval.
+            cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+            wait_until(
+                cdp,
+                "document.querySelector('#app') && document.querySelector('#app').textContent.includes('Playground')",
+                "site home page mounts in WASM",
+            )?;
+            let csp = cdp
+                .eval_json("document.querySelector('meta[http-equiv=\"Content-Security-Policy\"]')?.content || ''")?;
+            let csp_str = csp.as_str().unwrap_or("");
+            assert!(
+                csp_str.contains("'wasm-unsafe-eval'") && !csp_str.contains("'unsafe-eval'"),
+                "unexpected home CSP: {csp_str}"
+            );
+            let res_urls =
+                cdp.eval_json("performance.getEntriesByType('resource').map(e => e.name)")?;
+            let urls: Vec<&str> = res_urls
+                .as_array()
+                .ok_or("missing resources")?
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect();
+            assert!(
+                urls.iter().any(|u| u.ends_with("/app/dom-shell.mjs")),
+                "expected dom-shell.mjs in {urls:?}"
+            );
+            assert!(
+                urls.iter().any(|u| u.ends_with("/app/app.wir")),
+                "expected app.wir in {urls:?}"
+            );
+            assert!(
+                urls.iter()
+                    .any(|u| u.contains("/runtime/actor_wasm_runtime")),
+                "expected actor runtime wasm in {urls:?}"
+            );
+            assert!(
+                urls.iter()
+                    .any(|u| u.ends_with("/runtime/fetch_broker_wasm.wasm")),
+                "expected fetch_broker_wasm.wasm in {urls:?}"
+            );
+            assert!(
+                !urls
+                    .iter()
+                    .any(|u| u.contains("app.mjs") || u.contains("app.js") || u.contains("ses.js")),
+                "must not load classic JS or SES: {urls:?}"
+            );
+            assert_zero_js_and_zero_errors(cdp)?;
+
+            // 2. Playground compiles Hello World in-browser via wodget.wasm -> WASM bundle and mounts preview without eval.
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("{origin}/playground") }),
+            )?;
+            wait_until(
+                cdp,
+                "document.querySelector('.playground-title')?.textContent?.trim() === 'Playground' && !!document.querySelector('button.button-primary')",
+                "playground mounts in WASM",
+            )?;
+            cdp.click_selector("button.button-primary")?;
+            wait_until(
+                cdp,
+                "(() => { const p = document.getElementById('preview-panel'); const t = document.getElementById('app')?.textContent || ''; return p && !p.hidden && !!p.querySelector('iframe.preview-frame') && t.includes('Admitted and running in the preview frame.'); })()",
+                "playground compiles to WASM and opens preview frame",
+            )?;
+            let app_text = cdp.eval_json("document.getElementById('app').textContent")?;
+            let app_text_str = app_text.as_str().unwrap_or("");
+            assert!(
+                app_text_str.contains("app.wir") && app_text_str.contains("dom-shell.mjs"),
+                "expected WASM output files in playground status: {app_text_str}"
+            );
+            assert!(
+                !app_text_str.contains("ses.js"),
+                "playground outputs should not include ses.js: {app_text_str}"
+            );
+            // Give the sandboxed preview iframe a moment to mount the compiled WASM bundle cleanly.
+            thread::sleep(Duration::from_millis(800));
+            assert_zero_js_and_zero_errors(cdp)?;
+
+            // 3. Embedded play/hello-world/ demo runs in WASM and handles interaction.
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("{origin}/play/hello-world/index.html") }),
+            )?;
+            wait_until(
+                cdp,
+                "document.querySelector('.greeting')?.textContent === 'Hello, World!' && document.querySelector('.count')?.textContent === '0'",
+                "play/hello-world mounts in WASM",
+            )?;
+            cdp.click_selector(".increment")?;
+            wait_until(
+                cdp,
+                "document.querySelector('.count')?.textContent === '1'",
+                "play/hello-world increment updates count",
+            )?;
+            assert_zero_js_and_zero_errors(cdp)?;
+
+            // 4. Developer guide page renders compile-wasm as primary.
+            cdp.call(
+                "Page.navigate",
+                json!({ "url": format!("{origin}/docs/building.html") }),
+            )?;
+            wait_until(
+                cdp,
+                "Boolean(document.body?.textContent?.includes('compile-wasm') && document.body?.textContent?.includes('Legacy JavaScript + SES target'))",
+                "developer guide renders compile-wasm primary path",
+            )?;
+            assert_zero_js_and_zero_errors(cdp)?;
+
+            Ok(())
+        });
+    });
+
+    let _ = server.kill();
+    let _ = server.wait();
+    if let Err(payload) = run_res {
+        std::panic::resume_unwind(payload);
+    }
+}

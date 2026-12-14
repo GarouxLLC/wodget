@@ -15,7 +15,7 @@ class Exit {
   }
 }
 
-function run(module, input) {
+async function run(module, input) {
   let memory = null;
   let offset = 0;
   const stdout = [];
@@ -105,7 +105,7 @@ function run(module, input) {
     }
     wasi[entry.name] = provided[entry.name] || (() => ENOSYS);
   }
-  const instance = new WebAssembly.Instance(module, { wasi_snapshot_preview1: wasi });
+  const instance = await WebAssembly.instantiate(module, { wasi_snapshot_preview1: wasi });
   memory = instance.exports.memory;
   let code = 0;
   try {

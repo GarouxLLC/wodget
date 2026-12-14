@@ -62,7 +62,7 @@
     "src/backends/wasm/dom_shell/core.rs": "4816f8f5f8e8ff66a7eea104d01b88341809ccda47c70eed10c6d01178be14f5",
     "src/backends/wasm/dom_shell/documents.rs": "e84f6e500b49d6c6e559a2c562ed0465e4ed1043a272757dea14b32f46d451df",
     "src/backends/wasm/dom_shell/drag.rs": "579a324a60c8c806b71a9c2733a6a1c1fd939e9db019c7da33a55441ac2d1bed",
-    "src/backends/wasm/dom_shell/history.rs": "fb5ad213f8b2974cb869d9973e9fc33a58c5125a80297e135aafc33912bce499",
+    "src/backends/wasm/dom_shell/history.rs": "4fca6b90b7a96e982a43ba6e12f3dc8680e5bdabec20ac012fd95d3d1b8b7b15",
     "src/backends/wasm/dom_shell/services.rs": "097b1f52874f689fff5943f357d8ec2456936cb9631b034d9087f6cf6bd8ead9",
     "src/backends/wasm/dom_shell/timers.rs": "681b41f3be5aced764045da9bb68d1693c69b766d21209aaa462b388a6d1d41b",
     "src/backends/wasm/ir_encode.rs": "de43c90787890da9d14d1ab6a6e18e1c08d2634e5dff439a19383eda7a971c5a",

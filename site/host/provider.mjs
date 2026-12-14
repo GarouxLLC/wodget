@@ -303,7 +303,7 @@ function describe(discovered, contractText) {
 
 async function describeContract(input) {
   const contractText = textField(input, 'contract');
-  const response = (await compiler()).compile({ operation: 'discover', entry: 'app.wodget', sources: sources(input) });
+  const response = await (await compiler()).compile({ operation: 'discover', entry: 'app.wodget', sources: sources(input) });
   if (response.status === 'rejected') {
     return contractView(false, response.diagnostics.map(problem), [], [], []);
   }
@@ -320,7 +320,7 @@ async function compileProgram(input, run) {
     target: 'wasm',
   };
   if (contract.trim() !== '') request.flow_contract = contract;
-  const response = (await compiler()).compile(request);
+  const response = await (await compiler()).compile(request);
   if (response.status !== 'compiled' && response.status !== 'rejected') throw new Error('protocol');
   if (run && response.status === 'compiled') await preview(response);
   return compiled(response);
