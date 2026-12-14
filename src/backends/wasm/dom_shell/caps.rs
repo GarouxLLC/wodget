@@ -1621,7 +1621,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           return;
         }
       }
-      const result = checkedDataSnapshot(rawResult, hasCompleteNeutralResponse(route), brokerCheckData);
+      const result = checkedDataSnapshot(rawResult, valueProfile === 'complete' || hasCompleteNeutralResponse(route), brokerCheckData);
       if (result === undefined) {
         stats.blockedAttacks += 1;
         stats.dataOnlyRejections += 1;

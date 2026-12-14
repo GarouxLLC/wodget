@@ -326,6 +326,8 @@ pub struct WasmManifest {
     pub actor_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actor_host_ops: Vec<Vec<String>>,
+    #[serde(default)]
+    pub value_profile: super::ValueProfile,
     pub wir_version: u32,
     pub runtime_profile: String,
     pub needs_doc_engine: bool,
@@ -2021,6 +2023,11 @@ pub fn build_manifest(
         runtime,
         base,
         embed,
+        checked
+            .neutral
+            .as_ref()
+            .map(|n| n.value_profile)
+            .unwrap_or_default(),
         None,
     )
 }
@@ -2037,6 +2044,7 @@ pub(crate) fn build_manifest_checked(
     runtime: RuntimeRefs,
     base: &ApplicationBase,
     embed: bool,
+    value_profile: super::ValueProfile,
     source_pins: Option<&str>,
 ) -> WasmManifest {
     let report = checked.flow_contract();
@@ -2095,7 +2103,11 @@ pub(crate) fn build_manifest_checked(
         actor_count: checked.ir.actors.len(),
         actor_names: derived.actor_names.clone(),
         actor_host_ops: derived.actor_host_ops.clone(),
-        wir_version: WIR_VERSION,
+        value_profile,
+        wir_version: match value_profile {
+            super::ValueProfile::Bounded => WIR_VERSION,
+            super::ValueProfile::Complete => super::ir_encode::WIR_PROFILE_VERSION,
+        },
         runtime_profile: dom_shell_features.runtime_profile().to_owned(),
         needs_doc_engine: dom_shell_features.needs_doc_engine(),
         dom_shell_features,

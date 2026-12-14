@@ -57,6 +57,24 @@ fn run_with_args(
     let flow_contract = contract_flags
         .first()
         .map(|flag| PathBuf::from(flag.trim_start_matches("--flow-contract=")));
+    let mut value_profile = None;
+    while let Some(index) = args.iter().position(|s| s.starts_with("--value-profile=")) {
+        if value_profile.is_some() {
+            return Err("--value-profile must be supplied at most once".into());
+        }
+        value_profile = Some(
+            match args
+                .remove(index)
+                .split_once('=')
+                .expect("selected value-profile flag")
+                .1
+            {
+                "bounded" => wodget::wasm::ValueProfile::Bounded,
+                "complete" => wodget::wasm::ValueProfile::Complete,
+                _ => return Err("--value-profile requires bounded or complete".into()),
+            },
+        );
+    }
     let requested_application_base = args.iter().any(|a| a.starts_with("--application-base="));
     let application_base = if let Some(index) = args
         .iter()
@@ -159,6 +177,9 @@ fn run_with_args(
                     || command == "compile-web"
                     || command == "providers-compile"))
     });
+    if value_profile.is_some() && !is_wasm_command {
+        return Err("--value-profile requires a WASM compile target".into());
+    }
     if (wasm_embed
         || runtime_dir.is_some()
         || provider_package.is_some()
@@ -260,6 +281,7 @@ fn run_with_args(
             let neutral_plans = load_neutral_plans(&provider_plans)?;
             let linked = source_files::load(std::path::Path::new(source), project_root.as_deref())?;
             let options = wodget::wasm::WasmEmitOptions {
+                value_profile,
                 base: application_base,
                 embed: wasm_embed,
                 runtime_dir,
@@ -408,6 +430,7 @@ fn run_with_args(
         {
             let embed = wasm_embed || command == "compile-wasm-embed";
             let options = wodget::wasm::WasmEmitOptions {
+                value_profile,
                 base: application_base,
                 embed,
                 runtime_dir,
@@ -529,7 +552,7 @@ fn run_with_args(
             }
             println!("{} C1 obligations: contracts and source paths valid; no proofs executed.", rows.len());
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--runtime-dir=DIR] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }

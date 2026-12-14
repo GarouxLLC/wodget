@@ -121,6 +121,7 @@ fn wir_roundtrip_and_malformed_rejection() {
         },
     ));
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![
             (
                 "SmallText".into(),
@@ -339,6 +340,7 @@ fn expressions_functions_transforms_fold_and_changes() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -501,6 +503,7 @@ fn resumable_await_continuation_and_concurrency_drop() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -784,6 +787,7 @@ fn resource_family_cursor_append_parent_when_and_invalidate() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1034,6 +1038,7 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1266,6 +1271,7 @@ fn for_loop_with_await_and_scoped_component_references() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1369,6 +1375,7 @@ fn c_abi_exports_smoke() {
     assert_eq!(actor_wasm_runtime::actor_abi_version(), ABI_VERSION);
     let actor = empty_actor("hello");
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1504,6 +1511,7 @@ fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![DataStore {
@@ -1653,6 +1661,7 @@ fn host_view_canvas_points_sync_diff_and_json_event_dispatch() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1892,6 +1901,7 @@ fn dynamic_textkeydown_policy_observe_loop_and_ref_alias_resolution() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -2145,6 +2155,7 @@ fn form_transitions_substring_count_pair_transform_and_formatting() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -2471,6 +2482,7 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -2661,6 +2673,7 @@ fn visibility_host_view_and_sync_clipboard_activation() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![OperationSpec {
             name: "clipboard_write".into(),
@@ -2856,6 +2869,7 @@ fn drag_drop_supports_dual_source_target_nodes_for_pointer_and_keyboard() {
     });
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -3049,6 +3063,7 @@ fn keyed_each_1000_row_reorder_and_update_scales_linearly() {
     ];
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -3182,6 +3197,7 @@ fn wir_v4_string_table_roundtrip_shrinks_and_rejects_oob_index() {
         });
     }
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -3320,6 +3336,7 @@ fn cross_commit_derived_memoization_and_revision_invalidation() {
     ];
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![DataStore {
@@ -3415,6 +3432,7 @@ fn flat_map_and_set_from_unsorted_deduplicates_and_sorts() {
 #[test]
 fn core_profile_doc_call_returns_clean_disabled_error() {
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -3467,6 +3485,7 @@ fn wir_v5_typespec_roundtrip_and_v4_backwards_compatibility() {
     ]);
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![("Id".into(), ScalarSpec::Uuid)],
         operations: vec![
             OperationSpec {
@@ -3647,6 +3666,7 @@ fn malformed_json_and_schema_mismatch_settle_cleanly_without_stranding() {
     ];
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![
             OperationSpec {
@@ -3914,6 +3934,7 @@ fn dispatched_mutation_unknown_completion_settles_unknown_not_safe_retry() {
     ];
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![OperationSpec {
             name: "save_record".into(),
@@ -4152,6 +4173,7 @@ fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses()
     ];
 
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![
             OperationSpec {
@@ -4691,6 +4713,7 @@ fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settl
         TypeSpec::Scalar("Int64".to_owned()),
     )]);
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![(
             "Int64".to_owned(),
             ScalarSpec::Integer {
@@ -5076,6 +5099,7 @@ fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_g
         ("NotFound".to_owned(), TypeSpec::Null),
     ]);
     let program = Program {
+        value_profile: Default::default(),
         scalars: vec![(
             "Int64".to_owned(),
             ScalarSpec::Integer {
@@ -5223,4 +5247,37 @@ fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_g
     // 9. C-ABI export smoke check (unloaded global runtime returns clean error without panicking).
     assert_eq!(actor_wasm_runtime::actor_dispose(), 0);
     assert!(actor_wasm_runtime::actor_deliver_tagged_response(0) < 0);
+}
+
+#[test]
+fn wir_profile_is_validated_and_scoped_to_each_loaded_program() {
+    use actor_wasm_runtime::{
+        ir_bin::{MAX_INPUT_BYTES, WIR_PROFILE_VERSION},
+        value::ValueProfile,
+    };
+    let mut p = Program {
+        value_profile: ValueProfile::Complete,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![],
+        style_params: vec![],
+    };
+    let mut runtime = Runtime::new();
+    let mut encoded = encode_program(&p);
+    assert_eq!(&encoded[4..8], &WIR_PROFILE_VERSION.to_le_bytes());
+    assert_eq!(
+        decode_program(&encoded).unwrap().value_profile,
+        ValueProfile::Complete
+    );
+    let len = runtime.set_input_bytes(&encoded).unwrap();
+    assert_eq!(runtime.load_program_from_input(len), 0);
+    assert!(runtime.reserve_input(MAX_INPUT_BYTES + 1).is_some());
+    encoded[8] = 7;
+    assert_eq!(decode_program(&encoded).unwrap_err(), ERR_INVALID_TAG);
+    p.value_profile = ValueProfile::Bounded;
+    let len = runtime.set_input_bytes(&encode_program(&p)).unwrap();
+    assert_eq!(runtime.load_program_from_input(len), 0);
+    assert!(runtime.reserve_input(MAX_INPUT_BYTES + 1).is_none());
 }

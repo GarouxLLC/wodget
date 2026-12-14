@@ -4,7 +4,7 @@
 //! All integers are little-endian (`u8`, `u16`, `u32`, `i32`, `f64`).
 //! Every decode path is panic-free and bounded by explicit depth/count limits.
 
-use crate::value::{ScalarSpec, Value};
+use crate::value::{ScalarSpec, Value, ValueProfile};
 
 pub const ABI_VERSION: u32 = 1;
 pub const WIR_MAGIC: [u8; 4] = *b"WIR1";
@@ -13,6 +13,7 @@ pub const WIR_VERSION_V2: u32 = 2;
 pub const WIR_VERSION_V3: u32 = 3;
 pub const WIR_VERSION_V4: u32 = 4;
 pub const WIR_VERSION: u32 = 5;
+pub const WIR_PROFILE_VERSION: u32 = 6;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -80,6 +81,7 @@ pub const EFFECT_TIMER: u8 = 0x03;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    pub value_profile: ValueProfile,
     pub scalars: Vec<(String, ScalarSpec)>,
     pub operations: Vec<OperationSpec>,
     pub data_stores: Vec<DataStore>,
@@ -773,8 +775,12 @@ impl<'a> Decoder<'a> {
     }
 
     pub fn read_inline_str(&mut self) -> Result<String, i32> {
+        self.read_value_str(ValueProfile::Bounded)
+    }
+
+    fn read_value_str(&mut self, profile: ValueProfile) -> Result<String, i32> {
         let len = usize::try_from(self.read_u32()?).map_err(|_| ERR_LIMIT_EXCEEDED)?;
-        if len > MAX_STR_BYTES {
+        if len > profile.limit(MAX_STR_BYTES) {
             return Err(ERR_LIMIT_EXCEEDED);
         }
         if len > self.remaining() {
@@ -1256,9 +1262,18 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if !(WIR_VERSION_V1..=WIR_VERSION).contains(&version) {
+    if !(WIR_VERSION_V1..=WIR_PROFILE_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
+    let value_profile = if version == WIR_PROFILE_VERSION {
+        match d.read_u8()? {
+            0 => ValueProfile::Bounded,
+            1 => ValueProfile::Complete,
+            _ => return Err(ERR_INVALID_TAG),
+        }
+    } else {
+        ValueProfile::Bounded
+    };
     if version >= WIR_VERSION_V4 {
         let count = d.read_count(MAX_STRING_TABLE_LEN)?;
         let mut table = Vec::with_capacity(count.min(d.remaining() / 4));
@@ -1400,6 +1415,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
 
     d.finish()?;
     Ok(Program {
+        value_profile,
         scalars,
         operations,
         data_stores,
@@ -1410,6 +1426,13 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
 }
 
 pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
+    decode_event_input_with_profile(bytes, ValueProfile::Bounded)
+}
+
+pub(crate) fn decode_event_input_with_profile(
+    bytes: &[u8],
+    profile: ValueProfile,
+) -> Result<EventInput, i32> {
     let mut d = Decoder::new(bytes);
     let event = match d.read_u8()? {
         0 => {
@@ -1417,7 +1440,7 @@ pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
             let payload = match d.read_u8()? {
                 0 => EventPayload::None { mods: d.read_u8()? },
                 1 => {
-                    let value = d.read_str()?;
+                    let value = d.read_value_str(profile)?;
                     let checked = d.read_bool()?;
                     let number = d.read_opt(Decoder::read_f64)?;
                     EventPayload::Input {
@@ -1432,7 +1455,7 @@ pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
                     let mods = d.read_u8()?;
                     let repeat = d.read_bool()?;
                     let composing = d.read_bool()?;
-                    let value = d.read_str()?;
+                    let value = d.read_value_str(profile)?;
                     let time_stamp = if d.remaining() >= 8 {
                         d.read_f64()?
                     } else {
@@ -1463,7 +1486,7 @@ pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
                     reason: d.read_str()?,
                 },
                 6 => EventPayload::Json {
-                    json: d.read_str()?,
+                    json: d.read_value_str(profile)?,
                 },
                 _ => return Err(ERR_INVALID_TAG),
             };
@@ -1483,18 +1506,32 @@ pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
 }
 
 pub fn decode_deliver_response(bytes: &[u8]) -> Result<(u32, String), i32> {
+    decode_deliver_response_with_profile(bytes, ValueProfile::Bounded)
+}
+
+pub(crate) fn decode_deliver_response_with_profile(
+    bytes: &[u8],
+    profile: ValueProfile,
+) -> Result<(u32, String), i32> {
     let mut d = Decoder::new(bytes);
     let effect_id = d.read_u32()?;
-    let json = d.read_str()?;
+    let json = d.read_value_str(profile)?;
     d.finish()?;
     Ok((effect_id, json))
 }
 
 pub fn decode_deliver_tagged_response(bytes: &[u8]) -> Result<(u32, String, String), i32> {
+    decode_deliver_tagged_response_with_profile(bytes, ValueProfile::Bounded)
+}
+
+pub(crate) fn decode_deliver_tagged_response_with_profile(
+    bytes: &[u8],
+    profile: ValueProfile,
+) -> Result<(u32, String, String), i32> {
     let mut d = Decoder::new(bytes);
     let effect_id = d.read_u32()?;
     let variant = d.read_str()?;
-    let raw_json = d.read_str()?;
+    let raw_json = d.read_value_str(profile)?;
     d.finish()?;
     Ok((effect_id, variant, raw_json))
 }
@@ -2362,7 +2399,12 @@ pub mod encode {
 
         let mut out = Encoder::new();
         out.buf.extend_from_slice(&WIR_MAGIC);
-        out.write_u32(WIR_VERSION);
+        if program.value_profile == ValueProfile::Complete {
+            out.write_u32(WIR_PROFILE_VERSION);
+            out.write_u8(1);
+        } else {
+            out.write_u32(WIR_VERSION);
+        }
         out.write_vec(&table, |e, s| e.write_inline_str(s));
         out.buf.extend_from_slice(&body.buf);
         out.into_bytes()
@@ -2689,5 +2731,36 @@ pub mod encode {
         e.write_u32(telemetry.renders_total);
         e.write_u32(telemetry.state_commits_total);
         e.into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod profile_frames {
+    use super::*;
+
+    #[test]
+    fn complete_response_frames_preserve_values_and_enforce_framing() {
+        let text = "x".repeat(MAX_STR_BYTES + 1);
+        let complete = ValueProfile::Complete;
+        let ordinary = encode::encode_deliver_response(3, &text);
+        assert_eq!(decode_deliver_response(&ordinary), Err(ERR_LIMIT_EXCEEDED));
+        let (id, value) = decode_deliver_response_with_profile(&ordinary, complete).unwrap();
+        assert_eq!((id, value.as_str()), (3, text.as_str()));
+        let mut tagged = encode::encode_deliver_tagged_response(3, "Ok", &text);
+        assert_eq!(
+            decode_deliver_tagged_response(&tagged),
+            Err(ERR_LIMIT_EXCEEDED)
+        );
+        let (id, variant, value) =
+            decode_deliver_tagged_response_with_profile(&tagged, complete).unwrap();
+        assert_eq!(
+            (id, variant.as_str(), value.as_str()),
+            (3, "Ok", text.as_str())
+        );
+        tagged.pop();
+        assert_eq!(
+            decode_deliver_tagged_response_with_profile(&tagged, complete),
+            Err(ERR_TRUNCATED)
+        );
     }
 }

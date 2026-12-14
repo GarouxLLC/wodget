@@ -4,9 +4,9 @@
 use crate::{
     ir_bin::{
         ERR_BAD_INPUT_LEN, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES,
-        PatchOp, TelemetryStats, decode_deliver_error, decode_deliver_response,
-        decode_deliver_tagged_response, decode_event_input, decode_program,
-        encode::encode_response_frame,
+        PatchOp, TelemetryStats, decode_deliver_error, decode_deliver_response_with_profile,
+        decode_deliver_tagged_response_with_profile, decode_event_input_with_profile,
+        decode_program, encode::encode_response_frame,
     },
     vdom::VdomEngine,
     vm::Vm,
@@ -39,11 +39,19 @@ impl Runtime {
         }
     }
 
+    fn value_profile(&self) -> crate::value::ValueProfile {
+        self.session
+            .as_ref()
+            .map(|s| s.vm.program.value_profile)
+            .unwrap_or_default()
+    }
+
     pub fn reserve_input(&mut self, len: usize) -> Option<*mut u8> {
-        if len > MAX_INPUT_BYTES {
+        if len > self.value_profile().limit(MAX_INPUT_BYTES) {
             return None;
         }
         if self.input.len() < len {
+            self.input.try_reserve_exact(len - self.input.len()).ok()?;
             self.input.resize(len, 0);
         }
         Some(self.input.as_mut_ptr())
@@ -54,11 +62,9 @@ impl Runtime {
     }
 
     pub fn set_input_bytes(&mut self, bytes: &[u8]) -> Result<usize, i32> {
-        if bytes.len() > MAX_INPUT_BYTES {
-            return Err(ERR_LIMIT_EXCEEDED);
-        }
-        self.input.clear();
-        self.input.extend_from_slice(bytes);
+        self.reserve_input(bytes.len()).ok_or(ERR_LIMIT_EXCEEDED)?;
+        self.input.truncate(bytes.len());
+        self.input.copy_from_slice(bytes);
         Ok(bytes.len())
     }
 
@@ -99,7 +105,8 @@ impl Runtime {
         if len > self.input.len() {
             return ERR_BAD_INPUT_LEN;
         }
-        let event = match decode_event_input(&self.input[..len]) {
+        let event = match decode_event_input_with_profile(&self.input[..len], self.value_profile())
+        {
             Ok(ev) => ev,
             Err(code) => return code,
         };
@@ -122,10 +129,11 @@ impl Runtime {
         if len > self.input.len() {
             return ERR_BAD_INPUT_LEN;
         }
-        let (effect_id, json) = match decode_deliver_response(&self.input[..len]) {
-            Ok(v) => v,
-            Err(code) => return code,
-        };
+        let (effect_id, json) =
+            match decode_deliver_response_with_profile(&self.input[..len], self.value_profile()) {
+                Ok(v) => v,
+                Err(code) => return code,
+            };
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
@@ -145,11 +153,13 @@ impl Runtime {
         if len > self.input.len() {
             return ERR_BAD_INPUT_LEN;
         }
-        let (effect_id, variant, raw_json) =
-            match decode_deliver_tagged_response(&self.input[..len]) {
-                Ok(v) => v,
-                Err(code) => return code,
-            };
+        let (effect_id, variant, raw_json) = match decode_deliver_tagged_response_with_profile(
+            &self.input[..len],
+            self.value_profile(),
+        ) {
+            Ok(v) => v,
+            Err(code) => return code,
+        };
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };

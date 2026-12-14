@@ -20,6 +20,7 @@ pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 
 /// Current `WIR1` binary format version (matches `crates/actor-wasm-runtime`).
 pub const WIR_VERSION: u32 = 5;
+pub const WIR_PROFILE_VERSION: u32 = 6;
 
 /// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
@@ -176,11 +177,16 @@ impl BinWriter {
         Ok(())
     }
 
-    fn finish_v4(self) -> Result<Vec<u8>, Diagnostic> {
+    fn finish(self, profile: super::ValueProfile) -> Result<Vec<u8>, Diagnostic> {
         let table_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
         let mut out = Vec::with_capacity(12 + table_bytes + self.buf.len());
         out.extend_from_slice(WIR_MAGIC);
-        out.extend_from_slice(&WIR_VERSION.to_le_bytes());
+        if profile == super::ValueProfile::Complete {
+            out.extend_from_slice(&WIR_PROFILE_VERSION.to_le_bytes());
+            out.push(1); // WIR6 complete application values.
+        } else {
+            out.extend_from_slice(&WIR_VERSION.to_le_bytes());
+        }
         let count = u32::try_from(self.strings.len())
             .map_err(|_| wir_err("u32 overflow encoding string table length"))?;
         out.extend_from_slice(&count.to_le_bytes());
@@ -945,6 +951,7 @@ fn encode_type_spec(
 }
 
 fn encode_wir_inner<'a>(
+    profile: super::ValueProfile,
     ir_program: &ir::Program,
     program: &ast::Program,
     operations: impl ExactSizeIterator<
@@ -1114,17 +1121,18 @@ fn encode_wir_inner<'a>(
         w.str(unit)?;
     }
 
-    w.finish_v4()
+    w.finish(profile)
 }
 
 /// Encodes directly from typed `crate::ir::Program`, `crate::ast::Program`, and
-/// `crate::check::Policy` into `WIR1` v5 bytes.
+/// `crate::check::Policy` using the admitted application value profile.
 pub fn encode_wir(
     ir_program: &ir::Program,
     program: &ast::Program,
     policy: &Policy,
 ) -> Result<Vec<u8>, Diagnostic> {
     encode_wir_inner(
+        super::ValueProfile::Bounded,
         ir_program,
         program,
         policy.operations.iter().map(|(name, op)| {
@@ -1138,9 +1146,23 @@ pub fn encode_wir(
     )
 }
 
-/// Encodes directly from a checker-issued [`Checked`] program into `WIR1` v5 bytes.
+/// Encodes directly from a checker-issued [`Checked`] program using the admitted application value profile.
 pub fn encode_checked(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
+    encode_with_profile(
+        checked,
+        checked
+            .neutral
+            .as_ref()
+            .map(|n| n.value_profile)
+            .unwrap_or_default(),
+    )
+}
+pub(super) fn encode_with_profile(
+    checked: &Checked<'_>,
+    profile: super::ValueProfile,
+) -> Result<Vec<u8>, Diagnostic> {
     encode_wir_inner(
+        profile,
         &checked.ir,
         &checked.program,
         checked.authority.operations.iter().map(|(name, op)| {
@@ -1154,7 +1176,7 @@ pub fn encode_checked(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
     )
 }
 
-/// Encodes a checker-issued [`Checked`] program into `WIR1` v5 bytes.
+/// Encodes a checker-issued [`Checked`] program using the admitted application value profile.
 ///
 /// Canonical single-source-of-truth entry point shared by the first-class WASM
 /// backend and showcase/prototype tooling.

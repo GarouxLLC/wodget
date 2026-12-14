@@ -396,6 +396,23 @@ pub fn push_i64(out: &mut String, n: i64) {
     push_u64(out, n.unsigned_abs());
 }
 
+/// Application-wide value size policy carried by the compiled WIR program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValueProfile {
+    #[default]
+    Bounded,
+    Complete,
+}
+
+impl ValueProfile {
+    pub(crate) fn limit(self, bounded: usize) -> usize {
+        match self {
+            Self::Bounded => bounded,
+            Self::Complete => usize::MAX,
+        }
+    }
+}
+
 pub const MAX_JSON_DEPTH: usize = 64;
 pub const MAX_JSON_NODES: usize = 100_000;
 pub const MAX_STR_BYTES: usize = 1_048_576;
@@ -741,8 +758,12 @@ pub enum ScalarSpec {
 
 impl ScalarSpec {
     pub fn normalize(&self, s: &str) -> Option<String> {
+        self.normalize_for(s, ValueProfile::Bounded)
+    }
+
+    pub(crate) fn normalize_for(&self, s: &str, profile: ValueProfile) -> Option<String> {
         match self {
-            Self::Json => parse_raw_json(s, true).ok().map(|_| s.to_owned()),
+            Self::Json => parse_raw_json(s, true, profile).ok().map(|_| s.to_owned()),
             Self::Text {
                 max_utf8_bytes,
                 max_utf16_units,
@@ -1028,7 +1049,14 @@ impl RawJson<'_> {
 
 /// Panic-free, bounded RFC 8259 JSON parser into `Value`.
 pub fn parse_json(input: &str) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(input, false)?;
+    parse_json_with_profile(ValueProfile::Bounded, input)
+}
+
+pub(crate) fn parse_json_with_profile(
+    profile: ValueProfile,
+    input: &str,
+) -> Result<Value, &'static str> {
+    let raw = parse_raw_json(input, false, profile)?;
     raw.to_value(0)
 }
 
@@ -1042,8 +1070,17 @@ pub fn parse_and_validate_json(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(input, true)?;
-    validate_raw_json_depth(&raw, ty, scalars, 0)
+    parse_and_validate_json_with_profile(ValueProfile::Bounded, input, ty, scalars)
+}
+
+pub(crate) fn parse_and_validate_json_with_profile(
+    profile: ValueProfile,
+    input: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+) -> Result<Value, &'static str> {
+    let raw = parse_raw_json(input, true, profile)?;
+    validate_raw_json_depth(profile, &raw, ty, scalars, 0)
 }
 
 /// Panic-free, bounded schema-directed decoder for a host-tagged Wire v2
@@ -1062,25 +1099,46 @@ pub fn parse_and_validate_tagged_json(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(raw_json, true)?;
+    parse_and_validate_tagged_json_with_profile(
+        ValueProfile::Bounded,
+        variant,
+        raw_json,
+        ty,
+        scalars,
+    )
+}
+
+pub(crate) fn parse_and_validate_tagged_json_with_profile(
+    profile: ValueProfile,
+    variant: &str,
+    raw_json: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+) -> Result<Value, &'static str> {
+    let raw = parse_raw_json(raw_json, true, profile)?;
     let TypeSpec::Union(variants) = ty else {
         return Err("expected tagged union output schema");
     };
     let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == variant) else {
         return Err("unknown union variant");
     };
-    let validated_payload = validate_raw_json_depth(&raw, payload_ty, scalars, 0)?;
+    let validated_payload = validate_raw_json_depth(profile, &raw, payload_ty, scalars, 0)?;
     Ok(Value::variant(variant.to_owned(), validated_payload))
 }
 
-fn parse_raw_json(input: &str, reject_duplicate_keys: bool) -> Result<RawJson<'_>, &'static str> {
-    if input.len() > MAX_STR_BYTES {
+fn parse_raw_json(
+    input: &str,
+    reject_duplicate_keys: bool,
+    profile: ValueProfile,
+) -> Result<RawJson<'_>, &'static str> {
+    if input.len() > profile.limit(MAX_STR_BYTES) {
         return Err("json exceeds size limit");
     }
     let mut parser = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
         nodes: 0,
+        profile,
         reject_duplicate_keys,
     };
     parser.skip_ws();
@@ -1096,6 +1154,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    profile: ValueProfile,
     reject_duplicate_keys: bool,
 }
 
@@ -1122,7 +1181,7 @@ impl<'a> JsonParser<'a> {
 
     fn bump_node(&mut self) -> Result<(), &'static str> {
         self.nodes += 1;
-        if self.nodes > MAX_JSON_NODES {
+        if self.nodes > self.profile.limit(MAX_JSON_NODES) {
             return Err("json node limit exceeded");
         }
         Ok(())
@@ -1269,7 +1328,7 @@ impl<'a> JsonParser<'a> {
                     .map_err(|_| "invalid utf8 in json string")?;
                 out.push_str(seg);
             }
-            if out.len() > MAX_STR_BYTES {
+            if out.len() > self.profile.limit(MAX_STR_BYTES) {
                 return Err("json string too large");
             }
         }
@@ -1285,7 +1344,7 @@ impl<'a> JsonParser<'a> {
             return Ok(RawJson::List(items));
         }
         loop {
-            if items.len() >= MAX_LIST_ITEMS {
+            if items.len() >= self.profile.limit(MAX_LIST_ITEMS) {
                 return Err("json array limit exceeded");
             }
             items.push(self.parse_value(depth)?);
@@ -1302,12 +1361,13 @@ impl<'a> JsonParser<'a> {
         self.pos += 1; // '{'
         self.skip_ws();
         let mut fields: Vec<(String, RawJson<'a>)> = Vec::new();
+        let mut positions = std::collections::BTreeMap::<String, usize>::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
             return Ok(RawJson::Object(fields));
         }
         loop {
-            if fields.len() >= MAX_RECORD_FIELDS {
+            if fields.len() >= self.profile.limit(MAX_RECORD_FIELDS) {
                 return Err("json object limit exceeded");
             }
             self.skip_ws();
@@ -1317,12 +1377,13 @@ impl<'a> JsonParser<'a> {
                 return Err("expected ':' in json object");
             }
             let val = self.parse_value(depth)?;
-            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == &key) {
+            if let Some(&index) = positions.get(&key) {
                 if self.reject_duplicate_keys {
                     return Err("duplicate json object key");
                 }
-                *slot = val;
+                fields[index].1 = val;
             } else {
+                positions.insert(key.clone(), fields.len());
                 fields.push((key, val));
             }
             self.skip_ws();
@@ -1336,6 +1397,7 @@ impl<'a> JsonParser<'a> {
 }
 
 fn validate_raw_json_depth(
+    profile: ValueProfile,
     raw: &RawJson<'_>,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
@@ -1378,7 +1440,9 @@ fn validate_raw_json_depth(
             _ => Err("expected integer"),
         },
         TypeSpec::Text => match raw {
-            RawJson::Text(s) if s.len() <= MAX_STR_BYTES => Ok(Value::Text(s.clone())),
+            RawJson::Text(s) if s.len() <= profile.limit(MAX_STR_BYTES) => {
+                Ok(Value::Text(s.clone()))
+            }
             _ => Err("expected text"),
         },
         TypeSpec::Scalar(name) => {
@@ -1387,11 +1451,11 @@ fn validate_raw_json_depth(
             };
             match (spec, raw) {
                 (ScalarSpec::Integer { .. }, RawJson::Number(tok)) => spec
-                    .normalize(tok)
+                    .normalize_for(tok, profile)
                     .map(Value::Text)
                     .ok_or("scalar validation failed"),
                 (_, RawJson::Text(s)) => spec
-                    .normalize(s)
+                    .normalize_for(s, profile)
                     .map(Value::Text)
                     .ok_or("scalar validation failed"),
                 (ScalarSpec::Integer { .. }, _) => Err("expected integer scalar"),
@@ -1400,18 +1464,24 @@ fn validate_raw_json_depth(
         }
         TypeSpec::Option(inner) => match raw {
             RawJson::Null => Ok(Value::Null),
-            other => validate_raw_json_depth(other, inner, scalars, depth + 1),
+            other => validate_raw_json_depth(profile, other, inner, scalars, depth + 1),
         },
         TypeSpec::List(elem) => {
             let RawJson::List(items) = raw else {
                 return Err("expected list");
             };
-            if items.len() > MAX_LIST_ITEMS {
+            if items.len() > profile.limit(MAX_LIST_ITEMS) {
                 return Err("list exceeds item limit");
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(validate_raw_json_depth(item, elem, scalars, depth + 1)?);
+                out.push(validate_raw_json_depth(
+                    profile,
+                    item,
+                    elem,
+                    scalars,
+                    depth + 1,
+                )?);
             }
             Ok(Value::list(out))
         }
@@ -1429,7 +1499,7 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     fname.clone(),
-                    validate_raw_json_depth(fval, fty, scalars, depth + 1)?,
+                    validate_raw_json_depth(profile, fval, fty, scalars, depth + 1)?,
                 ));
             }
             Ok(Value::record(out))
@@ -1448,7 +1518,7 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     k.clone(),
-                    validate_raw_json_depth(v, fty, scalars, depth + 1)?,
+                    validate_raw_json_depth(profile, v, fty, scalars, depth + 1)?,
                 ));
             }
             Ok(Value::record(out))
@@ -1469,7 +1539,8 @@ fn validate_raw_json_depth(
             let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
                 return Err("unknown union variant");
             };
-            let checked = validate_raw_json_depth(payload, payload_ty, scalars, depth + 1)?;
+            let checked =
+                validate_raw_json_depth(profile, payload, payload_ty, scalars, depth + 1)?;
             Ok(Value::variant(tag.clone(), checked))
         }
         TypeSpec::Document(kind) => match kind {
@@ -1683,5 +1754,65 @@ fn validate_value_depth(
             }
             _ => Err("invalid document kind"),
         },
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use crate::ir_bin::TypeSpec;
+
+    #[test]
+    fn complete_values_keep_the_last_item_and_validate_it() {
+        let count = MAX_JSON_NODES + 1;
+        let values = vec!["1"; count].join(",");
+        let json = format!("[{values}]");
+        let ty = TypeSpec::List(Box::new(TypeSpec::Int));
+        assert!(parse_and_validate_json(&json, &ty, &[]).is_err());
+        let complete = ValueProfile::Complete;
+        let decoded = parse_and_validate_json_with_profile(complete, &json, &ty, &[]).unwrap();
+        assert_eq!(decoded.as_list().unwrap().len(), count);
+        let tagged = TypeSpec::Union(vec![("Rows".into(), ty.clone())]);
+        assert!(
+            parse_and_validate_tagged_json_with_profile(complete, "Rows", &json, &tagged, &[])
+                .is_ok()
+        );
+        let invalid = format!("[{values},false]");
+        assert!(
+            parse_and_validate_tagged_json_with_profile(complete, "Rows", &invalid, &tagged, &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn complete_values_preserve_scalar_schema_depth_and_duplicate_key_checks() {
+        let text = "x".repeat(MAX_STR_BYTES + 1);
+        let json = format!(r#""{text}""#);
+        assert!(parse_and_validate_json(&json, &TypeSpec::Text, &[]).is_err());
+        let profile = ValueProfile::Complete;
+        let value =
+            parse_and_validate_json_with_profile(profile, &json, &TypeSpec::Text, &[]).unwrap();
+        assert_eq!(value.as_str(), Some(text.as_str()));
+        let ty = TypeSpec::Scalar("Code".into());
+        let scalars = [(
+            "Code".into(),
+            ScalarSpec::Text {
+                max_utf8_bytes: 3,
+                max_utf16_units: None,
+            },
+        )];
+        assert!(parse_and_validate_json_with_profile(profile, &json, &ty, &scalars).is_err());
+        assert!(
+            parse_and_validate_json_with_profile(profile, r#"{"a":1,"a":2}"#, &TypeSpec::Any, &[])
+                .is_err()
+        );
+        let depth = MAX_JSON_DEPTH + 1;
+        assert!(
+            parse_json_with_profile(
+                profile,
+                &format!("{}0{}", "[".repeat(depth), "]".repeat(depth))
+            )
+            .is_err()
+        );
     }
 }

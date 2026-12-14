@@ -15,8 +15,9 @@ use crate::{
         UnaryOp,
     },
     value::{
-        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, ScalarSpec, Value,
-        parse_and_validate_json, parse_and_validate_tagged_json, parse_json, push_u64,
+        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, ScalarSpec, Value, ValueProfile,
+        parse_and_validate_json_with_profile, parse_and_validate_tagged_json_with_profile,
+        parse_json_with_profile, push_u64,
     },
 };
 use std::{
@@ -1204,7 +1205,7 @@ impl Vm {
                 let list = list_val
                     .as_list()
                     .ok_or_else(|| "transform expects list".to_owned())?;
-                if list.len() > MAX_LIST_ITEMS {
+                if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
                     return Err("list limit exceeded".to_owned());
                 }
                 let mut child_locals = locals.to_vec();
@@ -1440,7 +1441,7 @@ impl Vm {
                 } else {
                     None
                 };
-                if list.len() > MAX_LIST_ITEMS {
+                if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
                     return Err("list limit exceeded".to_owned());
                 }
                 let mut child_locals = locals.to_vec();
@@ -1490,7 +1491,7 @@ impl Vm {
                 let list = list_val
                     .as_list()
                     .ok_or_else(|| "fold expects list".to_owned())?;
-                if list.len() > MAX_LIST_ITEMS {
+                if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
                     return Err("fold list limit exceeded".to_owned());
                 }
                 let mut acc = self.eval_expr(
@@ -1642,7 +1643,9 @@ impl Vm {
         if let Some(scalar_name) = name.strip_prefix("$parse:") {
             let raw = vals.first().and_then(Value::as_str).unwrap_or("");
             if let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name) {
-                return Ok(spec.normalize(raw).map_or(Value::Null, Value::Text));
+                return Ok(spec
+                    .normalize_for(raw, self.program.value_profile)
+                    .map_or(Value::Null, Value::Text));
             }
             return Ok(Value::Text(raw.to_owned()));
         }
@@ -1657,7 +1660,7 @@ impl Vm {
                 .join(sep);
             if let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name) {
                 return spec
-                    .normalize(&joined)
+                    .normalize_for(&joined, self.program.value_profile)
                     .map(Value::Text)
                     .ok_or_else(|| "joined scalar rejected".to_owned());
             }
@@ -1698,12 +1701,12 @@ impl Vm {
                 let sep = vals.get(1).and_then(Value::as_str).unwrap_or("");
                 let parts: Vec<Value> = if sep.is_empty() {
                     s.chars()
-                        .take(MAX_LIST_ITEMS)
+                        .take(self.program.value_profile.limit(MAX_LIST_ITEMS))
                         .map(|c| Value::Text(c.to_string()))
                         .collect()
                 } else {
                     s.split(sep)
-                        .take(MAX_LIST_ITEMS)
+                        .take(self.program.value_profile.limit(MAX_LIST_ITEMS))
                         .map(|p| Value::Text(p.to_owned()))
                         .collect()
                 };
@@ -1742,7 +1745,9 @@ impl Vm {
                 let mut out = Vec::new();
                 for row in outer {
                     if let Value::List(inner) = row {
-                        if out.len() + inner.len() > MAX_LIST_ITEMS {
+                        if out.len().saturating_add(inner.len())
+                            > self.program.value_profile.limit(MAX_LIST_ITEMS)
+                        {
                             return Err("flatten exceeds list limit".to_owned());
                         }
                         out.extend(inner.iter().cloned());
@@ -1756,7 +1761,7 @@ impl Vm {
                     .and_then(Value::as_list)
                     .unwrap_or(&[])
                     .to_vec();
-                if items.len() >= MAX_LIST_ITEMS {
+                if items.len() >= self.program.value_profile.limit(MAX_LIST_ITEMS) {
                     return Err("append exceeds list limit".to_owned());
                 }
                 if let Some(elem) = vals.get(1) {
@@ -2907,7 +2912,8 @@ impl Vm {
                 if let Ok(Value::List(list)) =
                     self.eval_expr_fresh(actor_idx, &items, &exec.locals, None, "")
                 {
-                    let cap = (limit as usize).min(MAX_LIST_ITEMS);
+                    let cap =
+                        (limit as usize).min(self.program.value_profile.limit(MAX_LIST_ITEMS));
                     let bounded: Vec<Value> = list.iter().take(cap).cloned().collect();
                     let saved = exec.locals.len();
                     exec.frames.push(ExecFrame::ForLoop {
@@ -3262,9 +3268,12 @@ impl Vm {
     }
 
     pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
+        let profile = self.program.value_profile;
         self.deliver_response_with(effect_id, |schema, scalars| match schema {
-            Some(schema) => parse_and_validate_json(json_str, &schema, scalars),
-            None => parse_json(json_str),
+            Some(schema) => {
+                parse_and_validate_json_with_profile(profile, json_str, &schema, scalars)
+            }
+            None => parse_json_with_profile(profile, json_str),
         })
     }
 
@@ -3274,8 +3283,11 @@ impl Vm {
         variant: &str,
         raw_json: &str,
     ) -> Result<(), &'static str> {
+        let profile = self.program.value_profile;
         self.deliver_response_with(effect_id, |schema, scalars| match schema {
-            Some(schema) => parse_and_validate_tagged_json(variant, raw_json, &schema, scalars),
+            Some(schema) => parse_and_validate_tagged_json_with_profile(
+                profile, variant, raw_json, &schema, scalars,
+            ),
             None => Err("missing tagged union output schema"),
         })
     }
@@ -3702,7 +3714,13 @@ impl Vm {
                 return;
             }
             if let Some(cursor) = &res_def.cursor {
-                Some(merge_cursor_page(cell, &page, cursor, append))
+                Some(merge_cursor_page(
+                    cell,
+                    &page,
+                    cursor,
+                    append,
+                    program.value_profile,
+                ))
             } else {
                 Some((page, 1, None, true, false))
             }
@@ -3844,6 +3862,13 @@ pub fn event_payload_to_value(payload: &EventPayload) -> Value {
 }
 
 pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) -> Value {
+    event_value(payload, is_textkeydown, ValueProfile::Bounded)
+}
+pub(crate) fn event_value(
+    payload: &EventPayload,
+    is_textkeydown: bool,
+    profile: ValueProfile,
+) -> Value {
     match payload {
         EventPayload::None { mods } => mods_record(*mods),
         EventPayload::Input {
@@ -3908,7 +3933,9 @@ pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) 
         EventPayload::Cancel { reason } => {
             Value::record(vec![("reason".to_owned(), Value::Text(reason.clone()))])
         }
-        EventPayload::Json { json } => parse_json(json).unwrap_or(Value::Null),
+        EventPayload::Json { json } => {
+            parse_json_with_profile(profile, json).unwrap_or(Value::Null)
+        }
     }
 }
 
@@ -4070,6 +4097,7 @@ fn merge_cursor_page(
     page: &Value,
     cursor: &CursorOptions,
     append: bool,
+    profile: ValueProfile,
 ) -> (Value, u32, Option<String>, bool, bool) {
     let more = page
         .get_field(&cursor.more)
@@ -4096,7 +4124,7 @@ fn merge_cursor_page(
         .and_then(Value::as_list)
         .unwrap_or(&[]);
 
-    let max_items = (cursor.max_items as usize).min(MAX_LIST_ITEMS);
+    let max_items = (cursor.max_items as usize).min(profile.limit(MAX_LIST_ITEMS));
     let mut merged: Vec<Value> = Vec::with_capacity(existing.len() + incoming.len());
     let mut key_to_pos: BTreeMap<String, usize> = BTreeMap::new();
 

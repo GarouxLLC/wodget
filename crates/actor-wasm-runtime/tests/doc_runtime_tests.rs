@@ -166,6 +166,7 @@ fn markdown_parse_export_roundtrip_links_tables_tasks_and_warnings() {
 #[test]
 fn doc_call_parse_export_and_handle_roundtrip() {
     let prog = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -251,6 +252,7 @@ fn doc_call_parse_export_and_handle_roundtrip() {
 #[test]
 fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
     let prog = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -802,6 +804,7 @@ fn reader_v2_outline_range_valid_decorations_and_events_on_real_wire_doc() {
     });
 
     let prog = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1021,6 +1024,7 @@ fn wir_v3_activation_effect_and_v2_backwards_compat() {
     });
 
     let prog = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1222,6 +1226,7 @@ fn ndjson_stream_incremental_items_and_clean_eof() {
     });
 
     let prog = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],
@@ -1284,6 +1289,7 @@ fn ndjson_stream_incremental_items_and_clean_eof() {
 #[test]
 fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
     let prog = Program {
+        value_profile: Default::default(),
         scalars: vec![],
         operations: vec![],
         data_stores: vec![],

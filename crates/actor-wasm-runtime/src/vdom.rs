@@ -8,7 +8,7 @@ use crate::{
         PropValue,
     },
     value::{FlatMap, FlatSet, IndexedMap, IndexedSet, Value, push_u64},
-    vm::{EvalBudget, Vm, event_payload_to_value, event_payload_to_value_for},
+    vm::{EvalBudget, Vm, event_value},
 };
 use std::sync::Arc;
 
@@ -354,7 +354,7 @@ impl VdomEngine {
                             (EventPayload::Input { checked, .. }, "checked") => {
                                 Value::Bool(*checked)
                             }
-                            _ => event_payload_to_value(&payload),
+                            _ => event_value(&payload, false, vm.program.value_profile),
                         };
                         vm.assign_state_path(actor_idx, scope, &locals, &path, new_val);
                         vm.flush_all_resources();
@@ -384,7 +384,8 @@ impl VdomEngine {
                                     ..
                                 }
                             );
-                            let interaction = event_payload_to_value_for(&payload, is_textkeydown);
+                            let interaction =
+                                event_value(&payload, is_textkeydown, vm.program.value_profile);
                             if let Some(policy) = &binding.policy {
                                 policy_flags = vm.eval_event_policy(
                                     actor_idx,

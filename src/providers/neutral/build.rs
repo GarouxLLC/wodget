@@ -20,7 +20,7 @@ pub const SCHEMA_VERSION: u32 = 3;
 /// Explicit application runtime choice. Provider contracts never select it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum ValueProfile {
+pub enum ValueProfile {
     #[default]
     Bounded,
     Complete,
