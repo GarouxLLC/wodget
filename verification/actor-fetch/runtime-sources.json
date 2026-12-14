@@ -58,7 +58,7 @@
     "src/backends/wasm/bundle.rs": "67862597e9d6433ed47a1a5383b0f43e88fef6bdc3d9ec63f83ba64d6150c2db",
     "src/backends/wasm/dom_shell.rs": "c83bd7c7ccbd3e2f38b171593319a0fc4bb51ef67f5c38f3dda381a74d0c5058",
     "src/backends/wasm/dom_shell/canvas.rs": "a71df9e2da0e15a2b011acdd3e5462bce25e2b502b18af37f7af1c9064c4104e",
-    "src/backends/wasm/dom_shell/caps.rs": "8649e3769a9d2dfa37e29077627e9db9f493eadfe2728d2f7191c009a684344c",
+    "src/backends/wasm/dom_shell/caps.rs": "11dd4bdb8469c533a45f931bc09de3c1a81ad5147325ff043613b96048689874",
     "src/backends/wasm/dom_shell/core.rs": "5a843f6a036bfdc298d8f2435caeac72664c0269fa3c8ac5d1430c0fddc484c1",
     "src/backends/wasm/dom_shell/documents.rs": "e84f6e500b49d6c6e559a2c562ed0465e4ed1043a272757dea14b32f46d451df",
     "src/backends/wasm/dom_shell/drag.rs": "579a324a60c8c806b71a9c2733a6a1c1fd939e9db019c7da33a55441ac2d1bed",

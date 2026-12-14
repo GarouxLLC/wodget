@@ -176,62 +176,62 @@ function deepFreeze(value, seen = new Set()) {
   return Object.freeze(value);
 }
 
-// Walks a JS value and emits broker Atom descriptors:
-// tag 0 = Atom::Data, tag 1 = Atom::Callable(HANDLE_BROWSER_GLOBAL).
-function collectDataOnlyAtoms(value) {
+// Return a snapshot constructed from inspected data properties. Each batch must
+// pass the same broker predicate before any value can reach the actor. Only a
+// complete buffered neutral response can span the bounded profile's limits.
+function checkedDataSnapshot(value, complete, checkBatch) {
+  const active = new Set();
+  const stack = [];
   const atoms = [];
-  const seen = new Set();
-  const MAX_DEPTH = 64;
-  const MAX_ATOMS = 2048;
+  let count = 0;
 
-  function walk(v, depth) {
-    if (atoms.length >= MAX_ATOMS || depth > MAX_DEPTH) {
-      atoms.push({ tag: 1, handle: 3 });
-      return;
-    }
-    if (v === null || v === undefined || typeof v === 'boolean' || typeof v === 'string') {
-      atoms.push({ tag: 0 });
-      return;
-    }
-    if (typeof v === 'number') {
-      if (!Number.isFinite(v)) { atoms.push({ tag: 1, handle: 3 }); return; }
-      atoms.push({ tag: 0 });
-      return;
-    }
-    if (typeof v === 'function' || typeof v === 'symbol' || typeof v === 'bigint') {
-      atoms.push({ tag: 1, handle: 3 });
-      return;
-    }
-    if (typeof v === 'object') {
-      if (seen.has(v)) { atoms.push({ tag: 1, handle: 3 }); return; }
-      const proto = Object.getPrototypeOf(v);
-      const isPlain = proto === Object.prototype || proto === null || Array.isArray(v);
-      if (!isPlain) { atoms.push({ tag: 1, handle: 3 }); return; }
-      seen.add(v);
-      if (Array.isArray(v)) {
-        atoms.push({ tag: 0 });
-        for (let i = 0; i < v.length; i++) walk(v[i], depth + 1);
-      } else {
-        if (Object.getOwnPropertySymbols(v).length > 0) {
-          atoms.push({ tag: 1, handle: 3 });
-          return;
-        }
-        atoms.push({ tag: 0 });
-        for (const k of Object.keys(v)) {
-          const desc = Object.getOwnPropertyDescriptor(v, k);
-          if (!desc || desc.get || desc.set) { atoms.push({ tag: 1, handle: 3 }); return; }
-          walk(desc.value, depth + 1);
-        }
-      }
-      seen.delete(v);
-      return;
-    }
-    atoms.push({ tag: 1, handle: 3 });
+  function flush() {
+    if (!atoms.length) return true;
+    const ok = checkBatch(atoms);
+    atoms.length = 0;
+    return ok;
   }
 
-  walk(value, 0);
-  if (atoms.length === 0) atoms.push({ tag: 0 });
-  return atoms;
+  function visit(v) {
+    if (!complete && (count >= 2048 || stack.length > 64)) return undefined;
+    count++;
+    atoms.push({ tag: 0 });
+    if (atoms.length === DATA_CHECK_LIMIT && !flush()) return undefined;
+    if (v === null || typeof v === 'string' || typeof v === 'boolean' || Number.isFinite(v)) return v;
+    if (typeof v !== 'object' || active.has(v)) return undefined;
+
+    const array = Array.isArray(v);
+    const proto = Object.getPrototypeOf(v);
+    if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) return undefined;
+    const keys = Reflect.ownKeys(v);
+    if (array && keys.length !== v.length + 1) return undefined;
+    const copy = array ? [] : Object.create(null);
+    active.add(v);
+    stack.push({ source: v, copy, keys, array, index: 0 });
+    return copy;
+  }
+
+  const snapshot = visit(value);
+  if (snapshot === undefined) return undefined;
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    if (frame.index === frame.keys.length) {
+      active.delete(frame.source);
+      stack.pop();
+      continue;
+    }
+    const index = frame.index++;
+    const key = frame.keys[index];
+    // Array own keys are ordered indices, then length. Reject holes and extras.
+    if (frame.array && key === 'length' && index === frame.source.length) continue;
+    if (typeof key !== 'string' || (frame.array && key !== String(index))) return undefined;
+    const desc = Object.getOwnPropertyDescriptor(frame.source, key);
+    if (!desc || !desc.enumerable || !Object.hasOwn(desc, 'value')) return undefined;
+    const child = visit(desc.value);
+    if (child === undefined) return undefined;
+    frame.copy[key] = child;
+  }
+  return flush() ? snapshot : undefined;
 }
 "#;
 
@@ -1604,7 +1604,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         deliverError(ef.id, 'protocol', 'JS capability create(ctx) must return { invoke }');
         return;
       }
-      const result = await inst.invoke(frozenArg);
+      const rawResult = await inst.invoke(frozenArg);
       if (!effectStillLive()) {
         cancelBrokerEffect(ef.id);
         return;
@@ -1620,23 +1620,21 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           deliverError(ef.id, evalFailure.code, evalFailure.message);
           return;
         }
+      }
+      const result = checkedDataSnapshot(rawResult, hasCompleteNeutralResponse(route), brokerCheckData);
+      if (result === undefined) {
+        stats.blockedAttacks += 1;
+        stats.dataOnlyRejections += 1;
+        cancelBrokerEffect(ef.id);
+        deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'protocol', 'DATA_ONLY_VIOLATION: JS capability returned non-data value');
+        return;
+      }
+      if (neutralEval && dispatched) {
         if (!lastNeutralEval || !lastNeutralEval.matched || !matchesNeutralCompletion(lastNeutralEval.rule, 'ok', result)) {
           cancelBrokerEffect(ef.id);
           deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'JS capability completion violates approved neutral evaluator rule');
           return;
         }
-      }
-      const atoms = collectDataOnlyAtoms(result);
-      const dataOnly = brokerCheckData(atoms);
-      if (!dataOnly) {
-        stats.blockedAttacks += 1;
-        stats.dataOnlyRejections += 1;
-        if (opened) {
-          brokerReturn(opened, atoms);
-          cancelBrokerEffect(ef.id);
-        }
-        deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'protocol', 'DATA_ONLY_VIOLATION: JS capability returned non-data value');
-        return;
       }
       const encoded = JSON.stringify(result);
       if (!effectStillLive()) {
@@ -1874,8 +1872,12 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return out;
   }
 
+  function hasCompleteNeutralResponse(route) {
+    return route && route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.response_bytes === 0;
+  }
+
   function getRouteResponseLimit(route) {
-    if (route && route.transport === 'neutral' && !route.local_only && !route.stream_limits && route.response_bytes === 0) {
+    if (hasCompleteNeutralResponse(route)) {
       return null;
     }
     if (route && typeof route.response_bytes === 'number' && Number.isFinite(route.response_bytes) && route.response_bytes >= 0) {

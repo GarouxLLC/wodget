@@ -8,6 +8,7 @@
     "obligations":  [
                         {
                             "id":  "LAB-048",
+                            "trusted_host_returns":  "Complete buffered neutral results require full data validation before actor delivery, including later broker batches.",
                             "level":  "C1",
                             "paths":  [
                                           "docs/contracts.md",

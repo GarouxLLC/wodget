@@ -10521,7 +10521,7 @@ app "Pass6 Stream Non2xx App" {
     let p6_js_src = r#"
 app "Pass6 TrustedHost JS Exception App" {
   layout main;
-  record R { out: text; }
+  record R { out: text; rows: list<text>; }
   capability mut_js mutation(text) -> R;
   actor main {
     uses mut_js;
@@ -10530,7 +10530,7 @@ app "Pass6 TrustedHost JS Exception App" {
       set js_out = "pending";
       await settled r = mut_js(mode);
       match (r) {
-        Returned(v) => { set js_out = "ok:" + v.out; }
+        Returned(v) => { if (length(v.rows) == 6000) { set js_out = v.out; } else { set js_out = "wrong size"; } }
         Failed(_) => { set js_out = "refused"; }
         Unknown(_) => { set js_out = "unknown"; }
         Cancelled => { set js_out = "cancelled"; }
@@ -10539,6 +10539,8 @@ app "Pass6 TrustedHost JS Exception App" {
     view {
       <button class="btn-p6-js-boom" on:click={run_js("boom")}>Boom</button>
       <button class="btn-p6-js-forbid" on:click={run_js("forbidden")}>Forbid</button>
+      <button class="btn-complete-js" on:click={run_js("complete")}>Complete</button>
+      <button class="btn-invalid-js" on:click={run_js("invalid")}>Invalid</button>
       <span class="p6-js-out">{js_out}</span>
     }
   }
@@ -10546,7 +10548,7 @@ app "Pass6 TrustedHost JS Exception App" {
 "#;
     let p6_js_forbid_sha256 = sha256_hex(br#"{"err":"forbid"}"#);
     let p6_js_plan_json = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "family": "transport",
         "audience": "p6-js-api",
         "destination": neutral_origin,
@@ -10559,7 +10561,7 @@ app "Pass6 TrustedHost JS Exception App" {
             "credential_headers": {},
             "credentials": "omit",
             "request_bytes": 256,
-            "response_bytes": 256,
+            "response_bytes": 0,
             "deadline_ms": 5000,
             "evaluator": {
                 "schema_version": 1,
@@ -10577,7 +10579,7 @@ app "Pass6 TrustedHost JS Exception App" {
         "schema_version": 1,
         "abi": "pn2",
         "codec": "pn_value1",
-        "schemas": { "R": {"kind":"record","fields":{"out":{"kind":"text"}}} },
+        "schemas": { "R": {"kind":"record","fields":{"out":{"kind":"text"},"rows":{"kind":"list","item":{"kind":"text"}}}} },
         "operations": {
             "mut_js": {
                 "kind": "mutation",
@@ -10654,7 +10656,7 @@ app "Pass6 TrustedHost JS Exception App" {
         "schema_version": 3,
         "data": {},
         "capabilities": {},
-        "records": { "R": { "out": "text" } },
+        "records": { "R": { "out": "text", "rows": {"list":"text"} } },
         "actors": { "main": { "reads": [], "uses": ["mut_js"] } },
         "operations": {
             "mut_js": { "kind": "mutation", "input": "text", "output": { "record": "R" }, "binding": "mut_js" }
@@ -13212,6 +13214,10 @@ async function runPass6LiveChecks() {{
     transport: {{
       fetch: async (url, init) => {{
         if (String(url).includes('/api/p6/js')) {{
+          const mode = JSON.parse(new TextDecoder().decode(init.body));
+          if (mode === 'complete' || mode === 'invalid') {{
+            return new Response(JSON.stringify({{ out: 'complete', rows: Array(6000).fill('row') }}));
+          }}
           return new Response('{{"err":"forbid"}}', {{
             status: 403,
             headers: {{ 'x-p6-refused': 'forbidden' }},
@@ -13225,11 +13231,18 @@ async function runPass6LiveChecks() {{
         kind: 'js',
         create: (ctx) => ({{
           invoke: async (arg) => {{
-            await ctx.transport.fetch('{neutral_origin}/api/p6/js', {{
+            const response = await ctx.transport.fetch('{neutral_origin}/api/p6/js', {{
               method: 'POST',
               headers: {{ 'content-type': 'application/json' }},
-              body: '{{}}',
+              body: JSON.stringify(arg),
             }});
+            if (response.ok) {{
+              const result = await response.json();
+              if (arg === 'invalid') {{
+                Object.defineProperty(result.rows, 5999, {{ get() {{ throw Error('accessor invoked'); }} }});
+              }}
+              return result;
+            }}
             if (arg === 'boom') throw new Error('boom');
             const e = new Error('explicit-forbidden');
             e.code = 'forbidden';
@@ -13245,6 +13258,14 @@ async function runPass6LiveChecks() {{
   jHost.querySelector('.btn-p6-js-forbid').click();
   await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
   const jsForbidOut = jHost.querySelector('.p6-js-out')?.textContent || '';
+
+  jHost.querySelector('.btn-complete-js').click();
+  await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
+  const completeRows = jHost.querySelector('.p6-js-out').textContent;
+  jHost.querySelector('.btn-invalid-js').click();
+  await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
+  const invalidTail = jHost.querySelector('.p6-js-out').textContent;
+  const rejectedData = jH.getStats().dataOnlyRejections;
   jH.unmount();
   jHost.remove();
 
@@ -13352,7 +13373,7 @@ async function runPass6LiveChecks() {{
       qNoRespOut,
       qNoRespProtocolErr: noRespErrors.some((e) => e.code === 'protocol' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
       mutNoRespUnknownErr: noRespErrors.some((e) => e.code === 'unknown_completion' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
-      jsBoomOut,
+      completeRows, invalidTail, rejectedData, jsBoomOut,
       jsForbidOut,
     }},
     finding2: {{
@@ -15526,6 +15547,9 @@ document.documentElement.dataset.ready = 'true';
             Some(true),
             "Pass 6 #1a: expected protocol missing cap_on_response error on query: {p6_live}"
         );
+        assert_eq!(p6_live["finding1"]["completeRows"], "complete");
+        assert_eq!(p6_live["finding1"]["invalidTail"], "unknown");
+        assert_eq!(p6_live["finding1"]["rejectedData"], 1);
         assert_eq!(
             p6_live["finding1"]["jsBoomOut"].as_str(),
             Some("unknown"),

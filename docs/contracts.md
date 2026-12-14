@@ -235,6 +235,11 @@ admission, including denying `print_page`):
   `body_sha256`/`end` verification, and actor stream EOF signaling (C1 test
   evidence in `tests/wasm_parity.rs` and `tests/wasm_target.rs` under
   `LAB-048`).
+- TrustedHost JS results from buffered neutral routes with revision-2 unlimited response bytes
+  are inspected in broker-sized batches. The actor receives the entire data-only snapshot after
+  every batch succeeds. An invalid member in a later batch rejects the entire result, and a
+  dispatched mutation without proven refusal stays unknown. Bounded and streaming routes retain
+  their return limits. The actor's WIR schema and VM resource limits still apply.
 - **`Trust::ConfinedWasm` and dual injected capabilities:** Provider-neutral
   admission (`compile_wasm_neutral` / `--target=wasm providers-compile`) admits
   `trust: "confined_wasm"` bindings with mandatory 64-hex `source_digest`
