@@ -260,8 +260,15 @@ export async function mount(rootEl, hostEnv = {}) {
   ]);
 
   // The operator manifest and actor program must select the same value policy.
+  if (wirBytes.byteLength < 8) {
+    throw new Error('WIR header truncated');
+  }
   const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
-  const profileTag = wirHeader.getUint32(4, true) === 6 ? wirHeader.getUint8(8) : 0;
+  const wirVersion = wirHeader.getUint32(4, true);
+  if (wirVersion === 6 && wirBytes.byteLength < 9) {
+    throw new Error('WIR v6 profile header truncated');
+  }
+  const profileTag = wirVersion === 6 ? wirHeader.getUint8(8) : 0;
   const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
   if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
     throw new Error('WIR value profile differs from manifest');

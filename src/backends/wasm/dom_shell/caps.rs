@@ -193,7 +193,7 @@ function checkedDataSnapshot(value, complete, checkBatch) {
   }
 
   function visit(v) {
-    if (!complete && (count >= 2048 || stack.length > 64)) return undefined;
+    if (stack.length > 64 || (!complete && count >= 2048)) return undefined;
     count++;
     atoms.push({ tag: 0 });
     if (atoms.length === DATA_CHECK_LIMIT && !flush()) return undefined;

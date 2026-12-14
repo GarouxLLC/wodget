@@ -5273,7 +5273,18 @@ fn wir_profile_is_validated_and_scoped_to_each_loaded_program() {
     );
     let len = runtime.set_input_bytes(&encoded).unwrap();
     assert_eq!(runtime.load_program_from_input(len), 0);
+    assert_eq!(runtime.mount(), 0);
     assert!(runtime.reserve_input(MAX_INPUT_BYTES + 1).is_some());
+    let huge = encode_deliver_response(999, &format!("\"{}\"", "a".repeat(MAX_INPUT_BYTES)));
+    assert!(huge.len() > MAX_INPUT_BYTES);
+    let huge_len = runtime.set_input_bytes(&huge).unwrap();
+    assert!(runtime.input_capacity() > MAX_INPUT_BYTES);
+    assert_eq!(runtime.deliver_response_from_input(huge_len), 0);
+    assert!(
+        runtime.input_capacity() <= 1024 * 1024,
+        "oversized input buffer should be released after delivery, got {}",
+        runtime.input_capacity()
+    );
     encoded[8] = 7;
     assert_eq!(decode_program(&encoded).unwrap_err(), ERR_INVALID_TAG);
     p.value_profile = ValueProfile::Bounded;

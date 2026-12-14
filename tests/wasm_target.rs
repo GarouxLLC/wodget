@@ -10593,6 +10593,7 @@ app "Pass6 TrustedHost JS Exception App" {
       <button class="btn-p6-js-forbid" on:click={run_js("forbidden")}>Forbid</button>
       <button class="btn-complete-js" on:click={run_js("complete")}>Complete</button>
       <button class="btn-large-js" on:click={run_js("large")}>Large</button>
+      <button class="btn-deep-js" on:click={run_js("deep")}>Deep</button>
       <button class="btn-invalid-js" on:click={run_js("invalid")}>Invalid</button>
       <span class="p6-js-out">{js_out}</span>
     }
@@ -13288,7 +13289,7 @@ async function runPass6LiveChecks() {{
           if (mode === 'large') {{
             return new Response(JSON.stringify({{ out: 'large', rows: Array(12000).fill('x'.repeat(128)) }}));
           }}
-          if (mode === 'complete' || mode === 'invalid') {{
+          if (mode === 'complete' || mode === 'invalid' || mode === 'deep') {{
             return new Response(JSON.stringify({{ out: 'complete', rows: Array(6000).fill('row') }}));
           }}
           return new Response('{{"err":"forbid"}}', {{
@@ -13313,6 +13314,11 @@ async function runPass6LiveChecks() {{
               const result = await response.json();
               if (arg === 'invalid') {{
                 Object.defineProperty(result.rows, 5999, {{ get() {{ throw Error('accessor invoked'); }} }});
+              }}
+              if (arg === 'deep') {{
+                let nested = 'leaf';
+                for (let d = 0; d < 70; d++) nested = {{ next: nested }};
+                return nested;
               }}
               return result;
             }}
@@ -13357,8 +13363,22 @@ async function runPass6LiveChecks() {{
   }} catch (e) {{
     mismatchRejected = String(e).includes('WIR value profile differs from manifest');
   }}
+  let truncatedWirRejected = false;
+  try {{
+    const trunc = await mountP6Js(jHost, {{
+      config: '/p6-js/manifest.json', wir: new Uint8Array([0x57, 0x49, 0x52, 0x31, 6, 0, 0, 0]),
+      actorWasm: '/runtime/actor_wasm_runtime_core.wasm', brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+    }});
+    trunc.unmount();
+  }} catch (e) {{
+    truncatedWirRejected = String(e).includes('WIR v6 profile header truncated');
+  }}
   const completeHost = await mountJsProfile('/complete-js/manifest.json');
   const completeLarge = await getLargeResult();
+  jHost.querySelector('.btn-deep-js').click();
+  await waitFor(() => !['idle', 'pending'].includes(jHost.querySelector('.p6-js-out')?.textContent || ''));
+  const completeDeepRejected = jHost.querySelector('.p6-js-out').textContent === 'unknown'
+    && completeHost.getStats().dataOnlyRejections === 1;
   completeHost.unmount();
   jHost.remove();
 
@@ -13466,7 +13486,7 @@ async function runPass6LiveChecks() {{
       qNoRespOut,
       qNoRespProtocolErr: noRespErrors.some((e) => e.code === 'protocol' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
       mutNoRespUnknownErr: noRespErrors.some((e) => e.code === 'unknown_completion' && String(e.message || '').includes('stream capability missing cap_on_response for non-2xx neutral receipt')),
-      mismatchRejected, boundedLarge, completeLarge, completeRows, invalidTail, rejectedData, jsBoomOut,
+      mismatchRejected, truncatedWirRejected, completeDeepRejected, boundedLarge, completeLarge, completeRows, invalidTail, rejectedData, jsBoomOut,
       jsForbidOut,
     }},
     finding2: {{
@@ -15652,6 +15672,8 @@ document.documentElement.dataset.ready = 'true';
             "Pass 6 #1a: expected protocol missing cap_on_response error on query: {p6_live}"
         );
         assert_eq!(p6_live["finding1"]["mismatchRejected"], true);
+        assert_eq!(p6_live["finding1"]["truncatedWirRejected"], true);
+        assert_eq!(p6_live["finding1"]["completeDeepRejected"], true);
         assert_eq!(p6_live["finding1"]["boundedLarge"], "unknown");
         assert_eq!(p6_live["finding1"]["completeLarge"], "large");
         assert_eq!(p6_live["finding1"]["completeRows"], "complete");

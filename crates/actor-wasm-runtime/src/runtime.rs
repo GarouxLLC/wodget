@@ -24,6 +24,8 @@ pub struct Runtime {
     session: Option<LoadedSession>,
 }
 
+const RETAINED_INPUT_CAP_BYTES: usize = 1024 * 1024;
+
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
@@ -57,6 +59,16 @@ impl Runtime {
         Some(self.input.as_mut_ptr())
     }
 
+    pub fn input_capacity(&self) -> usize {
+        self.input.capacity()
+    }
+
+    fn release_oversized_input(&mut self) {
+        if self.input.capacity() > RETAINED_INPUT_CAP_BYTES {
+            self.input = Vec::new();
+        }
+    }
+
     pub fn output(&self) -> &[u8] {
         &self.output
     }
@@ -75,8 +87,12 @@ impl Runtime {
         }
         let program = match decode_program(&self.input[..len]) {
             Ok(p) => p,
-            Err(code) => return code,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
         };
+        self.release_oversized_input();
         let actor_count = program.actors.len();
         let vm = Vm::new(program);
         let vdom = VdomEngine::new(actor_count);
@@ -108,8 +124,12 @@ impl Runtime {
         let event = match decode_event_input_with_profile(&self.input[..len], self.value_profile())
         {
             Ok(ev) => ev,
-            Err(code) => return code,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
         };
+        self.release_oversized_input();
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
@@ -132,8 +152,12 @@ impl Runtime {
         let (effect_id, json) =
             match decode_deliver_response_with_profile(&self.input[..len], self.value_profile()) {
                 Ok(v) => v,
-                Err(code) => return code,
+                Err(code) => {
+                    self.release_oversized_input();
+                    return code;
+                }
             };
+        self.release_oversized_input();
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
@@ -158,8 +182,12 @@ impl Runtime {
             self.value_profile(),
         ) {
             Ok(v) => v,
-            Err(code) => return code,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
         };
+        self.release_oversized_input();
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
@@ -185,8 +213,12 @@ impl Runtime {
         }
         let (effect_id, code, message) = match decode_deliver_error(&self.input[..len]) {
             Ok(v) => v,
-            Err(err) => return err,
+            Err(err) => {
+                self.release_oversized_input();
+                return err;
+            }
         };
+        self.release_oversized_input();
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
