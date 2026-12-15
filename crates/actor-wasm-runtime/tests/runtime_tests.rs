@@ -3216,7 +3216,7 @@ fn wir_v4_string_table_roundtrip_shrinks_and_rejects_oob_index() {
         style_params: vec![StyleParam {
             name: "--gap".to_owned(),
             unit: "px".to_owned(),
-            min: -1_000_000.0,
+            min: 0.0,
             max: 1_000_000.0,
         }],
     };

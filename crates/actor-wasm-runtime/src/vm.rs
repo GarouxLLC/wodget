@@ -284,6 +284,7 @@ pub struct EvalBudget {
     pub derived_evals: u64,
 }
 
+#[derive(Clone)]
 pub struct Vm {
     pub program: Arc<Program>,
     pub actors: Vec<ActorRuntime>,
@@ -688,6 +689,9 @@ impl Vm {
         }
 
         for action_name in actions_to_drain {
+            if self.last_error.is_some() {
+                break;
+            }
             self.drain_next_queued_action(actor_idx, &action_name, 0);
         }
     }
@@ -701,9 +705,6 @@ impl Vm {
         scope_tag: &str,
         composing: bool,
     ) -> Result<u8, String> {
-        if composing {
-            return Ok(0);
-        }
         let mut flags = 0u8;
         match self.eval_expr_fresh(actor_idx, &policy.0, locals, Some(interaction), scope_tag) {
             Ok(v) if v.as_bool().unwrap_or(false) => {
@@ -720,6 +721,9 @@ impl Vm {
             Ok(_) => {}
             Err(e) if is_fatal_runtime_error(&e) => return Err(e),
             Err(_) => {}
+        }
+        if composing {
+            return Ok(0);
         }
         Ok(flags)
     }
@@ -2784,12 +2788,12 @@ impl Vm {
         };
 
         let concurrency = action_def.concurrency;
-        let active_count = self.actors[actor_idx]
+        let (active_count, has_queued) = self.actors[actor_idx]
             .actions
             .get(action_name)
-            .map_or(0, |rt| rt.active_count);
+            .map_or((0, false), |rt| (rt.active_count, !rt.queue.is_empty()));
 
-        if active_count > 0 {
+        if active_count > 0 || (concurrency == CONC_QUEUE && has_queued) {
             match concurrency {
                 CONC_DROP => return,
                 CONC_LATEST => {
@@ -2804,6 +2808,9 @@ impl Vm {
                             scope_tag: owner_scope_tag,
                             scope_gen: owner_scope_gen,
                         });
+                    }
+                    if active_count == 0 {
+                        self.drain_next_queued_action(actor_idx, action_name, emit_depth);
                     }
                     return;
                 }
@@ -2822,6 +2829,17 @@ impl Vm {
     }
 
     fn drain_next_queued_action(&mut self, actor_idx: usize, action_name: &str, emit_depth: usize) {
+        if emit_depth > MAX_EMIT_DEPTH {
+            return;
+        }
+        let program = Arc::clone(&self.program);
+        let Some(action_def) = program
+            .actors
+            .get(actor_idx)
+            .and_then(|a| a.actions.iter().find(|act| act.name == action_name))
+        else {
+            return;
+        };
         loop {
             let next_queued = if let Some(rt) = self.actors[actor_idx].actions.get_mut(action_name)
             {
@@ -2839,8 +2857,14 @@ impl Vm {
             if !self.is_scope_live(actor_idx, queued.scope_tag.as_deref(), queued.scope_gen) {
                 continue;
             }
-            let caller = queued.scope_tag.map(|tag| (tag, Some(queued.scope_gen)));
-            self.dispatch_action_depth(actor_idx, action_name, queued.args, caller, emit_depth);
+            self.start_action_now(
+                actor_idx,
+                action_def,
+                queued.args,
+                queued.scope_tag,
+                queued.scope_gen,
+                emit_depth,
+            );
             return;
         }
     }
@@ -2931,6 +2955,7 @@ impl Vm {
                                 rt.active_count = rt.active_count.saturating_sub(1);
                                 rt.error = Some(err.clone());
                             }
+                            self.mark_actor_action_changed(actor_idx);
                             self.last_error = Some(err);
                             return;
                         }
@@ -2976,6 +3001,9 @@ impl Vm {
             .as_ref()
             .map(|tag| (tag.clone(), Some(exec.scope_gen)));
         for (target_action, target_args) in exec.emitted {
+            if self.last_error.is_some() {
+                return;
+            }
             self.dispatch_action_depth(
                 actor_idx,
                 &target_action,
@@ -2983,6 +3011,9 @@ impl Vm {
                 emit_owner.clone(),
                 emit_depth + 1,
             );
+            if self.last_error.is_some() {
+                return;
+            }
         }
 
         // Start next live queued execution if any.

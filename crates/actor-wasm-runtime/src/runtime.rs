@@ -14,6 +14,7 @@ use crate::{
 
 const MAX_DOM_PREFIX_BYTES: usize = 64;
 
+#[derive(Clone)]
 struct LoadedSession {
     vm: Vm,
     vdom: VdomEngine,
@@ -142,24 +143,56 @@ impl Runtime {
         i32::try_from(actor_count).unwrap_or(i32::MAX)
     }
 
-    pub fn mount(&mut self) -> i32 {
-        self.output.clear();
+    fn run_transactional<F>(&mut self, require_mounted: bool, f: F) -> i32
+    where
+        F: FnOnce(&mut LoadedSession) -> Result<(i32, Vec<PatchOp>), i32>,
+    {
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
+        if require_mounted && !session.mounted {
+            return ERR_UNINITIALIZED;
+        }
+        let snapshot = session.clone();
         session.vm.clear_last_error();
         session.vdom.clear_last_error();
-        session.vm.flush_all_resources();
-        if let Some(err) = session.vm.take_last_error() {
-            session.vdom.set_last_error(err);
-            return ERR_RUNTIME;
+        match f(session) {
+            Ok((status, patches)) => {
+                self.write_frame(patches);
+                status
+            }
+            Err(code) => {
+                let err = session
+                    .vdom
+                    .last_error()
+                    .or_else(|| session.vm.last_error())
+                    .map(str::to_owned);
+                *session = snapshot;
+                session.vm.clear_last_error();
+                session.vdom.clear_last_error();
+                if let Some(msg) = err {
+                    session.vdom.set_last_error(msg);
+                }
+                code
+            }
         }
-        let Ok(patches) = session.vdom.try_mount_all(&mut session.vm) else {
-            return ERR_RUNTIME;
-        };
-        session.mounted = true;
-        self.write_frame(patches);
-        0
+    }
+
+    pub fn mount(&mut self) -> i32 {
+        self.output.clear();
+        self.run_transactional(false, |session| {
+            session.vm.flush_all_resources();
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            let patches = session
+                .vdom
+                .try_mount_all(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            session.mounted = true;
+            Ok((0, patches))
+        })
     }
 
     pub fn dispatch_event_from_input(&mut self, len: usize) -> i32 {
@@ -176,18 +209,10 @@ impl Runtime {
             }
         };
         self.release_oversized_input();
-        let Some(session) = self.session.as_mut() else {
-            return ERR_UNINITIALIZED;
-        };
-        if !session.mounted {
-            return ERR_UNINITIALIZED;
-        }
-        let (policy_flags, patches) = match session.vdom.dispatch_event(&mut session.vm, event) {
-            Ok(p) => p,
-            Err(code) => return code,
-        };
-        self.write_frame(patches);
-        i32::from(policy_flags)
+        self.run_transactional(true, |session| {
+            let (policy_flags, patches) = session.vdom.dispatch_event(&mut session.vm, event)?;
+            Ok((i32::from(policy_flags), patches))
+        })
     }
 
     pub fn deliver_response_from_input(&mut self, len: usize) -> i32 {
@@ -204,26 +229,20 @@ impl Runtime {
                 }
             };
         self.release_oversized_input();
-        let Some(session) = self.session.as_mut() else {
-            return ERR_UNINITIALIZED;
-        };
-        if !session.mounted {
-            return ERR_UNINITIALIZED;
-        }
-        session.vm.clear_last_error();
-        session.vdom.clear_last_error();
-        if session.vm.deliver_response(effect_id, &json).is_err() {
-            return ERR_JSON_PARSE;
-        }
-        if let Some(err) = session.vm.take_last_error() {
-            session.vdom.set_last_error(err);
-            return ERR_RUNTIME;
-        }
-        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
-            return ERR_RUNTIME;
-        };
-        self.write_frame(patches);
-        0
+        self.run_transactional(true, |session| {
+            if session.vm.deliver_response(effect_id, &json).is_err() {
+                return Err(ERR_JSON_PARSE);
+            }
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            let patches = session
+                .vdom
+                .try_render_dirty(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            Ok((0, patches))
+        })
     }
 
     pub fn deliver_tagged_response_from_input(&mut self, len: usize) -> i32 {
@@ -242,30 +261,24 @@ impl Runtime {
             }
         };
         self.release_oversized_input();
-        let Some(session) = self.session.as_mut() else {
-            return ERR_UNINITIALIZED;
-        };
-        if !session.mounted {
-            return ERR_UNINITIALIZED;
-        }
-        session.vm.clear_last_error();
-        session.vdom.clear_last_error();
-        if session
-            .vm
-            .deliver_tagged_response(effect_id, &variant, &raw_json)
-            .is_err()
-        {
-            return ERR_JSON_PARSE;
-        }
-        if let Some(err) = session.vm.take_last_error() {
-            session.vdom.set_last_error(err);
-            return ERR_RUNTIME;
-        }
-        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
-            return ERR_RUNTIME;
-        };
-        self.write_frame(patches);
-        0
+        self.run_transactional(true, |session| {
+            if session
+                .vm
+                .deliver_tagged_response(effect_id, &variant, &raw_json)
+                .is_err()
+            {
+                return Err(ERR_JSON_PARSE);
+            }
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            let patches = session
+                .vdom
+                .try_render_dirty(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            Ok((0, patches))
+        })
     }
 
     pub fn deliver_error_from_input(&mut self, len: usize) -> i32 {
@@ -281,68 +294,50 @@ impl Runtime {
             }
         };
         self.release_oversized_input();
-        let Some(session) = self.session.as_mut() else {
-            return ERR_UNINITIALIZED;
-        };
-        if !session.mounted {
-            return ERR_UNINITIALIZED;
-        }
-        session.vm.clear_last_error();
-        session.vdom.clear_last_error();
-        session.vm.deliver_error(effect_id, &code, &message);
-        if let Some(err) = session.vm.take_last_error() {
-            session.vdom.set_last_error(err);
-            return ERR_RUNTIME;
-        }
-        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
-            return ERR_RUNTIME;
-        };
-        self.write_frame(patches);
-        0
+        self.run_transactional(true, |session| {
+            session.vm.deliver_error(effect_id, &code, &message);
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            let patches = session
+                .vdom
+                .try_render_dirty(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            Ok((0, patches))
+        })
     }
 
     pub fn cancel_effect(&mut self, effect_id: u32) -> i32 {
         self.output.clear();
-        let Some(session) = self.session.as_mut() else {
-            return ERR_UNINITIALIZED;
-        };
-        if !session.mounted {
-            return ERR_UNINITIALIZED;
-        }
-        session.vm.clear_last_error();
-        session.vdom.clear_last_error();
-        session.vm.deliver_error(effect_id, "cancelled", "");
-        if let Some(err) = session.vm.take_last_error() {
-            session.vdom.set_last_error(err);
-            return ERR_RUNTIME;
-        }
-        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
-            return ERR_RUNTIME;
-        };
-        self.write_frame(patches);
-        0
+        self.run_transactional(true, |session| {
+            session.vm.deliver_error(effect_id, "cancelled", "");
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            let patches = session
+                .vdom
+                .try_render_dirty(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            Ok((0, patches))
+        })
     }
 
     pub fn stream_complete(&mut self, effect_id: u32) -> i32 {
         self.output.clear();
-        let Some(session) = self.session.as_mut() else {
-            return ERR_UNINITIALIZED;
-        };
-        if !session.mounted {
-            return ERR_UNINITIALIZED;
-        }
-        session.vm.clear_last_error();
-        session.vdom.clear_last_error();
-        session.vm.complete_stream(effect_id);
-        if let Some(err) = session.vm.take_last_error() {
-            session.vdom.set_last_error(err);
-            return ERR_RUNTIME;
-        }
-        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
-            return ERR_RUNTIME;
-        };
-        self.write_frame(patches);
-        0
+        self.run_transactional(true, |session| {
+            session.vm.complete_stream(effect_id);
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            let patches = session
+                .vdom
+                .try_render_dirty(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            Ok((0, patches))
+        })
     }
 
     pub fn doc_call_from_input(&mut self, len: usize) -> i32 {

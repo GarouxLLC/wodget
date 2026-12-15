@@ -1,13 +1,17 @@
 use actor_wasm_runtime::{
     ir_bin::{
-        Action, Actor, BinaryOp, DataStore, ERR_INVALID_TAG, ERR_RUNTIME, EventBinding, EventInput,
-        EventPayload, Expr, FieldBinding, MatchArm, MatchPattern, Node, PatchOp, Program, Stmt,
-        StyleParam, decode_program, decode_response_frame,
-        encode::{encode_event_input, encode_program, encode_program_v5},
+        Action, Actor, BinaryOp, CONC_QUEUE, DataStore, ERR_INVALID_TAG, ERR_RUNTIME, EventBinding,
+        EventInput, EventPayload, Expr, FieldBinding, Interaction, MatchArm, MatchPattern, Node,
+        OP_MUTATION, OperationSpec, PatchOp, Program, Stmt, StyleParam, WIR_VERSION_V6,
+        decode_program, decode_response_frame,
+        encode::{
+            encode_deliver_error, encode_deliver_response, encode_event_input, encode_program,
+            encode_program_v5,
+        },
     },
     runtime::Runtime,
     value::Value,
-    vdom::validate_dynamic_svg_attr,
+    vdom::{VdomEngine, validate_dynamic_svg_attr},
     vm::Vm,
 };
 
@@ -1258,10 +1262,10 @@ fn fix1_style_params_enforce_per_param_min_max_and_reject_undeclared() {
     let bad_bytes = encode_program(&bad_bounds);
     assert_eq!(decode_program(&bad_bytes), Err(ERR_INVALID_TAG));
 
-    // 4. Backward compatibility: legacy WIR v5 decodes with default [-1_000_000, 1_000_000] bounds.
+    // 4. Backward compatibility: legacy WIR v5 decodes with default [0.0, 1_000_000] bounds.
     let v5_prog = single_actor_program(
         empty_actor("v5"),
-        vec![style_param("--legacy", "px", -1_000_000.0, 1_000_000.0)],
+        vec![style_param("--legacy", "px", 0.0, 1_000_000.0)],
     );
     let v5_bytes = encode_program_v5(&v5_prog);
     let decoded_v5 = decode_program(&v5_bytes).expect("decode legacy v5");
@@ -1827,6 +1831,7 @@ fn fix3_multi_actor_render_is_atomic_and_preserves_actor0_sync() {
     let fix_lid = find_lid("w-1--btn_fix");
 
     // 1. Triggering `mode = "bad"` dirties Actor 0 and Actor 1; Actor 1 traps -> ERR_RUNTIME, empty output.
+    //    Full transactional rollback restores BOTH Vm (`shared.mode = "initial"`) and VdomEngine!
     let ev1 = encode_event_input(&EventInput::DomEvent {
         listener_id: bad_lid,
         payload: EventPayload::None { mods: 0 },
@@ -1836,23 +1841,35 @@ fn fix3_multi_actor_render_is_atomic_and_preserves_actor0_sync() {
     assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
     assert!(rt.output().is_empty());
 
-    // 2. Now fix Actor 1 ONLY (`bypass = true`). Because Actor 0's live tree & dirty flag were NOT
-    //    prematurely committed/cleared on the failed render, this render MUST emit `SetText("bad")`
-    //    for Actor 0 so the browser DOM catches up atomically!
+    // 2. Fix Actor 1 (`bypass = true`). Because Event 1 rolled back `shared.mode = "bad"` cleanly,
+    //    Actor 0 stays `"initial"` and MUST NOT leak `"bad"` on this unrelated event!
     let ev2 = encode_event_input(&EventInput::DomEvent {
         listener_id: fix_lid,
         payload: EventPayload::None { mods: 0 },
     });
     let l2 = rt.set_input_bytes(&ev2).unwrap();
     assert_eq!(rt.dispatch_event_from_input(l2), 0);
-    let frame = decode_response_frame(rt.output()).unwrap();
+    let frame2 = decode_response_frame(rt.output()).unwrap();
     assert!(
-        frame
+        !frame2
             .patches
             .iter()
             .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "bad")),
-        "Actor 0 must still emit SetText(\"bad\") after atomic rollback, got {:?}",
-        frame.patches
+        "rolled-back shared.mode must not leak onto next event, got {:?}",
+        frame2.patches
+    );
+
+    // 3. Re-triggering `btn_bad` now that `bypass = true` succeeds atomically and emits `SetText("bad")`!
+    let l3 = rt.set_input_bytes(&ev1).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l3), 0);
+    let frame3 = decode_response_frame(rt.output()).unwrap();
+    assert!(
+        frame3
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "bad")),
+        "Actor 0 must emit SetText(\"bad\") once Actor 1 bypass is active, got {:?}",
+        frame3.patches
     );
 }
 
@@ -2257,4 +2274,1111 @@ fn fix6_signed_zero_parity_in_min_max_clamp() {
         .as_num()
         .unwrap();
     assert!(c3 == 0.0 && c3.is_sign_negative());
+}
+
+fn find_listener_by_scoped_id(patches: &[PatchOp], scoped_id: &str) -> u32 {
+    let nid = patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetAttr {
+                node_id,
+                name,
+                value,
+            } if name == "id" && value == scoped_id => Some(*node_id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing element with id {scoped_id}"));
+    patches
+        .iter()
+        .find_map(|p| match p {
+            PatchOp::SetEventListener {
+                node_id,
+                listener_id,
+                ..
+            } if *node_id == nid => Some(*listener_id),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing listener on element {scoped_id}"))
+}
+
+#[test]
+fn r2_transactional_partial_state_rollback_no_deferred_leak() {
+    // Action: `set x = 10; set y = sqrt(-1);`
+    // Must roll back `x = 10` completely so neither the failed event nor any subsequent
+    // valid event ever observes `x == 10`!
+    let mut actor = empty_actor("txn_stmt");
+    actor.state.push(("x".into(), Value::Num(1.0)));
+    actor.state.push(("y".into(), Value::Num(2.0)));
+    actor.state.push(("z".into(), Value::Num(0.0)));
+    actor.actions.push(Action {
+        name: "partial_trap".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![
+            Stmt::Set {
+                scope: None,
+                path: vec!["x".into()],
+                value: lit_num(10.0),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["y".into()],
+                value: call("sqrt", vec![lit_num(-1.0)]),
+            },
+        ],
+    });
+    actor.actions.push(Action {
+        name: "bump_z".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["z".into()],
+            value: lit_num(5.0),
+        }],
+    });
+    actor.view = vec![
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "trap_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "partial_trap".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "ok_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "bump_z".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "span".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(Expr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(state_expr(0, "x")),
+                        rhs: Box::new(lit_str(":")),
+                    }),
+                    rhs: Box::new(Expr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(state_expr(1, "y")),
+                        rhs: Box::new(Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(lit_str(":")),
+                            rhs: Box::new(state_expr(2, "z")),
+                        }),
+                    }),
+                },
+            }],
+        },
+    ];
+
+    let program = single_actor_program(actor, vec![]);
+    let bytes = encode_program(&program);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.mount(), 0);
+    let mount = decode_response_frame(rt.output()).unwrap();
+    let trap_lid = find_listener_by_scoped_id(&mount.patches, "w-0--trap_btn");
+    let ok_lid = find_listener_by_scoped_id(&mount.patches, "w-0--ok_btn");
+
+    // Trigger `set x = 10; set y = sqrt(-1);` -> ERR_RUNTIME + MATH_DOMAIN.
+    let ev_trap = encode_event_input(&EventInput::DomEvent {
+        listener_id: trap_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l1 = rt.set_input_bytes(&ev_trap).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l1), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert!(rt.output().is_empty());
+
+    // Next valid event (`z = 5`) MUST render `"1:2:5"` (NOT `"10:2:5"`) and have `state_commits_total == 1`.
+    let ev_ok = encode_event_input(&EventInput::DomEvent {
+        listener_id: ok_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l2 = rt.set_input_bytes(&ev_ok).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l2), 0);
+    let frame = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(frame.telemetry.state_commits_total, 1);
+    assert_eq!(frame.telemetry.actions_total, 1);
+    assert!(
+        frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "1:2:5")),
+        "x = 10 must have been rolled back; got {:?}",
+        frame.patches
+    );
+}
+
+#[test]
+fn r2_transactional_observation_pass_trap_rolls_back_vdom_and_vm() {
+    // Pass 0 renders a changed DOM node (`phase = 1`, creating a new span with `on:observe`),
+    // then `drain_observations` runs `on_obs` which traps on `sqrt(-1)`.
+    // BOTH the pass-0 VDOM commit AND `phase = 1` MUST be rolled back so no DOM/VDOM desync occurs!
+    let mut actor = empty_actor("obs_txn");
+    actor.state.push(("phase".into(), Value::Num(0.0)));
+    actor.state.push(("ok".into(), Value::Num(0.0)));
+    actor.actions.push(Action {
+        name: "go_bad".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["phase".into()],
+            value: lit_num(1.0),
+        }],
+    });
+    actor.actions.push(Action {
+        name: "obs_trap".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec!["v".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["ok".into()],
+            value: call("sqrt", vec![lit_num(-1.0)]),
+        }],
+    });
+    actor.actions.push(Action {
+        name: "bump_ok".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["ok".into()],
+            value: lit_num(7.0),
+        }],
+    });
+    actor.view = vec![
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "bad_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "go_bad".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "ok_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "bump_ok".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::If {
+            condition: Expr::Binary {
+                op: BinaryOp::Eq,
+                lhs: Box::new(state_expr(0, "phase")),
+                rhs: Box::new(lit_num(1.0)),
+            },
+            yes: vec![Node::Element {
+                tag: "div".into(),
+                attributes: vec![("id".into(), "observed".into())],
+                binding: None,
+                events: vec![(
+                    "observe".into(),
+                    EventBinding {
+                        action: "obs_trap".into(),
+                        arguments: vec![state_expr(0, "phase")],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![Node::Text {
+                    value: lit_str("phase1"),
+                }],
+            }],
+            no: vec![Node::Element {
+                tag: "span".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Text {
+                    value: state_expr(1, "ok"),
+                }],
+            }],
+        },
+    ];
+
+    let program = single_actor_program(actor, vec![]);
+    let bytes = encode_program(&program);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.mount(), 0);
+    let mount = decode_response_frame(rt.output()).unwrap();
+    let initial_live_nodes = mount.telemetry.vdom_nodes_live;
+    let bad_lid = find_listener_by_scoped_id(&mount.patches, "w-0--bad_btn");
+    let ok_lid = find_listener_by_scoped_id(&mount.patches, "w-0--ok_btn");
+
+    // Event 1 enters pass 0 (commits `div#observed`), then `drain_observations` traps on `obs_trap`!
+    let ev1 = encode_event_input(&EventInput::DomEvent {
+        listener_id: bad_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l1 = rt.set_input_bytes(&ev1).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l1), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert!(rt.output().is_empty());
+
+    // Event 2 (`bump_ok`): VDOM and VM must still be on the `no` branch (`phase == 0`), so
+    // `SetText("7")` is emitted cleanly and `live_node_count` matches initial mount!
+    let ev2 = encode_event_input(&EventInput::DomEvent {
+        listener_id: ok_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l2 = rt.set_input_bytes(&ev2).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l2), 0);
+    let frame = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(frame.telemetry.vdom_nodes_live, initial_live_nodes);
+    assert!(
+        frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "7")),
+        "VDOM must still be synced with pre-trap `no` branch; got {:?}",
+        frame.patches
+    );
+}
+
+#[test]
+fn r2_transactional_poison_svg_and_queued_effect_rollback_no_wedge() {
+    // Action sets invalid SVG `fill = "url(#bad)"` AND suspends on `Await` (queuing an effect).
+    // When render fails with `VALUE_REJECTED`, BOTH the invalid fill AND the queued/pending effect
+    // must be rolled back so the session is NOT wedged and no orphan effects leak!
+    let mut actor = empty_actor("svg_effect_txn");
+    actor
+        .state
+        .push(("fill_color".into(), Value::Text("#112233".into())));
+    actor.state.push(("count".into(), Value::Num(0.0)));
+    actor.actions.push(Action {
+        name: "poison_with_effect".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![
+            Stmt::Set {
+                scope: None,
+                path: vec!["fill_color".into()],
+                value: lit_str("url(#bad)"),
+            },
+            Stmt::Await {
+                settled: false,
+                effect: OP_MUTATION,
+                name: Some("res".into()),
+                operation: "save".into(),
+                argument: lit_str("payload"),
+            },
+        ],
+    });
+    actor.actions.push(Action {
+        name: "inc".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["count".into()],
+            value: lit_num(1.0),
+        }],
+    });
+    actor.actions.push(Action {
+        name: "fetch_then_poison".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![
+            Stmt::Await {
+                settled: false,
+                effect: OP_MUTATION,
+                name: Some("res".into()),
+                operation: "save".into(),
+                argument: lit_str("ok"),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["fill_color".into()],
+                value: local("res"),
+            },
+        ],
+    });
+    actor.view = vec![
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "poison_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "poison_with_effect".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "inc_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "inc".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "fetch_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "fetch_then_poison".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "span".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: state_expr(1, "count"),
+            }],
+        },
+        Node::Element {
+            tag: "svg".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Element {
+                tag: "rect".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![("fill".into(), state_expr(0, "fill_color"))],
+                children: vec![],
+            }],
+        },
+    ];
+
+    let mut program = single_actor_program(actor, vec![]);
+    program.operations.push(OperationSpec {
+        name: "save".into(),
+        kind: OP_MUTATION,
+        invalidates: vec![],
+        output_type: None,
+        item_type: None,
+    });
+    let bytes = encode_program(&program);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.mount(), 0);
+    let mount = decode_response_frame(rt.output()).unwrap();
+    let poison_lid = find_listener_by_scoped_id(&mount.patches, "w-0--poison_btn");
+    let inc_lid = find_listener_by_scoped_id(&mount.patches, "w-0--inc_btn");
+    let fetch_lid = find_listener_by_scoped_id(&mount.patches, "w-0--fetch_btn");
+
+    // 1. Dispatch `poison_with_effect`: queues fetch effect + sets invalid SVG fill -> fails with VALUE_REJECTED.
+    let ev_poison = encode_event_input(&EventInput::DomEvent {
+        listener_id: poison_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l1 = rt.set_input_bytes(&ev_poison).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l1), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+    assert!(rt.output().is_empty());
+
+    // 2. Next valid event (`inc`) succeeds cleanly (not wedged!) and emits ZERO leaked effects (`active_effects == 0`).
+    let ev_inc = encode_event_input(&EventInput::DomEvent {
+        listener_id: inc_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l2 = rt.set_input_bytes(&ev_inc).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l2), 0);
+    let frame_inc = decode_response_frame(rt.output()).unwrap();
+    assert!(
+        frame_inc.effects.is_empty(),
+        "rolled-back effect must not leak"
+    );
+    assert_eq!(frame_inc.telemetry.active_effects, 0);
+    assert!(
+        frame_inc
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "1"))
+    );
+
+    // 3. Test `deliver_response_from_input` transactional rollback on poison SVG response:
+    let ev_fetch = encode_event_input(&EventInput::DomEvent {
+        listener_id: fetch_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l3 = rt.set_input_bytes(&ev_fetch).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l3), 0);
+    let fetch_frame = decode_response_frame(rt.output()).unwrap();
+    let eff_id = match fetch_frame.effects.first().expect("expected fetch effect") {
+        actor_wasm_runtime::ir_bin::EffectIntent::Fetch { effect_id, .. } => *effect_id,
+        other => panic!("unexpected effect: {other:?}"),
+    };
+
+    // Deliver poison response `"url(#bad)"` -> fails with VALUE_REJECTED and rolls back pending effect!
+    let bad_resp = encode_deliver_response(eff_id, "\"url(#bad)\"");
+    let l4 = rt.set_input_bytes(&bad_resp).unwrap();
+    assert_eq!(rt.deliver_response_from_input(l4), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+    assert!(rt.output().is_empty());
+
+    // Because `deliver_response` rolled back cleanly, the pending effect is still intact and
+    // delivering a valid response `"#00ff00"` succeeds and updates the SVG fill!
+    let good_resp = encode_deliver_response(eff_id, "\"#00ff00\"");
+    let l5 = rt.set_input_bytes(&good_resp).unwrap();
+    assert_eq!(rt.deliver_response_from_input(l5), 0);
+    let good_frame = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(good_frame.telemetry.active_effects, 0);
+    assert!(good_frame.patches.iter().any(|p| matches!(
+        p,
+        PatchOp::SetAttr { name, value, .. } if name == "fill" && value == "#00ff00"
+    )));
+}
+
+#[test]
+fn r2_transactional_drag_drop_and_deliver_error_rollback() {
+    let mut actor = empty_actor("drag_err_txn");
+    actor.state.push(("x".into(), Value::Num(1.0)));
+    actor.interactions.push(Interaction {
+        name: "reorder".into(),
+        accept: lit_bool(true),
+        action: "drop_trap".into(),
+    });
+    actor.actions.push(Action {
+        name: "drop_trap".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec!["src".into(), "dst".into()],
+        body: vec![
+            Stmt::Set {
+                scope: None,
+                path: vec!["x".into()],
+                value: lit_num(99.0),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["x".into()],
+                value: call("sqrt", vec![lit_num(-1.0)]),
+            },
+        ],
+    });
+    actor.actions.push(Action {
+        name: "settled_await".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![
+            Stmt::Await {
+                settled: true,
+                effect: OP_MUTATION,
+                name: Some("out".into()),
+                operation: "op".into(),
+                argument: lit_str("a"),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["x".into()],
+                value: lit_num(77.0),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["x".into()],
+                value: call("sqrt", vec![lit_num(-2.0)]),
+            },
+        ],
+    });
+    actor.view = vec![
+        Node::Element {
+            tag: "div".into(),
+            attributes: vec![("id".into(), "src".into())],
+            binding: None,
+            events: vec![],
+            dynamic: vec![
+                ("drag:source".into(), lit_str("reorder")),
+                ("drag:key".into(), lit_str("k1")),
+                ("drag:value".into(), lit_str("v1")),
+            ],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "div".into(),
+            attributes: vec![("id".into(), "dst".into())],
+            binding: None,
+            events: vec![],
+            dynamic: vec![
+                ("drag:target".into(), lit_str("reorder")),
+                ("drag:key".into(), lit_str("k2")),
+                ("drag:value".into(), lit_str("v2")),
+            ],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "await_btn".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "settled_await".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "span".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: state_expr(0, "x"),
+            }],
+        },
+    ];
+
+    let mut program = single_actor_program(actor, vec![]);
+    program.operations.push(OperationSpec {
+        name: "op".into(),
+        kind: OP_MUTATION,
+        invalidates: vec![],
+        output_type: None,
+        item_type: None,
+    });
+    let bytes = encode_program(&program);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.mount(), 0);
+    let mount = decode_response_frame(rt.output()).unwrap();
+    let find_nid = |scoped_id: &str| {
+        mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetAttr {
+                    node_id,
+                    name,
+                    value,
+                } if name == "id" && value == scoped_id => Some(*node_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let src_nid = find_nid("w-0--src");
+    let dst_nid = find_nid("w-0--dst");
+    let await_lid = find_listener_by_scoped_id(&mount.patches, "w-0--await_btn");
+
+    // 1. DragDrop traps -> rolls back `x = 99` to `1`.
+    let ev_drop = encode_event_input(&EventInput::DragDrop {
+        source_node_id: src_nid,
+        target_node_id: dst_nid,
+    });
+    let l1 = rt.set_input_bytes(&ev_drop).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l1), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+
+    // 2. Start settled await, then `deliver_error_from_input` and `cancel_effect` both trap & roll back!
+    let ev_await = encode_event_input(&EventInput::DomEvent {
+        listener_id: await_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l2 = rt.set_input_bytes(&ev_await).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l2), 0);
+    let f2 = decode_response_frame(rt.output()).unwrap();
+    assert_eq!(f2.telemetry.state_commits_total, 0);
+    let eff_id = match f2.effects.first().unwrap() {
+        actor_wasm_runtime::ir_bin::EffectIntent::Fetch { effect_id, .. } => *effect_id,
+        other => panic!("unexpected effect: {other:?}"),
+    };
+
+    let err_in = encode_deliver_error(eff_id, "network", "boom");
+    let l3 = rt.set_input_bytes(&err_in).unwrap();
+    assert_eq!(rt.deliver_error_from_input(l3), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+
+    // Pending effect was rolled back so `cancel_effect` also runs against it, traps, and rolls back!
+    assert_eq!(rt.cancel_effect(eff_id), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+}
+
+#[test]
+fn r2_vm_exec_emitted_halts_on_first_target_trap() {
+    // Action `emit_two` emits target #1 (`bad_target`, which traps) and target #2 (`good_target`,
+    // which writes `z = 99`). Target #2 MUST NEVER be dispatched after target #1 traps!
+    let mut actor = empty_actor("emit_halt");
+    actor.state.push(("z".into(), Value::Num(0.0)));
+    actor.actions.push(Action {
+        name: "emit_two".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![
+            Stmt::Emit {
+                binding: "v".into(),
+                target: Some("bad_target".into()),
+                argument: lit_num(1.0),
+                arguments: vec![local("v")],
+            },
+            Stmt::Emit {
+                binding: "v".into(),
+                target: Some("good_target".into()),
+                argument: lit_num(2.0),
+                arguments: vec![local("v")],
+            },
+        ],
+    });
+    actor.actions.push(Action {
+        name: "bad_target".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec!["x".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["z".into()],
+            value: call("sqrt", vec![lit_num(-1.0)]),
+        }],
+    });
+    actor.actions.push(Action {
+        name: "good_target".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec!["x".into()],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["z".into()],
+            value: lit_num(99.0),
+        }],
+    });
+
+    let mut vm = Vm::new(single_actor_program(actor, vec![]));
+    vm.dispatch_action(0, "emit_two", vec![]);
+    assert_eq!(vm.last_error(), Some("MATH_DOMAIN"));
+    assert_eq!(
+        vm.actors[0].state[0],
+        Value::Num(0.0),
+        "second emitted target must not run after first target traps"
+    );
+}
+
+#[test]
+fn r2_vm_conc_queue_preserves_fifo_ordering() {
+    // Action `queued_op` uses CONC_QUEUE: awaits `step`, then traps if `arg == -1`, else records `arg`.
+    let mut actor = empty_actor("fifo_queue");
+    actor.state.push(("log".into(), Value::Text(String::new())));
+    actor.actions.push(Action {
+        name: "queued_op".into(),
+        scope: None,
+        concurrency: CONC_QUEUE,
+        lifetime: 0,
+        params: vec!["n".into()],
+        body: vec![
+            Stmt::Await {
+                settled: false,
+                effect: OP_MUTATION,
+                name: Some("r".into()),
+                operation: "step".into(),
+                argument: local("n"),
+            },
+            Stmt::If {
+                cond: Expr::Binary {
+                    op: BinaryOp::Lt,
+                    lhs: Box::new(local("n")),
+                    rhs: Box::new(lit_num(0.0)),
+                },
+                yes: vec![Stmt::Set {
+                    scope: None,
+                    path: vec!["log".into()],
+                    value: call("sqrt", vec![local("n")]),
+                }],
+                no: vec![Stmt::Set {
+                    scope: None,
+                    path: vec!["log".into()],
+                    value: Expr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(state_expr(0, "log")),
+                        rhs: Box::new(Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(local("n")),
+                            rhs: Box::new(lit_str(",")),
+                        }),
+                    },
+                }],
+            },
+        ],
+    });
+
+    let mut program = single_actor_program(actor, vec![]);
+    program.operations.push(OperationSpec {
+        name: "step".into(),
+        kind: OP_MUTATION,
+        invalidates: vec![],
+        output_type: None,
+        item_type: None,
+    });
+    let mut vm = Vm::new(program);
+
+    // 1. Call 1 (-1) starts & suspends; Call 2 (20) queues.
+    vm.dispatch_action(0, "queued_op", vec![Value::Num(-1.0)]);
+    vm.dispatch_action(0, "queued_op", vec![Value::Num(20.0)]);
+    let eff1 = match vm.take_effects().pop().unwrap() {
+        actor_wasm_runtime::ir_bin::EffectIntent::Fetch { effect_id, .. } => effect_id,
+        other => panic!("unexpected effect: {other:?}"),
+    };
+
+    // 2. Call 1 resumes and traps (`sqrt(-1)`): active_count drops to 0 while Call 2 stays in queue.
+    vm.deliver_response(eff1, "true").unwrap();
+    assert_eq!(vm.take_last_error().as_deref(), Some("MATH_DOMAIN"));
+    assert_eq!(
+        vm.actors[0].actions.get("queued_op").unwrap().active_count,
+        0
+    );
+    assert_eq!(
+        vm.actors[0].actions.get("queued_op").unwrap().queue.len(),
+        1
+    );
+
+    // 3. Call 3 (30) arrives: MUST NOT jump ahead of Call 2 (20)!
+    //    Call 3 is pushed behind Call 2, and Call 2 starts first (FIFO)!
+    vm.dispatch_action(0, "queued_op", vec![Value::Num(30.0)]);
+    let eff2 = match vm.take_effects().pop().unwrap() {
+        actor_wasm_runtime::ir_bin::EffectIntent::Fetch {
+            effect_id,
+            body_json,
+            ..
+        } => {
+            assert_eq!(body_json, "20", "Call 2 must run before Call 3 (FIFO)");
+            effect_id
+        }
+        other => panic!("unexpected effect: {other:?}"),
+    };
+
+    // 4. Complete Call 2 -> automatically drains Call 3 (30)!
+    vm.deliver_response(eff2, "true").unwrap();
+    assert_eq!(vm.last_error(), None);
+    let eff3 = match vm.take_effects().pop().unwrap() {
+        actor_wasm_runtime::ir_bin::EffectIntent::Fetch {
+            effect_id,
+            body_json,
+            ..
+        } => {
+            assert_eq!(body_json, "30", "Call 3 must run second (FIFO)");
+            effect_id
+        }
+        other => panic!("unexpected effect: {other:?}"),
+    };
+    vm.deliver_response(eff3, "true").unwrap();
+    assert_eq!(vm.last_error(), None);
+    assert_eq!(vm.actors[0].state[0], Value::Text("20,30,".into()));
+}
+
+#[test]
+fn r2_eval_event_policy_evaluates_before_composing_short_circuit() {
+    let mut vm = Vm::new(single_actor_program(empty_actor("pol_comp"), vec![]));
+    let trap_policy = (
+        Expr::Binary {
+            op: BinaryOp::Gt,
+            lhs: Box::new(call("sqrt", vec![lit_num(-1.0)])),
+            rhs: Box::new(lit_num(0.0)),
+        },
+        lit_bool(false),
+    );
+    // Even when `composing == true`, policy expressions MUST evaluate and trap on MATH_DOMAIN!
+    assert_eq!(
+        vm.eval_event_policy(0, &trap_policy, &[], &Value::Null, "", true),
+        Err("MATH_DOMAIN".to_owned())
+    );
+    // Valid policy expressions return 0 flags when composing, and real flags when not composing.
+    let valid_policy = (lit_bool(true), lit_bool(true));
+    assert_eq!(
+        vm.eval_event_policy(0, &valid_policy, &[], &Value::Null, "", true),
+        Ok(0)
+    );
+    assert_ne!(
+        vm.eval_event_policy(0, &valid_policy, &[], &Value::Null, "", false)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn r2_crafted_wir_style_param_validation_legacy_v6_and_vdom_guards() {
+    // 1. Crafted v7 WIR with malicious unit, bad names, reserved prefixes, negative `fr`, non-finite, or out-of-range bounds MUST fail decode with ERR_INVALID_TAG.
+    let invalid_params = vec![
+        style_param(
+            "--x",
+            "px;background-image:url(https://evil.example)",
+            0.0,
+            100.0,
+        ),
+        style_param("--x", "em", 0.0, 100.0),
+        style_param("--x", "", 0.0, 100.0),
+        style_param("--", "px", 0.0, 100.0),
+        style_param("-x", "px", 0.0, 100.0),
+        style_param("x", "px", 0.0, 100.0),
+        style_param("--bad:name", "px", 0.0, 100.0),
+        style_param("--bad name", "px", 0.0, 100.0),
+        style_param("--lab-secret", "px", 0.0, 100.0),
+        style_param("--ifc-tag", "px", 0.0, 100.0),
+        style_param("--col", "fr", -1.0, 5.0),
+        style_param("--x", "px", f64::NAN, 10.0),
+        style_param("--x", "px", 0.0, f64::INFINITY),
+        style_param("--x", "px", -1_000_001.0, 10.0),
+        style_param("--x", "px", 0.0, 1_000_001.0),
+        style_param("--x", "px", 10.0, 5.0),
+    ];
+    for sp in invalid_params {
+        let p = single_actor_program(empty_actor("bad_sp"), vec![sp.clone()]);
+        let bytes = encode_program(&p);
+        assert_eq!(
+            decode_program(&bytes),
+            Err(ERR_INVALID_TAG),
+            "expected crafted StyleParam {sp:?} to be rejected"
+        );
+    }
+
+    // Crafted legacy v5 WIR with malicious unit or reserved name MUST also fail decode!
+    for sp in [
+        style_param("--x", "px;background:url(x)", 0.0, 1_000_000.0),
+        style_param("--lab-x", "px", 0.0, 1_000_000.0),
+        style_param("--ifc-x", "px", 0.0, 1_000_000.0),
+    ] {
+        let p = single_actor_program(empty_actor("bad_v5"), vec![sp.clone()]);
+        let bytes = encode_program_v5(&p);
+        assert_eq!(
+            decode_program(&bytes),
+            Err(ERR_INVALID_TAG),
+            "expected crafted legacy v5 StyleParam {sp:?} to be rejected"
+        );
+    }
+
+    // 2. Legacy WIR v6 decodes `style_params` with `min = 0.0` (NOT `-1_000_000.0`), rejecting negative values!
+    let mut v6_actor = empty_actor("v6_style");
+    v6_actor.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![("style:--gap".into(), lit_num(-5.0))],
+        children: vec![],
+    });
+    let v6_prog =
+        single_actor_program(v6_actor, vec![style_param("--gap", "px", 0.0, 1_000_000.0)]);
+    let v5_bytes = encode_program_v5(&v6_prog);
+    let mut v6_bytes = Vec::with_capacity(v5_bytes.len() + 1);
+    v6_bytes.extend_from_slice(&v5_bytes[..4]);
+    v6_bytes.extend_from_slice(&WIR_VERSION_V6.to_le_bytes());
+    v6_bytes.push(0u8); // ValueProfile::Bounded
+    v6_bytes.extend_from_slice(&v5_bytes[8..]);
+    let decoded_v6 = decode_program(&v6_bytes).expect("decode legacy v6");
+    assert_eq!(decoded_v6.style_params[0].min, 0.0);
+    assert_eq!(decoded_v6.style_params[0].max, 1_000_000.0);
+    let mut rt_v6 = Runtime::new();
+    let l_v6 = rt_v6.set_input_bytes(&v6_bytes).unwrap();
+    assert_eq!(rt_v6.load_program_from_input(l_v6), 1);
+    assert_eq!(rt_v6.mount(), ERR_RUNTIME);
+    assert_eq!(rt_v6.last_error(), Some("VALUE_REJECTED"));
+
+    // 3. `vdom.rs` guards: dynamic `style`, `STYLE`, and non-`--` `style:*` rejected with VALUE_REJECTED.
+    for attr in ["style", "STYLE", "style:color", "style:-x", "style:"] {
+        let mut a = empty_actor("bad_dyn_style");
+        a.view.push(Node::Element {
+            tag: "div".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![(attr.into(), lit_str("background:url(x)"))],
+            children: vec![],
+        });
+        let p = single_actor_program(a, vec![]);
+        let b = encode_program(&p);
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&b).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(
+            rt.mount(),
+            ERR_RUNTIME,
+            "expected dynamic attr {attr:?} to fail closed"
+        );
+        assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+    }
+
+    // 4. Defense-in-depth in `vdom.rs`: negative `fr` value rejected even if `Program` bypassed decoder!
+    let mut fr_actor = empty_actor("direct_fr");
+    fr_actor.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![("style:--track".into(), lit_num(-1.0))],
+        children: vec![],
+    });
+    let mut vm = Vm::new(single_actor_program(
+        fr_actor,
+        vec![style_param("--track", "fr", -10.0, 10.0)],
+    ));
+    let mut vdom = VdomEngine::new(1);
+    assert_eq!(
+        vdom.try_mount_all(&mut vm),
+        Err("VALUE_REJECTED".to_owned())
+    );
+}
+
+#[test]
+fn r2_static_svg_multibyte_utf8_no_panic_and_paint_whitespace_parity() {
+    // 1. Crafted static SVG `fill="éaé"` and `stroke="éaé"` MUST NOT panic on UTF-8 char boundary!
+    for attr in ["fill", "stroke"] {
+        for bad_utf8 in ["éaé", "  éaé", "éé", "日本語"] {
+            let mut actor = empty_actor("utf8_svg");
+            actor.view.push(Node::Element {
+                tag: "svg".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Element {
+                    tag: "rect".into(),
+                    attributes: vec![(attr.into(), bad_utf8.into())],
+                    binding: None,
+                    events: vec![],
+                    dynamic: vec![],
+                    children: vec![],
+                }],
+            });
+            let p = single_actor_program(actor, vec![]);
+            let b = encode_program(&p);
+            let mut rt = Runtime::new();
+            let len = rt.set_input_bytes(&b).unwrap();
+            assert_eq!(rt.load_program_from_input(len), 1);
+            assert_eq!(
+                rt.mount(),
+                ERR_RUNTIME,
+                "expected static {attr}={bad_utf8:?} to fail closed without panic"
+            );
+            assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+        }
+    }
+
+    // 2. Exact SVG `paint()` whitespace parity: NBSP (`\u{00a0}`) and form-feed (`\x0c`) MUST be rejected,
+    //    while ASCII `[' ', '\t', '\r', '\n']` remain accepted.
+    for attr in ["fill", "stroke", "stop-color"] {
+        for bad in [
+            "rgb(255,\u{00a0}0,0)",
+            "rgb(255, 0,\u{00a0}0)",
+            "rgb(\u{00a0}255, 0, 0)",
+            "rgb(255,\x0c0,0)",
+            "rgb(255\x0c0 0)",
+            "rgb(255 0 0 /\x0c0.5)",
+            "hsl(120\x0c50% 50%)",
+            "hsl(120,\u{00a0}50%, 50%)",
+            "rgba(255, 0, 0,\x0c0.5)",
+        ] {
+            assert_eq!(
+                validate_dynamic_svg_attr(attr, &Value::Text(bad.into())),
+                Err("VALUE_REJECTED"),
+                "expected {attr}={bad:?} to be rejected"
+            );
+        }
+        for ok in [
+            "rgb(\t255,\n 0,\r 128)",
+            "rgb(100%\t50%\n0%\r/\t50%)",
+            "hsl(180\t50%\n40% / 0.5)",
+        ] {
+            assert!(
+                validate_dynamic_svg_attr(attr, &Value::Text(ok.into())).is_ok(),
+                "expected {attr}={ok:?} to be accepted"
+            );
+        }
+    }
 }

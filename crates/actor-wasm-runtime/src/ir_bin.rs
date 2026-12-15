@@ -1423,9 +1423,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             let unit = d2.read_str()?;
             let min = d2.read_f64()?;
             let max = d2.read_f64()?;
-            if min > max {
-                return Err(ERR_INVALID_TAG);
-            }
+            validate_style_param(&name, &unit, min, max)?;
             Ok(StyleParam {
                 name,
                 unit,
@@ -1435,11 +1433,16 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         })?
     } else if version >= WIR_VERSION_V2 {
         d.read_vec(MAX_VEC_LEN, |d2| {
+            let name = d2.read_str()?;
+            let unit = d2.read_str()?;
+            let min = 0.0;
+            let max = 1_000_000.0;
+            validate_style_param(&name, &unit, min, max)?;
             Ok(StyleParam {
-                name: d2.read_str()?,
-                unit: d2.read_str()?,
-                min: -1_000_000.0,
-                max: 1_000_000.0,
+                name,
+                unit,
+                min,
+                max,
             })
         })?
     } else {
@@ -1456,6 +1459,27 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         actors,
         style_params,
     })
+}
+
+fn validate_style_param(name: &str, unit: &str, min: f64, max: f64) -> Result<(), i32> {
+    if !name.starts_with("--")
+        || name.len() < 3
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || name.starts_with("--lab-")
+        || name.starts_with("--ifc-")
+    {
+        return Err(ERR_INVALID_TAG);
+    }
+    if !matches!(unit, "px" | "%" | "rem" | "fr") {
+        return Err(ERR_INVALID_TAG);
+    }
+    let min_floor = if unit == "fr" { 0.0 } else { -1_000_000.0 };
+    if !min.is_finite() || !max.is_finite() || min > max || max > 1_000_000.0 || min < min_floor {
+        return Err(ERR_INVALID_TAG);
+    }
+    Ok(())
 }
 
 pub fn decode_event_input(bytes: &[u8]) -> Result<EventInput, i32> {
