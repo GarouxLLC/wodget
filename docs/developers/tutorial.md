@@ -18,10 +18,12 @@ they reset on reload and are not a remote database or persistent secret store.
 
 ## 1. Prerequisites and first check
 
-Use a Rust toolchain supporting the repository's Rust 2024 edition and current
-source syntax. Run commands from the repository root. `--locked` uses Cargo.lock;
-the first build may need dependency downloads. Add `--offline` once dependencies
-are available. No Node, npm, TypeScript or Python tooling is required.
+Use the repository's pinned Rust toolchain (`1.99.1`, edition 2024) and the
+local WebAssembly runtime directory (`dist-runtime`, built with
+`wasm32-wasip1` in [setup](setup.md)). Run commands from the repository root.
+`--locked` uses `Cargo.lock`; the first build may need dependency downloads.
+Add `--offline` once dependencies are available. No Node, npm, TypeScript or
+Python tooling is required.
 
 The complete files are already in [examples/developer-guide](../../examples/developer-guide).
 Check them before running:
@@ -208,15 +210,19 @@ here for teaching; real approval must come from the environment owner.
 cargo run --locked -- fmt --write examples/developer-guide/app.wodget examples/developer-guide/ui/panel.wodget
 cargo run --locked -- fmt --check examples/developer-guide/app.wodget examples/developer-guide/ui/panel.wodget
 
-# Emit the bare checked application.
-cargo run --locked -- compile-web examples/developer-guide/app.wodget examples/developer-guide/policy.json dist-first-app
+# Emit the standalone WebAssembly application (0 B app.js, 0 B ses.js).
+cargo run --locked -- --runtime-dir=dist-runtime compile-wasm examples/developer-guide/app.wodget examples/developer-guide/policy.json dist-first-app
 
 # Keep this process running and open http://127.0.0.1:4400/.
 cargo run --locked -- serve dist-first-app 4400
 ```
 
 Choose another port if 4400 is occupied. Stop the foreground server with Ctrl+C.
-The local development host is not a production deployment setup.
+The local development host detects standalone WebAssembly bundles automatically,
+serves allowlisted bundle files and `.wasm` runtimes under a strict
+`'wasm-unsafe-eval'` CSP, and is not a production deployment setup. If you need
+the legacy JavaScript + SES target instead, see
+[Build, test and integrate](building.md#legacy-javascript--ses-target).
 
 Try saving a note: only the saved-note display changes. Then change the
 announcement and publish it: the second actor's board changes. The note does not
@@ -234,11 +240,15 @@ cargo run --locked -- ast examples/developer-guide/app.wodget
 cargo run --locked -- ir examples/developer-guide/app.wodget examples/developer-guide/policy.json
 ```
 
-The compiled directory also includes `flow-contract.evidence.json`, `ast.json`,
-`ir.json` and `modules.json`. The evidence file records the identity of the flow
-contract and its status. `compile-web` reads no contract, so the status there is
-`not_requested`. The AST/IR contain source literals; do not treat generated
-inspection files as redacted data exports.
+The standalone WebAssembly output directory contains `index.html`, `app.css`,
+`app.wir` (deterministic binary IR), `dom-shell.mjs`, `manifest.json`,
+`flow-contract.evidence.json`, `modules.json`, and the runtime `.wasm` modules
+copied from `--runtime-dir` (`actor_wasm_runtime_core.wasm` or
+`actor_wasm_runtime.wasm`, plus `fetch_broker_wasm.wasm`), with **0 B `app.js`**
+and **0 B `ses.js`**. The evidence file and `manifest.json` record the flow
+contract's identity and status. Because section 5 ran `compile-wasm` without
+`--flow-contract`, the status there is `not_requested`. The AST/IR commands
+print source literals; do not treat inspection output as redacted data exports.
 
 ## 7. State a flow rule and make the compiler reject a leak
 
@@ -271,7 +281,8 @@ source.
 
 The contract selects one source, what the user types at the input site
 `actor:editor/draft`, and one sink, the argument of `post_message`, and forbids
-the edge between them. Check the program against it:
+the edge between them. Check the program against it (you can also pass the same
+`--flow-contract` flag directly to `compile-wasm` or `compile-wasm-embed`):
 
 ```powershell
 cargo run --locked -- --flow-contract=examples/developer-guide/flow.contract.json check examples/developer-guide/app.wodget examples/developer-guide/policy.json

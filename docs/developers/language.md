@@ -105,8 +105,9 @@ result unions:
 
 For a provider result whose error variants all carry `Problem`,
 `match (reply) { Status200(page) => page.total; _(e) => e.status; }`
-can replace many identical error arms. The default remains one AST/IR arm and one
-JavaScript `default:` case; it is not expanded per status. Flow checking
+can replace many identical error arms. The default remains one AST/IR arm (one
+match branch in `app.wir`, or one JavaScript `default:` case in the legacy JS
+target); it is not expanded per status. Flow checking
 conservatively treats a default-bound payload as depending on the whole
 scrutinee, losing payload field/variant precision while retaining tag control
 dependencies.
@@ -396,9 +397,10 @@ start when the host and the program do not name the same profile. It says
 nothing about what the document displays, marks no value private, does not
 authenticate the host and does not establish that the screen is physically
 isolated; the host remains a trusted boundary. Only neutral admission under
-`web-uix-1` (`providers-check`, `providers-compile --experimental`) admits a
-source that carries it. `check` and `compile` reject it with `UIX_PROFILE` at
-the declaration, so no flow contract can be checked for such a program
+`web-uix-1` (`providers-check`, `--target=wasm providers-compile`, or legacy
+`providers-compile --experimental`) admits a source that carries it. `check`,
+`compile-wasm`, and legacy `compile` reject it with `UIX_PROFILE` at the
+declaration, so no flow contract can be checked for such a program
 (see [the build chapter](building.md#host-contract-declaration)).
 
 Reusable `behavior` definitions package local state/resources/actions behind

@@ -31,9 +31,11 @@ fn content_type(path: &Path) -> &'static str {
         Some("css") => "text/css; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("wasm") => "application/wasm",
+        Some("wir") => "application/octet-stream",
         Some("json") => "application/json",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
+        Some("ttf") => "font/ttf",
         Some("woff2") => "font/woff2",
         _ => "text/plain; charset=utf-8",
     }
@@ -90,6 +92,7 @@ fn respond(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
             &mut stream,
             "405 Method Not Allowed",
             "text/plain; charset=utf-8",
+            "no-store",
             b"Method not allowed\n",
             false,
         );
@@ -98,7 +101,15 @@ fn respond(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
     match resolve(root, target) {
         Some(file) => {
             let body = fs::read(&file)?;
-            write(&mut stream, "200 OK", content_type(&file), &body, head)
+            let cache = cache_control(&file);
+            write(
+                &mut stream,
+                "200 OK",
+                content_type(&file),
+                cache,
+                &body,
+                head,
+            )
         }
         None => {
             let body = fs::read(root.join("404.html")).unwrap_or_else(|_| b"Not found\n".to_vec());
@@ -106,6 +117,7 @@ fn respond(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
                 &mut stream,
                 "404 Not Found",
                 "text/html; charset=utf-8",
+                "no-store",
                 &body,
                 head,
             )
@@ -113,16 +125,26 @@ fn respond(mut stream: TcpStream, root: &Path) -> std::io::Result<()> {
     }
 }
 
+fn cache_control(path: &Path) -> &'static str {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("wasm" | "wir" | "ttf" | "woff2" | "svg" | "png" | "mjs" | "css") => {
+            "public, max-age=300"
+        }
+        _ => "no-store",
+    }
+}
+
 fn write(
     stream: &mut TcpStream,
     status: &str,
     mime: &str,
+    cache: &str,
     body: &[u8],
     head: bool,
 ) -> std::io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: {cache}\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
         body.len()
     )?;
     if !head {
@@ -156,5 +178,19 @@ mod tests {
             assert_eq!(resolve(&root, target), None, "{target}");
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn content_types_cover_wasm_bundle_assets() {
+        assert_eq!(
+            content_type(Path::new("app.wir")),
+            "application/octet-stream"
+        );
+        assert_eq!(content_type(Path::new("actor.wasm")), "application/wasm");
+        assert_eq!(
+            content_type(Path::new("dom-shell.mjs")),
+            "text/javascript; charset=utf-8"
+        );
+        assert_eq!(content_type(Path::new("Outfit-Regular.ttf")), "font/ttf");
     }
 }

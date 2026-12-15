@@ -21,19 +21,30 @@ A permissive policy can authorize an undesirable effect.
 A compiler or host bug can violate the intended contract. Server authorization,
 artifact integrity and operational controls remain necessary.
 
-The shared graph checker now has narrowly scoped Verus results for slice
-preservation, certificate coverage, graph exclusion and witness replay. Ordinary
-compiler analysis calls that same Rust implementation. This does not prove that
-lowering includes every browser dependency or that JavaScript refines the graph.
+The shared graph checker (`crates/flow-kernel-checked/`) has narrowly scoped
+Verus results (`FG-01..04`) for slice preservation, certificate coverage, graph
+exclusion and witness replay. Ordinary compiler analysis calls that same Rust
+implementation. This does not prove that lowering includes every browser
+dependency or that emitted WebAssembly bytecode or JavaScript refines the graph.
 Production-derived evidence, build/dependency identity gates and browser
 correspondence tests are tracked separately in
 [the formal-work ledger](../../verification/README.md) and
 [compiler evidence](../../verification/flow-kernel/compiler-evidence.md).
-The executable actor-fetch reference model has Verus results for authority
-preservation, dispatch authorization and trace mediation (FM-01..03). Its
-corollary for the JavaScript runtime remains conditional on documented,
-unproved runtime and host premises. No whole-compiler security or
-noninterference result is claimed.
+The executable actor-fetch reference model (`crates/fetch-boundary-checked/`)
+has Verus results for authority preservation, dispatch authorization and trace
+mediation (`FM-01..03`). Its plan checker (`effect_plan::check_plan`) runs in
+the compiler, and its `O(1)` incremental `Machine::step` compiles unmodified
+into `fetch_broker_wasm.wasm` for the primary WebAssembly target. The actor VM
+(`crates/actor-wasm-runtime/`), declarative gateway capability runtime
+(`crates/gateway-capability-wasm/`), compiler backends, and `dom-shell.mjs` are
+C1 test evidence only — not formally proved. Runtime results remain conditional
+on explicit, unproved runtime and host premises: **`W-A1..W-A4`** for
+WebAssembly bundles (`pn3.embed.wasm.confined.v1`, see
+[the WebAssembly target reference](../wasm-target.md)) and **`F-A1..F-A6`** for
+legacy JavaScript + SES bundles. No whole-compiler, IR-lowering,
+JavaScript-refinement, noninterference or production-security claim follows from
+these proofs. Server-side authorization always remains required on any real
+backend.
 
 The proposed [actor/capability boundary specification](../actor-capability-boundary-spec.md)
 develops two stronger, unproved targets: every boundary operation must be mediated
@@ -60,9 +71,10 @@ For each action or resource, distinguish:
 
 The language/compiler and host implement checks for the first two within their
 model. The compiler checks the third only against a flow contract passed to
-`check`, and only for the rules that contract states. Without a contract no flow
-rule is checked. The backend server must enforce the fourth. Hiding a button,
-assigning an actor name, or passing client-side validation does not answer it.
+`check`, `compile-wasm`, or `compile-wasm-embed`, and only for the rules that
+contract states. Without a contract no flow rule is checked. The backend server
+must enforce the fourth. Hiding a button, assigning an actor name, or passing
+client-side validation does not answer it.
 
 ## Actors are authority principals inside the app
 
@@ -106,17 +118,20 @@ would move authority into the string's meaning and defeat the intended boundary.
 
 ## Flow rules are stated in a flow contract
 
-No flow check runs by default: a flow rule is checked only when you pass a flow
-contract to `check`, and only the rules that contract states are checked.
+No flow check runs by default: a flow rule is checked only when you pass
+`--flow-contract=FILE` to `check`, `compile-wasm`, or `compile-wasm-embed`, and
+only the rules that contract states are checked.
 
-`--flow-contract` is read only by `check`, so:
+Other commands reject `--flow-contract` rather than silently ignoring it, so:
 
-- No flow rule is checked on a provider-neutral build. `providers-check` and
-  `providers-compile --experimental` read no contract.
+- No flow rule is checked on a provider-neutral build (`--target=wasm providers-compile`,
+  `--provider-package`/`--provider-approval`, `providers-check`, or legacy
+  `providers-compile --experimental`) or on legacy `compile`, `compile-web`, and
+  `compile-web-static` runs.
 - No flow rule is checked on a source that carries
-  `browser host contract trusted_document_observers;`. `check` and `compile`
-  reject that source with `UIX_PROFILE`; only neutral admission under
-  `web-uix-1` admits it.
+  `browser host contract trusted_document_observers;`. `check`, `compile-wasm`,
+  and legacy `compile` reject that source with `UIX_PROFILE`; only neutral
+  admission under `web-uix-1` admits it.
 
 The host contract declaration states a requirement on the embedding host. It
 says nothing about what the document displays and does not authenticate the
@@ -180,16 +195,20 @@ fails the check. Exceeding an analysis budget is `FLOW_CONTRACT_INCOMPLETE`,
 never a pass.
 
 `checked` covers the flows the contract forbids; a flow the contract does not
-forbid is not checked. The analysis runs on the standalone `check` path. Its
+forbid is not checked. The analysis runs on `check`, `compile-wasm`, and
+`compile-wasm-embed` when `--flow-contract=FILE` is supplied. Its
 [stated limits](../flow-contract-analysis.md#5-stated-limits) list the
 dependencies known not to be followed, and
 [the analysis as implemented](../flow-contract-analysis.md) describes what the
 graph follows.
 
-Only `check` reads a contract. The compile commands accept none, emit no flow
-graph and write `flow-contract.evidence.json` with the status `not_requested`.
-End-to-end whole-compiler correspondence theorems are not
-implemented guarantees.
+When you run `compile-wasm` or `compile-wasm-embed` with `--flow-contract=FILE`,
+compilation fails closed on any violation and records the checked contract
+identity and `checked` status in `flow-contract.evidence.json` and
+`manifest.json`. Without `--flow-contract` (and on legacy `compile` /
+`compile-web` commands, which accept no contract), no flow graph is emitted and
+`flow-contract.evidence.json` records `not_requested`. End-to-end
+whole-compiler correspondence theorems are not implemented guarantees.
 
 ## The flow check is static; freshness is runtime
 
@@ -204,24 +223,66 @@ They do not replace a flow-contract check. Runtime schema validation and the
 capability broker likewise remain necessary at host/provider boundaries even
 after source admission.
 
-## What the execution modes mean
+## WebAssembly security boundary and execution modes
+
+Wodget's primary compilation target (`compile-wasm` / `compile-wasm-embed` /
+`--target=wasm`) separates actor execution, network mediation, and DOM rendering
+into three distinct planes with **0 B `app.js`** and **0 B `ses.js`**:
+
+1. **WebAssembly Actor VM (`actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm` + `app.wir`)**:
+   Actors execute from deterministic `WIR1` bytecode inside isolated WASM linear
+   memory with zero `fetch`, DOM, `window`, or `eval` imports (only four no-op
+   WASI preview1 shims). Within a single mount, actors currently run inside one
+   shared actor VM instance with per-actor state/scope tables and per-actor
+   broker grants (`actor_id = actor_idx + 1`), while WebAssembly linear-memory
+   isolation separates the **Actor VM**, the **Fetch Broker WASM**, and each
+   **Confined Capability WASM** invocation.
+2. **Verus-Verified WASM Fetch Broker (`fetch_broker_wasm.wasm`)**:
+   A separate WASM linear-memory instance compiling the unmodified `O(1)`
+   `Machine::step` from `crates/fetch-boundary-checked/` (`FM-01..03`). It
+   enforces independent declared vs. operator-approved per-actor grants,
+   one-shot invocation custody, lifetime/generation cancellation and disposal,
+   distinct approved origin IDs, request shape/method/query/header/byte budgets,
+   and `broker_check_data` data-only return verification.
+3. **Thin Tree-Shaken DOM Shell (`dom-shell.mjs`) and Dual Injected Capabilities**:
+   Emits only the host adapters the program uses, with zero compiled actor JS,
+   zero `ses.js`, zero `eval`/`Function`/`innerHTML`, and a strict standalone
+   CSP (`script-src 'self' 'wasm-unsafe-eval'`, with zero JavaScript
+   `'unsafe-eval'`). Hosts mounting `dom-shell.mjs` can inject two capability
+   kinds in the same app without SES:
+   - **Confined WebAssembly capabilities (`Trust::ConfinedWasm`, `kind: "wasm"`)**:
+     Preloaded and authenticated during `mount()` before actor startup,
+     SHA-256 digest-pinned (`source_digest`), import-table checked via
+     `WebAssembly.Module.imports` against `allowed_imports` (rejecting ambient
+     imports such as `env.fetch`), and instantiated in a fresh WASM linear-memory
+     instance per invocation behind `fetch_broker_wasm.wasm`. Bundles using only
+     `confined_wasm` (or no external neutral providers) and fetch-free adapters
+     classify as `applicable_conditional` under `pn3.embed.wasm.confined.v1`,
+     conditional on the explicit unproved premises `W-A1..W-A4`.
+   - **Trusted-host JavaScript capabilities (`Trust::TrustedHost`, `kind: "js"`)**:
+     Receive deeply frozen data-only arguments and a one-shot brokered
+     `ctx.transport.fetch` with `broker_check_data` return checks, but execute as
+     host-trusted JavaScript (not confined by SES; classified `ineligible` with
+     `trusted_provider` under `pn3.embed.wasm.confined.v1`).
 
 | Mode | Actor execution | Relevant limit |
 | --- | --- | --- |
-| Normal checked web output | Pinned SES compartments with actor-bound APIs | Trusts SES, compiler, host broker/renderer and intact artifacts. |
-| Static checked web output | Statically emitted actor functions, with intrinsic hardening and actor-bound APIs | No `Compartment.evaluate` path; it is not arbitrary-JavaScript compartment confinement. |
+| **WebAssembly standalone (`compile-wasm`)** | Zero-dependency WASM actor VM (`app.wir`) + Verus-verified `fetch_broker_wasm.wasm` + tree-shaken `dom-shell.mjs`; `0 B app.js`, `0 B ses.js`, `'wasm-unsafe-eval'` CSP (no JS `'unsafe-eval'`) | Conditional on unproved `W-A1..W-A4` premises (WASM engine isolation, unproved IR lowering and actor VM, unproved `dom-shell.mjs`, intact host/bundle). |
+| **WebAssembly embeddable (`compile-wasm-embed`)** | Same WASM isolation without `index.html`, mounted by a host via `mount(rootEl, hostEnv)` with dual `confined_wasm` and `trusted_host` capability injection | Conditional on `W-A1..W-A4` when exclusively `confined_wasm` with fetch-free adapters; `trusted_host` JS capabilities remain host-trusted. |
+| **Legacy JavaScript + SES (`compile-web` / `compile`)** | Pinned SES compartments (`ses.js`) with actor-bound APIs; requires `'unsafe-eval'` CSP | Legacy compatibility target. Conditional on unproved `F-A1..F-A6` premises; trusts SES, compiler, host broker/renderer and intact artifacts. |
+| **Legacy static JavaScript (`compile-web-static`)** | Statically emitted actor functions in one JS realm, with intrinsic hardening and actor-bound APIs | No `Compartment.evaluate` path; not equivalent to WASM linear-memory isolation or separate SES compartments. |
 | Proposed worker-static backend | Dedicated workers and message-mediated effects | Design only; do not rely on it as an implemented mode. |
 
-The static path supports no-eval deployment without dynamic JavaScript evaluation. Static JavaScript in
-one realm is not equivalent to separate SES compartments. Dedicated workers would
-also retain ambient browser facilities unless separately constrained; they would
-not automatically prove capability confinement or noninterference.
+See [the WebAssembly target reference](../wasm-target.md) for the complete
+`W-A1..W-A4` premise table, `pn3.embed.wasm.confined.v1` classification rules,
+and C1 boundary-hardening evidence.
 
 HTML is constructed through host DOM operations. Interpolated values become text,
 not raw markup. CSS is checked but global, and the shared DOM is not an OS security
-boundary. The model does not prove absence of timing, layout, exception, resource
-exhaustion or other covert channels. Browser scripts outside the admitted runtime
-are part of the deployment threat model.
+boundary. Neither the WebAssembly target nor the legacy JavaScript + SES target
+proves absence of timing, layout, exception, resource exhaustion or other covert
+channels. Browser scripts outside the admitted runtime are part of the
+deployment threat model.
 
 ## Keep agent development and policy approval separate
 
@@ -234,7 +295,8 @@ A practical workflow is:
 3. Give the agent the policy as a fixed constraint, plus the desired behavior and
    representative success/failure cases.
 4. Let it edit `.wodget` source and reusable modules, then run formatting and
-   admission, passing the flow contract to `check`.
+   admission, passing the flow contract to `check` (and to `compile-wasm` /
+   `compile-wasm-embed` when producing the bundle).
 5. Exercise the emitted application in a real browser, including stale results,
    invalid inputs, disposal, refusal and unknown mutation outcomes.
 6. Review source and the result of each contract rule. If authority or a

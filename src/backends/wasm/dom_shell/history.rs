@@ -8,10 +8,19 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   // ---- Route URL parsing & formatting for history_* ----
   function routeSpecs(cfg) {
     if (!cfg || !cfg.routes) return [];
+    if (Array.isArray(cfg.routes)) {
+      return cfg.routes.map((spec) => {
+        const segs = Array.isArray(spec.segments)
+          ? spec.segments.map((s) => (s && s.field != null ? ':' + s.field : String((s && s.literal) || '')))
+          : [];
+        const literals = segs.filter((s) => !s.startsWith(':')).length;
+        return { tag: spec.tag, payload: !!spec.payload, query: spec.query || {}, segs, literals };
+      });
+    }
     const entries = Object.entries(cfg.routes).map(([tag, spec]) => {
-      const segs = spec.path === '/' ? [] : spec.path.slice(1).split('/');
+      const segs = !spec.path || spec.path === '/' ? [] : spec.path.slice(1).split('/');
       const literals = segs.filter((s) => !s.startsWith(':')).length;
-      return { tag, spec, segs, literals };
+      return { tag, payload: null, query: spec.query || {}, segs, literals };
     });
     entries.sort((a, b) => b.literals - a.literals);
     return entries;
@@ -26,7 +35,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
     if (rel.length > 1 && rel.endsWith('/')) rel = rel.slice(0, -1);
     const parts = rel === '/' ? [] : rel.slice(1).split('/').map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
     const params = new URLSearchParams(search || '');
-    for (const { tag, spec, segs } of routeSpecs(cfg)) {
+    for (const { tag, payload: hasDeclaredPayload, query: qSpec, segs } of routeSpecs(cfg)) {
       if (segs.length !== parts.length) continue;
       const payload = {};
       let ok = true;
@@ -35,10 +44,29 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
         else if (segs[i] !== parts[i]) { ok = false; break; }
       }
       if (!ok) continue;
-      const qSpec = spec.query || {};
-      for (const [qk, field] of Object.entries(qSpec)) payload[field] = params.has(qk) ? params.get(qk) : null;
-      const hasFields = Object.keys(payload).length > 0;
-      return { route: { tag, value: hasFields ? payload : null } };
+      for (const [qk, qDef] of Object.entries(qSpec)) {
+        const field = (qDef && typeof qDef === 'object') ? qDef.field : qDef;
+        const kind = (qDef && typeof qDef === 'object') ? qDef.kind : 'text';
+        if (!params.has(qk)) {
+          payload[field] = null;
+        } else {
+          const raw = params.get(qk);
+          if (kind === 'number') {
+            let parsed;
+            try { parsed = JSON.parse(raw); } catch { ok = false; break; }
+            if (typeof parsed !== 'number' || !Number.isFinite(parsed)) { ok = false; break; }
+            payload[field] = parsed;
+          } else if (kind === 'bool') {
+            if (raw !== 'true' && raw !== 'false') { ok = false; break; }
+            payload[field] = raw === 'true';
+          } else {
+            payload[field] = raw;
+          }
+        }
+      }
+      if (!ok) continue;
+      const usePayload = hasDeclaredPayload !== null ? hasDeclaredPayload : Object.keys(payload).length > 0;
+      return { route: { tag, value: usePayload ? payload : null } };
     }
     if (cfg && cfg.fallback) return { route: { tag: cfg.fallback, value: null } };
     return { route: null };
@@ -47,14 +75,16 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   function formatRouteUrl(cfg, route) {
     const base = config.base_path || '/';
     const trimBase = base.endsWith('/') ? base.slice(0, -1) : base;
-    const spec = cfg && cfg.routes && route && cfg.routes[route.tag];
+    if (!cfg || !cfg.routes || !route) return base;
+    const spec = routeSpecs(cfg).find((entry) => entry.tag === route.tag);
     if (!spec) return base;
     const val = (route && route.value) || {};
-    const path = spec.path === '/'
+    const path = spec.segs.length === 0
       ? '/'
-      : '/' + spec.path.slice(1).split('/').map((s) => s.startsWith(':') ? encodeURIComponent(String(val[s.slice(1)] ?? '')) : s).join('/');
+      : '/' + spec.segs.map((s) => (s.startsWith(':') ? encodeURIComponent(String(val[s.slice(1)] ?? '')) : s)).join('/');
     const q = new URLSearchParams();
-    for (const [qk, field] of Object.entries(spec.query || {})) {
+    for (const [qk, qDef] of Object.entries(spec.query || {})) {
+      const field = (qDef && typeof qDef === 'object') ? qDef.field : qDef;
       if (val[field] !== null && val[field] !== undefined && val[field] !== '') q.set(qk, String(val[field]));
     }
     const qs = q.toString();
@@ -68,11 +98,20 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   };
 
   function notifyHistoryWatchers() {
+    if (stats.disposed) return;
     const loc = historyApi.location();
     for (const [id, watcher] of Array.from(historyWatchers.entries())) {
       deliverJson(id, parseRouteUrl(watcher.cfg, loc.pathname, loc.search));
     }
   }
+  const onHistoryPopState = () => {
+    if (stats.disposed) {
+      window.removeEventListener('popstate', onHistoryPopState);
+      return;
+    }
+    notifyHistoryWatchers();
+  };
+  window.addEventListener('popstate', onHistoryPopState);
 
   async function allowNavigation() {
     for (const g of Array.from(navGuards)) {

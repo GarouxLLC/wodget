@@ -1,12 +1,15 @@
 //! In-memory compilation for browser hosts.
 //!
 //! A request carries an entry file, a map of module sources and a language
-//! policy, and optionally a flow contract. The response carries either the
-//! emitted files or diagnostics, and the contract's rule statuses. This uses
-//! the same linker, checker, flow-contract analysis and web backend as
-//! `check --flow-contract` and `compile-web`; only the acquisition differs:
-//! sources come from the request instead of the file system, and programs that
-//! declare assets are rejected because no asset bytes are supplied.
+//! policy, and optionally a flow contract and compilation target (`wasm` by
+//! default, or `web` for legacy JS+SES compatibility). The response carries
+//! either the emitted files (plus base64-encoded binary contents such as
+//! `app.wir`) or diagnostics, and the contract's rule statuses. This uses the
+//! same linker, checker, flow-contract analysis, WASM backend and web backend
+//! as `check --flow-contract`, `compile-wasm` and `compile-web`; only the
+//! acquisition differs: sources come from the request instead of the file
+//! system, and programs that declare assets are rejected because no asset bytes
+//! are supplied.
 //!
 //! A `discover` request lists what a flow contract may name in the program:
 //! its named input sites and its capabilities. It reads no policy.
@@ -20,6 +23,7 @@ use wodget::{
     language::ast::OperationKind,
     limits::CompilerLimits,
     modules,
+    wasm::{self, WasmEmitOptions},
     web::{ApplicationBase, profile::Profile},
 };
 
@@ -33,6 +37,9 @@ pub struct Request {
     /// `compile` (default) or `discover`.
     #[serde(default)]
     pub operation: Option<String>,
+    /// Compilation target: `wasm` (default) or `web`.
+    #[serde(default)]
+    pub target: Option<String>,
     /// Entry file name within `sources`, for example `app.wodget`.
     pub entry: String,
     /// Module sources by relative path. Imports resolve within this map only.
@@ -58,8 +65,11 @@ pub struct Request {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Response {
     Compiled {
+        target: String,
         files: BTreeMap<String, String>,
         binary_files: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        binary_contents: BTreeMap<String, String>,
         warnings: Vec<Diagnostic>,
         flow: Flow,
     },
@@ -176,7 +186,62 @@ fn link(request: &Request) -> Result<modules::LinkedProgram, Diagnostic> {
 /// of the request's sources.
 pub const CONTRACT_FILE: &str = "flow.contract.json";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Wasm,
+    Web,
+}
+
+impl Target {
+    fn parse(raw: Option<&str>) -> Result<Self, Diagnostic> {
+        match raw {
+            None | Some("wasm") => Ok(Self::Wasm),
+            Some("web") => Ok(Self::Web),
+            Some(other) => Err(Diagnostic::new(
+                "REQUEST_FORMAT",
+                format!("unknown target {other}; expected wasm or web"),
+                1,
+                1,
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Wasm => "wasm",
+            Self::Web => "web",
+        }
+    }
+}
+
+const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard RFC 4648 base64 encoder with `=` padding.
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(BASE64_TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(BASE64_TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(BASE64_TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
 fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
+    let target = Target::parse(request.target.as_deref())?;
     let policy = Policy::from_json(request.policy.as_deref().ok_or_else(|| {
         Diagnostic::new("REQUEST_FORMAT", "a compile request needs a policy", 1, 1)
     })?)?;
@@ -206,38 +271,86 @@ fn compile_checked(request: &Request) -> Result<Response, Diagnostic> {
             status: "not_requested".into(),
             rules: vec![],
         },
-        Some(contract) => {
-            match linked.check_profile_with_contract(
+        Some(contract) => match linked.check_profile_with_contract(
+            &policy,
+            profile,
+            ContractOptions::new(contract),
+        ) {
+            Ok(checked) => Flow::of(
+                checked.flow_contract_identity().to_owned(),
+                checked.flow_contract(),
+            ),
+            Err(failure) => {
+                return Ok(match failure.report {
+                    Some(report) => Response::Rejected {
+                        flow: Some(Flow::of(contract.identity(), &report)),
+                        diagnostics: report.diagnostics,
+                    },
+                    None => Response::Rejected {
+                        diagnostics: vec![failure.diagnostic],
+                        flow: None,
+                    },
+                });
+            }
+        },
+    };
+
+    match target {
+        Target::Wasm => {
+            let options = WasmEmitOptions {
+                base,
+                ..WasmEmitOptions::default()
+            };
+            let bundle = wasm::compile_wasm_linked(
+                &linked,
                 &policy,
                 profile,
-                ContractOptions::new(contract),
-            ) {
-                Ok(checked) => Flow::of(
-                    checked.flow_contract_identity().to_owned(),
-                    checked.flow_contract(),
-                ),
-                Err(failure) => {
-                    return Ok(match failure.report {
-                        Some(report) => Response::Rejected {
-                            flow: Some(Flow::of(contract.identity(), &report)),
-                            diagnostics: report.diagnostics,
-                        },
-                        None => Response::Rejected {
-                            diagnostics: vec![failure.diagnostic],
-                            flow: None,
-                        },
-                    });
-                }
+                contract.as_ref().map(ContractOptions::new),
+                &options,
+            )
+            .map_err(|failure| failure.diagnostic)?;
+
+            let mut files = bundle.extra_text_files;
+            files.insert("app.css".to_owned(), bundle.app_css);
+            files.insert("dom-shell.mjs".to_owned(), bundle.dom_shell_mjs);
+            files.insert("manifest.json".to_owned(), bundle.manifest_json);
+            if let Some(index_html) = bundle.index_html {
+                files.insert("index.html".to_owned(), index_html);
             }
+
+            let mut binary_contents = BTreeMap::new();
+            binary_contents.insert("app.wir".to_owned(), encode_base64(&bundle.app_wir));
+            for (name, bytes) in bundle.binary_files {
+                binary_contents.insert(name, encode_base64(&bytes));
+            }
+            let binary_files = binary_contents.keys().cloned().collect();
+
+            Ok(Response::Compiled {
+                target: target.name().into(),
+                files,
+                binary_files,
+                binary_contents,
+                warnings: bundle.warnings,
+                flow,
+            })
         }
-    };
-    let artifacts = linked.compile_profile_at(&policy, false, profile, &base)?;
-    Ok(Response::Compiled {
-        binary_files: artifacts.binary_files.keys().cloned().collect(),
-        warnings: artifacts.warnings,
-        files: artifacts.files,
-        flow,
-    })
+        Target::Web => {
+            let artifacts = linked.compile_profile_at(&policy, false, profile, &base)?;
+            let mut binary_contents = BTreeMap::new();
+            for (name, bin) in &artifacts.binary_files {
+                binary_contents.insert(name.clone(), encode_base64(bin.bytes()));
+            }
+            let binary_files = artifacts.binary_files.keys().cloned().collect();
+            Ok(Response::Compiled {
+                target: target.name().into(),
+                files: artifacts.files,
+                binary_files,
+                binary_contents,
+                warnings: artifacts.warnings,
+                flow,
+            })
+        }
+    }
 }
 
 /// The named input sites and capabilities of a linked program, as the
@@ -288,4 +401,22 @@ pub fn handle(input: &[u8]) -> Vec<u8> {
         }
     };
     serde_json::to_vec(&response).expect("responses serialize")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::encode_base64;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
+        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(encode_base64(b"WIR1"), "V0lSMQ==");
+        assert_eq!(encode_base64(&[0x00, 0x10, 0x83, 0xff]), "ABCD/w==");
+    }
 }

@@ -23,15 +23,27 @@ pub struct Options {
     pub base: String,
 }
 
+/// Prebuilt WebAssembly runtime modules published once under `runtime/`.
+pub struct WasmRuntimes {
+    /// Slim actor VM (`crates/actor-wasm-runtime` with `--no-default-features`).
+    pub actor_core: Vec<u8>,
+    /// Full actor VM with document engine (`crates/actor-wasm-runtime` default features).
+    pub actor_full: Vec<u8>,
+    /// Verus-verified fetch broker (`crates/fetch-broker-wasm`).
+    pub broker: Vec<u8>,
+}
+
 /// Compiler results the CLI obtains before assembling the site.
 pub struct Demo {
     /// Standard output of `check` for the Hello World source and policy,
     /// checked against its flow contract.
     pub check_output: String,
-    /// The site app (`site/app/`) compiled by `providers-compile`.
+    /// The site app (`site/app/`) compiled to WebAssembly by `providers-compile`.
     pub app: AppBundle,
     /// The browser compiler, `crates/wodget-wasm` built for wasm32-wasip1.
     pub wasm: Vec<u8>,
+    /// Shared WebAssembly runtime modules published under `runtime/`.
+    pub runtimes: WasmRuntimes,
     /// The version and diagnostic codes, read once so the app and the static
     /// pages agree.
     pub catalog: Catalog,
@@ -90,13 +102,13 @@ fn package_version(manifest: &str) -> Option<&str> {
     None
 }
 
-/// A compiled provider-neutral module and the environment its host page
-/// presents at mount.
+/// A compiled provider-neutral WebAssembly bundle (`manifest.json`, `app.wir`,
+/// `app.css`, `dom-shell.mjs`, and declared assets/licenses).
 pub struct AppBundle {
-    /// Digest-checked bundle entries by relative path (`app.mjs`, `app.css`, ...).
+    /// Digest-checked bundle entries by relative path (`manifest.json`, `app.wir`, `app.css`, `dom-shell.mjs`, ...).
     pub files: BTreeMap<String, Vec<u8>>,
-    /// Approval digest, implementation digest and host plans, as JSON.
-    pub environment: String,
+    /// Runtime profile required by the compiled app (`"core"` or `"full"`).
+    pub runtime_profile: String,
 }
 
 /// Paths of the site app. Both serve the same host page; the app reads the
@@ -119,16 +131,17 @@ const HOST_STYLE: &str = include_str!("../assets/host.css");
 const HOST_COMPILER: &str = include_str!("../host/compiler.mjs");
 const HOST_PREVIEW: &str = include_str!("../host/preview.js");
 
-/// The app host may evaluate the SES-confined module and compile WebAssembly
-/// (`'unsafe-eval'`), fetch same-origin files such as the compiler, and frame
-/// its own sandboxed preview page. Nothing else.
-const APP_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; connect-src 'self'; frame-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'";
+/// The app host may compile WebAssembly (`'wasm-unsafe-eval'`, zero JS
+/// `'unsafe-eval'`), fetch same-origin files such as the compiler and shared
+/// WASM runtimes, and frame its own sandboxed preview page. Nothing else.
+const APP_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; frame-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'";
 
-/// The preview frame is sandboxed without allow-same-origin. Programs may run
-/// scripts and inline styles but have no network access.
-const PREVIEW_CSP: &str = "default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
+/// The preview frame is sandboxed without allow-same-origin. Programs run as
+/// WebAssembly via a Blob ES module shell (`blob:` + `'wasm-unsafe-eval'`,
+/// zero JS `'unsafe-eval'`) with inline styles and zero network access.
+const PREVIEW_CSP: &str = "default-src 'none'; script-src 'self' blob: 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'";
 
-/// A program the CLI compiles into `play/NAME/` with `compile-web`.
+/// A program the CLI compiles into `play/NAME/` with `compile-wasm`.
 pub struct DemoSpec {
     pub name: &'static str,
     pub source: &'static str,
@@ -380,11 +393,25 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
     }
     files.add(
         "host.js",
-        builder.app_host_script(&demo.app.environment)?.into_bytes(),
+        builder
+            .app_host_script(&demo.app.runtime_profile)?
+            .into_bytes(),
     )?;
     for (path, bytes) in &demo.app.files {
         files.add(&format!("app/{path}"), bytes.clone())?;
     }
+    files.add(
+        "runtime/actor_wasm_runtime_core.wasm",
+        demo.runtimes.actor_core.clone(),
+    )?;
+    files.add(
+        "runtime/actor_wasm_runtime.wasm",
+        demo.runtimes.actor_full.clone(),
+    )?;
+    files.add(
+        "runtime/fetch_broker_wasm.wasm",
+        demo.runtimes.broker.clone(),
+    )?;
     files.add("host/compiler.mjs", HOST_COMPILER.into())?;
     files.add("host/provider.mjs", crate::playground::PROVIDER.into())?;
     files.add("host/wodget.wasm", demo.wasm.clone())?;
@@ -1264,7 +1291,7 @@ impl Builder<'_> {
         for license in ses_licenses(self.repo) {
             let name = repo::file_name(&license);
             licenses.push_str(&format!(
-                "<li><a href=\"licenses/ses/{name}.txt\">{}</a>, distributed with the SES runtime in the live examples</li>",
+                "<li><a href=\"licenses/ses/{name}.txt\">{}</a>, distributed with the legacy JavaScript + SES compilation target</li>",
                 escape_text(name)
             ));
         }
@@ -1577,7 +1604,7 @@ impl Builder<'_> {
             None => String::new(),
         };
         let commands = format!(
-            "{clone}cargo build --locked\ncargo run --locked -- --flow-contract={contract} check {source} {policy}\ncargo run --locked -- compile-web {source} {policy} dist-hello\ncargo run --locked -- serve dist-hello 4000",
+            "{clone}cargo build --locked\ncargo run --locked -- --flow-contract={contract} check {source} {policy}\ncargo run --locked -- compile-wasm {source} {policy} dist-hello\ncargo run --locked -- serve dist-hello 4000",
             source = spec.source,
             policy = spec.policy,
             contract = spec.contract
@@ -1644,7 +1671,7 @@ impl Builder<'_> {
 <span class="verdict-ok">{verdict}</span>{detail}</code></pre>
 </section>
 <section class="pane pane-live" aria-labelledby="pane-live">
-<header class="pane-head"><h2 id="pane-live" class="pane-file"><a href="play/{name}/index.html">Compiled app</a></h2><p class="pane-owner">Built from this source by compile-web</p></header>
+<header class="pane-head"><h2 id="pane-live" class="pane-file"><a href="play/{name}/index.html">Compiled app</a></h2><p class="pane-owner">Built from this source by compile-wasm</p></header>
 <iframe class="live-frame" src="play/{name}/index.html" title="Hello World, compiled from the source shown on this page" loading="lazy"></iframe>
 </section>
 </div>
@@ -1699,36 +1726,39 @@ impl Builder<'_> {
         }))
     }
 
-    /// The host page of the site app. It is trusted HTML: it loads SES, mounts
-    /// the compiled module with the approved environment and the compiler
-    /// provider, and owns the sandboxed preview panel beside the app. Its
-    /// header and footer are the static pages' own; `current` marks the route
-    /// the page is first served for, and the host script follows later routes.
+    /// The host page of the site app. It is trusted HTML: it mounts the
+    /// WebAssembly-compiled site app (`dom-shell.mjs` + `app.wir`) against the
+    /// shared WASM runtime modules and the compiler capability provider, and
+    /// owns the sandboxed preview panel beside the app. Its header and footer
+    /// are the static pages' own; `current` marks the route the page is first
+    /// served for, and the host script follows later routes.
     fn app_host_page(&self, current: Section) -> String {
         let base = &self.options.base;
         format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n<main id=\"app\"></main>\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>\n<script src=\"{base}app/ses.js\"></script>\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n<main id=\"app\" class=\"workspace\"></main>\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
             self.header(base, current, "app"),
             self.footer(base),
         )
     }
 
-    /// Mount the site app. The approved environment comes from the site's
-    /// operator fixture (`playground.rs`), never from the compiled module.
-    /// `navigation: true` hands the page's own history to the app, which owns
-    /// this top-level document; a module that navigates is refused without it.
-    fn app_host_script(&self, environment: &str) -> Result<String, String> {
-        let environment: serde_json::Value = serde_json::from_str(environment)
-            .map_err(|e| format!("invalid app environment: {e}"))?;
+    /// Mount the WebAssembly-compiled site app with the shared WASM runtimes
+    /// and the trusted-host compiler capability provider.
+    fn app_host_script(&self, runtime_profile: &str) -> Result<String, String> {
         let base = &self.options.base;
+        let actor_wasm_file = match runtime_profile {
+            "core" | "" => "actor_wasm_runtime_core.wasm",
+            "full" => "actor_wasm_runtime.wasm",
+            other => {
+                return Err(format!(
+                    "unsupported app runtime_profile `{other}`; expected `core` or `full`"
+                ));
+            }
+        };
         Ok(format!(
             r#"'use strict';
-lockdown();
 (function () {{
-  const approved = {environment};
   const root = document.getElementById('app');
-  // The embedded runtime disposes its mount on pagehide. A cached document
-  // resumes without running this host script again.
+  // Dispose the mounted WASM runtime on pagehide; a bfcache restore reloads.
   window.addEventListener('pageshow', function (event) {{
     if (event.persisted) window.location.reload();
   }});
@@ -1773,16 +1803,84 @@ lockdown();
   markCurrent();
   window.addEventListener('popstate', markCurrent);
   new MutationObserver(markCurrent).observe(root, {{ childList: true, subtree: true }});
-  Promise.all([import('{base}app/app.mjs'), import('{base}host/provider.mjs')])
-    .then(function (modules) {{
-      return modules[0].mount(root, {{
-        bindings: {{ {binding}: {{ implementation_digest: approved.implementation_digest, factory: modules[1].compilerFactory }} }},
-        plans: approved.plans,
-        session: null,
-        navigation: true,
-        signal: new AbortController().signal,
-        approved_environment: {{ approval_digest: approved.approval_digest }},
+  // Keep in-app header navigation (Home, Playground, Components) client-side
+  // so switching tabs reuses the live WASM runtime instead of reloading.
+  const spaLinks = appLinks.concat(Array.from(document.querySelectorAll('.site-header a.brand')));
+  spaLinks.forEach(function (link) {{
+    link.addEventListener('click', function (event) {{
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = new URL(link.href, location.href);
+      if (target.origin !== location.origin) return;
+      const nextPath = target.pathname === base + 'index.html' ? base : target.pathname;
+      const relative = nextPath.indexOf(base) === 0 ? nextPath.slice(base.length) : nextPath;
+      if (!served(relative)) return;
+      event.preventDefault();
+      if (location.pathname + location.search !== nextPath + target.search) {{
+        history.pushState(null, '', nextPath + target.search);
+      }}
+      markCurrent();
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }});
+  }});
+  let mounted = null;
+  window.addEventListener('pagehide', function () {{
+    if (mounted && typeof mounted.unmount === 'function') {{
+      mounted.unmount();
+      mounted = null;
+    }}
+  }});
+  function compileWasmUrl(url) {{
+    const req = fetch(url, {{ credentials: 'omit' }});
+    if (typeof WebAssembly.compileStreaming === 'function') {{
+      return WebAssembly.compileStreaming(req).catch(function () {{
+        return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+          if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+          return r.arrayBuffer();
+        }}).then(WebAssembly.compile);
       }});
+    }}
+    return req.then(function (r) {{
+      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+      return r.arrayBuffer();
+    }}).then(WebAssembly.compile);
+  }}
+  function fetchJson(url) {{
+    return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+      return r.json();
+    }});
+  }}
+  function fetchBytes(url) {{
+    return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+      return r.arrayBuffer();
+    }}).then(function (buf) {{ return new Uint8Array(buf); }});
+  }}
+  // Fetch modules, manifest, WIR bytecode, and streaming-compiled WASM runtimes
+  // in parallel to eliminate sequential boot waterfalls.
+  Promise.all([
+    import('{base}app/dom-shell.mjs'),
+    import('{base}host/provider.mjs'),
+    fetchJson('{base}app/manifest.json'),
+    fetchBytes('{base}app/app.wir'),
+    compileWasmUrl('{base}runtime/{actor_wasm_file}'),
+    compileWasmUrl('{base}runtime/fetch_broker_wasm.wasm'),
+  ])
+    .then(function (loaded) {{
+      return loaded[0].mount(root, {{
+        manifest: loaded[2],
+        assetBase: new URL('{base}app/', location.href).href,
+        wir: loaded[3],
+        actorWasm: loaded[4],
+        brokerWasm: loaded[5],
+        navigation: true,
+        capabilities: {{
+          {binding}: {{ kind: 'js', create: loaded[1].compilerCapability }},
+        }},
+      }});
+    }})
+    .then(function (handle) {{
+      mounted = handle;
     }})
     .catch(function (error) {{
       root.textContent = 'This page could not start: ' + error.message;

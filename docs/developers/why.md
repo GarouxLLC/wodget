@@ -7,7 +7,14 @@ what it holds wherever the browser allows. A layout change can carry a new
 network request, and nothing marks it.
 
 Wodget is a typed UI language that agents can write in while the security impact
-of their code stays bounded. It does this in three ways.
+of their code stays bounded. Its primary WebAssembly target (`compile-wasm` /
+`--target=wasm`) compiles actors into deterministic binary IR (`app.wir`)
+executed in a zero-dependency WebAssembly actor VM mediated by the
+Verus-verified `O(1)` WebAssembly fetch broker (`fetch_broker_wasm.wasm`),
+emitting **0 B `app.js`**, **0 B `ses.js`**, and a strict `'wasm-unsafe-eval'`
+CSP without JavaScript `'unsafe-eval'` (with classic `compile-web` JavaScript +
+SES retained as a legacy compatibility target). It bounds agent-written code in
+three ways.
 
 ## Capabilities bound the blast radius
 
@@ -35,22 +42,30 @@ both.
 ## Built to be verified, with proofs already in place
 
 The checks are closed rules over a typed program, small enough to verify
-formally. Two parts already have machine-checked proofs in the Verus verifier:
+formally. Two narrow components already have machine-checked proofs in the Verus
+verifier:
 
-- **The flow-contract graph checker.** When it finds no forbidden flow in a
-  program's dependency graph, none exists in that graph, and a violation it
-  reports is a real path in it. The compiler runs this same verified code on
-  every check.
-- **A model of network access.** In the model, an actor never gains ambient
-  fetch authority, and every fetch it dispatches traces back to an authorized
-  capability invocation.
+- **The flow-contract graph checker (`FG-01..04`).** When it finds no forbidden
+  flow in a program's dependency graph, none exists in that graph, and a
+  violation it reports is a real path in it. The compiler runs this same
+  verified Rust code on every check.
+- **The fetch-boundary reference machine (`FM-01..03`).** In the model, an actor
+  never gains ambient fetch authority, and every fetch it dispatches traces back
+  to an authorized capability invocation. Its plan checker runs in the compiler,
+  and its `O(1)` incremental step machine compiles unmodified into
+  `fetch_broker_wasm.wasm` for the primary WebAssembly target.
 
-This verification is preliminary. How the compiler builds the dependency graph
-from source, the JavaScript it emits and the browser runtime are tested rather
-than proved, and the model's result for the runtime rests on documented
-premises. The [verification ledger](../../verification/README.md) records each
-proved obligation and what comes next. [Authority and information
-flow](security.md) describes what each check covers.
+This verification is scoped and preliminary. How the compiler builds the
+dependency graph from source, `app.wir` lowering, the WebAssembly actor VM
+(`actor_wasm_runtime*.wasm`), the tree-shaken DOM shell (`dom-shell.mjs`), the
+legacy JavaScript + SES target, and the browser runtime are tested rather than
+proved. Runtime guarantees remain conditional on explicit, unproved runtime and
+host premises (`W-A1..W-A4` for WebAssembly; `F-A1..F-A6` for legacy JS + SES).
+No whole-compiler, JavaScript-refinement, noninterference, or production-security
+claim follows from these proofs. The
+[verification ledger](../../verification/README.md) records each proved
+obligation and what comes next. [Authority and information flow](security.md)
+describes what each check covers.
 
 ## The same form in two languages
 
@@ -109,10 +124,11 @@ at the `ssn` input may reach the argument of `post_status`.
 ```
 
 Now the edit that posts the SSN is rejected by `check --flow-contract=FILE`
-with `FLOW_CONTRACT_VIOLATION`, through a value dependency. So is a quieter edit
-that posts a fixed sentence only when the SSN starts with 9, because whether the
-sentence appears depends on the SSN: a control dependency. Without passing a
-contract to `check` (including ordinary `compile` / `compile-web` runs), both
+(or `compile-wasm --flow-contract=FILE`) with `FLOW_CONTRACT_VIOLATION`, through
+a value dependency. So is a quieter edit that posts a fixed sentence only when
+the SSN starts with 9, because whether the sentence appears depends on the SSN:
+a control dependency. Without passing `--flow-contract=FILE` (including ordinary
+`check`, `compile-wasm`, or legacy `compile-web` runs without a contract), both
 edits are admitted; the policy grants `post_status`, and its argument is text.
 
 ## What is different
@@ -123,9 +139,10 @@ edits are admitted; the policy grants `post_status`, and its argument is text.
 | Effects | Any code can call `fetch`, storage and browser APIs | Only the capabilities an actor declares and the policy grants; views perform no effects |
 | What an agent's edit can reach | Anything the code can call | Only what is already granted; more needs a policy change |
 | Where data may go | Not checked | Checked against a flow contract's rules when one is given, through values and decisions |
+| Execution model | Application JS with ambient browser authority | Primary WebAssembly target: actors run from `app.wir` in a zero-dependency WASM VM mediated by `fetch_broker_wasm.wasm`, with `0 B app.js`, `0 B ses.js`, and `'wasm-unsafe-eval'` CSP (no JS `'unsafe-eval'`); legacy JS + SES compatibility target available |
 | Reviewing a change | Read the code | Read the source diff; authority changes only when the policy changes |
 | Reusable components | Can do anything their code does | Hold no capabilities; they report typed events to the actor that uses them |
-| Evidence behind the checks | The framework's tests | Verus proofs for the flow-contract graph checker and a network-access model; tests for the rest |
+| Evidence behind the checks | The framework's tests | Verus proofs for the flow-contract graph checker (`FG-01..04`) and the fetch-boundary reference machine (`FM-01..03`, compiled unmodified into `fetch_broker_wasm.wasm`); C1 tests and explicit premises for the rest |
 
 ## Scope
 
