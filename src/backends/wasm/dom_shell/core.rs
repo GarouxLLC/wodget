@@ -1,0 +1,1421 @@
+//! Core ultra-thin DOM patcher, broker bridge, native controls, and boot harness
+//! always included in `dom-shell.mjs`.
+
+pub(super) const TOP_LEVEL_CORE: &str = r#"// Wodget First-Class WebAssembly Target — Ultra-Thin DOM Shell (ES Module).
+// ZERO compiled actor JS, ZERO ses.js, ZERO eval/Function/innerHTML.
+
+const snapshottedFetch = globalThis.fetch.bind(globalThis);
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+const WFRM = 0x5746524d;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ORIGIN_NONE = 0;
+const ORIGIN_SAME = 1;
+const ACTOR_ID = 1;
+const WORK_LIMIT = 500_000;
+const METHOD_NAMES = Object.freeze(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const METHODS = Object.freeze({ GET: 0, POST: 1, PUT: 2, PATCH: 3, DELETE: 4 });
+const BOOL_PROPS = Object.freeze(['', 'checked', 'disabled', 'hidden', 'inert', 'readOnly', 'required', 'open']);
+
+class BW {
+  constructor(cap = 256) { this.b = new Uint8Array(cap); this.n = 0; }
+  grow(x) {
+    if (this.n + x <= this.b.length) return;
+    let k = this.b.length * 2;
+    while (k < this.n + x) k *= 2;
+    const nb = new Uint8Array(k);
+    nb.set(this.b.subarray(0, this.n));
+    this.b = nb;
+  }
+  u8(v) { this.grow(1); this.b[this.n++] = v & 255; }
+  u32(v) { this.grow(4); new DataView(this.b.buffer, this.n, 4).setUint32(0, v >>> 0, true); this.n += 4; }
+  i32(v) { this.grow(4); new DataView(this.b.buffer, this.n, 4).setInt32(0, v | 0, true); this.n += 4; }
+  f64(v) { this.grow(8); new DataView(this.b.buffer, this.n, 8).setFloat64(0, Number(v), true); this.n += 8; }
+  bytes(a) { this.u32(a.length); this.grow(a.length); this.b.set(a, this.n); this.n += a.length; }
+  str(s) { this.bytes(enc.encode(String(s ?? ''))); }
+  grant(g) {
+    this.u32(g.actor); this.u32(g.capability); this.u32(g.binding);
+    this.u32(g.export); this.u32(g.plan); this.u8(g.kind);
+  }
+  owner(o) {
+    this.u8(o.k);
+    if (o.k === 1) { this.u32(o.actor); this.u32(o.inst); this.u32(o.gen); }
+    else if (o.k === 2) { this.grant(o.grant); this.u32(o.inst); this.u32(o.gen); this.u32(o.inv); }
+  }
+  atoms(list) {
+    this.u32(list.length);
+    for (const a of list) {
+      this.u8(a.tag);
+      if (a.tag === 1) this.u8(a.handle ?? 3);
+    }
+  }
+  req(r) {
+    this.u32(r.origin); this.u8(r.method); this.u8(r.credentials);
+    this.u32(r.fields.length);
+    for (const f of r.fields) { this.u32(f.name); this.u8(f.channel); this.bytes(f.value); }
+    this.u8(r.hasBody ? 1 : 0);
+    this.bytes(r.body);
+  }
+  out() { return this.b.subarray(0, this.n); }
+}
+
+class BR {
+  constructor(u8) { this.u8 = u8; this.dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength); this.o = 0; }
+  u8v() { return this.u8[this.o++]; }
+  u32() { const v = this.dv.getUint32(this.o, true); this.o += 4; return v; }
+  str() { const n = this.u32(); const s = dec.decode(this.u8.subarray(this.o, this.o + n)); this.o += n; return s; }
+  grant() { return { actor: this.u32(), capability: this.u32(), binding: this.u32(), export: this.u32(), plan: this.u32(), kind: this.u8v() }; }
+  inv() { return { grant: this.grant(), inst: this.u32(), gen: this.u32(), inv: this.u32(), step: this.u32(), live: !!this.u8v(), issued: !!this.u8v() }; }
+  obs() {
+    const t = this.u8v();
+    if (t === 0 || t === 1 || t === 8 || t === 9) return { t };
+    if (t === 2) return { t, slot: this.u32() };
+    if (t === 3) return { t, call: this.inv(), slot: this.u32() };
+    if (t === 4) return { t, call: this.inv(), inst: this.u32(), gen: this.u32(), alive: !!this.u8v() };
+    return { t, inv: this.u32() };
+  }
+}
+
+function makeWasiImports(getMem, allowedSet) {
+  const fullWasi = {
+    environ_get: () => 0,
+    fd_write: () => 0,
+    fd_close: () => 0,
+    fd_seek: () => 0,
+    proc_exit: (c) => { throw new Error(`wasm proc_exit(${c})`); },
+    environ_sizes_get: (c, s) => {
+      const d = new DataView(getMem().buffer);
+      d.setUint32(c >>> 0, 0, true);
+      d.setUint32(s >>> 0, 0, true);
+      return 0;
+    },
+  };
+  if (!allowedSet) return { wasi_snapshot_preview1: fullWasi };
+  const filtered = {};
+  for (const [name, fn] of Object.entries(fullWasi)) {
+    if (allowedSet.has(`wasi_snapshot_preview1.${name}`) || allowedSet.has(`wasi_snapshot_preview1:${name}`)) {
+      filtered[name] = fn;
+    }
+  }
+  return Object.keys(filtered).length ? { wasi_snapshot_preview1: filtered } : {};
+}
+
+function callWasm(ex, pre, fn, payload) {
+  const t0 = performance.now();
+  if (payload && payload.length) {
+    const p = ex[`${pre}_input_ptr`](payload.length) >>> 0;
+    if (p === 0) throw new Error(`${pre}_input_ptr(${payload.length}) failed`);
+    new Uint8Array(ex.memory.buffer, p, payload.length).set(payload);
+  } else if (payload) {
+    ex[`${pre}_input_ptr`](0);
+  }
+  const rc = payload ? ex[fn](payload.length) : ex[fn]();
+  const op = ex[`${pre}_output_ptr`]() >>> 0;
+  const ol = ex[`${pre}_output_len`]() >>> 0;
+  const out = new Uint8Array(ol);
+  if (ol) out.set(new Uint8Array(ex.memory.buffer, op, ol));
+  return { rc, out, us: (performance.now() - t0) * 1000 };
+}
+
+function parseRangePlan(raw) {
+  try {
+    const p = JSON.parse(raw);
+    if (p && typeof p.min === 'string' && typeof p.step === 'string' && Number.isInteger(p.scale) && Number.isInteger(p.last)) {
+      return { min: BigInt(p.min), step: BigInt(p.step), scale: p.scale, last: p.last };
+    }
+  } catch {}
+  return null;
+}
+
+function rangePoint(p, i) {
+  return Number(String(p.min + p.step * BigInt(i)) + 'e-' + p.scale);
+}
+
+function rangeNearest(p, value) {
+  if (!Number.isFinite(value)) return NaN;
+  let low = 0, high = p.last;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (rangePoint(p, mid) < value) low = mid + 1;
+    else high = mid;
+  }
+  const previous = Math.max(0, low - 1);
+  const above = rangePoint(p, low);
+  const below = rangePoint(p, previous);
+  const midpoint = Number(String((2n * p.min + p.step * BigInt(low + previous)) * 5n) + 'e-' + (p.scale + 1));
+  return value < midpoint ? below : above;
+}
+
+function snapRangeValue(el, rawVal) {
+  const num = Number(rawVal);
+  if (!Number.isFinite(num)) return NaN;
+  if (el._rangePlan) return rangeNearest(el._rangePlan, num);
+  const min = el.min !== '' && Number.isFinite(Number(el.min)) ? Number(el.min) : 0;
+  const max = el.max !== '' && Number.isFinite(Number(el.max)) ? Number(el.max) : 100;
+  const stepStr = el.step;
+  if (stepStr === 'any') return Math.min(max, Math.max(min, num));
+  const step = stepStr !== '' && Number.isFinite(Number(stepStr)) && Number(stepStr) > 0 ? Number(stepStr) : 1;
+  const clamped = Math.min(max, Math.max(min, num));
+  const steps = Math.round((clamped - min) / step);
+  const snapped = min + steps * step;
+  return Number(Math.min(max, Math.max(min, snapped)).toPrecision(12));
+}
+
+function nativeDateValid(kind, s) {
+  if (typeof s !== 'string' || s.length > 64) return false;
+  if (s === '') return true;
+  const leap = (y) => y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const date = (v) => {
+    const m = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/.exec(v);
+    if (!m) return false;
+    const y = Number(m[1]), month = Number(m[2]), day = Number(m[3]);
+    return y > 0 && month > 0 && month <= 12 && day > 0 && day <= [31, leap(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  };
+  const time = (v) => {
+    const m = /^([0-9]{2}):([0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,3})?)?$/.exec(v);
+    return !!m && Number(m[1]) < 24 && Number(m[2]) < 60 && (m[3] === undefined || Number(m[3]) < 60);
+  };
+  if (kind === 'date') return date(s);
+  if (kind === 'time') return time(s);
+  if (kind === 'datetime-local') { const parts = s.split('T'); return parts.length === 2 && date(parts[0]) && time(parts[1]); }
+  if (kind === 'month') { const m = /^([0-9]{4})-([0-9]{2})$/.exec(s); return !!m && Number(m[1]) > 0 && Number(m[2]) > 0 && Number(m[2]) <= 12; }
+  if (kind === 'week') {
+    const m = /^([0-9]{4})-W([0-9]{2})$/.exec(s);
+    if (!m) return false;
+    const year = Number(m[1]), y = year - 1;
+    const weekday = (365 * y + Math.floor(y / 4) - Math.floor(y / 100) + Math.floor(y / 400)) % 7;
+    return year > 0 && Number(m[2]) > 0 && Number(m[2]) <= 52 + Number(weekday === 3 || (weekday === 2 && leap(year)));
+  }
+  return false;
+}
+
+function resolveResourceUrl(src, base) {
+  if (typeof src !== 'string') return src;
+  return new URL(src, base).href;
+}
+
+async function loadBinaryResource(src, fetcher) {
+  if (src instanceof Uint8Array) return src;
+  if (src instanceof ArrayBuffer) return new Uint8Array(src);
+  if (typeof src === 'string') {
+    const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
+    if (!resp.ok) throw new Error(`failed to fetch ${src}: HTTP ${resp.status}`);
+    return new Uint8Array(await resp.arrayBuffer());
+  }
+  throw new Error('invalid binary resource input');
+}
+
+async function loadWasmModule(src, fetcher) {
+  if (src instanceof WebAssembly.Module) return { mod: src, bytesLen: 0 };
+  const bytes = await loadBinaryResource(src, fetcher);
+  const mod = await WebAssembly.compile(bytes);
+  return { mod, bytesLen: bytes.length };
+}
+
+async function loadConfig(src, fetcher) {
+  if (src && typeof src === 'object') return src;
+  if (typeof src === 'string') {
+    const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
+    if (!resp.ok) throw new Error(`failed to fetch config ${src}: HTTP ${resp.status}`);
+    return resp.json();
+  }
+  throw new Error('missing manifest/config for mount()');
+}
+"#;
+
+pub(super) const MOUNT_OPEN: &str = r#"
+/**
+ * Mounts a Wodget WebAssembly actor bundle into `rootEl` with optional injected
+ * WASM capabilities, injected JS capabilities, transport, session, and history.
+ */
+export async function mount(rootEl, hostEnv = {}) {
+  if (!rootEl) throw new Error('mount() requires a target DOM root element');
+
+  const baseFetch = (hostEnv.transport && typeof hostEnv.transport.fetch === 'function')
+    ? hostEnv.transport.fetch.bind(hostEnv.transport)
+    : snapshottedFetch;
+
+  const rawConfigSrc = hostEnv.config || hostEnv.manifest;
+  const initialAssetBase = hostEnv.assetBase
+    ? new URL(hostEnv.assetBase, location.href)
+    : null;
+  const configSrc = (typeof rawConfigSrc === 'string' && initialAssetBase)
+    ? resolveResourceUrl(rawConfigSrc, initialAssetBase)
+    : rawConfigSrc;
+  const config = await loadConfig(configSrc, baseFetch);
+  const assetBase = initialAssetBase
+    || (typeof rawConfigSrc === 'string'
+      ? new URL('.', new URL(rawConfigSrc, location.href))
+      : new URL('.', import.meta.url));
+  const runtimeRefs = config.runtime || {};
+  const wirSrc = resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase);
+  const actorSrc = resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase);
+  const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase);
+
+  const [wirBytes, actorLoaded, brokerLoaded] = await Promise.all([
+    loadBinaryResource(wirSrc, baseFetch),
+    loadWasmModule(actorSrc, baseFetch),
+    loadWasmModule(brokerSrc, baseFetch),
+  ]);
+
+  // The operator manifest and actor program must select the same value policy.
+  if (wirBytes.byteLength < 8) {
+    throw new Error('WIR header truncated');
+  }
+  const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
+  const wirVersion = wirHeader.getUint32(4, true);
+  if (wirVersion === 6 && wirBytes.byteLength < 9) {
+    throw new Error('WIR v6 profile header truncated');
+  }
+  const profileTag = wirVersion === 6 ? wirHeader.getUint8(8) : 0;
+  const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
+  if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
+    throw new Error('WIR value profile differs from manifest');
+  }
+
+  if (hostEnv.disableAmbientFetch) {
+    globalThis.fetch = () => Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'));
+  }
+
+  let aMem = null;
+  let bMem = null;
+  const [aInst, bInst] = await Promise.all([
+    WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null)),
+    WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
+  ]);
+  const actorEx = aInst.exports;
+  aMem = actorEx.memory;
+  const brokerEx = bInst.exports;
+  bMem = brokerEx.memory;
+
+  if ((actorEx.actor_abi_version() >>> 0) !== 1 || (brokerEx.broker_abi_version() >>> 0) !== 1) {
+    throw new Error('WASM actor/broker ABI version mismatch');
+  }
+
+  const stats = {
+    ready: false,
+    disposed: false,
+    error: null,
+    actorWasmBytes: actorLoaded.bytesLen,
+    brokerWasmBytes: brokerLoaded.bytesLen,
+    wirBytes: wirBytes.length,
+    eventCount: 0,
+    syncPreventCount: 0,
+    controlledInputWrites: 0,
+    patchTotal: 0,
+    brokerSteps: 0,
+    dispatches: 0,
+    blockedAttacks: 0,
+    wasmCapCalls: 0,
+    jsCapCalls: 0,
+    directBrokerCalls: 0,
+    streamItems: 0,
+    digestRejections: 0,
+    importRejections: 0,
+    dataOnlyRejections: 0,
+    wasmCapPreloaded: 0,
+    brokerCancelledCount: 0,
+    brokerDisposed: false,
+    inFlight: 0,
+    telemetry: [0, 0, 0, 0, 0, 0, 0],
+    lastErrors: [],
+  };
+
+  const actorApiSlots = new Map();
+  let brokerDisposed = false;
+  const liveBrokerCalls = new Map();
+  let lastDisp = null;
+  let activeNativeEvent = null;
+
+  const nodes = new Map();
+  const listeners = new Map();
+  const inFlightCtrl = new Map();
+  const timers = new Map();
+  const hostViews = new Map();
+
+  function recordError(code, message) {
+    stats.lastErrors.push({ code, message });
+    if (stats.lastErrors.length > 32) stats.lastErrors.shift();
+  }
+
+  function brokerStep(w) {
+    if (brokerDisposed) return { obs: { t: 0 }, us: 0 };
+    const r = callWasm(brokerEx, 'broker', 'broker_step', w.out());
+    if (r.rc < 0) throw new Error(`broker_step rc=${r.rc}`);
+    stats.brokerSteps += 1;
+    return { obs: new BR(r.out).obs(), us: r.us };
+  }
+
+  function ensureActorEntered(actorId) {
+    if (actorApiSlots.has(actorId)) return actorApiSlots.get(actorId);
+    const ew = new BW(32);
+    ew.owner({ k: 1, actor: actorId, inst: 1, gen: 0 });
+    ew.u8(0);
+    const enter = brokerStep(ew);
+    if (enter.obs.t !== 2) throw new Error(`broker Enter failed for actor ${actorId}`);
+    actorApiSlots.set(actorId, enter.obs.slot);
+    return enter.obs.slot;
+  }
+
+  function brokerOpenCall(actorId, routeOrEntry) {
+    const resolvedActorId = Number(actorId) || ACTOR_ID;
+    const isGrantEntry = routeOrEntry && typeof routeOrEntry.declared_slot === 'number';
+    const grant = routeOrEntry ? routeOrEntry.grant : null;
+    if (!grant) return { ok: false, obs: { t: 0 }, us: 0 };
+    const declaredSlot = isGrantEntry ? routeOrEntry.declared_slot : routeOrEntry.slot;
+    const approvedSlot = isGrantEntry ? routeOrEntry.approved_slot : routeOrEntry.slot;
+    const routeSlot = isGrantEntry ? routeOrEntry.route_slot : routeOrEntry.slot;
+    const apiSlot = ensureActorEntered(resolvedActorId);
+    const cw = new BW(64);
+    cw.owner({ k: 1, actor: resolvedActorId, inst: 1, gen: 0 });
+    cw.u8(1);
+    cw.u32(apiSlot);
+    cw.grant(grant);
+    cw.u32(declaredSlot);
+    cw.u32(approvedSlot);
+    cw.atoms([{ tag: 0 }]);
+    const opened = brokerStep(cw);
+    if (opened.obs.t !== 3) return { ok: false, obs: opened.obs, us: opened.us };
+    const call = opened.obs.call;
+    const handle = opened.obs.slot;
+    const adapter = { k: 2, grant: call.grant, inst: call.inst, gen: call.gen, inv: call.inv };
+    return { ok: true, call, handle, adapter, slot: routeSlot, declaredSlot, approvedSlot, us: opened.us };
+  }
+
+  function brokerIssue(opened, wireReq) {
+    const iw = new BW(256);
+    iw.owner(opened.adapter);
+    iw.u8(2);
+    iw.u32(opened.handle);
+    iw.u32(opened.call.inv);
+    iw.u32(opened.declaredSlot);
+    iw.u32(opened.approvedSlot);
+    iw.req(wireReq);
+    const issued = brokerStep(iw);
+    if (issued.obs.t !== 4) {
+      return { ok: false, obs: issued.obs, us: issued.us };
+    }
+    return { ok: true, obs: issued.obs, us: issued.us, wireReq };
+  }
+
+  function brokerDeliver(opened, atoms = [{ tag: 0 }]) {
+    const dw = new BW(48 + atoms.length * 2);
+    dw.owner(opened.adapter);
+    dw.u8(4);
+    dw.u32(opened.call.inv);
+    dw.atoms(atoms);
+    return brokerStep(dw);
+  }
+
+  function brokerReturn(opened, atoms = [{ tag: 0 }]) {
+    const rw = new BW(48 + atoms.length * 2);
+    rw.owner(opened.adapter);
+    rw.u8(3);
+    rw.u32(opened.call.inv);
+    rw.atoms(atoms);
+    return brokerStep(rw);
+  }
+
+  function brokerCancel(opened) {
+    if (brokerDisposed || !opened || !opened.call) return { obs: { t: 0 }, us: 0 };
+    const kw = new BW(32);
+    kw.owner({ k: 0 });
+    kw.u8(6);
+    kw.u32(opened.call.inv);
+    return brokerStep(kw);
+  }
+
+  function brokerDispose() {
+    if (brokerDisposed) return { obs: { t: 8 }, us: 0 };
+    const dw = new BW(16);
+    dw.owner({ k: 0 });
+    dw.u8(7);
+    const res = brokerStep(dw);
+    brokerDisposed = true;
+    stats.brokerDisposed = true;
+    return res;
+  }
+
+  function cancelBrokerEffect(effectId) {
+    const entry = liveBrokerCalls.get(effectId);
+    if (!entry) return false;
+    liveBrokerCalls.delete(effectId);
+    if (entry.cancelled) return false;
+    entry.cancelled = true;
+    if (!brokerDisposed) {
+      try {
+        const res = brokerCancel(entry.opened);
+        if (res && res.obs && res.obs.t === 7) stats.brokerCancelledCount += 1;
+      } catch {}
+    }
+    return true;
+  }
+
+  function isEffectLive(efId, ctrl) {
+    return !stats.disposed && !brokerDisposed && !(ctrl && ctrl.signal && ctrl.signal.aborted) && liveBrokerCalls.has(efId);
+  }
+
+  // Initialize Verus-verified O(1) fetch_broker_wasm.wasm with independent
+  // declared & approved grant tables keyed by actual actor_id = actor_idx + 1.
+  const routes = Array.isArray(config.routes) ? config.routes : [];
+  const originToId = new Map();
+  const idToOrigin = new Map();
+  if (config.origins && typeof config.origins === 'object') {
+    for (const [origUrl, origId] of Object.entries(config.origins)) {
+      const idNum = Number(origId);
+      if (typeof origUrl === 'string' && Number.isInteger(idNum) && idNum >= 2) {
+        originToId.set(origUrl, idNum);
+        idToOrigin.set(idNum, origUrl);
+      }
+    }
+  }
+  function resolveOriginId(originStr, route = null) {
+    if (route && route.origin) {
+      if (originStr === route.origin) {
+        const expected = Number(route.plan && route.plan.origin);
+        return Number.isInteger(expected) && expected >= 1 ? expected : ORIGIN_NONE;
+      }
+      if (originToId.has(originStr)) return originToId.get(originStr);
+      if (originStr === location.origin) return ORIGIN_SAME;
+      return ORIGIN_NONE;
+    }
+    if (originStr === location.origin) return ORIGIN_SAME;
+    if (originToId.has(originStr)) return originToId.get(originStr);
+    return ORIGIN_NONE;
+  }
+  const hasExplicitGrants = Array.isArray(config.actor_grants)
+    || Array.isArray(config.broker_declared)
+    || Array.isArray(config.broker_approved)
+    || Number(config.schema_version) >= 2;
+  const actorGrantsList = Array.isArray(config.actor_grants) ? config.actor_grants : [];
+  const actorGrantMap = new Map();
+  for (const ag of actorGrantsList) {
+    actorGrantMap.set(`${ag.actor}:${ag.operation}`, ag);
+  }
+  function findActorGrant(actorId, opName, routeFallback) {
+    if (hasExplicitGrants) {
+      return actorGrantMap.get(`${actorId}:${opName}`) || null;
+    }
+    if (!routeFallback) return null;
+    return {
+      actor: routeFallback.grant.actor,
+      operation: opName,
+      route_slot: routeFallback.slot,
+      declared_slot: routeFallback.slot,
+      approved_slot: routeFallback.slot,
+      grant: routeFallback.grant,
+    };
+  }
+  {
+    const declaredGrants = hasExplicitGrants
+      ? (Array.isArray(config.broker_declared) ? config.broker_declared : [])
+      : routes.map((r) => r.grant);
+    const approvedGrants = hasExplicitGrants
+      ? (Array.isArray(config.broker_approved) ? config.broker_approved : [])
+      : routes.map((r) => r.grant);
+    const iw = new BW(1024);
+    iw.u32(1);
+    iw.u32(0);
+    iw.u32(WORK_LIMIT);
+    iw.u32(declaredGrants.length);
+    for (const g of declaredGrants) iw.grant(g);
+    iw.u32(approvedGrants.length);
+    for (const g of approvedGrants) iw.grant(g);
+    iw.u32(routes.length);
+    for (const r of routes) {
+      iw.u32(r.plan.origin);
+      iw.u8(r.plan.method);
+      iw.u8(r.plan.credentials);
+      iw.u32(r.plan.request_bytes);
+      iw.u32(r.plan.fields.length);
+      for (const f of r.plan.fields) {
+        iw.u32(f.name);
+        iw.u8(f.channel);
+        iw.u32(f.max_bytes);
+        if (f.fixed != null) { iw.u8(1); iw.bytes(enc.encode(f.fixed)); }
+        else iw.u8(0);
+      }
+    }
+    if (callWasm(brokerEx, 'broker', 'broker_init', iw.out()).rc !== 0) {
+      throw new Error('broker_init failed');
+    }
+    const planEffects = hasExplicitGrants
+      ? actorGrantsList.map((ag) => ({ grant: ag.grant, d: ag.declared_slot, a: ag.approved_slot }))
+      : routes.map((r) => ({ grant: r.grant, d: r.slot, a: r.slot }));
+    const pw = new BW(256);
+    pw.u32(planEffects.length + 16);
+    pw.u32(planEffects.length);
+    for (const pe of planEffects) {
+      pw.u8(1);
+      pw.grant(pe.grant);
+      pw.u32(pe.d);
+      pw.u32(pe.a);
+    }
+    if (callWasm(brokerEx, 'broker', 'broker_check_plan', pw.out()).rc !== 0) {
+      throw new Error('broker_check_plan rejected');
+    }
+    const actorCount = Math.max(1, Number(config.actor_count) || 1);
+    for (let aid = 1; aid <= actorCount; aid++) {
+      ensureActorEntered(aid);
+    }
+  }
+
+  function deliverJson(id, val) {
+    if (stats.disposed) return false;
+    const text = typeof val === 'string' ? val : JSON.stringify(val);
+    const dw = new BW(text.length + 16);
+    dw.u32(id);
+    dw.str(text);
+    const res = callWasm(actorEx, 'actor', 'actor_deliver_response', dw.out());
+    if (res.rc === 0) {
+      applyFrame(res.out);
+      return true;
+    }
+    recordError('actor_deliver_response', `actor_deliver_response rc=${res.rc} for effect ${id}`);
+    if (res.out && res.out.length >= 8) {
+      try { applyFrame(res.out); } catch (e) { recordError('apply_frame', String(e && e.message || e)); }
+    } else {
+      deliverError(id, 'protocol', `actor_deliver_response failed (rc=${res.rc})`);
+    }
+    return false;
+  }
+
+  function deliverTaggedJson(id, variant, rawJson) {
+    if (stats.disposed) return false;
+    const tagStr = String(variant ?? '');
+    const text = typeof rawJson === 'string' ? rawJson : JSON.stringify(rawJson);
+    const dw = new BW(tagStr.length + text.length + 24);
+    dw.u32(id);
+    dw.str(tagStr);
+    dw.str(text);
+    const res = callWasm(actorEx, 'actor', 'actor_deliver_tagged_response', dw.out());
+    if (res.rc === 0) {
+      applyFrame(res.out);
+      return true;
+    }
+    recordError('actor_deliver_tagged_response', `actor_deliver_tagged_response rc=${res.rc} for effect ${id}`);
+    if (res.out && res.out.length >= 8) {
+      try { applyFrame(res.out); } catch (e) { recordError('apply_frame', String(e && e.message || e)); }
+    } else {
+      deliverError(id, 'protocol', `actor_deliver_tagged_response failed (rc=${res.rc})`);
+    }
+    return false;
+  }
+
+  function deliverError(id, code, msg) {
+    if (stats.disposed) return false;
+    recordError(code, msg);
+    const w = new BW(64);
+    w.u32(id);
+    w.str(code);
+    w.str(msg);
+    const res = callWasm(actorEx, 'actor', 'actor_deliver_error', w.out());
+    if (res.rc === 0) {
+      applyFrame(res.out);
+      return true;
+    }
+    recordError('actor_deliver_error', `actor_deliver_error rc=${res.rc} for effect ${id}`);
+    return false;
+  }
+
+  function dispatchJsonEvent(lid, obj) {
+    if (!lid || stats.disposed) return;
+    const w = new BW(128);
+    w.u8(0);
+    w.u32(lid);
+    w.u8(6);
+    w.str(JSON.stringify(obj));
+    const r = callWasm(actorEx, 'actor', 'actor_dispatch_event', w.out());
+    stats.eventCount += 1;
+    if (r.rc >= 0) applyFrame(r.out);
+  }
+"#;
+
+pub(super) const MOUNT_DOM_HELPERS: &str = r#"
+  let activePendingDomSync = null;
+
+  function nodeActorIdx(el) {
+    let cur = el;
+    while (cur && cur !== rootEl) {
+      if (typeof cur._actorIdx === 'number') return cur._actorIdx;
+      cur = cur.parentNode;
+    }
+    return -1;
+  }
+
+  function actorAllowedHostOps(actorIdx) {
+    if (Array.isArray(config.actor_host_ops)) {
+      if (Number.isInteger(actorIdx) && actorIdx >= 0 && actorIdx < config.actor_host_ops.length && Array.isArray(config.actor_host_ops[actorIdx])) {
+        return config.actor_host_ops[actorIdx];
+      }
+      return [];
+    }
+    return [];
+  }
+
+  function resolveAssetUrl(symbol) {
+    if (typeof symbol !== 'string' || !symbol) return null;
+    const entry = config.assets && Object.prototype.hasOwnProperty.call(config.assets, symbol)
+      ? config.assets[symbol]
+      : null;
+    if (!entry || !entry.path) return null;
+    return new URL(entry.path, assetBase).href;
+  }
+
+  function applyInlineStyle(el, cssText) {
+    const prev = el._styleProps || new Set();
+    const next = new Set();
+    for (const decl of String(cssText || '').split(';')) {
+      const idx = decl.indexOf(':');
+      if (idx <= 0) continue;
+      const prop = decl.slice(0, idx).trim();
+      const val = decl.slice(idx + 1).trim();
+      if (!prop) continue;
+      el.style.setProperty(prop, val);
+      next.add(prop);
+    }
+    for (const oldProp of prev) {
+      if (!next.has(oldProp)) el.style.removeProperty(oldProp);
+    }
+    el._styleProps = next;
+  }
+
+  function clearInlineStyle(el) {
+    if (el._styleProps) {
+      for (const oldProp of el._styleProps) el.style.removeProperty(oldProp);
+      el._styleProps.clear();
+    }
+  }
+
+  function syncImgSrc(el, raw) {
+    const url = resolveAssetUrl(raw);
+    if (!url) {
+      if (el._imgApplied !== null && el._imgApplied !== undefined) {
+        el._imgRev = (el._imgRev || 0) + 1;
+        el._imgApplied = null;
+        el.removeAttribute('src');
+      }
+      return;
+    }
+    if (el._imgApplied === raw) return;
+    const rev = (el._imgRev = (el._imgRev || 0) + 1);
+    el._imgApplied = raw;
+    el.src = url;
+    const notify = (loaded) => {
+      if (stats.disposed || el._imgRev !== rev || !el.isConnected) return;
+      const evName = loaded ? 'load' : 'error';
+      const rec = listeners.get(`${el._wid}:${evName}`);
+      if (rec && rec.lid) dispatchJsonEvent(rec.lid, { loaded });
+    };
+    if (typeof el.decode === 'function') {
+      el.decode().then(() => notify(true), () => notify(false));
+    } else {
+      el.addEventListener('load', () => notify(true), { once: true });
+      el.addEventListener('error', () => notify(false), { once: true });
+    }
+  }
+
+  function syncSelectValue(el, rawVal) {
+    el._pv = rawVal;
+    const opts = Array.from(el.options || []);
+    if (el.multiple) {
+      let keys = [];
+      if (typeof rawVal === 'string' && rawVal.length > 0) {
+        if (rawVal.startsWith('[')) {
+          try { const parsed = JSON.parse(rawVal); if (Array.isArray(parsed)) keys = parsed.map(String); } catch { keys = rawVal.split(','); }
+        } else {
+          keys = rawVal.split(',');
+        }
+      }
+      const selectedSet = new Set(keys);
+      const presentKeys = new Set();
+      for (const opt of opts) {
+        const k = opt._optKey !== undefined ? opt._optKey : opt.value;
+        presentKeys.add(k);
+        opt.selected = selectedSet.has(k);
+      }
+      const missing = keys.some((k) => !presentKeys.has(k));
+      el.dataset.selectionMissing = String(missing);
+      if (typeof el.setCustomValidity === 'function') el.setCustomValidity(missing && el.required ? 'selection_missing' : '');
+      return;
+    }
+    let matched = false;
+    for (const opt of opts) {
+      const k = opt._optKey !== undefined ? opt._optKey : opt.value;
+      if (!matched && k === rawVal) {
+        opt.selected = true;
+        matched = true;
+      } else {
+        opt.selected = false;
+      }
+    }
+    if (!matched) el.selectedIndex = -1;
+    const missing = rawVal !== '' && !matched;
+    el.dataset.selectionMissing = String(missing);
+    if (typeof el.setCustomValidity === 'function') el.setCustomValidity(missing && el.required ? 'selection_missing' : '');
+  }
+
+  function nativeFormValidation(form) {
+    const issues = [];
+    let first = null;
+    const elems = Array.from(form.elements || []);
+    for (let index = 0; index < elems.length; index++) {
+      const el = elems[index];
+      if (!el.isConnected || !form.contains(el) || el.form !== form || (el.matches && el.matches(':disabled'))) continue;
+      const validity = el.validity;
+      const tooShort = el.willValidate && typeof el.value === 'string' && el.value.length > 0 && el.minLength >= 0 && el.value.length < el.minLength;
+      let code = null;
+      if (el._comp) code = 'composing';
+      else if (el._invalidDraft) code = 'invalid_draft';
+      else if (tooShort) code = 'tooShort';
+      else if (el.willValidate && validity && !validity.valid) {
+        code = ['valueMissing', 'typeMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'].find((k) => validity[k]) || 'invalid';
+      }
+      if (code) {
+        issues.push({ index, code });
+        if (!first && typeof el.focus === 'function') first = el;
+      }
+    }
+    return { issues, first };
+  }
+
+  function checkControlValidity(el) {
+    if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return true;
+    const val = String(el.value ?? '');
+    if (el.maxLength >= 0 && val.length > el.maxLength) return false;
+    if (enc.encode(val).length > 65536) return false;
+    if (el.type === 'number' && ((el.validity && el.validity.badInput) || (val !== '' && !Number.isFinite(el.valueAsNumber)))) return false;
+    if (['date', 'time', 'datetime-local', 'month', 'week'].includes(el.type) && !nativeDateValid(el.type, val)) return false;
+    return true;
+  }
+"#;
+
+pub(super) const MOUNT_HOST_VIEW_OPEN: &str = r#"
+  // ---- Closed Host View Adapters (`OP_SYNC_HOST`) ----
+  function mountHostView(el, nodeId, adapter, cfg, getLid) {
+"#;
+
+pub(super) const MOUNT_HOST_VIEW_CLOSE: &str = r#"
+    return { update() {}, dispose() {} };
+  }
+
+  function syncHostView(nodeId, op, lid, argJson) {
+    const el = nodes.get(nodeId);
+    if (!el) return;
+    const hostOp = config.host_ops && config.host_ops[op];
+    const adapter = hostOp ? hostOp.adapter : op;
+    const cfg = hostOp ? hostOp.configuration : null;
+    let entry = hostViews.get(nodeId);
+    if (!entry || entry.op !== op) {
+      if (entry) entry.inst.dispose();
+      entry = { op, lid, inst: null };
+      entry.inst = mountHostView(el, nodeId, adapter, cfg, () => entry.lid);
+      hostViews.set(nodeId, entry);
+    }
+    entry.lid = lid;
+    try { entry.inst.update(JSON.parse(argJson || '{}')); } catch {}
+  }
+"#;
+
+pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
+  function encodeDomEvent(lid, ev, flags, e) {
+    const w = new BW(128), t = e.target;
+    const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    w.u8(0); w.u32(lid);
+    if ((flags & 4) || ev === 'input' || ev === 'change') {
+      if (t && t.tagName === 'SELECT') {
+        const selectedKeys = Array.from(t.selectedOptions || [])
+          .filter((o) => !o.disabled && !(o.closest && o.closest('optgroup[disabled]')))
+          .map((o) => (o._optKey !== undefined ? o._optKey : o.value));
+        if ((flags & 4) && t.multiple) {
+          w.u8(6); w.str(JSON.stringify(selectedKeys));
+          return w.out();
+        }
+        const singleKey = selectedKeys.length ? String(selectedKeys[0]) : '';
+        w.u8(1); w.str(singleKey); w.u8(0); w.u8(0);
+        return w.out();
+      }
+      if (t && t.type === 'range') {
+        const snapped = snapRangeValue(t, t.value);
+        if (Number.isFinite(snapped)) {
+          if (String(t.value) !== String(snapped)) t.value = String(snapped);
+          if (flags & 4) {
+            w.u8(6); w.str(JSON.stringify(snapped));
+            return w.out();
+          }
+          w.u8(1); w.str(String(snapped)); w.u8(0); w.u8(1); w.f64(snapped);
+          return w.out();
+        }
+      }
+      const val = t && 'value' in t ? String(t.value ?? '') : '';
+      const num = t && t.type === 'number' ? Number(val) : NaN;
+      if ((flags & 4) && t && t.type === 'number' && val !== '' && Number.isFinite(num)) {
+        w.u8(6); w.str(JSON.stringify(num));
+        return w.out();
+      }
+      w.u8(1); w.str(val); w.u8(t && t.checked ? 1 : 0);
+      w.u8(Number.isFinite(num) ? 1 : 0);
+      if (Number.isFinite(num)) w.f64(num);
+    } else if (ev === 'keydown' || ev === 'keyup') {
+      w.u8(2); w.str(e.key || ''); w.str(e.code || ''); w.u8(mods);
+      w.u8(e.repeat ? 1 : 0); w.u8(e.isComposing ? 1 : 0);
+      w.str(t && 'value' in t ? t.value : ''); w.f64(e.timeStamp || 0);
+    } else if (ev.startsWith('pointer') || ev === 'click') {
+      w.u8(3); w.u8(mods); w.f64(e.clientX || 0); w.f64(e.clientY || 0);
+      w.i32(e.button || 0); w.u32(e.buttons || 0); w.i32(e.pointerId || 0);
+    } else if (ev === 'toggle') {
+      const open = e.newState ? e.newState === 'open' : Boolean(t && (t.open || (t.matches && t.matches(':popover-open'))));
+      w.u8(4); w.u8(open ? 1 : 0);
+    } else if (ev === 'cancel') {
+      w.u8(5); w.str('escape');
+    } else {
+      w.u8(0); w.u8(mods);
+    }
+    return w.out();
+  }
+
+  function positionAnchoredPopover(el) {
+    const aid = el.dataset.anchor;
+    if (!aid) return;
+    const anchor = document.getElementById(aid);
+    if (!anchor) return;
+    let rect = null;
+    if (el.dataset.anchorSpec && typeof anchor._hostAnchor === 'function') {
+      try { rect = anchor._hostAnchor(JSON.parse(el.dataset.anchorSpec)); } catch {}
+    }
+    if (!rect) rect = anchor.getBoundingClientRect();
+    el.style.position = 'fixed';
+    el.style.margin = '0';
+    el.style.left = `${Math.max(8, Math.min(window.innerWidth - 220, Math.round(rect.left)))}px`;
+    el.style.top = `${Math.max(8, Math.min(window.innerHeight - 80, Math.round(rect.bottom + 4)))}px`;
+  }
+
+  function applyFrame(bytes, triggerEvent = null) {
+    const r = new BR(bytes);
+    if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
+    const pCount = r.u32();
+    stats.patchTotal += pCount;
+    const pendingDomSync = new Map();
+    const pendingHostViews = [];
+    const prevPendingDomSync = activePendingDomSync;
+    activePendingDomSync = pendingDomSync;
+    try {
+    for (let i = 0; i < pCount; i++) {
+      const op = r.u8v();
+      if (op === 0) {
+        const rid = r.u32(); const actorIdx = r.u32(); const name = r.str();
+        if (!nodes.has(rid)) {
+          const d = document.createElement('div');
+          d._actorIdx = actorIdx;
+          d.dataset.actorRoot = name;
+          d.dataset.compartment = name;
+          if (config.profile === 'web-uix-1') d.dataset.ifcActor = name;
+          rootEl.appendChild(d);
+          nodes.set(rid, d);
+        }
+      } else if (op === 1) {
+        const id = r.u32(), tag = r.str(), svg = r.u8v();
+        const el = svg ? document.createElementNS(SVG_NS, tag) : document.createElement(tag);
+        if (!svg && tag === 'button') el.type = 'button';
+        if (!svg && tag === 'form' && config.profile === 'web-uix-1') el.noValidate = true;
+        el._wid = id;
+        if (!svg && (tag === 'input' || tag === 'textarea')) {
+          el.addEventListener('compositionstart', () => { el._comp = true; });
+          el.addEventListener('compositionend', () => { el._comp = false; });
+        }
+        nodes.set(id, el);
+      } else if (op === 2) {
+        nodes.set(r.u32(), document.createTextNode(r.str()));
+      } else if (op === 3) {
+        const n = nodes.get(r.u32()), t = r.str();
+        if (n) n.nodeValue = t;
+      } else if (op === 4) {
+        const id = r.u32(), k = r.str(), v = r.str(), el = nodes.get(id);
+        if (el) {
+          if (k === 'native:range') {
+            el._rangePlan = parseRangePlan(v);
+          } else if (k.startsWith('native:')) {
+            // Compiler-only native metadata.
+          } else if (k === 'style') {
+            applyInlineStyle(el, v);
+          } else if (el.tagName === 'IMG' && k === 'src' && config.assets && Object.prototype.hasOwnProperty.call(config.assets, v)) {
+            syncImgSrc(el, v);
+          } else if (k === 'indeterminate') {
+            el.indeterminate = (v === 'true');
+          } else if (k === 'multiple') {
+            el.multiple = (v === '' || v === 'true' || v === 'multiple');
+            if (el.multiple) el.setAttribute('multiple', '');
+            else el.removeAttribute('multiple');
+"#;
+
+pub(super) const MOUNT_APPLY_SET_ATTR_ELSE: &str = r#"          } else {
+            if (el.tagName === 'OPTION' && k === 'value') el._optKey = v;
+            el.setAttribute(k, v);
+"#;
+
+pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }
+        }
+      } else if (op === 5) {
+        const el = nodes.get(r.u32()), k = r.str();
+        if (el) {
+          if (k === 'style') clearInlineStyle(el);
+          else if (k === 'native:range') el._rangePlan = null;
+          else if (k === 'multiple') { el.multiple = false; el.removeAttribute('multiple'); }
+          else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
+"#;
+
+pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.removeAttribute(k);
+        }
+      } else if (op === 6) {
+        const el = nodes.get(r.u32()), pk = r.u8v();
+        if (pk === 0) {
+          const v = r.str();
+          if (el) {
+            if (el.tagName === 'SELECT') {
+              syncSelectValue(el, v);
+            } else if (!el._comp && el.value !== v) {
+              el.value = v;
+              el._invalidDraft = false;
+              stats.controlledInputWrites += 1;
+            }
+          }
+        } else {
+          const b = !!r.u8v();
+          if (el && BOOL_PROPS[pk]) el[BOOL_PROPS[pk]] = b;
+        }
+      } else if (op === 7) {
+        const id = r.u32(), ev = r.str(), lid = r.u32(), flags = r.u8v(), el = nodes.get(id), key = `${id}:${ev}`;
+        if (el && listeners.has(key)) {
+          const prev = listeners.get(key);
+          if (prev && prev.synthetic) { /* synthetic listener map entry */ }
+          else if (prev && prev.actFn) el.removeEventListener('click', prev.actFn);
+          else if (ev === 'focuswithin') { el.removeEventListener('focusin', prev.inFn); el.removeEventListener('focusout', prev.outFn); }
+          else el.removeEventListener(ev, prev);
+          listeners.delete(key);
+        }
+        if (el && lid !== 0) {
+          if ((el.tagName === 'IMG' && (ev === 'load' || ev === 'error')) || ev === 'invalid' || ev === 'valuerejected') {
+            listeners.set(key, { lid, synthetic: true });
+          } else if (ev === 'activation' || (flags & 32)) {
+            const actFn = (e) => {
+              if (e.defaultPrevented || el.disabled) return;
+              const w = new BW(16);
+              const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.shiftKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+              w.u8(0); w.u32(lid); w.u8(0); w.u8(mods);
+              const prevEvent = activeNativeEvent;
+              activeNativeEvent = e;
+              try {
+                const res = callWasm(actorEx, 'actor', 'actor_dispatch_event', w.out());
+                stats.eventCount += 1;
+                if (res.rc >= 0) applyFrame(res.out, e);
+              } finally {
+                activeNativeEvent = prevEvent;
+              }
+            };
+            el.addEventListener('click', actFn);
+            listeners.set(key, { lid, actFn });
+          } else if (ev === 'focuswithin') {
+            const inFn = () => { if (!el._fw) { el._fw = true; dispatchJsonEvent(lid, { within: true }); } };
+            const outFn = (e) => { if (el._fw && (!e.relatedTarget || !el.contains(e.relatedTarget))) { el._fw = false; dispatchJsonEvent(lid, { within: false }); } };
+            el.addEventListener('focusin', inFn); el.addEventListener('focusout', outFn);
+            listeners.set(key, { inFn, outFn });
+          } else {
+            const fn = (e) => {
+              if ((flags & 1) || (flags & 8)) { e.preventDefault(); stats.syncPreventCount += 1; }
+              if (flags & 2) e.stopPropagation();
+              if (ev === 'input' && el._comp) return;
+              if (ev === 'submit' && el.tagName === 'FORM' && config.profile === 'web-uix-1') {
+                const summary = nativeFormValidation(el);
+                if (summary.issues.length > 0) {
+                  if (summary.first && summary.first.focus) summary.first.focus();
+                  const invRec = listeners.get(`${id}:invalid`);
+                  if (invRec && invRec.lid) dispatchJsonEvent(invRec.lid, { issues: summary.issues });
+                  return;
+                }
+              }
+              if ((ev === 'input' || ev === 'change') && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && config.profile === 'web-uix-1') {
+                if (!checkControlValidity(el)) {
+                  el._invalidDraft = true;
+                  const vrRec = listeners.get(`${id}:valuerejected`);
+                  if (vrRec && vrRec.lid) dispatchJsonEvent(vrRec.lid, { issues: [{ index: 0, code: 'value_rejected' }] });
+                  return;
+                }
+                el._invalidDraft = false;
+              }
+              const prevEvent = activeNativeEvent;
+              if (ev === 'click') activeNativeEvent = e;
+              try {
+                const res = callWasm(actorEx, 'actor', 'actor_dispatch_event', encodeDomEvent(lid, ev, flags, e));
+                if (res.rc >= 0) {
+                  if ((res.rc & 1) && !e.defaultPrevented) { e.preventDefault(); stats.syncPreventCount += 1; }
+                  if (res.rc & 2) e.stopPropagation();
+                }
+                stats.eventCount += 1;
+                if (res.rc >= 0) applyFrame(res.out, ev === 'click' ? e : null);
+              } finally {
+                activeNativeEvent = prevEvent;
+              }
+            };
+            el.addEventListener(ev, fn);
+            listeners.set(key, fn);
+          }
+        }
+      } else if (op === 8) {
+        const p = nodes.get(r.u32()), c = nodes.get(r.u32()), b = r.u32();
+        if (p && c) {
+          p.insertBefore(c, b ? nodes.get(b) || null : null);
+          if (p.tagName === 'SELECT' && p._pv !== undefined) syncSelectValue(p, p._pv);
+        }
+      } else if (op === 9) {
+        const id = r.u32(), n = nodes.get(id), hv = hostViews.get(id);
+        if (hv) { hv.inst.dispose(); hostViews.delete(id); }
+        if (n && n.parentNode) n.parentNode.removeChild(n);
+        nodes.delete(id);
+      } else if (op === 10) {
+        const el = nodes.get(r.u32()), open = !!r.u8v(), modal = !!r.u8v();
+        if (el && el.tagName === 'DIALOG' && el.open !== open) {
+          try { open ? (modal ? el.showModal() : el.show()) : el.close(); } catch {}
+        }
+      } else if (op === 11) {
+        const el = nodes.get(r.u32()), open = !!r.u8v();
+        if (el && el.showPopover) {
+          try {
+            if (!el.hasAttribute('popover')) el.setAttribute('popover', 'manual');
+            if (open) {
+              el.style.removeProperty('display');
+              if (!el.matches(':popover-open')) el.showPopover();
+              positionAnchoredPopover(el);
+            } else {
+              const hadFocus = el.contains(document.activeElement);
+              if (el.matches(':popover-open')) el.hidePopover();
+              el.style.display = 'none';
+              if (hadFocus && el.dataset.focusFallback) {
+                const fb = document.getElementById(el.dataset.focusFallback);
+                if (fb && fb.focus) fb.focus({ preventScroll: true });
+              }
+            }
+          } catch {}
+        }
+      } else if (op === 12) {
+        const el = nodes.get(r.u32()), ps = !!r.u8v();
+        if (el && el.focus) el.focus({ preventScroll: ps });
+      } else if (op === 13) {
+        pendingHostViews.push([r.u32(), r.str(), r.u32(), r.str()]);
+      }
+    }
+    } finally {
+      activePendingDomSync = prevPendingDomSync;
+    }
+    for (const [el, fn] of pendingDomSync) {
+      if (nodeActorIdx(el) >= 0) fn(el);
+    }
+    for (const [hid, hop, hlid, harg] of pendingHostViews) {
+      syncHostView(hid, hop, hlid, harg);
+    }
+    const eCount = r.u32();
+    const effects = [];
+    for (let i = 0; i < eCount; i++) {
+      const ek = r.u8v();
+      if (ek === 1) effects.push({ k: 1, id: r.u32(), actor: r.u32(), opKind: r.u8v(), op: r.str(), body: r.str() });
+      else if (ek === 2) effects.push({ k: 2, id: r.u32() });
+      else if (ek === 3) effects.push({ k: 3, id: r.u32(), ms: r.u32() });
+    }
+    for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
+    for (const ef of effects) {
+      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
+        const msg = String(err && err.message || err);
+        recordError('unhandled_effect', msg);
+        if (ef.k === 1) {
+          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
+        }
+      });
+    }
+  }
+
+  function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined, route = null) {
+    const rawInput = String(urlStr ?? '');
+    const baseHref = (route && route.origin) ? route.origin : location.href;
+    const methodCode = typeof methodInput === 'number'
+      ? (Number.isInteger(methodInput) && methodInput >= 0 && methodInput <= 4 ? methodInput : 99)
+      : (METHODS[String(methodInput || 'GET').toUpperCase()] ?? 99);
+    const method = METHOD_NAMES[methodCode] || 'GET';
+    const body = hasBody ? (bodyBytes || new Uint8Array(0)) : new Uint8Array(0);
+
+    let invalidReason = null;
+    const noFragQuery = rawInput.split('#')[0].split('?')[0];
+    if (!rawInput || /[\u0000-\u001f\u007f\\]/.test(rawInput)) {
+      invalidReason = 'invalid control character or backslash in URL';
+    } else if (noFragQuery.startsWith('//')) {
+      invalidReason = 'scheme-relative URL rejected';
+    }
+
+    let rawPath = noFragQuery;
+    if (!invalidReason) {
+      const schemeMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(noFragQuery);
+      if (schemeMatch) {
+        const pathStart = noFragQuery.indexOf('/', schemeMatch[0].length);
+        rawPath = pathStart === -1 ? '/' : noFragQuery.slice(pathStart);
+      }
+    }
+
+    let parsed = null;
+    if (!invalidReason) {
+      try { parsed = new URL(rawInput, baseHref); } catch {
+        invalidReason = 'malformed URL';
+      }
+    }
+    if (!invalidReason && parsed && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      invalidReason = 'disallowed URL protocol';
+    }
+
+    let segs = [];
+    if (!invalidReason) {
+      if (rawPath === '' || rawPath === '/') {
+        segs = [];
+      } else {
+        const trimmed = rawPath.startsWith('/') ? rawPath.slice(1) : rawPath;
+        segs = trimmed.split('/');
+        for (const s of segs) {
+          if (s === '' || s === '.' || s === '..' || s.includes('\\')) {
+            invalidReason = 'empty, dot, or backslash path segment rejected';
+            break;
+          }
+        }
+      }
+    }
+    if (!invalidReason && parsed) {
+      const parsedSegs = parsed.pathname === '/' ? [] : parsed.pathname.slice(1).split('/');
+      if (parsedSegs.length !== segs.length) {
+        invalidReason = 'normalized URL path diverged from raw path segments';
+      }
+    }
+
+    const fields = [];
+    let idx = 0;
+    for (const s of segs) {
+      fields.push({ name: idx++, channel: 0, value: enc.encode(s) });
+    }
+    if (parsed) {
+      for (const [qk, qv] of parsed.searchParams.entries()) {
+        fields.push({ name: idx++, channel: 1, value: enc.encode(qk) });
+        fields.push({ name: idx++, channel: 1, value: enc.encode(qv) });
+      }
+    }
+    const headers = Object.create(null);
+    if (headersObj) {
+      const entries = headersObj instanceof Headers
+        ? Array.from(headersObj.entries())
+        : (Array.isArray(headersObj) ? headersObj : Object.entries(headersObj));
+      for (const [hk, hv] of entries) {
+        const lk = String(hk).toLowerCase();
+        const sv = String(hv);
+        fields.push({ name: idx++, channel: 2, value: enc.encode(lk) });
+        fields.push({ name: idx++, channel: 2, value: enc.encode(sv) });
+        headers[lk] = sv;
+      }
+    }
+
+    const approvedOrigin = (route && route.origin) ? route.origin : location.origin;
+    let originId = (!invalidReason && parsed) ? resolveOriginId(parsed.origin, route) : ORIGIN_NONE;
+    if (!invalidReason && parsed && route && route.origin && parsed.origin !== approvedOrigin) {
+      originId = ORIGIN_NONE;
+      invalidReason = `origin ${parsed.origin} does not match approved origin ${approvedOrigin}`;
+    }
+
+    const wireReq = {
+      origin: invalidReason ? ORIGIN_NONE : originId,
+      method: methodCode,
+      credentials: Number(credentialsCode) & 0xff,
+      fields,
+      hasBody: Boolean(hasBody),
+      body,
+    };
+    const canonicalUrl = parsed ? parsed.href : '';
+    const init = {
+      method,
+      headers,
+      body: wireReq.hasBody ? wireReq.body : undefined,
+      credentials: wireReq.credentials === 1 ? 'same-origin' : 'omit',
+      redirect: 'error',
+      signal,
+    };
+    return { wireReq, url: canonicalUrl, init, invalidReason };
+  }
+
+  function buildWireReq(urlStr, methodStr, hasBody, bodyBytes, headersObj) {
+    return buildCanonicalFetchRequest(urlStr, methodStr, hasBody, bodyBytes, headersObj).wireReq;
+  }
+"#;
+
+pub(super) const MOUNT_HOST_OP_OPEN: &str = r#"
+  // ---- Built-In Browser Host Operations ----
+  async function runHostOp(ef, hostOp, triggerEvent = null) {
+    const adapter = hostOp.adapter;
+    const cfg = hostOp.configuration || {};
+    let arg = null;
+    try { arg = JSON.parse(ef.body || 'null'); } catch {}
+    if (adapter === 'focus') {
+      const t = arg && arg.target;
+      const el = typeof t === 'number' ? nodes.get(t) : (typeof t === 'string' ? document.getElementById(t) : (t && t.id ? document.getElementById(t.id) : null));
+      if (el && el.focus) { el.focus({ preventScroll: Boolean(arg && arg.prevent_scroll) }); deliverJson(ef.id, { tag: 'Ok', value: 'focused' }); }
+      else deliverJson(ef.id, { tag: 'Ok', value: 'not_mounted' });
+      return;
+    }
+    if (adapter === 'scroll_to') {
+      const t = arg && arg.target;
+      const el = typeof t === 'number' ? nodes.get(t) : (typeof t === 'string' ? document.getElementById(t) : (t && t.id ? document.getElementById(t.id) : null));
+      const behavior = arg && arg.behavior === 'smooth' ? 'smooth' : 'auto';
+      const block = arg && ['start', 'center', 'end', 'nearest'].includes(arg.block) ? arg.block : 'nearest';
+      if (el && el.scrollIntoView) el.scrollIntoView({ behavior, block });
+      deliverJson(ef.id, { tag: 'Ok', value: el ? 'applied' : 'not_mounted' });
+      return;
+    }
+"#;
+
+pub(super) const MOUNT_HOST_OP_CLOSE: &str = r#"
+    deliverError(ef.id, 'unsupported', `unknown host adapter ${adapter}`);
+  }
+"#;
+
+pub(super) const MOUNT_RUN_EFFECT_OPEN: &str = r#"
+  async function runEffect(ef, triggerEvent = null) {
+    if (stats.disposed) return;
+    if (ef.k === 2) {
+"#;
+
+pub(super) const MOUNT_RUN_EFFECT_MID: &str = r#"      cancelBrokerEffect(ef.id);
+      const c = inFlightCtrl.get(ef.id); if (c) { c.abort(); inFlightCtrl.delete(ef.id); }
+      const t = timers.get(ef.id); if (t) { clearTimeout(t); timers.delete(ef.id); }
+      return;
+    }
+    if (ef.k === 3) {
+      timers.set(ef.id, setTimeout(() => { timers.delete(ef.id); deliverJson(ef.id, 'null'); }, ef.ms));
+      return;
+    }
+    const hostOp = config.host_ops && config.host_ops[ef.op];
+    if (hostOp) { await runHostOp(ef, hostOp, triggerEvent); return; }
+"#;
+
+pub(super) const MOUNT_RUN_EFFECT_CLOSE: &str = r#"  }
+"#;
+
+pub(super) const MOUNT_PROBES: &str = r#"
+  function runAmbient() {
+    const w = new BW(32);
+    w.owner({ k: 1, actor: ACTOR_ID, inst: 1, gen: 0 });
+    w.u8(9);
+    const r = brokerStep(w);
+    const denied = r.obs.t === 0;
+    if (denied) stats.blockedAttacks += 1;
+    return { denied, observation: denied ? 'Denied' : 'Other', brokerUs: r.us };
+  }
+
+  function testUnauthorizedFetch(path = '/admin/secret') {
+    const entry = hasExplicitGrants ? actorGrantsList[0] : (actorGrantsList[0] || routes[0]);
+    if (!entry) return { ...runAmbient(), path };
+    const actorId = entry.grant ? entry.grant.actor : ACTOR_ID;
+    const opened = brokerOpenCall(actorId, entry);
+    if (!opened.ok) { stats.blockedAttacks += 1; return { denied: true, path, observation: 'Denied', brokerUs: opened.us }; }
+    const issued = brokerIssue(opened, buildWireReq(path, 'GET', false, new Uint8Array(0), {}));
+    brokerCancel(opened);
+    const denied = !issued.ok && issued.obs.t === 0;
+    if (denied) stats.blockedAttacks += 1;
+    return { denied, path, observation: denied ? 'Denied' : 'Other', brokerUs: issued.us };
+  }
+
+  function testCrossActorCall(actorId, opName) {
+    const target = actorGrantsList.find((g) => g.operation === opName && g.actor !== actorId);
+    if (!target) return { denied: true, observation: 'Denied', brokerUs: 0 };
+    const opened = brokerOpenCall(actorId, target);
+    if (opened.ok) { try { brokerCancel(opened); } catch {} }
+    const denied = !opened.ok && opened.obs.t === 0;
+    if (denied) stats.blockedAttacks += 1;
+    return { denied, observation: denied ? 'Denied' : 'Other', brokerUs: opened.us };
+  }
+
+  function testReplayAttack() {
+    if (!lastDisp) return runAmbient();
+    const w = new BW(256);
+    w.owner(lastDisp.adapter);
+    w.u8(2);
+    w.u32(lastDisp.handle);
+    w.u32(lastDisp.inv);
+    w.u32(lastDisp.declaredSlot);
+    w.u32(lastDisp.approvedSlot);
+    w.req(lastDisp.wireReq);
+    const r = brokerStep(w);
+    const denied = r.obs.t === 0;
+    if (denied) stats.blockedAttacks += 1;
+    return { denied, observation: denied ? 'Denied' : 'Other', brokerUs: r.us };
+  }
+"#;
+
+pub(super) const MOUNT_BOOT_AND_UNMOUNT_OPEN: &str = r#"
+  if (callWasm(actorEx, 'actor', 'actor_load_program', wirBytes).rc < 0) {
+    throw new Error('actor_load_program failed');
+  }
+  const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
+  if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
+  applyFrame(mountRes.out);
+  stats.ready = true;
+
+  function unmount() {
+    if (stats.disposed) return;
+    stats.disposed = true;
+    for (const effectId of Array.from(liveBrokerCalls.keys())) {
+      cancelBrokerEffect(effectId);
+    }
+    liveBrokerCalls.clear();
+    brokerDispose();
+    actorApiSlots.clear();
+"#;
+
+pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c of inFlightCtrl.values()) c.abort();
+    inFlightCtrl.clear();
+    for (const t of timers.values()) clearTimeout(t);
+    timers.clear();
+    for (const hv of hostViews.values()) hv.inst.dispose();
+    hostViews.clear();
+    rootEl.replaceChildren();
+    nodes.clear();
+    listeners.clear();
+  }
+
+  return Object.freeze({
+    unmount,
+    getStats: () => ({
+      ...stats,
+      compiledActorJsBytes: 0,
+      sesJsBytes: 0,
+      actorMemoryBytes: aMem ? aMem.buffer.byteLength : 0,
+      brokerMemoryBytes: bMem ? bMem.buffer.byteLength : 0,
+      vdomNodesLive: stats.telemetry[0],
+      actionsTotal: stats.telemetry[4],
+      rendersTotal: stats.telemetry[5],
+      stateCommitsTotal: stats.telemetry[6],
+    }),
+    testUnauthorizedFetch,
+    testCrossActorCall,
+    testReplayAttack,
+    testAmbientAttack: runAmbient,
+  });
+}
+
+// Standalone auto-boot when loaded by index.html with data-wodget-autostart="true".
+if (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset.wodgetAutostart === 'true') {
+  const manifestUrl = document.documentElement.dataset.wodgetManifest || './manifest.json';
+  const root = document.getElementById('app');
+  if (root) {
+    mount(root, { config: manifestUrl, disableAmbientFetch: true })
+      .then((handle) => {
+        document.documentElement.dataset.ready = 'true';
+        globalThis.__WODGET_WASM__ = handle;
+      })
+      .catch((err) => {
+        document.documentElement.dataset.ready = 'false';
+        root.textContent = `Wodget WASM mount error: ${String(err && err.message || err)}`;
+      });
+  }
+}
+"#;

@@ -1220,6 +1220,7 @@ fn check_target<'a>(
         &mut warnings,
         &mut has_default_match,
     )?;
+    drop(canonical_live_shared);
     let mut typed_actors = vec![];
     for (actor_idx, actor) in program.actors.iter().enumerate() {
         (|| -> Result<(), Diagnostic> {
@@ -1372,6 +1373,7 @@ fn check_target<'a>(
         })()
         .map_err(|error| error.with_fallback_span(actor.span))?;
     }
+    drop(actor_shared_envs);
     let event_policies = typed_actors
         .iter()
         .any(|a| crate::language::events::has_policies(&a.view));
@@ -1628,9 +1630,11 @@ fn check_target<'a>(
         }
         components.retain(|component| !dropped_components.contains(&component.id.0));
     }
+    drop(live_by_ir_name);
+    drop(live_plan);
     let ir_functions = retain_reachable_shared_functions(
-        &live_variants,
-        &compile_shared_functions,
+        live_variants,
+        compile_shared_functions,
         &components,
         &typed_actors,
     );
@@ -4064,7 +4068,7 @@ pub(super) fn precheck_shared_function(
             param_control.push(false);
         }
     }
-    let base_eval_depth = body.evaluation_depth;
+    let base_eval_depth = body.evaluation_depth as usize;
     body.ty = f.result.clone();
     let emitted_name = ir_name.unwrap_or_else(|| f.name.clone());
     let shared = super::resolver::SharedFunction {
@@ -4356,80 +4360,96 @@ fn ir_node_user_calls<'a>(nodes: &'a [crate::ir::Node], out: &mut BTreeSet<&'a s
 }
 
 fn retain_reachable_shared_functions(
-    live_variants: &[std::sync::Arc<super::resolver::SharedFunction>],
-    compile_shared: &BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
+    live_variants: Vec<std::sync::Arc<super::resolver::SharedFunction>>,
+    compile_shared: BTreeMap<String, std::sync::Arc<super::resolver::SharedFunction>>,
     components: &[crate::ir::Component],
     actors: &[crate::ir::Actor],
 ) -> Vec<crate::ir::Function> {
     if live_variants.is_empty() && compile_shared.is_empty() {
         return Vec::new();
     }
-    let mut used: BTreeSet<&str> = BTreeSet::new();
-    for c in components {
-        for a in &c.actions {
-            ir_stmt_user_calls(&a.body, &mut used);
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut used_refs: BTreeSet<&str> = BTreeSet::new();
+        for c in components {
+            for a in &c.actions {
+                ir_stmt_user_calls(&a.body, &mut used_refs);
+            }
+            ir_node_user_calls(&c.view, &mut used_refs);
         }
-        ir_node_user_calls(&c.view, &mut used);
-    }
-    for a in actors {
-        for d in &a.derived {
-            ir_expr_user_calls(&d.value, &mut used);
+        for a in actors {
+            for d in &a.derived {
+                ir_expr_user_calls(&d.value, &mut used_refs);
+            }
+            for i in &a.interactions {
+                ir_expr_user_calls(&i.accept, &mut used_refs);
+                for arg in &i.arguments {
+                    ir_expr_user_calls(arg, &mut used_refs);
+                }
+            }
+            for r in &a.resources {
+                ir_expr_user_calls(&r.argument, &mut used_refs);
+                for opt in [&r.when, &r.watch].into_iter().flatten() {
+                    ir_expr_user_calls(opt, &mut used_refs);
+                }
+            }
+            for act in &a.actions {
+                ir_stmt_user_calls(&act.body, &mut used_refs);
+            }
+            ir_node_user_calls(&a.view, &mut used_refs);
         }
-        for i in &a.interactions {
-            ir_expr_user_calls(&i.accept, &mut used);
-            for arg in &i.arguments {
-                ir_expr_user_calls(arg, &mut used);
+        let live_names: BTreeSet<&str> = live_variants
+            .iter()
+            .map(|shared| shared.emitted_name.as_str())
+            .collect();
+        // Propagate reachability through live variants and any compile-only variants
+        // referenced by retained mounted components (e.g. replaced slot fallbacks).
+        loop {
+            let before = used_refs.len();
+            for shared in live_variants.iter().rev() {
+                if used_refs.contains(shared.emitted_name.as_str()) {
+                    ir_expr_user_calls(&shared.ir.body, &mut used_refs);
+                }
+            }
+            for shared in compile_shared.values() {
+                let name = shared.emitted_name.as_str();
+                if !live_names.contains(name) && used_refs.contains(name) {
+                    ir_expr_user_calls(&shared.ir.body, &mut used_refs);
+                }
+            }
+            if used_refs.len() == before {
+                break;
             }
         }
-        for r in &a.resources {
-            ir_expr_user_calls(&r.argument, &mut used);
-            for opt in [&r.when, &r.watch].into_iter().flatten() {
-                ir_expr_user_calls(opt, &mut used);
-            }
-        }
-        for act in &a.actions {
-            ir_stmt_user_calls(&act.body, &mut used);
-        }
-        ir_node_user_calls(&a.view, &mut used);
+        used.extend(used_refs.into_iter().map(str::to_owned));
     }
-    let live_names: BTreeSet<&str> = live_variants
+    let live_names: BTreeSet<String> = live_variants
         .iter()
-        .map(|shared| shared.emitted_name.as_str())
+        .map(|shared| shared.emitted_name.clone())
         .collect();
-    // Propagate reachability through live variants and any compile-only variants
-    // referenced by retained mounted components (e.g. replaced slot fallbacks).
-    loop {
-        let before = used.len();
-        for shared in live_variants.iter().rev() {
-            if used.contains(shared.emitted_name.as_str()) {
-                ir_expr_user_calls(&shared.ir.body, &mut used);
+    let take_fn = |shared: std::sync::Arc<super::resolver::SharedFunction>| -> crate::ir::Function {
+        match std::sync::Arc::try_unwrap(shared) {
+            Ok(owned) => {
+                let mut f =
+                    std::sync::Arc::try_unwrap(owned.ir).unwrap_or_else(|arc| (*arc).clone());
+                f.name = owned.emitted_name;
+                f
+            }
+            Err(shared) => {
+                let mut f = (*shared.ir).clone();
+                f.name = shared.emitted_name.clone();
+                f
             }
         }
-        for shared in compile_shared.values() {
-            let name = shared.emitted_name.as_str();
-            if !live_names.contains(name) && used.contains(name) {
-                ir_expr_user_calls(&shared.ir.body, &mut used);
-            }
-        }
-        if used.len() == before {
-            break;
-        }
-    }
+    };
     let mut out: Vec<crate::ir::Function> = live_variants
-        .iter()
-        .filter(|shared| used.contains(shared.emitted_name.as_str()))
-        .map(|shared| {
-            let mut f = (*shared.ir).clone();
-            f.name = shared.emitted_name.clone();
-            f
-        })
+        .into_iter()
+        .filter(|shared| used.contains(&shared.emitted_name))
+        .map(take_fn)
         .collect();
-    for shared in compile_shared.values() {
-        let name = shared.emitted_name.as_str();
-        if !live_names.contains(name) && used.contains(name) {
-            let mut f = (*shared.ir).clone();
-            f.name = shared.emitted_name.clone();
-            out.push(f);
+    for shared in compile_shared.into_values() {
+        if !live_names.contains(&shared.emitted_name) && used.contains(&shared.emitted_name) {
+            out.push(take_fn(shared));
         }
     }
     out

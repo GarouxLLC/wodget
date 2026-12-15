@@ -186,42 +186,44 @@ pub(crate) fn reactivity(
         }
         Ok(())
     }
-    let actions: BTreeMap<_, _> = actions.iter().map(|a| (&a.name, a)).collect();
-    let mut readers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (name, dependencies) in &plan.resources {
-        for dependency in dependencies {
-            readers.entry(dependency).or_default().insert(name);
+    if resources.iter().any(|origin| origin.ready.is_some()) {
+        let actions: BTreeMap<_, _> = actions.iter().map(|a| (&a.name, a)).collect();
+        let mut readers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (name, dependencies) in &plan.resources {
+            for dependency in dependencies {
+                readers.entry(dependency).or_default().insert(name);
+            }
         }
-    }
-    // Own the index before adding lifecycle edges to the dependency map.
-    let readers: BTreeMap<String, BTreeSet<String>> = readers
-        .into_iter()
-        .map(|(key, names)| {
-            (
-                key.to_owned(),
-                names.into_iter().map(str::to_owned).collect(),
-            )
-        })
-        .collect();
-    for origin in resources {
-        if let Some(ready) = &origin.ready {
-            let action = actions[ready];
-            let mut fields = BTreeSet::new();
-            writes(&action.body, &mut fields)?;
-            let affected: BTreeSet<_> = fields
-                .iter()
-                .filter_map(|field| readers.get(field))
-                .flatten()
-                .collect();
-            for name in affected {
-                plan.resources
-                    .get_mut(name)
-                    .unwrap()
-                    .insert(format!("resource:{}", origin.name));
-                plan.data_parents
-                    .get_mut(name)
-                    .unwrap()
-                    .insert(origin.name.clone());
+        // Own the index before adding lifecycle edges to the dependency map.
+        let readers: BTreeMap<String, BTreeSet<String>> = readers
+            .into_iter()
+            .map(|(key, names)| {
+                (
+                    key.to_owned(),
+                    names.into_iter().map(str::to_owned).collect(),
+                )
+            })
+            .collect();
+        for origin in resources {
+            if let Some(ready) = &origin.ready {
+                let action = actions[ready];
+                let mut fields = BTreeSet::new();
+                writes(&action.body, &mut fields)?;
+                let affected: BTreeSet<_> = fields
+                    .iter()
+                    .filter_map(|field| readers.get(field))
+                    .flatten()
+                    .collect();
+                for name in affected {
+                    plan.resources
+                        .get_mut(name)
+                        .unwrap()
+                        .insert(format!("resource:{}", origin.name));
+                    plan.data_parents
+                        .get_mut(name)
+                        .unwrap()
+                        .insert(origin.name.clone());
+                }
             }
         }
     }
@@ -314,48 +316,51 @@ pub(crate) fn action_dependencies(body: &[crate::ir::Statement]) -> Vec<String> 
             }
         }
     }
-    for s in body {
-        match s {
-            S::Emit {
-                argument,
-                arguments,
-                ..
-            } => {
-                expression(argument, &mut keys);
-                for value in arguments {
-                    expression(value, &mut keys);
+    fn statements(body: &[crate::ir::Statement], keys: &mut std::collections::BTreeSet<String>) {
+        for s in body {
+            match s {
+                S::Emit {
+                    argument,
+                    arguments,
+                    ..
+                } => {
+                    expression(argument, keys);
+                    for value in arguments {
+                        expression(value, keys);
+                    }
                 }
-            }
-            S::For { items, body, .. } => {
-                expression(items, &mut keys);
-                keys.extend(action_dependencies(body));
-            }
-            S::ResourceCommand { key: Some(key), .. } => expression(key, &mut keys),
-            S::Invalidate { predicate, .. } => expression(predicate, &mut keys),
-            S::Update { value, .. } | S::InvokeUpdate { value, .. } => expression(value, &mut keys),
-            S::Set { path, value, .. } => {
-                keys.insert(format!("state:{}", path[0]));
-                expression(value, &mut keys);
-            }
-            S::Invoke { argument, .. } | S::Await { argument, .. } => {
-                expression(argument, &mut keys)
-            }
-            S::If {
-                condition, yes, no, ..
-            } => {
-                expression(condition, &mut keys);
-                keys.extend(action_dependencies(yes));
-                keys.extend(action_dependencies(no));
-            }
-            S::Match { value, arms, .. } => {
-                expression(value, &mut keys);
-                for crate::ir::MatchArm { body, .. } in arms {
-                    keys.extend(action_dependencies(body));
+                S::For { items, body, .. } => {
+                    expression(items, keys);
+                    statements(body, keys);
                 }
+                S::ResourceCommand { key: Some(key), .. } => expression(key, keys),
+                S::Invalidate { predicate, .. } => expression(predicate, keys),
+                S::Update { value, .. } | S::InvokeUpdate { value, .. } => expression(value, keys),
+                S::Set { path, value, .. } => {
+                    keys.insert(format!("state:{}", path[0]));
+                    expression(value, keys);
+                }
+                S::Invoke { argument, .. } | S::Await { argument, .. } => {
+                    expression(argument, keys)
+                }
+                S::If {
+                    condition, yes, no, ..
+                } => {
+                    expression(condition, keys);
+                    statements(yes, keys);
+                    statements(no, keys);
+                }
+                S::Match { value, arms, .. } => {
+                    expression(value, keys);
+                    for crate::ir::MatchArm { body, .. } in arms {
+                        statements(body, keys);
+                    }
+                }
+                _ => (),
             }
-            _ => (),
         }
     }
+    statements(body, &mut keys);
     keys.into_iter().collect()
 }
 

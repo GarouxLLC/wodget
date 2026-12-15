@@ -1,0 +1,194 @@
+{
+  "schema_version": 3,
+  "data": {
+    "graph_state": {
+      "fields": {
+        "dataset_id": "text",
+        "selected_node": "text",
+        "selected_link": "text",
+        "isolation_hops": "number",
+        "active_group": "text",
+        "search_query": "text",
+        "pinned_ids": {
+          "list": "text"
+        },
+        "added_nodes": {
+          "list": {
+            "record": "GraphNodeData"
+          }
+        },
+        "added_links": {
+          "list": {
+            "record": "GraphLinkData"
+          }
+        },
+        "command": "text",
+        "command_seq": "number"
+      }
+    }
+  },
+  "records": {
+    "DatasetQuery": {
+      "dataset_id": "text"
+    },
+    "GraphNodeData": {
+      "id": "text",
+      "label": "text",
+      "group": "text",
+      "radius": "number",
+      "weight": "number",
+      "x": "number",
+      "y": "number",
+      "summary": "text"
+    },
+    "GraphLinkData": {
+      "id": "text",
+      "source": "text",
+      "target": "text",
+      "weight": "number",
+      "label": "text"
+    },
+    "GraphDataset": {
+      "dataset_id": "text",
+      "title": "text",
+      "subtitle": "text",
+      "groups": {
+        "list": "text"
+      },
+      "nodes": {
+        "list": {
+          "record": "GraphNodeData"
+        }
+      },
+      "links": {
+        "list": {
+          "record": "GraphLinkData"
+        }
+      }
+    },
+    "ForceNode": {
+      "id": "text",
+      "label": "text",
+      "group": "text",
+      "radius": "number",
+      "weight": "number",
+      "x": "number",
+      "y": "number",
+      "pinned": "bool",
+      "highlighted": "bool",
+      "dimmed": "bool"
+    },
+    "ForceLink": {
+      "id": "text",
+      "source": "text",
+      "target": "text",
+      "weight": "number",
+      "label": "text",
+      "highlighted": "bool",
+      "dimmed": "bool"
+    },
+    "ForceGraphScene": {
+      "nodes": {
+        "list": {
+          "record": "ForceNode"
+        }
+      },
+      "links": {
+        "list": {
+          "record": "ForceLink"
+        }
+      },
+      "selected_node": "text",
+      "selected_link": "text",
+      "charge": "number",
+      "link_distance": "number",
+      "gravity": "number",
+      "collision": "number",
+      "show_labels": "bool",
+      "show_arrows": "bool",
+      "paused": "bool",
+      "command": "text",
+      "command_seq": "number"
+    },
+    "ForceGraphEvent": {
+      "kind": "text",
+      "node_id": "text",
+      "link_id": "text",
+      "x": "number",
+      "y": "number",
+      "pinned": "bool"
+    }
+  },
+  "capabilities": {
+    "set_dataset_id": { "store": "graph_state", "field": "dataset_id" },
+    "set_selected_node": { "store": "graph_state", "field": "selected_node" },
+    "set_selected_link": { "store": "graph_state", "field": "selected_link" },
+    "set_isolation_hops": { "store": "graph_state", "field": "isolation_hops" },
+    "set_active_group": { "store": "graph_state", "field": "active_group" },
+    "set_search_query": { "store": "graph_state", "field": "search_query" },
+    "set_pinned_ids": { "store": "graph_state", "field": "pinned_ids" },
+    "set_added_nodes": { "store": "graph_state", "field": "added_nodes" },
+    "set_added_links": { "store": "graph_state", "field": "added_links" },
+    "set_command": { "store": "graph_state", "field": "command" },
+    "set_command_seq": { "store": "graph_state", "field": "command_seq" }
+  },
+  "actors": {
+    "graph_header": {
+      "reads": ["graph_state"],
+      "uses": [
+        "set_dataset_id",
+        "set_selected_node",
+        "set_selected_link",
+        "set_isolation_hops",
+        "set_active_group",
+        "set_search_query",
+        "set_pinned_ids",
+        "set_added_nodes",
+        "set_added_links"
+      ]
+    },
+    "graph_workspace": {
+      "reads": ["graph_state"],
+      "uses": [
+        "load_graph",
+        "render_graph",
+        "set_selected_node",
+        "set_selected_link",
+        "set_isolation_hops",
+        "set_active_group",
+        "set_search_query",
+        "set_pinned_ids",
+        "set_added_nodes",
+        "set_added_links",
+        "set_command",
+        "set_command_seq"
+      ]
+    }
+  },
+  "operations": {
+    "load_graph": {
+      "binding": "load_graph",
+      "kind": "query",
+      "input": { "record": "DatasetQuery" },
+      "output": { "record": "GraphDataset" },
+      "invalidates": []
+    },
+    "render_graph": {
+      "binding": "render_graph",
+      "kind": "view",
+      "input": { "record": "ForceGraphScene" },
+      "output": { "record": "ForceGraphEvent" },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "load_graph": {
+      "transport": "json",
+      "path": "/api/force/dataset"
+    },
+    "render_graph": {
+      "transport": "host",
+      "adapter": "force_graph"
+    }
+  }
+}

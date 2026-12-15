@@ -1,0 +1,1653 @@
+// Meridian Observatory · Publication-Grade D3.js Visualization Atlas in Wodget WASM
+// Compiled cleanly to WebAssembly (0 B app.js, 0 B ses.js) with brokered JSON transport.
+app "Meridian Observatory · D3.js Data Visualization Atlas" {
+  import "./theme.wodget";
+
+  layout atlas-shell;
+
+  // =========================================================================
+  // Shared Domain & Dataset Records (exact 1:1 match with policy.json & dataset.json)
+  // =========================================================================
+  record Empty {}
+
+  record SelectionDetail {
+    chart_id: text;
+    chart_name: text;
+    item_id: text;
+    title: text;
+    subtitle: text;
+    tone: text;
+    m1_label: text;
+    m1_val: text;
+    m2_label: text;
+    m2_val: text;
+    m3_label: text;
+    m3_val: text;
+    m4_label: text;
+    m4_val: text;
+    note: text;
+  }
+
+  record LinePoint {
+    id: text;
+    month: text;
+    month_idx: number;
+    half: text;
+    compute: number;
+    storage: number;
+    network: number;
+    x_full: number;
+    x_half: number;
+    y_compute: number;
+    y_storage: number;
+    y_network: number;
+    note: text;
+  }
+
+  record LineSeriesPath {
+    window: text;
+    series: text;
+    label: text;
+    tone: text;
+    line_d: text;
+    area_d: text;
+  }
+
+  record BarGroup {
+    id: text;
+    label: text;
+    division: text;
+    compute: number;
+    storage: number;
+    security: number;
+    total: number;
+    yoy_pct: number;
+    note: text;
+  }
+
+  record ScatterPoint {
+    id: text;
+    name: text;
+    category: text;
+    tone: text;
+    efficiency: number;
+    reliability: number;
+    spend_k: number;
+    latency_ms: number;
+    growth_pct: number;
+    x: number;
+    y: number;
+    r: number;
+    note: text;
+  }
+
+  record TreemapGroup {
+    division: text;
+    tone: text;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    total_m: number;
+  }
+
+  record TreemapTile {
+    id: text;
+    name: text;
+    short_name: text;
+    division: text;
+    tone: text;
+    value_m: number;
+    share_pct: number;
+    yoy_pct: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    note: text;
+  }
+
+  record DonutSlice {
+    id: text;
+    label: text;
+    tone: text;
+    value_m: number;
+    share_pct: number;
+    yoy_pct: number;
+    donut_path: text;
+    rose_path: text;
+    label_x: number;
+    label_y: number;
+    note: text;
+  }
+
+  record ForceNode {
+    id: text;
+    label: text;
+    short_label: text;
+    community: text;
+    tone: text;
+    x: number;
+    y: number;
+    r: number;
+    degree: number;
+    centrality: number;
+    throughput_rps: number;
+    neighbors: list<text>;
+    note: text;
+  }
+
+  record ForceEdge {
+    id: text;
+    source: text;
+    target: text;
+    d: text;
+    weight: number;
+    latency_ms: number;
+    same_community: bool;
+  }
+
+  record HeatCell {
+    id: text;
+    day_label: text;
+    day_idx: number;
+    month_label: text;
+    month_idx: number;
+    value: number;
+    bucket: number;
+    deployments: number;
+    incidents: number;
+    x: number;
+    y: number;
+    note: text;
+  }
+
+  record MapRegion {
+    id: text;
+    code: text;
+    name: text;
+    cluster: text;
+    path_d: text;
+    cx: number;
+    cy: number;
+    adoption_pct: number;
+    throughput_tb: number;
+    latency_ms: number;
+    adoption_bin: number;
+    throughput_bin: number;
+    latency_bin: number;
+    nodes_count: number;
+    note: text;
+  }
+
+  record D3Dataset {
+    title: text;
+    updated_at: text;
+    line_points: list<LinePoint>;
+    line_paths: list<LineSeriesPath>;
+    bar_groups: list<BarGroup>;
+    scatter_points: list<ScatterPoint>;
+    scatter_trend_x1: number;
+    scatter_trend_y1: number;
+    scatter_trend_x2: number;
+    scatter_trend_y2: number;
+    treemap_groups: list<TreemapGroup>;
+    treemap_tiles: list<TreemapTile>;
+    donut_slices: list<DonutSlice>;
+    force_nodes: list<ForceNode>;
+    force_edges: list<ForceEdge>;
+    heat_cells: list<HeatCell>;
+    map_regions: list<MapRegion>;
+  }
+
+  record RankAcc {
+    found: bool;
+    idx: number;
+  }
+
+  // =========================================================================
+  // Shared Least-Privilege Application Store
+  // =========================================================================
+  data viz_state {
+    active_chart: text = "all";
+    selected_chart: text = "line";
+    selected_id: text = "m12";
+    highlight_division: text = "All";
+    selection: SelectionDetail = {
+      chart_id: "line",
+      chart_name: "Multi-Series Line & Area",
+      item_id: "m12",
+      title: "December · Annual Cluster Peak",
+      subtitle: "FY26 Monthly Telemetry (Full Year)",
+      tone: "cobalt",
+      m1_label: "Compute",
+      m1_val: "95.8 TFlops",
+      m2_label: "Storage",
+      m2_val: "79.2 TB/s",
+      m3_label: "Network",
+      m3_val: "68.1 Gbps",
+      m4_label: "Combined",
+      m4_val: "243.1 idx",
+      note: "Year-end batch inference & global replication reached annual high (+76.8% vs Jan) while maintaining sub-15ms edge latency."
+    };
+  }
+
+  // =========================================================================
+  // Scoped Store Write & Brokered JSON Query Capabilities
+  // =========================================================================
+  capability set_active_chart writes viz_state.active_chart;
+  capability set_selected_chart writes viz_state.selected_chart;
+  capability set_selected_id writes viz_state.selected_id;
+  capability set_highlight_division writes viz_state.highlight_division;
+  capability set_selection writes viz_state.selection;
+
+  capability load_d3_dataset query(Empty) -> D3Dataset;
+
+  // =========================================================================
+  // Pure WASM Helpers (Filtering, Sorting, Scaling & Aggregation)
+  // =========================================================================
+  fn empty_dataset() -> D3Dataset = D3Dataset {
+    title: "Meridian Observatory",
+    updated_at: "2026-12-14",
+    line_points: [],
+    line_paths: [],
+    bar_groups: [],
+    scatter_points: [],
+    scatter_trend_x1: 68,
+    scatter_trend_y1: 177,
+    scatter_trend_x2: 516,
+    scatter_trend_y2: 28,
+    treemap_groups: [],
+    treemap_tiles: [],
+    donut_slices: [],
+    force_nodes: [],
+    force_edges: [],
+    heat_cells: [],
+    map_regions: []
+  };
+
+  fn line_x(pt: LinePoint, win: text) -> number =
+    if win == "full" then pt.x_full else pt.x_half;
+
+  fn series_enabled(series: text, show_c: bool, show_s: bool, show_n: bool) -> bool =
+    if series == "compute" then show_c
+    else if series == "storage" then show_s
+    else show_n;
+
+  fn bar_slot(items: list<BarGroup>, target_id: text) -> number =
+    fold(items, RankAcc { found: false, idx: 0 }, (acc, item) =>
+      if acc.found then acc
+      else if item.id == target_id then RankAcc { found: true, idx: acc.idx }
+      else RankAcc { found: false, idx: acc.idx + 1 }
+    ).idx;
+
+  fn bar_x(items: list<BarGroup>, target_id: text) -> number =
+    54 + bar_slot(items, target_id) * 82;
+
+  fn heat_bin_class(b: number) -> text =
+    if b <= 0 then "heat-0"
+    else if b == 1 then "heat-1"
+    else if b == 2 then "heat-2"
+    else if b == 3 then "heat-3"
+    else if b == 4 then "heat-4"
+    else "heat-5";
+
+  fn choro_bin_class(b: number) -> text =
+    if b <= 0 then "choro-0"
+    else if b == 1 then "choro-1"
+    else if b == 2 then "choro-2"
+    else if b == 3 then "choro-3"
+    else if b == 4 then "choro-4"
+    else "choro-5";
+
+  fn region_bin(r: MapRegion, metric: text) -> number =
+    if metric == "throughput" then r.throughput_bin
+    else if metric == "latency" then r.latency_bin
+    else r.adoption_bin;
+
+  fn region_val_text(r: MapRegion, metric: text) -> text =
+    if metric == "throughput" then text(r.throughput_tb) + " TB"
+    else if metric == "latency" then text(r.latency_ms) + "ms"
+    else text(r.adoption_pct) + "%";
+
+  fn region_metric_num(r: MapRegion, metric: text) -> number =
+    if metric == "throughput" then r.throughput_tb
+    else if metric == "latency" then r.latency_ms
+    else r.adoption_pct;
+
+  fn empty_force_node() -> ForceNode = ForceNode {
+    id: "",
+    label: "",
+    short_label: "",
+    community: "",
+    tone: "cobalt",
+    x: 0,
+    y: 0,
+    r: 12,
+    degree: 0,
+    centrality: 0,
+    throughput_rps: 0,
+    neighbors: [],
+    note: ""
+  };
+
+  fn node_is_neighbor(selected: ForceNode, candidate_id: text) -> bool =
+    any(selected.neighbors, nb => nb == candidate_id);
+
+  fn node_in_community(nodes: list<ForceNode>, nid: text, comm: text) -> bool =
+    comm == "All" || any(nodes, n => n.id == nid && n.community == comm);
+
+  fn edge_class(e: ForceEdge, isolated_id: text, comm: text, nodes: list<ForceNode>) -> text =
+    if isolated_id != "" then
+      (if e.source == isolated_id || e.target == isolated_id then "net-edge edge-active" else "net-edge edge-dim")
+    else if comm != "All" then
+      (if node_in_community(nodes, e.source, comm) && node_in_community(nodes, e.target, comm) then "net-edge edge-active" else "net-edge edge-dim")
+    else "net-edge";
+
+  fn node_circle_class(n: ForceNode, isolated_id: text, selected: ForceNode, comm: text) -> text =
+    if isolated_id != "" then
+      (if n.id == isolated_id then "net-node tone-" + n.tone + " selected"
+       else if node_is_neighbor(selected, n.id) then "net-node tone-" + n.tone + " node-neighbor"
+       else "net-node tone-" + n.tone + " dimmed")
+    else if comm != "All" && n.community != comm then
+      "net-node tone-" + n.tone + " dimmed"
+    else "net-node tone-" + n.tone;
+
+  fn node_label_class(n: ForceNode, isolated_id: text, selected: ForceNode, comm: text) -> text =
+    if isolated_id != "" then
+      (if n.id == isolated_id || node_is_neighbor(selected, n.id) then "svg-node-name" else "svg-node-name dimmed")
+    else if comm != "All" && n.community != comm then
+      "svg-node-name dimmed"
+    else "svg-node-name";
+
+  fn empty_slice() -> DonutSlice = DonutSlice {
+    id: "",
+    label: "Total",
+    tone: "cobalt",
+    value_m: 14.8,
+    share_pct: 100,
+    yoy_pct: 28,
+    donut_path: "",
+    rose_path: "",
+    label_x: 150,
+    label_y: 136,
+    note: ""
+  };
+
+  fn empty_line_point() -> LinePoint = LinePoint {
+    id: "",
+    month: "Dec",
+    month_idx: 12,
+    half: "h2",
+    compute: 95.8,
+    storage: 79.2,
+    network: 68.1,
+    x_full: 536,
+    x_half: 536,
+    y_compute: 32,
+    y_storage: 62,
+    y_network: 82,
+    note: ""
+  };
+
+  fn round1(v: number) -> number = round(v * 10) / 10;
+
+  // =========================================================================
+  // ACTOR 1: Editorial Masthead, Chart Switcher & Cross-Filter Division Bar
+  // =========================================================================
+  actor nav_bar {
+    reads viz_state;
+    uses set_active_chart, set_highlight_division;
+
+    action select_view(v: text) {
+      invoke set_active_chart(v);
+    }
+
+    action select_division(d: text) {
+      invoke set_highlight_division(d);
+    }
+
+    view {
+      <header class="masthead">
+        <div class="masthead-top">
+          <div class="brand-lockup">
+            <svg class="brand-mark" viewBox="0 0 36 36" fill="none" role="img" aria-label="Meridian Observatory mark">
+              <rect x="2" y="2" width="32" height="32" fill="#111827"></rect>
+              <rect x="7" y="19" width="5" height="10" fill="#60a5fa"></rect>
+              <rect x="15" y="13" width="5" height="16" fill="#2dd4bf"></rect>
+              <rect x="23" y="8" width="5" height="21" fill="#fbbf24"></rect>
+            </svg>
+            <div>
+              <p class="brand-kicker">MERIDIAN OBSERVATORY · DATA JOURNALISM ATLAS</p>
+              <h1 class="brand-title">D3.js Visualization Gallery in Wodget WASM</h1>
+            </div>
+          </div>
+          <div class="brand-badges">
+            <span class="meta-badge wasm">0 B app.js · 0 B ses.js</span>
+            <span class="meta-badge">8 D3 Chart Families</span>
+            <span class="meta-badge">Brokered /api/d3/dataset</span>
+          </div>
+        </div>
+
+        <div class="masthead-nav">
+          <nav class="nav-tabs" aria-label="Visualization views">
+            <button type="button" class={if viz_state.active_chart == "all" then "nav-tab active" else "nav-tab"} on:click={select_view("all")}>All 8 Charts</button>
+            <button type="button" class={if viz_state.active_chart == "line" then "nav-tab active" else "nav-tab"} on:click={select_view("line")}>1. Line &amp; Area</button>
+            <button type="button" class={if viz_state.active_chart == "bar" then "nav-tab active" else "nav-tab"} on:click={select_view("bar")}>2. Bar &amp; Stack</button>
+            <button type="button" class={if viz_state.active_chart == "scatter" then "nav-tab active" else "nav-tab"} on:click={select_view("scatter")}>3. Scatter</button>
+            <button type="button" class={if viz_state.active_chart == "treemap" then "nav-tab active" else "nav-tab"} on:click={select_view("treemap")}>4. Treemap</button>
+            <button type="button" class={if viz_state.active_chart == "donut" then "nav-tab active" else "nav-tab"} on:click={select_view("donut")}>5. Donut &amp; Rose</button>
+            <button type="button" class={if viz_state.active_chart == "force" then "nav-tab active" else "nav-tab"} on:click={select_view("force")}>6. Force Graph</button>
+            <button type="button" class={if viz_state.active_chart == "heatmap" then "nav-tab active" else "nav-tab"} on:click={select_view("heatmap")}>7. Heatmap</button>
+            <button type="button" class={if viz_state.active_chart == "choropleth" then "nav-tab active" else "nav-tab"} on:click={select_view("choropleth")}>8. Choropleth</button>
+          </nav>
+
+          <div class="div-filter-bar" aria-label="Cross-filter by division">
+            <span class="filter-label">Division:</span>
+            <button type="button" class={if viz_state.highlight_division == "All" then "pill active" else "pill"} on:click={select_division("All")}>All</button>
+            <button type="button" class={if viz_state.highlight_division == "Infrastructure" then "pill active" else "pill"} on:click={select_division("Infrastructure")}><span class="swatch tone-cobalt"></span>Infra</button>
+            <button type="button" class={if viz_state.highlight_division == "Platform" then "pill active" else "pill"} on:click={select_division("Platform")}><span class="swatch tone-teal"></span>Platform</button>
+            <button type="button" class={if viz_state.highlight_division == "Analytics" then "pill active" else "pill"} on:click={select_division("Analytics")}><span class="swatch tone-amber"></span>Analytics</button>
+            <button type="button" class={if viz_state.highlight_division == "Security" then "pill active" else "pill"} on:click={select_division("Security")}><span class="swatch tone-crimson"></span>Security</button>
+          </div>
+        </div>
+      </header>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 2: Interactive 8-Chart D3 Canvas (Pure WASM Filtering/Sorting/SVG)
+  // =========================================================================
+  actor d3_canvas {
+    reads viz_state;
+    uses load_d3_dataset, set_active_chart, set_selected_chart, set_selected_id, set_highlight_division, set_selection;
+
+    resource dataset: D3Dataset = load_d3_dataset(Empty {});
+
+    // Chart-local interactive WASM state
+    state line_window: text = "full";
+    state show_compute: bool = true;
+    state show_storage: bool = true;
+    state show_network: bool = true;
+    state selected_month_id: text = "m12";
+
+    state bar_mode: text = "grouped";
+    state bar_sort: text = "value";
+    state selected_bar_id: text = "";
+
+    state scatter_cat: text = "All";
+    state show_trend: bool = true;
+    state selected_scatter_id: text = "";
+
+    state treemap_div: text = "All";
+    state selected_tile_id: text = "tm01";
+
+    state donut_mode: text = "donut";
+    state selected_slice_id: text = "dn01";
+
+    state net_community: text = "All";
+    state isolated_node_id: text = "";
+
+    state heat_palette: text = "viridis";
+    state heat_peak_only: bool = false;
+    state selected_heat_id: text = "h-2-10";
+
+    state map_metric: text = "adoption";
+    state selected_region_id: text = "r02";
+
+    // Derived WASM data projections & aggregates
+    derive ds: D3Dataset = value_or(dataset.data, empty_dataset());
+
+    derive visible_line_points: list<LinePoint> =
+      if line_window == "full" then ds.line_points
+      else filter(ds.line_points, p => p.half == line_window);
+
+    derive visible_line_paths: list<LineSeriesPath> =
+      filter(ds.line_paths, lp =>
+        lp.window == line_window && series_enabled(lp.series, show_compute, show_storage, show_network)
+      );
+
+    derive active_line_point: LinePoint =
+      value_or(
+        find(visible_line_points, p => p.id == selected_month_id),
+        value_or(find(visible_line_points, p => true), empty_line_point())
+      );
+
+    derive line_peak_compute: number =
+      fold(visible_line_points, 0, (acc, p) => if p.compute > acc then p.compute else acc);
+
+    derive sorted_bars: list<BarGroup> =
+      if bar_sort == "alpha" then sort_by(ds.bar_groups, b => b.label)
+      else sort_desc_by(ds.bar_groups, b => b.total);
+
+    derive total_bar_capacity: number =
+      fold(ds.bar_groups, 0, (acc, b) => acc + b.total);
+
+    derive effective_scatter_cat: text =
+      if scatter_cat != "All" then scatter_cat else viz_state.highlight_division;
+
+    derive visible_scatter_count: number =
+      length(filter(ds.scatter_points, p => effective_scatter_cat == "All" || p.category == effective_scatter_cat));
+
+    derive avg_scatter_rel: number =
+      if visible_scatter_count == 0 then 0
+      else round1(
+        fold(
+          filter(ds.scatter_points, p => effective_scatter_cat == "All" || p.category == effective_scatter_cat),
+          0,
+          (acc, p) => acc + p.reliability
+        ) / visible_scatter_count
+      );
+
+    derive effective_treemap_div: text =
+      if treemap_div != "All" then treemap_div else viz_state.highlight_division;
+
+    derive active_treemap_tiles: list<TreemapTile> =
+      if effective_treemap_div == "All" then ds.treemap_tiles
+      else filter(ds.treemap_tiles, t => t.division == effective_treemap_div);
+
+    derive treemap_filtered_total: number =
+      round1(fold(active_treemap_tiles, 0, (acc, t) => acc + t.value_m));
+
+    derive treemap_filtered_share: number =
+      round1(fold(active_treemap_tiles, 0, (acc, t) => acc + t.share_pct));
+
+    derive active_slice: DonutSlice =
+      value_or(find(ds.donut_slices, s => s.id == selected_slice_id), empty_slice());
+
+    derive isolated_node: ForceNode =
+      value_or(find(ds.force_nodes, n => n.id == isolated_node_id), empty_force_node());
+
+    derive heat_peak_count: number =
+      length(filter(ds.heat_cells, c => c.value >= 70));
+
+    derive heat_total_deploys: number =
+      fold(ds.heat_cells, 0, (acc, c) => acc + c.deployments);
+
+    derive avg_map_metric: number =
+      if length(ds.map_regions) == 0 then 0
+      else round1(
+        fold(ds.map_regions, 0, (acc, r) => acc + region_metric_num(r, map_metric)) / length(ds.map_regions)
+      );
+
+    derive total_edge_nodes: number =
+      fold(ds.map_regions, 0, (acc, r) => acc + r.nodes_count);
+
+    // ---- Actions ----
+    action toggle_focus(chart_id: text) {
+      if (viz_state.active_chart == chart_id) {
+        invoke set_active_chart("all");
+      } else {
+        invoke set_active_chart(chart_id);
+      }
+    }
+
+    action set_line_win(win: text) {
+      set line_window = win;
+      if (win == "h1") {
+        set selected_month_id = "m06";
+      } else {
+        if (win == "h2") {
+          set selected_month_id = "m12";
+        }
+      }
+    }
+
+    action toggle_compute() {
+      if (show_compute && !show_storage && !show_network) {
+        set show_compute = true;
+      } else {
+        set show_compute = !show_compute;
+      }
+    }
+
+    action toggle_storage() {
+      if (show_storage && !show_compute && !show_network) {
+        set show_storage = true;
+      } else {
+        set show_storage = !show_storage;
+      }
+    }
+
+    action toggle_network() {
+      if (show_network && !show_compute && !show_storage) {
+        set show_network = true;
+      } else {
+        set show_network = !show_network;
+      }
+    }
+
+    action pick_line_point(pt: LinePoint) {
+      set selected_month_id = pt.id;
+      invoke set_selected_chart("line");
+      invoke set_selected_id(pt.id);
+      invoke set_selection(SelectionDetail {
+        chart_id: "line",
+        chart_name: "Multi-Series Line & Area",
+        item_id: pt.id,
+        title: pt.month + " · Monthly Telemetry",
+        subtitle: "Cluster Plane Utilization (d3.line / d3.area)",
+        tone: "cobalt",
+        m1_label: "Compute",
+        m1_val: text(pt.compute) + " TFlops",
+        m2_label: "Storage",
+        m2_val: text(pt.storage) + " TB/s",
+        m3_label: "Network",
+        m3_val: text(pt.network) + " Gbps",
+        m4_label: "Combined",
+        m4_val: text(round1(pt.compute + pt.storage + pt.network)) + " idx",
+        note: pt.note
+      });
+    }
+
+    action set_bar_mode_val(m: text) {
+      set bar_mode = m;
+    }
+
+    action set_bar_sort_val(s: text) {
+      set bar_sort = s;
+    }
+
+    action pick_bar(b: BarGroup) {
+      if (selected_bar_id == b.id) {
+        set selected_bar_id = "";
+      } else {
+        set selected_bar_id = b.id;
+        invoke set_selected_chart("bar");
+        invoke set_selected_id(b.id);
+        invoke set_selection(SelectionDetail {
+          chart_id: "bar",
+          chart_name: "Grouped & Stacked Bar",
+          item_id: b.id,
+          title: b.label + " Regional Cluster",
+          subtitle: "Regional Capacity Breakdown (d3.scaleBand / d3.stack)",
+          tone: "cobalt",
+          m1_label: "Compute",
+          m1_val: text(b.compute) + " units",
+          m2_label: "Storage",
+          m2_val: text(b.storage) + " units",
+          m3_label: "Security",
+          m3_val: text(b.security) + " units",
+          m4_label: "YoY Growth",
+          m4_val: "+" + text(b.yoy_pct) + "%",
+          note: b.note
+        });
+      }
+    }
+
+    action set_scatter_category(c: text) {
+      set scatter_cat = c;
+      set selected_scatter_id = "";
+    }
+
+    action clear_scatter_selection() {
+      set selected_scatter_id = "";
+    }
+
+    action toggle_trendline() {
+      set show_trend = !show_trend;
+    }
+
+    action pick_scatter(p: ScatterPoint) {
+      if (selected_scatter_id == p.id) {
+        set selected_scatter_id = "";
+      } else {
+        set selected_scatter_id = p.id;
+        invoke set_selected_chart("scatter");
+        invoke set_selected_id(p.id);
+        invoke set_selection(SelectionDetail {
+          chart_id: "scatter",
+          chart_name: "Scatter / Bubble Plot",
+          item_id: p.id,
+          title: p.name,
+          subtitle: p.category + " Workload · Quadrant Analysis",
+          tone: p.tone,
+          m1_label: "Efficiency",
+          m1_val: text(p.efficiency) + " / 100",
+          m2_label: "Reliability",
+          m2_val: text(p.reliability) + "%",
+          m3_label: "Monthly Spend",
+          m3_val: "$" + text(p.spend_k) + "k",
+          m4_label: "p95 Latency",
+          m4_val: text(p.latency_ms) + " ms",
+          note: p.note
+        });
+      }
+    }
+
+    action set_treemap_division(div: text) {
+      set treemap_div = div;
+      set selected_tile_id = "";
+    }
+
+    action pick_tile(t: TreemapTile) {
+      if (selected_tile_id == t.id) {
+        set selected_tile_id = "";
+      } else {
+        set selected_tile_id = t.id;
+        invoke set_selected_chart("treemap");
+        invoke set_selected_id(t.id);
+        invoke set_selection(SelectionDetail {
+          chart_id: "treemap",
+          chart_name: "Hierarchical Treemap",
+          item_id: t.id,
+          title: t.name,
+          subtitle: t.division + " Division Allocation",
+          tone: t.tone,
+          m1_label: "Annual Budget",
+          m1_val: "$" + text(t.value_m) + "M",
+          m2_label: "Portfolio Share",
+          m2_val: text(t.share_pct) + "%",
+          m3_label: "YoY Growth",
+          m3_val: "+" + text(t.yoy_pct) + "%",
+          m4_label: "Division",
+          m4_val: t.division,
+          note: t.note
+        });
+      }
+    }
+
+    action set_donut_mode_val(m: text) {
+      set donut_mode = m;
+    }
+
+    action pick_slice(s: DonutSlice) {
+      set selected_slice_id = s.id;
+      invoke set_selected_chart("donut");
+      invoke set_selected_id(s.id);
+      invoke set_selection(SelectionDetail {
+        chart_id: "donut",
+        chart_name: "Donut & Nightingale Rose",
+        item_id: s.id,
+        title: s.label,
+        subtitle: "Radial Portfolio Allocation (d3.arc / d3.pie)",
+        tone: s.tone,
+        m1_label: "Allocation",
+        m1_val: "$" + text(s.value_m) + "M",
+        m2_label: "Share",
+        m2_val: text(s.share_pct) + "%",
+        m3_label: "YoY Growth",
+        m3_val: "+" + text(s.yoy_pct) + "%",
+        m4_label: "Encoding",
+        m4_val: if donut_mode == "rose" then "Rose Radius" else "Donut Angle",
+        note: s.note
+      });
+    }
+
+    action set_community(c: text) {
+      set net_community = c;
+      set isolated_node_id = "";
+    }
+
+    action clear_isolation() {
+      set isolated_node_id = "";
+    }
+
+    action pick_node(n: ForceNode) {
+      if (isolated_node_id == n.id) {
+        set isolated_node_id = "";
+      } else {
+        set isolated_node_id = n.id;
+      }
+      invoke set_selected_chart("force");
+      invoke set_selected_id(n.id);
+      invoke set_selection(SelectionDetail {
+        chart_id: "force",
+        chart_name: "Force-Directed Network",
+        item_id: n.id,
+        title: n.label + " (" + n.short_label + ")",
+        subtitle: n.community + " Community · 1-Hop Neighborhood Isolated",
+        tone: n.tone,
+        m1_label: "Node Degree",
+        m1_val: text(n.degree) + " links",
+        m2_label: "Centrality",
+        m2_val: text(n.centrality),
+        m3_label: "Throughput",
+        m3_val: text(n.throughput_rps) + " kRPS",
+        m4_label: "Community",
+        m4_val: n.community,
+        note: n.note
+      });
+    }
+
+    action set_palette(p: text) {
+      set heat_palette = p;
+    }
+
+    action toggle_heat_peak() {
+      set heat_peak_only = !heat_peak_only;
+    }
+
+    action pick_heat_cell(c: HeatCell) {
+      set selected_heat_id = c.id;
+      invoke set_selected_chart("heatmap");
+      invoke set_selected_id(c.id);
+      invoke set_selection(SelectionDetail {
+        chart_id: "heatmap",
+        chart_name: "Calendar Matrix Heatmap",
+        item_id: c.id,
+        title: c.day_label + "s in " + c.month_label,
+        subtitle: "7x12 Deployment & Telemetry Matrix",
+        tone: "teal",
+        m1_label: "Activity Index",
+        m1_val: text(c.value) + " / 100",
+        m2_label: "Deployments",
+        m2_val: text(c.deployments) + " runs",
+        m3_label: "Alerts",
+        m3_val: text(c.incidents),
+        m4_label: "Intensity Bin",
+        m4_val: "Tier " + text(c.bucket + 1) + " / 6",
+        note: c.note
+      });
+    }
+
+    action set_map_metric_val(m: text) {
+      set map_metric = m;
+    }
+
+    action pick_region(r: MapRegion) {
+      set selected_region_id = r.id;
+      invoke set_selected_chart("choropleth");
+      invoke set_selected_id(r.id);
+      invoke set_selection(SelectionDetail {
+        chart_id: "choropleth",
+        chart_name: "Regional Choropleth Map",
+        item_id: r.id,
+        title: r.name + " (" + r.code + ")",
+        subtitle: r.cluster + " Territory · Geo Cartogram",
+        tone: "cobalt",
+        m1_label: "WASM Adoption",
+        m1_val: text(r.adoption_pct) + "%",
+        m2_label: "Throughput",
+        m2_val: text(r.throughput_tb) + " TB/s",
+        m3_label: "Median RTT",
+        m3_val: text(r.latency_ms) + " ms",
+        m4_label: "Edge Nodes",
+        m4_val: text(r.nodes_count),
+        note: r.note
+      });
+    }
+
+    view {
+      <main class="atlas-main">
+        {#if dataset.pending}
+          <div class="loading-banner">
+            <h2>Loading Meridian Observatory Telemetry...</h2>
+            <p>Fetching typed JSON dataset through verified WASM fetch broker (/api/d3/dataset).</p>
+          </div>
+        {:else}
+          <div>
+            <section class="kpi-ribbon" aria-label="Observatory key indicators">
+              <div class="kpi-tile">
+                <span class="kpi-label">Peak Compute</span>
+                <span class="kpi-value">{line_peak_compute}</span>
+                <span class="kpi-sub">TFlops ({line_window})</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Cluster Capacity</span>
+                <span class="kpi-value">{total_bar_capacity}</span>
+                <span class="kpi-sub">6 Regional Hubs</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Avg Reliability</span>
+                <span class="kpi-value">{avg_scatter_rel}%</span>
+                <span class="kpi-sub">{visible_scatter_count} Workloads</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Budget Focus</span>
+                <span class="kpi-value">${treemap_filtered_total}M</span>
+                <span class="kpi-sub">{treemap_filtered_share}% Share</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Mesh Topology</span>
+                <span class="kpi-value">{length(ds.force_nodes)} / {length(ds.force_edges)}</span>
+                <span class="kpi-sub">Nodes / Edges</span>
+              </div>
+              <div class="kpi-tile">
+                <span class="kpi-label">Edge Footprint</span>
+                <span class="kpi-value">{total_edge_nodes}</span>
+                <span class="kpi-sub">12 Territories</span>
+              </div>
+            </section>
+
+            <div class={if viz_state.active_chart == "all" then "gallery-grid" else "focus-stage"}>
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "line"}
+                <article class="chart-card" aria-label="Multi-Series Line and Area Chart">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">01 · D3.LINE &amp; D3.AREA</p>
+                      <h2 class="card-title">Multi-Series Telemetry Trends</h2>
+                      <p class="card-desc">Smooth cubic paths across Compute, Storage &amp; Network planes. Click any node to inspect.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("line")}>
+                      {if viz_state.active_chart == "line" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if line_window == "full" then "pill active" else "pill"} on:click={set_line_win("full")}>Full Year</button>
+                      <button type="button" class={if line_window == "h1" then "pill active" else "pill"} on:click={set_line_win("h1")}>Q1-Q2</button>
+                      <button type="button" class={if line_window == "h2" then "pill active" else "pill"} on:click={set_line_win("h2")}>Q3-Q4</button>
+                    </div>
+                    <div class="pill-group">
+                      <button type="button" class={if show_compute then "pill active" else "pill"} on:click={toggle_compute()}><span class="swatch tone-cobalt"></span>Compute</button>
+                      <button type="button" class={if show_storage then "pill active" else "pill"} on:click={toggle_storage()}><span class="swatch tone-teal"></span>Storage</button>
+                      <button type="button" class={if show_network then "pill active" else "pill"} on:click={toggle_network()}><span class="swatch tone-amber"></span>Network</button>
+                    </div>
+                  </div>
+
+                  <svg class="chart-svg" viewBox="0 0 560 242" role="img" aria-label="Multi-series line and area telemetry chart">
+                    <line class="grid-line" x1="48" y1="24" x2="540" y2="24"></line>
+                    <line class="grid-line" x1="48" y1="60" x2="540" y2="60"></line>
+                    <line class="grid-line" x1="48" y1="97" x2="540" y2="97"></line>
+                    <line class="grid-line" x1="48" y1="133" x2="540" y2="133"></line>
+                    <line class="grid-line" x1="48" y1="170" x2="540" y2="170"></line>
+                    <line class="axis-line" x1="48" y1="206" x2="540" y2="206"></line>
+
+                    <text class="svg-tick" x="40" y="28" text-anchor="end">100</text>
+                    <text class="svg-tick" x="40" y="64" text-anchor="end">80</text>
+                    <text class="svg-tick" x="40" y="101" text-anchor="end">60</text>
+                    <text class="svg-tick" x="40" y="137" text-anchor="end">40</text>
+                    <text class="svg-tick" x="40" y="174" text-anchor="end">20</text>
+                    <text class="svg-tick" x="40" y="210" text-anchor="end">0</text>
+
+                    <line class="crosshair-line" x1={line_x(active_line_point, line_window)} y1="20" x2={line_x(active_line_point, line_window)} y2="206"></line>
+
+                    {#each visible_line_paths as lp key lp.window + "-" + lp.series}
+                      <g>
+                        <path class={"area-fill tone-" + lp.tone} d={lp.area_d}></path>
+                        <path class={"line-stroke tone-" + lp.tone} d={lp.line_d} stroke-linecap="round" stroke-linejoin="round"></path>
+                      </g>
+                    {/each}
+
+                    {#each visible_line_points as pt key pt.id}
+                      <g class="svg-hit" role="button" tabindex="0" aria-label={pt.month + " telemetry"} on:click={pick_line_point(pt)}>
+                        <text class="svg-tick" x={line_x(pt, line_window)} y="226" text-anchor="middle">{pt.month}</text>
+                        {#if show_compute}
+                          <circle class={if pt.id == active_line_point.id then "dot-mark tone-cobalt selected" else "dot-mark tone-cobalt"} cx={line_x(pt, line_window)} cy={pt.y_compute} r={if pt.id == active_line_point.id then 6 else 4.2}></circle>
+                        {/if}
+                        {#if show_storage}
+                          <circle class={if pt.id == active_line_point.id then "dot-mark tone-teal selected" else "dot-mark tone-teal"} cx={line_x(pt, line_window)} cy={pt.y_storage} r={if pt.id == active_line_point.id then 5.5 else 3.8}></circle>
+                        {/if}
+                        {#if show_network}
+                          <circle class={if pt.id == active_line_point.id then "dot-mark tone-amber selected" else "dot-mark tone-amber"} cx={line_x(pt, line_window)} cy={pt.y_network} r={if pt.id == active_line_point.id then 5.5 else 3.8}></circle>
+                        {/if}
+                      </g>
+                    {/each}
+                  </svg>
+
+                  <div class="chart-stat-strip">
+                    <span>Selected: <strong>{active_line_point.month}</strong></span>
+                    <span>Compute <strong>{active_line_point.compute}</strong> · Storage <strong>{active_line_point.storage}</strong> · Network <strong>{active_line_point.network}</strong></span>
+                  </div>
+                </article>
+              {/if}
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "bar"}
+                <article class="chart-card" aria-label="Grouped and Stacked Bar Chart">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">02 · D3.SCALEBAND &amp; D3.STACK</p>
+                      <h2 class="card-title">Regional Workload Capacity</h2>
+                      <p class="card-desc">Live WASM re-sorting &amp; grouped/stacked layout. Click any regional cluster to inspect its compute, storage, and security capacity.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("bar")}>
+                      {if viz_state.active_chart == "bar" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if bar_mode == "grouped" then "pill active" else "pill"} on:click={set_bar_mode_val("grouped")}>Grouped</button>
+                      <button type="button" class={if bar_mode == "stacked" then "pill active" else "pill"} on:click={set_bar_mode_val("stacked")}>Stacked</button>
+                    </div>
+                    <div class="pill-group">
+                      <button type="button" class={if bar_sort == "value" then "pill active" else "pill"} on:click={set_bar_sort_val("value")}>Sort: Value</button>
+                      <button type="button" class={if bar_sort == "alpha" then "pill active" else "pill"} on:click={set_bar_sort_val("alpha")}>Sort: A-Z</button>
+                    </div>
+                  </div>
+
+                  <svg class="chart-svg" viewBox="0 0 560 246" role="img" aria-label="Grouped and stacked regional capacity bar chart">
+                    <line class="grid-line" x1="46" y1="28" x2="544" y2="28"></line>
+                    <line class="grid-line" x1="46" y1="74" x2="544" y2="74"></line>
+                    <line class="grid-line" x1="46" y1="120" x2="544" y2="120"></line>
+                    <line class="grid-line" x1="46" y1="166" x2="544" y2="166"></line>
+                    <line class="axis-line" x1="46" y1="212" x2="544" y2="212"></line>
+
+                    {#if bar_mode == "grouped"}
+                      <g>
+                        <text class="svg-tick" x="38" y="32" text-anchor="end">100</text>
+                        <text class="svg-tick" x="38" y="78" text-anchor="end">75</text>
+                        <text class="svg-tick" x="38" y="124" text-anchor="end">50</text>
+                        <text class="svg-tick" x="38" y="170" text-anchor="end">25</text>
+                        <text class="svg-tick" x="38" y="216" text-anchor="end">0</text>
+                      </g>
+                    {:else}
+                      <g>
+                        <text class="svg-tick" x="38" y="32" text-anchor="end">220</text>
+                        <text class="svg-tick" x="38" y="78" text-anchor="end">165</text>
+                        <text class="svg-tick" x="38" y="124" text-anchor="end">110</text>
+                        <text class="svg-tick" x="38" y="170" text-anchor="end">55</text>
+                        <text class="svg-tick" x="38" y="216" text-anchor="end">0</text>
+                      </g>
+                    {/if}
+
+                    {#each sorted_bars as b key b.id}
+                      <g class="svg-hit" role="button" tabindex="0" aria-label={b.label + " cluster bars"} on:click={pick_bar(b)}>
+                        <rect class={if b.id == selected_bar_id then "bar-group-box selected" else "bar-group-box"} x={bar_x(sorted_bars, b.id) - 6} y="20" width="74" height="212"></rect>
+
+                        {#if bar_mode == "grouped"}
+                          <g>
+                            <rect class="bar-rect tone-cobalt" x={bar_x(sorted_bars, b.id)} y={212 - b.compute * 1.84} width="18" height={b.compute * 1.84}></rect>
+                            <rect class="bar-rect tone-teal" x={bar_x(sorted_bars, b.id) + 21} y={212 - b.storage * 1.84} width="18" height={b.storage * 1.84}></rect>
+                            <rect class="bar-rect tone-crimson" x={bar_x(sorted_bars, b.id) + 42} y={212 - b.security * 1.84} width="18" height={b.security * 1.84}></rect>
+                          </g>
+                        {:else}
+                          <g>
+                            <rect class="bar-rect tone-cobalt" x={bar_x(sorted_bars, b.id) + 10} y={212 - b.compute * 0.84} width="40" height={b.compute * 0.84}></rect>
+                            <rect class="bar-rect tone-teal" x={bar_x(sorted_bars, b.id) + 10} y={212 - (b.compute + b.storage) * 0.84} width="40" height={b.storage * 0.84}></rect>
+                            <rect class="bar-rect tone-crimson" x={bar_x(sorted_bars, b.id) + 10} y={212 - b.total * 0.84} width="40" height={b.security * 0.84}></rect>
+                            <text class="svg-bar-val" x={bar_x(sorted_bars, b.id) + 30} y={206 - b.total * 0.84} text-anchor="middle">{b.total}</text>
+                          </g>
+                        {/if}
+
+                        <text class="svg-tick" x={bar_x(sorted_bars, b.id) + 30} y="229" text-anchor="middle">{b.label}</text>
+                      </g>
+                    {/each}
+                  </svg>
+
+                  <div class="chart-stat-strip">
+                    <span><span class="swatch tone-cobalt"></span> Compute · <span class="swatch tone-teal"></span> Storage · <span class="swatch tone-crimson"></span> Security</span>
+                    <span>Total Index: <strong>{total_bar_capacity}</strong></span>
+                  </div>
+                </article>
+              {/if}
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "scatter"}
+                <article class="chart-card" aria-label="Scatter and Bubble Plot">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">03 · D3.SCALELINEAR &amp; D3.SCALESQRT</p>
+                      <h2 class="card-title">Workload Efficiency vs. Reliability</h2>
+                      <p class="card-desc">Bubble radius encodes monthly spend ($k) with quadrant guides &amp; OLS regression trendline.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("scatter")}>
+                      {if viz_state.active_chart == "scatter" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if scatter_cat == "All" then "pill active" else "pill"} on:click={set_scatter_category("All")}>All</button>
+                      <button type="button" class={if scatter_cat == "Infrastructure" then "pill active" else "pill"} on:click={set_scatter_category("Infrastructure")}><span class="swatch tone-cobalt"></span>Infra</button>
+                      <button type="button" class={if scatter_cat == "Platform" then "pill active" else "pill"} on:click={set_scatter_category("Platform")}><span class="swatch tone-teal"></span>Platform</button>
+                      <button type="button" class={if scatter_cat == "Security" then "pill active" else "pill"} on:click={set_scatter_category("Security")}><span class="swatch tone-crimson"></span>Security</button>
+                      <button type="button" class={if scatter_cat == "Analytics" then "pill active" else "pill"} on:click={set_scatter_category("Analytics")}><span class="swatch tone-amber"></span>Analytics</button>
+                    </div>
+                    <div class="pill-group">
+                      <button type="button" class={if show_trend then "pill active" else "pill"} on:click={toggle_trendline()}>OLS Trendline</button>
+                      {#if selected_scatter_id != ""}
+                        <button type="button" class="pill" on:click={clear_scatter_selection()}>Clear Point</button>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <svg class="chart-svg" viewBox="0 0 560 260" role="img" aria-label="Scatter and bubble plot with quadrant guides and trendline">
+                    <line class="grid-line" x1="52" y1="24" x2="532" y2="24"></line>
+                    <line class="grid-line" x1="52" y1="74" x2="532" y2="74"></line>
+                    <line class="grid-line" x1="52" y1="124" x2="532" y2="124"></line>
+                    <line class="grid-line" x1="52" y1="174" x2="532" y2="174"></line>
+                    <line class="axis-line" x1="52" y1="224" x2="532" y2="224"></line>
+                    <line class="axis-line" x1="52" y1="24" x2="52" y2="224"></line>
+
+                    <line class="guide-line" x1="292" y1="24" x2="292" y2="224"></line>
+                    <line class="guide-line" x1="52" y1="110" x2="532" y2="110"></line>
+
+                    <text class="svg-quad-label" x="524" y="38" text-anchor="end">LEADERS</text>
+                    <text class="svg-quad-label" x="60" y="38" text-anchor="start">RELIABLE / HEAVY</text>
+                    <text class="svg-quad-label" x="524" y="214" text-anchor="end">SCALE CANDIDATES</text>
+                    <text class="svg-quad-label" x="60" y="214" text-anchor="start">MODERNIZE</text>
+
+                    <text class="svg-tick" x="44" y="28" text-anchor="end">100%</text>
+                    <text class="svg-tick" x="44" y="128" text-anchor="end">82%</text>
+                    <text class="svg-tick" x="44" y="226" text-anchor="end">65%</text>
+                    <text class="svg-tick" x="52" y="242" text-anchor="middle">30</text>
+                    <text class="svg-tick" x="292" y="242" text-anchor="middle">65</text>
+                    <text class="svg-tick" x="532" y="242" text-anchor="middle">100</text>
+                    <text class="svg-axis-label" x="292" y="256" text-anchor="middle">Efficiency Index (Higher is Better)</text>
+
+                    {#if show_trend}
+                      <line class="trend-line" x1={ds.scatter_trend_x1} y1={ds.scatter_trend_y1} x2={ds.scatter_trend_x2} y2={ds.scatter_trend_y2}></line>
+                    {/if}
+
+                    {#each ds.scatter_points as p key p.id}
+                      <g class="svg-hit" role="button" tabindex="0" aria-label={p.name + " bubble"} on:click={pick_scatter(p)}>
+                        <circle
+                          class={
+                            "bubble-mark tone-" + p.tone
+                            + (if p.id == selected_scatter_id && (effective_scatter_cat == "All" || p.category == effective_scatter_cat) then " selected" else "")
+                            + (if effective_scatter_cat != "All" && p.category != effective_scatter_cat then " dimmed" else "")
+                          }
+                          cx={p.x}
+                          cy={p.y}
+                          r={p.r}
+                        ></circle>
+                      </g>
+                    {/each}
+                  </svg>
+
+                  <div class="chart-stat-strip">
+                    <span>Active Cohort: <strong>{effective_scatter_cat}</strong> ({visible_scatter_count} services)</span>
+                    <span>Mean Reliability: <strong>{avg_scatter_rel}%</strong></span>
+                  </div>
+                </article>
+              {/if}
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "treemap"}
+                <article class="chart-card" aria-label="Hierarchical Treemap">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">04 · D3.TREEMAP</p>
+                      <h2 class="card-title">FY26 Infrastructure Portfolio Treemap</h2>
+                      <p class="card-desc">Squarified nested tiles sized by annual allocation ($14.8M total). Click any tile for YoY breakdown.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("treemap")}>
+                      {if viz_state.active_chart == "treemap" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if effective_treemap_div == "All" then "pill active" else "pill"} on:click={set_treemap_division("All")}>All ($14.8M)</button>
+                      <button type="button" class={if effective_treemap_div == "Infrastructure" then "pill active" else "pill"} on:click={set_treemap_division("Infrastructure")}>Infrastructure</button>
+                      <button type="button" class={if effective_treemap_div == "Platform" then "pill active" else "pill"} on:click={set_treemap_division("Platform")}>Platform</button>
+                      <button type="button" class={if effective_treemap_div == "Analytics" then "pill active" else "pill"} on:click={set_treemap_division("Analytics")}>Analytics</button>
+                      <button type="button" class={if effective_treemap_div == "Security" then "pill active" else "pill"} on:click={set_treemap_division("Security")}>Security</button>
+                    </div>
+                  </div>
+
+                  <svg class="chart-svg" viewBox="0 0 560 280" role="img" aria-label="Hierarchical portfolio treemap">
+                    {#each ds.treemap_groups as grp key grp.division}
+                      <g>
+                        <rect class="tm-group-frame" x={grp.x} y={grp.y} width={grp.w} height={grp.h}></rect>
+                        <text class="svg-group-title" x={grp.x + 6} y={grp.y + 14}>{grp.division} · ${grp.total_m}M</text>
+                      </g>
+                    {/each}
+
+                    {#each ds.treemap_tiles as t key t.id}
+                      <g class="svg-hit" role="button" tabindex="0" aria-label={t.name + " treemap tile"} on:click={pick_tile(t)}>
+                        <rect
+                          class={
+                            "tm-tile tone-" + t.tone
+                            + (if t.id == selected_tile_id && (effective_treemap_div == "All" || t.division == effective_treemap_div) then " selected" else "")
+                            + (if effective_treemap_div != "All" && t.division != effective_treemap_div then " dimmed" else "")
+                          }
+                          x={t.x}
+                          y={t.y}
+                          width={t.w}
+                          height={t.h}
+                        ></rect>
+                        <text class={if effective_treemap_div != "All" && t.division != effective_treemap_div then "svg-tile-label dimmed" else "svg-tile-label"} x={t.x + 6} y={t.y + 15}>{t.short_name}</text>
+                        {#if t.h >= 40}
+                          <text class={if effective_treemap_div != "All" && t.division != effective_treemap_div then "svg-tile-val dimmed" else "svg-tile-val"} x={t.x + 6} y={t.y + 29}>${t.value_m}M · +{t.yoy_pct}%</text>
+                        {/if}
+                      </g>
+                    {/each}
+                  </svg>
+
+                  <div class="chart-stat-strip">
+                    <span>Selected Scope: <strong>{effective_treemap_div}</strong> ({length(active_treemap_tiles)} tiles)</span>
+                    <span>Sum: <strong>${treemap_filtered_total}M</strong> ({treemap_filtered_share}% of portfolio)</span>
+                  </div>
+                </article>
+              {/if}
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "donut"}
+                <article class="chart-card" aria-label="Donut and Nightingale Rose Chart">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">05 · D3.ARC &amp; D3.PIE</p>
+                      <h2 class="card-title">Radial Domain Allocation</h2>
+                      <p class="card-desc">True SVG arc sectors switching live between Donut angular encoding &amp; Nightingale Rose radius.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("donut")}>
+                      {if viz_state.active_chart == "donut" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if donut_mode == "donut" then "pill active" else "pill"} on:click={set_donut_mode_val("donut")}>Donut (Angle)</button>
+                      <button type="button" class={if donut_mode == "rose" then "pill active" else "pill"} on:click={set_donut_mode_val("rose")}>Nightingale Rose (Radius)</button>
+                    </div>
+                  </div>
+
+                  <div class="donut-layout">
+                    <svg class="chart-svg" viewBox="0 0 300 272" role="img" aria-label="Donut and radial rose chart">
+                      {#if donut_mode == "rose"}
+                        <g>
+                          <circle class="grid-line" cx="150" cy="136" r="72" fill="none"></circle>
+                          <circle class="grid-line" cx="150" cy="136" r="98" fill="none"></circle>
+                          <circle class="grid-line" cx="150" cy="136" r="122" fill="none"></circle>
+                        </g>
+                      {/if}
+
+                      {#each ds.donut_slices as s key s.id}
+                        <g class="svg-hit" role="button" tabindex="0" aria-label={s.label + " radial slice"} on:click={pick_slice(s)}>
+                          <path
+                            class={
+                              "arc-slice tone-" + s.tone
+                              + (if s.id == selected_slice_id then " selected" else "")
+                            }
+                            d={if donut_mode == "rose" then s.rose_path else s.donut_path}
+                          ></path>
+                        </g>
+                      {/each}
+
+                      <text class="svg-donut-kpi" x="150" y="133" text-anchor="middle">{active_slice.share_pct}%</text>
+                      <text class="svg-donut-sub" x="150" y="150" text-anchor="middle">{active_slice.label}</text>
+                    </svg>
+
+                    <div class="donut-legend">
+                      {#each ds.donut_slices as s key s.id}
+                        <button type="button" class={if s.id == selected_slice_id then "legend-row selected" else "legend-row"} on:click={pick_slice(s)}>
+                          <span class="legend-left"><span class={"swatch tone-" + s.tone}></span>{s.label}</span>
+                          <span class="legend-right">${s.value_m}M · {s.share_pct}%</span>
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+
+                  <div class="chart-stat-strip">
+                    <span>Focus: <strong>{active_slice.label}</strong> (${active_slice.value_m}M)</span>
+                    <span>YoY Velocity: <strong>+{active_slice.yoy_pct}%</strong></span>
+                  </div>
+                </article>
+              {/if}
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "force"}
+                <article class="chart-card" aria-label="Force-Directed Network Graph">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">06 · D3.FORCESIMULATION</p>
+                      <h2 class="card-title">Service Mesh Topology Graph</h2>
+                      <p class="card-desc">Force-relaxed 18-node, 28-edge topology. Click any node to isolate its 1-hop neighborhood.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("force")}>
+                      {if viz_state.active_chart == "force" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if net_community == "All" then "pill active" else "pill"} on:click={set_community("All")}>All</button>
+                      <button type="button" class={if net_community == "Core" then "pill active" else "pill"} on:click={set_community("Core")}><span class="swatch tone-cobalt"></span>Core</button>
+                      <button type="button" class={if net_community == "Edge" then "pill active" else "pill"} on:click={set_community("Edge")}><span class="swatch tone-teal"></span>Edge</button>
+                      <button type="button" class={if net_community == "Data" then "pill active" else "pill"} on:click={set_community("Data")}><span class="swatch tone-amber"></span>Data</button>
+                      <button type="button" class={if net_community == "Security" then "pill active" else "pill"} on:click={set_community("Security")}><span class="swatch tone-crimson"></span>Security</button>
+                    </div>
+                    {#if isolated_node_id != ""}
+                      <button type="button" class="pill active" on:click={clear_isolation()}>Reset 1-Hop</button>
+                    {/if}
+                  </div>
+
+                  <svg class="chart-svg" viewBox="0 0 560 300" role="img" aria-label="Force-directed service mesh network graph">
+                    {#each ds.force_edges as e key e.id}
+                      <path class={edge_class(e, isolated_node_id, net_community, ds.force_nodes)} d={e.d}></path>
+                    {/each}
+
+                    {#each ds.force_nodes as n key n.id}
+                      <g class="svg-hit" role="button" tabindex="0" aria-label={n.label + " network node"} on:click={pick_node(n)}>
+                        <circle class={node_circle_class(n, isolated_node_id, isolated_node, net_community)} cx={n.x} cy={n.y} r={n.r}></circle>
+                        <text class="svg-node-code" x={n.x} y={n.y + 3} text-anchor="middle">{n.short_label}</text>
+                        <text class={node_label_class(n, isolated_node_id, isolated_node, net_community)} x={n.x} y={n.y + n.r + 12} text-anchor="middle">{n.label}</text>
+                      </g>
+                    {/each}
+                  </svg>
+
+                  <div class="chart-stat-strip">
+                    {#if isolated_node_id != ""}
+                      <span>Isolated: <strong>{isolated_node.label}</strong> ({isolated_node.degree} direct neighbors)</span>
+                      <span>Centrality: <strong>{isolated_node.centrality}</strong> · {isolated_node.throughput_rps} kRPS</span>
+                    {:else}
+                      <span>Full Mesh: <strong>{length(ds.force_nodes)} nodes</strong> · <strong>{length(ds.force_edges)} curved edges</strong></span>
+                      <span>Click any node to isolate 1-hop links</span>
+                    {/if}
+                  </div>
+                </article>
+              {/if}
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "heatmap"}
+                <article class="chart-card" aria-label="Calendar Matrix Heatmap">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">07 · D3.SCALESEQUENTIAL</p>
+                      <h2 class="card-title">Release &amp; Telemetry Activity Matrix</h2>
+                      <p class="card-desc">7x12 day-by-month intensity heatmap with live sequential CSS color scales. Click any cell.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("heatmap")}>
+                      {if viz_state.active_chart == "heatmap" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if heat_palette == "viridis" then "pill active" else "pill"} on:click={set_palette("viridis")}>Viridis</button>
+                      <button type="button" class={if heat_palette == "terracotta" then "pill active" else "pill"} on:click={set_palette("terracotta")}>Terracotta</button>
+                      <button type="button" class={if heat_palette == "emerald" then "pill active" else "pill"} on:click={set_palette("emerald")}>Emerald</button>
+                    </div>
+                    <button type="button" class={if heat_peak_only then "pill active" else "pill"} on:click={toggle_heat_peak()}>Peak &gt;= 70 Only</button>
+                  </div>
+
+                  <div class={"ramp-" + heat_palette}>
+                    <svg class="chart-svg" viewBox="0 0 560 236" role="img" aria-label="7 by 12 activity matrix heatmap">
+                      <text class="svg-tick" x="74" y="18" text-anchor="middle">Jan</text>
+                      <text class="svg-tick" x="114" y="18" text-anchor="middle">Feb</text>
+                      <text class="svg-tick" x="154" y="18" text-anchor="middle">Mar</text>
+                      <text class="svg-tick" x="194" y="18" text-anchor="middle">Apr</text>
+                      <text class="svg-tick" x="234" y="18" text-anchor="middle">May</text>
+                      <text class="svg-tick" x="274" y="18" text-anchor="middle">Jun</text>
+                      <text class="svg-tick" x="314" y="18" text-anchor="middle">Jul</text>
+                      <text class="svg-tick" x="354" y="18" text-anchor="middle">Aug</text>
+                      <text class="svg-tick" x="394" y="18" text-anchor="middle">Sep</text>
+                      <text class="svg-tick" x="434" y="18" text-anchor="middle">Oct</text>
+                      <text class="svg-tick" x="474" y="18" text-anchor="middle">Nov</text>
+                      <text class="svg-tick" x="514" y="18" text-anchor="middle">Dec</text>
+
+                      <text class="svg-tick" x="46" y="44" text-anchor="end">Mon</text>
+                      <text class="svg-tick" x="46" y="72" text-anchor="end">Tue</text>
+                      <text class="svg-tick" x="46" y="100" text-anchor="end">Wed</text>
+                      <text class="svg-tick" x="46" y="128" text-anchor="end">Thu</text>
+                      <text class="svg-tick" x="46" y="156" text-anchor="end">Fri</text>
+                      <text class="svg-tick" x="46" y="184" text-anchor="end">Sat</text>
+                      <text class="svg-tick" x="46" y="212" text-anchor="end">Sun</text>
+
+                      {#each ds.heat_cells as c key c.id}
+                        <g class="svg-hit" role="button" tabindex="0" aria-label={c.day_label + " " + c.month_label + " activity"} on:click={pick_heat_cell(c)}>
+                          <rect
+                            class={
+                              "heat-cell " + heat_bin_class(c.bucket)
+                              + (if c.id == selected_heat_id then " selected" else "")
+                              + (if heat_peak_only && c.value < 70 then " dimmed" else "")
+                            }
+                            x={c.x}
+                            y={c.y}
+                            width={36}
+                            height={24}
+                          ></rect>
+                        </g>
+                      {/each}
+                    </svg>
+
+                    <div class="chart-stat-strip">
+                      <div class="colorbar-row">
+                        <span>Low</span>
+                        <span class="colorbar-steps">
+                          <span class="cb-swatch cb-0"></span>
+                          <span class="cb-swatch cb-1"></span>
+                          <span class="cb-swatch cb-2"></span>
+                          <span class="cb-swatch cb-3"></span>
+                          <span class="cb-swatch cb-4"></span>
+                          <span class="cb-swatch cb-5"></span>
+                        </span>
+                        <span>Peak (99)</span>
+                      </div>
+                      <span><strong>{heat_peak_count}</strong> peak cells · <strong>{heat_total_deploys}</strong> deploys</span>
+                    </div>
+                  </div>
+                </article>
+              {/if}
+
+              {#if viz_state.active_chart == "all" || viz_state.active_chart == "choropleth"}
+                <article class="chart-card" aria-label="Regional Choropleth Cartogram Map">
+                  <div class="card-head">
+                    <div>
+                      <p class="card-eyebrow">08 · D3.GEOPATH</p>
+                      <h2 class="card-title">Regional Telemetry Choropleth</h2>
+                      <p class="card-desc">12 synthetic continental &amp; Atlantic territories. Switch metrics to re-encode fill ramps in WASM.</p>
+                    </div>
+                    <button type="button" class="focus-btn" on:click={toggle_focus("choropleth")}>
+                      {if viz_state.active_chart == "choropleth" then "Back to Gallery" else "Focus"}
+                    </button>
+                  </div>
+
+                  <div class="chart-toolbar">
+                    <div class="pill-group">
+                      <button type="button" class={if map_metric == "adoption" then "pill active" else "pill"} on:click={set_map_metric_val("adoption")}>Adoption %</button>
+                      <button type="button" class={if map_metric == "throughput" then "pill active" else "pill"} on:click={set_map_metric_val("throughput")}>Throughput TB/s</button>
+                      <button type="button" class={if map_metric == "latency" then "pill active" else "pill"} on:click={set_map_metric_val("latency")}>Latency ms</button>
+                    </div>
+                  </div>
+
+                  <div class={"metric-" + map_metric}>
+                    <svg class="chart-svg" viewBox="0 0 560 272" role="img" aria-label="Regional choropleth cartogram map">
+                      {#each ds.map_regions as r key r.id}
+                        <g class="svg-hit" role="button" tabindex="0" aria-label={r.name + " region"} on:click={pick_region(r)}>
+                          <path
+                            class={
+                              "choro-poly " + choro_bin_class(region_bin(r, map_metric))
+                              + (if r.id == selected_region_id then " selected" else "")
+                            }
+                            d={r.path_d}
+                          ></path>
+                          <text class={if region_bin(r, map_metric) >= 3 then "svg-region-code on-dark" else "svg-region-code"} x={r.cx} y={r.cy - 2} text-anchor="middle">{r.code}</text>
+                          <text class={if region_bin(r, map_metric) >= 3 then "svg-region-val on-dark" else "svg-region-val"} x={r.cx} y={r.cy + 12} text-anchor="middle">{region_val_text(r, map_metric)}</text>
+                        </g>
+                      {/each}
+                    </svg>
+
+                    <div class="chart-stat-strip">
+                      <div class="colorbar-row">
+                        <span>{if map_metric == "latency" then "11ms" else if map_metric == "throughput" then "26 TB/s" else "44%"}</span>
+                        <span class="colorbar-steps">
+                          <span class="cb-swatch cb-0"></span>
+                          <span class="cb-swatch cb-1"></span>
+                          <span class="cb-swatch cb-2"></span>
+                          <span class="cb-swatch cb-3"></span>
+                          <span class="cb-swatch cb-4"></span>
+                          <span class="cb-swatch cb-5"></span>
+                        </span>
+                        <span>{if map_metric == "latency" then "46ms" else if map_metric == "throughput" then "88 TB/s" else "94%"}</span>
+                      </div>
+                      <span>12-Region Mean: <strong>{avg_map_metric}{if map_metric == "latency" then " ms" else if map_metric == "throughput" then " TB/s" else "%"}</strong></span>
+                    </div>
+                  </div>
+                </article>
+              {/if}
+
+            </div>
+          </div>
+        {/if}
+      </main>
+    }
+  }
+
+  // =========================================================================
+  // ACTOR 3: Sticky Editorial Inspector & Curated Data-Journalism Bookmarks
+  // =========================================================================
+  actor inspector_panel {
+    reads viz_state;
+    uses load_d3_dataset, set_active_chart, set_selected_chart, set_selected_id, set_highlight_division, set_selection;
+
+    resource dataset: D3Dataset = load_d3_dataset(Empty {});
+
+    derive ds: D3Dataset = value_or(dataset.data, empty_dataset());
+
+    action focus_selected_chart() {
+      invoke set_active_chart(viz_state.selection.chart_id);
+    }
+
+    action show_all_charts() {
+      invoke set_active_chart("all");
+      invoke set_highlight_division("All");
+    }
+
+    action story_q4_peak() {
+      invoke set_active_chart("line");
+      invoke set_selected_chart("line");
+      invoke set_selected_id("m12");
+      invoke set_selection(SelectionDetail {
+        chart_id: "line",
+        chart_name: "Multi-Series Line & Area",
+        item_id: "m12",
+        title: "December · Annual Cluster Peak",
+        subtitle: "Q4 Inference & Replication Surge",
+        tone: "cobalt",
+        m1_label: "Compute",
+        m1_val: "95.8 TFlops",
+        m2_label: "Storage",
+        m2_val: "79.2 TB/s",
+        m3_label: "Network",
+        m3_val: "68.1 Gbps",
+        m4_label: "vs Jan Baseline",
+        m4_val: "+76.8%",
+        note: "Compute demand rose steadily across every quarter while Network overhead stayed bounded beneath 70 Gbps thanks to edge caching."
+      });
+    }
+
+    action story_gateway_hub() {
+      invoke set_active_chart("force");
+      invoke set_selected_chart("force");
+      invoke set_selected_id("n01");
+      invoke set_selection(SelectionDetail {
+        chart_id: "force",
+        chart_name: "Force-Directed Network",
+        item_id: "n01",
+        title: "Core Gateway (GW)",
+        subtitle: "Highest-Degree Mesh Coordinator",
+        tone: "cobalt",
+        m1_label: "Node Degree",
+        m1_val: "5 links",
+        m2_label: "Centrality",
+        m2_val: "0.29",
+        m3_label: "Throughput",
+        m3_val: "420 kRPS",
+        m4_label: "Community",
+        m4_val: "Core",
+        note: "Click Core Gateway (GW) in the graph to isolate its 5 direct neighbors spanning Fetch Broker, Actor Runtime, State Bus, Scheduler, and Telemetry."
+      });
+    }
+
+    action story_security_growth() {
+      invoke set_active_chart("treemap");
+      invoke set_highlight_division("Security");
+      invoke set_selected_chart("treemap");
+      invoke set_selected_id("tm13");
+      invoke set_selection(SelectionDetail {
+        chart_id: "treemap",
+        chart_name: "Hierarchical Treemap",
+        item_id: "tm13",
+        title: "Capability Broker",
+        subtitle: "Fastest-Growing Security Investment",
+        tone: "crimson",
+        m1_label: "Annual Budget",
+        m1_val: "$0.9M",
+        m2_label: "Portfolio Share",
+        m2_val: "6.1%",
+        m3_label: "YoY Growth",
+        m3_val: "+44.5%",
+        m4_label: "Division",
+        m4_val: "Security",
+        note: "Verified O(1) fetch & capability gating grew +44.5% YoY as teams migrated legacy JS clients to sandboxed WASM actors."
+      });
+    }
+
+    action story_atlantic_outlier() {
+      invoke set_active_chart("choropleth");
+      invoke set_selected_chart("choropleth");
+      invoke set_selected_id("r12");
+      invoke set_selection(SelectionDetail {
+        chart_id: "choropleth",
+        chart_name: "Regional Choropleth Map",
+        item_id: "r12",
+        title: "Atlantic Isles (ATL)",
+        subtitle: "Subsea Long-Haul Latency Outlier",
+        tone: "crimson",
+        m1_label: "WASM Adoption",
+        m1_val: "44%",
+        m2_label: "Throughput",
+        m2_val: "26 TB/s",
+        m3_label: "Median RTT",
+        m3_val: "46 ms",
+        m4_label: "Edge Nodes",
+        m4_val: "14",
+        note: "Switch the Choropleth metric to Latency ms to see Atlantic Isles stand out at 46ms vs 11ms on the California Coast."
+      });
+    }
+
+    view {
+      <aside class="inspector-aside" aria-label="Live Datum Inspector">
+        <section class="inspector-card">
+          <span class="inspector-tag">
+            <span class={"swatch tone-" + viz_state.selection.tone}></span>
+            {viz_state.selection.chart_name}
+          </span>
+          <div>
+            <h2 class="inspector-title">{viz_state.selection.title}</h2>
+            <p class="inspector-sub">{viz_state.selection.subtitle}</p>
+          </div>
+
+          <div class="inspector-grid">
+            <div class="inspector-metric">
+              <span class="im-label">{viz_state.selection.m1_label}</span>
+              <span class="im-val">{viz_state.selection.m1_val}</span>
+            </div>
+            <div class="inspector-metric">
+              <span class="im-label">{viz_state.selection.m2_label}</span>
+              <span class="im-val">{viz_state.selection.m2_val}</span>
+            </div>
+            <div class="inspector-metric">
+              <span class="im-label">{viz_state.selection.m3_label}</span>
+              <span class="im-val">{viz_state.selection.m3_val}</span>
+            </div>
+            <div class="inspector-metric">
+              <span class="im-label">{viz_state.selection.m4_label}</span>
+              <span class="im-val">{viz_state.selection.m4_val}</span>
+            </div>
+          </div>
+
+          <p class="inspector-note">{viz_state.selection.note}</p>
+
+          <div class="inspector-actions">
+            <button type="button" class="btn-primary" on:click={focus_selected_chart()}>Focus This Chart</button>
+            <button type="button" class="btn-secondary" on:click={show_all_charts()}>Reset Gallery</button>
+          </div>
+        </section>
+
+        <section class="inspector-card">
+          <span class="inspector-tag">CURATED INSIGHTS · JUMP TO FINDING</span>
+          <div class="story-list">
+            <button type="button" class="story-btn" on:click={story_q4_peak()}>
+              <span class="story-head">Q4 Compute Surge (+76.8%)</span>
+              <span class="story-meta">Line &amp; Area · December Peak</span>
+            </button>
+            <button type="button" class="story-btn" on:click={story_gateway_hub()}>
+              <span class="story-head">Core Gateway Mesh Hub</span>
+              <span class="story-meta">Force Graph · 5 Direct Links · 420 kRPS</span>
+            </button>
+            <button type="button" class="story-btn" on:click={story_security_growth()}>
+              <span class="story-head">Zero-Trust Broker Expansion</span>
+              <span class="story-meta">Treemap · Security Division (+44.5% YoY)</span>
+            </button>
+            <button type="button" class="story-btn" on:click={story_atlantic_outlier()}>
+              <span class="story-head">Atlantic Subsea Latency Outlier</span>
+              <span class="story-meta">Choropleth · 46ms vs 11ms Coast</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="inspector-card">
+          <span class="inspector-tag">SYNTHETIC DATASET TELEMETRY</span>
+          <p class="inspector-sub">
+            {ds.title} · Updated {ds.updated_at} · Active Division Filter: <strong>{viz_state.highlight_division}</strong>
+          </p>
+          <p class="inspector-sub">
+            Loaded {length(ds.line_points)} months, {length(ds.scatter_points)} workloads, {length(ds.treemap_tiles)} tiles, {length(ds.force_nodes)} nodes, {length(ds.heat_cells)} matrix cells &amp; {length(ds.map_regions)} regions via brokered JSON.
+          </p>
+        </section>
+      </aside>
+    }
+  }
+}

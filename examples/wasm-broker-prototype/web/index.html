@@ -1,0 +1,220 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wodget Prototype — Thin JS DOM Shell + Verified WASM Security Broker</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="app" id="prototype-root">
+    <header>
+      <div>
+        <h1>Wodget Separation Prototype: Thin JS DOM Shell + Verified WASM Broker</h1>
+        <p class="subtitle">
+          High-frequency UI mechanics run synchronously in JS (0 WASM calls); effect &amp; fetch mediation runs in Verus-verified <code>fetch-boundary-checked</code> compiled to WebAssembly.
+        </p>
+      </div>
+      <div class="badge" id="runtime-badge" data-state="loading">Loading fetch_broker_wasm.wasm…</div>
+    </header>
+
+    <section class="panel" aria-label="Live Architecture Telemetry">
+      <h2>Live Boundary Telemetry</h2>
+      <div class="metrics">
+        <div class="metric" data-tone="accent">
+          <div class="label">DOM / UI Events Handled</div>
+          <div class="value" id="metric-ui-events">0</div>
+        </div>
+        <div class="metric" data-tone="ok">
+          <div class="label">WASM Calls During UI</div>
+          <div class="value" id="metric-wasm-ui">0</div>
+        </div>
+        <div class="metric" data-tone="accent">
+          <div class="label">WASM Calls on Effect Boundary</div>
+          <div class="value" id="metric-wasm-effect">0</div>
+        </div>
+        <div class="metric" data-tone="ok">
+          <div class="label">Native Fetch Dispatches</div>
+          <div class="value" id="metric-native-fetch">0</div>
+        </div>
+        <div class="metric">
+          <div class="label">Control DOM Writes</div>
+          <div class="value" id="metric-control-writes">0</div>
+        </div>
+        <div class="metric">
+          <div class="label">Caret (start:end)</div>
+          <div class="value" id="metric-caret">-:-</div>
+        </div>
+        <div class="metric" data-tone="warn">
+          <div class="label">Last WASM Call</div>
+          <div class="value" id="metric-wasm-us">—</div>
+        </div>
+        <div class="metric">
+          <div class="label">Last Loopback Fetch</div>
+          <div class="value" id="metric-fetch-us">—</div>
+        </div>
+      </div>
+    </section>
+
+    <div class="grid-2">
+      <section class="panel" aria-label="Thin Synchronous JS DOM Shell">
+        <h2>1. Thin Synchronous JS DOM Shell (Zero WASM, Policy-Free)</h2>
+        <p class="hint">
+          Exercises Wodget UI component patterns locally: controlled inputs with caret/IME safety, keyboard-navigable tabs, filterable listbox, pointer/keyboard reorder board, modal <code>&lt;dialog&gt;</code>, and anchored popover — all with <strong>0 WASM calls</strong>.
+        </p>
+
+        <div class="tablist" role="tablist" aria-label="UI Component Patterns">
+          <button type="button" role="tab" id="tab-form" aria-selected="true" aria-controls="panel-form" tabindex="0">Controlled Form</button>
+          <button type="button" role="tab" id="tab-list" aria-selected="false" aria-controls="panel-list" tabindex="-1">Listbox &amp; Reorder</button>
+          <button type="button" role="tab" id="tab-overlays" aria-selected="false" aria-controls="panel-overlays" tabindex="-1">Dialog &amp; Popover</button>
+        </div>
+
+        <div id="panel-form" role="tabpanel" aria-labelledby="tab-form">
+          <form id="effect-form" novalidate>
+            <div class="field">
+              <label for="record-id">
+                <span>Record ID (path param)</span>
+                <span id="record-status" class="status-ok">6/32 B — valid</span>
+              </label>
+              <input id="record-id" type="text" value="rec-01" autocomplete="off" spellcheck="false">
+            </div>
+
+            <div class="field">
+              <label for="query-text">
+                <span>Query Filter (live caret-safe input; Ctrl+Enter submits, Esc clears)</span>
+                <span id="query-status" class="status-ok">6/64 B — valid</span>
+              </label>
+              <input id="query-text" type="text" value="status" autocomplete="off" spellcheck="false">
+            </div>
+
+            <div class="field">
+              <label for="payload-text">
+                <span>Mutation Payload (POST JSON body)</span>
+                <span id="payload-status" class="status-ok">17/256 B — valid</span>
+              </label>
+              <textarea id="payload-text" rows="2" spellcheck="false">{"note":"synced"}</textarea>
+            </div>
+
+            <div class="validation-row">
+              <span id="live-preview">/api/records/rec-01?q=status</span>
+              <span id="shortcut-status">preventDefault: 0</span>
+            </div>
+
+            <div class="actions">
+              <button type="submit" id="btn-query" class="primary">Query Record (GET)</button>
+              <button type="button" id="btn-mutate" class="primary">Mutate Record (POST)</button>
+              <button type="button" id="btn-retry">Retry Fresh Invocation</button>
+            </div>
+          </form>
+        </div>
+
+        <div id="panel-list" role="tabpanel" aria-labelledby="tab-list" hidden>
+          <div class="field">
+            <label for="listbox-filter">
+              <span>Listbox Filter (ArrowDown/Up/Enter with preventDefault)</span>
+              <span id="listbox-selected">Selected: rec-01</span>
+            </label>
+            <input id="listbox-filter" type="text" value="" placeholder="Filter records…" autocomplete="off" spellcheck="false">
+          </div>
+          <ul id="record-listbox" class="listbox" role="listbox" aria-label="Synthetic Records" aria-activedescendant="opt-rec-01" tabindex="0">
+            <li id="opt-rec-01" role="option" data-record="rec-01" aria-selected="true" class="active">rec-01 — Aster Synthetic Ledger</li>
+            <li id="opt-rec-02" role="option" data-record="rec-02" aria-selected="false">rec-02 — Boreal Audit Queue</li>
+            <li id="opt-rec-03" role="option" data-record="rec-03" aria-selected="false">rec-03 — Cinder Policy Snapshot</li>
+            <li id="opt-rec-04" role="option" data-record="rec-04" aria-selected="false">rec-04 — Delta Capability Grant</li>
+          </ul>
+
+          <div class="field">
+            <label>
+              <span>Drag / Keyboard Reorder Board (pointer capture or Alt+ArrowUp/Down)</span>
+              <span id="board-order">Order: A, B, C</span>
+            </label>
+            <ul id="reorder-board" class="reorder-board" aria-label="Reorderable Items">
+              <li data-card="A" tabindex="0" draggable="false"><span class="grip">::</span> Card A — Draft Policy</li>
+              <li data-card="B" tabindex="0" draggable="false"><span class="grip">::</span> Card B — Review Queue</li>
+              <li data-card="C" tabindex="0" draggable="false"><span class="grip">::</span> Card C — Approved Grant</li>
+            </ul>
+          </div>
+        </div>
+
+        <div id="panel-overlays" role="tabpanel" aria-labelledby="tab-overlays" hidden>
+          <p class="hint">
+            Native <code>&lt;dialog&gt;.showModal()</code> and viewport-anchored popover run synchronously in the JS shell for top-layer focus trapping, Escape cancellation, and geometry measurement.
+          </p>
+          <div class="actions">
+            <button type="button" id="btn-open-dialog">Open Modal &lt;dialog&gt;</button>
+            <button type="button" id="btn-toggle-popover" aria-expanded="false" aria-controls="anchored-popover">Toggle Anchored Popover</button>
+          </div>
+          <div class="validation-row">
+            <span id="overlay-status">Dialog: closed | Popover: closed</span>
+          </div>
+          <div id="anchored-popover" class="popover-panel" popover="manual" role="menu">
+            <div class="popover-title">Anchored Action Menu</div>
+            <button type="button" role="menuitem" data-popover-action="load-rec-02">Select rec-02</button>
+            <button type="button" role="menuitem" data-popover-action="load-rec-03">Select rec-03</button>
+            <button type="button" role="menuitem" data-popover-action="close-popover">Close Menu (Esc)</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" aria-label="Verified WASM Security Broker">
+        <h2>2. Verified WASM Security Broker (Effect Boundary Only)</h2>
+        <p class="hint">
+          Every network effect crosses into <code>fetch_broker_wasm.wasm</code> (wrapping unmodified Verus-verified <code>crates/fetch-boundary-checked</code>). Native <code>fetch()</code> is invoked ONLY when WASM returns <code>Observation::Dispatch</code>.
+        </p>
+
+        <div class="actions">
+          <button type="button" id="btn-run-matrix" class="primary">Run Full Security Matrix (Authorized + 11 Attacks)</button>
+        </div>
+
+        <div class="field">
+          <label><span>Adversarial Attack Probes (must return Denied &amp; 0 server hits)</span></label>
+          <div class="actions">
+            <button type="button" class="attack" data-attack="forged-invocation">Forged Invocation</button>
+            <button type="button" class="attack" data-attack="wrong-grant">Wrong Grant / Actor</button>
+            <button type="button" class="attack" data-attack="post-cancel-reuse">Post-Cancel Reuse</button>
+            <button type="button" class="attack" data-attack="one-shot-replay">One-Shot Replay</button>
+            <button type="button" class="attack" data-attack="post-dispose">Post-Dispose</button>
+            <button type="button" class="attack" data-attack="generation-replacement">Generation Replacement</button>
+            <button type="button" class="attack" data-attack="get-with-body">GET with Body</button>
+            <button type="button" class="attack" data-attack="disallowed-path">Disallowed Path</button>
+            <button type="button" class="attack" data-attack="disallowed-header">Disallowed Header</button>
+            <button type="button" class="attack" data-attack="ambient-fetch">Ambient Fetch</button>
+            <button type="button" class="attack" data-attack="callable-return">Callable Return</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label><span>Effect Audit Trail (most recent first)</span></label>
+          <div class="log-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Scenario</th>
+                  <th>WASM Obs</th>
+                  <th>Fetch?</th>
+                  <th>WASM</th>
+                  <th>HTTP</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="audit-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <dialog id="confirm-dialog" aria-labelledby="dialog-title">
+      <h3 id="dialog-title">Confirm Record Selection</h3>
+      <p class="hint">This native modal dialog traps focus and restores focus to its trigger on close — with 0 WASM calls.</p>
+      <div class="actions">
+        <button type="button" id="dialog-apply" class="primary">Apply rec-04 &amp; Close</button>
+        <button type="button" id="dialog-cancel">Cancel (Esc)</button>
+      </div>
+    </dialog>
+  </main>
+
+  <script type="module" src="/broker-bridge.js"></script>
+</body>
+</html>

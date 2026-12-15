@@ -16,6 +16,7 @@ pub mod resources;
 pub mod runtime;
 pub mod values;
 // Compatibility exports; implementations live at their architectural boundary.
+pub use backends::wasm;
 pub use backends::web;
 pub(crate) use language::actions;
 pub use language::{ast, check, ir, lexer, parser, template, types};

@@ -24,6 +24,20 @@ pub enum Delivery {
 pub enum Trust {
     TrustedHost,
     ConfinedAdapter,
+    ConfinedWasm,
+}
+
+impl Trust {
+    /// Returns true if this trust mode requires pinned source or `.wasm` module
+    /// bytes (`source_digest`) independent of delivery mode.
+    pub const fn requires_source_digest(self) -> bool {
+        matches!(self, Self::ConfinedAdapter | Self::ConfinedWasm)
+    }
+
+    /// Returns true if this trust mode is a confined WebAssembly capability.
+    pub const fn is_confined_wasm(self) -> bool {
+        matches!(self, Self::ConfinedWasm)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,4713 @@
+//! Deterministic, bounded Wodget Actor VM executing inside WASM linear memory.
+//!
+//! Handles actor state, component scope state, shared data compartments, cached
+//! derived values, shared pure `$fn` functions, resumable `Await` continuations,
+//! action concurrency policies, resource queries/families/cursors/invalidations,
+//! and emits structured `EffectIntent`s to the host.
+
+#[cfg(feature = "doc-engine")]
+use crate::doc_engine::DocEngine;
+use crate::{
+    ir_bin::{
+        Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
+        EventPayload, Expr, LIFE_SCOPE, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
+        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, TypeSpec,
+        UnaryOp,
+    },
+    value::{
+        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, ScalarSpec, Value, ValueProfile,
+        parse_and_validate_json_with_profile, parse_and_validate_tagged_json_with_profile,
+        parse_json_with_profile, push_u64,
+    },
+};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+};
+
+pub const MAX_EVAL_DEPTH: usize = 128;
+pub const MAX_FN_STEPS: usize = 50_000;
+pub const MAX_FOLD_STEPS: usize = 100_000;
+pub const MAX_ACTION_QUEUE: usize = 64;
+pub const MAX_EMIT_DEPTH: usize = 32;
+pub const MAX_RESOURCE_FLUSH_PASSES: usize = 8;
+
+#[derive(Clone, Debug)]
+pub struct ResourceCell {
+    pub data: Value,
+    pub status: String,
+    pub error: Option<String>,
+    pub failure_code: Option<String>,
+    pub pending: bool,
+    pub appending: bool,
+    pub complete: bool,
+    pub capped: bool,
+    pub generation: u32,
+    pub revision: u32,
+    pub key: Option<String>,
+    pub identity: Option<String>,
+    pub input: Value,
+    pub pages: u32,
+    pub seen_cursors: Vec<String>,
+    pub next_cursor: Option<String>,
+    pub active_effect: Option<u32>,
+}
+
+impl Default for ResourceCell {
+    fn default() -> Self {
+        Self {
+            data: Value::Null,
+            status: "idle".to_owned(),
+            error: None,
+            failure_code: None,
+            pending: false,
+            appending: false,
+            complete: false,
+            capped: false,
+            generation: 0,
+            revision: 0,
+            key: None,
+            identity: None,
+            input: Value::Null,
+            pages: 0,
+            seen_cursors: Vec::new(),
+            next_cursor: None,
+            active_effect: None,
+        }
+    }
+}
+
+impl ResourceCell {
+    pub fn snapshot(&self) -> Value {
+        match self.status.as_str() {
+            "cancelled" => Value::variant("Cancelled", Value::Null),
+            "error" => Value::variant("Failed", host_problem(self.failure_code.as_deref())),
+            "ready" | "streaming" => Value::variant("Ready", self.data.clone()),
+            _ => Value::variant("Pending", Value::Null),
+        }
+    }
+
+    pub fn entry_value(&self, key: &str) -> Value {
+        let initial_loading = self.pending && self.data.is_null();
+        let refreshing = self.pending && !self.data.is_null() && !self.appending;
+        Value::record(vec![
+            ("key".to_owned(), Value::Text(key.to_owned())),
+            ("data".to_owned(), self.data.clone()),
+            ("settled".to_owned(), self.snapshot()),
+            ("status".to_owned(), Value::Text(self.status.clone())),
+            (
+                "error".to_owned(),
+                self.error
+                    .as_ref()
+                    .map_or(Value::Null, |e| Value::Text(e.clone())),
+            ),
+            ("pending".to_owned(), Value::Bool(self.pending)),
+            ("initial_loading".to_owned(), Value::Bool(initial_loading)),
+            ("refreshing".to_owned(), Value::Bool(refreshing)),
+            ("appending".to_owned(), Value::Bool(self.appending)),
+            ("complete".to_owned(), Value::Bool(self.complete)),
+            ("capped".to_owned(), Value::Bool(self.capped)),
+        ])
+    }
+
+    pub fn member_value(&self, member: &str) -> Value {
+        match member {
+            "data" => self.data.clone(),
+            "settled" => self.snapshot(),
+            "status" => Value::Text(self.status.clone()),
+            "error" => self
+                .error
+                .as_ref()
+                .map_or(Value::Null, |e| Value::Text(e.clone())),
+            "pending" => Value::Bool(self.pending),
+            "initial_loading" => Value::Bool(self.pending && self.data.is_null()),
+            "refreshing" => Value::Bool(self.pending && !self.data.is_null() && !self.appending),
+            "appending" => Value::Bool(self.appending),
+            "complete" => Value::Bool(self.complete),
+            "capped" => Value::Bool(self.capped),
+            _ => Value::Null,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ResourceRuntime {
+    pub root: ResourceCell,
+    pub family_order: Vec<String>,
+    pub members: IndexedMap<String, ResourceCell>,
+    pub invalidation: u32,
+    pub force: bool,
+    pub force_keys: IndexedSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueuedAction {
+    pub args: Vec<Value>,
+    pub scope_tag: Option<String>,
+    pub scope_gen: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ActionRuntime {
+    pub active_count: u32,
+    pub error: Option<String>,
+    pub queue: VecDeque<QueuedAction>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActorRuntime {
+    pub state: Vec<Value>,
+    pub state_indices: FlatMap<String, usize>,
+    pub scope_state: IndexedMap<String, FlatMap<String, Value>>,
+    pub scope_generations: IndexedMap<String, u64>,
+    pub next_scope_gen: u64,
+    pub resources: FlatMap<String, ResourceRuntime>,
+    pub actions: FlatMap<String, ActionRuntime>,
+    pub ref_aliases: IndexedMap<String, String>,
+    pub dirty: bool,
+    pub revision: u64,
+    pub derived_reads_actions: bool,
+    pub derived_cache_rev: (u64, u64),
+    pub derived_cache: Vec<Option<Value>>,
+    pub derived_visiting: Vec<bool>,
+    pub derived_evals_total: u64,
+}
+
+#[derive(Clone, Debug)]
+enum ExecFrame {
+    Block {
+        stmts: Vec<Stmt>,
+        pc: usize,
+        prev_locals_len: usize,
+    },
+    ForLoop {
+        binding: String,
+        items: Vec<Value>,
+        next_idx: usize,
+        body: Vec<Stmt>,
+        prev_locals_len: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ActionExecution {
+    pub actor_idx: usize,
+    pub action_name: String,
+    pub scope_tag: Option<String>,
+    pub scope_gen: u64,
+    pub locals: Vec<(String, Value)>,
+    frames: Vec<ExecFrame>,
+    emitted: Vec<(String, Vec<Value>)>,
+}
+
+#[derive(Clone, Debug)]
+pub enum PendingEffect {
+    ResourceQuery {
+        actor_idx: usize,
+        resource_name: String,
+        family_key: Option<String>,
+        generation: u32,
+        append: bool,
+        is_stream: bool,
+        input: Value,
+        operation: String,
+        scope_tag: Option<String>,
+        scope_gen: u64,
+    },
+    ActionAwait {
+        actor_idx: usize,
+        execution: ActionExecution,
+        settled: bool,
+        op_kind: u8,
+        bind_name: Option<String>,
+        operation: String,
+        scope_tag: Option<String>,
+        scope_gen: u64,
+    },
+    Activation {
+        actor_idx: usize,
+        action: String,
+        arguments: Vec<Expr>,
+        locals: Vec<(String, Value)>,
+        scope_tag: Option<String>,
+        scope_gen: u64,
+        operation: String,
+    },
+}
+
+impl PendingEffect {
+    pub fn actor_idx(&self) -> usize {
+        match self {
+            Self::ResourceQuery { actor_idx, .. }
+            | Self::ActionAwait { actor_idx, .. }
+            | Self::Activation { actor_idx, .. } => *actor_idx,
+        }
+    }
+
+    pub fn scope_owner(&self) -> (Option<&str>, u64) {
+        match self {
+            Self::ResourceQuery {
+                scope_tag,
+                scope_gen,
+                ..
+            }
+            | Self::ActionAwait {
+                scope_tag,
+                scope_gen,
+                ..
+            }
+            | Self::Activation {
+                scope_tag,
+                scope_gen,
+                ..
+            } => (scope_tag.as_deref(), *scope_gen),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct EvalBudget {
+    pub fn_steps: usize,
+    pub fold_steps: usize,
+    pub derived_evals: u64,
+}
+
+pub struct Vm {
+    pub program: Arc<Program>,
+    pub actors: Vec<ActorRuntime>,
+    pub data_stores: FlatMap<String, FlatMap<String, Value>>,
+    pub pending_effects: IndexedMap<u32, PendingEffect>,
+    pub out_effects: Vec<EffectIntent>,
+    pub next_effect_id: u32,
+    pub next_form_owner: u32,
+    pub actions_total: u32,
+    pub state_commits_total: u32,
+    pub effects_emitted_total: u32,
+    pub global_revision: u64,
+    #[cfg(feature = "doc-engine")]
+    pub docs: DocEngine,
+}
+
+impl Vm {
+    pub fn new(program: Program) -> Self {
+        let mut data_stores = FlatMap::new();
+        for ds in &program.data_stores {
+            let mut fields = FlatMap::new();
+            for (k, v) in &ds.fields {
+                fields.insert(k.clone(), v.clone());
+            }
+            data_stores.insert(ds.name.clone(), fields);
+        }
+
+        let mut next_form_owner: u32 = 1;
+        let mut actors = Vec::with_capacity(program.actors.len());
+        for actor in &program.actors {
+            let mut state = Vec::with_capacity(actor.state.len());
+            let mut state_indices = FlatMap::new();
+            for (idx, (name, initial)) in actor.state.iter().enumerate() {
+                state_indices.insert(name.clone(), idx);
+                let mut val = initial.clone();
+                if is_form_record(&val) {
+                    val = init_form_value(val, next_form_owner);
+                    next_form_owner = next_form_owner.wrapping_add(1).max(1);
+                }
+                state.push(val);
+            }
+            let mut resources = FlatMap::new();
+            for res in &actor.resources {
+                resources.insert(res.name.clone(), ResourceRuntime::default());
+            }
+            let mut actions = FlatMap::new();
+            for act in &actor.actions {
+                actions.insert(act.name.clone(), ActionRuntime::default());
+            }
+            let derived_len = actor.derived.len();
+            let derived_reads_actions = actor
+                .derived
+                .iter()
+                .any(|(_, expr)| expr_reads_actions(expr));
+            actors.push(ActorRuntime {
+                state,
+                state_indices,
+                scope_state: IndexedMap::new(),
+                scope_generations: IndexedMap::new(),
+                next_scope_gen: 1,
+                resources,
+                actions,
+                ref_aliases: IndexedMap::new(),
+                dirty: true,
+                revision: 1,
+                derived_reads_actions,
+                derived_cache_rev: (0, 0),
+                derived_cache: vec![None; derived_len],
+                derived_visiting: vec![false; derived_len],
+                derived_evals_total: 0,
+            });
+        }
+
+        Self {
+            program: Arc::new(program),
+            actors,
+            data_stores,
+            pending_effects: IndexedMap::new(),
+            out_effects: Vec::new(),
+            next_effect_id: 1,
+            next_form_owner,
+            actions_total: 0,
+            state_commits_total: 0,
+            effects_emitted_total: 0,
+            global_revision: 1,
+            #[cfg(feature = "doc-engine")]
+            docs: DocEngine::new(),
+        }
+    }
+
+    pub fn bump_global_revision(&mut self) {
+        self.global_revision = self.global_revision.wrapping_add(1).max(1);
+    }
+
+    fn mark_actor_mutated(&mut self, actor_idx: usize) {
+        let actor = &mut self.actors[actor_idx];
+        actor.dirty = true;
+        actor.revision = actor.revision.wrapping_add(1).max(1);
+    }
+
+    fn mark_actor_action_changed(&mut self, actor_idx: usize) {
+        let actor = &mut self.actors[actor_idx];
+        actor.dirty = true;
+        if actor.derived_reads_actions {
+            actor.revision = actor.revision.wrapping_add(1).max(1);
+        }
+    }
+
+    pub fn take_derived_cache(&mut self, actor_idx: usize) -> (Vec<Option<Value>>, Vec<bool>) {
+        let expected_len = self
+            .program
+            .actors
+            .get(actor_idx)
+            .map_or(0, |a| a.derived.len());
+        let Some(actor) = self.actors.get_mut(actor_idx) else {
+            return (vec![None; expected_len], vec![false; expected_len]);
+        };
+        let target_rev = (actor.revision, self.global_revision);
+        let mut cache = std::mem::take(&mut actor.derived_cache);
+        let mut visiting = std::mem::take(&mut actor.derived_visiting);
+        if actor.derived_cache_rev != target_rev || cache.len() != expected_len {
+            cache.clear();
+            cache.resize(expected_len, None);
+            actor.derived_cache_rev = target_rev;
+        }
+        visiting.clear();
+        visiting.resize(expected_len, false);
+        (cache, visiting)
+    }
+
+    pub fn restore_derived_cache(
+        &mut self,
+        actor_idx: usize,
+        cache: Vec<Option<Value>>,
+        visiting: Vec<bool>,
+    ) {
+        if let Some(actor) = self.actors.get_mut(actor_idx) {
+            actor.derived_cache = cache;
+            actor.derived_visiting = visiting;
+        }
+    }
+
+    pub fn resolve_ref(&self, actor_idx: usize, id: &str) -> String {
+        let Some(actor_rt) = self.actors.get(actor_idx) else {
+            return id.to_owned();
+        };
+        let mut current = id;
+        for _ in 0..16 {
+            if let Some(next) = actor_rt.ref_aliases.get(current) {
+                current = next.as_str();
+            } else {
+                break;
+            }
+        }
+        current.to_owned()
+    }
+
+    pub fn style_unit(&self, var_name: &str) -> &str {
+        self.program
+            .style_params
+            .iter()
+            .find(|(k, _)| k == var_name)
+            .map_or("px", |(_, u)| u.as_str())
+    }
+
+    pub fn take_effects(&mut self) -> Vec<EffectIntent> {
+        std::mem::take(&mut self.out_effects)
+    }
+
+    fn alloc_effect_id(&mut self) -> u32 {
+        let id = self.next_effect_id;
+        self.next_effect_id = self.next_effect_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_effect(&mut self, intent: EffectIntent) {
+        self.effects_emitted_total = self.effects_emitted_total.saturating_add(1);
+        self.out_effects.push(intent);
+    }
+
+    pub fn ensure_scope_mounted(&mut self, actor_idx: usize, scope_path: &str) -> u64 {
+        if scope_path.is_empty() {
+            return 0;
+        }
+        let Some(actor_rt) = self.actors.get_mut(actor_idx) else {
+            return 0;
+        };
+        if let Some(&scope_gen) = actor_rt.scope_generations.get(scope_path) {
+            return scope_gen;
+        }
+        let scope_gen = actor_rt.next_scope_gen;
+        actor_rt.next_scope_gen = scope_gen.wrapping_add(1).max(1);
+        actor_rt
+            .scope_generations
+            .insert(scope_path.to_owned(), scope_gen);
+        scope_gen
+    }
+
+    pub fn scope_generation(&self, actor_idx: usize, scope_path: &str) -> Option<u64> {
+        if scope_path.is_empty() {
+            return None;
+        }
+        self.actors
+            .get(actor_idx)?
+            .scope_generations
+            .get(scope_path)
+            .copied()
+    }
+
+    pub fn is_scope_live(&self, actor_idx: usize, scope_tag: Option<&str>, scope_gen: u64) -> bool {
+        match scope_tag {
+            None => true,
+            Some(tag) => scope_gen != 0 && self.scope_generation(actor_idx, tag) == Some(scope_gen),
+        }
+    }
+
+    fn resolve_mounted_scope(&self, actor_idx: usize, scope_path: &str) -> Option<(String, u64)> {
+        if scope_path.is_empty() {
+            return None;
+        }
+        let mut cur = scope_path;
+        loop {
+            if let Some(scope_gen) = self.scope_generation(actor_idx, cur) {
+                return Some((cur.to_owned(), scope_gen));
+            }
+            match cur.rfind('/') {
+                Some(idx) if idx > 0 => cur = &cur[..idx],
+                _ => return None,
+            }
+        }
+    }
+
+    pub fn ensure_scope_initialized(&mut self, actor_idx: usize, use_id: u32, scope_path: &str) {
+        self.ensure_scope_mounted(actor_idx, scope_path);
+        let program = Arc::clone(&self.program);
+        let Some((_, defaults)) = program
+            .actors
+            .get(actor_idx)
+            .and_then(|a| a.scope_fields.iter().find(|(id, _)| *id == use_id))
+        else {
+            return;
+        };
+        let mut mutated = false;
+        let entry = self.actors[actor_idx]
+            .scope_state
+            .get_or_insert_default(scope_path.to_owned());
+        for (name, val) in defaults {
+            if !entry.contains_key(name.as_str()) {
+                let initialized = if is_form_record(val) {
+                    let owner = self.next_form_owner;
+                    self.next_form_owner = self.next_form_owner.wrapping_add(1).max(1);
+                    init_form_value(val.clone(), owner)
+                } else {
+                    val.clone()
+                };
+                entry.insert(name.clone(), initialized);
+                mutated = true;
+            }
+        }
+        if mutated {
+            self.actors[actor_idx].revision =
+                self.actors[actor_idx].revision.wrapping_add(1).max(1);
+        }
+    }
+
+    pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &IndexedSet<String>) {
+        let mut scopes_pruned = false;
+        if let Some(actor_rt) = self.actors.get_mut(actor_idx) {
+            let before_state = actor_rt.scope_state.len();
+            actor_rt
+                .scope_state
+                .retain(|path, _| live_paths.contains(path.as_str()));
+            let before_gens = actor_rt.scope_generations.len();
+            actor_rt
+                .scope_generations
+                .retain(|path, _| live_paths.contains(path.as_str()));
+            if actor_rt.scope_state.len() != before_state
+                || actor_rt.scope_generations.len() != before_gens
+            {
+                actor_rt.revision = actor_rt.revision.wrapping_add(1).max(1);
+                scopes_pruned = true;
+            }
+        } else {
+            return;
+        }
+
+        // Cancel and drop all pending effects whose owning scope is no longer live
+        // (either unmounted or remounted under a newer generation).
+        let stale_ids: Vec<u32> = self
+            .pending_effects
+            .iter()
+            .filter_map(|(&id, eff)| {
+                if eff.actor_idx() != actor_idx {
+                    return None;
+                }
+                let (scope_tag, scope_gen) = eff.scope_owner();
+                (scope_tag.is_some() && !self.is_scope_live(actor_idx, scope_tag, scope_gen))
+                    .then_some(id)
+            })
+            .collect();
+
+        let mut actions_to_drain: Vec<String> = Vec::new();
+        let mut cancelled_any_action = false;
+        for id in stale_ids {
+            let Some(eff) = self.pending_effects.remove(&id) else {
+                continue;
+            };
+            self.push_effect(EffectIntent::Cancel { effect_id: id });
+            match eff {
+                PendingEffect::ActionAwait { execution, .. } => {
+                    if let Some(rt) = self.actors[actor_idx]
+                        .actions
+                        .get_mut(&execution.action_name)
+                    {
+                        rt.active_count = rt.active_count.saturating_sub(1);
+                        if rt.active_count == 0
+                            && !rt.queue.is_empty()
+                            && !actions_to_drain.contains(&execution.action_name)
+                        {
+                            actions_to_drain.push(execution.action_name.clone());
+                        }
+                    }
+                    cancelled_any_action = true;
+                }
+                PendingEffect::ResourceQuery {
+                    resource_name,
+                    family_key,
+                    generation,
+                    ..
+                } => {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&resource_name) {
+                        let cell = match &family_key {
+                            Some(k) => rt.members.get_mut(k),
+                            None => Some(&mut rt.root),
+                        };
+                        if let Some(cell) = cell
+                            && cell.generation == generation
+                        {
+                            cell.pending = false;
+                            cell.appending = false;
+                            cell.active_effect = None;
+                            cell.status = "cancelled".to_owned();
+                            cell.revision = cell.revision.wrapping_add(1);
+                        }
+                    }
+                    scopes_pruned = true;
+                }
+                PendingEffect::Activation { .. } => {}
+            }
+        }
+
+        // Prune queued actions whose owning scope has been retired.
+        let live_gens: Vec<(String, u64)> = self.actors[actor_idx]
+            .scope_generations
+            .iter()
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        for rt in self.actors[actor_idx].actions.values_mut() {
+            rt.queue.retain(|q| match &q.scope_tag {
+                None => true,
+                Some(tag) => live_gens.iter().any(|(k, g)| k == tag && *g == q.scope_gen),
+            });
+        }
+
+        if cancelled_any_action {
+            self.mark_actor_action_changed(actor_idx);
+        } else if scopes_pruned {
+            self.mark_actor_mutated(actor_idx);
+        }
+
+        for action_name in actions_to_drain {
+            self.drain_next_queued_action(actor_idx, &action_name, 0);
+        }
+    }
+
+    pub fn eval_event_policy(
+        &mut self,
+        actor_idx: usize,
+        policy: &(Expr, Expr),
+        locals: &[(String, Value)],
+        interaction: &Value,
+        scope_tag: &str,
+        composing: bool,
+    ) -> u8 {
+        if composing {
+            return 0;
+        }
+        let mut flags = 0u8;
+        if self
+            .eval_expr_fresh(actor_idx, &policy.0, locals, Some(interaction), scope_tag)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            flags |= POLICY_PREVENT_DEFAULT;
+        }
+        if self
+            .eval_expr_fresh(actor_idx, &policy.1, locals, Some(interaction), scope_tag)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            flags |= POLICY_STOP_PROPAGATION;
+        }
+        flags
+    }
+
+    pub fn eval_expr_fresh(
+        &mut self,
+        actor_idx: usize,
+        expr: &Expr,
+        locals: &[(String, Value)],
+        interaction: Option<&Value>,
+        scope_tag: &str,
+    ) -> Result<Value, String> {
+        let (mut derived_cache, mut derived_visiting) = self.take_derived_cache(actor_idx);
+        let mut budget = EvalBudget::default();
+        let res = self.eval_expr(
+            actor_idx,
+            expr,
+            locals,
+            interaction,
+            scope_tag,
+            &mut derived_cache,
+            &mut derived_visiting,
+            &mut budget,
+            0,
+        );
+        self.restore_derived_cache(actor_idx, derived_cache, derived_visiting);
+        if let Some(actor) = self.actors.get_mut(actor_idx) {
+            actor.derived_evals_total = actor
+                .derived_evals_total
+                .saturating_add(budget.derived_evals);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_expr(
+        &self,
+        actor_idx: usize,
+        expr: &Expr,
+        locals: &[(String, Value)],
+        interaction: Option<&Value>,
+        scope_tag: &str,
+        derived_cache: &mut [Option<Value>],
+        derived_visiting: &mut [bool],
+        budget: &mut EvalBudget,
+        depth: usize,
+    ) -> Result<Value, String> {
+        if depth > MAX_EVAL_DEPTH {
+            return Err("evaluation depth exceeded".to_owned());
+        }
+        let actor_def = self
+            .program
+            .actors
+            .get(actor_idx)
+            .ok_or_else(|| "invalid actor".to_owned())?;
+        let actor_rt = self
+            .actors
+            .get(actor_idx)
+            .ok_or_else(|| "invalid actor runtime".to_owned())?;
+
+        match expr {
+            Expr::Literal(v) => Ok(v.clone()),
+            Expr::SrcState { scope, index, name } => {
+                if let Some(use_id) = scope {
+                    let key = scope_var_name(*use_id);
+                    let scope_path = lookup_local(locals, &key)
+                        .and_then(Value::as_str)
+                        .unwrap_or(scope_tag);
+                    if let Some(val) = actor_rt
+                        .scope_state
+                        .get(scope_path)
+                        .and_then(|fields| fields.get(name))
+                    {
+                        return Ok(val.clone());
+                    }
+                    if let Some((_, defaults)) =
+                        actor_def.scope_fields.iter().find(|(id, _)| id == use_id)
+                        && let Some((_, val)) = defaults.iter().find(|(k, _)| k == name)
+                    {
+                        return Ok(val.clone());
+                    }
+                    Ok(Value::Null)
+                } else {
+                    if let Some(val) = actor_rt.state.get(*index as usize)
+                        && actor_def
+                            .state
+                            .get(*index as usize)
+                            .is_some_and(|(k, _)| k == name)
+                    {
+                        return Ok(val.clone());
+                    }
+                    if let Some(&idx) = actor_rt.state_indices.get(name) {
+                        Ok(actor_rt.state[idx].clone())
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+            }
+            Expr::SrcLocal { name } => {
+                Ok(lookup_local(locals, name).cloned().unwrap_or(Value::Null))
+            }
+            Expr::SrcResource { name, member } => {
+                let Some(res_rt) = actor_rt.resources.get(name) else {
+                    return Ok(Value::Null);
+                };
+                let is_family = actor_def
+                    .resources
+                    .iter()
+                    .find(|r| &r.name == name)
+                    .is_some_and(|r| r.family.is_some());
+                if member == "entries" && is_family {
+                    let entries = res_rt
+                        .family_order
+                        .iter()
+                        .filter_map(|k| res_rt.members.get(k).map(|cell| cell.entry_value(k)))
+                        .collect();
+                    Ok(Value::list(entries))
+                } else {
+                    Ok(res_rt.root.member_value(member))
+                }
+            }
+            Expr::SrcAction { name, member } => {
+                let Some(act_rt) = actor_rt.actions.get(name) else {
+                    return Ok(Value::Null);
+                };
+                match member.as_str() {
+                    "pending" => Ok(Value::Bool(act_rt.active_count > 0)),
+                    "error" => Ok(act_rt
+                        .error
+                        .as_ref()
+                        .map_or(Value::Null, |e| Value::Text(e.clone()))),
+                    _ => Ok(Value::Null),
+                }
+            }
+            Expr::SrcData { store, field } => Ok(self
+                .data_stores
+                .get(store)
+                .and_then(|s| s.get(field))
+                .cloned()
+                .unwrap_or(Value::Null)),
+            Expr::SrcInteraction { .. } => Ok(interaction.cloned().unwrap_or(Value::Null)),
+            Expr::Derived { index, name } => {
+                let idx = actor_def
+                    .derived
+                    .get(*index as usize)
+                    .and_then(|(n, _)| (n == name).then_some(*index as usize))
+                    .or_else(|| actor_def.derived.iter().position(|(n, _)| n == name))
+                    .ok_or_else(|| format!("unknown derived {name}"))?;
+                if let Some(Some(cached)) = derived_cache.get(idx) {
+                    return Ok(cached.clone());
+                }
+                if derived_visiting.get(idx).copied().unwrap_or(false) {
+                    return Err("cyclic derived dependency".to_owned());
+                }
+                if let Some(flag) = derived_visiting.get_mut(idx) {
+                    *flag = true;
+                }
+                budget.derived_evals = budget.derived_evals.saturating_add(1);
+                let val = self.eval_expr(
+                    actor_idx,
+                    &actor_def.derived[idx].1,
+                    &[],
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                );
+                if let Some(flag) = derived_visiting.get_mut(idx) {
+                    *flag = false;
+                }
+                let val = val?;
+                if let Some(slot) = derived_cache.get_mut(idx) {
+                    *slot = Some(val.clone());
+                }
+                Ok(val)
+            }
+            Expr::Binary { op, lhs, rhs } => match op {
+                BinaryOp::And => {
+                    let l = self.eval_expr(
+                        actor_idx,
+                        lhs,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    if !l.as_bool().unwrap_or(false) {
+                        return Ok(Value::Bool(false));
+                    }
+                    let r = self.eval_expr(
+                        actor_idx,
+                        rhs,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    Ok(Value::Bool(r.as_bool().unwrap_or(false)))
+                }
+                BinaryOp::Or => {
+                    let l = self.eval_expr(
+                        actor_idx,
+                        lhs,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    if l.as_bool().unwrap_or(false) {
+                        return Ok(Value::Bool(true));
+                    }
+                    let r = self.eval_expr(
+                        actor_idx,
+                        rhs,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    Ok(Value::Bool(r.as_bool().unwrap_or(false)))
+                }
+                _ => {
+                    let l = self.eval_expr(
+                        actor_idx,
+                        lhs,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    let r = self.eval_expr(
+                        actor_idx,
+                        rhs,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    eval_binary(*op, &l, &r)
+                }
+            },
+            Expr::Unary { op, val } => {
+                let v = self.eval_expr(
+                    actor_idx,
+                    val,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                match op {
+                    UnaryOp::Not => Ok(Value::Bool(!v.as_bool().unwrap_or(false))),
+                    UnaryOp::Neg => {
+                        let n = v.as_num().ok_or_else(|| "negate non-number".to_owned())?;
+                        Ok(Value::Num(-n))
+                    }
+                }
+            }
+            Expr::If { cond, yes, no } => {
+                let c = self.eval_expr(
+                    actor_idx,
+                    cond,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                let branch = if c.as_bool().unwrap_or(false) {
+                    yes
+                } else {
+                    no
+                };
+                self.eval_expr(
+                    actor_idx,
+                    branch,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )
+            }
+            Expr::Length(inner) => {
+                let v = self.eval_expr(
+                    actor_idx,
+                    inner,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                match v {
+                    Value::Text(s) => Ok(Value::Num(s.chars().count() as f64)),
+                    Value::List(items) => Ok(Value::Num(items.len() as f64)),
+                    Value::Record(_) if v.is_doc_handle() => Ok(Value::Num(
+                        v.get_field("length").and_then(Value::as_num).unwrap_or(0.0),
+                    )),
+                    _ => Ok(Value::Num(0.0)),
+                }
+            }
+            Expr::Record(fields) => {
+                let mut out = Vec::with_capacity(fields.len());
+                for (k, expr) in fields {
+                    let v = self.eval_expr(
+                        actor_idx,
+                        expr,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    out.push((k.clone(), v));
+                }
+                Ok(Value::record(out))
+            }
+            Expr::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for expr in items {
+                    let v = self.eval_expr(
+                        actor_idx,
+                        expr,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    out.push(v);
+                }
+                Ok(Value::list(out))
+            }
+            Expr::Field { base, name } => {
+                let b = self.eval_expr(
+                    actor_idx,
+                    base,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                Ok(b.get_field(name).cloned().unwrap_or(Value::Null))
+            }
+            Expr::Call { name, args } => self.eval_builtin(
+                actor_idx,
+                name,
+                args,
+                locals,
+                interaction,
+                scope_tag,
+                derived_cache,
+                derived_visiting,
+                budget,
+                depth + 1,
+            ),
+            Expr::UserCall { name, args } => {
+                budget.fn_steps += 1;
+                if budget.fn_steps > MAX_FN_STEPS {
+                    return Err("function step limit exceeded".to_owned());
+                }
+                let func = self
+                    .program
+                    .functions
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .ok_or_else(|| format!("unknown function {name}"))?;
+                let mut fn_locals = Vec::with_capacity(func.params.len());
+                for (param, arg_expr) in func.params.iter().zip(args.iter()) {
+                    let val = self.eval_expr(
+                        actor_idx,
+                        arg_expr,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    fn_locals.push((param.clone(), val));
+                }
+                self.eval_expr(
+                    actor_idx,
+                    &func.body,
+                    &fn_locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )
+            }
+            Expr::Let { bindings, body } => {
+                let mut child_locals = locals.to_vec();
+                for (name, val_expr) in bindings {
+                    let res = self.eval_expr(
+                        actor_idx,
+                        val_expr,
+                        &child_locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    );
+                    let val = match res {
+                        Ok(v) => v,
+                        Err(_) if name.starts_with("$letlazy") => Value::Null,
+                        Err(e) => return Err(e),
+                    };
+                    child_locals.push((name.clone(), val));
+                }
+                self.eval_expr(
+                    actor_idx,
+                    body,
+                    &child_locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )
+            }
+            Expr::Match {
+                is_option,
+                value,
+                arms,
+            } => {
+                let val = self.eval_expr(
+                    actor_idx,
+                    value,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                let (arm, payload) = select_match_arm(*is_option, &val, arms)
+                    .ok_or_else(|| "non-exhaustive match".to_owned())?;
+                if let Some(bind) = &arm.binding {
+                    let mut child_locals = locals.to_vec();
+                    child_locals.push((bind.clone(), payload));
+                    self.eval_expr(
+                        actor_idx,
+                        &arm.body,
+                        &child_locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )
+                } else {
+                    self.eval_expr(
+                        actor_idx,
+                        &arm.body,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )
+                }
+            }
+            Expr::Transform {
+                name,
+                items,
+                binding,
+                body,
+            } => {
+                let list_val = self.eval_expr(
+                    actor_idx,
+                    items,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                let list = list_val
+                    .as_list()
+                    .ok_or_else(|| "transform expects list".to_owned())?;
+                if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
+                    return Err("list limit exceeded".to_owned());
+                }
+                let mut child_locals = locals.to_vec();
+                match name.as_str() {
+                    "map" => {
+                        let mut out = Vec::with_capacity(list.len());
+                        for item in list {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let v = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            out.push(v);
+                        }
+                        Ok(Value::list(out))
+                    }
+                    "filter" => {
+                        let mut out = Vec::new();
+                        for item in list {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let keep = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            if keep.as_bool().unwrap_or(false) {
+                                out.push(item.clone());
+                            }
+                        }
+                        Ok(Value::list(out))
+                    }
+                    "find" => {
+                        for item in list {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let hit = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            if hit.as_bool().unwrap_or(false) {
+                                return Ok(item.clone());
+                            }
+                        }
+                        Ok(Value::Null)
+                    }
+                    "any" => {
+                        for item in list {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let hit = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            if hit.as_bool().unwrap_or(false) {
+                                return Ok(Value::Bool(true));
+                            }
+                        }
+                        Ok(Value::Bool(false))
+                    }
+                    "all" => {
+                        for item in list {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let ok = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            if !ok.as_bool().unwrap_or(false) {
+                                return Ok(Value::Bool(false));
+                            }
+                        }
+                        Ok(Value::Bool(true))
+                    }
+                    "sort_by" | "sort_desc_by" => {
+                        let desc = name == "sort_desc_by";
+                        let mut keyed: Vec<(Value, usize, Value)> = Vec::with_capacity(list.len());
+                        for (idx, item) in list.iter().enumerate() {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let k = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            keyed.push((k, idx, item.clone()));
+                        }
+                        keyed.sort_by(|a, b| {
+                            let ord = a.0.cmp_order(&b.0);
+                            let ord = if desc { ord.reverse() } else { ord };
+                            ord.then_with(|| a.1.cmp(&b.1))
+                        });
+                        Ok(Value::list(keyed.into_iter().map(|(_, _, v)| v).collect()))
+                    }
+                    "distinct_by" => {
+                        let mut seen = IndexedSet::new();
+                        let mut out = Vec::new();
+                        for item in list {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let k = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            let key_str = k.to_canonical_json();
+                            if seen.insert(key_str) {
+                                out.push(item.clone());
+                            }
+                        }
+                        Ok(Value::list(out))
+                    }
+                    "take_while" | "drop_while" => {
+                        let mut split_idx = 0usize;
+                        for item in list {
+                            child_locals.push((binding.clone(), item.clone()));
+                            let ok = self.eval_expr(
+                                actor_idx,
+                                body,
+                                &child_locals,
+                                interaction,
+                                scope_tag,
+                                derived_cache,
+                                derived_visiting,
+                                budget,
+                                depth + 1,
+                            )?;
+                            child_locals.pop();
+                            if !ok.as_bool().unwrap_or(false) {
+                                break;
+                            }
+                            split_idx += 1;
+                        }
+                        let slice = if name == "take_while" {
+                            &list[..split_idx]
+                        } else {
+                            &list[split_idx..]
+                        };
+                        Ok(Value::list(slice.to_vec()))
+                    }
+                    other => Err(format!("unknown transform {other}")),
+                }
+            }
+            Expr::PairTransform {
+                items,
+                other,
+                first,
+                second,
+                body,
+                ..
+            } => {
+                let list_val = self.eval_expr(
+                    actor_idx,
+                    items,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                let list = list_val
+                    .as_list()
+                    .ok_or_else(|| "pair_transform expects list".to_owned())?;
+                let other_list = if let Some(other_expr) = other {
+                    let ov = self.eval_expr(
+                        actor_idx,
+                        other_expr,
+                        locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    let ol = ov
+                        .as_list()
+                        .ok_or_else(|| "pair_transform other expects list".to_owned())?
+                        .to_vec();
+                    if ol.len() != list.len() {
+                        return Err("pair_transform length mismatch".to_owned());
+                    }
+                    Some(ol)
+                } else {
+                    None
+                };
+                if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
+                    return Err("list limit exceeded".to_owned());
+                }
+                let mut child_locals = locals.to_vec();
+                let mut out = Vec::with_capacity(list.len());
+                for (idx, item) in list.iter().enumerate() {
+                    let second_val = match &other_list {
+                        Some(ol) => ol[idx].clone(),
+                        None => Value::Num(idx as f64),
+                    };
+                    child_locals.push((first.clone(), item.clone()));
+                    child_locals.push((second.clone(), second_val));
+                    let v = self.eval_expr(
+                        actor_idx,
+                        body,
+                        &child_locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    child_locals.pop();
+                    child_locals.pop();
+                    out.push(v);
+                }
+                Ok(Value::list(out))
+            }
+            Expr::Fold {
+                items,
+                initial,
+                accumulator,
+                binding,
+                body,
+            } => {
+                let list_val = self.eval_expr(
+                    actor_idx,
+                    items,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                let list = list_val
+                    .as_list()
+                    .ok_or_else(|| "fold expects list".to_owned())?;
+                if list.len() > self.program.value_profile.limit(MAX_LIST_ITEMS) {
+                    return Err("fold list limit exceeded".to_owned());
+                }
+                let mut acc = self.eval_expr(
+                    actor_idx,
+                    initial,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth + 1,
+                )?;
+                let mut child_locals = locals.to_vec();
+                for item in list {
+                    budget.fold_steps += 1;
+                    if budget.fold_steps > MAX_FOLD_STEPS {
+                        return Err("fold step limit exceeded".to_owned());
+                    }
+                    child_locals.push((accumulator.clone(), acc));
+                    child_locals.push((binding.clone(), item.clone()));
+                    acc = self.eval_expr(
+                        actor_idx,
+                        body,
+                        &child_locals,
+                        interaction,
+                        scope_tag,
+                        derived_cache,
+                        derived_visiting,
+                        budget,
+                        depth + 1,
+                    )?;
+                    child_locals.pop();
+                    child_locals.pop();
+                }
+                Ok(acc)
+            }
+            Expr::Reference {
+                owner,
+                declaration,
+                key,
+            } => {
+                let owner_part = match owner {
+                    Some(o) => self
+                        .eval_expr(
+                            actor_idx,
+                            o,
+                            locals,
+                            interaction,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            depth + 1,
+                        )?
+                        .to_display_string(),
+                    None => String::new(),
+                };
+                let mut out = String::with_capacity(24);
+                out.push_str("wref-");
+                push_u64(&mut out, actor_idx as u64);
+                out.push('-');
+                for c in owner_part.chars() {
+                    out.push(if c.is_ascii_alphanumeric() { c } else { '_' });
+                }
+                out.push('-');
+                push_u64(&mut out, u64::from(*declaration));
+                if let Some(k) = key {
+                    out.push('-');
+                    let kv = self
+                        .eval_expr(
+                            actor_idx,
+                            k,
+                            locals,
+                            interaction,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            depth + 1,
+                        )?
+                        .to_display_string();
+                    out.push_str(&kv);
+                }
+                Ok(Value::Text(out))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_builtin(
+        &self,
+        actor_idx: usize,
+        name: &str,
+        args: &[Expr],
+        locals: &[(String, Value)],
+        interaction: Option<&Value>,
+        scope_tag: &str,
+        derived_cache: &mut [Option<Value>],
+        derived_visiting: &mut [bool],
+        budget: &mut EvalBudget,
+        depth: usize,
+    ) -> Result<Value, String> {
+        // Short-circuit `value_or(opt, fallback)`.
+        if name == "value_or" {
+            let opt = self.eval_expr(
+                actor_idx,
+                args.first().ok_or("value_or missing arg0")?,
+                locals,
+                interaction,
+                scope_tag,
+                derived_cache,
+                derived_visiting,
+                budget,
+                depth,
+            )?;
+            return if opt.is_null() {
+                self.eval_expr(
+                    actor_idx,
+                    args.get(1).ok_or("value_or missing arg1")?,
+                    locals,
+                    interaction,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    depth,
+                )
+            } else {
+                Ok(opt)
+            };
+        }
+
+        let mut vals = Vec::with_capacity(args.len());
+        for arg in args {
+            vals.push(self.eval_expr(
+                actor_idx,
+                arg,
+                locals,
+                interaction,
+                scope_tag,
+                derived_cache,
+                derived_visiting,
+                budget,
+                depth,
+            )?);
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$parse:") {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            if let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name) {
+                return Ok(spec
+                    .normalize_for(raw, self.program.value_profile)
+                    .map_or(Value::Null, Value::Text));
+            }
+            return Ok(Value::Text(raw.to_owned()));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$join:") {
+            let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
+            let sep = vals.get(1).and_then(Value::as_str).unwrap_or("");
+            let joined: String = items
+                .iter()
+                .map(Value::to_display_string)
+                .collect::<Vec<_>>()
+                .join(sep);
+            if let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name) {
+                return spec
+                    .normalize_for(&joined, self.program.value_profile)
+                    .map(Value::Text)
+                    .ok_or_else(|| "joined scalar rejected".to_owned());
+            }
+            return Ok(Value::Text(joined));
+        }
+
+        match name {
+            "has_value" => Ok(Value::Bool(!vals.first().is_none_or(Value::is_null))),
+            "text" => Ok(Value::Text(
+                vals.first()
+                    .map_or_else(String::new, Value::to_display_string),
+            )),
+            "round" => {
+                let n = vals.first().and_then(Value::as_num).unwrap_or(0.0);
+                Ok(Value::Num((n + 0.5).floor()))
+            }
+            "trim" => {
+                let s = vals.first().and_then(Value::as_str).unwrap_or("");
+                Ok(Value::Text(s.trim().to_owned()))
+            }
+            "lower_ascii" => {
+                let s = vals.first().and_then(Value::as_str).unwrap_or("");
+                Ok(Value::Text(s.to_ascii_lowercase()))
+            }
+            "upper_ascii" => {
+                let s = vals.first().and_then(Value::as_str).unwrap_or("");
+                Ok(Value::Text(s.to_ascii_uppercase()))
+            }
+            "substring" => {
+                let s = vals.first().and_then(Value::as_str).unwrap_or("");
+                let start = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
+                let count = vals.get(2).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
+                let out: String = s.chars().skip(start).take(count).collect();
+                Ok(Value::Text(out))
+            }
+            "split" => {
+                let s = vals.first().and_then(Value::as_str).unwrap_or("");
+                let sep = vals.get(1).and_then(Value::as_str).unwrap_or("");
+                let parts: Vec<Value> = if sep.is_empty() {
+                    s.chars()
+                        .take(self.program.value_profile.limit(MAX_LIST_ITEMS))
+                        .map(|c| Value::Text(c.to_string()))
+                        .collect()
+                } else {
+                    s.split(sep)
+                        .take(self.program.value_profile.limit(MAX_LIST_ITEMS))
+                        .map(|p| Value::Text(p.to_owned()))
+                        .collect()
+                };
+                Ok(Value::list(parts))
+            }
+            "join" => {
+                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
+                let sep = vals.get(1).and_then(Value::as_str).unwrap_or("");
+                let joined = items
+                    .iter()
+                    .map(Value::to_display_string)
+                    .collect::<Vec<_>>()
+                    .join(sep);
+                Ok(Value::Text(joined))
+            }
+            "contains" => match (vals.first(), vals.get(1)) {
+                (Some(Value::Text(hay)), Some(Value::Text(needle))) => {
+                    Ok(Value::Bool(hay.contains(needle.as_str())))
+                }
+                (Some(Value::List(items)), Some(target)) => {
+                    Ok(Value::Bool(items.iter().any(|i| i.structural_eq(target))))
+                }
+                _ => Ok(Value::Bool(false)),
+            },
+            "reverse" => {
+                let mut items = vals
+                    .first()
+                    .and_then(Value::as_list)
+                    .unwrap_or(&[])
+                    .to_vec();
+                items.reverse();
+                Ok(Value::list(items))
+            }
+            "flatten" => {
+                let outer = vals.first().and_then(Value::as_list).unwrap_or(&[]);
+                let mut out = Vec::new();
+                for row in outer {
+                    if let Value::List(inner) = row {
+                        if out.len().saturating_add(inner.len())
+                            > self.program.value_profile.limit(MAX_LIST_ITEMS)
+                        {
+                            return Err("flatten exceeds list limit".to_owned());
+                        }
+                        out.extend(inner.iter().cloned());
+                    }
+                }
+                Ok(Value::list(out))
+            }
+            "append" => {
+                let mut items = vals
+                    .first()
+                    .and_then(Value::as_list)
+                    .unwrap_or(&[])
+                    .to_vec();
+                if items.len() >= self.program.value_profile.limit(MAX_LIST_ITEMS) {
+                    return Err("append exceeds list limit".to_owned());
+                }
+                if let Some(elem) = vals.get(1) {
+                    items.push(elem.clone());
+                }
+                Ok(Value::list(items))
+            }
+            "take" => {
+                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
+                let n = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
+                Ok(Value::list(items.iter().take(n).cloned().collect()))
+            }
+            "drop" => {
+                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
+                let n = vals.get(1).and_then(Value::as_num).unwrap_or(0.0).max(0.0) as usize;
+                Ok(Value::list(items.iter().skip(n).cloned().collect()))
+            }
+            "item_at" => {
+                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
+                let idx = vals.get(1).and_then(Value::as_num).unwrap_or(-1.0);
+                if idx < 0.0 || idx.fract() != 0.0 {
+                    return Ok(Value::Null);
+                }
+                Ok(items.get(idx as usize).cloned().unwrap_or(Value::Null))
+            }
+            "chunk" => {
+                let items = vals.first().and_then(Value::as_list).unwrap_or(&[]);
+                let size = vals.get(1).and_then(Value::as_num).unwrap_or(1.0).max(1.0) as usize;
+                let chunks = items
+                    .chunks(size)
+                    .map(|c| Value::list(c.to_vec()))
+                    .collect();
+                Ok(Value::list(chunks))
+            }
+            "changes" => {
+                let before = vals.first().ok_or("changes missing before")?;
+                let edited = vals.get(1).ok_or("changes missing edited")?;
+                let mut diff = Vec::new();
+                if let Value::Record(edited_fields) = edited {
+                    for (k, v) in edited_fields.iter() {
+                        let prev = before.get_field(k);
+                        if prev.is_none_or(|p| !p.structural_eq(v)) {
+                            diff.push((k.clone(), v.clone()));
+                        }
+                    }
+                }
+                Ok(Value::record(diff))
+            }
+            "patch_empty" => {
+                let empty = match vals.first() {
+                    Some(Value::Record(fields)) => fields.is_empty(),
+                    _ => true,
+                };
+                Ok(Value::Bool(empty))
+            }
+            "compare" => {
+                let a = vals.first().unwrap_or(&Value::Null);
+                let b = vals.get(1).unwrap_or(&Value::Null);
+                let n = match a.cmp_order(b) {
+                    std::cmp::Ordering::Less => -1.0,
+                    std::cmp::Ordering::Equal => 0.0,
+                    std::cmp::Ordering::Greater => 1.0,
+                };
+                Ok(Value::Num(n))
+            }
+            "checked_add" => {
+                let a = vals.first().and_then(Value::as_str).unwrap_or("0");
+                let b = vals.get(1).and_then(Value::as_str).unwrap_or("0");
+                let sum = a
+                    .parse::<i128>()
+                    .ok()
+                    .and_then(|x| b.parse::<i128>().ok().and_then(|y| x.checked_add(y)));
+                Ok(sum.map_or(Value::Null, |v| Value::Text(v.to_string())))
+            }
+            "field_issue" | "server_issue" => {
+                let field = vals.get(1).cloned().unwrap_or(Value::Null);
+                let code = vals.get(2).cloned().unwrap_or(Value::Text(String::new()));
+                let message = vals.get(3).cloned().unwrap_or(Value::Text(String::new()));
+                Ok(Value::record(vec![
+                    ("field".to_owned(), field),
+                    ("code".to_owned(), code),
+                    ("message".to_owned(), message),
+                ]))
+            }
+            "form_issue" => {
+                let code = vals.get(1).cloned().unwrap_or(Value::Text(String::new()));
+                let message = vals.get(2).cloned().unwrap_or(Value::Text(String::new()));
+                Ok(Value::record(vec![
+                    ("field".to_owned(), Value::Null),
+                    ("code".to_owned(), code),
+                    ("message".to_owned(), message),
+                ]))
+            }
+            "form_issues" => {
+                let form = vals.first();
+                let mut combined = vals.get(1).and_then(Value::as_list).unwrap_or(&[]).to_vec();
+                if let Some(server) = form
+                    .and_then(|f| f.get_field("server_issues"))
+                    .and_then(Value::as_list)
+                {
+                    combined.extend(server.iter().cloned());
+                }
+                Ok(Value::list(combined))
+            }
+            "form_capture" => {
+                let form = vals.first().cloned().unwrap_or(Value::Null);
+                Ok(Value::record(vec![
+                    (
+                        "draft".to_owned(),
+                        form.get_field("draft").cloned().unwrap_or(Value::Null),
+                    ),
+                    (
+                        "baseline".to_owned(),
+                        form.get_field("baseline").cloned().unwrap_or(Value::Null),
+                    ),
+                    (
+                        "generation".to_owned(),
+                        form.get_field("generation")
+                            .cloned()
+                            .unwrap_or(Value::Num(0.0)),
+                    ),
+                    (
+                        "owner".to_owned(),
+                        form.get_field("owner").cloned().unwrap_or(Value::Num(0.0)),
+                    ),
+                    (
+                        "epoch".to_owned(),
+                        form.get_field("epoch").cloned().unwrap_or(Value::Num(0.0)),
+                    ),
+                    (
+                        "versions".to_owned(),
+                        form.get_field("versions")
+                            .cloned()
+                            .unwrap_or_else(|| Value::record(Vec::new())),
+                    ),
+                ]))
+            }
+            "form_touch" => {
+                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                if let Some(field) = vals.get(1).and_then(Value::as_str)
+                    && let Some(fields) = form.record_mut()
+                    && let Some((_, touched)) = fields.iter_mut().find(|(k, _)| k == "touched")
+                {
+                    touched.set_field(field, Value::Bool(true));
+                }
+                Ok(form)
+            }
+            "form_submit" => {
+                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                form.set_field("submitted", Value::Bool(true));
+                if let Some(fields) = form.record_mut()
+                    && let Some((_, touched_val)) = fields.iter_mut().find(|(k, _)| k == "touched")
+                    && let Some(touched) = touched_val.record_mut()
+                {
+                    for (_, v) in touched.iter_mut() {
+                        *v = Value::Bool(true);
+                    }
+                }
+                Ok(form)
+            }
+            "form_reset" => {
+                let form = vals.first().cloned().unwrap_or(Value::Null);
+                let next = vals.get(1).cloned().unwrap_or(Value::Null);
+                let owner = form
+                    .get_field("owner")
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.0) as u32;
+                let epoch = form
+                    .get_field("epoch")
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.0)
+                    + 1.0;
+                Ok(make_form_initial(next, owner, epoch))
+            }
+            "form_refresh" => {
+                let form = vals.first().cloned().unwrap_or(Value::Null);
+                let next = vals.get(1).cloned().unwrap_or(Value::Null);
+                let dirty = form
+                    .get_field("dirty")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let locked = vals.get(2).and_then(Value::as_bool).unwrap_or(false);
+                if !dirty && !locked {
+                    let owner = form
+                        .get_field("owner")
+                        .and_then(Value::as_num)
+                        .unwrap_or(0.0) as u32;
+                    let epoch = form
+                        .get_field("epoch")
+                        .and_then(Value::as_num)
+                        .unwrap_or(0.0)
+                        + 1.0;
+                    Ok(make_form_initial(next, owner, epoch))
+                } else {
+                    Ok(form)
+                }
+            }
+            "form_errors" => {
+                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                let ticket = vals.get(1).unwrap_or(&Value::Null);
+                let issues = vals
+                    .get(2)
+                    .cloned()
+                    .unwrap_or_else(|| Value::list(Vec::new()));
+                if ticket_matches_form(&form, ticket)
+                    && ticket.get_field("generation").and_then(Value::as_num)
+                        == form.get_field("generation").and_then(Value::as_num)
+                {
+                    form.set_field("server_issues", issues);
+                }
+                Ok(form)
+            }
+            "form_accept" => {
+                let mut form = vals.first().cloned().unwrap_or(Value::Null);
+                let ticket = vals.get(1).unwrap_or(&Value::Null);
+                let canonical = vals.get(2).cloned().unwrap_or(Value::Null);
+                if !ticket_matches_form(&form, ticket) {
+                    return Ok(form);
+                }
+                let mut draft = form
+                    .get_field("draft")
+                    .cloned()
+                    .unwrap_or_else(|| canonical.clone());
+                if let (Some(draft_fields), Value::Record(canon_fields)) =
+                    (draft.record_mut(), &canonical)
+                {
+                    let form_versions = form.get_field("versions");
+                    let ticket_versions = ticket.get_field("versions");
+                    for (k, dv) in draft_fields.iter_mut() {
+                        let fv = form_versions.and_then(|v| v.get_field(k));
+                        let tv = ticket_versions.and_then(|v| v.get_field(k));
+                        if (fv.is_none() || tv.is_none() || fv == tv)
+                            && let Some((_, cv)) = canon_fields.iter().find(|(ck, _)| ck == k)
+                        {
+                            *dv = cv.clone();
+                        }
+                    }
+                }
+                let base_gen = form
+                    .get_field("baseline_generation")
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.0)
+                    + 1.0;
+                let ticket_gen = ticket
+                    .get_field("generation")
+                    .and_then(Value::as_num)
+                    .unwrap_or(0.0);
+                form.set_field("draft", draft);
+                form.set_field("baseline", canonical);
+                form.set_field("baseline_generation", Value::Num(base_gen));
+                form.set_field("accepted", Value::Num(ticket_gen));
+                form.set_field("submitted", Value::Bool(false));
+                form.set_field("server_issues", Value::list(Vec::new()));
+                recompute_form_dirty(&mut form);
+                Ok(form)
+            }
+            "document_value" => {
+                let mut v = vals.first().cloned().unwrap_or(Value::Null);
+                if v.is_doc_handle() {
+                    v.set_field("$doc_kind", Value::Text("document_value".to_owned()));
+                }
+                Ok(v)
+            }
+            "document_snapshot" => {
+                let mut v = vals.first().cloned().unwrap_or(Value::Null);
+                if v.is_doc_handle() {
+                    v.set_field("$doc_kind", Value::Text("document".to_owned()));
+                }
+                Ok(v)
+            }
+            "document_outline" => {
+                #[cfg(feature = "doc-engine")]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    Ok(self.docs.eval_outline(doc))
+                }
+                #[cfg(not(feature = "doc-engine"))]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    Ok(doc
+                        .get_field("outline")
+                        .cloned()
+                        .unwrap_or_else(|| Value::list(Vec::new())))
+                }
+            }
+            "document_range_valid" => {
+                #[cfg(feature = "doc-engine")]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
+                    let range = vals.get(2).unwrap_or(&Value::Null);
+                    Ok(Value::Bool(
+                        self.docs.eval_range_valid(doc, revision, range),
+                    ))
+                }
+                #[cfg(not(feature = "doc-engine"))]
+                {
+                    let doc = vals.first().unwrap_or(&Value::Null);
+                    let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
+                    let range = vals.get(2).unwrap_or(&Value::Null);
+                    Ok(Value::Bool(handle_range_valid(doc, revision, range)))
+                }
+            }
+            "selection_anchor" => {
+                let target = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(|id| self.resolve_ref(actor_idx, id))
+                    .unwrap_or_default();
+                Ok(Value::record(vec![
+                    (
+                        "kind".to_owned(),
+                        Value::Text("selection_anchor".to_owned()),
+                    ),
+                    ("target".to_owned(), Value::Text(target)),
+                ]))
+            }
+            "range_anchor" => {
+                let target = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(|id| self.resolve_ref(actor_idx, id))
+                    .unwrap_or_default();
+                let range = vals.get(1).cloned().unwrap_or(Value::Null);
+                Ok(Value::record(vec![
+                    ("kind".to_owned(), Value::Text("range_anchor".to_owned())),
+                    ("target".to_owned(), Value::Text(target)),
+                    ("range".to_owned(), range),
+                ]))
+            }
+            "key_anchor" => {
+                let target = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(|id| self.resolve_ref(actor_idx, id))
+                    .unwrap_or_default();
+                let key = vals.get(1).cloned().unwrap_or(Value::Null);
+                Ok(Value::record(vec![
+                    ("kind".to_owned(), Value::Text("key_anchor".to_owned())),
+                    ("target".to_owned(), Value::Text(target)),
+                    ("key".to_owned(), key),
+                ]))
+            }
+            "format_integer"
+            | "format_decimal"
+            | "format_percent"
+            | "format_currency"
+            | "format_bytes"
+            | "format_date"
+            | "format_time"
+            | "format_instant"
+            | "format_elapsed"
+            | "format_relative_day"
+            | "plural" => eval_format_builtin(name, &vals),
+            _ => Ok(Value::Null),
+        }
+    }
+
+    /// Evaluates all enabled resources across actors and emits `Fetch`/`Cancel` intents.
+    pub fn flush_all_resources(&mut self) {
+        for actor_idx in 0..self.actors.len() {
+            self.flush_actor_resources(actor_idx);
+        }
+    }
+
+    pub fn flush_actor_resources(&mut self, actor_idx: usize) {
+        let program = Arc::clone(&self.program);
+        let a = &program.actors[actor_idx];
+        let order: Vec<&str> = if a.resource_order.is_empty() {
+            a.resources.iter().map(|r| r.name.as_str()).collect()
+        } else {
+            a.resource_order.iter().map(String::as_str).collect()
+        };
+        for _ in 0..MAX_RESOURCE_FLUSH_PASSES {
+            let mut changed_any = false;
+            for &res_name in &order {
+                if self.reconcile_resource(actor_idx, res_name) {
+                    changed_any = true;
+                }
+            }
+            if !changed_any {
+                break;
+            }
+        }
+    }
+
+    fn reconcile_resource(&mut self, actor_idx: usize, res_name: &str) -> bool {
+        let program = Arc::clone(&self.program);
+        let Some(res_def) = program.actors[actor_idx]
+            .resources
+            .iter()
+            .find(|r| r.name == res_name)
+        else {
+            return false;
+        };
+
+        let enabled = match &res_def.when {
+            Some(expr) => self
+                .eval_expr_fresh(actor_idx, expr, &[], None, "")
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            None => true,
+        };
+
+        let parents_ready = res_def.data_parents.iter().all(|p| {
+            self.actors[actor_idx]
+                .resources
+                .get(p)
+                .is_some_and(|pr| pr.root.status == "ready" || pr.root.status == "streaming")
+        });
+
+        let parent_revisions: Vec<u32> = res_def
+            .data_parents
+            .iter()
+            .map(|p| {
+                self.actors[actor_idx]
+                    .resources
+                    .get(p)
+                    .map_or(0, |pr| pr.root.revision)
+            })
+            .collect();
+
+        if !enabled || !parents_ready {
+            let target_key = if enabled { "waiting" } else { "disabled" };
+            let already = self.actors[actor_idx]
+                .resources
+                .get(res_name)
+                .and_then(|rt| rt.root.key.as_deref())
+                == Some(target_key);
+            if already {
+                return false;
+            }
+            self.retire_resource(actor_idx, res_name);
+            if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
+                rt.root.key = Some(target_key.to_owned());
+                rt.root.status = if enabled { "waiting" } else { "idle" }.to_owned();
+                rt.root.data = Value::Null;
+                rt.root.pending = false;
+                rt.root.error = None;
+                rt.root.failure_code = None;
+                rt.root.revision = rt.root.revision.wrapping_add(1);
+            }
+            self.mark_actor_mutated(actor_idx);
+            return true;
+        }
+
+        let Ok(arg_val) = self.eval_expr_fresh(actor_idx, &res_def.argument, &[], None, "") else {
+            return false;
+        };
+        let watch_val = match &res_def.watch {
+            Some(w) => self
+                .eval_expr_fresh(actor_idx, w, &[], None, "")
+                .unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+
+        if let Some(family) = &res_def.family {
+            let inputs = match arg_val {
+                Value::List(items) => items,
+                _ => return false,
+            };
+            let max_inst = family.max_instances as usize;
+            let limited = &inputs[..inputs.len().min(max_inst)];
+
+            let mut new_order = Vec::with_capacity(limited.len());
+            let mut key_to_input: IndexedMap<String, Value> = IndexedMap::new();
+            for inp in limited {
+                let k = inp
+                    .get_field(&family.key)
+                    .map_or_else(String::new, Value::to_display_string);
+                if !key_to_input.contains_key(k.as_str()) {
+                    new_order.push(k.clone());
+                    key_to_input.insert(k, inp.clone());
+                }
+            }
+
+            // Retire removed family members.
+            let removed_keys: Vec<String> = self.actors[actor_idx]
+                .resources
+                .get(res_name)
+                .map(|rt| {
+                    rt.members
+                        .keys()
+                        .filter(|k| !key_to_input.contains_key(k.as_str()))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for rk in removed_keys {
+                let active_eff = self.actors[actor_idx]
+                    .resources
+                    .get_mut(res_name)
+                    .and_then(|rt| rt.members.remove(rk.as_str()))
+                    .and_then(|c| c.active_effect);
+                if let Some(eff_id) = active_eff {
+                    self.cancel_effect_internal(eff_id);
+                }
+            }
+
+            let (force_all, force_keys, invalidation) = {
+                let rt = self.actors[actor_idx]
+                    .resources
+                    .get_mut(res_name)
+                    .expect("resource runtime exists");
+                rt.family_order = new_order.clone();
+                rt.root.key = Some("family".to_owned());
+                let fa = std::mem::take(&mut rt.force);
+                let fk = std::mem::take(&mut rt.force_keys);
+                (fa, fk, rt.invalidation)
+            };
+
+            let mut any_started = false;
+            for k in &new_order {
+                let Some(inp) = key_to_input.get(k.as_str()).cloned() else {
+                    continue;
+                };
+                let identity = build_resource_identity(&inp, &watch_val, &parent_revisions);
+                let full_key = append_invalidation(&identity, invalidation);
+                let force = force_all || force_keys.contains(k.as_str());
+                let need_start = {
+                    let rt = self.actors[actor_idx]
+                        .resources
+                        .get_mut(res_name)
+                        .expect("resource runtime exists");
+                    let cell = rt.members.get_or_insert_default(k.clone());
+                    force || cell.key.as_deref() != Some(full_key.as_str())
+                };
+                if need_start {
+                    self.start_cell_query(
+                        actor_idx,
+                        res_def,
+                        Some(k.clone()),
+                        inp,
+                        identity,
+                        full_key,
+                    );
+                    any_started = true;
+                }
+            }
+            self.recompute_family_summary(actor_idx, res_name, any_started);
+            any_started
+        } else {
+            let identity = build_resource_identity(&arg_val, &watch_val, &parent_revisions);
+            let (force, invalidation) = {
+                let rt = self.actors[actor_idx]
+                    .resources
+                    .get_mut(res_name)
+                    .expect("resource runtime exists");
+                let f = std::mem::take(&mut rt.force);
+                (f, rt.invalidation)
+            };
+            let full_key = append_invalidation(&identity, invalidation);
+            let unchanged = !force
+                && self.actors[actor_idx]
+                    .resources
+                    .get(res_name)
+                    .and_then(|rt| rt.root.key.as_deref())
+                    == Some(full_key.as_str());
+            if unchanged {
+                return false;
+            }
+            self.start_cell_query(actor_idx, res_def, None, arg_val, identity, full_key);
+            true
+        }
+    }
+
+    fn start_cell_query(
+        &mut self,
+        actor_idx: usize,
+        res_def: &Resource,
+        family_key: Option<String>,
+        input: Value,
+        identity: String,
+        full_key: String,
+    ) {
+        let prev_effect = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get_mut(&res_def.name)
+                .expect("resource runtime exists");
+            let cell = match &family_key {
+                Some(k) => rt.members.get_or_insert_default(k.clone()),
+                None => &mut rt.root,
+            };
+            cell.active_effect.take()
+        };
+        if let Some(eff_id) = prev_effect {
+            self.cancel_effect_internal(eff_id);
+        }
+
+        let effect_id = self.alloc_effect_id();
+        let body_json = input.to_json_string();
+        let generation = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get_mut(&res_def.name)
+                .expect("resource runtime exists");
+            let cell = match &family_key {
+                Some(k) => rt.members.get_or_insert_default(k.clone()),
+                None => &mut rt.root,
+            };
+            let identity_changed = cell.identity.as_deref() != Some(identity.as_str());
+            cell.generation = cell.generation.wrapping_add(1);
+            cell.key = Some(full_key);
+            cell.identity = Some(identity);
+            cell.input = input.clone();
+            if identity_changed {
+                cell.data = Value::Null;
+            }
+            cell.pages = 0;
+            cell.seen_cursors.clear();
+            cell.next_cursor = None;
+            cell.complete = false;
+            cell.capped = false;
+            cell.pending = true;
+            cell.appending = false;
+            cell.status = "loading".to_owned();
+            cell.error = None;
+            cell.failure_code = None;
+            cell.active_effect = Some(effect_id);
+            cell.revision = cell.revision.wrapping_add(1);
+            cell.generation
+        };
+
+        let is_stream = res_def.op_kind == OP_STREAM;
+        self.pending_effects.insert(
+            effect_id,
+            PendingEffect::ResourceQuery {
+                actor_idx,
+                resource_name: res_def.name.clone(),
+                family_key,
+                generation,
+                append: false,
+                is_stream,
+                input,
+                operation: res_def.operation.clone(),
+                scope_tag: None,
+                scope_gen: 0,
+            },
+        );
+        self.push_effect(EffectIntent::Fetch {
+            effect_id,
+            actor_idx: actor_idx as u32,
+            op_kind: res_def.op_kind,
+            operation: res_def.operation.clone(),
+            body_json,
+        });
+        self.mark_actor_mutated(actor_idx);
+    }
+
+    fn append_resource(&mut self, actor_idx: usize, res_name: &str, family_key: Option<String>) {
+        let program = Arc::clone(&self.program);
+        let Some(res_def) = program.actors[actor_idx]
+            .resources
+            .iter()
+            .find(|r| r.name == res_name)
+        else {
+            return;
+        };
+        let Some(cursor) = &res_def.cursor else {
+            return;
+        };
+
+        let next_req = {
+            let Some(rt) = self.actors[actor_idx].resources.get(res_name) else {
+                return;
+            };
+            let cell = match &family_key {
+                Some(k) => match rt.members.get(k) {
+                    Some(c) => c,
+                    None => return,
+                },
+                None => &rt.root,
+            };
+            if cell.pending
+                || cell.complete
+                || cell.capped
+                || cell.data.is_null()
+                || cell.next_cursor.is_none()
+            {
+                return;
+            }
+            let mut next_input = cell.input.clone();
+            if let Some(cur) = &cell.next_cursor {
+                next_input.set_field(&cursor.input, Value::Text(cur.clone()));
+            }
+            next_input
+        };
+
+        let effect_id = self.alloc_effect_id();
+        let body_json = next_req.to_json_string();
+        let generation = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get_mut(res_name)
+                .expect("resource exists");
+            let cell = match &family_key {
+                Some(k) => rt.members.get_mut(k).expect("family member exists"),
+                None => &mut rt.root,
+            };
+            cell.generation = cell.generation.wrapping_add(1);
+            cell.pending = true;
+            cell.appending = true;
+            cell.status = "loading".to_owned();
+            cell.error = None;
+            cell.failure_code = None;
+            cell.active_effect = Some(effect_id);
+            cell.generation
+        };
+        if family_key.is_some() {
+            self.recompute_family_summary(actor_idx, res_name, true);
+        }
+
+        self.pending_effects.insert(
+            effect_id,
+            PendingEffect::ResourceQuery {
+                actor_idx,
+                resource_name: res_name.to_owned(),
+                family_key,
+                generation,
+                append: true,
+                is_stream: false,
+                input: next_req,
+                operation: res_def.operation.clone(),
+                scope_tag: None,
+                scope_gen: 0,
+            },
+        );
+        self.push_effect(EffectIntent::Fetch {
+            effect_id,
+            actor_idx: actor_idx as u32,
+            op_kind: res_def.op_kind,
+            operation: res_def.operation.clone(),
+            body_json,
+        });
+        self.mark_actor_mutated(actor_idx);
+    }
+
+    fn retire_resource(&mut self, actor_idx: usize, res_name: &str) {
+        let mut to_cancel = Vec::new();
+        if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
+            rt.root.generation = rt.root.generation.wrapping_add(1);
+            if let Some(id) = rt.root.active_effect.take() {
+                to_cancel.push(id);
+            }
+            for cell in rt.members.values_mut() {
+                cell.generation = cell.generation.wrapping_add(1);
+                if let Some(id) = cell.active_effect.take() {
+                    to_cancel.push(id);
+                }
+            }
+            rt.members.clear();
+            rt.family_order.clear();
+        }
+        for id in to_cancel {
+            self.cancel_effect_internal(id);
+        }
+        self.actors[actor_idx].revision = self.actors[actor_idx].revision.wrapping_add(1).max(1);
+    }
+
+    fn cancel_effect_internal(&mut self, effect_id: u32) {
+        if self.pending_effects.remove(&effect_id).is_some() {
+            self.push_effect(EffectIntent::Cancel { effect_id });
+        }
+    }
+
+    fn recompute_family_summary(&mut self, actor_idx: usize, res_name: &str, member_changed: bool) {
+        let mut changed = member_changed;
+        if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
+            let pending = rt.members.values().any(|c| c.pending);
+            let error = rt.members.values().find_map(|c| c.error.clone());
+            let failure_code = rt.members.values().find_map(|c| c.failure_code.clone());
+            let complete = !rt.members.is_empty() && rt.members.values().all(|c| c.complete);
+            let capped = rt.members.values().any(|c| c.capped);
+            let status = if pending {
+                "loading"
+            } else if error.is_some() {
+                "error"
+            } else {
+                "ready"
+            };
+            if rt.root.pending != pending
+                || rt.root.error != error
+                || rt.root.failure_code != failure_code
+                || rt.root.status != status
+                || rt.root.complete != complete
+                || rt.root.capped != capped
+            {
+                changed = true;
+            }
+            rt.root.pending = pending;
+            rt.root.error = error;
+            rt.root.failure_code = failure_code;
+            rt.root.status = status.to_owned();
+            rt.root.complete = complete;
+            rt.root.capped = capped;
+            if changed {
+                rt.root.revision = rt.root.revision.wrapping_add(1);
+            }
+        }
+        if changed {
+            self.mark_actor_mutated(actor_idx);
+        }
+    }
+
+    pub fn dispatch_action(&mut self, actor_idx: usize, action_name: &str, args: Vec<Value>) {
+        self.dispatch_action_in_scope(actor_idx, action_name, args, None);
+    }
+
+    pub fn dispatch_action_in_scope(
+        &mut self,
+        actor_idx: usize,
+        action_name: &str,
+        args: Vec<Value>,
+        caller_scope: Option<&str>,
+    ) {
+        let resolved = caller_scope
+            .filter(|s| !s.is_empty())
+            .map(|s| (s.to_owned(), self.scope_generation(actor_idx, s)));
+        self.dispatch_action_depth(actor_idx, action_name, args, resolved, 0);
+    }
+
+    fn dispatch_action_depth(
+        &mut self,
+        actor_idx: usize,
+        action_name: &str,
+        args: Vec<Value>,
+        caller_scope: Option<(String, Option<u64>)>,
+        emit_depth: usize,
+    ) {
+        if emit_depth > MAX_EMIT_DEPTH {
+            return;
+        }
+        let program = Arc::clone(&self.program);
+        let Some(action_def) = program
+            .actors
+            .get(actor_idx)
+            .and_then(|a| a.actions.iter().find(|act| act.name == action_name))
+        else {
+            return;
+        };
+
+        // Determine execution scope ownership matching Classic Wodget's action lifetime rules:
+        // - Component-scoped actions (`action_def.scope.is_some()`) are always owned by that scope.
+        // - `LIFE_SCOPE` actions dispatched from a mounted scope are owned by that scope instance.
+        // - `LIFE_ACTOR` actor-level actions detach (`scope_tag = None`) and outlive UI scopes.
+        let (owner_scope_tag, owner_scope_gen) = if action_def.scope.is_some() {
+            let scope_path = args
+                .first()
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| caller_scope.as_ref().map(|(s, _)| s.clone()));
+            match scope_path {
+                Some(path) => match self.resolve_mounted_scope(actor_idx, &path) {
+                    Some((mounted, scope_gen)) => (Some(mounted), scope_gen),
+                    None => return, // Unmounted/stale component scope: refuse admission.
+                },
+                None => (None, 0),
+            }
+        } else if action_def.lifetime == LIFE_SCOPE {
+            match caller_scope {
+                Some((path, Some(scope_gen))) => {
+                    if !self.is_scope_live(actor_idx, Some(path.as_str()), scope_gen) {
+                        return;
+                    }
+                    (Some(path), scope_gen)
+                }
+                Some((path, None)) => match self.resolve_mounted_scope(actor_idx, &path) {
+                    Some((mounted, scope_gen)) => (Some(mounted), scope_gen),
+                    None => return, // Caller's scope is already unmounted.
+                },
+                None => (None, 0),
+            }
+        } else {
+            (None, 0)
+        };
+
+        let concurrency = action_def.concurrency;
+        let active_count = self.actors[actor_idx]
+            .actions
+            .get(action_name)
+            .map_or(0, |rt| rt.active_count);
+
+        if active_count > 0 {
+            match concurrency {
+                CONC_DROP => return,
+                CONC_LATEST => {
+                    self.cancel_action_executions(actor_idx, action_name);
+                }
+                CONC_QUEUE => {
+                    if let Some(rt) = self.actors[actor_idx].actions.get_mut(action_name)
+                        && rt.queue.len() < MAX_ACTION_QUEUE
+                    {
+                        rt.queue.push_back(QueuedAction {
+                            args,
+                            scope_tag: owner_scope_tag,
+                            scope_gen: owner_scope_gen,
+                        });
+                    }
+                    return;
+                }
+                _ => {} // CONC_PARALLEL
+            }
+        }
+
+        self.start_action_now(
+            actor_idx,
+            action_def,
+            args,
+            owner_scope_tag,
+            owner_scope_gen,
+            emit_depth,
+        );
+    }
+
+    fn drain_next_queued_action(&mut self, actor_idx: usize, action_name: &str, emit_depth: usize) {
+        loop {
+            let next_queued = if let Some(rt) = self.actors[actor_idx].actions.get_mut(action_name)
+            {
+                if rt.active_count == 0 {
+                    rt.queue.pop_front()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(queued) = next_queued else {
+                return;
+            };
+            if !self.is_scope_live(actor_idx, queued.scope_tag.as_deref(), queued.scope_gen) {
+                continue;
+            }
+            let caller = queued.scope_tag.map(|tag| (tag, Some(queued.scope_gen)));
+            self.dispatch_action_depth(actor_idx, action_name, queued.args, caller, emit_depth);
+            return;
+        }
+    }
+
+    fn start_action_now(
+        &mut self,
+        actor_idx: usize,
+        action_def: &Action,
+        args: Vec<Value>,
+        scope_tag: Option<String>,
+        scope_gen: u64,
+        emit_depth: usize,
+    ) {
+        self.actions_total = self.actions_total.saturating_add(1);
+        if let Some(rt) = self.actors[actor_idx].actions.get_mut(&action_def.name) {
+            rt.active_count = rt.active_count.saturating_add(1);
+            rt.error = None;
+        }
+        self.mark_actor_action_changed(actor_idx);
+
+        let mut locals = Vec::with_capacity(action_def.params.len());
+        for (i, param) in action_def.params.iter().enumerate() {
+            let val = args.get(i).cloned().unwrap_or(Value::Null);
+            locals.push((param.clone(), val));
+        }
+        // Component scope actions pass scope path as param 0 when `action_def.scope.is_some()`.
+        if let Some(use_id) = action_def.scope
+            && let Some(first_arg) = args.first()
+        {
+            locals.push((scope_var_name(use_id), first_arg.clone()));
+        }
+
+        let exec = ActionExecution {
+            actor_idx,
+            action_name: action_def.name.clone(),
+            scope_tag,
+            scope_gen,
+            locals,
+            frames: vec![ExecFrame::Block {
+                stmts: action_def.body.clone(),
+                pc: 0,
+                prev_locals_len: 0,
+            }],
+            emitted: Vec::new(),
+        };
+        self.resume_execution(exec, emit_depth);
+    }
+
+    fn resume_execution(&mut self, mut exec: ActionExecution, emit_depth: usize) {
+        let actor_idx = exec.actor_idx;
+        let mut steps = 0usize;
+        const MAX_STMT_STEPS: usize = 50_000;
+
+        while let Some(top) = exec.frames.last_mut() {
+            steps += 1;
+            if steps > MAX_STMT_STEPS {
+                break;
+            }
+            match top {
+                ExecFrame::Block {
+                    stmts,
+                    pc,
+                    prev_locals_len,
+                } => {
+                    if *pc >= stmts.len() {
+                        let truncate_to = *prev_locals_len;
+                        exec.frames.pop();
+                        if exec.frames.is_empty() {
+                            break;
+                        }
+                        exec.locals.truncate(truncate_to);
+                        continue;
+                    }
+                    let stmt = stmts[*pc].clone();
+                    *pc += 1;
+                    if self.execute_stmt(&mut exec, stmt) {
+                        // Suspended on Await!
+                        return;
+                    }
+                }
+                ExecFrame::ForLoop {
+                    binding,
+                    items,
+                    next_idx,
+                    body,
+                    prev_locals_len,
+                } => {
+                    if *next_idx >= items.len() {
+                        let truncate_to = *prev_locals_len;
+                        exec.frames.pop();
+                        exec.locals.truncate(truncate_to);
+                        continue;
+                    }
+                    let item = items[*next_idx].clone();
+                    *next_idx += 1;
+                    let saved = exec.locals.len();
+                    let bind = binding.clone();
+                    let body_clone = body.clone();
+                    exec.locals.push((bind, item));
+                    exec.frames.push(ExecFrame::Block {
+                        stmts: body_clone,
+                        pc: 0,
+                        prev_locals_len: saved,
+                    });
+                }
+            }
+        }
+
+        // Action finished!
+        if let Some(rt) = self.actors[actor_idx].actions.get_mut(&exec.action_name) {
+            rt.active_count = rt.active_count.saturating_sub(1);
+        }
+        self.mark_actor_action_changed(actor_idx);
+
+        // Deliver any emitted component outputs (preserving owner scope if still live).
+        let emit_owner = exec
+            .scope_tag
+            .as_ref()
+            .map(|tag| (tag.clone(), Some(exec.scope_gen)));
+        for (target_action, target_args) in exec.emitted {
+            self.dispatch_action_depth(
+                actor_idx,
+                &target_action,
+                target_args,
+                emit_owner.clone(),
+                emit_depth + 1,
+            );
+        }
+
+        // Start next live queued execution if any.
+        self.drain_next_queued_action(actor_idx, &exec.action_name, emit_depth + 1);
+    }
+
+    /// Executes a single statement. Returns `true` if the execution suspended on `Stmt::Await`.
+    fn execute_stmt(&mut self, exec: &mut ActionExecution, stmt: Stmt) -> bool {
+        let actor_idx = exec.actor_idx;
+        match stmt {
+            Stmt::Set { scope, path, value } => {
+                if let Ok(val) = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "") {
+                    self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                }
+                false
+            }
+            Stmt::Update {
+                scope,
+                path,
+                binding,
+                current,
+                value,
+            } => {
+                if let Ok(curr_val) =
+                    self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "")
+                {
+                    let saved = exec.locals.len();
+                    exec.locals.push((binding, curr_val));
+                    let next_val = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "");
+                    exec.locals.truncate(saved);
+                    if let Ok(val) = next_val {
+                        self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                    }
+                }
+                false
+            }
+            Stmt::If { cond, yes, no } => {
+                let take_yes = self
+                    .eval_expr_fresh(actor_idx, &cond, &exec.locals, None, "")
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let branch = if take_yes { yes } else { no };
+                if !branch.is_empty() {
+                    let saved = exec.locals.len();
+                    exec.frames.push(ExecFrame::Block {
+                        stmts: branch,
+                        pc: 0,
+                        prev_locals_len: saved,
+                    });
+                }
+                false
+            }
+            Stmt::Match {
+                is_option,
+                value,
+                arms,
+            } => {
+                if let Ok(val) = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "")
+                    && let Some((arm, payload)) = select_match_arm(is_option, &val, &arms)
+                {
+                    let saved = exec.locals.len();
+                    if let Some(bind) = &arm.binding {
+                        exec.locals.push((bind.clone(), payload));
+                    }
+                    if !arm.body.is_empty() {
+                        exec.frames.push(ExecFrame::Block {
+                            stmts: arm.body.clone(),
+                            pc: 0,
+                            prev_locals_len: saved,
+                        });
+                    } else {
+                        exec.locals.truncate(saved);
+                    }
+                }
+                false
+            }
+            Stmt::For {
+                binding,
+                items,
+                limit,
+                body,
+            } => {
+                if let Ok(Value::List(list)) =
+                    self.eval_expr_fresh(actor_idx, &items, &exec.locals, None, "")
+                {
+                    let cap =
+                        (limit as usize).min(self.program.value_profile.limit(MAX_LIST_ITEMS));
+                    let bounded: Vec<Value> = list.iter().take(cap).cloned().collect();
+                    let saved = exec.locals.len();
+                    exec.frames.push(ExecFrame::ForLoop {
+                        binding,
+                        items: bounded,
+                        next_idx: 0,
+                        body,
+                        prev_locals_len: saved,
+                    });
+                }
+                false
+            }
+            Stmt::Await {
+                settled,
+                effect,
+                name,
+                operation,
+                argument,
+            } => {
+                let mut arg_val = self
+                    .eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
+                    .unwrap_or(Value::Null);
+                // Resolve ElementRef aliases for host mutations targeting a mounted element
+                // (focus/scroll_to via `target`, document_editor via `editor`, reader via `reader`).
+                for ref_field in ["target", "editor", "reader"] {
+                    if let Some(target_id) = arg_val.get_field(ref_field).and_then(Value::as_str)
+                        && target_id.starts_with("wref-")
+                    {
+                        let resolved = self.resolve_ref(actor_idx, target_id);
+                        arg_val.set_field(ref_field, Value::Text(resolved));
+                    }
+                }
+                let effect_id = self.alloc_effect_id();
+                let body_json = arg_val.to_json_string();
+                let scope_tag = exec.scope_tag.clone();
+                let scope_gen = exec.scope_gen;
+                let suspended = ActionExecution {
+                    actor_idx: exec.actor_idx,
+                    action_name: exec.action_name.clone(),
+                    scope_tag: scope_tag.clone(),
+                    scope_gen,
+                    locals: std::mem::take(&mut exec.locals),
+                    frames: std::mem::take(&mut exec.frames),
+                    emitted: std::mem::take(&mut exec.emitted),
+                };
+                self.pending_effects.insert(
+                    effect_id,
+                    PendingEffect::ActionAwait {
+                        actor_idx,
+                        execution: suspended,
+                        settled,
+                        op_kind: effect,
+                        bind_name: name,
+                        operation: operation.clone(),
+                        scope_tag,
+                        scope_gen,
+                    },
+                );
+                self.push_effect(EffectIntent::Fetch {
+                    effect_id,
+                    actor_idx: actor_idx as u32,
+                    op_kind: effect,
+                    operation,
+                    body_json,
+                });
+                true
+            }
+            Stmt::Refresh { name } => {
+                if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
+                    rt.force = true;
+                    rt.root.key = None;
+                }
+                self.mark_actor_mutated(actor_idx);
+                false
+            }
+            Stmt::Cancel { name } => {
+                self.retire_resource(actor_idx, &name);
+                if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
+                    rt.root.status = "cancelled".to_owned();
+                    rt.root.pending = false;
+                }
+                self.mark_actor_mutated(actor_idx);
+                false
+            }
+            Stmt::CancelAction { name } => {
+                self.cancel_action_executions(actor_idx, &name);
+                false
+            }
+            Stmt::ResourceCommand { command, name, key } => {
+                let key_val = key.as_ref().and_then(|k| {
+                    self.eval_expr_fresh(actor_idx, k, &exec.locals, None, "")
+                        .ok()
+                        .map(|v| v.to_display_string())
+                });
+                match command.as_str() {
+                    "refresh" => {
+                        if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
+                            match key_val {
+                                Some(k) => {
+                                    rt.force_keys.insert(k);
+                                }
+                                None => {
+                                    rt.force = true;
+                                    rt.root.key = None;
+                                }
+                            }
+                        }
+                        self.mark_actor_mutated(actor_idx);
+                    }
+                    "append" => {
+                        self.append_resource(actor_idx, &name, key_val);
+                    }
+                    _ => {}
+                }
+                false
+            }
+            Stmt::Invalidate {
+                query,
+                input,
+                result,
+                predicate,
+                targets,
+            } => {
+                for target_actor in 0..self.actors.len() {
+                    let matching: Vec<(String, bool)> = self.program.actors[target_actor]
+                        .resources
+                        .iter()
+                        .filter(|r| {
+                            let matches_query =
+                                r.query.as_deref() == Some(query.as_str()) || r.operation == query;
+                            let matches_target = targets.is_empty()
+                                || target_actor != actor_idx
+                                || targets.iter().any(|t| t == &r.name);
+                            matches_query && matches_target
+                        })
+                        .map(|r| (r.name.clone(), r.family.is_some()))
+                        .collect();
+
+                    let mut actor_invalidated = false;
+                    for (res_name, is_family) in matching {
+                        if is_family {
+                            let cells: Vec<(String, Value, Value)> = self.actors[target_actor]
+                                .resources
+                                .get(&res_name)
+                                .map(|rt| {
+                                    rt.members
+                                        .iter()
+                                        .map(|(k, c)| (k.clone(), c.input.clone(), c.data.clone()))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut to_force = Vec::new();
+                            for (k, inp, data) in cells {
+                                let mut pred_locals = exec.locals.clone();
+                                pred_locals.push((input.clone(), inp));
+                                pred_locals.push((result.clone(), data));
+                                let hit = self
+                                    .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
+                                    .ok()
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if hit {
+                                    to_force.push(k);
+                                }
+                            }
+                            if !to_force.is_empty()
+                                && let Some(rt) =
+                                    self.actors[target_actor].resources.get_mut(&res_name)
+                            {
+                                for k in to_force {
+                                    rt.force_keys.insert(k);
+                                }
+                                actor_invalidated = true;
+                            }
+                        } else {
+                            let cell_pair = self.actors[target_actor]
+                                .resources
+                                .get(&res_name)
+                                .map(|rt| (rt.root.input.clone(), rt.root.data.clone()));
+                            if let Some((inp, data)) = cell_pair {
+                                let mut pred_locals = exec.locals.clone();
+                                pred_locals.push((input.clone(), inp));
+                                pred_locals.push((result.clone(), data));
+                                let hit = self
+                                    .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
+                                    .ok()
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if hit
+                                    && let Some(rt) =
+                                        self.actors[target_actor].resources.get_mut(&res_name)
+                                {
+                                    rt.force = true;
+                                    rt.root.key = None;
+                                    actor_invalidated = true;
+                                }
+                            }
+                        }
+                    }
+                    if actor_invalidated {
+                        self.mark_actor_mutated(target_actor);
+                    }
+                }
+                self.mark_actor_mutated(actor_idx);
+                false
+            }
+            Stmt::Invoke {
+                store,
+                field,
+                argument,
+                ..
+            } => {
+                if let Ok(val) = self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
+                {
+                    self.write_data_store(&store, &field, val);
+                }
+                false
+            }
+            Stmt::InvokeUpdate {
+                store,
+                field,
+                binding,
+                current,
+                value,
+                ..
+            } => {
+                if let Ok(curr_val) =
+                    self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "")
+                {
+                    let saved = exec.locals.len();
+                    exec.locals.push((binding, curr_val));
+                    let next_val = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "");
+                    exec.locals.truncate(saved);
+                    if let Ok(val) = next_val {
+                        self.write_data_store(&store, &field, val);
+                    }
+                }
+                false
+            }
+            Stmt::Emit {
+                binding,
+                target,
+                argument,
+                arguments,
+            } => {
+                if let Some(target_action) = target
+                    && let Ok(out_val) =
+                        self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
+                {
+                    let saved = exec.locals.len();
+                    exec.locals.push((binding, out_val));
+                    let mut evaluated = Vec::with_capacity(arguments.len());
+                    for arg_expr in &arguments {
+                        let v = self
+                            .eval_expr_fresh(actor_idx, arg_expr, &exec.locals, None, "")
+                            .unwrap_or(Value::Null);
+                        evaluated.push(v);
+                    }
+                    exec.locals.truncate(saved);
+                    exec.emitted.push((target_action, evaluated));
+                }
+                false
+            }
+        }
+    }
+
+    pub fn assign_state_path(
+        &mut self,
+        actor_idx: usize,
+        scope: Option<u32>,
+        locals: &[(String, Value)],
+        path: &[String],
+        val: Value,
+    ) {
+        let Some(root_field) = path.first() else {
+            return;
+        };
+        if let Some(use_id) = scope {
+            let key = scope_var_name(use_id);
+            let Some(scope_path) = lookup_local(locals, &key).and_then(Value::as_str) else {
+                return;
+            };
+            let entry = self.actors[actor_idx]
+                .scope_state
+                .get_or_insert_default(scope_path.to_owned());
+            if path.len() == 1 {
+                entry.insert(root_field.clone(), val);
+            } else if let Some(existing) = entry.get_mut(root_field) {
+                assign_nested_with_form(existing, &path[1..], val);
+            }
+        } else if let Some(&idx) = self.actors[actor_idx].state_indices.get(root_field) {
+            if path.len() == 1 {
+                self.actors[actor_idx].state[idx] = val;
+            } else {
+                assign_nested_with_form(&mut self.actors[actor_idx].state[idx], &path[1..], val);
+            }
+        } else {
+            return;
+        }
+        self.state_commits_total = self.state_commits_total.saturating_add(1);
+        self.mark_actor_mutated(actor_idx);
+    }
+
+    fn write_data_store(&mut self, store: &str, field: &str, val: Value) {
+        self.data_stores
+            .get_or_insert_default(store.to_owned())
+            .insert(field.to_owned(), val);
+        self.state_commits_total = self.state_commits_total.saturating_add(1);
+        self.bump_global_revision();
+        for (idx, actor) in self.actors.iter_mut().enumerate() {
+            let reads = &self.program.actors[idx].reads;
+            if reads.is_empty() || reads.iter().any(|r| r == store) {
+                actor.dirty = true;
+            }
+        }
+    }
+
+    fn cancel_action_executions(&mut self, actor_idx: usize, action_name: &str) {
+        let matching_ids: Vec<u32> = self
+            .pending_effects
+            .iter()
+            .filter_map(|(&id, eff)| match eff {
+                PendingEffect::ActionAwait {
+                    actor_idx: a,
+                    execution,
+                    ..
+                } if *a == actor_idx && execution.action_name == action_name => Some(id),
+                _ => None,
+            })
+            .collect();
+        for id in matching_ids {
+            self.pending_effects.remove(&id);
+            self.push_effect(EffectIntent::Cancel { effect_id: id });
+            if let Some(rt) = self.actors[actor_idx].actions.get_mut(action_name) {
+                rt.active_count = rt.active_count.saturating_sub(1);
+            }
+        }
+        self.mark_actor_action_changed(actor_idx);
+    }
+
+    fn operation_schema(&self, operation: &str, is_stream: bool) -> Option<TypeSpec> {
+        let op = self
+            .program
+            .operations
+            .iter()
+            .find(|o| o.name == operation)?;
+        if is_stream {
+            op.item_type.clone().or_else(|| op.output_type.clone())
+        } else {
+            op.output_type.clone()
+        }
+    }
+
+    pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
+        let profile = self.program.value_profile;
+        self.deliver_response_with(effect_id, |schema, scalars| match schema {
+            Some(schema) => {
+                parse_and_validate_json_with_profile(profile, json_str, &schema, scalars)
+            }
+            None => parse_json_with_profile(profile, json_str),
+        })
+    }
+
+    pub fn deliver_tagged_response(
+        &mut self,
+        effect_id: u32,
+        variant: &str,
+        raw_json: &str,
+    ) -> Result<(), &'static str> {
+        let profile = self.program.value_profile;
+        self.deliver_response_with(effect_id, |schema, scalars| match schema {
+            Some(schema) => parse_and_validate_tagged_json_with_profile(
+                profile, variant, raw_json, &schema, scalars,
+            ),
+            None => Err("missing tagged union output schema"),
+        })
+    }
+
+    fn deliver_response_with(
+        &mut self,
+        effect_id: u32,
+        decode: impl FnOnce(Option<TypeSpec>, &[(String, ScalarSpec)]) -> Result<Value, &'static str>,
+    ) -> Result<(), &'static str> {
+        let is_stream = matches!(
+            self.pending_effects.get(&effect_id),
+            Some(PendingEffect::ResourceQuery {
+                is_stream: true,
+                ..
+            })
+        );
+        // Remove non-stream pending effects BEFORE parsing JSON so malformed or
+        // wrong-shaped responses can never strand a resource or suspended action.
+        let pending = if is_stream {
+            match self.pending_effects.get(&effect_id).cloned() {
+                Some(p) => p,
+                None => return Ok(()),
+            }
+        } else {
+            match self.pending_effects.remove(&effect_id) {
+                Some(p) => p,
+                None => return Ok(()), // Stale or already cancelled.
+            }
+        };
+
+        // Defense-in-depth: ignore any late response for an unmounted/retired scope.
+        let (owner_scope, owner_gen) = pending.scope_owner();
+        if !self.is_scope_live(pending.actor_idx(), owner_scope, owner_gen) {
+            if is_stream {
+                self.pending_effects.remove(&effect_id);
+                self.push_effect(EffectIntent::Cancel { effect_id });
+            }
+            return Ok(());
+        }
+
+        let op_name = match &pending {
+            PendingEffect::ResourceQuery { operation, .. }
+            | PendingEffect::ActionAwait { operation, .. }
+            | PendingEffect::Activation { operation, .. } => operation.clone(),
+        };
+
+        // Once a mutation has been dispatched and returned a response without a
+        // refusal receipt, any malformed JSON or schema violation leaves server
+        // side effects indeterminate and MUST settle as `Outcome::Unknown`
+        // (`"unknown_completion"`), never `Failed(protocol)`.
+        let is_mutation = match &pending {
+            PendingEffect::ActionAwait { op_kind, .. } => {
+                *op_kind == OP_MUTATION
+                    || self
+                        .program
+                        .operations
+                        .iter()
+                        .any(|o| o.name == op_name && o.kind == OP_MUTATION)
+            }
+            PendingEffect::Activation { .. } => true,
+            PendingEffect::ResourceQuery { .. } => false,
+        };
+        let decode_error_code = if is_mutation {
+            "unknown_completion"
+        } else {
+            "protocol"
+        };
+
+        let schema = self.operation_schema(&op_name, is_stream);
+        let decode_result = decode(schema, &self.program.scalars);
+        let validated = match decode_result {
+            Ok(v) => v,
+            Err(err_msg) => {
+                if is_stream {
+                    self.pending_effects.remove(&effect_id);
+                    self.push_effect(EffectIntent::Cancel { effect_id });
+                }
+                self.settle_pending_error(effect_id, pending, decode_error_code, err_msg);
+                self.flush_all_resources();
+                return Ok(());
+            }
+        };
+
+        match pending {
+            PendingEffect::ResourceQuery {
+                actor_idx,
+                resource_name,
+                family_key,
+                generation,
+                append,
+                is_stream,
+                ..
+            } => {
+                self.complete_resource_query(
+                    actor_idx,
+                    &resource_name,
+                    family_key.as_deref(),
+                    generation,
+                    append,
+                    is_stream,
+                    validated,
+                );
+            }
+            PendingEffect::ActionAwait {
+                actor_idx,
+                mut execution,
+                settled,
+                bind_name,
+                operation,
+                ..
+            } => {
+                self.trigger_op_invalidations(&operation, &validated);
+                let delivered = if settled {
+                    Value::variant("Returned", validated)
+                } else {
+                    validated
+                };
+                if let Some(name) = bind_name {
+                    execution.locals.push((name, delivered));
+                }
+                self.actors[actor_idx].dirty = true;
+                self.resume_execution(execution, 0);
+            }
+            PendingEffect::Activation {
+                actor_idx,
+                action,
+                arguments,
+                locals,
+                scope_tag,
+                scope_gen,
+                operation,
+            } => {
+                self.trigger_op_invalidations(&operation, &validated);
+                let interaction = Value::variant("Returned", validated);
+                let eval_scope = scope_tag.as_deref().unwrap_or("");
+                let mut evaluated = Vec::with_capacity(arguments.len());
+                for arg_expr in &arguments {
+                    let val = self
+                        .eval_expr_fresh(
+                            actor_idx,
+                            arg_expr,
+                            &locals,
+                            Some(&interaction),
+                            eval_scope,
+                        )
+                        .unwrap_or(Value::Null);
+                    evaluated.push(val);
+                }
+                self.actors[actor_idx].dirty = true;
+                let caller = scope_tag.map(|tag| (tag, Some(scope_gen)));
+                self.dispatch_action_depth(actor_idx, &action, evaluated, caller, 0);
+            }
+        }
+        self.flush_all_resources();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_activation_effect(
+        &mut self,
+        actor_idx: usize,
+        operation: &str,
+        arg_expr: &Expr,
+        action: &str,
+        arguments: &[Expr],
+        locals: &[(String, Value)],
+        scope_tag: &str,
+    ) {
+        let (owner_scope, owner_gen) = if scope_tag.is_empty() {
+            (None, 0)
+        } else {
+            match self.resolve_mounted_scope(actor_idx, scope_tag) {
+                Some((mounted, scope_gen)) => (Some(mounted), scope_gen),
+                None => return, // Scope already unmounted.
+            }
+        };
+        let mut arg_val = self
+            .eval_expr_fresh(actor_idx, arg_expr, locals, None, scope_tag)
+            .unwrap_or(Value::Null);
+        for ref_field in ["target", "editor", "reader"] {
+            if let Some(target_id) = arg_val.get_field(ref_field).and_then(Value::as_str)
+                && target_id.starts_with("wref-")
+            {
+                let resolved = self.resolve_ref(actor_idx, target_id);
+                arg_val.set_field(ref_field, Value::Text(resolved));
+            }
+        }
+        let effect_id = self.alloc_effect_id();
+        let body_json = arg_val.to_json_string();
+        self.pending_effects.insert(
+            effect_id,
+            PendingEffect::Activation {
+                actor_idx,
+                action: action.to_owned(),
+                arguments: arguments.to_vec(),
+                locals: locals.to_vec(),
+                scope_tag: owner_scope,
+                scope_gen: owner_gen,
+                operation: operation.to_owned(),
+            },
+        );
+        self.push_effect(EffectIntent::Fetch {
+            effect_id,
+            actor_idx: actor_idx as u32,
+            op_kind: OP_MUTATION,
+            operation: operation.to_owned(),
+            body_json,
+        });
+    }
+
+    pub fn complete_stream(&mut self, effect_id: u32) {
+        let is_stream = matches!(
+            self.pending_effects.get(&effect_id),
+            Some(PendingEffect::ResourceQuery {
+                is_stream: true,
+                ..
+            })
+        );
+        if !is_stream {
+            return;
+        }
+        let Some(PendingEffect::ResourceQuery {
+            actor_idx,
+            resource_name,
+            family_key,
+            generation,
+            ..
+        }) = self.pending_effects.remove(&effect_id)
+        else {
+            return;
+        };
+        let matched = {
+            let Some(rt) = self.actors[actor_idx].resources.get_mut(&resource_name) else {
+                return;
+            };
+            let cell = match &family_key {
+                Some(k) => match rt.members.get_mut(k) {
+                    Some(c) => c,
+                    None => return,
+                },
+                None => &mut rt.root,
+            };
+            if cell.generation != generation {
+                false
+            } else {
+                cell.pending = false;
+                cell.appending = false;
+                cell.complete = true;
+                cell.status = "ready".to_owned();
+                cell.active_effect = None;
+                cell.revision = cell.revision.wrapping_add(1);
+                true
+            }
+        };
+        if matched {
+            if family_key.is_some() {
+                self.recompute_family_summary(actor_idx, &resource_name, true);
+            }
+            self.mark_actor_mutated(actor_idx);
+            self.flush_all_resources();
+        }
+    }
+
+    pub fn deliver_error(&mut self, effect_id: u32, code: &str, message: &str) {
+        let Some(pending) = self.pending_effects.remove(&effect_id) else {
+            return;
+        };
+        self.settle_pending_error(effect_id, pending, code, message);
+        self.flush_all_resources();
+    }
+
+    fn settle_pending_error(
+        &mut self,
+        effect_id: u32,
+        pending: PendingEffect,
+        code: &str,
+        message: &str,
+    ) {
+        let (owner_scope, owner_gen) = pending.scope_owner();
+        if !self.is_scope_live(pending.actor_idx(), owner_scope, owner_gen) {
+            return;
+        }
+        match pending {
+            PendingEffect::ResourceQuery {
+                actor_idx,
+                resource_name,
+                family_key,
+                generation,
+                ..
+            } => {
+                let is_cancel = code.eq_ignore_ascii_case("cancelled");
+                let matched = {
+                    let Some(rt) = self.actors[actor_idx].resources.get_mut(&resource_name) else {
+                        return;
+                    };
+                    let cell = match &family_key {
+                        Some(k) => match rt.members.get_mut(k) {
+                            Some(c) => c,
+                            None => return,
+                        },
+                        None => &mut rt.root,
+                    };
+                    if cell.generation != generation {
+                        false
+                    } else {
+                        cell.pending = false;
+                        cell.appending = false;
+                        cell.active_effect = None;
+                        if is_cancel {
+                            cell.status = "cancelled".to_owned();
+                            cell.error = None;
+                            cell.failure_code = None;
+                        } else {
+                            cell.status = "error".to_owned();
+                            cell.failure_code = Some(code.to_owned());
+                            cell.error = Some(if message.is_empty() {
+                                code.to_owned()
+                            } else {
+                                message.to_owned()
+                            });
+                        }
+                        cell.revision = cell.revision.wrapping_add(1);
+                        true
+                    }
+                };
+                if matched {
+                    if family_key.is_some() {
+                        self.recompute_family_summary(actor_idx, &resource_name, true);
+                    }
+                    self.mark_actor_mutated(actor_idx);
+                }
+            }
+            PendingEffect::ActionAwait {
+                actor_idx,
+                mut execution,
+                settled,
+                op_kind: _,
+                bind_name,
+                ..
+            } => {
+                if settled {
+                    let delivered = classify_error_outcome(effect_id, code);
+                    if let Some(name) = bind_name {
+                        execution.locals.push((name, delivered));
+                    }
+                    self.resume_execution(execution, 0);
+                } else {
+                    let action_name = execution.action_name.clone();
+                    if let Some(rt) = self.actors[actor_idx].actions.get_mut(&action_name) {
+                        rt.active_count = rt.active_count.saturating_sub(1);
+                        rt.error = Some(if message.is_empty() {
+                            code.to_owned()
+                        } else {
+                            message.to_owned()
+                        });
+                    }
+                    self.mark_actor_action_changed(actor_idx);
+                    self.drain_next_queued_action(actor_idx, &action_name, 0);
+                }
+            }
+            PendingEffect::Activation {
+                actor_idx,
+                action,
+                arguments,
+                locals,
+                scope_tag,
+                scope_gen,
+                ..
+            } => {
+                let interaction = classify_error_outcome(effect_id, code);
+                let eval_scope = scope_tag.as_deref().unwrap_or("");
+                let mut evaluated = Vec::with_capacity(arguments.len());
+                for arg_expr in &arguments {
+                    let val = self
+                        .eval_expr_fresh(
+                            actor_idx,
+                            arg_expr,
+                            &locals,
+                            Some(&interaction),
+                            eval_scope,
+                        )
+                        .unwrap_or(Value::Null);
+                    evaluated.push(val);
+                }
+                self.actors[actor_idx].dirty = true;
+                let caller = scope_tag.map(|tag| (tag, Some(scope_gen)));
+                self.dispatch_action_depth(actor_idx, &action, evaluated, caller, 0);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_resource_query(
+        &mut self,
+        actor_idx: usize,
+        res_name: &str,
+        family_key: Option<&str>,
+        generation: u32,
+        append: bool,
+        is_stream: bool,
+        page: Value,
+    ) {
+        let program = Arc::clone(&self.program);
+        let Some(res_def) = program.actors[actor_idx]
+            .resources
+            .iter()
+            .find(|r| r.name == res_name)
+        else {
+            return;
+        };
+
+        let merged_result: Option<(Value, u32, Option<String>, bool, bool)> = {
+            let Some(rt) = self.actors[actor_idx].resources.get(res_name) else {
+                return;
+            };
+            let cell = match family_key {
+                Some(k) => match rt.members.get(k) {
+                    Some(c) => c,
+                    None => return,
+                },
+                None => &rt.root,
+            };
+            if cell.generation != generation {
+                return;
+            }
+            if let Some(cursor) = &res_def.cursor {
+                Some(merge_cursor_page(
+                    cell,
+                    &page,
+                    cursor,
+                    append,
+                    program.value_profile,
+                ))
+            } else {
+                Some((page, 1, None, true, false))
+            }
+        };
+
+        let Some((final_data, pages, next_cursor, complete, capped)) = merged_result else {
+            return;
+        };
+
+        {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get_mut(res_name)
+                .expect("resource exists");
+            let cell = match family_key {
+                Some(k) => rt.members.get_mut(k).expect("member exists"),
+                None => &mut rt.root,
+            };
+            cell.data = final_data.clone();
+            cell.pages = pages;
+            if let Some(nc) = &next_cursor
+                && !cell.seen_cursors.contains(nc)
+            {
+                cell.seen_cursors.push(nc.clone());
+            }
+            cell.next_cursor = next_cursor;
+            if is_stream {
+                cell.complete = false;
+                cell.capped = false;
+                cell.pending = true;
+                cell.appending = false;
+                cell.status = "streaming".to_owned();
+            } else {
+                cell.complete = complete;
+                cell.capped = capped;
+                cell.pending = false;
+                cell.appending = false;
+                cell.status = "ready".to_owned();
+                cell.active_effect = None;
+            }
+            cell.error = None;
+            cell.failure_code = None;
+            cell.revision = cell.revision.wrapping_add(1);
+        }
+
+        if family_key.is_some() {
+            self.recompute_family_summary(actor_idx, res_name, true);
+        }
+        self.mark_actor_mutated(actor_idx);
+
+        if let Some(ready_action) = &res_def.ready {
+            self.dispatch_action(actor_idx, ready_action, vec![final_data]);
+        }
+    }
+
+    fn trigger_op_invalidations(&mut self, operation: &str, response: &Value) {
+        let program = Arc::clone(&self.program);
+        let Some(op_spec) = program.operations.iter().find(|op| op.name == operation) else {
+            return;
+        };
+        let resp_tag = response.get_field("tag").and_then(Value::as_str);
+        let mut invalidated_ops: FlatSet<String> = FlatSet::new();
+        for (targets, when_tag) in &op_spec.invalidates {
+            let matches = match when_tag {
+                Some(expected) => resp_tag == Some(expected.as_str()),
+                None => true,
+            };
+            if matches {
+                for t in targets {
+                    invalidated_ops.insert(t.clone());
+                }
+            }
+        }
+        if invalidated_ops.is_empty() {
+            return;
+        }
+        for actor_idx in 0..self.actors.len() {
+            let mut mutated = false;
+            for r in &program.actors[actor_idx].resources {
+                if invalidated_ops.contains(r.operation.as_str()) {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&r.name) {
+                        rt.invalidation = rt.invalidation.wrapping_add(1);
+                        rt.force = true;
+                    }
+                    mutated = true;
+                }
+            }
+            if mutated {
+                self.mark_actor_mutated(actor_idx);
+            }
+        }
+    }
+
+    pub fn dispatch_drag_drop(
+        &mut self,
+        actor_idx: usize,
+        interaction_name: &str,
+        source_val: Value,
+        target_val: Value,
+    ) -> bool {
+        let program = Arc::clone(&self.program);
+        let Some(inter) = program
+            .actors
+            .get(actor_idx)
+            .and_then(|a| a.interactions.iter().find(|i| i.name == interaction_name))
+        else {
+            return false;
+        };
+        let locals = vec![
+            ("$dragSource".to_owned(), source_val.clone()),
+            ("$dragTarget".to_owned(), target_val.clone()),
+        ];
+        let accepted = self
+            .eval_expr_fresh(actor_idx, &inter.accept, &locals, None, "")
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !accepted {
+            return false;
+        }
+        self.dispatch_action(actor_idx, &inter.action, vec![source_val, target_val]);
+        self.flush_all_resources();
+        true
+    }
+
+    pub fn dispose_all(&mut self) {
+        #[cfg(feature = "doc-engine")]
+        self.docs.clear();
+        let ids: Vec<u32> = self.pending_effects.keys().copied().collect();
+        self.pending_effects.clear();
+        for id in ids {
+            self.push_effect(EffectIntent::Cancel { effect_id: id });
+        }
+    }
+}
+
+pub fn event_payload_to_value(payload: &EventPayload) -> Value {
+    event_payload_to_value_for(payload, false)
+}
+
+pub fn event_payload_to_value_for(payload: &EventPayload, is_textkeydown: bool) -> Value {
+    event_value(payload, is_textkeydown, ValueProfile::Bounded)
+}
+pub(crate) fn event_value(
+    payload: &EventPayload,
+    is_textkeydown: bool,
+    profile: ValueProfile,
+) -> Value {
+    match payload {
+        EventPayload::None { mods } => mods_record(*mods),
+        EventPayload::Input {
+            value,
+            checked,
+            number,
+        } => Value::record(vec![
+            ("value".to_owned(), Value::Text(value.clone())),
+            ("checked".to_owned(), Value::Bool(*checked)),
+            ("number".to_owned(), number.map_or(Value::Null, Value::Num)),
+        ]),
+        EventPayload::Key {
+            key,
+            code,
+            mods,
+            repeat,
+            composing,
+            value,
+            time_stamp,
+        } => {
+            let key_rec = Value::record(vec![
+                ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
+                ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
+                ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
+                ("meta".to_owned(), Value::Bool(mods & 8 != 0)),
+                ("key".to_owned(), Value::Text(key.clone())),
+                ("code".to_owned(), Value::Text(code.clone())),
+                ("repeat".to_owned(), Value::Bool(*repeat)),
+                ("composing".to_owned(), Value::Bool(*composing)),
+                ("time_stamp".to_owned(), Value::Num(*time_stamp)),
+            ]);
+            if is_textkeydown {
+                Value::record(vec![
+                    ("key".to_owned(), key_rec),
+                    ("value".to_owned(), Value::Text(value.clone())),
+                ])
+            } else {
+                key_rec
+            }
+        }
+        EventPayload::Pointer {
+            mods,
+            x,
+            y,
+            button,
+            buttons,
+            pointer_id,
+        } => Value::record(vec![
+            ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
+            ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
+            ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
+            ("meta".to_owned(), Value::Bool(mods & 8 != 0)),
+            ("x".to_owned(), Value::Num(*x)),
+            ("y".to_owned(), Value::Num(*y)),
+            ("button".to_owned(), Value::Num(*button as f64)),
+            ("buttons".to_owned(), Value::Num(*buttons as f64)),
+            ("pointer_id".to_owned(), Value::Num(*pointer_id as f64)),
+        ]),
+        EventPayload::Toggle { open } => {
+            Value::record(vec![("open".to_owned(), Value::Bool(*open))])
+        }
+        EventPayload::Cancel { reason } => {
+            Value::record(vec![("reason".to_owned(), Value::Text(reason.clone()))])
+        }
+        EventPayload::Json { json } => {
+            parse_json_with_profile(profile, json).unwrap_or(Value::Null)
+        }
+    }
+}
+
+fn mods_record(mods: u8) -> Value {
+    Value::record(vec![
+        ("alt".to_owned(), Value::Bool(mods & 1 != 0)),
+        ("ctrl".to_owned(), Value::Bool(mods & 2 != 0)),
+        ("shift".to_owned(), Value::Bool(mods & 4 != 0)),
+        ("meta".to_owned(), Value::Bool(mods & 8 != 0)),
+    ])
+}
+
+fn lookup_local<'a>(locals: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
+    locals.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v)
+}
+
+fn set_nested_field(target: &mut Value, path: &[String], val: Value) {
+    if path.is_empty() {
+        *target = val;
+        return;
+    }
+    if path.len() == 1 {
+        target.set_field(&path[0], val);
+        return;
+    }
+    if let Some(fields) = target.record_mut()
+        && let Some((_, next)) = fields.iter_mut().find(|(k, _)| k == &path[0])
+    {
+        set_nested_field(next, &path[1..], val);
+    }
+}
+
+fn eval_binary(op: BinaryOp, l: &Value, r: &Value) -> Result<Value, String> {
+    match op {
+        BinaryOp::Add => match (l, r) {
+            (Value::Text(_), _) | (_, Value::Text(_)) => Ok(Value::Text(format!(
+                "{}{}",
+                l.to_display_string(),
+                r.to_display_string()
+            ))),
+            (Value::Num(a), Value::Num(b)) => Ok(Value::Num(a + b)),
+            _ => Err("invalid + operands".to_owned()),
+        },
+        BinaryOp::Sub => match (l, r) {
+            (Value::Num(a), Value::Num(b)) => Ok(Value::Num(a - b)),
+            _ => Err("invalid - operands".to_owned()),
+        },
+        BinaryOp::Mul => match (l, r) {
+            (Value::Num(a), Value::Num(b)) => Ok(Value::Num(a * b)),
+            _ => Err("invalid * operands".to_owned()),
+        },
+        BinaryOp::Div => match (l, r) {
+            (Value::Num(a), Value::Num(b)) if *b != 0.0 => Ok(Value::Num(a / b)),
+            _ => Err("division error".to_owned()),
+        },
+        BinaryOp::Eq => Ok(Value::Bool(l.structural_eq(r))),
+        BinaryOp::Neq => Ok(Value::Bool(!l.structural_eq(r))),
+        BinaryOp::Lt => Ok(Value::Bool(l.cmp_order(r).is_lt())),
+        BinaryOp::Lte => Ok(Value::Bool(l.cmp_order(r).is_le())),
+        BinaryOp::Gt => Ok(Value::Bool(l.cmp_order(r).is_gt())),
+        BinaryOp::Gte => Ok(Value::Bool(l.cmp_order(r).is_ge())),
+        BinaryOp::And | BinaryOp::Or => unreachable!("short-circuited"),
+    }
+}
+
+fn select_match_arm<'a, T>(
+    is_option: bool,
+    val: &Value,
+    arms: &'a [MatchArm<T>],
+) -> Option<(&'a MatchArm<T>, Value)> {
+    let looks_option = is_option
+        || val.is_null()
+        || (!matches!(val, Value::Record(_))
+            && arms.iter().any(
+                |a| matches!(&a.pattern, MatchPattern::Named(n) if n == "Some" || n == "None"),
+            ));
+
+    let (tag, payload): (&str, Value) = if looks_option {
+        if val.is_null() {
+            ("None", Value::Null)
+        } else {
+            ("Some", val.clone())
+        }
+    } else if let Some(Value::Text(t)) = val.get_field("tag") {
+        let p = val.get_field("value").cloned().unwrap_or(Value::Null);
+        (t.as_str(), p)
+    } else {
+        ("", val.clone())
+    };
+
+    for arm in arms {
+        if let MatchPattern::Named(pat) = &arm.pattern
+            && pat == tag
+        {
+            return Some((arm, payload));
+        }
+    }
+    for arm in arms {
+        if matches!(arm.pattern, MatchPattern::Default) {
+            return Some((arm, payload));
+        }
+    }
+    None
+}
+
+fn classify_error_outcome(effect_id: u32, code: &str) -> Value {
+    if code.eq_ignore_ascii_case("unknown") || code.eq_ignore_ascii_case("unknown_completion") {
+        Value::variant(
+            "Unknown",
+            Value::record(vec![(
+                "id".to_owned(),
+                Value::Text(format!("effect-{effect_id}")),
+            )]),
+        )
+    } else if code.eq_ignore_ascii_case("cancelled") {
+        Value::variant("Cancelled", Value::Null)
+    } else {
+        Value::variant("Failed", host_problem(Some(code)))
+    }
+}
+
+fn host_problem(code: Option<&str>) -> Value {
+    let normalized = match code.unwrap_or("unavailable") {
+        "CAP_DENIED" | "denied" => "denied",
+        "FORBIDDEN" | "forbidden" => "forbidden",
+        "NOT_FOUND" | "not_found" => "not_found",
+        "SESSION_EXPIRED" | "session_expired" => "session_expired",
+        "AUTH_REQUIRED" | "auth_required" => "auth_required",
+        "CONFLICT" | "conflict" => "conflict",
+        "PROTOCOL_ERROR"
+        | "protocol"
+        | "TYPE_DENIED"
+        | "REFERENCE_LOCAL_ONLY"
+        | "REFERENCE_OWNER"
+        | "DOCUMENT_OWNER"
+        | "DOCUMENT_TYPE"
+        | "DOCUMENT_PHASE" => "protocol",
+        "RESOURCE_BUDGET" | "VALUE_REJECTED" | "DOCUMENT_LIMIT" | "budget" => "budget",
+        _ => "unavailable",
+    };
+    let retry = if normalized == "auth_required" {
+        "explicit"
+    } else if matches!(
+        normalized,
+        "denied" | "forbidden" | "session_expired" | "protocol" | "budget"
+    ) {
+        "never"
+    } else {
+        "safe"
+    };
+    Value::record(vec![
+        ("code".to_owned(), Value::Text(normalized.to_owned())),
+        ("retry".to_owned(), Value::Text(retry.to_owned())),
+    ])
+}
+
+fn merge_cursor_page(
+    cell: &ResourceCell,
+    page: &Value,
+    cursor: &CursorOptions,
+    append: bool,
+    profile: ValueProfile,
+) -> (Value, u32, Option<String>, bool, bool) {
+    let more = page
+        .get_field(&cursor.more)
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let next = if more {
+        page.get_field(&cursor.next)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
+    let existing = if append {
+        cell.data
+            .get_field(&cursor.items)
+            .and_then(Value::as_list)
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+    let incoming = page
+        .get_field(&cursor.items)
+        .and_then(Value::as_list)
+        .unwrap_or(&[]);
+
+    let max_items = (cursor.max_items as usize).min(profile.limit(MAX_LIST_ITEMS));
+    let mut merged: Vec<Value> = Vec::with_capacity(existing.len() + incoming.len());
+    let mut key_to_pos: BTreeMap<String, usize> = BTreeMap::new();
+
+    for row in existing {
+        if merged.len() >= max_items {
+            break;
+        }
+        let k = row
+            .get_field(&cursor.key)
+            .map_or_else(String::new, Value::to_display_string);
+        key_to_pos.insert(k, merged.len());
+        merged.push(row.clone());
+    }
+    for row in incoming {
+        let k = row
+            .get_field(&cursor.key)
+            .map_or_else(String::new, Value::to_display_string);
+        if let Some(&pos) = key_to_pos.get(&k) {
+            merged[pos] = row.clone();
+        } else if merged.len() < max_items {
+            key_to_pos.insert(k, merged.len());
+            merged.push(row.clone());
+        }
+    }
+
+    let mut out_page = page.clone();
+    let merged_len = merged.len();
+    out_page.set_field(&cursor.items, Value::list(merged));
+
+    let pages = if append { cell.pages + 1 } else { 1 };
+    let complete = !more || next.is_none();
+    let capped = more && (pages >= cursor.max_pages || merged_len >= max_items);
+    (out_page, pages, next, complete, capped)
+}
+
+pub fn default_op_kind() -> u8 {
+    OP_QUERY
+}
+
+fn scope_var_name(use_id: u32) -> String {
+    let mut s = String::with_capacity(12);
+    s.push_str("$scope");
+    push_u64(&mut s, u64::from(use_id));
+    s
+}
+
+fn build_resource_identity(arg: &Value, watch: &Value, parent_revs: &[u32]) -> String {
+    let mut s = arg.to_canonical_json();
+    s.push('|');
+    s.push_str(&watch.to_canonical_json());
+    s.push('|');
+    for (i, &rev) in parent_revs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        push_u64(&mut s, u64::from(rev));
+    }
+    s
+}
+
+fn append_invalidation(identity: &str, inv: u32) -> String {
+    let mut s = String::with_capacity(identity.len() + 12);
+    s.push_str(identity);
+    s.push('|');
+    push_u64(&mut s, u64::from(inv));
+    s
+}
+
+fn is_form_record(v: &Value) -> bool {
+    v.get_field("draft").is_some()
+        && v.get_field("baseline").is_some()
+        && v.get_field("dirty_fields").is_some()
+        && v.get_field("versions").is_some()
+}
+
+fn init_form_value(mut form: Value, owner: u32) -> Value {
+    form.set_field("owner", Value::Num(f64::from(owner)));
+    if form.get_field("epoch").is_none() {
+        form.set_field("epoch", Value::Num(0.0));
+    }
+    if form.get_field("accepted").is_none() {
+        form.set_field("accepted", Value::Num(-1.0));
+    }
+    if form.get_field("server_issues").is_none() {
+        form.set_field("server_issues", Value::list(Vec::new()));
+    }
+    form
+}
+
+fn make_form_initial(draft: Value, owner: u32, epoch: f64) -> Value {
+    let mut flags = Vec::new();
+    let mut versions = Vec::new();
+    if let Value::Record(fields) = &draft {
+        for (k, _) in fields.iter() {
+            flags.push((k.clone(), Value::Bool(false)));
+            versions.push((k.clone(), Value::Num(0.0)));
+        }
+    }
+    Value::record(vec![
+        ("draft".to_owned(), draft.clone()),
+        ("baseline".to_owned(), draft),
+        ("dirty".to_owned(), Value::Bool(false)),
+        ("dirty_fields".to_owned(), Value::record(flags.clone())),
+        ("touched".to_owned(), Value::record(flags)),
+        ("submitted".to_owned(), Value::Bool(false)),
+        ("generation".to_owned(), Value::Num(0.0)),
+        ("baseline_generation".to_owned(), Value::Num(0.0)),
+        ("owner".to_owned(), Value::Num(f64::from(owner))),
+        ("epoch".to_owned(), Value::Num(epoch)),
+        ("versions".to_owned(), Value::record(versions)),
+        ("accepted".to_owned(), Value::Num(-1.0)),
+        ("server_issues".to_owned(), Value::list(Vec::new())),
+    ])
+}
+
+fn ticket_matches_form(form: &Value, ticket: &Value) -> bool {
+    let f_owner = form.get_field("owner").and_then(Value::as_num);
+    let t_owner = ticket.get_field("owner").and_then(Value::as_num);
+    let f_epoch = form.get_field("epoch").and_then(Value::as_num);
+    let t_epoch = ticket.get_field("epoch").and_then(Value::as_num);
+    let f_accepted = form
+        .get_field("accepted")
+        .and_then(Value::as_num)
+        .unwrap_or(-1.0);
+    let t_gen = ticket
+        .get_field("generation")
+        .and_then(Value::as_num)
+        .unwrap_or(-1.0);
+    f_owner == t_owner && f_epoch == t_epoch && t_gen > f_accepted
+}
+
+fn recompute_form_dirty(form: &mut Value) {
+    let mut dirty_fields = Vec::new();
+    let mut any_dirty = false;
+    if let Some(Value::Record(draft_fields)) = form.get_field("draft") {
+        let baseline = form.get_field("baseline");
+        for (k, dv) in draft_fields.iter() {
+            let bv = baseline.and_then(|b| b.get_field(k));
+            let is_dirty = bv.is_none_or(|b| dv.to_canonical_json() != b.to_canonical_json());
+            if is_dirty {
+                any_dirty = true;
+            }
+            dirty_fields.push((k.clone(), Value::Bool(is_dirty)));
+        }
+    }
+    form.set_field("dirty_fields", Value::record(dirty_fields));
+    form.set_field("dirty", Value::Bool(any_dirty));
+}
+
+fn assign_nested_with_form(target: &mut Value, path: &[String], val: Value) {
+    if is_form_record(target)
+        && path.first().map(String::as_str) == Some("draft")
+        && let Some(field) = path.get(1)
+    {
+        set_nested_field(target, path, val);
+        let next_gen = target
+            .get_field("generation")
+            .and_then(Value::as_num)
+            .unwrap_or(0.0)
+            + 1.0;
+        target.set_field("generation", Value::Num(next_gen));
+        if let Some(fields) = target.record_mut()
+            && let Some((_, versions)) = fields.iter_mut().find(|(k, _)| k == "versions")
+        {
+            versions.set_field(field, Value::Num(next_gen));
+        }
+        target.set_field("server_issues", Value::list(Vec::new()));
+        recompute_form_dirty(target);
+    } else {
+        set_nested_field(target, path, val);
+    }
+}
+
+#[cfg(not(feature = "doc-engine"))]
+fn handle_range_valid(doc: &Value, revision: &str, range: &Value) -> bool {
+    if revision.is_empty() || range.get_field("revision").and_then(Value::as_str) != Some(revision)
+    {
+        return false;
+    }
+    let (Some(start), Some(end)) = (range.get_field("start"), range.get_field("end")) else {
+        return false;
+    };
+    let (Some(start_node), Some(end_node)) = (
+        start.get_field("node").and_then(Value::as_str),
+        end.get_field("node").and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let (Some(start_off), Some(end_off)) = (
+        start.get_field("offset").and_then(Value::as_num),
+        end.get_field("offset").and_then(Value::as_num),
+    ) else {
+        return false;
+    };
+    if start_node.is_empty()
+        || end_node.is_empty()
+        || !start_off.is_finite()
+        || !end_off.is_finite()
+        || start_off < 0.0
+        || end_off < 0.0
+        || start_off.fract() != 0.0
+        || end_off.fract() != 0.0
+    {
+        return false;
+    }
+    if let Some(nodes) = doc.get_field("nodes") {
+        let (Some(sn), Some(en)) = (nodes.get_field(start_node), nodes.get_field(end_node)) else {
+            return false;
+        };
+        let (Some(s_base), Some(s_len), Some(e_base), Some(e_len)) = (
+            sn.get_field("start").and_then(Value::as_num),
+            sn.get_field("length").and_then(Value::as_num),
+            en.get_field("start").and_then(Value::as_num),
+            en.get_field("length").and_then(Value::as_num),
+        ) else {
+            return false;
+        };
+        if start_off > s_len || end_off > e_len {
+            return false;
+        }
+        return s_base + start_off < e_base + end_off;
+    }
+    if start_node == end_node {
+        start_off < end_off
+    } else {
+        true
+    }
+}
+
+fn expr_reads_actions(expr: &Expr) -> bool {
+    match expr {
+        Expr::SrcAction { .. } => true,
+        Expr::Literal(_)
+        | Expr::SrcState { .. }
+        | Expr::SrcLocal { .. }
+        | Expr::SrcResource { .. }
+        | Expr::SrcData { .. }
+        | Expr::SrcInteraction { .. }
+        | Expr::Derived { .. } => false,
+        Expr::Unary { val, .. } | Expr::Length(val) | Expr::Field { base: val, .. } => {
+            expr_reads_actions(val)
+        }
+        Expr::Binary { lhs, rhs, .. }
+        | Expr::Transform {
+            items: lhs,
+            body: rhs,
+            ..
+        } => expr_reads_actions(lhs) || expr_reads_actions(rhs),
+        Expr::If { cond, yes, no } => {
+            expr_reads_actions(cond) || expr_reads_actions(yes) || expr_reads_actions(no)
+        }
+        Expr::Record(fields) => fields.iter().any(|(_, v)| expr_reads_actions(v)),
+        Expr::List(items) | Expr::Call { args: items, .. } | Expr::UserCall { args: items, .. } => {
+            items.iter().any(expr_reads_actions)
+        }
+        Expr::Let { bindings, body } => {
+            bindings.iter().any(|(_, v)| expr_reads_actions(v)) || expr_reads_actions(body)
+        }
+        Expr::Match { value, arms, .. } => {
+            expr_reads_actions(value) || arms.iter().any(|a| expr_reads_actions(&a.body))
+        }
+        Expr::PairTransform {
+            items, other, body, ..
+        } => {
+            expr_reads_actions(items)
+                || other.as_deref().is_some_and(expr_reads_actions)
+                || expr_reads_actions(body)
+        }
+        Expr::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => expr_reads_actions(items) || expr_reads_actions(initial) || expr_reads_actions(body),
+        Expr::Reference { owner, key, .. } => {
+            owner.as_deref().is_some_and(expr_reads_actions)
+                || key.as_deref().is_some_and(expr_reads_actions)
+        }
+    }
+}
+
+fn group_digits(digits: &str, grouping: &str) -> String {
+    if grouping != "grouped" || digits.len() <= 3 {
+        return digits.to_owned();
+    }
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let rem = digits.len() % 3;
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (i == rem || (i > rem && (i - rem).is_multiple_of(3))) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_decimal_str(
+    raw: &str,
+    min_frac: usize,
+    max_frac: usize,
+    rounding: &str,
+    grouping: &str,
+    percent: bool,
+) -> Result<String, String> {
+    let neg = raw.starts_with('-');
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    let (whole_s, frac_s) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut digits = String::with_capacity(whole_s.len() + frac_s.len());
+    digits.push_str(whole_s);
+    digits.push_str(frac_s);
+    let mut n: i128 = digits.parse().map_err(|_| "invalid_input".to_owned())?;
+    let mut scale = frac_s.len();
+    if percent {
+        if scale >= 2 {
+            scale -= 2;
+        } else {
+            n *= 10_i128.pow((2 - scale) as u32);
+            scale = 0;
+        }
+    }
+    if scale > max_frac {
+        let diff = (scale - max_frac) as u32;
+        let power = 10_i128.pow(diff);
+        let r = n % power;
+        let mut q = n / power;
+        if rounding == "exact" && r != 0 {
+            return Err("invalid_input".to_owned());
+        }
+        if (rounding == "half_up" && r * 2 >= power)
+            || (rounding == "half_even" && (r * 2 > power || (r * 2 == power && q % 2 == 1)))
+        {
+            q += 1;
+        }
+        n = q;
+        scale = max_frac;
+    }
+    let mut text = n.to_string();
+    while text.len() <= scale {
+        text.insert(0, '0');
+    }
+    let (whole, mut frac) = if scale > 0 {
+        let split = text.len() - scale;
+        (text[..split].to_owned(), text[split..].to_owned())
+    } else {
+        (text, String::new())
+    };
+    while frac.len() > min_frac && frac.ends_with('0') {
+        frac.pop();
+    }
+    while frac.len() < min_frac {
+        frac.push('0');
+    }
+    let mut out = String::new();
+    if neg && n != 0 {
+        out.push('-');
+    }
+    out.push_str(&group_digits(&whole, grouping));
+    if !frac.is_empty() {
+        out.push('.');
+        out.push_str(&frac);
+    }
+    if percent {
+        out.push('%');
+    }
+    Ok(out)
+}
+
+fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    match name {
+        "plural" => {
+            let n = vals
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i128>().ok())
+                .unwrap_or(0);
+            let singular = vals.get(1).and_then(Value::as_str).unwrap_or("");
+            let plural = vals.get(2).and_then(Value::as_str).unwrap_or("");
+            Ok(Value::Text(
+                if n == 1 { singular } else { plural }.to_owned(),
+            ))
+        }
+        "format_integer" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
+            let grouping = vals.get(1).and_then(Value::as_str).unwrap_or("plain");
+            let n = raw
+                .parse::<i128>()
+                .map_err(|_| "invalid_input".to_owned())?;
+            let sign = if n < 0 { "-" } else { "" };
+            let mag = n.unsigned_abs().to_string();
+            Ok(Value::Text(format!(
+                "{sign}{}",
+                group_digits(&mag, grouping)
+            )))
+        }
+        "format_decimal" | "format_percent" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
+            let opts = vals.get(1).unwrap_or(&Value::Null);
+            let min_f = opts
+                .get_field("min_fraction")
+                .and_then(Value::as_num)
+                .unwrap_or(0.0) as usize;
+            let max_f = opts
+                .get_field("max_fraction")
+                .and_then(Value::as_num)
+                .unwrap_or(2.0) as usize;
+            let rounding = opts
+                .get_field("rounding")
+                .and_then(Value::as_str)
+                .unwrap_or("half_even");
+            let grouping = opts
+                .get_field("grouping")
+                .and_then(Value::as_str)
+                .unwrap_or("plain");
+            let s = format_decimal_str(
+                raw,
+                min_f,
+                max_f,
+                rounding,
+                grouping,
+                name == "format_percent",
+            )?;
+            Ok(Value::Text(s))
+        }
+        "format_currency" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
+            let code = vals.get(1).and_then(Value::as_str).unwrap_or("USD");
+            let opts = vals.get(2).unwrap_or(&Value::Null);
+            let rounding = opts
+                .get_field("rounding")
+                .and_then(Value::as_str)
+                .unwrap_or("half_even");
+            let digits = opts
+                .get_field("fraction")
+                .and_then(|f| {
+                    if f.get_field("kind").and_then(Value::as_str) == Some("digits") {
+                        f.get_field("value")
+                            .and_then(Value::as_num)
+                            .map(|v| v as usize)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(if code == "JPY" { 0 } else { 2 });
+            let num = format_decimal_str(raw, digits, digits, rounding, "grouped", false)?;
+            let (sign, rest) = match num.strip_prefix('-') {
+                Some(r) => ("-", r),
+                None => ("", num.as_str()),
+            };
+            let prefix = if code == "USD" {
+                "$".to_owned()
+            } else {
+                format!("{code} ")
+            };
+            Ok(Value::Text(format!("{sign}{prefix}{rest}")))
+        }
+        "format_bytes" => {
+            let n = vals
+                .first()
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<u128>().ok())
+                .unwrap_or(0);
+            let units = vals.get(1).and_then(Value::as_str).unwrap_or("binary");
+            let (step, names): (u128, [&str; 5]) = if units == "decimal" {
+                (1000, ["B", "kB", "MB", "GB", "TB"])
+            } else {
+                (1024, ["B", "KiB", "MiB", "GiB", "TiB"])
+            };
+            if n < step {
+                return Ok(Value::Text(format!("{n} B")));
+            }
+            let mut power = step;
+            let mut unit = 1usize;
+            while unit < 4 && n >= power * step {
+                power *= step;
+                unit += 1;
+            }
+            let round = |p: u128| {
+                let q = (n * 10) / p;
+                let r = (n * 10) % p;
+                q + u128::from(r * 2 > p || (r * 2 == p && q % 2 == 1))
+            };
+            let mut tenths = round(power);
+            if unit < 4 && tenths >= step * 10 {
+                power *= step;
+                unit += 1;
+                tenths = round(power);
+            }
+            Ok(Value::Text(format!(
+                "{}.{} {}",
+                tenths / 10,
+                tenths % 10,
+                names[unit]
+            )))
+        }
+        "format_date" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let style = vals.get(1).and_then(Value::as_str).unwrap_or("iso");
+            if raw.len() < 10 {
+                return Ok(Value::Text(raw.to_owned()));
+            }
+            let year = &raw[..4];
+            let month: usize = raw[5..7].parse().unwrap_or(1).clamp(1, 12);
+            let day: usize = raw[8..10].parse().unwrap_or(1);
+            let out = match style {
+                "iso" => raw[..10].to_owned(),
+                "short" => format!("{month}/{day}/{year}"),
+                "medium" => format!("{} {day}, {year}", &MONTHS[month - 1][..3]),
+                _ => format!("{} {day}, {year}", MONTHS[month - 1]),
+            };
+            Ok(Value::Text(out))
+        }
+        "format_time" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let style = vals.get(2).and_then(Value::as_str).unwrap_or("short");
+            if raw.len() < 19 {
+                return Ok(Value::Text(raw.to_owned()));
+            }
+            let hour: usize = raw[11..13].parse().unwrap_or(0);
+            let min = &raw[14..16];
+            let sec = &raw[17..19];
+            let out = match style {
+                "h24" => format!("{hour:02}:{min}"),
+                "seconds" => format!(
+                    "{}:{min}:{sec} {}",
+                    if hour.is_multiple_of(12) {
+                        12
+                    } else {
+                        hour % 12
+                    },
+                    if hour < 12 { "AM" } else { "PM" }
+                ),
+                _ => format!(
+                    "{}:{min} {}",
+                    if hour.is_multiple_of(12) {
+                        12
+                    } else {
+                        hour % 12
+                    },
+                    if hour < 12 { "AM" } else { "PM" }
+                ),
+            };
+            Ok(Value::Text(out))
+        }
+        "format_instant" => {
+            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let zone = vals
+                .get(1)
+                .cloned()
+                .unwrap_or(Value::Text("utc".to_owned()));
+            let dstyle = vals
+                .get(2)
+                .cloned()
+                .unwrap_or(Value::Text("medium".to_owned()));
+            let tstyle = vals
+                .get(3)
+                .cloned()
+                .unwrap_or(Value::Text("short".to_owned()));
+            let d = eval_format_builtin("format_date", &[Value::Text(raw.to_owned()), dstyle])?;
+            let t =
+                eval_format_builtin("format_time", &[Value::Text(raw.to_owned()), zone, tstyle])?;
+            Ok(Value::Text(format!(
+                "{}, {}",
+                d.to_display_string(),
+                t.to_display_string()
+            )))
+        }
+        _ => Ok(Value::Text(
+            vals.first()
+                .map_or_else(String::new, Value::to_display_string),
+        )),
+    }
+}

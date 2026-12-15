@@ -1,0 +1,523 @@
+app "Field Operations · Interactive Regional Map" {
+  layout workspace;
+  record Query { search: text; stage: text; sort: text; cursor: option<text>; limit: number; }
+  record Row { id: text; label: text; stage: text; }
+  record Page { items: list<Row>; next: option<text>; more: bool; }
+  record CanvasPoint { id: text; label: text; x: number; y: number; }
+  record CanvasScene { points: list<CanvasPoint>; selected: text; }
+  record CanvasPick { id: text; }
+  record Site {
+    id: text;
+    name: text;
+    region: text;
+    category: text;
+    x: number;
+    y: number;
+    lat: text;
+    lon: text;
+    capacity: number;
+    status: text;
+    account_id: text;
+  }
+
+  querydef PageQuery(input: Query) -> Page {
+    requires read: query(Query) -> Page;
+    request read(input);
+  }
+  capability companies_page query(Query) -> Page;
+  capability plot view(CanvasScene) -> CanvasPick;
+
+  fn page_rows(page: option<Page>) -> list<Row> = value_or(page, Page { items: [], next: null, more: false }).items;
+  fn clamp_coord(v: number) -> number = if v < 4 then 4 else if v > 96 then 96 else v;
+  fn project_x(x: number, zoom: number, pan_x: number) -> number = clamp_coord((x - 50) * zoom + 50 + pan_x);
+  fn project_y(y: number, zoom: number, pan_y: number) -> number = clamp_coord((y - 50) * zoom + 50 + pan_y);
+  fn matches_filters(site: Site, region: text, category: text, search: text) -> bool =
+    (region == "All" || site.region == region)
+    && (category == "All" || site.category == category)
+    && (search == "" || contains(lower_ascii(site.name), lower_ascii(search)) || contains(lower_ascii(site.region), lower_ascii(search)));
+  fn filter_sites(sites: list<Site>, region: text, category: text, search: text) -> list<Site> =
+    filter(sites, s => matches_filters(s, region, category, search));
+  fn build_scene(sites: list<Site>, zoom: number, pan_x: number, pan_y: number, selected: text) -> CanvasScene =
+    CanvasScene {
+      points: map(sites, s => CanvasPoint {
+        id: s.id,
+        label: s.name,
+        x: project_x(s.x, zoom, pan_x),
+        y: project_y(s.y, zoom, pan_y)
+      }),
+      selected: selected
+    };
+  fn find_site(sites: list<Site>, id: text) -> Site =
+    value_or(find(sites, s => s.id == id), Site {
+      id: "none",
+      name: "No site selected",
+      region: "-",
+      category: "-",
+      x: 50,
+      y: 50,
+      lat: "0.00 N",
+      lon: "0.00 W",
+      capacity: 0,
+      status: "Idle",
+      account_id: ""
+    });
+
+  style {
+    body {
+      margin: 0;
+      background: #eef3f0;
+      color: #162620;
+      font-family: system-ui, -apple-system, Segoe UI, sans-serif;
+      line-height: 1.45;
+    }
+    .workspace {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 20px 24px 32px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .header-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .eyebrow {
+      margin: 0;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 1.4px;
+      text-transform: uppercase;
+      color: #2f6f55;
+    }
+    h1 {
+      margin: 4px 0 2px;
+      font-size: 26px;
+      letter-spacing: -0.4px;
+    }
+    .subtitle {
+      margin: 0;
+      font-size: 13.5px;
+      color: #4f655c;
+    }
+    .kpi-strip {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .kpi {
+      background: #ffffff;
+      border: 1px solid #d1ddd6;
+      border-radius: 10px;
+      padding: 8px 14px;
+      min-width: 110px;
+    }
+    .kpi-label {
+      display: block;
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: #5b7168;
+    }
+    .kpi-val {
+      font-size: 18px;
+      font-weight: 700;
+      color: #162620;
+    }
+    .controls-bar {
+      background: #ffffff;
+      border: 1px solid #d1ddd6;
+      border-radius: 12px;
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px 18px;
+    }
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .group-label {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: #52675e;
+      margin-right: 2px;
+    }
+    .chip {
+      padding: 5px 10px;
+      border-radius: 999px;
+      border: 1px solid #c5d5cc;
+      background: #f5f9f6;
+      color: #244035;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip-active {
+      background: #1b5e44;
+      border-color: #1b5e44;
+      color: #ffffff;
+    }
+    .search-box {
+      padding: 6px 10px;
+      border: 1px solid #c5d5cc;
+      border-radius: 8px;
+      font-size: 12.5px;
+      min-width: 170px;
+      background: #ffffff;
+      color: #162620;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.65fr) minmax(300px, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    .panel {
+      background: #ffffff;
+      border: 1px solid #d1ddd6;
+      border-radius: 14px;
+      padding: 16px 18px;
+      box-shadow: 0 2px 10px rgba(22, 38, 32, 0.04);
+    }
+    .panel-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    h2 {
+      margin: 0;
+      font-size: 16px;
+      color: #162620;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #e1f3ea;
+      color: #175c41;
+    }
+    .canvas-stage {
+      border: 1px solid #c7d9ce;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #edf4ee;
+    }
+    .pan-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-top: 10px;
+      flex-wrap: wrap;
+    }
+    .btn-sm {
+      padding: 5px 9px;
+      border-radius: 6px;
+      border: 1px solid #c5d5cc;
+      background: #f5f9f6;
+      color: #1c382e;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-sm:hover {
+      background: #e3efe8;
+    }
+    .topo-svg {
+      width: 100%;
+      height: 155px;
+      background: #e6f0ea;
+      border-radius: 10px;
+      border: 1px solid #cddcd3;
+      margin-top: 12px;
+      display: block;
+    }
+    .svg-marker {
+      cursor: pointer;
+      opacity: 0.78;
+    }
+    .svg-marker-selected {
+      opacity: 1;
+    }
+    .svg-marker-selected circle {
+      fill: #1d4ed8;
+    }
+    .detail-card {
+      background: #f4f9f6;
+      border: 1px solid #d2e2d9;
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    .detail-name {
+      margin: 0 0 4px;
+      font-size: 19px;
+      font-weight: 700;
+      color: #122a21;
+    }
+    .detail-meta {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px 12px;
+      margin-top: 8px;
+      font-size: 12.5px;
+    }
+    .meta-k {
+      color: #5a7067;
+      display: block;
+      font-size: 11px;
+    }
+    .meta-v {
+      font-weight: 600;
+      color: #162620;
+    }
+    .site-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 205px;
+      overflow-y: auto;
+    }
+    .site-item {
+      width: 100%;
+      text-align: left;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid #d6e2db;
+      background: #ffffff;
+      color: #182b24;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      cursor: pointer;
+      font-size: 12.5px;
+    }
+    .site-item-selected {
+      border-color: #1d4ed8;
+      background: #eff6ff;
+      font-weight: 700;
+    }
+    .accounts-heading {
+      margin-top: 14px;
+    }
+    .accounts-list {
+      list-style: none;
+      margin: 8px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 12px;
+    }
+    .account-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: #f5f9f6;
+      border: 1px solid #dbe7e0;
+    }
+    .muted {
+      color: #5b7168;
+      font-size: 12px;
+      margin: 0;
+    }
+  }
+
+  actor mapper {
+    uses companies_page, plot;
+    state sites: list<Site> = [
+      { id: "s1", name: "Cascade Hub", region: "North", category: "Hub", x: 18, y: 22, lat: "47.61 N", lon: "122.33 W", capacity: 94, status: "Nominal", account_id: "c1" },
+      { id: "s2", name: "Glacier Relay", region: "North", category: "Field", x: 38, y: 16, lat: "48.42 N", lon: "114.33 W", capacity: 71, status: "Nominal", account_id: "c2" },
+      { id: "s3", name: "Harbor Lab", region: "East", category: "Lab", x: 82, y: 30, lat: "42.36 N", lon: "71.06 W", capacity: 88, status: "High Load", account_id: "c3" },
+      { id: "s4", name: "Chesapeake Ops", region: "East", category: "Hub", x: 76, y: 48, lat: "38.90 N", lon: "77.04 W", capacity: 92, status: "Nominal", account_id: "c1" },
+      { id: "s5", name: "Mesa Sensor", region: "South", category: "Field", x: 34, y: 74, lat: "33.45 N", lon: "112.07 W", capacity: 64, status: "Maintenance", account_id: "c4" },
+      { id: "s6", name: "Bayou Station", region: "South", category: "Hub", x: 60, y: 80, lat: "29.95 N", lon: "90.07 W", capacity: 83, status: "Nominal", account_id: "c2" },
+      { id: "s7", name: "Sierra Array", region: "West", category: "Lab", x: 14, y: 56, lat: "37.77 N", lon: "122.42 W", capacity: 96, status: "Nominal", account_id: "c1" },
+      { id: "s8", name: "Redwood Outpost", region: "West", category: "Field", x: 24, y: 40, lat: "41.21 N", lon: "124.00 W", capacity: 78, status: "Nominal", account_id: "c3" }
+    ];
+    state region: text = "All";
+    state category: text = "All";
+    state search: text = "";
+    state zoom: number = 1;
+    state pan_x: number = 0;
+    state pan_y: number = 0;
+    state selected_id: text = "s1";
+
+    resource companies: Page = use PageQuery(Query {
+      search: "",
+      stage: "",
+      sort: "asc",
+      cursor: null,
+      limit: 2
+    }) {
+      bind read = companies_page;
+      cursor { input: cursor; items: items; key: id; next: next; more: more; max_pages: 4; max_items: 8; max_bytes: 65536; }
+    };
+
+    derive visible_sites: list<Site> = filter_sites(sites, region, category, search);
+    derive scene: CanvasScene = build_scene(visible_sites, zoom, pan_x, pan_y, selected_id);
+    derive active_site: Site = find_site(sites, selected_id);
+    derive accounts: list<Row> = page_rows(companies.data);
+
+    action set_region(next: text) {
+      set region = next;
+    }
+    action set_category(next: text) {
+      set category = next;
+    }
+    action choose(id: text) {
+      if (id != "") {
+        set selected_id = id;
+      }
+    }
+    action zoom_in() {
+      if (zoom < 2) {
+        set zoom = zoom + 0.5;
+      }
+    }
+    action zoom_out() {
+      if (zoom > 1) {
+        set zoom = zoom - 0.5;
+      }
+    }
+    action pan(dx: number, dy: number) {
+      set pan_x = pan_x + dx;
+      set pan_y = pan_y + dy;
+    }
+    action reset_view() {
+      set region = "All";
+      set category = "All";
+      set search = "";
+      set zoom = 1;
+      set pan_x = 0;
+      set pan_y = 0;
+    }
+
+    view {
+      <main class="workspace">
+        <header class="header-bar">
+          <div>
+            <p class="eyebrow">WODGET · CANVAS_POINTS + VERIFIED O(1) BROKER</p>
+            <h1>Field Operations · Interactive Regional Map</h1>
+            <p class="subtitle">WASM actor projects filtered sites &amp; zoom/pan viewport; thin JS shell renders the typed <strong>canvas_points</strong> plot.</p>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi"><span class="kpi-label">Visible Sites</span><span class="kpi-val visible-count">{length(visible_sites)}</span></div>
+            <div class="kpi"><span class="kpi-label">Zoom</span><span class="kpi-val zoom-val">{zoom}x</span></div>
+            <div class="kpi"><span class="kpi-label">Broker Accounts</span><span class="kpi-val accounts-count">{length(accounts)}</span></div>
+          </div>
+        </header>
+
+        <section class="controls-bar" aria-label="Map filters">
+          <div class="control-group">
+            <span class="group-label">Region:</span>
+            <button class={if region == "All" then "chip chip-active filter-region-all" else "chip filter-region-all"} on:click={set_region("All")}>All</button>
+            <button class={if region == "North" then "chip chip-active filter-region-north" else "chip filter-region-north"} on:click={set_region("North")}>North</button>
+            <button class={if region == "East" then "chip chip-active filter-region-east" else "chip filter-region-east"} on:click={set_region("East")}>East</button>
+            <button class={if region == "South" then "chip chip-active filter-region-south" else "chip filter-region-south"} on:click={set_region("South")}>South</button>
+            <button class={if region == "West" then "chip chip-active filter-region-west" else "chip filter-region-west"} on:click={set_region("West")}>West</button>
+          </div>
+          <div class="control-group">
+            <span class="group-label">Type:</span>
+            <button class={if category == "All" then "chip chip-active filter-cat-all" else "chip filter-cat-all"} on:click={set_category("All")}>All</button>
+            <button class={if category == "Hub" then "chip chip-active filter-cat-hub" else "chip filter-cat-hub"} on:click={set_category("Hub")}>Hub</button>
+            <button class={if category == "Lab" then "chip chip-active filter-cat-lab" else "chip filter-cat-lab"} on:click={set_category("Lab")}>Lab</button>
+            <button class={if category == "Field" then "chip chip-active filter-cat-field" else "chip filter-cat-field"} on:click={set_category("Field")}>Field</button>
+          </div>
+          <div class="control-group">
+            <input class="search-box" aria-label="Filter sites" placeholder="Filter stations..." bind:value={search}>
+          </div>
+        </section>
+
+        <div class="grid">
+          <section class="panel">
+            <div class="panel-head">
+              <h2>Interactive Canvas Plot (canvas_points)</h2>
+              <span class="badge">Click or Arrow Left/Right</span>
+            </div>
+            <div class="canvas-stage">
+              <host capability="plot" value={scene} on:event={choose(event.id)} aria-label="Interactive regional site map"></host>
+            </div>
+            <div class="pan-bar">
+              <div class="control-group">
+                <button class="btn-sm zoom-in" on:click={zoom_in()}>Zoom +</button>
+                <button class="btn-sm zoom-out" on:click={zoom_out()}>Zoom −</button>
+                <button class="btn-sm pan-left" on:click={pan(-10, 0)}>Pan W</button>
+                <button class="btn-sm pan-right" on:click={pan(10, 0)}>Pan E</button>
+                <button class="btn-sm pan-up" on:click={pan(0, -10)}>Pan N</button>
+                <button class="btn-sm pan-down" on:click={pan(0, 10)}>Pan S</button>
+              </div>
+              <button class="btn-sm reset-view" on:click={reset_view()}>Reset View</button>
+            </div>
+            <svg class="topo-svg" viewBox="0 0 600 180" role="img" aria-label="Regional topographic overview">
+              <path d="M 24 44 L 180 14 L 372 32 L 552 24 L 576 122 L 456 158 L 240 150 L 72 136 Z" fill="#d4e6da" stroke="#9ec1ac" stroke-width="2"></path>
+              <path d="M 36 104 C 168 68 288 116 420 80 S 528 68 576 100" fill="none" stroke="#a6ccd6" stroke-width="6"></path>
+              {#each visible_sites as site key site.id}
+                <g class={if site.id == selected_id then "svg-marker svg-marker-selected" else "svg-marker"} role="button" tabindex="0" aria-label={site.name} on:click={choose(site.id)}>
+                  <circle cx={project_x(site.x, zoom, pan_x) * 6} cy={project_y(site.y, zoom, pan_y) * 1.8} r={if site.id == selected_id then 10 else 6} fill="#1b5e44" stroke="#ffffff" stroke-width="2"></circle>
+                </g>
+              {/each}
+            </svg>
+          </section>
+
+          <aside class="panel">
+            <div class="panel-head">
+              <h2>Selected Station</h2>
+              <span class="badge active-status">{active_site.status}</span>
+            </div>
+            <div class="detail-card">
+              <h3 class="detail-name">{active_site.name}</h3>
+              <p class="muted">{active_site.region} Region · {active_site.category} Facility</p>
+              <div class="detail-meta">
+                <div><span class="meta-k">Latitude</span><span class="meta-v">{active_site.lat}</span></div>
+                <div><span class="meta-k">Longitude</span><span class="meta-v">{active_site.lon}</span></div>
+                <div><span class="meta-k">Capacity</span><span class="meta-v">{active_site.capacity}%</span></div>
+                <div><span class="meta-k">Projected (x, y)</span><span class="meta-v">{round(project_x(active_site.x, zoom, pan_x))}, {round(project_y(active_site.y, zoom, pan_y))}</span></div>
+              </div>
+            </div>
+
+            <h2>Matching Stations ({length(visible_sites)})</h2>
+            <ul class="site-list">
+              {#each visible_sites as site key site.id}
+                <li>
+                  <button class={if site.id == selected_id then "site-item site-item-selected" else "site-item"} on:click={choose(site.id)}>
+                    <span>{site.name}</span>
+                    <small class="muted">{site.region} · {site.category}</small>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+
+            <h2 class="accounts-heading">Partner Accounts (Fixture Query)</h2>
+            {#if companies.initial_loading}
+              <p class="muted">Loading accounts via verified WASM broker…</p>
+            {:else}
+              <ul class="accounts-list">
+                {#each accounts as acct key acct.id}
+                  <li class="account-row">
+                    <strong>{acct.label}</strong>
+                    <span class="muted">{acct.id}</span>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </aside>
+        </div>
+      </main>
+    }
+  }
+}

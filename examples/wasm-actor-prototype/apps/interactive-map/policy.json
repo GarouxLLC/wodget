@@ -1,0 +1,67 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Query": {
+      "search": "text",
+      "stage": "text",
+      "sort": "text",
+      "cursor": { "option": "text" },
+      "limit": "number"
+    },
+    "Row": {
+      "id": "text",
+      "label": "text",
+      "stage": "text"
+    },
+    "Page": {
+      "items": { "list": { "record": "Row" } },
+      "next": { "option": "text" },
+      "more": "bool"
+    },
+    "CanvasPoint": {
+      "id": "text",
+      "label": "text",
+      "x": "number",
+      "y": "number"
+    },
+    "CanvasScene": {
+      "points": { "list": { "record": "CanvasPoint" } },
+      "selected": "text"
+    },
+    "CanvasPick": {
+      "id": "text"
+    }
+  },
+  "actors": {
+    "mapper": {
+      "reads": [],
+      "uses": ["companies_page", "plot"]
+    }
+  },
+  "operations": {
+    "companies_page": {
+      "binding": "companies_page",
+      "kind": "query",
+      "input": { "record": "Query" },
+      "output": { "record": "Page" }
+    },
+    "plot": {
+      "binding": "plot",
+      "kind": "view",
+      "input": { "record": "CanvasScene" },
+      "output": { "record": "CanvasPick" }
+    }
+  },
+  "providers": {
+    "companies_page": {
+      "transport": "json",
+      "path": "/demo-api/p5_companies"
+    },
+    "plot": {
+      "transport": "host",
+      "adapter": "canvas_points"
+    }
+  }
+}

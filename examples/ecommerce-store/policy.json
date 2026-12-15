@@ -1,0 +1,325 @@
+{
+  "schema_version": 3,
+  "data": {
+    "store_state": {
+      "fields": {
+        "search": "text",
+        "category": "text",
+        "selected_sku": {
+          "option": "text"
+        },
+        "cart_open": "bool",
+        "section": "text"
+      }
+    },
+    "cart_state": {
+      "fields": {
+        "items": {
+          "list": {
+            "record": "CartItem"
+          }
+        },
+        "wishlist": {
+          "list": "text"
+        },
+        "promo_code": "text",
+        "last_order": {
+          "option": {
+            "record": "OrderReceipt"
+          }
+        }
+      }
+    }
+  },
+  "records": {
+    "Empty": {},
+    "Product": {
+      "sku": "text",
+      "name": "text",
+      "brand": "text",
+      "category": "text",
+      "tagline": "text",
+      "description": "text",
+      "price": "number",
+      "compare_at": "number",
+      "rating": "number",
+      "review_count": "number",
+      "stock": "number",
+      "badge": "text",
+      "art_kind": "text",
+      "accent": "text",
+      "trim": "text",
+      "weight": "text",
+      "dimensions": "text",
+      "materials": "text",
+      "weather": "text",
+      "warranty": "text",
+      "variant_a": "text",
+      "variant_b": "text",
+      "variant_c": "text",
+      "featured_rank": "number"
+    },
+    "CatalogResponse": {
+      "items": {
+        "list": {
+          "record": "Product"
+        }
+      },
+      "total": "number"
+    },
+    "Review": {
+      "id": "text",
+      "sku": "text",
+      "author": "text",
+      "rating": "number",
+      "title": "text",
+      "body": "text",
+      "date": "text",
+      "verified": "bool"
+    },
+    "ReviewsResponse": {
+      "items": {
+        "list": {
+          "record": "Review"
+        }
+      }
+    },
+    "ReviewDraft": {
+      "sku": "text",
+      "author": "text",
+      "rating": "number",
+      "title": "text",
+      "body": "text"
+    },
+    "ReviewReceipt": {
+      "id": "text",
+      "sku": "text",
+      "accepted": "bool",
+      "message": "text"
+    },
+    "CartItem": {
+      "sku": "text",
+      "name": "text",
+      "variant": "text",
+      "category": "text",
+      "price": "number",
+      "qty": "number"
+    },
+    "OrderRequest": {
+      "customer_name": "text",
+      "email": "text",
+      "address": "text",
+      "city_zip": "text",
+      "shipping_speed": "text",
+      "promo_code": "text",
+      "subtotal": "number",
+      "discount": "number",
+      "shipping": "number",
+      "tax": "number",
+      "total": "number",
+      "items": {
+        "list": {
+          "record": "CartItem"
+        }
+      }
+    },
+    "OrderReceipt": {
+      "order_id": "text",
+      "status": "text",
+      "estimated_delivery": "text",
+      "total": "number",
+      "item_count": "number"
+    },
+    "NewsletterInput": {
+      "email": "text",
+      "interest": "text"
+    },
+    "NewsletterReceipt": {
+      "subscribed": "bool",
+      "message": "text"
+    }
+  },
+  "capabilities": {
+    "set_search": {
+      "store": "store_state",
+      "field": "search"
+    },
+    "set_category": {
+      "store": "store_state",
+      "field": "category"
+    },
+    "set_selected_sku": {
+      "store": "store_state",
+      "field": "selected_sku"
+    },
+    "set_cart_open": {
+      "store": "store_state",
+      "field": "cart_open"
+    },
+    "set_section": {
+      "store": "store_state",
+      "field": "section"
+    },
+    "set_cart_items": {
+      "store": "cart_state",
+      "field": "items"
+    },
+    "set_wishlist": {
+      "store": "cart_state",
+      "field": "wishlist"
+    },
+    "set_promo_code": {
+      "store": "cart_state",
+      "field": "promo_code"
+    },
+    "set_last_order": {
+      "store": "cart_state",
+      "field": "last_order"
+    }
+  },
+  "actors": {
+    "header_bar": {
+      "reads": [
+        "store_state",
+        "cart_state"
+      ],
+      "uses": [
+        "set_search",
+        "set_category",
+        "set_cart_open",
+        "set_section"
+      ]
+    },
+    "catalog_store": {
+      "reads": [
+        "store_state",
+        "cart_state"
+      ],
+      "uses": [
+        "list_catalog",
+        "list_reviews",
+        "submit_review",
+        "set_category",
+        "set_search",
+        "set_selected_sku",
+        "set_cart_items",
+        "set_wishlist",
+        "set_cart_open",
+        "set_section"
+      ]
+    },
+    "editorial_hub": {
+      "reads": [
+        "store_state"
+      ],
+      "uses": [
+        "list_catalog",
+        "subscribe_newsletter",
+        "set_category",
+        "set_selected_sku",
+        "set_section"
+      ]
+    },
+    "cart_drawer": {
+      "reads": [
+        "store_state",
+        "cart_state"
+      ],
+      "uses": [
+        "list_catalog",
+        "place_order",
+        "set_cart_open",
+        "set_cart_items",
+        "set_wishlist",
+        "set_promo_code",
+        "set_last_order",
+        "set_selected_sku"
+      ]
+    }
+  },
+  "operations": {
+    "list_catalog": {
+      "binding": "list_catalog",
+      "kind": "query",
+      "input": {
+        "record": "Empty"
+      },
+      "output": {
+        "record": "CatalogResponse"
+      },
+      "invalidates": []
+    },
+    "list_reviews": {
+      "binding": "list_reviews",
+      "kind": "query",
+      "input": {
+        "record": "Empty"
+      },
+      "output": {
+        "record": "ReviewsResponse"
+      },
+      "invalidates": []
+    },
+    "submit_review": {
+      "binding": "submit_review",
+      "kind": "mutation",
+      "input": {
+        "record": "ReviewDraft"
+      },
+      "output": {
+        "record": "ReviewReceipt"
+      },
+      "invalidates": [
+        {
+          "queries": [
+            "list_reviews"
+          ]
+        }
+      ]
+    },
+    "place_order": {
+      "binding": "place_order",
+      "kind": "mutation",
+      "input": {
+        "record": "OrderRequest"
+      },
+      "output": {
+        "record": "OrderReceipt"
+      },
+      "invalidates": []
+    },
+    "subscribe_newsletter": {
+      "binding": "subscribe_newsletter",
+      "kind": "mutation",
+      "input": {
+        "record": "NewsletterInput"
+      },
+      "output": {
+        "record": "NewsletterReceipt"
+      },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "list_catalog": {
+      "transport": "json",
+      "path": "/api/catalog"
+    },
+    "list_reviews": {
+      "transport": "json",
+      "path": "/api/reviews"
+    },
+    "submit_review": {
+      "transport": "json",
+      "path": "/api/reviews/submit"
+    },
+    "place_order": {
+      "transport": "json",
+      "path": "/api/checkout"
+    },
+    "subscribe_newsletter": {
+      "transport": "json",
+      "path": "/api/newsletter"
+    }
+  }
+}

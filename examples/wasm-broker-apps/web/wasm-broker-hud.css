@@ -1,0 +1,304 @@
+/* UIX-1 safe host HUD stylesheet: uses strictly reserved `lab-*` classes/IDs
+   and `--lab-*` custom properties. Zero inline styles required (CSP `style-src 'self'`). */
+
+:root {
+  --lab-broker-bar-h: 44px;
+  --lab-broker-bg: #0f172a;
+  --lab-broker-surface: rgba(15, 23, 42, 0.94);
+  --lab-broker-border: rgba(148, 163, 184, 0.22);
+  --lab-broker-text: #f1f5f9;
+  --lab-broker-muted: #94a3b8;
+  --lab-broker-emerald: #10b981;
+  --lab-broker-emerald-bg: rgba(16, 185, 129, 0.14);
+  --lab-broker-rose: #f43f5e;
+  --lab-broker-rose-bg: rgba(244, 63, 94, 0.16);
+  --lab-broker-sky: #38bdf8;
+  --lab-broker-sky-bg: rgba(56, 189, 248, 0.14);
+  --lab-broker-amber: #fbbf24;
+  --lab-broker-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --lab-broker-sans: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+
+body.lab-broker-body {
+  padding-top: var(--lab-broker-bar-h) !important;
+}
+
+body.lab-broker-body .sidebar {
+  top: var(--lab-broker-bar-h) !important;
+}
+
+/* ---- Top Ribbon Bar ---- */
+.lab-broker-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--lab-broker-bar-h);
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 12px;
+  background: var(--lab-broker-bg);
+  color: var(--lab-broker-text);
+  border-bottom: 1px solid var(--lab-broker-border);
+  box-shadow: 0 2px 10px rgba(2, 6, 23, 0.28);
+  font-family: var(--lab-broker-sans);
+  font-size: 12px;
+  line-height: 1.2;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.lab-broker-bar * {
+  box-sizing: border-box;
+}
+
+.lab-broker-left,
+.lab-broker-metrics,
+.lab-broker-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.lab-broker-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--lab-broker-text);
+  white-space: nowrap;
+  padding-right: 4px;
+}
+
+.lab-broker-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--lab-broker-emerald);
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.24);
+  flex-shrink: 0;
+}
+
+.lab-broker-dot-error {
+  background: var(--lab-broker-rose);
+  box-shadow: 0 0 0 3px rgba(244, 63, 94, 0.28);
+}
+
+.lab-broker-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid var(--lab-broker-border);
+  border-radius: 7px;
+  padding: 2px;
+}
+
+.lab-broker-tab {
+  color: var(--lab-broker-muted) !important;
+  text-decoration: none !important;
+  padding: 4px 9px !important;
+  border-radius: 5px !important;
+  font-weight: 500;
+  font-size: 11.5px;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.lab-broker-tab:hover {
+  color: var(--lab-broker-text) !important;
+  background: rgba(148, 163, 184, 0.14) !important;
+}
+
+.lab-broker-tab-active {
+  color: #ffffff !important;
+  background: #2563eb !important;
+  font-weight: 600;
+}
+
+/* ---- Metric Pills ---- */
+.lab-broker-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--lab-broker-border);
+  background: rgba(30, 41, 59, 0.72);
+  white-space: nowrap;
+  font-size: 11px;
+}
+
+.lab-broker-pill-label {
+  color: var(--lab-broker-muted);
+}
+
+.lab-broker-pill-val {
+  font-family: var(--lab-broker-mono);
+  font-weight: 700;
+  color: var(--lab-broker-text);
+}
+
+.lab-broker-pill-ui .lab-broker-pill-val {
+  color: var(--lab-broker-sky);
+}
+
+.lab-broker-pill-dispatch .lab-broker-pill-val {
+  color: var(--lab-broker-emerald);
+}
+
+.lab-broker-pill-blocked .lab-broker-pill-val {
+  color: var(--lab-broker-rose);
+}
+
+/* ---- Action Buttons ---- */
+.lab-broker-btn {
+  appearance: none;
+  border: 1px solid var(--lab-broker-border) !important;
+  border-radius: 6px !important;
+  padding: 4px 8px !important;
+  background: rgba(30, 41, 59, 0.9) !important;
+  color: var(--lab-broker-text) !important;
+  font-family: var(--lab-broker-sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.25;
+}
+
+.lab-broker-btn:hover {
+  background: rgba(51, 65, 85, 0.95) !important;
+  border-color: rgba(148, 163, 184, 0.45) !important;
+}
+
+.lab-broker-btn-attack {
+  border-color: rgba(244, 63, 94, 0.45) !important;
+  background: rgba(244, 63, 94, 0.14) !important;
+  color: #fda4af !important;
+}
+
+.lab-broker-btn-attack:hover {
+  background: rgba(244, 63, 94, 0.26) !important;
+  color: #ffffff !important;
+}
+
+/* ---- Collapsible Bottom-Right Verdict Drawer ---- */
+.lab-broker-drawer {
+  position: fixed;
+  right: 12px;
+  bottom: 10px;
+  width: 355px;
+  max-width: calc(100vw - 24px);
+  z-index: 2147482999;
+  background: var(--lab-broker-surface);
+  color: var(--lab-broker-text);
+  border: 1px solid var(--lab-broker-border);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+  font-family: var(--lab-broker-sans);
+  font-size: 11px;
+  backdrop-filter: blur(8px);
+  overflow: hidden;
+}
+
+.lab-broker-drawer.lab-broker-collapsed {
+  display: none;
+}
+
+.lab-broker-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--lab-broker-border);
+  background: rgba(30, 41, 59, 0.7);
+}
+
+.lab-broker-drawer-title {
+  font-weight: 700;
+  font-size: 11px;
+  color: var(--lab-broker-text);
+}
+
+.lab-broker-drawer-meta {
+  font-family: var(--lab-broker-mono);
+  font-size: 10px;
+  color: var(--lab-broker-muted);
+}
+
+.lab-broker-drawer-close {
+  appearance: none;
+  border: none !important;
+  background: transparent !important;
+  color: var(--lab-broker-muted) !important;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 5px !important;
+  cursor: pointer;
+}
+
+.lab-broker-drawer-close:hover {
+  color: var(--lab-broker-text) !important;
+}
+
+.lab-broker-log {
+  list-style: none;
+  margin: 0;
+  padding: 5px 7px;
+  max-height: 128px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lab-broker-log-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(30, 41, 59, 0.55);
+  font-family: var(--lab-broker-mono);
+  font-size: 10px;
+  line-height: 1.25;
+}
+
+.lab-broker-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 700;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+.lab-broker-badge-dispatch {
+  background: var(--lab-broker-emerald-bg);
+  color: var(--lab-broker-emerald);
+}
+
+.lab-broker-badge-denied {
+  background: var(--lab-broker-rose-bg);
+  color: #fda4af;
+}
+
+.lab-broker-log-path {
+  color: var(--lab-broker-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.lab-broker-log-us {
+  color: var(--lab-broker-muted);
+  flex-shrink: 0;
+}

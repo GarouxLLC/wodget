@@ -1,0 +1,217 @@
+module {
+  export component BrandMark {
+    view {
+      <svg viewBox="0 0 36 36" width="34" height="34" fill="none">
+        <path d="M10 2 H26 Q34 2 34 10 V26 Q34 34 26 34 H10 Q2 34 2 26 V10 Q2 2 10 2 Z" fill="#1b4d3e"></path>
+        <polygon points="7,26 16,11 23,21 26,16 30,26" fill="#f4f1ea"></polygon>
+        <circle cx="25" cy="10" r="2.6" fill="#f2be7a"></circle>
+      </svg>
+    }
+  }
+
+  export component SearchGlyph {
+    view {
+      <svg viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8">
+        <circle cx="8" cy="8" r="5.2"></circle>
+        <line x1="12" y1="12" x2="16" y2="16"></line>
+      </svg>
+    }
+  }
+
+  export component BagGlyph {
+    view {
+      <svg viewBox="0 0 20 20" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7">
+        <path d="M4 7h12l-1 10H5L4 7z"></path>
+        <path d="M7.5 7V5.2a2.5 2.5 0 0 1 5 0V7"></path>
+      </svg>
+    }
+  }
+
+  export component HeartGlyph {
+    prop filled: bool;
+    view {
+      {#if filled}
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="currentColor">
+          <path d="M10 17.2l-1.2-1.1C4.4 12.2 2 9.9 2 6.8A4.2 4.2 0 0 1 6.2 2.6c1.5 0 2.9.7 3.8 1.9a4.7 4.7 0 0 1 3.8-1.9A4.2 4.2 0 0 1 18 6.8c0 3.1-2.4 5.4-6.8 9.3L10 17.2z"></path>
+        </svg>
+      {:else}
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7">
+          <path d="M10 16.5l-1.1-1C4.7 11.8 2.5 9.6 2.5 6.8A3.8 3.8 0 0 1 6.3 3c1.4 0 2.7.7 3.7 1.9A4.4 4.4 0 0 1 13.7 3a3.8 3.8 0 0 1 3.8 3.8c0 2.8-2.2 5-6.4 8.7l-1.1 1z"></path>
+        </svg>
+      {/if}
+    }
+  }
+
+  export component HeroScene {
+    view {
+      <svg class="hero-svg" viewBox="0 0 420 270" width="420" height="270" fill="none" aria-label="Featured Northridge technical pack and ED optics illustration">
+        <rect x="0" y="0" width="420" height="270" fill="#e8e2d5"></rect>
+        <circle cx="332" cy="64" r="44" fill="#f3d6a7"></circle>
+        <polygon points="0,215 95,118 175,188 265,98 375,192 420,152 420,270 0,270" fill="#d3c9b7"></polygon>
+        <polygon points="0,240 120,164 230,224 330,154 420,226 420,270 0,270" fill="#bfb49f"></polygon>
+
+        <path d="M92 54 H158 Q186 54 186 82 V202 Q186 230 158 230 H92 Q64 230 64 202 V82 Q64 54 92 54 Z" fill="#1b4d3e" stroke="#12342a" stroke-width="3"></path>
+        <rect x="80" y="72" width="90" height="58" fill="#266451"></rect>
+        <line x1="80" y1="106" x2="170" y2="106" stroke="#f2be7a" stroke-width="3"></line>
+        <rect x="116" y="100" width="18" height="14" fill="#171614"></rect>
+        <rect x="84" y="142" width="82" height="68" fill="#153c30"></rect>
+        <line x1="98" y1="160" x2="152" y2="160" stroke="#e3dcd0" stroke-width="2.5"></line>
+        <line x1="98" y1="176" x2="152" y2="176" stroke="#e3dcd0" stroke-width="2.5"></line>
+        <path d="M98 54 C98 34, 152 34, 152 54" stroke="#171614" stroke-width="6"></path>
+        <rect x="52" y="104" width="12" height="72" fill="#143a2e"></rect>
+        <rect x="186" y="104" width="12" height="72" fill="#143a2e"></rect>
+
+        <path d="M244 114 H266 Q282 114 282 130 V204 Q282 220 266 220 H244 Q228 220 228 204 V130 Q228 114 244 114 Z" fill="#23221f" stroke="#171614" stroke-width="3"></path>
+        <path d="M320 114 H342 Q358 114 358 130 V204 Q358 220 342 220 H320 Q304 220 304 204 V130 Q304 114 320 114 Z" fill="#23221f" stroke="#171614" stroke-width="3"></path>
+        <rect x="276" y="142" width="34" height="32" fill="#46423b"></rect>
+        <circle cx="293" cy="158" r="9" fill="#c2542d"></circle>
+        <circle cx="255" cy="192" r="19" fill="#102923" stroke="#9ec5b9" stroke-width="3"></circle>
+        <circle cx="331" cy="192" r="19" fill="#102923" stroke="#9ec5b9" stroke-width="3"></circle>
+        <circle cx="250" cy="186" r="5" fill="#d9efe8"></circle>
+        <circle cx="326" cy="186" r="5" fill="#d9efe8"></circle>
+        <rect x="238" y="102" width="34" height="14" fill="#3a3731"></rect>
+        <rect x="314" y="102" width="34" height="14" fill="#3a3731"></rect>
+
+        <rect x="218" y="228" width="160" height="24" fill="#171614"></rect>
+        <text class="svg-badge-text" x="298" y="244" text-anchor="middle" fill="#f4f1ea">AUTUMN FIELD EDITION</text>
+      </svg>
+    }
+  }
+
+  export component ProductArt {
+    prop kind: text;
+    prop tone: text;
+    prop large: bool;
+    view {
+      <div class={"art-wrap tone-" + tone}>
+        {#if kind == "pack"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="24" y="142" width="172" height="10" fill="#dfd7c8"></rect>
+            <path d="M84 30 C84 14, 136 14, 136 30" stroke="#2a2824" stroke-width="6"></path>
+            <path class="svg-body" d="M78 28 H142 Q164 28 164 50 V124 Q164 146 142 146 H78 Q56 146 56 124 V50 Q56 28 78 28 Z" fill="#1b4d3e" stroke="#1d1b18" stroke-width="2.5"></path>
+            <rect class="svg-trim" x="46" y="64" width="10" height="58" fill="#266451"></rect>
+            <rect class="svg-trim" x="164" y="64" width="10" height="58" fill="#266451"></rect>
+            <rect class="svg-trim" x="70" y="42" width="80" height="38" fill="#266451"></rect>
+            <line x1="70" y1="88" x2="150" y2="88" stroke="#f2be7a" stroke-width="3"></line>
+            <rect x="102" y="81" width="16" height="14" fill="#171614"></rect>
+            <rect x="74" y="100" width="72" height="34" fill="#171614"></rect>
+            <line x1="86" y1="112" x2="134" y2="112" stroke="#e8e2d5" stroke-width="2"></line>
+            <line x1="86" y1="122" x2="134" y2="122" stroke="#e8e2d5" stroke-width="2"></line>
+          </svg>
+        {/if}
+        {#if kind == "duffle"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="24" y="140" width="172" height="10" fill="#dfd7c8"></rect>
+            <path d="M72 56 C78 24, 142 24, 148 56" stroke="#1f1d1a" stroke-width="6"></path>
+            <path class="svg-body" d="M52 54 H168 Q192 54 192 78 V118 Q192 142 168 142 H52 Q28 142 28 118 V78 Q28 54 52 54 Z" fill="#1b4d3e" stroke="#1d1b18" stroke-width="2.5"></path>
+            <rect class="svg-trim" x="64" y="54" width="14" height="88" fill="#266451"></rect>
+            <rect class="svg-trim" x="142" y="54" width="14" height="88" fill="#266451"></rect>
+            <line x1="42" y1="78" x2="178" y2="78" stroke="#f2be7a" stroke-width="3"></line>
+            <rect x="92" y="88" width="36" height="34" fill="#171614"></rect>
+            <circle cx="110" cy="105" r="5" fill="#f2be7a"></circle>
+          </svg>
+        {/if}
+        {#if kind == "binocular"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="26" y="142" width="168" height="10" fill="#dfd7c8"></rect>
+            <path class="svg-body" d="M66 34 H82 Q96 34 96 48 V126 Q96 140 82 140 H66 Q52 140 52 126 V48 Q52 34 66 34 Z" fill="#262522" stroke="#171614" stroke-width="2.5"></path>
+            <path class="svg-body" d="M138 34 H154 Q168 34 168 48 V126 Q168 140 154 140 H138 Q124 140 124 126 V48 Q124 34 138 34 Z" fill="#262522" stroke="#171614" stroke-width="2.5"></path>
+            <rect class="svg-trim" x="92" y="64" width="36" height="30" fill="#46423b"></rect>
+            <circle cx="110" cy="79" r="9" fill="#c2542d"></circle>
+            <rect x="60" y="24" width="28" height="12" fill="#2d2a26"></rect>
+            <rect x="132" y="24" width="28" height="12" fill="#2d2a26"></rect>
+            <circle cx="74" cy="112" r="16" fill="#0f2822" stroke="#9ec5b9" stroke-width="3"></circle>
+            <circle cx="146" cy="112" r="16" fill="#0f2822" stroke="#9ec5b9" stroke-width="3"></circle>
+            <circle cx="69" cy="107" r="4" fill="#d9efe8"></circle>
+            <circle cx="141" cy="107" r="4" fill="#d9efe8"></circle>
+          </svg>
+        {/if}
+        {#if kind == "monocular"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="26" y="140" width="168" height="10" fill="#dfd7c8"></rect>
+            <rect class="svg-body" x="34" y="54" width="128" height="60" fill="#262522" stroke="#171614" stroke-width="2.5"></rect>
+            <rect class="svg-trim" x="150" y="44" width="36" height="80" fill="#46423b" stroke="#171614" stroke-width="2.5"></rect>
+            <rect x="74" y="54" width="22" height="60" fill="#c2542d"></rect>
+            <circle cx="168" cy="84" r="22" fill="#102923" stroke="#9ec5b9" stroke-width="3"></circle>
+            <circle cx="162" cy="78" r="6" fill="#d9efe8"></circle>
+            <rect x="22" y="66" width="16" height="36" fill="#2d2a26"></rect>
+          </svg>
+        {/if}
+        {#if kind == "headphone"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="30" y="142" width="160" height="10" fill="#dfd7c8"></rect>
+            <path class="svg-stroke-trim" d="M56 102 C56 32, 164 32, 164 102" stroke="#4a463f" stroke-width="11"></path>
+            <path d="M62 98 C62 42, 158 42, 158 98" stroke="#171614" stroke-width="3"></path>
+            <rect class="svg-body" x="38" y="84" width="32" height="56" fill="#262522" stroke="#171614" stroke-width="2.5"></rect>
+            <rect class="svg-body" x="150" y="84" width="32" height="56" fill="#262522" stroke="#171614" stroke-width="2.5"></rect>
+            <rect x="64" y="90" width="10" height="44" fill="#23221f"></rect>
+            <rect x="146" y="90" width="10" height="44" fill="#23221f"></rect>
+            <circle cx="54" cy="112" r="7" fill="#f2be7a"></circle>
+            <circle cx="166" cy="112" r="7" fill="#f2be7a"></circle>
+          </svg>
+        {/if}
+        {#if kind == "recorder"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="28" y="142" width="164" height="10" fill="#dfd7c8"></rect>
+            <rect class="svg-body" x="44" y="42" width="132" height="96" fill="#262522" stroke="#171614" stroke-width="2.5"></rect>
+            <rect x="58" y="54" width="104" height="34" fill="#171614"></rect>
+            <polyline points="66,76 78,64 88,78 100,60 112,78 124,62 136,76 150,68" stroke="#f2be7a" stroke-width="2.5" fill="none"></polyline>
+            <circle class="svg-trim" cx="74" cy="112" r="13" fill="#46423b" stroke="#171614" stroke-width="2"></circle>
+            <circle cx="110" cy="112" r="13" fill="#c2542d" stroke="#171614" stroke-width="2"></circle>
+            <circle class="svg-trim" cx="146" cy="112" r="13" fill="#46423b" stroke="#171614" stroke-width="2"></circle>
+            <line x1="74" y1="112" x2="74" y2="103" stroke="#ffffff" stroke-width="2"></line>
+            <line x1="146" y1="112" x2="152" y2="105" stroke="#ffffff" stroke-width="2"></line>
+          </svg>
+        {/if}
+        {#if kind == "lantern"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="38" y="142" width="144" height="10" fill="#dfd7c8"></rect>
+            <path d="M84 40 C84 18, 136 18, 136 40" stroke="#2d2a26" stroke-width="4"></path>
+            <rect class="svg-body" x="72" y="38" width="76" height="16" fill="#1b4d3e" stroke="#171614" stroke-width="2"></rect>
+            <rect x="76" y="54" width="68" height="62" fill="#fdf1d2" stroke="#171614" stroke-width="2"></rect>
+            <circle cx="110" cy="85" r="18" fill="#f6c768"></circle>
+            <circle cx="110" cy="85" r="8" fill="#ffffff"></circle>
+            <rect class="svg-trim" x="68" y="116" width="84" height="26" fill="#266451" stroke="#171614" stroke-width="2"></rect>
+            <circle cx="110" cy="129" r="5" fill="#c2542d"></circle>
+          </svg>
+        {/if}
+        {#if kind == "power"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="26" y="140" width="168" height="10" fill="#dfd7c8"></rect>
+            <rect x="64" y="32" width="92" height="18" fill="#23221f"></rect>
+            <rect class="svg-body" x="38" y="46" width="144" height="94" fill="#1b4d3e" stroke="#171614" stroke-width="2.5"></rect>
+            <rect x="54" y="62" width="64" height="40" fill="#171614"></rect>
+            <text class="svg-meter-text" x="86" y="88" text-anchor="middle" fill="#8ce0b9">98%</text>
+            <rect class="svg-trim" x="130" y="64" width="36" height="16" fill="#266451"></rect>
+            <rect class="svg-trim" x="130" y="86" width="36" height="16" fill="#266451"></rect>
+            <rect x="54" y="112" width="112" height="14" fill="#c2542d"></rect>
+          </svg>
+        {/if}
+        {#if kind == "lamp"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="34" y="142" width="152" height="10" fill="#dfd7c8"></rect>
+            <polygon points="104,68 178,68 192,138 92,138" fill="#f9e6b8"></polygon>
+            <rect class="svg-body" x="50" y="128" width="84" height="14" fill="#262522" stroke="#171614" stroke-width="2"></rect>
+            <line class="svg-stroke-trim" x1="78" y1="128" x2="96" y2="44" stroke="#4a463f" stroke-width="7"></line>
+            <line class="svg-stroke-trim" x1="96" y1="44" x2="142" y2="56" stroke="#4a463f" stroke-width="7"></line>
+            <circle cx="96" cy="44" r="7" fill="#c2542d"></circle>
+            <rect class="svg-body" x="114" y="48" width="64" height="20" fill="#262522" stroke="#171614" stroke-width="2"></rect>
+          </svg>
+        {/if}
+        {#if kind == "pad"}
+          <svg viewBox="0 0 220 170" width={if large then 300 else 196} height={if large then 230 else 152} fill="none">
+            <rect x="26" y="140" width="168" height="10" fill="#dfd7c8"></rect>
+            <rect class="svg-body" x="34" y="46" width="152" height="92" fill="#262522" stroke="#171614" stroke-width="2.5"></rect>
+            <rect x="48" y="60" width="26" height="24" fill="#f4f1ea"></rect>
+            <rect x="80" y="60" width="26" height="24" fill="#f4f1ea"></rect>
+            <rect x="112" y="60" width="26" height="24" fill="#f4f1ea"></rect>
+            <circle cx="160" cy="72" r="14" fill="#c2542d" stroke="#171614" stroke-width="2"></circle>
+            <rect class="svg-trim" x="48" y="92" width="26" height="28" fill="#46423b"></rect>
+            <rect x="80" y="92" width="58" height="28" fill="#f4f1ea"></rect>
+            <rect x="146" y="92" width="26" height="28" fill="#f2be7a"></rect>
+          </svg>
+        {/if}
+      </div>
+    }
+  }
+}

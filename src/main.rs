@@ -57,6 +57,24 @@ fn run_with_args(
     let flow_contract = contract_flags
         .first()
         .map(|flag| PathBuf::from(flag.trim_start_matches("--flow-contract=")));
+    let mut value_profile = None;
+    while let Some(index) = args.iter().position(|s| s.starts_with("--value-profile=")) {
+        if value_profile.is_some() {
+            return Err("--value-profile must be supplied at most once".into());
+        }
+        value_profile = Some(
+            match args
+                .remove(index)
+                .split_once('=')
+                .expect("selected value-profile flag")
+                .1
+            {
+                "bounded" => wodget::wasm::ValueProfile::Bounded,
+                "complete" => wodget::wasm::ValueProfile::Complete,
+                _ => return Err("--value-profile requires bounded or complete".into()),
+            },
+        );
+    }
     let requested_application_base = args.iter().any(|a| a.starts_with("--application-base="));
     let application_base = if let Some(index) = args
         .iter()
@@ -68,11 +86,78 @@ fn run_with_args(
         wodget::web::ApplicationBase::default()
     };
     let mut profile = wodget::web::profile::Profile::Legacy;
-    let requested_profile = args.iter().any(|a| a.starts_with("--target-profile="));
-    if let Some(index) = args.iter().position(|a| a.starts_with("--target-profile=")) {
+    let requested_profile = args
+        .iter()
+        .any(|a| a.starts_with("--target-profile=") || a.starts_with("--profile="));
+    if let Some(index) = args
+        .iter()
+        .position(|a| a.starts_with("--target-profile=") || a.starts_with("--profile="))
+    {
         let option = args.remove(index);
-        profile =
-            wodget::web::profile::Profile::parse(option.trim_start_matches("--target-profile="))?;
+        let raw = option
+            .strip_prefix("--target-profile=")
+            .or_else(|| option.strip_prefix("--profile="))
+            .unwrap_or_default();
+        profile = wodget::web::profile::Profile::parse(raw)?;
+    }
+    let mut target_wasm = false;
+    let mut requested_target = false;
+    if let Some(index) = args.iter().position(|a| a.starts_with("--target=")) {
+        requested_target = true;
+        let option = args.remove(index);
+        match option.trim_start_matches("--target=") {
+            "wasm" => target_wasm = true,
+            "web" => target_wasm = false,
+            other => {
+                return Err(format!("unsupported --target={other}; expected web or wasm").into());
+            }
+        }
+    }
+    let mut wasm_embed = false;
+    if let Some(index) = args.iter().position(|a| a == "--embed") {
+        args.remove(index);
+        wasm_embed = true;
+    }
+    let runtime_dir = if let Some(index) = args.iter().position(|a| a.starts_with("--runtime-dir="))
+    {
+        let option = args.remove(index);
+        Some(PathBuf::from(option.trim_start_matches("--runtime-dir=")))
+    } else {
+        None
+    };
+    let provider_package = if let Some(index) = args
+        .iter()
+        .position(|a| a.starts_with("--provider-package="))
+    {
+        let option = args.remove(index);
+        Some(PathBuf::from(
+            option.trim_start_matches("--provider-package="),
+        ))
+    } else {
+        None
+    };
+    let provider_approval = if let Some(index) = args
+        .iter()
+        .position(|a| a.starts_with("--provider-approval="))
+    {
+        let option = args.remove(index);
+        Some(PathBuf::from(
+            option.trim_start_matches("--provider-approval="),
+        ))
+    } else {
+        None
+    };
+    if provider_package.is_some() != provider_approval.is_some() {
+        return Err("--provider-package and --provider-approval must be supplied together".into());
+    }
+    let mut provider_plans: Vec<PathBuf> = Vec::new();
+    while let Some(index) = args.iter().position(|a| a.starts_with("--provider-plan=")) {
+        let option = args.remove(index);
+        let raw = option.trim_start_matches("--provider-plan=");
+        if raw.is_empty() {
+            return Err("--provider-plan requires a file path".into());
+        }
+        provider_plans.push(PathBuf::from(raw));
     }
     let project_root = if args.first().is_some_and(|a| a == "--root") {
         if args.len() < 3 {
@@ -84,13 +169,63 @@ fn run_with_args(
     } else {
         None
     };
-    if application_base.as_str() != "/"
+    let is_wasm_command = args.first().is_some_and(|command| {
+        command == "compile-wasm"
+            || command == "compile-wasm-embed"
+            || (target_wasm
+                && (command == "compile"
+                    || command == "compile-web"
+                    || command == "providers-compile"))
+    });
+    if value_profile.is_some() && !is_wasm_command {
+        return Err("--value-profile requires a WASM compile target".into());
+    }
+    if (wasm_embed
+        || runtime_dir.is_some()
+        || provider_package.is_some()
+        || !provider_plans.is_empty())
+        && !is_wasm_command
+    {
+        return Err("--embed, --runtime-dir, --provider-package, --provider-approval and --provider-plan apply only to compile-wasm / compile-wasm-embed / --target=wasm".into());
+    }
+    if !provider_plans.is_empty()
+        && !args.first().is_some_and(|c| c == "providers-compile")
+        && provider_package.is_none()
+    {
+        return Err("--provider-plan requires --target=wasm providers-compile or --provider-package/--provider-approval".into());
+    }
+    if requested_target
         && !args.first().is_some_and(|command| {
-            ["compile", "compile-web", "compile-web-static"].contains(&command.as_str())
+            [
+                "compile",
+                "compile-web",
+                "compile-wasm",
+                "compile-wasm-embed",
+                "providers-compile",
+            ]
+            .contains(&command.as_str())
         })
     {
         return Err(
-            "--application-base applies to compile, compile-web and compile-web-static".into(),
+            "--target applies only to compile, compile-web, compile-wasm, compile-wasm-embed and providers-compile"
+                .into(),
+        );
+    }
+    if application_base.as_str() != "/"
+        && !args.first().is_some_and(|command| {
+            [
+                "compile",
+                "compile-web",
+                "compile-web-static",
+                "compile-wasm",
+                "compile-wasm-embed",
+                "providers-compile",
+            ]
+            .contains(&command.as_str())
+        })
+    {
+        return Err(
+            "--application-base applies to compile, compile-web, compile-web-static, compile-wasm, compile-wasm-embed and providers-compile".into(),
         );
     }
     if has_limits
@@ -99,6 +234,8 @@ fn run_with_args(
                 "compile",
                 "compile-web",
                 "compile-web-static",
+                "compile-wasm",
+                "compile-wasm-embed",
                 "check",
                 "ir",
                 "ast",
@@ -117,12 +254,57 @@ fn run_with_args(
         return Err("--limit applies to compiler commands and limits".into());
     }
     // A contract is never accepted and then left unchecked.
-    if flow_contract.is_some() && !args.first().is_some_and(|command| command == "check") {
+    let is_providers_compile = args.first().is_some_and(|c| c == "providers-compile");
+    if flow_contract.is_some()
+        && !args.first().is_some_and(|command| command == "check")
+        && (!is_wasm_command || is_providers_compile)
+    {
         return Err(
-            "--flow-contract applies only to check; no other command reads a flow contract".into(),
+            "--flow-contract applies only to check, compile-wasm, and compile-wasm-embed; providers-compile does not accept --flow-contract".into(),
         );
     }
     match args.as_slice() {
+        [command, source, policy, package, approval, out]
+            if command == "providers-compile" && target_wasm =>
+        {
+            if flow_contract.is_some() {
+                return Err(
+                    "--flow-contract is not supported together with --target=wasm providers-compile"
+                        .into(),
+                );
+            }
+            use wodget::providers::neutral::{admission, files};
+            let error = |e| format!("provider metadata rejected: {e:?}");
+            let policy = admission::read_language_policy(&files::read(std::path::Path::new(policy))?)?;
+            let inputs = admission::Inputs::parse(&files::read(std::path::Path::new(package))?).map_err(error)?;
+            let approval = admission::parse_policy(&files::read(std::path::Path::new(approval))?).map_err(error)?;
+            let neutral_plans = load_neutral_plans(&provider_plans)?;
+            let linked = source_files::load(std::path::Path::new(source), project_root.as_deref())?;
+            let options = wodget::wasm::WasmEmitOptions {
+                value_profile,
+                base: application_base,
+                embed: wasm_embed,
+                runtime_dir,
+                neutral_plans,
+                ..wodget::wasm::WasmEmitOptions::default()
+            };
+            let bundle = wodget::wasm::compile_wasm_neutral_linked(
+                &linked, &policy, profile, &inputs, &approval, &options,
+            )?;
+            bundle.write_to(&PathBuf::from(out))?;
+            for warning in &bundle.warnings {
+                println!("warning: {warning}");
+            }
+            let fc = &bundle.manifest.flow_contract;
+            let mode = if wasm_embed { "embed" } else { "standalone" };
+            println!(
+                "Compiled provider-neutral WASM ({mode}) bundle into {out} ({} B app.wir, 0 B app.js, 0 B ses.js); flow contract {}: {} ({} rules).",
+                bundle.app_wir.len(),
+                fc.contract_identity,
+                fc.status,
+                fc.rule_count
+            );
+        }
         [command, experimental, source, policy, package, approval, build, material_root, out] if command == "providers-compile" && experimental == "--experimental" => {
             if requested_application_base {
                 return Err("--application-base is not supported by provider-neutral module builds".into());
@@ -241,6 +423,112 @@ fn run_with_args(
             wodget::web::static_execution::emit_at(&checked,bytes.as_deref(), &application_base)?.write_to(&PathBuf::from(out))?;
             println!("Compiled static checked web assets into {out}");
         }
+        [command, source, policy, out]
+            if command == "compile-wasm"
+                || command == "compile-wasm-embed"
+                || (target_wasm && (command == "compile" || command == "compile-web")) =>
+        {
+            let embed = wasm_embed || command == "compile-wasm-embed";
+            let options = wodget::wasm::WasmEmitOptions {
+                value_profile,
+                base: application_base,
+                embed,
+                runtime_dir,
+                ..wodget::wasm::WasmEmitOptions::default()
+            };
+            let bundle = if let (Some(pkg_path), Some(app_path)) =
+                (provider_package, provider_approval)
+            {
+                if flow_contract.is_some() {
+                    return Err(
+                        "--flow-contract is not yet supported together with --provider-package/--provider-approval"
+                            .into(),
+                    );
+                }
+                use wodget::providers::neutral::{admission, files};
+                let error = |e| format!("provider metadata rejected: {e:?}");
+                let policy =
+                    admission::read_language_policy(&files::read(std::path::Path::new(policy))?)?;
+                let inputs = admission::Inputs::parse(&files::read(&pkg_path)?).map_err(error)?;
+                let approval =
+                    admission::parse_policy(&files::read(&app_path)?).map_err(error)?;
+                let neutral_plans = load_neutral_plans(&provider_plans)?;
+                let linked =
+                    source_files::load(std::path::Path::new(source), project_root.as_deref())?;
+                let neutral_options = wodget::wasm::WasmEmitOptions {
+                    neutral_plans,
+                    ..options
+                };
+                wodget::wasm::compile_wasm_neutral_linked(
+                    &linked,
+                    &policy,
+                    profile,
+                    &inputs,
+                    &approval,
+                    &neutral_options,
+                )?
+            } else {
+                let policy = Policy::from_json(&fs::read_to_string(policy)?)?;
+                let linked =
+                    source_files::load(std::path::Path::new(source), project_root.as_deref())?;
+                let parsed_contract = if let Some(path) = flow_contract {
+                    Some(
+                        wodget::flow_contract::Contract::from_boundary(Some(&fs::read_to_string(
+                            path,
+                        )?))
+                        .map_err(|error| error.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let contract_opts = parsed_contract
+                    .as_ref()
+                    .map(wodget::check::ContractOptions::new);
+                match wodget::wasm::compile_wasm_linked(
+                    &linked,
+                    &policy,
+                    profile,
+                    contract_opts,
+                    &options,
+                ) {
+                    Ok(bundle) => bundle,
+                    Err(failure) => {
+                        let Some(report) = failure.report else {
+                            return Err(failure.diagnostic.into());
+                        };
+                        for diagnostic in &report.diagnostics {
+                            eprintln!("{diagnostic}");
+                            for related in &diagnostic.related {
+                                eprintln!(
+                                    "  {}:{}:{}: {}",
+                                    related.source.as_deref().unwrap_or("source"),
+                                    related.line,
+                                    related.column,
+                                    related.message
+                                );
+                            }
+                        }
+                        for rule in &report.rules {
+                            eprintln!("rule {}: {}", rule.id, rule.status.name());
+                        }
+                        return Err("flow contract check failed".into());
+                    }
+                }
+            };
+            bundle.write_to(&PathBuf::from(out))?;
+            for warning in &bundle.warnings {
+                println!("warning: {warning}");
+            }
+            let fc = &bundle.manifest.flow_contract;
+            let mode = if embed { "embed" } else { "standalone" };
+            println!(
+                "Compiled WASM ({mode}) bundle into {out} ({} B app.wir, 0 B app.js, 0 B ses.js); flow contract {}: {} ({} rules).",
+                bundle.app_wir.len(),
+                fc.contract_identity,
+                fc.status,
+                fc.rule_count
+            );
+        }
         [command, source, policy, out] if command == "compile" || command == "compile-web" => {
             let policy=Policy::from_json(&fs::read_to_string(policy)?)?;
             let linked=source_files::load(std::path::Path::new(source),project_root.as_deref())?;let artifacts=linked.compile_profile_at(&policy,command=="compile",profile, &application_base)?;
@@ -264,9 +552,26 @@ fn run_with_args(
             }
             println!("{} C1 obligations: contracts and source paths valid; no proofs executed.", rows.len());
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
+}
+
+fn load_neutral_plans(
+    paths: &[PathBuf],
+) -> Result<
+    std::collections::BTreeMap<String, wodget::providers::neutral::plans::CheckedPlan>,
+    Box<dyn std::error::Error>,
+> {
+    use wodget::providers::neutral::{files, plans};
+    let mut map = std::collections::BTreeMap::new();
+    for path in paths {
+        let raw = files::read(path)?;
+        let checked = plans::parse(&raw)
+            .map_err(|e| format!("provider plan `{}` rejected: {e:?}", path.display()))?;
+        map.insert(checked.digest().to_owned(), checked);
+    }
+    Ok(map)
 }
 /// The contract part of a status line: the identity of the contract the
 /// compilation was given and its status. `checked` says every rule of the

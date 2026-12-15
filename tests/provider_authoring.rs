@@ -70,6 +70,7 @@ fn fixture() -> (
         codec: "pn_value1".into(),
         implementation_digest: "a".repeat(64),
         source_digest: None,
+        allowed_imports: vec![],
         delivery: abi::Delivery::Runtime,
         trust: abi::Trust::TrustedHost,
         instance_scope: abi::InstanceScope::Invocation,

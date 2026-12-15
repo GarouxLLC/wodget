@@ -1,0 +1,2132 @@
+//! Deterministic WASM bundle manifest, broker policy derivation, and
+//! flow-contract / capability metadata.
+
+use crate::{
+    Diagnostic,
+    ast::{OperationKind, Type},
+    backends::wasm::{dom_shell::DomShellFeatures, ir_encode::WIR_VERSION},
+    backends::web::{ApplicationBase, navigation, profile::Profile},
+    boundary::{admission as boundary, model::FailureCode},
+    check::{Checked, Policy},
+    providers::{
+        Transport,
+        neutral::{
+            abi::Trust,
+            admission::ProviderChecked,
+            contract::{Direction, EffectFamily, Kind as NeutralKind},
+            fetch_profile::{
+                Execution, Reason as FetchProfileReason, Status as FetchProfileStatus,
+                WasmClassification, build_wasm_report, classify_wasm_checked, classify_wasm_trusts,
+            },
+            plans::{
+                CheckedPlan, Constraint as NeutralConstraint, Credentials as NeutralCredentials,
+                Header as NeutralHeader, Method as NeutralMethod, Segment as NeutralSegment,
+                Verdict as NeutralVerdict,
+            },
+        },
+        wire,
+    },
+};
+use fetch_boundary_checked::{
+    dispatch::{FieldRule, Plan},
+    effect_plan::{Effect, Grant, Policy as BrokerPolicy, Verdict, check_plan},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Schema version for `manifest.json` emitted by the first-class WASM backend.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+pub const ORIGIN_NONE: usize = 0;
+pub const ORIGIN_SAME: usize = 1;
+pub const ACTOR_DEFAULT: usize = 1;
+
+pub const CHANNEL_PATH: u8 = 0;
+pub const CHANNEL_QUERY: u8 = 1;
+pub const CHANNEL_HEADER: u8 = 2;
+
+pub const METHOD_GET: u8 = 0;
+pub const METHOD_POST: u8 = 1;
+pub const METHOD_PUT: u8 = 2;
+pub const METHOD_PATCH: u8 = 3;
+pub const METHOD_DELETE: u8 = 4;
+pub const METHOD_NONE: u8 = 255;
+
+pub const CREDENTIALS_NONE: u8 = 255;
+
+const DEFAULT_JSON_RESPONSE_BYTES: usize = 1_048_576;
+const WIRE_MAX_ROUTE_URL_BYTES: usize = 8192;
+
+pub const KIND_QUERY: u8 = 0;
+pub const KIND_MUTATION: u8 = 1;
+pub const KIND_STREAM: u8 = 2;
+
+/// Byte length and lowercase hex SHA-256 digest of a single emitted artifact.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactDigest {
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+/// Relative URLs/paths to the WASM runtime modules and app artifacts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeRefs {
+    pub actor_wasm: String,
+    pub broker_wasm: String,
+    pub wir: String,
+    pub css: String,
+    pub dom_shell: String,
+}
+
+/// Flow-contract check status and canonical identity recorded in `manifest.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlowContractManifest {
+    pub schema_version: u32,
+    pub contract_identity: String,
+    pub status: String,
+    pub rule_count: usize,
+}
+
+/// Declared or approved capability binding entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityBindingEntry {
+    pub binding: String,
+    pub operations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actors: Vec<String>,
+    pub trust: String,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_imports: Vec<String>,
+}
+
+/// Declared and approved capability bindings for a WASM bundle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityManifest {
+    pub declared: Vec<CapabilityBindingEntry>,
+    pub approved: Vec<CapabilityBindingEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGrant {
+    pub actor: usize,
+    pub capability: usize,
+    pub binding: usize,
+    pub export: usize,
+    pub plan: usize,
+    pub kind: u8,
+}
+
+impl From<Grant> for WireGrant {
+    fn from(g: Grant) -> Self {
+        Self {
+            actor: g.actor,
+            capability: g.capability,
+            binding: g.binding,
+            export: g.export,
+            plan: g.plan,
+            kind: g.kind,
+        }
+    }
+}
+
+/// Per-actor broker grant binding an actor (`actor_idx + 1`) and operation to
+/// its exact `declared_slot`, `approved_slot`, and `route_slot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorGrantEntry {
+    pub actor: usize,
+    pub actor_name: String,
+    pub operation: String,
+    pub route_slot: usize,
+    pub declared_slot: usize,
+    pub approved_slot: usize,
+    pub grant: WireGrant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireFieldRule {
+    pub name: usize,
+    pub channel: u8,
+    pub max_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WirePlan {
+    pub origin: usize,
+    pub method: u8,
+    pub credentials: u8,
+    pub request_bytes: usize,
+    pub fields: Vec<WireFieldRule>,
+}
+
+/// Lowered parameter mapping for a `Transport::Wire` route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireParamMapping {
+    pub field: String,
+    pub location: String,
+    pub name: String,
+}
+
+/// Lowered request body projection for a `Transport::Wire` route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireBodyPlan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
+    pub nonempty: bool,
+}
+
+/// Lowered status-to-variant response rule for `Transport::Wire` v2 routes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireResponseRule {
+    pub status: u16,
+    pub variant: String,
+    pub body: String,
+    pub effect: String,
+}
+
+/// Full lowered `Transport::Wire` request/response plan emitted in `manifest.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRequestPlan {
+    pub schema_version: u32,
+    pub path_template: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<WireParamMapping>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<WireBodyPlan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub responses: Vec<WireResponseRule>,
+    pub response_bytes: usize,
+}
+
+/// Canonical query parameter specification carried on [`RouteRule`] so both
+/// broker `FieldRule`s and `URLSearchParams` derive from one finalized descriptor.
+///
+/// - Neutral plan query keys and non-optional Wire query keys are `required: true`
+///   (missing/`null` rejected before broker `Issue`; present empty `""` sends `b""`
+///   and appends `k=`).
+/// - Wire `option<T>` query keys are `required: false` (absent sends printable ASCII
+///   `b"-"` and omits from URL; present incl. `""` sends `b"=" + utf8(val)` and
+///   appends `k=val`; broker `FieldRule.max_bytes = 1 + max_bytes`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryParamSpec {
+    pub name: String,
+    pub required: bool,
+    pub max_bytes: usize,
+}
+
+/// Lowered approved neutral response completion constraint matching
+/// `crate::providers::neutral::plans::Constraint`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralResponseCompletion {
+    /// `"ok"`, `"end"`, or `"failed"`.
+    pub tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+/// Lowered approved neutral HTTP response evaluator rule matching
+/// `crate::providers::neutral::plans::Rule`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralResponseRule {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    /// `"applied"`, `"not_applied"`, or `"indeterminate"`.
+    pub verdict: String,
+    pub completion: NeutralResponseCompletion,
+}
+
+/// Lowered approved neutral stream bounds matching
+/// `crate::providers::neutral::plans::StreamPlan` (transport chunk count & chunk
+/// byte limits), optional contract decoded item bound (`max_items`), and total
+/// response byte bound.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeutralStreamLimits {
+    pub max_chunks: usize,
+    pub max_chunk_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_items: Option<usize>,
+    pub max_bytes: usize,
+    pub staging_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteRule {
+    pub slot: usize,
+    pub binding: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_digest: Option<String>,
+    pub path: String,
+    pub method: String,
+    pub method_code: u8,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ndjson: bool,
+    pub operations: Vec<String>,
+    pub request_bytes: usize,
+    #[serde(default)]
+    pub response_bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_headers: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_params: Vec<QueryParamSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_limits: Option<NeutralStreamLimits>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub neutral_responses: Vec<NeutralResponseRule>,
+    pub grant: WireGrant,
+    pub plan: WirePlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wire_plan: Option<WireRequestPlan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostOpConfig {
+    pub adapter: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<serde_json::Value>,
+}
+
+/// Complete deterministic manifest emitted as `manifest.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WasmManifest {
+    pub schema_version: u32,
+    pub target: String,
+    pub profile: String,
+    pub title: String,
+    pub layout: String,
+    pub base_path: String,
+    pub actor_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actor_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actor_host_ops: Vec<Vec<String>>,
+    #[serde(default)]
+    pub value_profile: super::ValueProfile,
+    pub wir_version: u32,
+    pub runtime_profile: String,
+    pub needs_doc_engine: bool,
+    pub dom_shell_features: DomShellFeatures,
+    pub ses_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_digest: Option<String>,
+    pub artifacts: BTreeMap<String, ArtifactDigest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub assets: BTreeMap<String, crate::assets::bundle::AssetEntry>,
+    pub runtime: RuntimeRefs,
+    pub fetch_profile: WasmClassification,
+    pub flow_contract: FlowContractManifest,
+    pub capabilities: CapabilityManifest,
+    pub op_to_slot: BTreeMap<String, usize>,
+    pub op_to_binding: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<String, usize>,
+    pub routes: Vec<RouteRule>,
+    #[serde(default)]
+    pub broker_declared: Vec<WireGrant>,
+    #[serde(default)]
+    pub broker_approved: Vec<WireGrant>,
+    #[serde(default)]
+    pub actor_grants: Vec<ActorGrantEntry>,
+    pub host_ops: BTreeMap<String, HostOpConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub navigation_routes: Vec<navigation::Plan>,
+}
+
+/// Derived broker configuration and verified effect plans for a checked program.
+pub struct DerivedBroker {
+    pub policy: BrokerPolicy,
+    pub plans: Vec<Plan>,
+    pub op_to_slot: BTreeMap<String, usize>,
+    pub op_to_binding: BTreeMap<String, String>,
+    pub origins: BTreeMap<String, usize>,
+    pub routes: Vec<RouteRule>,
+    pub actor_grants: Vec<ActorGrantEntry>,
+    pub actor_names: Vec<String>,
+    pub actor_host_ops: Vec<Vec<String>>,
+    pub host_ops: BTreeMap<String, HostOpConfig>,
+    pub capabilities: CapabilityManifest,
+}
+
+#[derive(Clone)]
+struct HeaderSpec {
+    name: String,
+    max_bytes: usize,
+    fixed: Option<String>,
+}
+
+struct RouteSpec {
+    binding: String,
+    export: Option<String>,
+    transport: String,
+    destination: Option<String>,
+    origin: Option<String>,
+    local_only: bool,
+    plan_digest: Option<String>,
+    path: String,
+    method_code: u8,
+    credentials: u8,
+    kind_code: u8,
+    is_ndjson: bool,
+    request_bytes: usize,
+    response_bytes: usize,
+    max_response_headers: Option<usize>,
+    deadline_ms: Option<u32>,
+    stream_limits: Option<NeutralStreamLimits>,
+    neutral_responses: Vec<NeutralResponseRule>,
+    path_segments: Vec<(bool, String)>, // (is_dynamic, literal_or_placeholder)
+    query_rules: Vec<QueryParamSpec>,
+    header_rules: Vec<HeaderSpec>,
+    wire_plan: Option<WireRequestPlan>,
+    ops: BTreeSet<String>,
+}
+
+fn failure_code_str(code: FailureCode) -> &'static str {
+    match code {
+        FailureCode::Denied => "denied",
+        FailureCode::Forbidden => "forbidden",
+        FailureCode::NotFound => "not_found",
+        FailureCode::Conflict => "conflict",
+        FailureCode::SessionExpired => "session_expired",
+        FailureCode::AuthRequired => "auth_required",
+        FailureCode::Protocol => "protocol",
+        FailureCode::Budget => "budget",
+        FailureCode::Unavailable => "unavailable",
+    }
+}
+
+fn neutral_verdict_str(verdict: NeutralVerdict) -> &'static str {
+    match verdict {
+        NeutralVerdict::Applied => "applied",
+        NeutralVerdict::NotApplied => "not_applied",
+        NeutralVerdict::Indeterminate => "indeterminate",
+    }
+}
+
+fn http_method_name(code: u8) -> &'static str {
+    match code {
+        METHOD_GET => "GET",
+        METHOD_POST => "POST",
+        METHOD_PUT => "PUT",
+        METHOD_PATCH => "PATCH",
+        METHOD_DELETE => "DELETE",
+        METHOD_NONE => "NONE",
+        _ => "POST",
+    }
+}
+
+fn is_canonical_origin(s: &str) -> bool {
+    let (https, authority) = if let Some(a) = s.strip_prefix("https://") {
+        (true, a)
+    } else if let Some(a) = s.strip_prefix("http://") {
+        (false, a)
+    } else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('\\')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('@')
+        || authority.bytes().any(|b| b <= 32 || b >= 127)
+    {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if !https && !matches!(host, "localhost" | "127.0.0.1") {
+        return false;
+    }
+    if host.is_empty()
+        || host.ends_with('.')
+        || host.split('.').any(|p| {
+            p.is_empty()
+                || p.len() > 63
+                || p.starts_with('-')
+                || p.ends_with('-')
+                || !p
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+    {
+        return false;
+    }
+    if let Some(p) = port {
+        let Ok(n) = p.parse::<u16>() else {
+            return false;
+        };
+        if n == 0 || n.to_string() != p || n == if https { 443 } else { 80 } {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_method_code(method: &str) -> u8 {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" => METHOD_GET,
+        "POST" => METHOD_POST,
+        "PUT" => METHOD_PUT,
+        "PATCH" => METHOD_PATCH,
+        "DELETE" => METHOD_DELETE,
+        _ => METHOD_POST,
+    }
+}
+
+fn neutral_method_code(method: NeutralMethod) -> u8 {
+    match method {
+        NeutralMethod::GET => METHOD_GET,
+        NeutralMethod::POST => METHOD_POST,
+        NeutralMethod::PUT => METHOD_PUT,
+        NeutralMethod::PATCH => METHOD_PATCH,
+        NeutralMethod::DELETE => METHOD_DELETE,
+    }
+}
+
+fn op_kind_code(kind: OperationKind) -> u8 {
+    match kind {
+        OperationKind::Query | OperationKind::View => KIND_QUERY,
+        OperationKind::Mutation => KIND_MUTATION,
+        OperationKind::Stream => KIND_STREAM,
+    }
+}
+
+fn neutral_kind_code(kind: NeutralKind) -> u8 {
+    match kind {
+        NeutralKind::Query => KIND_QUERY,
+        NeutralKind::Mutation => KIND_MUTATION,
+        NeutralKind::Stream => KIND_STREAM,
+    }
+}
+
+fn op_kind_str(kind: OperationKind) -> &'static str {
+    match kind {
+        OperationKind::Query => "query",
+        OperationKind::Mutation => "mutation",
+        OperationKind::Stream => "stream",
+        OperationKind::View => "view",
+    }
+}
+
+fn transport_str(transport: &Transport) -> &'static str {
+    match transport {
+        Transport::Neutral => "neutral",
+        Transport::Wire => "wire",
+        Transport::Host => "host",
+        Transport::Json => "json",
+        Transport::Ndjson => "ndjson",
+    }
+}
+
+fn profile_str(checked: &Checked<'_>) -> &'static str {
+    match checked.features.profile {
+        Profile::Legacy => "web-legacy",
+        Profile::Uix1 => "web-uix-1",
+    }
+}
+
+/// Appends the canonical two-field query rule pair (`name` then `value`) on
+/// `CHANNEL_QUERY` so `fetch-boundary-checked` binds BOTH query parameter names
+/// and query values mathematically.
+fn push_query_rules(
+    fields: &mut Vec<FieldRule>,
+    wire_fields: &mut Vec<WireFieldRule>,
+    field_id: &mut usize,
+    name: &str,
+    max_val_bytes: usize,
+) {
+    let name_len = name.len();
+    fields.push(FieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: name_len,
+        fixed: Some(name.as_bytes().to_vec()),
+    });
+    wire_fields.push(WireFieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: name_len,
+        fixed: Some(name.to_owned()),
+    });
+    *field_id += 1;
+
+    fields.push(FieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: max_val_bytes,
+        fixed: None,
+    });
+    wire_fields.push(WireFieldRule {
+        name: *field_id,
+        channel: CHANNEL_QUERY,
+        max_bytes: max_val_bytes,
+        fixed: None,
+    });
+    *field_id += 1;
+}
+
+/// Appends the canonical two-field header rule pair (`name` then `value`) on
+/// `CHANNEL_HEADER` so `fetch-boundary-checked` binds BOTH header names and
+/// header values mathematically.
+fn push_header_rules(
+    fields: &mut Vec<FieldRule>,
+    wire_fields: &mut Vec<WireFieldRule>,
+    field_id: &mut usize,
+    name: &str,
+    max_val_bytes: usize,
+    fixed_val: Option<&str>,
+) {
+    let lower_name = name.to_ascii_lowercase();
+    let name_len = lower_name.len();
+    fields.push(FieldRule {
+        name: *field_id,
+        channel: CHANNEL_HEADER,
+        max_bytes: name_len,
+        fixed: Some(lower_name.as_bytes().to_vec()),
+    });
+    wire_fields.push(WireFieldRule {
+        name: *field_id,
+        channel: CHANNEL_HEADER,
+        max_bytes: name_len,
+        fixed: Some(lower_name),
+    });
+    *field_id += 1;
+
+    fields.push(FieldRule {
+        name: *field_id,
+        channel: CHANNEL_HEADER,
+        max_bytes: max_val_bytes,
+        fixed: fixed_val.map(|s| s.as_bytes().to_vec()),
+    });
+    wire_fields.push(WireFieldRule {
+        name: *field_id,
+        channel: CHANNEL_HEADER,
+        max_bytes: max_val_bytes,
+        fixed: fixed_val.map(str::to_owned),
+    });
+    *field_id += 1;
+}
+
+fn parse_path_segments(path: &str) -> Vec<(bool, String)> {
+    path.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|seg| {
+            let dynamic = seg.starts_with(':') || (seg.starts_with('{') && seg.ends_with('}'));
+            (dynamic, seg.to_owned())
+        })
+        .collect()
+}
+
+/// Derives and verifies the closed `fetch-boundary-checked` policy, plans,
+/// per-actor grants, routes, host ops, and capability manifest for a checked
+/// Wodget program.
+pub fn derive_broker(
+    checked: &Checked<'_>,
+    policy: Option<&Policy>,
+) -> Result<DerivedBroker, Diagnostic> {
+    derive_broker_with_neutral(checked, policy, None, &BTreeMap::new())
+}
+
+/// Derives and verifies the closed `fetch-boundary-checked` policy, plans,
+/// per-actor grants, routes, host ops, and capability manifest, including full
+/// `Transport::Neutral` admission and optional concrete neutral transport plans.
+pub fn derive_broker_with_neutral(
+    checked: &Checked<'_>,
+    policy: Option<&Policy>,
+    approval: Option<&boundary::Policy>,
+    neutral_plans: &BTreeMap<String, CheckedPlan>,
+) -> Result<DerivedBroker, Diagnostic> {
+    // Reject `Trust::ConfinedAdapter` at compile time on the WebAssembly target:
+    // WASM bundles ship zero JS confinement compartment (no SES), so running a
+    // confined_adapter in the host realm would violate its confinement boundary.
+    if let Some(approved) = &checked.neutral {
+        for (binding_name, checked_binding) in &approved.bindings {
+            if checked_binding.manifest().trust == Trust::ConfinedAdapter {
+                return Err(Diagnostic::new(
+                    "WASM_UNSUPPORTED_TRUST",
+                    format!(
+                        "binding `{binding_name}` uses `confined_adapter`, which is not supported on the WebAssembly target (no JS confinement compartment is shipped); use `confined_wasm` for confined providers or `trusted_host` for explicitly trusted host JS"
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+    if let Some(pol) = approval {
+        for (binding_name, binding_grant) in &pol.bindings {
+            if binding_grant.trust == Trust::ConfinedAdapter {
+                return Err(Diagnostic::new(
+                    "WASM_UNSUPPORTED_TRUST",
+                    format!(
+                        "approved binding `{binding_name}` uses `confined_adapter`, which is not supported on the WebAssembly target (no JS confinement compartment is shipped); use `confined_wasm` for confined providers or `trusted_host` for explicitly trusted host JS"
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+
+    let mut grouped: BTreeMap<(String, String, String, String, String, String), RouteSpec> =
+        BTreeMap::new();
+    let mut host_ops: BTreeMap<String, HostOpConfig> = BTreeMap::new();
+    let mut op_to_binding: BTreeMap<String, String> = BTreeMap::new();
+    let mut op_to_export: BTreeMap<String, String> = BTreeMap::new();
+    let mut op_to_transport: BTreeMap<String, String> = BTreeMap::new();
+
+    for (op_name, binding) in &checked.deployment.operations {
+        let op_kind = checked
+            .authority
+            .operations
+            .get(op_name)
+            .map_or(OperationKind::Query, |op| op.kind);
+        let kind_code = op_kind_code(op_kind);
+        let transport_name = transport_str(&binding.transport).to_owned();
+        op_to_transport.insert(op_name.clone(), transport_name.clone());
+
+        if binding.transport == Transport::Host {
+            let binding_name = policy
+                .and_then(|p| p.operations.get(op_name))
+                .map(|op| op.binding.clone())
+                .unwrap_or_else(|| op_name.clone());
+            op_to_binding.insert(op_name.clone(), binding_name);
+            op_to_export.insert(op_name.clone(), op_name.clone());
+            if let Some(adapter) = &binding.adapter {
+                host_ops.insert(
+                    op_name.clone(),
+                    HostOpConfig {
+                        adapter: adapter.clone(),
+                        kind: op_kind_str(op_kind).to_owned(),
+                        configuration: binding.configuration.clone(),
+                    },
+                );
+            }
+            continue;
+        }
+
+        if binding.transport == Transport::Neutral {
+            let Some(approved) = &checked.neutral else {
+                return Err(Diagnostic::new(
+                    "WASM_NEUTRAL_UNADMITTED",
+                    format!(
+                        "operation `{op_name}` uses neutral transport without admitted provider-neutral inputs"
+                    ),
+                    0,
+                    0,
+                ));
+            };
+            let Some(resolution) = approved.resolutions.get(op_name) else {
+                // Unused neutral operation: no actor uses it, so confer no route or authority.
+                let binding_name = binding
+                    .configuration
+                    .as_ref()
+                    .and_then(|c| c.get("binding"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| op_name.clone());
+                op_to_binding.insert(op_name.clone(), binding_name);
+                op_to_export.insert(op_name.clone(), op_name.clone());
+                continue;
+            };
+            let checked_binding = approved.bindings.get(&resolution.binding).ok_or_else(|| {
+                Diagnostic::new(
+                    "WASM_NEUTRAL_BINDING",
+                    format!(
+                        "missing admitted neutral binding `{}` for operation `{op_name}`",
+                        resolution.binding
+                    ),
+                    0,
+                    0,
+                )
+            })?;
+            let manifest = checked_binding.manifest();
+            let export = manifest.exports.get(&resolution.export).ok_or_else(|| {
+                Diagnostic::new(
+                    "WASM_NEUTRAL_EXPORT",
+                    format!(
+                        "missing export `{}` on neutral binding `{}`",
+                        resolution.export, resolution.binding
+                    ),
+                    0,
+                    0,
+                )
+            })?;
+            let contract_limits = approved
+                .contracts
+                .get(&export.contract_digest)
+                .and_then(|c| c.contract().operations.get(&export.operation))
+                .map(|o| o.limits);
+
+            op_to_binding.insert(op_name.clone(), resolution.binding.clone());
+            op_to_export.insert(op_name.clone(), resolution.export.clone());
+
+            let transport_port = export
+                .ports
+                .values()
+                .find(|p| p.family == EffectFamily::Transport && p.direction == Direction::Egress);
+
+            let (
+                path,
+                method_code,
+                credentials,
+                request_bytes,
+                response_bytes,
+                deadline_ms,
+                stream_limits,
+                neutral_responses,
+                path_segments,
+                query_rules,
+                header_rules,
+                is_ndjson,
+                destination,
+                origin,
+                local_only,
+                plan_digest,
+            ) = if let Some(port) = transport_port {
+                let checked_plan = neutral_plans.get(&port.plan_digest).ok_or_else(|| {
+                    Diagnostic::new(
+                        "WASM_NEUTRAL_PLAN_REQUIRED",
+                        format!(
+                            "operation `{op_name}` (export `{}` on binding `{}`) requires an explicit approved neutral transport plan with digest `{}`",
+                            resolution.export, resolution.binding, port.plan_digest
+                        ),
+                        0,
+                        0,
+                    )
+                })?;
+                if checked_plan.digest() != port.plan_digest {
+                    return Err(Diagnostic::new(
+                        "WASM_NEUTRAL_PLAN_DIGEST_MISMATCH",
+                        format!(
+                            "neutral transport plan digest mismatch for operation `{op_name}`: expected `{}`, got `{}`",
+                            port.plan_digest,
+                            checked_plan.digest()
+                        ),
+                        0,
+                        0,
+                    ));
+                }
+                let t = checked_plan.plan().transport.as_ref().ok_or_else(|| {
+                    Diagnostic::new(
+                        "WASM_NEUTRAL_PLAN_REQUIRED",
+                        format!(
+                            "neutral plan `{}` for operation `{op_name}` does not declare a transport section",
+                            port.plan_digest
+                        ),
+                        0,
+                        0,
+                    )
+                })?;
+                if !is_canonical_origin(&t.origin) || t.origin != port.destination {
+                    return Err(Diagnostic::new(
+                        "WASM_NEUTRAL_ORIGIN_INVALID",
+                        format!(
+                            "neutral transport plan origin `{}` for operation `{op_name}` is invalid or does not match approved destination `{}`",
+                            t.origin, port.destination
+                        ),
+                        0,
+                        0,
+                    ));
+                }
+                if !t.credential_headers.is_empty() {
+                    let names: Vec<&str> =
+                        t.credential_headers.keys().map(String::as_str).collect();
+                    return Err(Diagnostic::new(
+                        "WASM_UNSUPPORTED_CREDENTIAL_HEADERS",
+                        format!(
+                            "neutral transport plan for operation `{op_name}` requires host-supplied credential_headers ({}) which the WASM backend does not support",
+                            names.join(", ")
+                        ),
+                        0,
+                        0,
+                    ));
+                }
+                let method_code = neutral_method_code(t.method);
+                let credentials = match t.credentials {
+                    NeutralCredentials::Omit => 0,
+                    NeutralCredentials::SameOrigin => 1,
+                };
+                let mut segs = Vec::with_capacity(t.path.len());
+                let mut path_str = String::new();
+                for seg in &t.path {
+                    match seg {
+                        NeutralSegment::Literal { value } => {
+                            path_str.push('/');
+                            path_str.push_str(value);
+                            segs.push((false, value.clone()));
+                        }
+                        NeutralSegment::Parameter { name } => {
+                            path_str.push_str("/{");
+                            path_str.push_str(name);
+                            path_str.push('}');
+                            segs.push((true, format!("{{{name}}}")));
+                        }
+                    }
+                }
+                let query_rules: Vec<QueryParamSpec> = t
+                    .query
+                    .iter()
+                    .map(|(k, &max_val)| QueryParamSpec {
+                        name: k.clone(),
+                        required: true,
+                        max_bytes: max_val,
+                    })
+                    .collect();
+                let header_rules: Vec<HeaderSpec> = t
+                    .headers
+                    .iter()
+                    .map(|(k, h)| match h {
+                        NeutralHeader::Fixed { value } => HeaderSpec {
+                            name: k.to_ascii_lowercase(),
+                            max_bytes: value.len(),
+                            fixed: Some(value.clone()),
+                        },
+                        NeutralHeader::Text { max_bytes } => HeaderSpec {
+                            name: k.to_ascii_lowercase(),
+                            max_bytes: *max_bytes,
+                            fixed: None,
+                        },
+                    })
+                    .collect();
+                let complete_buffered_v2 =
+                    checked_plan.plan().schema_version == 2 && t.stream.is_none();
+                let req_bytes = t.request_bytes;
+                let resp_bytes = if complete_buffered_v2 && t.response_bytes == 0 {
+                    0
+                } else if t.response_bytes > 0 {
+                    t.response_bytes
+                } else {
+                    contract_limits.map(|l| l.bytes).unwrap_or(0)
+                };
+                let is_ndjson = op_kind == OperationKind::Stream || t.stream.is_some();
+                let deadline_ms = Some(t.deadline_ms);
+                let max_items = contract_limits.and_then(|l| (l.items > 0).then_some(l.items));
+                let stream_limits = t.stream.as_ref().map(|s| NeutralStreamLimits {
+                    max_chunks: s.chunks,
+                    max_chunk_bytes: s.chunk_bytes,
+                    max_items,
+                    max_bytes: resp_bytes,
+                    staging_bytes: s.staging_bytes,
+                });
+                let neutral_responses: Vec<NeutralResponseRule> = t
+                    .evaluator
+                    .rules
+                    .iter()
+                    .map(|rule| {
+                        let completion = match &rule.completion {
+                            NeutralConstraint::Ok { variant } => NeutralResponseCompletion {
+                                tag: "ok".to_owned(),
+                                variant: variant.clone(),
+                                code: None,
+                            },
+                            NeutralConstraint::End {} => NeutralResponseCompletion {
+                                tag: "end".to_owned(),
+                                variant: None,
+                                code: None,
+                            },
+                            NeutralConstraint::Failed { code } => NeutralResponseCompletion {
+                                tag: "failed".to_owned(),
+                                variant: None,
+                                code: Some(failure_code_str(*code).to_owned()),
+                            },
+                        };
+                        NeutralResponseRule {
+                            status: rule.status,
+                            body_sha256: rule.body_sha256.clone(),
+                            headers: rule.headers.clone(),
+                            verdict: neutral_verdict_str(rule.verdict).to_owned(),
+                            completion,
+                        }
+                    })
+                    .collect();
+                (
+                    path_str,
+                    method_code,
+                    credentials,
+                    req_bytes,
+                    resp_bytes,
+                    deadline_ms,
+                    stream_limits,
+                    neutral_responses,
+                    segs,
+                    query_rules,
+                    header_rules,
+                    is_ndjson,
+                    Some(port.destination.clone()),
+                    Some(t.origin.clone()),
+                    false,
+                    Some(port.plan_digest.clone()),
+                )
+            } else {
+                // Local-only neutral capability (no transport port): confer ZERO transport
+                // authority using the uninhabited broker plan sentinel (`method=255`,
+                // `credentials=255`, `origin=0`, `request_bytes=0`) so Call/Return work
+                // while `Issue` is mathematically impossible.
+                (
+                    String::new(),
+                    METHOD_NONE,
+                    CREDENTIALS_NONE,
+                    0,
+                    contract_limits.map(|l| l.bytes).unwrap_or(0),
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    op_kind == OperationKind::Stream,
+                    None,
+                    None,
+                    true,
+                    None,
+                )
+            };
+
+            let method_str = http_method_name(method_code).to_owned();
+            let origin_key = origin.clone().unwrap_or_default();
+            let key = (
+                "neutral".to_owned(),
+                resolution.binding.clone(),
+                resolution.export.clone(),
+                origin_key,
+                method_str,
+                path.clone(),
+            );
+            let entry = grouped.entry(key).or_insert_with(|| RouteSpec {
+                binding: resolution.binding.clone(),
+                export: Some(resolution.export.clone()),
+                transport: "neutral".to_owned(),
+                destination,
+                origin,
+                local_only,
+                plan_digest,
+                path,
+                method_code,
+                credentials,
+                kind_code,
+                is_ndjson,
+                request_bytes,
+                response_bytes,
+                max_response_headers: (!local_only).then(crate::limits::provider_headers),
+                deadline_ms,
+                stream_limits,
+                neutral_responses,
+                path_segments,
+                query_rules,
+                header_rules,
+                wire_plan: None,
+                ops: BTreeSet::new(),
+            });
+            entry.ops.insert(op_name.clone());
+            continue;
+        }
+
+        if !matches!(
+            binding.transport,
+            Transport::Json | Transport::Ndjson | Transport::Wire
+        ) {
+            continue;
+        }
+
+        let binding_name = policy
+            .and_then(|p| p.operations.get(op_name))
+            .map(|op| op.binding.clone())
+            .unwrap_or_else(|| op_name.clone());
+        op_to_binding.insert(op_name.clone(), binding_name.clone());
+        op_to_export.insert(op_name.clone(), op_name.clone());
+
+        if binding.transport == Transport::Wire {
+            let wire_cfg: wire::Plan = binding
+                .configuration
+                .clone()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        "WASM_WIRE_PLAN",
+                        format!("invalid wire plan configuration for operation `{op_name}`"),
+                        0,
+                        0,
+                    )
+                })?;
+            let method_code = parse_method_code(&wire_cfg.method);
+            let path_segments = parse_path_segments(&binding.path);
+            let input_ty = checked
+                .authority
+                .operations
+                .get(op_name)
+                .map(|op| &op.input)
+                .or_else(|| {
+                    checked
+                        .program
+                        .operations
+                        .iter()
+                        .find(|op| op.name == *op_name)
+                        .map(|op| &op.input)
+                });
+            let wire_input_fields = input_ty.and_then(|ty| match ty {
+                Type::Record(rec_name) => checked.schemas.get(rec_name),
+                _ => None,
+            });
+            let wire_input_record = input_ty.and_then(|ty| match ty {
+                Type::Record(rec_name) => {
+                    checked.program.records.iter().find(|r| &r.name == rec_name)
+                }
+                _ => None,
+            });
+            let query_rules: Vec<QueryParamSpec> = wire_cfg
+                .parameters
+                .iter()
+                .filter(|p| p.location == wire::Location::Query)
+                .map(|p| {
+                    let field_ty = wire_input_fields
+                        .and_then(|fields| fields.get(&p.field))
+                        .or_else(|| {
+                            wire_input_record.and_then(|rec| {
+                                rec.fields.iter().find(|f| f.name == p.field).map(|f| &f.ty)
+                            })
+                        });
+                    let required = !matches!(field_ty, Some(Type::Option(_)));
+                    QueryParamSpec {
+                        name: p.name.clone(),
+                        required,
+                        max_bytes: wire_cfg.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES),
+                    }
+                })
+                .collect();
+            let has_body = method_code != METHOD_GET && wire_cfg.body.is_some();
+            let mut header_rules = Vec::new();
+            if has_body {
+                header_rules.push(HeaderSpec {
+                    name: "content-type".to_owned(),
+                    max_bytes: "application/json".len(),
+                    fixed: Some("application/json".to_owned()),
+                });
+            }
+            let request_bytes = wire_cfg.request_bytes;
+            let response_bytes = wire_cfg.response_bytes;
+            let lowered_wire = WireRequestPlan {
+                schema_version: wire_cfg.schema_version,
+                path_template: binding.path.clone(),
+                parameters: wire_cfg
+                    .parameters
+                    .iter()
+                    .map(|p| WireParamMapping {
+                        field: p.field.clone(),
+                        location: match p.location {
+                            wire::Location::Path => "path".to_owned(),
+                            wire::Location::Query => "query".to_owned(),
+                        },
+                        name: p.name.clone(),
+                    })
+                    .collect(),
+                body: wire_cfg.body.as_ref().map(|b| WireBodyPlan {
+                    field: b.field.clone(),
+                    root: b.root,
+                    nonempty: b.nonempty,
+                }),
+                responses: wire_cfg
+                    .responses
+                    .iter()
+                    .map(|r| WireResponseRule {
+                        status: r.status,
+                        variant: r.variant.clone(),
+                        body: match r.body {
+                            wire::ResponseBody::Json => "json".to_owned(),
+                            wire::ResponseBody::Empty => "empty".to_owned(),
+                            wire::ResponseBody::Discard => "discard".to_owned(),
+                        },
+                        effect: match r.effect {
+                            wire::Effect::Applied => "applied".to_owned(),
+                            wire::Effect::NotApplied => "not_applied".to_owned(),
+                        },
+                    })
+                    .collect(),
+                response_bytes: wire_cfg.response_bytes,
+            };
+
+            let method_str = http_method_name(method_code).to_owned();
+            // Keep each Wire operation's route distinct so query/body/response plans never collide.
+            let key = (
+                "wire".to_owned(),
+                binding_name.clone(),
+                op_name.clone(),
+                String::new(),
+                method_str,
+                binding.path.clone(),
+            );
+            let entry = grouped.entry(key).or_insert_with(|| RouteSpec {
+                binding: binding_name,
+                export: Some(op_name.clone()),
+                transport: "wire".to_owned(),
+                destination: None,
+                origin: None,
+                local_only: false,
+                plan_digest: None,
+                path: binding.path.clone(),
+                method_code,
+                credentials: 0,
+                kind_code,
+                is_ndjson: false,
+                request_bytes,
+                response_bytes,
+                max_response_headers: None,
+                deadline_ms: None,
+                stream_limits: None,
+                neutral_responses: Vec::new(),
+                path_segments,
+                query_rules,
+                header_rules,
+                wire_plan: Some(lowered_wire),
+                ops: BTreeSet::new(),
+            });
+            entry.ops.insert(op_name.clone());
+            continue;
+        }
+
+        // Json / Ndjson (POST same-origin)
+        let method_code = METHOD_POST;
+        let is_ndjson = binding.transport == Transport::Ndjson || op_kind == OperationKind::Stream;
+        let request_bytes = if binding.path.starts_with("/site-api/") {
+            524_288
+        } else {
+            65_536
+        };
+        let path_segments = parse_path_segments(&binding.path);
+        let header_rules = vec![HeaderSpec {
+            name: "content-type".to_owned(),
+            max_bytes: "application/json".len(),
+            fixed: Some("application/json".to_owned()),
+        }];
+        let method_str = http_method_name(method_code).to_owned();
+        let key = (
+            transport_name.clone(),
+            binding_name.clone(),
+            String::new(),
+            String::new(),
+            method_str,
+            binding.path.clone(),
+        );
+        let entry = grouped.entry(key).or_insert_with(|| RouteSpec {
+            binding: binding_name,
+            export: None,
+            transport: transport_name,
+            destination: None,
+            origin: None,
+            local_only: false,
+            plan_digest: None,
+            path: binding.path.clone(),
+            method_code,
+            credentials: 0,
+            kind_code,
+            is_ndjson,
+            request_bytes,
+            response_bytes: DEFAULT_JSON_RESPONSE_BYTES,
+            max_response_headers: None,
+            deadline_ms: None,
+            stream_limits: None,
+            neutral_responses: Vec::new(),
+            path_segments,
+            query_rules: Vec::new(),
+            header_rules,
+            wire_plan: None,
+            ops: BTreeSet::new(),
+        });
+        if kind_code == KIND_MUTATION {
+            entry.kind_code = KIND_MUTATION;
+        } else if kind_code == KIND_STREAM && entry.kind_code != KIND_MUTATION {
+            entry.kind_code = KIND_STREAM;
+        }
+        if is_ndjson {
+            entry.is_ndjson = true;
+        }
+        if request_bytes > entry.request_bytes {
+            entry.request_bytes = request_bytes;
+        }
+        entry.ops.insert(op_name.clone());
+    }
+
+    // Build deterministic injective numeric IDs for operations, bindings, and exports.
+    let all_ops: BTreeSet<String> = checked
+        .deployment
+        .operations
+        .keys()
+        .cloned()
+        .chain(checked.authority.operations.keys().cloned())
+        .collect();
+    let op_ids: BTreeMap<String, usize> = all_ops
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name, 100 + i))
+        .collect();
+
+    let mut all_bindings: BTreeSet<String> = op_to_binding.values().cloned().collect();
+    if let Some(pol) = approval {
+        all_bindings.extend(pol.bindings.keys().cloned());
+    }
+    let binding_ids: BTreeMap<String, usize> = all_bindings
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| (name, 1000 + i))
+        .collect();
+
+    let mut all_exports: BTreeSet<(String, String)> = BTreeSet::new();
+    for (op_name, binding_name) in &op_to_binding {
+        let exp = op_to_export
+            .get(op_name)
+            .cloned()
+            .unwrap_or_else(|| op_name.clone());
+        all_exports.insert((binding_name.clone(), exp));
+    }
+    if let Some(pol) = approval {
+        for (bname, bgrant) in &pol.bindings {
+            for ename in bgrant.exports.keys() {
+                all_exports.insert((bname.clone(), ename.clone()));
+            }
+        }
+    }
+    let export_ids: BTreeMap<(String, String), usize> = all_exports
+        .into_iter()
+        .enumerate()
+        .map(|(i, pair)| (pair, 2000 + i))
+        .collect();
+
+    // Assign deterministic injective numeric origin IDs (`2, 3, ...`) for every
+    // distinct approved third-party origin. `ORIGIN_SAME = 1` is reserved strictly
+    // for same-origin routes, and `ORIGIN_NONE = 0` for unapproved / local-only.
+    let distinct_origins: BTreeSet<String> =
+        grouped.values().filter_map(|g| g.origin.clone()).collect();
+    let origins: BTreeMap<String, usize> = distinct_origins
+        .into_iter()
+        .enumerate()
+        .map(|(i, orig)| (orig, ORIGIN_SAME + 1 + i))
+        .collect();
+
+    // Build concrete dispatch Plans and RouteRules.
+    let mut plans = Vec::new();
+    let mut routes = Vec::new();
+    let mut op_to_slot = BTreeMap::new();
+
+    for (slot, (_, group)) in grouped.into_iter().enumerate() {
+        let (origin_id, plan_method, plan_credentials, plan_request_bytes, fields, wire_fields) =
+            if group.local_only {
+                (
+                    ORIGIN_NONE,
+                    METHOD_NONE,
+                    CREDENTIALS_NONE,
+                    0usize,
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                let mut fields = Vec::new();
+                let mut wire_fields = Vec::new();
+                let mut field_id = 0usize;
+
+                for (dynamic_seg, seg) in &group.path_segments {
+                    let max_bytes = if *dynamic_seg {
+                        if group.transport == "wire" {
+                            group.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES)
+                        } else if group.transport == "neutral" {
+                            let max_path_val = crate::limits::provider_path_value_bytes();
+                            if group.request_bytes > 0 {
+                                group.request_bytes.min(max_path_val)
+                            } else {
+                                max_path_val
+                            }
+                        } else {
+                            group.request_bytes.min(WIRE_MAX_ROUTE_URL_BYTES)
+                        }
+                    } else {
+                        seg.len()
+                    };
+                    let fixed = (!dynamic_seg).then(|| seg.clone());
+                    fields.push(FieldRule {
+                        name: field_id,
+                        channel: CHANNEL_PATH,
+                        max_bytes,
+                        fixed: fixed.as_ref().map(|s| s.as_bytes().to_vec()),
+                    });
+                    wire_fields.push(WireFieldRule {
+                        name: field_id,
+                        channel: CHANNEL_PATH,
+                        max_bytes,
+                        fixed,
+                    });
+                    field_id += 1;
+                }
+
+                for qr in &group.query_rules {
+                    let broker_max_bytes = if qr.required {
+                        qr.max_bytes
+                    } else {
+                        // Optional Wire query values carry a 1-byte printable ASCII presence
+                        // prefix (`'-'` for absent, `'='` for present) so broker admission
+                        // distinguishes absent from present-empty.
+                        qr.max_bytes.saturating_add(1)
+                    };
+                    push_query_rules(
+                        &mut fields,
+                        &mut wire_fields,
+                        &mut field_id,
+                        &qr.name,
+                        broker_max_bytes,
+                    );
+                }
+
+                for hdr in &group.header_rules {
+                    push_header_rules(
+                        &mut fields,
+                        &mut wire_fields,
+                        &mut field_id,
+                        &hdr.name,
+                        hdr.max_bytes,
+                        hdr.fixed.as_deref(),
+                    );
+                }
+
+                let origin_id = group
+                    .origin
+                    .as_ref()
+                    .and_then(|o| origins.get(o).copied())
+                    .unwrap_or(ORIGIN_SAME);
+
+                let plan_request_bytes = if group.transport == "neutral" {
+                    if group.request_bytes == 0 {
+                        // Revision-2 buffered neutral plans use 0 for uncapped transport
+                        // `request_bytes`; use `u32::MAX` for the broker's u32-encoded
+                        // `Plan.request_bytes` while `checkRequestByteBudget` still enforces
+                        // `NEUTRAL_MAX_TRANSPORT_URL_BYTES = 65536`.
+                        u32::MAX as usize
+                    } else {
+                        group.request_bytes.min(u32::MAX as usize)
+                    }
+                } else if group.transport == "wire" {
+                    // Wire charges `utf8(pathname + search) + utf8(body) <= wire_cfg.request_bytes`
+                    // without charging fixed headers (`content-type: application/json`) or absent
+                    // optional query presence tags (`name` + `'-'`). Add only that deterministic
+                    // broker-field overhead to `Plan.request_bytes` while keeping
+                    // `RouteRule.request_bytes` equal to exact `wire_cfg.request_bytes`.
+                    let wire_broker_overhead: usize = group
+                        .query_rules
+                        .iter()
+                        .filter(|q| !q.required)
+                        .map(|q| q.name.len().saturating_add(1))
+                        .sum::<usize>()
+                        .saturating_add(
+                            group
+                                .header_rules
+                                .iter()
+                                .map(|h| h.name.len().saturating_add(h.max_bytes))
+                                .sum::<usize>(),
+                        );
+                    group
+                        .request_bytes
+                        .saturating_add(wire_broker_overhead)
+                        .min(u32::MAX as usize)
+                } else {
+                    group.request_bytes.min(u32::MAX as usize)
+                };
+
+                (
+                    origin_id,
+                    group.method_code,
+                    group.credentials,
+                    plan_request_bytes,
+                    fields,
+                    wire_fields,
+                )
+            };
+
+        plans.push(Plan {
+            origin: origin_id,
+            method: plan_method,
+            credentials: plan_credentials,
+            request_bytes: plan_request_bytes,
+            fields,
+        });
+
+        for op in &group.ops {
+            op_to_slot.insert(op.clone(), slot);
+        }
+
+        let rep_op = group.ops.iter().next().cloned().unwrap_or_default();
+        let rep_cap_id = op_ids.get(&rep_op).copied().unwrap_or(100 + slot);
+        let rep_binding_id = binding_ids
+            .get(&group.binding)
+            .copied()
+            .unwrap_or(1000 + slot);
+        let rep_export_name = group
+            .export
+            .clone()
+            .or_else(|| op_to_export.get(&rep_op).cloned())
+            .unwrap_or_else(|| rep_op.clone());
+        let rep_export_id = export_ids
+            .get(&(group.binding.clone(), rep_export_name))
+            .copied()
+            .unwrap_or(2000 + slot);
+
+        routes.push(RouteRule {
+            slot,
+            binding: group.binding,
+            export: group.export,
+            transport: Some(group.transport),
+            destination: group.destination,
+            origin: group.origin,
+            local_only: group.local_only,
+            plan_digest: group.plan_digest,
+            path: group.path,
+            method: http_method_name(plan_method).to_owned(),
+            method_code: plan_method,
+            kind: if group.kind_code == KIND_STREAM {
+                "stream".to_owned()
+            } else if group.kind_code == KIND_MUTATION {
+                "mutation".to_owned()
+            } else {
+                "query".to_owned()
+            },
+            ndjson: group.is_ndjson,
+            operations: group.ops.into_iter().collect(),
+            request_bytes: group.request_bytes,
+            response_bytes: group.response_bytes,
+            max_response_headers: group.max_response_headers,
+            query_params: group.query_rules,
+            deadline_ms: group.deadline_ms,
+            stream_limits: group.stream_limits,
+            neutral_responses: group.neutral_responses,
+            // Representative grant updated below once per-actor grants are derived.
+            grant: WireGrant {
+                actor: ACTOR_DEFAULT,
+                capability: rep_cap_id,
+                binding: rep_binding_id,
+                export: rep_export_id,
+                plan: slot,
+                kind: group.kind_code,
+            },
+            plan: WirePlan {
+                origin: origin_id,
+                method: plan_method,
+                credentials: plan_credentials,
+                request_bytes: plan_request_bytes,
+                fields: wire_fields,
+            },
+            wire_plan: group.wire_plan,
+        });
+    }
+
+    // Map actor name -> 1-based actor_id (`actor_idx + 1`).
+    let actor_name_to_id: BTreeMap<&str, usize> = checked
+        .ir
+        .actors
+        .iter()
+        .enumerate()
+        .map(|(idx, actor)| (actor.name.as_str(), idx + 1))
+        .collect();
+
+    // 1. Derive `declared` grants strictly from each actor's actual `uses` in the program IR.
+    let mut declared: Vec<Grant> = Vec::new();
+    let mut declared_meta: Vec<(String, String)> = Vec::new(); // (actor_name, op_name)
+    let mut declared_binding_ops: BTreeMap<String, (String, BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
+
+    for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
+        let actor_id = actor_idx + 1;
+        let unique_uses: BTreeSet<&str> = actor.uses.iter().map(String::as_str).collect();
+        let mut actor_route_ops: Vec<(usize, &str)> = Vec::new();
+        for op_name in unique_uses {
+            let Some(deployment_binding) = checked.deployment.operations.get(op_name) else {
+                continue;
+            };
+            let binding_name = op_to_binding
+                .get(op_name)
+                .cloned()
+                .unwrap_or_else(|| op_name.to_owned());
+            let transport_name = transport_str(&deployment_binding.transport).to_owned();
+            let cap_entry = declared_binding_ops
+                .entry(binding_name)
+                .or_insert_with(|| (transport_name, BTreeSet::new(), BTreeSet::new()));
+            cap_entry.1.insert(op_name.to_owned());
+            cap_entry.2.insert(actor.name.clone());
+
+            if let Some(&slot) = op_to_slot.get(op_name) {
+                actor_route_ops.push((slot, op_name));
+            }
+        }
+        actor_route_ops.sort_unstable();
+        for (slot, op_name) in actor_route_ops {
+            let binding_name = op_to_binding
+                .get(op_name)
+                .cloned()
+                .unwrap_or_else(|| op_name.to_owned());
+            let op_kind = checked
+                .program
+                .operations
+                .iter()
+                .find(|o| o.name == op_name)
+                .map_or(OperationKind::Query, |o| o.kind);
+            let export_name = op_to_export
+                .get(op_name)
+                .cloned()
+                .unwrap_or_else(|| op_name.to_owned());
+            let grant = Grant {
+                actor: actor_id,
+                capability: op_ids[op_name],
+                binding: binding_ids[&binding_name],
+                export: export_ids[&(binding_name, export_name)],
+                plan: slot,
+                kind: op_kind_code(op_kind),
+            };
+            declared.push(grant);
+            declared_meta.push((actor.name.clone(), op_name.to_owned()));
+        }
+    }
+
+    // 2. Derive `approved` grants INDEPENDENTLY from the operator policy (`checked.authority.actors`,
+    //    `policy`, and independent neutral `approval` / admitted neutral bindings).
+    //    NEVER copy `declared` into `approved`.
+    let mut approved: Vec<Grant> = Vec::new();
+    let mut approved_binding_ops: BTreeMap<String, (String, BTreeSet<String>, BTreeSet<String>)> =
+        BTreeMap::new();
+
+    for (actor_name, actor_policy) in checked.authority.actors {
+        let Some(&actor_id) = actor_name_to_id.get(actor_name.as_str()) else {
+            continue;
+        };
+        let unique_approved: BTreeSet<&str> =
+            actor_policy.uses.iter().map(String::as_str).collect();
+        for op_name in unique_approved {
+            let Some(auth_op) = checked.authority.operations.get(op_name) else {
+                continue;
+            };
+            let Some(deployment_binding) = checked.deployment.operations.get(op_name) else {
+                continue;
+            };
+            let transport_name = transport_str(&deployment_binding.transport).to_owned();
+
+            let (binding_name, export_name, approved_kind) = if deployment_binding.transport
+                == Transport::Neutral
+            {
+                if let Some(boundary_pol) = approval {
+                    let Some(use_grant) = boundary_pol
+                        .actors
+                        .get(actor_name)
+                        .and_then(|ops| ops.get(op_name))
+                    else {
+                        // Operator neutral approval did not grant this actor/op.
+                        continue;
+                    };
+                    let Some(binding_grant) = boundary_pol.bindings.get(&use_grant.binding) else {
+                        continue;
+                    };
+                    let Some(export_grant) = binding_grant.exports.get(&use_grant.export) else {
+                        continue;
+                    };
+                    (
+                        use_grant.binding.clone(),
+                        use_grant.export.clone(),
+                        neutral_kind_code(export_grant.kind),
+                    )
+                } else if let Some(neutral_approved) = &checked.neutral {
+                    let Some(req) = neutral_approved
+                        .requirements
+                        .operations
+                        .iter()
+                        .find(|r| r.actor == *actor_name && r.capability == op_name)
+                    else {
+                        continue;
+                    };
+                    (
+                        req.binding.clone(),
+                        req.export.clone(),
+                        neutral_kind_code(req.kind),
+                    )
+                } else {
+                    continue;
+                }
+            } else {
+                let bname = policy
+                    .and_then(|p| p.operations.get(op_name))
+                    .map(|o| o.binding.clone())
+                    .or_else(|| op_to_binding.get(op_name).cloned())
+                    .unwrap_or_else(|| op_name.to_owned());
+                (bname, op_name.to_owned(), op_kind_code(auth_op.kind))
+            };
+
+            let cap_entry = approved_binding_ops
+                .entry(binding_name.clone())
+                .or_insert_with(|| (transport_name, BTreeSet::new(), BTreeSet::new()));
+            cap_entry.1.insert(op_name.to_owned());
+            cap_entry.2.insert(actor_name.clone());
+
+            let Some(&slot) = op_to_slot.get(op_name) else {
+                continue;
+            };
+            let Some(&cap_id) = op_ids.get(op_name) else {
+                continue;
+            };
+            let Some(&bind_id) = binding_ids.get(&binding_name) else {
+                continue;
+            };
+            let Some(&exp_id) = export_ids.get(&(binding_name, export_name)) else {
+                continue;
+            };
+            approved.push(Grant {
+                actor: actor_id,
+                capability: cap_id,
+                binding: bind_id,
+                export: exp_id,
+                plan: slot,
+                kind: approved_kind,
+            });
+        }
+    }
+
+    // 3. Match every declared grant to its independent approved slot and verify
+    //    the complete effect plan via Verus-verified `check_plan`.
+    let mut effects = Vec::with_capacity(declared.len());
+    let mut actor_grants = Vec::with_capacity(declared.len());
+    let mut route_first_grant: BTreeMap<usize, WireGrant> = BTreeMap::new();
+
+    for (declared_slot, (&grant, (actor_name, op_name))) in
+        declared.iter().zip(declared_meta.iter()).enumerate()
+    {
+        let approved_slot = approved.iter().position(|g| *g == grant).ok_or_else(|| {
+            Diagnostic::new(
+                "WASM_BROKER_PLAN",
+                format!(
+                    "declared grant for actor `{actor_name}` operation `{op_name}` is not approved by operator policy"
+                ),
+                0,
+                0,
+            )
+        })?;
+        effects.push(Effect::Invoke {
+            grant,
+            declared_slot,
+            approved_slot,
+        });
+        let wire_grant = WireGrant::from(grant);
+        route_first_grant
+            .entry(grant.plan)
+            .or_insert_with(|| wire_grant.clone());
+        actor_grants.push(ActorGrantEntry {
+            actor: grant.actor,
+            actor_name: actor_name.clone(),
+            operation: op_name.clone(),
+            route_slot: grant.plan,
+            declared_slot,
+            approved_slot,
+            grant: wire_grant,
+        });
+    }
+
+    for route in &mut routes {
+        if let Some(first) = route_first_grant.get(&route.slot) {
+            route.grant = first.clone();
+        }
+    }
+
+    let broker_policy = BrokerPolicy { declared, approved };
+    let verdict = check_plan(&broker_policy, &effects, effects.len().saturating_add(16));
+    if verdict != Verdict::Accepted {
+        return Err(Diagnostic::new(
+            "WASM_BROKER_PLAN",
+            format!("derived broker policy rejected by verified check_plan: {verdict:?}"),
+            0,
+            0,
+        ));
+    }
+
+    // 4. Build declared & approved capability binding manifests independently.
+    let build_cap_entries =
+        |map: BTreeMap<String, (String, BTreeSet<String>, BTreeSet<String>)>,
+         is_approved: bool|
+         -> Vec<CapabilityBindingEntry> {
+            let mut entries = Vec::with_capacity(map.len());
+            for (binding_name, (transport, ops, actors)) in map {
+                let mut trust = if transport == "host" {
+                    "host_builtin".to_owned()
+                } else {
+                    "direct_broker".to_owned()
+                };
+                let mut source_digest = None;
+                let mut binding_digest = None;
+                let mut allowed_imports = Vec::new();
+
+                if let Some(neutral) = &checked.neutral
+                    && let Some(checked_binding) = neutral.bindings.get(&binding_name)
+                {
+                    let manifest = checked_binding.manifest();
+                    let resolved_trust = if is_approved {
+                        approval
+                            .and_then(|p| p.bindings.get(&binding_name))
+                            .map_or(manifest.trust, |bg| bg.trust)
+                    } else {
+                        manifest.trust
+                    };
+                    trust = match resolved_trust {
+                        Trust::TrustedHost => "trusted_host",
+                        Trust::ConfinedAdapter => "confined_adapter",
+                        Trust::ConfinedWasm => "confined_wasm",
+                    }
+                    .to_owned();
+                    source_digest = manifest.source_digest.clone();
+                    binding_digest = Some(if is_approved {
+                        approval
+                            .and_then(|p| p.bindings.get(&binding_name))
+                            .map_or_else(
+                                || checked_binding.digest().to_owned(),
+                                |bg| bg.digest.clone(),
+                            )
+                    } else {
+                        checked_binding.digest().to_owned()
+                    });
+                    allowed_imports = manifest.allowed_imports.clone();
+                }
+
+                entries.push(CapabilityBindingEntry {
+                    binding: binding_name,
+                    operations: ops.into_iter().collect(),
+                    actors: actors.into_iter().collect(),
+                    trust,
+                    transport,
+                    source_digest,
+                    binding_digest,
+                    allowed_imports,
+                });
+            }
+            entries
+        };
+
+    let capabilities = CapabilityManifest {
+        declared: build_cap_entries(declared_binding_ops, false),
+        approved: build_cap_entries(approved_binding_ops, true),
+    };
+
+    // 5. Build actor identity & actor-scoped approved host operations tables
+    //    indexed by `actor_idx` (for actor-scoped document links and preferences).
+    let mut actor_names = Vec::with_capacity(checked.ir.actors.len());
+    let mut actor_host_ops = Vec::with_capacity(checked.ir.actors.len());
+    for actor in &checked.ir.actors {
+        actor_names.push(actor.name.clone());
+        let approved_actor_uses: BTreeSet<&str> = checked
+            .authority
+            .actors
+            .get(&actor.name)
+            .map(|a| a.uses.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let scoped_ops: BTreeSet<String> = actor
+            .uses
+            .iter()
+            .filter(|op| {
+                host_ops.contains_key(op.as_str()) && approved_actor_uses.contains(op.as_str())
+            })
+            .cloned()
+            .collect();
+        actor_host_ops.push(scoped_ops.into_iter().collect());
+    }
+
+    Ok(DerivedBroker {
+        policy: broker_policy,
+        plans,
+        op_to_slot,
+        op_to_binding,
+        origins,
+        routes,
+        actor_grants,
+        actor_names,
+        actor_host_ops,
+        host_ops,
+        capabilities,
+    })
+}
+
+fn check_source_inventory_pins_via_report(execution: Execution, source_pins: Option<&str>) -> bool {
+    let run_check = |pins: Option<&str>| -> bool {
+        let probe_src = "app \"pin\" { layout main; actor main { view { <p></p> } } }";
+        let Ok(probe_policy) = Policy::from_json(
+            r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+        ) else {
+            return false;
+        };
+        let Ok(program) = crate::parser::parse(probe_src) else {
+            return false;
+        };
+        let Ok(inputs) = crate::providers::neutral::admission::Inputs::validate(
+            crate::providers::neutral::admission::Package {
+                schema_version: 1,
+                contracts: BTreeMap::new(),
+                bindings: BTreeMap::new(),
+            },
+        ) else {
+            return false;
+        };
+        let Ok(approval) = crate::providers::neutral::admission::parse_policy(
+            r#"{"schema_version":2,"actors":{},"bindings":{}}"#,
+        ) else {
+            return false;
+        };
+        let Ok(pc) = crate::providers::neutral::admission::check(
+            &program,
+            &probe_policy,
+            Profile::Legacy,
+            &inputs,
+            &approval,
+        ) else {
+            return false;
+        };
+        let probe_artifacts = crate::artifacts::Artifacts {
+            limits: crate::limits::CompilerLimits::default(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        match build_wasm_report(&pc, execution, &probe_artifacts, pins) {
+            Ok(report) => !report
+                .reasons
+                .contains(&FetchProfileReason::SourceInventory),
+            Err(_) => false,
+        }
+    };
+    if source_pins.is_some() {
+        return run_check(source_pins);
+    }
+    static BUILTIN_PINS_VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BUILTIN_PINS_VALID.get_or_init(|| run_check(None))
+}
+
+fn derive_checked_fetch_profile(
+    provider_checked: Option<&ProviderChecked<'_>>,
+    checked: &Checked<'_>,
+    execution: Execution,
+    source_pins: Option<&str>,
+) -> WasmClassification {
+    let mut fetch_profile = if let Some(pc) = provider_checked {
+        let mut cls = classify_wasm_checked(pc, execution).expect("wasm execution mode");
+        let probe_artifacts = crate::artifacts::Artifacts {
+            limits: checked.limits.clone(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+        match build_wasm_report(pc, execution, &probe_artifacts, source_pins) {
+            Ok(report) => {
+                cls.status = report.status;
+                cls.reasons = report.reasons;
+            }
+            Err(_) => {
+                cls.reasons.insert(FetchProfileReason::SourceInventory);
+                cls.status = if cls
+                    .reasons
+                    .iter()
+                    .all(|r| *r == FetchProfileReason::SourceInventory)
+                {
+                    FetchProfileStatus::Incomplete
+                } else {
+                    FetchProfileStatus::Ineligible
+                };
+            }
+        }
+        cls
+    } else {
+        let provider_trusts: Vec<Trust> = checked
+            .neutral
+            .as_ref()
+            .map(|n| n.bindings.values().map(|b| b.manifest().trust).collect())
+            .unwrap_or_default();
+        let mut host_adapters = Vec::new();
+        let mut has_legacy_transport = false;
+        for binding in checked.deployment.operations.values() {
+            match binding.transport {
+                Transport::Neutral => (),
+                Transport::Host => host_adapters.push(binding.adapter.as_deref()),
+                Transport::Wire | Transport::Json | Transport::Ndjson => {
+                    has_legacy_transport = true;
+                }
+            }
+        }
+        let mut cls = classify_wasm_trusts(
+            execution,
+            provider_trusts,
+            host_adapters,
+            has_legacy_transport,
+        )
+        .expect("wasm execution mode");
+        if !check_source_inventory_pins_via_report(execution, source_pins) {
+            cls.reasons.insert(FetchProfileReason::SourceInventory);
+        }
+        cls.status = if cls.reasons.is_empty() {
+            FetchProfileStatus::ApplicableConditional
+        } else if cls
+            .reasons
+            .iter()
+            .all(|r| *r == FetchProfileReason::SourceInventory)
+        {
+            FetchProfileStatus::Incomplete
+        } else {
+            FetchProfileStatus::Ineligible
+        };
+        cls
+    };
+
+    if fetch_profile.status == FetchProfileStatus::Incomplete {
+        fetch_profile.claim_summary = "Incomplete for pn3.embed.wasm.confined.v1: compiler/runtime source-pin inventory is stale or unverified.".to_owned();
+    }
+    fetch_profile
+}
+
+/// Builds a complete [`WasmManifest`] from a checked program, derived broker
+/// configuration, artifact digests, and target options.
+pub fn build_manifest(
+    checked: &Checked<'_>,
+    derived: &DerivedBroker,
+    dom_shell_features: DomShellFeatures,
+    artifacts: BTreeMap<String, ArtifactDigest>,
+    runtime: RuntimeRefs,
+    base: &ApplicationBase,
+    embed: bool,
+) -> WasmManifest {
+    build_manifest_checked(
+        None,
+        checked,
+        derived,
+        dom_shell_features,
+        artifacts,
+        runtime,
+        base,
+        embed,
+        checked
+            .neutral
+            .as_ref()
+            .map(|n| n.value_profile)
+            .unwrap_or_default(),
+        None,
+    )
+}
+
+/// Builds a complete [`WasmManifest`] deriving `fetch_profile` through
+/// `fetch_profile::build_wasm_report` (including source-pin inventory checks).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_manifest_checked(
+    provider_checked: Option<&ProviderChecked<'_>>,
+    checked: &Checked<'_>,
+    derived: &DerivedBroker,
+    dom_shell_features: DomShellFeatures,
+    artifacts: BTreeMap<String, ArtifactDigest>,
+    runtime: RuntimeRefs,
+    base: &ApplicationBase,
+    embed: bool,
+    value_profile: super::ValueProfile,
+    source_pins: Option<&str>,
+) -> WasmManifest {
+    let report = checked.flow_contract();
+    let status = report
+        .status
+        .expect("checked program has a flow contract status");
+    let flow_contract = FlowContractManifest {
+        schema_version: 2,
+        contract_identity: checked.flow_contract_identity().to_owned(),
+        status: status.name().to_owned(),
+        rule_count: report.rules.len(),
+    };
+
+    let execution = if embed {
+        Execution::WasmEmbed
+    } else {
+        Execution::WasmStandalone
+    };
+    let fetch_profile =
+        derive_checked_fetch_profile(provider_checked, checked, execution, source_pins);
+
+    let assets: BTreeMap<String, crate::assets::bundle::AssetEntry> = checked
+        .assets
+        .manifest
+        .assets
+        .iter()
+        .map(|entry| (entry.symbol.clone(), entry.clone()))
+        .collect();
+
+    let broker_declared: Vec<WireGrant> = derived
+        .policy
+        .declared
+        .iter()
+        .copied()
+        .map(WireGrant::from)
+        .collect();
+    let broker_approved: Vec<WireGrant> = derived
+        .policy
+        .approved
+        .iter()
+        .copied()
+        .map(WireGrant::from)
+        .collect();
+
+    WasmManifest {
+        schema_version: MANIFEST_SCHEMA_VERSION,
+        target: if embed {
+            "wasm-embed".to_owned()
+        } else {
+            "wasm-standalone".to_owned()
+        },
+        profile: profile_str(checked).to_owned(),
+        title: checked.program.title.clone(),
+        layout: checked.program.layout.clone(),
+        base_path: base.as_str().to_owned(),
+        actor_count: checked.ir.actors.len(),
+        actor_names: derived.actor_names.clone(),
+        actor_host_ops: derived.actor_host_ops.clone(),
+        value_profile,
+        wir_version: match value_profile {
+            super::ValueProfile::Bounded => WIR_VERSION,
+            super::ValueProfile::Complete => super::ir_encode::WIR_PROFILE_VERSION,
+        },
+        runtime_profile: dom_shell_features.runtime_profile().to_owned(),
+        needs_doc_engine: dom_shell_features.needs_doc_engine(),
+        dom_shell_features,
+        ses_required: false,
+        approval_digest: checked.neutral.as_ref().map(|n| n.approval_digest.clone()),
+        artifacts,
+        assets,
+        runtime,
+        fetch_profile,
+        flow_contract,
+        capabilities: derived.capabilities.clone(),
+        op_to_slot: derived.op_to_slot.clone(),
+        op_to_binding: derived.op_to_binding.clone(),
+        origins: derived.origins.clone(),
+        routes: derived.routes.clone(),
+        broker_declared,
+        broker_approved,
+        actor_grants: derived.actor_grants.clone(),
+        host_ops: derived.host_ops.clone(),
+        navigation_routes: navigation::plans(checked),
+    }
+}

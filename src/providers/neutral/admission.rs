@@ -41,6 +41,9 @@ impl Inputs {
             if let Some(entries) = json.get(group).and_then(serde_json::Value::as_object) {
                 for entry in entries.values() {
                     super::expect_abi(entry)?;
+                    if group == "bindings" {
+                        binding::expect_wasm_fields(entry)?;
+                    }
                 }
             }
         }
@@ -596,6 +599,16 @@ impl ProviderChecked<'_> {
             .as_ref()
             .expect("PN checked wrapper")
             .approval_digest
+    }
+
+    /// Admitted provider bindings keyed by binding id (read-only).
+    pub fn bindings(&self) -> &BTreeMap<String, CheckedBinding> {
+        &self
+            .checked
+            .neutral
+            .as_ref()
+            .expect("PN checked wrapper")
+            .bindings
     }
 
     /// `capabilities.compatibility.json`, version 2. The contract members

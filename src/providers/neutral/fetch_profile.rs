@@ -1,7 +1,10 @@
 //! Closed applicability metadata, not a runtime proof or authentication token.
 //! Actual conditional claims require the matching verified build and F-A1..F-A6.
 mod sources;
-use super::abi::{Delivery, Trust};
+use super::{
+    abi::{Delivery, Trust},
+    admission::ProviderChecked,
+};
 use crate::{
     Diagnostic,
     artifacts::{Artifacts, BundleEntry, BundleManifest, digest},
@@ -13,7 +16,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const FILE: &str = "fetch-mediation.profile.json";
-const SCOPE: &str = "pn2.embed.ses.confined.fetch.v1";
+pub const SCOPE_SES: &str = "pn2.embed.ses.confined.fetch.v1";
+pub const SCOPE_WASM: &str = "pn3.embed.wasm.confined.v1";
+pub const SES_ASSUMPTIONS: &[&str] = &["F-A1", "F-A2", "F-A3", "F-A4", "F-A5", "F-A6"];
+pub const WASM_ASSUMPTIONS: &[&str] = &["W-A1", "W-A2", "W-A3", "W-A4"];
+const SCOPE: &str = SCOPE_SES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,6 +34,7 @@ pub enum Status {
 pub enum Reason {
     StaticExecution,
     TrustedProvider,
+    IncompatibleTrust,
     UnmappedHost,
     LegacyTransport,
     SourceInventory,
@@ -36,8 +44,27 @@ pub enum Reason {
 pub enum Execution {
     EmbedSes,
     Static,
+    WasmEmbed,
+    WasmStandalone,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+impl Execution {
+    /// Returns true if this execution mode runs actors in WebAssembly (zero SES).
+    pub const fn is_wasm(self) -> bool {
+        matches!(self, Self::WasmEmbed | Self::WasmStandalone)
+    }
+
+    /// Returns the closed profile scope identifier for this execution mode.
+    pub const fn scope(self) -> &'static str {
+        if self.is_wasm() {
+            SCOPE_WASM
+        } else {
+            SCOPE_SES
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub binding_sha256: String,
@@ -45,6 +72,25 @@ pub struct Provider {
     pub implementation_sha256: String,
     pub delivery: Delivery,
     pub trust: Trust,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_imports: Vec<String>,
+}
+
+/// Closed applicability summary for first-class WebAssembly bundles
+/// (`pn3.embed.wasm.confined.v1`). Pure deterministic classification — not a
+/// runtime proof or host authentication token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasmClassification {
+    pub scope: String,
+    pub execution: Execution,
+    pub status: Status,
+    pub reasons: BTreeSet<Reason>,
+    pub ses_required: bool,
+    pub isolation_mechanism: String,
+    pub broker: String,
+    pub assumptions: Vec<String>,
+    pub claim_summary: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,8 +170,197 @@ fn host_fetch_free(adapter: HostAdapter) -> bool {
         | HostAdapter::HistoryWatch
         | HostAdapter::HistoryPush
         | HostAdapter::HistoryReplace
-        | HostAdapter::CanvasPoints => true,
+        | HostAdapter::CanvasPoints
+        | HostAdapter::ForceGraph => true,
     }
+}
+
+/// Pure closed applicability classification for the first-class WebAssembly
+/// target (`pn3.embed.wasm.confined.v1`).
+///
+/// - Exclusively `Trust::ConfinedWasm` capabilities (or zero external PN
+///   providers) with fetch-free host adapters and no legacy transports ->
+///   `Status::ApplicableConditional` (zero SES required; isolation via WASM
+///   linear memory + import-table check; `O(1)` verified `fetch_broker_wasm.wasm`;
+///   conditional on `W-A1..W-A4`).
+/// - Mixed `Trust::ConfinedWasm` + `Trust::TrustedHost` (injected JS
+///   capabilities) -> `Status::Ineligible` with `Reason::TrustedProvider`
+///   (honest claim hygiene: actor is isolated in WASM, injected JS capabilities
+///   are host-trusted).
+/// - Any `Trust::ConfinedAdapter` (SES JS adapter) -> `Status::Ineligible` with
+///   `Reason::IncompatibleTrust`.
+pub fn classify_wasm_trusts<'a>(
+    execution: Execution,
+    providers: impl IntoIterator<Item = Trust>,
+    host_adapters: impl IntoIterator<Item = Option<&'a str>>,
+    has_legacy_transport: bool,
+) -> Result<WasmClassification, &'static str> {
+    if !execution.is_wasm() {
+        return Err("wasm classification requires WasmEmbed or WasmStandalone execution");
+    }
+    let mut reasons = BTreeSet::new();
+    for trust in providers {
+        match trust {
+            Trust::ConfinedWasm => (),
+            Trust::TrustedHost => {
+                reasons.insert(Reason::TrustedProvider);
+            }
+            Trust::ConfinedAdapter => {
+                reasons.insert(Reason::IncompatibleTrust);
+            }
+        }
+    }
+    for adapter in host_adapters {
+        if !adapter
+            .and_then(HostAdapter::parse)
+            .is_some_and(host_fetch_free)
+        {
+            reasons.insert(Reason::UnmappedHost);
+        }
+    }
+    if has_legacy_transport {
+        reasons.insert(Reason::LegacyTransport);
+    }
+    let status = if reasons.is_empty() {
+        Status::ApplicableConditional
+    } else {
+        Status::Ineligible
+    };
+    let claim_summary = if status == Status::ApplicableConditional {
+        "Actor and all capabilities confined in WebAssembly linear memory with import-table checks and O(1) verified fetch_broker_wasm.wasm; zero SES required; conditional on W-A1..W-A4."
+    } else if reasons.contains(&Reason::TrustedProvider) {
+        "Ineligible for unconditional fetch-impossibility: actor is isolated in WebAssembly, but one or more injected capabilities are host-trusted (trusted_host)."
+    } else {
+        "Ineligible for pn3.embed.wasm.confined.v1 due to excluded provider trust, host adapter, or legacy transport."
+    };
+    Ok(WasmClassification {
+        scope: SCOPE_WASM.into(),
+        execution,
+        status,
+        reasons,
+        ses_required: false,
+        isolation_mechanism: "wasm_linear_memory_and_import_table_check".into(),
+        broker: "fetch_broker_wasm.wasm".into(),
+        assumptions: WASM_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect(),
+        claim_summary: claim_summary.into(),
+    })
+}
+
+/// Pure closed WASM applicability classification for an admitted
+/// [`ProviderChecked`] program.
+pub fn classify_wasm_checked(
+    checked: &ProviderChecked<'_>,
+    execution: Execution,
+) -> Result<WasmClassification, &'static str> {
+    let core = &checked.checked;
+    let approved = core.neutral.as_ref().expect("provider checked boundary");
+    let mut host_adapters = Vec::new();
+    let mut has_legacy_transport = false;
+    for binding in core.deployment.operations.values() {
+        match binding.transport {
+            Transport::Neutral => (),
+            Transport::Host => host_adapters.push(binding.adapter.as_deref()),
+            Transport::Wire | Transport::Json | Transport::Ndjson => {
+                has_legacy_transport = true;
+            }
+        }
+    }
+    classify_wasm_trusts(
+        execution,
+        approved.bindings.values().map(|b| b.manifest().trust),
+        host_adapters,
+        has_legacy_transport,
+    )
+}
+
+/// Builds a closed `fetch-mediation.profile.json` [`Report`] for a first-class
+/// WebAssembly bundle (`Execution::WasmEmbed` or `Execution::WasmStandalone`,
+/// scope `pn3.embed.wasm.confined.v1`).
+///
+/// When `source_pins` is `None`, the built-in `verification/actor-fetch/runtime-sources.json`
+/// pin document is checked.
+pub fn build_wasm_report(
+    checked: &ProviderChecked<'_>,
+    execution: Execution,
+    artifacts: &Artifacts,
+    source_pins: Option<&str>,
+) -> Result<Report, Diagnostic> {
+    if !execution.is_wasm() {
+        return Err(Diagnostic::new(
+            "PN_PROFILE",
+            "WASM fetch profile requires WasmEmbed or WasmStandalone execution",
+            0,
+            0,
+        ));
+    }
+    let core = &checked.checked;
+    let approved = core.neutral.as_ref().expect("provider checked boundary");
+    let classification = classify_wasm_checked(checked, execution)
+        .map_err(|msg| Diagnostic::new("PN_PROFILE", msg, 0, 0))?;
+    let mut reasons = classification.reasons;
+    let mut providers = BTreeMap::new();
+    for (id, binding) in &approved.bindings {
+        let manifest = binding.manifest();
+        providers.insert(
+            id.clone(),
+            Provider {
+                binding_sha256: binding.digest().into(),
+                source_sha256: manifest.source_digest.clone(),
+                implementation_sha256: manifest.implementation_digest.clone(),
+                delivery: manifest.delivery,
+                trust: manifest.trust,
+                allowed_imports: manifest.allowed_imports.clone(),
+            },
+        );
+    }
+    let compiler_sources = hashes();
+    let pins_raw = source_pins.unwrap_or(include_str!(
+        "../../../verification/actor-fetch/runtime-sources.json"
+    ));
+    if !pinned(&compiler_sources, pins_raw) {
+        reasons.insert(Reason::SourceInventory);
+    }
+    let status = if reasons.is_empty() {
+        Status::ApplicableConditional
+    } else if reasons.iter().all(|r| *r == Reason::SourceInventory) {
+        Status::Incomplete
+    } else {
+        Status::Ineligible
+    };
+    let bundle = artifacts
+        .manifest()?
+        .entries
+        .into_iter()
+        .filter(|entry| entry.path != FILE)
+        .collect();
+    Ok(Report {
+        schema_version: 1,
+        scope: SCOPE_WASM.into(),
+        status,
+        reasons,
+        execution,
+        profile: core.features.profile,
+        approval_sha256: approved.approval_digest.clone(),
+        providers,
+        compiler_sources,
+        bundle,
+        assumptions: WASM_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect(),
+    })
+}
+
+/// Emits `fetch-mediation.profile.json` into `artifacts` for a first-class
+/// WebAssembly bundle (`pn3.embed.wasm.confined.v1`) and returns the report.
+pub fn emit_wasm(
+    checked: &ProviderChecked<'_>,
+    execution: Execution,
+    artifacts: &mut Artifacts,
+) -> Result<Report, Diagnostic> {
+    let report = build_wasm_report(checked, execution, artifacts, None)?;
+    artifacts.files.insert(
+        FILE.into(),
+        serde_json::to_string_pretty(&report).expect("closed report"),
+    );
+    Ok(report)
 }
 
 pub(crate) fn emit(
@@ -141,8 +376,14 @@ pub(crate) fn emit(
     let mut providers = BTreeMap::new();
     for (id, binding) in &approved.bindings {
         let manifest = binding.manifest();
-        if manifest.trust != Trust::ConfinedAdapter {
-            reasons.insert(Reason::TrustedProvider);
+        match manifest.trust {
+            Trust::ConfinedAdapter => (),
+            Trust::TrustedHost => {
+                reasons.insert(Reason::TrustedProvider);
+            }
+            Trust::ConfinedWasm => {
+                reasons.insert(Reason::IncompatibleTrust);
+            }
         }
         providers.insert(
             id.clone(),
@@ -152,6 +393,7 @@ pub(crate) fn emit(
                 implementation_sha256: manifest.implementation_digest.clone(),
                 delivery: manifest.delivery,
                 trust: manifest.trust,
+                allowed_imports: manifest.allowed_imports.clone(),
             },
         );
     }
@@ -202,7 +444,7 @@ pub(crate) fn emit(
         providers,
         compiler_sources,
         bundle: artifacts.manifest()?.entries,
-        assumptions: (1..=6).map(|i| format!("F-A{i}")).collect(),
+        assumptions: SES_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect(),
     };
     artifacts.files.insert(
         FILE.into(),
@@ -225,9 +467,15 @@ impl Report {
         )
         .map_err(|_| "closed profile tree")?;
         let value: Self = serde_json::from_value(tree).map_err(|_| "closed profile schema")?;
+        let expected_scope = value.execution.scope();
+        let expected_assumptions: Vec<String> = if value.execution.is_wasm() {
+            WASM_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect()
+        } else {
+            SES_ASSUMPTIONS.iter().map(|s| (*s).to_owned()).collect()
+        };
         if value.schema_version != 1
-            || value.scope != SCOPE
-            || value.assumptions != (1..=6).map(|i| format!("F-A{i}")).collect::<Vec<_>>()
+            || value.scope != expected_scope
+            || value.assumptions != expected_assumptions
             || !crate::boundary::admission::digest(&value.approval_sha256)
             || value.compiler_sources.is_empty()
             || value
@@ -253,22 +501,42 @@ impl Report {
         } else {
             Status::Ineligible
         };
-        if value.status != structural
-            || value.execution == Execution::Static
-                && !value.reasons.contains(&Reason::StaticExecution)
-            || value
+        let has_trusted = value
+            .providers
+            .values()
+            .any(|p| p.trust == Trust::TrustedHost);
+        let has_incompatible = if value.execution.is_wasm() {
+            value
                 .providers
                 .values()
-                .any(|p| p.trust == Trust::TrustedHost)
-                && !value.reasons.contains(&Reason::TrustedProvider)
-            || value.providers.values().any(|p| {
-                !crate::boundary::admission::digest(&p.binding_sha256)
-                    || !crate::boundary::admission::digest(&p.implementation_sha256)
-                    || p.source_sha256
-                        .as_ref()
-                        .is_some_and(|s| !crate::boundary::admission::digest(s))
-                    || p.trust == Trust::ConfinedAdapter && p.source_sha256.is_none()
-            })
+                .any(|p| p.trust == Trust::ConfinedAdapter)
+        } else {
+            value
+                .providers
+                .values()
+                .any(|p| p.trust == Trust::ConfinedWasm)
+        };
+        let invalid_provider = value.providers.values().any(|p| {
+            let mut seen_imports = BTreeSet::new();
+            !crate::boundary::admission::digest(&p.binding_sha256)
+                || !crate::boundary::admission::digest(&p.implementation_sha256)
+                || p.source_sha256
+                    .as_ref()
+                    .is_some_and(|s| !crate::boundary::admission::digest(s))
+                || (p.trust.requires_source_digest() && p.source_sha256.is_none())
+                || (!p.trust.is_confined_wasm() && !p.allowed_imports.is_empty())
+                || p.allowed_imports.len() > crate::limits::provider_declarations()
+                || p.allowed_imports.iter().any(|imp| {
+                    !super::binding::wasm_import_identifier(imp)
+                        || !seen_imports.insert(imp.as_str())
+                })
+        });
+        if value.status != structural
+            || (value.execution == Execution::Static
+                && !value.reasons.contains(&Reason::StaticExecution))
+            || (has_trusted && !value.reasons.contains(&Reason::TrustedProvider))
+            || (has_incompatible && !value.reasons.contains(&Reason::IncompatibleTrust))
+            || invalid_provider
         {
             return Err("inconsistent profile status");
         }
@@ -303,6 +571,9 @@ mod tests {
             "src",
             "crates/flow-kernel-checked/src",
             "crates/fetch-boundary-checked/src",
+            "crates/actor-wasm-runtime/src",
+            "crates/fetch-broker-wasm/src",
+            "crates/gateway-capability-wasm/src",
         ] {
             walk(root, directory, &mut paths);
         }
@@ -315,6 +586,12 @@ mod tests {
                 "crates/flow-kernel-checked/Cargo.lock",
                 "crates/fetch-boundary-checked/Cargo.toml",
                 "crates/fetch-boundary-checked/Cargo.lock",
+                "crates/actor-wasm-runtime/Cargo.toml",
+                "crates/actor-wasm-runtime/Cargo.lock",
+                "crates/fetch-broker-wasm/Cargo.toml",
+                "crates/fetch-broker-wasm/Cargo.lock",
+                "crates/gateway-capability-wasm/Cargo.toml",
+                "crates/gateway-capability-wasm/Cargo.lock",
                 "vendor/ses-2.3.0.umd.min.js",
                 "vendor/SES-LICENSE",
             ]
@@ -347,5 +624,116 @@ mod tests {
         changed["sources"]["src/a.rs"] = "b".repeat(64).into();
         assert!(!pinned(&actual, &changed.to_string()));
         assert!(!pinned(&BTreeMap::new(), "{}"));
+    }
+
+    #[test]
+    fn wasm_runtime_crates_are_pinned_and_tampering_marks_profile_incomplete() {
+        const REQUIRED_WASM_SOURCES: &[&str] = &[
+            "crates/fetch-broker-wasm/src/wire.rs",
+            "crates/actor-wasm-runtime/src/vm.rs",
+            "crates/gateway-capability-wasm/src/engine.rs",
+        ];
+        let actual = hashes();
+        for path in REQUIRED_WASM_SOURCES {
+            let digest = actual
+                .get(*path)
+                .unwrap_or_else(|| panic!("missing WASM runtime source pin: {path}"));
+            assert!(
+                crate::boundary::admission::digest(digest),
+                "invalid digest for {path}"
+            );
+        }
+
+        let probe_src = "app \"pin\" { layout main; actor main { view { <p></p> } } }";
+        let probe_policy = crate::check::Policy::from_json(
+            r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+        )
+        .unwrap();
+        let program = crate::parser::parse(probe_src).unwrap();
+        let inputs = crate::providers::neutral::admission::Inputs::validate(
+            crate::providers::neutral::admission::Package {
+                schema_version: 1,
+                contracts: BTreeMap::new(),
+                bindings: BTreeMap::new(),
+            },
+        )
+        .unwrap();
+        let approval = crate::providers::neutral::admission::parse_policy(
+            r#"{"schema_version":2,"actors":{},"bindings":{}}"#,
+        )
+        .unwrap();
+        let checked = crate::providers::neutral::admission::check(
+            &program,
+            &probe_policy,
+            Profile::Uix1,
+            &inputs,
+            &approval,
+        )
+        .unwrap();
+        let artifacts = Artifacts {
+            limits: crate::limits::CompilerLimits::default(),
+            files: BTreeMap::new(),
+            binary_files: BTreeMap::new(),
+            warnings: Vec::new(),
+        };
+
+        let baseline = build_wasm_report(&checked, Execution::WasmEmbed, &artifacts, None).unwrap();
+        assert_eq!(baseline.status, Status::ApplicableConditional);
+        assert!(baseline.reasons.is_empty());
+        for path in REQUIRED_WASM_SOURCES {
+            assert!(
+                baseline.compiler_sources.contains_key(*path),
+                "report missing WASM runtime source: {path}"
+            );
+        }
+
+        let pins_json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../verification/actor-fetch/runtime-sources.json"
+        ))
+        .unwrap();
+        for path in REQUIRED_WASM_SOURCES {
+            assert!(
+                pins_json["sources"].get(*path).is_some(),
+                "runtime-sources.json missing WASM runtime source: {path}"
+            );
+
+            let mut tampered = pins_json.clone();
+            let original = tampered["sources"][*path].as_str().unwrap();
+            let flipped = if let Some(rest) = original.strip_prefix('0') {
+                format!("1{rest}")
+            } else {
+                format!("0{}", &original[1..])
+            };
+            tampered["sources"][*path] = serde_json::Value::String(flipped);
+            let report = build_wasm_report(
+                &checked,
+                Execution::WasmEmbed,
+                &artifacts,
+                Some(&tampered.to_string()),
+            )
+            .unwrap();
+            assert_eq!(report.status, Status::Incomplete, "tampered {path}");
+            assert_eq!(
+                report.reasons,
+                BTreeSet::from([Reason::SourceInventory]),
+                "tampered {path}"
+            );
+
+            let mut omitted = pins_json.clone();
+            omitted["sources"].as_object_mut().unwrap().remove(*path);
+            let report = build_wasm_report(
+                &checked,
+                Execution::WasmEmbed,
+                &artifacts,
+                Some(&omitted.to_string()),
+            )
+            .unwrap();
+            assert_eq!(report.status, Status::Incomplete, "omitted {path}");
+            assert_eq!(
+                report.reasons,
+                BTreeSet::from([Reason::SourceInventory]),
+                "omitted {path}"
+            );
+        }
     }
 }

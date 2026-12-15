@@ -23,7 +23,195 @@ use crate::ast::{self, Span, Type};
 use crate::check::Policy;
 use crate::ir::{self, Expr, ExprKind, SourceRef, Statement};
 use crate::providers::host::HostAdapter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Compact interned symbol for actor/field/capability/action/store names during lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Sym(u32);
+
+#[derive(Default)]
+struct Interner {
+    ids: HashMap<String, Sym>,
+    strings: Vec<String>,
+}
+
+impl Interner {
+    fn intern(&mut self, s: &str) -> Sym {
+        if let Some(&sym) = self.ids.get(s) {
+            return sym;
+        }
+        let sym = Sym(self.strings.len() as u32);
+        let owned = s.to_owned();
+        self.strings.push(owned.clone());
+        self.ids.insert(owned, sym);
+        sym
+    }
+
+    fn get(&self, s: &str) -> Option<Sym> {
+        self.ids.get(s).copied()
+    }
+
+    fn resolve(&self, sym: Sym) -> &str {
+        &self.strings[sym.0 as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MemberOwner {
+    Resource(Sym),
+    Action(Sym),
+    State(Sym),
+    Interaction(Sym),
+    Editor(Editor),
+    Static(&'static str),
+}
+
+impl MemberOwner {
+    fn to_string_with(self, interner: &Interner) -> String {
+        match self {
+            Self::Resource(name) => format!("resource:{}", interner.resolve(name)),
+            Self::Action(name) => format!("action:{}", interner.resolve(name)),
+            Self::State(name) => format!("state:{}", interner.resolve(name)),
+            Self::Interaction(name) => format!("interaction:{}", interner.resolve(name)),
+            Self::Editor(Editor::Any) => "editors".to_owned(),
+            Self::Editor(Editor::Unnamed) => "editor".to_owned(),
+            Self::Editor(Editor::Named(declaration)) => format!("editor:{declaration}"),
+            Self::Static(s) => s.to_owned(),
+        }
+    }
+}
+
+/// Internal `Copy` place representation using `Sym(u32)` IDs; resolved back
+/// into owned [`Place`] only once at the end of lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InternedPlace {
+    State {
+        actor: Sym,
+        scope: Option<usize>,
+        name: Sym,
+    },
+    Store {
+        store: Sym,
+        field: Sym,
+    },
+    StoreRaw(Sym),
+    Member {
+        actor: Sym,
+        owner: MemberOwner,
+        member: &'static str,
+    },
+    Request {
+        actor: Sym,
+        capability: Sym,
+    },
+    Port {
+        actor: Sym,
+        capability: Sym,
+        port: LifecyclePort,
+    },
+    Called {
+        actor: Sym,
+        action: Sym,
+    },
+    Parameter {
+        actor: Sym,
+        action: Sym,
+        name: Sym,
+    },
+    Site(Sym),
+    Derived {
+        actor: Sym,
+        index: usize,
+    },
+    Effect(HostEffect),
+    Preference(Sym),
+    Navigation,
+    Layers,
+    Keys,
+    Focus,
+    Pointer,
+    Scroll,
+    Selection,
+    Layout,
+    Attachments,
+    Documents,
+    Lost,
+    Unknown,
+    Temp(usize),
+}
+
+impl InternedPlace {
+    fn materialize(self, interner: &Interner) -> Place {
+        match self {
+            Self::State { actor, scope, name } => Place::State {
+                actor: interner.resolve(actor).to_owned(),
+                scope,
+                name: interner.resolve(name).to_owned(),
+            },
+            Self::Store { store, field } => Place::Store(format!(
+                "{}.{}",
+                interner.resolve(store),
+                interner.resolve(field)
+            )),
+            Self::StoreRaw(name) => Place::Store(interner.resolve(name).to_owned()),
+            Self::Member {
+                actor,
+                owner,
+                member,
+            } => Place::Member {
+                actor: interner.resolve(actor).to_owned(),
+                owner: owner.to_string_with(interner),
+                member,
+            },
+            Self::Request { actor, capability } => Place::Request {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+            },
+            Self::Port {
+                actor,
+                capability,
+                port,
+            } => Place::Port {
+                actor: interner.resolve(actor).to_owned(),
+                capability: interner.resolve(capability).to_owned(),
+                port,
+            },
+            Self::Called { actor, action } => Place::Called {
+                actor: interner.resolve(actor).to_owned(),
+                action: interner.resolve(action).to_owned(),
+            },
+            Self::Parameter {
+                actor,
+                action,
+                name,
+            } => Place::Parameter {
+                actor: interner.resolve(actor).to_owned(),
+                action: interner.resolve(action).to_owned(),
+                name: interner.resolve(name).to_owned(),
+            },
+            Self::Site(id) => Place::Site(interner.resolve(id).to_owned()),
+            Self::Derived { actor, index } => Place::Derived {
+                actor: interner.resolve(actor).to_owned(),
+                index,
+            },
+            Self::Effect(effect) => Place::Effect(effect),
+            Self::Preference(id) => Place::Preference(interner.resolve(id).to_owned()),
+            Self::Navigation => Place::Navigation,
+            Self::Layers => Place::Layers,
+            Self::Keys => Place::Keys,
+            Self::Focus => Place::Focus,
+            Self::Pointer => Place::Pointer,
+            Self::Scroll => Place::Scroll,
+            Self::Selection => Place::Selection,
+            Self::Layout => Place::Layout,
+            Self::Attachments => Place::Attachments,
+            Self::Documents => Place::Documents,
+            Self::Lost => Place::Lost,
+            Self::Unknown => Place::Unknown,
+            Self::Temp(id) => Place::Temp(id),
+        }
+    }
+}
 
 /// Largest graph the lowering builds before it reports exhaustion.
 pub const MAX_GRAPH_EDGES: usize = crate::limits::DEFAULT.flow_graph_edges;
@@ -174,7 +362,7 @@ pub struct Lowered {
 type Val = Vec<(NodeId, Vec<Step>)>;
 
 /// Which editor views of one actor a place stands for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Editor {
     /// Any of them. Every editor of the actor reports what is here, and
     /// every editor capability of the actor returns it.
@@ -222,7 +410,7 @@ fn targets(argument: &Expr) -> Option<BTreeSet<usize>> {
 
 #[derive(Clone, Default)]
 struct Env {
-    locals: BTreeMap<String, Val>,
+    locals: BTreeMap<Sym, Val>,
     payload: Option<Val>,
     /// The keys of the rows around this point of a view. The path of a
     /// component instance is a text made of them and of fixed text.
@@ -241,11 +429,9 @@ impl Env {
 
     /// Inside an instance of a component. Its handlers are given the
     /// instance path as a hidden argument that says whose state they write.
-    fn scoped(&self, instance: ir::UseId) -> Env {
+    fn scoped(&self, scope_sym: Sym) -> Env {
         let mut inner = self.clone();
-        inner
-            .locals
-            .insert(format!("$scope{}", instance.0), self.path.clone());
+        inner.locals.insert(scope_sym, self.path.clone());
         inner
     }
 }
@@ -376,7 +562,11 @@ struct Lower<'a> {
     max_edges: usize,
     components: &'a [ir::Component],
     functions: BTreeMap<&'a str, &'a ir::Function>,
-    fn_cache: BTreeMap<(String, Vec<Val>), Val>,
+    fn_cache: BTreeMap<(Sym, Vec<Val>), Val>,
+    interner: Interner,
+    places: HashMap<InternedPlace, NodeId>,
+    place_keys: Vec<InternedPlace>,
+    scope_syms: HashMap<usize, Sym>,
     out: Lowered,
     site: usize,
     temps: usize,
@@ -385,28 +575,28 @@ struct Lower<'a> {
     max_work: usize,
     /// Actions that await, by actor: their continuations are guarded by the
     /// freshness of the fields the action captured.
-    guarded: BTreeSet<(String, String)>,
+    guarded: HashSet<(Sym, Sym)>,
     /// The handlers the action being lowered emits to.
     emitted: Vec<NodeId>,
     /// Actors whose editor views are told apart (`tells_apart`).
-    apart: BTreeSet<String>,
+    apart: HashSet<Sym>,
     /// The editors each editor capability of an actor is used on, by actor
     /// and capability: the views of a `document_editor` capability, the
     /// targets of an `editor_command` or `editor_state` capability. A use the
     /// walk cannot identify adds [`Editor::Any`].
-    aimed: BTreeMap<(String, String), BTreeSet<Editor>>,
+    aimed: HashMap<(Sym, Sym), BTreeSet<Editor>>,
     /// `document_editor` capabilities, by actor, that receive a request from
     /// anything but an editor view.
-    loose: BTreeSet<(String, String)>,
+    loose: HashSet<(Sym, Sym)>,
     /// The drag roles the view walk found, by actor, interaction and role
     /// attribute.
-    roles: BTreeSet<(String, String, &'static str)>,
+    roles: HashSet<(Sym, Sym, &'static str)>,
     /// Some actor's view holds a `<dialog>` or a popup.
     layered: bool,
     /// The element identifiers the popups of an actor name as their anchor,
     /// by actor.
-    anchors: BTreeMap<String, BTreeSet<String>>,
-    dynamic_anchors: BTreeSet<String>,
+    anchors: HashMap<Sym, HashSet<Sym>>,
+    dynamic_anchors: HashSet<Sym>,
     anchor_depth: usize,
     /// What every event policy of the page reads, with what shows the
     /// element that declares it (`shortcuts`).
@@ -414,11 +604,11 @@ struct Lower<'a> {
     /// Some actor's view shows a shortcut view (`Place::Keys`).
     shortcut: bool,
     /// The actors whose view holds a `<label>` (`labels`).
-    labelled: BTreeSet<String>,
+    labelled: HashSet<Sym>,
     /// How many `<label>` elements are around the element being walked.
     labelling: usize,
     /// The actors with a `<label>` that carries a `for` (`label`).
-    label_for: BTreeSet<String>,
+    label_for: HashSet<Sym>,
     /// The page can move focus on its own: some element carries a focusing
     /// attribute, some actor uses a `focus` capability, or some view holds a
     /// form, whose validation focuses its first invalid control
@@ -474,14 +664,33 @@ fn surface(attributes: &BTreeMap<String, String>) -> bool {
 }
 
 impl Lower<'_> {
-    fn place(&mut self, place: Place) -> NodeId {
-        if let Some(id) = self.out.places.get(&place) {
-            return *id;
+    fn sym(&mut self, name: &str) -> Sym {
+        self.interner.intern(name)
+    }
+
+    fn scope_sym(&mut self, instance: ir::UseId) -> Sym {
+        if let Some(&sym) = self.scope_syms.get(&instance.0) {
+            return sym;
+        }
+        let name = format!("$scope{}", instance.0);
+        let sym = self.interner.intern(&name);
+        self.scope_syms.insert(instance.0, sym);
+        sym
+    }
+
+    fn place(&mut self, place: InternedPlace) -> NodeId {
+        if let Some(&id) = self.places.get(&place) {
+            return id;
         }
         let id = self.out.graph.nodes;
         self.out.graph.nodes += 1;
-        self.out.places.insert(place, id);
+        self.places.insert(place, id);
+        self.place_keys.push(place);
         id
+    }
+
+    fn has_sym(&self, set: &HashSet<Sym>, name: &str) -> bool {
+        self.interner.get(name).is_some_and(|s| set.contains(&s))
     }
 
     /// Counts one visited expression, statement or view node. True once the
@@ -518,17 +727,17 @@ impl Lower<'_> {
     /// place holds what that view was given, the view reports what its own
     /// place and `Any` hold, and a command reaches the places its `target`
     /// can name, or `Any` when the walk cannot say.
-    fn held(&mut self, actor: &str, editor: Editor) -> NodeId {
-        let owner = match editor {
-            Editor::Any => "editors".to_owned(),
-            Editor::Unnamed => "editor".to_owned(),
-            Editor::Named(declaration) => format!("editor:{declaration}"),
-        };
-        self.place(Place::Member {
-            actor: actor.to_owned(),
-            owner,
+    fn held(&mut self, actor: Sym, editor: Editor) -> NodeId {
+        self.place(InternedPlace::Member {
+            actor,
+            owner: MemberOwner::Editor(editor),
             member: "held",
         })
+    }
+
+    fn held_by_name(&mut self, actor: &str, editor: Editor) -> NodeId {
+        let actor = self.sym(actor);
+        self.held(actor, editor)
     }
 
     /// Finds what among `nodes` decides more than its own subtree: dialogs
@@ -568,12 +777,14 @@ impl Lower<'_> {
                         self.layered = true;
                     }
                     if dynamic.contains_key("anchor") {
-                        self.dynamic_anchors.insert(actor.to_owned());
+                        let actor_sym = self.sym(actor);
+                        self.dynamic_anchors.insert(actor_sym);
                         self.focusing = true;
                         self.selecting = true;
                     }
                     if tag == "label" {
-                        self.labelled.insert(actor.to_owned());
+                        let actor_sym = self.sym(actor);
+                        self.labelled.insert(actor_sym);
                     }
                     if (tag == "form" && self.validates(children))
                         || FOCUSING.iter().any(|name| {
@@ -586,10 +797,12 @@ impl Lower<'_> {
                         self.capturing = true;
                     }
                     if let Some(anchor) = attributes.get("anchor") {
+                        let actor_sym = self.sym(actor);
+                        let anchor_sym = self.sym(anchor);
                         self.anchors
-                            .entry(actor.to_owned())
+                            .entry(actor_sym)
                             .or_default()
-                            .insert(anchor.clone());
+                            .insert(anchor_sym);
                     }
                     self.layers(actor, children);
                 }
@@ -605,7 +818,7 @@ impl Lower<'_> {
     /// Empty where no actor's view holds a dialog or a popup.
     fn layer(&mut self) -> Val {
         if self.layered {
-            vec![(self.place(Place::Layers), Vec::new())]
+            vec![(self.place(InternedPlace::Layers), Vec::new())]
         } else {
             Val::new()
         }
@@ -619,9 +832,9 @@ impl Lower<'_> {
     /// is a control dependency of every bound control and element event of
     /// the actor. Empty where the actor's view holds no `<label>`.
     fn labels(&mut self, actor: &ir::Actor) -> Val {
-        if self.labelled.contains(&actor.name) {
+        if self.has_sym(&self.labelled, &actor.name) {
             vec![(
-                self.member(actor, "labels".to_owned(), "activates"),
+                self.member(actor, MemberOwner::Static("labels"), "activates"),
                 Vec::new(),
             )]
         } else {
@@ -650,7 +863,8 @@ impl Lower<'_> {
             self.write(&target, place, &[Step::Flatten, Step::Control]);
             // A `for` whose element is not mounted is removed, and the label
             // then activates its first labelable descendant (`finish`).
-            self.label_for.insert(actor.name.clone());
+            let actor_sym = self.sym(&actor.name);
+            self.label_for.insert(actor_sym);
         }
     }
 
@@ -661,7 +875,7 @@ impl Lower<'_> {
     /// place; empty where no actor shows a shortcut view.
     fn keys(&mut self) -> Val {
         if self.shortcut {
-            vec![(self.place(Place::Keys), Vec::new())]
+            vec![(self.place(InternedPlace::Keys), Vec::new())]
         } else {
             Val::new()
         }
@@ -686,7 +900,7 @@ impl Lower<'_> {
         if !marked {
             return;
         }
-        let focus = self.place(Place::Focus);
+        let focus = self.place(InternedPlace::Focus);
         self.write(shown, focus, &[Step::Flatten, Step::Control]);
         for name in FOCUSING {
             if let Some(value) = dynamic.get(name) {
@@ -762,7 +976,7 @@ impl Lower<'_> {
     /// it cannot (`focusing`).
     fn focus(&mut self) -> Val {
         if self.focusing {
-            vec![(self.place(Place::Focus), Vec::new())]
+            vec![(self.place(InternedPlace::Focus), Vec::new())]
         } else {
             Val::new()
         }
@@ -772,7 +986,7 @@ impl Lower<'_> {
     /// actor shows a `visibility` view.
     fn scroll(&mut self) -> Val {
         if self.scrolled {
-            vec![(self.place(Place::Scroll), Vec::new())]
+            vec![(self.place(InternedPlace::Scroll), Vec::new())]
         } else {
             Val::new()
         }
@@ -786,9 +1000,10 @@ impl Lower<'_> {
     /// actions, and what mounts the elements that carry one, decides whether
     /// a later reference read in an action ends the run.
     fn budget(&mut self, actor: &str) -> NodeId {
-        self.place(Place::Member {
-            actor: actor.to_owned(),
-            owner: "references".to_owned(),
+        let actor = self.sym(actor);
+        self.place(InternedPlace::Member {
+            actor,
+            owner: MemberOwner::Static("references"),
             member: "budget",
         })
     }
@@ -809,12 +1024,16 @@ impl Lower<'_> {
             return;
         }
         let anchors = attributes.get("id").is_some_and(|id| {
-            self.anchors
-                .get(&actor.name)
-                .is_some_and(|named| named.contains(id))
+            self.interner.get(&actor.name).is_some_and(|actor_sym| {
+                self.interner.get(id).is_some_and(|id_sym| {
+                    self.anchors
+                        .get(&actor_sym)
+                        .is_some_and(|named| named.contains(&id_sym))
+                })
+            })
         });
         if tag == "dialog" || dynamic.contains_key("popover") || anchors {
-            let layers = self.place(Place::Layers);
+            let layers = self.place(InternedPlace::Layers);
             self.write(shown, layers, &[Step::Flatten, Step::Control]);
         }
     }
@@ -824,22 +1043,22 @@ impl Lower<'_> {
     /// (`references`). One place for the actor: the references of an actor
     /// are not told apart.
     fn mounted(&mut self, actor: &ir::Actor, reference: &Val, shown: &Val) {
-        let place = self.member(actor, "references".to_owned(), "mounted");
+        let place = self.member(actor, MemberOwner::Static("references"), "mounted");
         self.write(shown, place, &[]);
         self.write(reference, place, &[Step::Flatten, Step::Control]);
     }
 
     /// The ports of `capability` on which `actor` receives.
-    fn sources(&mut self, actor: &str, capability: &str) -> Vec<NodeId> {
-        let Some(kind) = self.kind(capability) else {
+    fn sources(&mut self, actor: Sym, capability: Sym) -> Vec<NodeId> {
+        let Some(kind) = self.kind(self.interner.resolve(capability)) else {
             return Vec::new();
         };
         let mut ports = Vec::new();
         for port in LifecyclePort::ALL {
             if matches!(port_role(kind, *port), PortRole::Source { .. }) {
-                ports.push(self.place(Place::Port {
-                    actor: actor.to_owned(),
-                    capability: capability.to_owned(),
+                ports.push(self.place(InternedPlace::Port {
+                    actor,
+                    capability,
                     port: *port,
                 }));
             }
@@ -892,7 +1111,7 @@ impl Lower<'_> {
 
     /// The place of one editor view, from the `ref` it carries.
     fn editor(&self, actor: &ir::Actor, reference: Option<&Expr>) -> Editor {
-        if !self.apart.contains(&actor.name) {
+        if !self.has_sym(&self.apart, &actor.name) {
             return Editor::Any;
         }
         match reference.map(|reference| &reference.kind) {
@@ -908,9 +1127,9 @@ impl Lower<'_> {
 
     /// The editors `capability` is used on by `actor`. A capability no use
     /// was recorded for is taken to reach any of them.
-    fn aims(&self, actor: &str, capability: &str) -> BTreeSet<Editor> {
+    fn aims(&self, actor: Sym, capability: Sym) -> BTreeSet<Editor> {
         self.aimed
-            .get(&(actor.to_owned(), capability.to_owned()))
+            .get(&(actor, capability))
             .cloned()
             .unwrap_or_else(|| BTreeSet::from([Editor::Any]))
     }
@@ -922,16 +1141,18 @@ impl Lower<'_> {
     /// field's other components. Like the guard, this place does not name a
     /// component scope.
     fn written(&mut self, actor: &str, name: &str) -> NodeId {
-        self.place(Place::Member {
-            actor: actor.to_owned(),
-            owner: format!("state:{name}"),
+        let actor = self.sym(actor);
+        let name = self.sym(name);
+        self.place(InternedPlace::Member {
+            actor,
+            owner: MemberOwner::State(name),
             member: "written",
         })
     }
 
     fn temp(&mut self) -> NodeId {
         self.temps += 1;
-        self.place(Place::Temp(self.temps))
+        self.place(InternedPlace::Temp(self.temps))
     }
 
     fn at(&mut self, span: Span) {
@@ -981,10 +1202,9 @@ impl Lower<'_> {
                 .ungranted
                 .insert((actor.name.clone(), capability.to_owned()));
         }
-        self.place(Place::Request {
-            actor: actor.name.clone(),
-            capability: capability.to_owned(),
-        })
+        let actor = self.sym(&actor.name);
+        let capability = self.sym(capability);
+        self.place(InternedPlace::Request { actor, capability })
     }
 
     fn kind(&self, capability: &str) -> Option<OperationKind> {
@@ -1003,12 +1223,14 @@ impl Lower<'_> {
         let Some(kind) = self.kind(capability) else {
             return Vec::new();
         };
+        let actor = self.sym(&actor.name);
+        let capability = self.sym(capability);
         let mut found = Vec::new();
         for port in LifecyclePort::ALL {
             if let PortRole::Source { fields } = port_role(kind, *port) {
-                let node = self.place(Place::Port {
-                    actor: actor.name.clone(),
-                    capability: capability.to_owned(),
+                let node = self.place(InternedPlace::Port {
+                    actor,
+                    capability,
                     port: *port,
                 });
                 found.push((node, fields));
@@ -1017,9 +1239,10 @@ impl Lower<'_> {
         found
     }
 
-    fn member(&mut self, actor: &ir::Actor, owner: String, member: &'static str) -> NodeId {
-        self.place(Place::Member {
-            actor: actor.name.clone(),
+    fn member(&mut self, actor: &ir::Actor, owner: MemberOwner, member: &'static str) -> NodeId {
+        let actor = self.sym(&actor.name);
+        self.place(InternedPlace::Member {
+            actor,
             owner,
             member,
         })
@@ -1033,22 +1256,30 @@ impl Lower<'_> {
         expr: Option<&Expr>,
     ) -> Val {
         let node = match source {
-            SourceRef::State { scope, name, .. } => self.place(Place::State {
-                actor: actor.name.clone(),
-                scope: scope.as_ref().map(|scope| scope.0),
-                name: name.clone(),
-            }),
+            SourceRef::State { scope, name, .. } => {
+                let actor_sym = self.sym(&actor.name);
+                let name_sym = self.sym(name);
+                self.place(InternedPlace::State {
+                    actor: actor_sym,
+                    scope: scope.as_ref().map(|scope| scope.0),
+                    name: name_sym,
+                })
+            }
             SourceRef::Data { store, field, .. } => {
-                self.place(Place::Store(format!("{store}.{field}")))
+                let store = self.sym(store);
+                let field = self.sym(field);
+                self.place(InternedPlace::Store { store, field })
             }
             SourceRef::Resource { name, member } => {
-                self.member(actor, format!("resource:{name}"), resource_member(member))
+                let name = self.sym(name);
+                self.member(actor, MemberOwner::Resource(name), resource_member(member))
             }
             SourceRef::Action { name, .. } => {
-                self.member(actor, format!("action:{name}"), "status")
+                let name = self.sym(name);
+                self.member(actor, MemberOwner::Action(name), "status")
             }
             SourceRef::Local { name } => {
-                return match env.locals.get(name) {
+                return match self.interner.get(name).and_then(|s| env.locals.get(&s)) {
                     Some(value) => value.clone(),
                     None => self.fallback(actor, expr),
                 };
@@ -1090,7 +1321,7 @@ impl Lower<'_> {
             }
         }
         if unbound || !explained {
-            out.push((self.place(Place::Unknown), Vec::new()));
+            out.push((self.place(InternedPlace::Unknown), Vec::new()));
         }
         out
     }
@@ -1114,13 +1345,15 @@ impl Lower<'_> {
                     self.out.overflow = true;
                     return Val::new();
                 }
-                let key = (name.clone(), arg_vals);
+                let name_sym = self.sym(name);
+                let key = (name_sym, arg_vals);
                 if let Some(cached) = self.fn_cache.get(&key) {
                     cached.clone()
                 } else if let Some(&function) = self.functions.get(name.as_str()) {
                     let mut fn_env = Env::default();
                     for (param, val) in function.parameters.iter().zip(key.1.iter()) {
-                        fn_env.locals.insert(param.name.clone(), val.clone());
+                        let param_sym = self.sym(&param.name);
+                        fn_env.locals.insert(param_sym, val.clone());
                     }
                     let result = self.eval(actor, &fn_env, &function.body);
                     let res_cost: usize = result.iter().map(|(_, s)| 1 + s.len()).sum();
@@ -1142,15 +1375,17 @@ impl Lower<'_> {
                 let mut inner = env.clone();
                 for (name, value) in bindings {
                     let evaluated = self.eval(actor, env, value);
-                    inner.locals.insert(name.clone(), evaluated);
+                    let name_sym = self.sym(name);
+                    inner.locals.insert(name_sym, evaluated);
                 }
                 self.eval(actor, &inner, body)
             }
             ExprKind::Literal(_) => Val::new(),
             ExprKind::Source(source) => self.leaf(actor, env, source, Some(expr)),
             ExprKind::Derived { index, .. } => {
-                let node = self.place(Place::Derived {
-                    actor: actor.name.clone(),
+                let actor_sym = self.sym(&actor.name);
+                let node = self.place(InternedPlace::Derived {
+                    actor: actor_sym,
                     index: *index,
                 });
                 vec![(node, Vec::new())]
@@ -1214,10 +1449,10 @@ impl Lower<'_> {
                 for arm in arms {
                     let mut inner = env.clone();
                     if let Some(binding) = &arm.binding {
-                        inner.locals.insert(
-                            binding.clone(),
-                            match_payload(&scrutinee, &arm.variant, option),
-                        );
+                        let sym = self.sym(binding);
+                        inner
+                            .locals
+                            .insert(sym, match_payload(&scrutinee, &arm.variant, option));
                     }
                     let body = self.eval(actor, &inner, &arm.body);
                     out = join(out, body);
@@ -1240,12 +1475,12 @@ impl Lower<'_> {
                 self.write(&initial, cell, &[Step::Flatten]);
                 self.write(&items, cell, &[Step::Whole]);
                 let mut inner = env.clone();
+                let binding_sym = self.sym(binding);
+                let acc_sym = self.sym(accumulator);
                 inner
                     .locals
-                    .insert(binding.clone(), with(&items, &[Step::Select(Seg::Each)]));
-                inner
-                    .locals
-                    .insert(accumulator.clone(), vec![(cell, vec![])]);
+                    .insert(binding_sym, with(&items, &[Step::Select(Seg::Each)]));
+                inner.locals.insert(acc_sym, vec![(cell, vec![])]);
                 let result = self.eval(actor, &inner, body);
                 self.write(&result, cell, &[Step::Flatten]);
                 vec![(cell, vec![])]
@@ -1261,11 +1496,13 @@ impl Lower<'_> {
                 let items = self.eval(actor, env, items);
                 let other = other.as_ref().map(|e| self.eval(actor, env, e));
                 let mut inner = env.clone();
+                let first_sym = self.sym(first);
+                let second_sym = self.sym(second);
                 inner
                     .locals
-                    .insert(first.clone(), with(&items, &[Step::Select(Seg::Each)]));
+                    .insert(first_sym, with(&items, &[Step::Select(Seg::Each)]));
                 inner.locals.insert(
-                    second.clone(),
+                    second_sym,
                     other.as_ref().map_or_else(
                         || with(&items, &[Step::Whole]),
                         |other| with(other, &[Step::Select(Seg::Each)]),
@@ -1292,9 +1529,10 @@ impl Lower<'_> {
                 let optional = matches!(&items.ty, Type::List(element) if matches!(**element, Type::Option(_)));
                 let items = self.eval(actor, env, items);
                 let mut inner = env.clone();
+                let binding_sym = self.sym(binding);
                 inner
                     .locals
-                    .insert(binding.clone(), with(&items, &[Step::Select(Seg::Each)]));
+                    .insert(binding_sym, with(&items, &[Step::Select(Seg::Each)]));
                 let body = self.eval(actor, &inner, body);
                 match name.as_str() {
                     "find" if optional => join(
@@ -1382,10 +1620,10 @@ impl Lower<'_> {
                     name.as_str(),
                     "range_anchor" | "key_anchor" | "selection_anchor"
                 ) {
-                    let mounted = self.member(actor, "references".to_owned(), "mounted");
+                    let mounted = self.member(actor, MemberOwner::Static("references"), "mounted");
                     let target = self.member(
                         actor,
-                        "anchors".to_owned(),
+                        MemberOwner::Static("anchors"),
                         if name == "selection_anchor" {
                             "selection"
                         } else if name == "range_anchor" {
@@ -1414,7 +1652,7 @@ impl Lower<'_> {
     }
 
     fn lost(&mut self, value: &Val, pc: &Val) {
-        let lost = self.place(Place::Lost);
+        let lost = self.place(InternedPlace::Lost);
         self.write(value, lost, &[]);
         self.write(pc, lost, &[]);
     }
@@ -1431,10 +1669,12 @@ impl Lower<'_> {
             self.lost(value, pc);
             return;
         };
-        let to = self.place(Place::State {
-            actor: actor.name.clone(),
+        let actor_sym = self.sym(&actor.name);
+        let name_sym = self.sym(name);
+        let to = self.place(InternedPlace::State {
+            actor: actor_sym,
             scope: scope.map(|scope| scope.0),
-            name: name.clone(),
+            name: name_sym,
         });
         let wraps: Vec<Step> = rest
             .iter()
@@ -1467,21 +1707,21 @@ impl Lower<'_> {
             // One capability aimed at two editors is one request port, so
             // each of those editors receives what is sent to either.
             let named = match argument.and_then(targets) {
-                Some(named) if self.apart.contains(&actor.name) => named,
+                Some(named) if self.has_sym(&self.apart, &actor.name) => named,
                 _ => BTreeSet::new(),
             };
-            let aimed = self
-                .aimed
-                .entry((actor.name.clone(), capability.to_owned()))
-                .or_default();
+            let actor_sym = self.sym(&actor.name);
+            let cap_sym = self.sym(capability);
+            let aimed = self.aimed.entry((actor_sym, cap_sym)).or_default();
             if named.is_empty() {
                 aimed.insert(Editor::Any);
             }
             aimed.extend(named.into_iter().map(Editor::Named));
         }
         if argument.is_some() && self.host(capability) == Some(HostAdapter::DocumentEditor) {
-            self.loose
-                .insert((actor.name.clone(), capability.to_owned()));
+            let actor_sym = self.sym(&actor.name);
+            let cap_sym = self.sym(capability);
+            self.loose.insert((actor_sym, cap_sym));
         }
         let request = self.request(actor, capability);
         self.write(value, request, &[]);
@@ -1518,18 +1758,21 @@ impl Lower<'_> {
             self.lost(&Val::new(), pc);
             return;
         };
-        let called = self.place(Place::Called {
-            actor: actor.name.clone(),
-            action: action.to_owned(),
+        let actor_sym = self.sym(&actor.name);
+        let action_sym = self.sym(action);
+        let called = self.place(InternedPlace::Called {
+            actor: actor_sym,
+            action: action_sym,
         });
         self.write(pc, called, &[]);
         for (index, value) in arguments.iter().enumerate() {
             match target.parameters.get(index) {
                 Some(parameter) => {
-                    let node = self.place(Place::Parameter {
-                        actor: actor.name.clone(),
-                        action: action.to_owned(),
-                        name: parameter.name.clone(),
+                    let param_sym = self.sym(&parameter.name);
+                    let node = self.place(InternedPlace::Parameter {
+                        actor: actor_sym,
+                        action: action_sym,
+                        name: param_sym,
                     });
                     self.write(value, node, &[]);
                 }
@@ -1574,7 +1817,8 @@ impl Lower<'_> {
                 } => {
                     let current = self.eval(actor, env, current);
                     let mut inner = env.clone();
-                    inner.locals.insert(binding.clone(), current);
+                    let binding_sym = self.sym(binding);
+                    inner.locals.insert(binding_sym, current);
                     let value = self.eval(actor, &inner, value);
                     self.assign(actor, *scope, path, &value, pc);
                 }
@@ -1595,7 +1839,8 @@ impl Lower<'_> {
                 } => {
                     let current = self.eval(actor, env, current);
                     let mut inner = env.clone();
-                    inner.locals.insert(binding.clone(), current);
+                    let binding_sym = self.sym(binding);
+                    inner.locals.insert(binding_sym, current);
                     let written = self.eval(actor, &inner, value);
                     self.deliver(actor, &capability.name, &written, pc, Some(value));
                 }
@@ -1617,9 +1862,11 @@ impl Lower<'_> {
                     // over-approximates. How long the wait lasts, which is
                     // when this call settles, is timing and is not followed:
                     // this call's own arrivals are joined only below.
-                    let called = self.place(Place::Called {
-                        actor: actor.name.clone(),
-                        action: action.to_owned(),
+                    let actor_sym = self.sym(&actor.name);
+                    let action_sym = self.sym(action);
+                    let called = self.place(InternedPlace::Called {
+                        actor: actor_sym,
+                        action: action_sym,
                     });
                     let waits: Val = pc
                         .iter()
@@ -1627,7 +1874,7 @@ impl Lower<'_> {
                         .cloned()
                         .collect();
                     self.write(&waits, called, &[]);
-                    let status = self.member(actor, format!("action:{action}"), "status");
+                    let status = self.member(actor, MemberOwner::Action(action_sym), "status");
                     let arrivals = self.arrivals(actor, operation);
                     let mut result = if *settled {
                         outcome(&arrivals)
@@ -1647,12 +1894,13 @@ impl Lower<'_> {
                     // The runtime stops a run after an await when a field the
                     // action captured was written meanwhile (`STALE_ACTION`).
                     // `finish` connects those fields to this place.
-                    let fresh = self.member(actor, format!("action:{action}"), "fresh");
-                    self.guarded.insert((actor.name.clone(), action.to_owned()));
+                    let fresh = self.member(actor, MemberOwner::Action(action_sym), "fresh");
+                    self.guarded.insert((actor_sym, action_sym));
                     *pc = join(std::mem::take(pc), vec![(fresh, Vec::new())]);
                     *pc = self.compact(std::mem::take(pc));
                     if let Some(name) = name {
-                        env.locals.insert(name.clone(), result);
+                        let name_sym = self.sym(name);
+                        env.locals.insert(name_sym, result);
                     }
                     awaited = true;
                 }
@@ -1688,8 +1936,9 @@ impl Lower<'_> {
                             // resource is pending, failed, complete, capped
                             // or without data, which is the resource's
                             // status.
-                            let owner = format!("resource:{name}");
-                            let status = self.member(actor, owner, "status");
+                            let name_sym = self.sym(name);
+                            let status =
+                                self.member(actor, MemberOwner::Resource(name_sym), "status");
                             context.push((status, vec![Step::Control]));
                             for (node, fields) in self.arrivals(actor, &resource.operation) {
                                 if fields {
@@ -1737,16 +1986,19 @@ impl Lower<'_> {
                         {
                             let request = self.request(actor, &resource.operation);
                             held.push((request, vec![Step::Flatten]));
+                            let target_sym = self.sym(target);
                             let content =
-                                self.member(actor, format!("resource:{target}"), "content");
+                                self.member(actor, MemberOwner::Resource(target_sym), "content");
                             held.push((content, vec![Step::Flatten]));
                         } else {
-                            held.push((self.place(Place::Unknown), Vec::new()));
+                            held.push((self.place(InternedPlace::Unknown), Vec::new()));
                         }
                     }
                     let mut inner = env.clone();
-                    inner.locals.insert(input.clone(), held.clone());
-                    inner.locals.insert(result.clone(), held);
+                    let input_sym = self.sym(input);
+                    let result_sym = self.sym(result);
+                    inner.locals.insert(input_sym, held.clone());
+                    inner.locals.insert(result_sym, held);
                     let decides = self.control(actor, &inner, predicate);
                     for target in targets {
                         self.resource_request(actor, target, &decides, pc);
@@ -1755,9 +2007,11 @@ impl Lower<'_> {
                     awaited = true;
                 }
                 Statement::CancelAction(name, _) => {
-                    let called = self.place(Place::Called {
-                        actor: actor.name.clone(),
-                        action: name.clone(),
+                    let actor_sym = self.sym(&actor.name);
+                    let action_sym = self.sym(name);
+                    let called = self.place(InternedPlace::Called {
+                        actor: actor_sym,
+                        action: action_sym,
                     });
                     self.write(pc, called, &[]);
                 }
@@ -1771,7 +2025,8 @@ impl Lower<'_> {
                 } => {
                     let value = self.eval(actor, env, argument);
                     let mut inner = env.clone();
-                    inner.locals.insert(binding.clone(), value);
+                    let binding_sym = self.sym(binding);
+                    inner.locals.insert(binding_sym, value);
                     let values: Vec<Val> = arguments
                         .iter()
                         .map(|argument| self.eval(actor, &inner, argument))
@@ -1785,9 +2040,11 @@ impl Lower<'_> {
                         self.call(actor, target, &values, pc);
                         // An output is delivered after the run, and only if
                         // the run succeeded. `actions` adds what decided that.
-                        let called = self.place(Place::Called {
-                            actor: actor.name.clone(),
-                            action: target.clone(),
+                        let actor_sym = self.sym(&actor.name);
+                        let target_sym = self.sym(target);
+                        let called = self.place(InternedPlace::Called {
+                            actor: actor_sym,
+                            action: target_sym,
                         });
                         self.emitted.push(called);
                     }
@@ -1800,7 +2057,7 @@ impl Lower<'_> {
                     // every run of the actor holds decide whether this one
                     // fails. One place for the actor holds what decides each
                     // of its `emit` statements.
-                    let pending = self.member(actor, "outputs".to_owned(), "pending");
+                    let pending = self.member(actor, MemberOwner::Static("outputs"), "pending");
                     self.write(pc, pending, &[]);
                     *pc = self.compact(join(std::mem::take(pc), vec![(pending, Vec::new())]));
                     awaited = true;
@@ -1813,9 +2070,10 @@ impl Lower<'_> {
                 } => {
                     let items = self.eval(actor, env, items);
                     let mut inner = env.clone();
+                    let binding_sym = self.sym(binding);
                     inner
                         .locals
-                        .insert(binding.clone(), with(&items, &[Step::Select(Seg::Each)]));
+                        .insert(binding_sym, with(&items, &[Step::Select(Seg::Each)]));
                     let mut inside = join(pc.clone(), with(&items, &[Step::Whole, Step::Control]));
                     if self.block(actor, action, &mut inner.clone(), &mut inside, body) {
                         // What an iteration awaited decides whether the next
@@ -1840,8 +2098,9 @@ impl Lower<'_> {
                     for arm in arms {
                         let mut inner = env.clone();
                         if let Some(binding) = &arm.binding {
+                            let binding_sym = self.sym(binding);
                             inner.locals.insert(
-                                binding.clone(),
+                                binding_sym,
                                 match_payload(&scrutinee, &arm.variant, option),
                             );
                         }
@@ -1892,29 +2151,33 @@ impl Lower<'_> {
     /// (`STALE_ACTION`) with no `await`. So the freshness of the captured
     /// fields decides what follows, as after an `await` (`finish`).
     fn flushed(&mut self, actor: &ir::Actor, action: &str, pc: &mut Val) {
-        let fresh = self.member(actor, format!("action:{action}"), "fresh");
-        self.guarded.insert((actor.name.clone(), action.to_owned()));
+        let actor_sym = self.sym(&actor.name);
+        let action_sym = self.sym(action);
+        let fresh = self.member(actor, MemberOwner::Action(action_sym), "fresh");
+        self.guarded.insert((actor_sym, action_sym));
         *pc = self.compact(join(std::mem::take(pc), vec![(fresh, Vec::new())]));
     }
 
     fn actions(&mut self, actor: &ir::Actor) {
+        let actor_sym = self.sym(&actor.name);
         for action in &actor.actions {
             self.at(action.span);
-            let called = self.place(Place::Called {
-                actor: actor.name.clone(),
-                action: action.name.clone(),
+            let action_sym = self.sym(&action.name);
+            let called = self.place(InternedPlace::Called {
+                actor: actor_sym,
+                action: action_sym,
             });
-            let status = self.member(actor, format!("action:{}", action.name), "status");
+            let status = self.member(actor, MemberOwner::Action(action_sym), "status");
             self.edge(called, status, vec![Step::Control]);
             let mut env = Env::default();
             for parameter in &action.parameters {
-                let node = self.place(Place::Parameter {
-                    actor: actor.name.clone(),
-                    action: action.name.clone(),
-                    name: parameter.name.clone(),
+                let param_sym = self.sym(&parameter.name);
+                let node = self.place(InternedPlace::Parameter {
+                    actor: actor_sym,
+                    action: action_sym,
+                    name: param_sym,
                 });
-                env.locals
-                    .insert(parameter.name.clone(), vec![(node, Vec::new())]);
+                env.locals.insert(param_sym, vec![(node, Vec::new())]);
             }
             let mut pc = vec![(called, Vec::new())];
             self.emitted.clear();
@@ -1966,7 +2229,8 @@ impl Lower<'_> {
                 .into_iter()
                 .flatten()
             {
-                let parent = self.member(actor, format!("resource:{parent}"), "status");
+                let parent_sym = self.sym(parent);
+                let parent = self.member(actor, MemberOwner::Resource(parent_sym), "status");
                 decides = join(decides, vec![(parent, vec![Step::Control])]);
             }
             let request = self.deliver(
@@ -1976,10 +2240,10 @@ impl Lower<'_> {
                 &decides,
                 Some(&resource.argument),
             );
-            let owner = format!("resource:{}", resource.name);
-            let data = self.member(actor, owner.clone(), "data");
-            let content = self.member(actor, owner.clone(), "content");
-            let status = self.member(actor, owner, "status");
+            let res_sym = self.sym(&resource.name);
+            let data = self.member(actor, MemberOwner::Resource(res_sym), "data");
+            let content = self.member(actor, MemberOwner::Resource(res_sym), "content");
+            let status = self.member(actor, MemberOwner::Resource(res_sym), "status");
             self.edge(request, status, vec![Step::Flatten]);
             self.edge(data, content, vec![Step::Flatten]);
             self.edge(status, content, Vec::new());
@@ -2002,7 +2266,7 @@ impl Lower<'_> {
             // for and receives decides the status, the data and the request
             // of every other.
             if resource.options.cache.is_some() {
-                let pool = self.member(actor, "resources".to_owned(), "cached");
+                let pool = self.member(actor, MemberOwner::Static("resources"), "cached");
                 for held in [request, data] {
                     self.edge(held, pool, vec![Step::Flatten, Step::Control]);
                 }
@@ -2045,7 +2309,8 @@ impl Lower<'_> {
                 // A resource whose handler fails is failed. The resources
                 // that read this one wait until the handler has ended, and
                 // they read this status.
-                let ran = self.member(actor, format!("action:{ready}"), "status");
+                let ready_sym = self.sym(ready);
+                let ran = self.member(actor, MemberOwner::Action(ready_sym), "status");
                 self.edge(ran, status, vec![Step::Control]);
             }
         }
@@ -2062,10 +2327,12 @@ impl Lower<'_> {
         }
         match &cursor.kind {
             ExprKind::Source(SourceRef::State { scope, name, .. }) => {
-                let to = self.place(Place::State {
-                    actor: actor.name.clone(),
+                let actor_sym = self.sym(&actor.name);
+                let name_sym = self.sym(name);
+                let to = self.place(InternedPlace::State {
+                    actor: actor_sym,
                     scope: scope.as_ref().map(|scope| scope.0),
-                    name: name.clone(),
+                    name: name_sym,
                 });
                 self.write(input, to, &wraps);
                 self.write(pc, to, &wraps);
@@ -2107,7 +2374,8 @@ impl Lower<'_> {
                         let value = self.eval(actor, env, &alias.consumer);
                         *out = join(std::mem::take(out), with(&value, &[Step::Flatten]));
                     }
-                    self.inputs(actor, &env.scoped(*instance), children, out);
+                    let scope_sym = self.scope_sym(*instance);
+                    self.inputs(actor, &env.scoped(scope_sym), children, out);
                 }
                 ir::Node::Slot { fallback, .. } => self.inputs(actor, env, fallback, out),
                 ir::Node::If {
@@ -2128,9 +2396,10 @@ impl Lower<'_> {
                 } => {
                     let items = self.eval(actor, env, items);
                     let mut inner = env.clone();
+                    let name_sym = self.sym(name);
                     inner
                         .locals
-                        .insert(name.clone(), with(&items, &[Step::Select(Seg::Each)]));
+                        .insert(name_sym, with(&items, &[Step::Select(Seg::Each)]));
                     *out = join(
                         std::mem::take(out),
                         with(&items, &[Step::Whole, Step::Control]),
@@ -2149,13 +2418,14 @@ impl Lower<'_> {
                     ..
                 } => {
                     if let Some(id) = self.sites.at(*span) {
-                        let site = self.place(Place::Site(id.to_owned()));
+                        let id_sym = self.sym(id);
+                        let site = self.place(InternedPlace::Site(id_sym));
                         out.push((site, Vec::new()));
                     }
                     if self.host(operation) == Some(HostAdapter::DocumentEditor) {
                         let own = self.editor(actor, reference.as_ref());
                         for editor in BTreeSet::from([own, Editor::Any]) {
-                            out.push((self.held(&actor.name, editor), Vec::new()));
+                            out.push((self.held_by_name(&actor.name, editor), Vec::new()));
                         }
                     }
                     let value = self.eval(actor, env, argument);
@@ -2172,7 +2442,8 @@ impl Lower<'_> {
                     ..
                 } => {
                     if let Some(id) = self.sites.at(*span) {
-                        let site = self.place(Place::Site(id.to_owned()));
+                        let id_sym = self.sym(id);
+                        let site = self.place(InternedPlace::Site(id_sym));
                         out.push((site, Vec::new()));
                     }
                     if let Some(binding) = binding {
@@ -2195,7 +2466,7 @@ impl Lower<'_> {
                         // Typed text the document ledger refuses leaves the
                         // control invalid and its state unchanged.
                         if document_text(&binding.value.ty) {
-                            out.push((self.place(Place::Documents), Vec::new()));
+                            out.push((self.place(InternedPlace::Documents), Vec::new()));
                         }
                     }
                     for value in dynamic.values() {
@@ -2247,7 +2518,8 @@ impl Lower<'_> {
                 ir::Node::Scope {
                     instance, children, ..
                 } => {
-                    self.policies(actor, &env.scoped(*instance), shown, children, out, drags);
+                    let scope_sym = self.scope_sym(*instance);
+                    self.policies(actor, &env.scoped(scope_sym), shown, children, out, drags);
                 }
                 ir::Node::Slot { fallback, .. } => {
                     self.policies(actor, env, shown, fallback, out, drags);
@@ -2269,9 +2541,10 @@ impl Lower<'_> {
                 } => {
                     let items = self.eval(actor, env, items);
                     let mut inner = env.clone();
+                    let name_sym = self.sym(name);
                     inner
                         .locals
-                        .insert(name.clone(), with(&items, &[Step::Select(Seg::Each)]));
+                        .insert(name_sym, with(&items, &[Step::Select(Seg::Each)]));
                     let key = self.eval(actor, &inner, key);
                     inner.keyed(&key);
                     let rows = with(&items, &[Step::Whole, Step::Control]);
@@ -2379,7 +2652,8 @@ impl Lower<'_> {
         if kept.is_empty() {
             return;
         }
-        let captured = self.member(actor, format!("action:{}", event.action), "captured");
+        let action_sym = self.sym(&event.action);
+        let captured = self.member(actor, MemberOwner::Action(action_sym), "captured");
         for expr in kept {
             let value = self.eval(actor, env, expr);
             self.write(&value, captured, &[Step::Flatten, Step::Control]);
@@ -2433,7 +2707,8 @@ impl Lower<'_> {
                             self.out.unplaced_generic = true;
                         }
                     }
-                    self.view(actor, &env.scoped(*instance), pc, children);
+                    let scope_sym = self.scope_sym(*instance);
+                    self.view(actor, &env.scoped(scope_sym), pc, children);
                 }
                 ir::Node::Slot {
                     arguments,
@@ -2443,7 +2718,8 @@ impl Lower<'_> {
                     let mut inner = env.clone();
                     for (name, value) in arguments {
                         let value = self.eval(actor, env, value);
-                        inner.locals.insert(name.clone(), value);
+                        let name_sym = self.sym(name);
+                        inner.locals.insert(name_sym, value);
                     }
                     self.view(actor, &inner, pc, fallback);
                 }
@@ -2471,9 +2747,10 @@ impl Lower<'_> {
                     self.at(*span);
                     let items = self.eval(actor, env, items);
                     let mut inner = env.clone();
+                    let name_sym = self.sym(name);
                     inner
                         .locals
-                        .insert(name.clone(), with(&items, &[Step::Select(Seg::Each)]));
+                        .insert(name_sym, with(&items, &[Step::Select(Seg::Each)]));
                     // A row's key is its identity. When the key changes the
                     // row is replaced: component state inside it starts
                     // again and an action it owns is stale. So the key
@@ -2500,24 +2777,28 @@ impl Lower<'_> {
                     if self.touch_policy {
                         // Adapters may derive author-visible classes/structure
                         // from their input. Treat opaque adapter DOM coarsely.
-                        let layout = self.place(Place::Layout);
+                        let layout = self.place(InternedPlace::Layout);
                         self.write(&join(value.clone(), pc.clone()), layout, &[Step::Flatten]);
                     }
                     if self.anchor_depth > 0 {
                         let eligible = join(value.clone(), pc.clone());
-                        for effect in [Place::Focus, Place::Selection, Place::Keys] {
+                        for effect in [
+                            InternedPlace::Focus,
+                            InternedPlace::Selection,
+                            InternedPlace::Keys,
+                        ] {
                             let to = self.place(effect);
                             self.write(&eligible, to, &[Step::Flatten, Step::Control]);
                         }
                     }
-                    if self.dynamic_anchors.contains(&actor.name)
+                    if self.has_sym(&self.dynamic_anchors, &actor.name)
                         && self.host(operation) == Some(HostAdapter::DocumentReaderV2)
                     {
                         // Semantic target existence depends on the admitted document,
                         // revision and range/key membership, never decoration paint.
-                        let range = self.member(actor, "anchors".to_owned(), "range");
-                        let key = self.member(actor, "anchors".to_owned(), "key");
-                        let focus = self.member(actor, "anchors".to_owned(), "focus");
+                        let range = self.member(actor, MemberOwner::Static("anchors"), "range");
+                        let key = self.member(actor, MemberOwner::Static("anchors"), "key");
+                        let focus = self.member(actor, MemberOwner::Static("anchors"), "focus");
                         for name in ["document", "revision"] {
                             let semantic =
                                 with(&value, &[Step::Select(field(name)), Step::Flatten]);
@@ -2573,7 +2854,7 @@ impl Lower<'_> {
                         // that of every view of the capability, so it is not
                         // read here.
                         Some(own) if own != Editor::Any => {
-                            let held = self.held(&actor.name, own);
+                            let held = self.held_by_name(&actor.name, own);
                             self.write(&value, held, &[Step::Flatten]);
                             self.write(pc, held, &[]);
                         }
@@ -2582,17 +2863,20 @@ impl Lower<'_> {
                         _ => payload.push((request, vec![Step::Flatten])),
                     }
                     if let Some(own) = own {
+                        let actor_sym = self.sym(&actor.name);
+                        let op_sym = self.sym(operation);
                         self.aimed
-                            .entry((actor.name.clone(), operation.clone()))
+                            .entry((actor_sym, op_sym))
                             .or_default()
                             .insert(own);
                     }
                     if let Some(id) = self.sites.at(*span) {
-                        let site = self.place(Place::Site(id.to_owned()));
+                        let id_sym = self.sym(id);
+                        let site = self.place(InternedPlace::Site(id_sym));
                         payload.push((site, Vec::new()));
                         if let Some(own) = own {
                             // What is typed into an editor is in the editor.
-                            let held = self.held(&actor.name, own);
+                            let held = self.held_by_name(&actor.name, own);
                             self.edge(site, held, Vec::new());
                         }
                     }
@@ -2601,7 +2885,7 @@ impl Lower<'_> {
                         // those that name this editor, and those the walk
                         // could not place.
                         for editor in BTreeSet::from([own, Editor::Any]) {
-                            payload.push((self.held(&actor.name, editor), Vec::new()));
+                            payload.push((self.held_by_name(&actor.name, editor), Vec::new()));
                         }
                         // The runtime numbers each editor view of the page
                         // as it is mounted, with one counter for the page,
@@ -2610,34 +2894,35 @@ impl Lower<'_> {
                         // number. So what decides the mount of any editor
                         // view of the page, in any actor, is in what each
                         // reports (`relays` adds the replies).
-                        let attachments = self.place(Place::Attachments);
+                        let attachments = self.place(InternedPlace::Attachments);
                         self.write(pc, attachments, &[]);
                         self.edge(request, attachments, vec![Step::Flatten]);
                         payload.push((attachments, Vec::new()));
                         // A snapshot of the edited document that the page's
                         // document ledger refuses is reported as an event.
-                        payload.push((self.place(Place::Documents), Vec::new()));
+                        payload.push((self.place(InternedPlace::Documents), Vec::new()));
                     }
-                    if own.is_some() && self.dynamic_anchors.contains(&actor.name) {
-                        let target = self.member(actor, "anchors".to_owned(), "selection");
+                    if own.is_some() && self.has_sym(&self.dynamic_anchors, &actor.name) {
+                        let target =
+                            self.member(actor, MemberOwner::Static("anchors"), "selection");
                         self.write(&payload, target, &[Step::Flatten]);
                         self.write(pc, target, &[]);
-                        let selection = self.place(Place::Selection);
+                        let selection = self.place(InternedPlace::Selection);
                         self.edge(selection, target, vec![Step::Control]);
-                        let focus = self.member(actor, "anchors".to_owned(), "focus");
+                        let focus = self.member(actor, MemberOwner::Static("anchors"), "focus");
                         self.edge(target, focus, vec![Step::Control]);
                     }
                     if self.host(operation) == Some(HostAdapter::NavigationGuard) {
                         // A guard reports when the page is asked to navigate
                         // and no guard asked before it refused (`guards`).
-                        payload.push((self.place(Place::Navigation), Vec::new()));
+                        payload.push((self.place(InternedPlace::Navigation), Vec::new()));
                     }
                     if self.host(operation) == Some(HostAdapter::Shortcut) {
                         // A shortcut view reports a key press only if
                         // nothing prevented or stopped it first
                         // (`shortcuts`), and not one that lands where the
                         // page moved focus to an editable control.
-                        payload.push((self.place(Place::Keys), Vec::new()));
+                        payload.push((self.place(InternedPlace::Keys), Vec::new()));
                         payload = join(payload, self.focus());
                     }
                     if self.selecting
@@ -2649,7 +2934,7 @@ impl Lower<'_> {
                         // Native input and retained editor state can also
                         // decide a later selection restore, even when the
                         // application discards the editor's changed event.
-                        let selection = self.place(Place::Selection);
+                        let selection = self.place(InternedPlace::Selection);
                         self.write(&payload, selection, &[Step::Flatten, Step::Control]);
                     }
                     if self.selecting && self.host(operation) == Some(HostAdapter::DocumentReaderV2)
@@ -2657,7 +2942,7 @@ impl Lower<'_> {
                         // A command or focus change in any actor may replace
                         // native Selection and produce SelectionCleared here,
                         // without another user gesture in this reader.
-                        payload.push((self.place(Place::Selection), vec![Step::Control]));
+                        payload.push((self.place(InternedPlace::Selection), vec![Step::Control]));
                     }
                     if self.host(operation) == Some(HostAdapter::Visibility) {
                         // What the program scrolls decides what comes into
@@ -2704,7 +2989,7 @@ impl Lower<'_> {
                     // happens, as a template conditional does for its subtree.
                     let mut gated = pc.clone();
                     if self.touch_policy {
-                        let layout = self.place(Place::Layout);
+                        let layout = self.place(InternedPlace::Layout);
                         let observes = self.touch_siblings
                             || attributes
                                 .keys()
@@ -2723,7 +3008,7 @@ impl Lower<'_> {
                     for (name, value) in dynamic {
                         if name.starts_with("style:") {
                             let dependency = self.eval(actor, env, value);
-                            let layout = self.place(Place::Layout);
+                            let layout = self.place(InternedPlace::Layout);
                             self.write(&join(dependency, pc.clone()), layout, &[Step::Flatten]);
                         }
                     }
@@ -2734,7 +3019,8 @@ impl Lower<'_> {
                         }
                     }
                     if dynamic.contains_key("anchor") {
-                        let mounted = self.member(actor, "references".to_owned(), "mounted");
+                        let mounted =
+                            self.member(actor, MemberOwner::Static("references"), "mounted");
                         gated = join(gated, vec![(mounted, vec![Step::Control])]);
                     }
                     // The attributes of an element in a drag role act as an
@@ -2777,14 +3063,20 @@ impl Lower<'_> {
                         if let Some(tab) = dynamic.get("tabindex") {
                             eligible = join(eligible, self.eval(actor, env, tab));
                         }
-                        for effect in [Place::Focus, Place::Selection, Place::Keys] {
+                        for effect in [
+                            InternedPlace::Focus,
+                            InternedPlace::Selection,
+                            InternedPlace::Keys,
+                        ] {
                             let to = self.place(effect);
                             self.write(&eligible, to, &[Step::Flatten, Step::Control]);
                         }
                     }
                     if dynamic.contains_key("anchor") {
-                        let mounted = self.member(actor, "references".to_owned(), "mounted");
-                        let target_focus = self.member(actor, "anchors".to_owned(), "focus");
+                        let mounted =
+                            self.member(actor, MemberOwner::Static("references"), "mounted");
+                        let target_focus =
+                            self.member(actor, MemberOwner::Static("anchors"), "focus");
                         let layer = self.layer();
                         let focus = self.focus();
                         let effects = join(
@@ -2794,7 +3086,11 @@ impl Lower<'_> {
                                 (target_focus, vec![Step::Flatten]),
                             ],
                         );
-                        for effect in [Place::Focus, Place::Selection, Place::Keys] {
+                        for effect in [
+                            InternedPlace::Focus,
+                            InternedPlace::Selection,
+                            InternedPlace::Keys,
+                        ] {
                             let target = self.place(effect);
                             self.write(&effects, target, &[Step::Flatten, Step::Control]);
                         }
@@ -2808,7 +3104,7 @@ impl Lower<'_> {
                         // listener with which an open popup closes when the
                         // page is pressed outside it.
                         if self.layered {
-                            let layers = self.place(Place::Layers);
+                            let layers = self.place(InternedPlace::Layers);
                             self.write(&shown, layers, &[Step::Flatten, Step::Control]);
                         }
                     }
@@ -2848,7 +3144,8 @@ impl Lower<'_> {
                     if let Some(binding) = binding {
                         let mut input = match self.sites.at(*span) {
                             Some(id) => {
-                                let site = self.place(Place::Site(id.to_owned()));
+                                let id_sym = self.sym(id);
+                                let site = self.place(InternedPlace::Site(id_sym));
                                 vec![(site, Vec::new())]
                             }
                             None => Val::new(),
@@ -2867,12 +3164,13 @@ impl Lower<'_> {
                         if document_text(&binding.value.ty) {
                             // Typed text the page's document ledger refuses
                             // is not stored.
-                            bound.push((self.place(Place::Documents), Vec::new()));
+                            bound.push((self.place(InternedPlace::Documents), Vec::new()));
                         }
                         let bound = self.compact(bound);
                         self.bind(actor, &binding.value, &input, &bound);
                     } else if let Some(id) = self.sites.at(*span) {
-                        self.place(Place::Site(id.to_owned()));
+                        let id_sym = self.sym(id);
+                        self.place(InternedPlace::Site(id_sym));
                     }
                     if !events.is_empty() {
                         let handled = self.compact(join(join(pc.clone(), activates), keys.clone()));
@@ -2935,7 +3233,11 @@ impl Lower<'_> {
                                 // stops every observer: so what every
                                 // observing element of the actor is given,
                                 // and what shows it, decides every observer.
-                                let queue = self.member(actor, "observations".to_owned(), "queued");
+                                let queue = self.member(
+                                    actor,
+                                    MemberOwner::Static("observations"),
+                                    "queued",
+                                );
                                 self.write(pc, queue, &[]);
                                 for argument in &event.arguments {
                                     let value = self.eval(actor, &at, argument);
@@ -2968,7 +3270,7 @@ impl Lower<'_> {
                                 all = join(all, focus.clone());
                             }
                             if self.capturing {
-                                let pointer = self.place(Place::Pointer);
+                                let pointer = self.place(InternedPlace::Pointer);
                                 if name == "pointerdown" {
                                     // A delivered press captures the pointer
                                     // for this element.
@@ -3003,7 +3305,7 @@ impl Lower<'_> {
                         };
                         if let Some(effect) = effect {
                             let value = self.eval(actor, env, value);
-                            let to = self.place(Place::Effect(effect));
+                            let to = self.place(InternedPlace::Effect(effect));
                             self.write(&value, to, &[Step::Flatten]);
                             // An asset is requested when the element is
                             // shown, whether it loads at once or lazily:
@@ -3054,9 +3356,10 @@ impl Lower<'_> {
             let Some(name) = attributes.get(*role) else {
                 continue;
             };
-            self.roles.insert((actor.name.clone(), name.clone(), *role));
-            let owner = format!("interaction:{name}");
-            let to = self.member(actor, owner.clone(), member);
+            let actor_sym = self.sym(&actor.name);
+            let name_sym = self.sym(name);
+            self.roles.insert((actor_sym, name_sym, *role));
+            let to = self.member(actor, MemberOwner::Interaction(name_sym), member);
             self.write(pc, to, &[]);
             for (key, value) in dynamic {
                 if !key.starts_with("drag:") {
@@ -3069,7 +3372,7 @@ impl Lower<'_> {
                 }
                 self.write(&value, to, &[Step::Flatten, Step::Control]);
                 if key == "drag:key" && *role != "drag:surface" {
-                    let anchor = self.member(actor, owner.clone(), "anchor");
+                    let anchor = self.member(actor, MemberOwner::Interaction(name_sym), "anchor");
                     self.write(&value, anchor, &[Step::Flatten]);
                     self.write(pc, anchor, &[]);
                 }
@@ -3127,10 +3430,11 @@ impl Lower<'_> {
     /// value of the program.
     fn interaction(&mut self, actor: &ir::Actor, interaction: &ir::Interaction) {
         self.at(interaction.span);
-        let owner = format!("interaction:{}", interaction.name);
+        let actor_sym = self.sym(&actor.name);
+        let name_sym = self.sym(&interaction.name);
         let mut held = Vec::new();
         for member in ["surface", "dragged", "dropped", "anchor"] {
-            let node = self.member(actor, owner.clone(), member);
+            let node = self.member(actor, MemberOwner::Interaction(name_sym), member);
             held.push(vec![(node, Vec::new())]);
         }
         let [surface, dragged, dropped, anchor]: [Val; 4] = held.try_into().expect("four members");
@@ -3138,13 +3442,14 @@ impl Lower<'_> {
         // the same view. Where it recorded a delivery and this walk did not
         // find both roles, what a drop carries is not known.
         let agrees = interaction.arguments.is_empty()
-            || ["drag:source", "drag:target"].iter().all(|role| {
-                self.roles
-                    .contains(&(actor.name.clone(), interaction.name.clone(), *role))
-            });
+            || ["drag:source", "drag:target"]
+                .iter()
+                .all(|role| self.roles.contains(&(actor_sym, name_sym, *role)));
         let mut env = Env::default();
-        env.locals.insert("$dragSource".to_owned(), dragged.clone());
-        env.locals.insert("$dragTarget".to_owned(), dropped.clone());
+        let drag_source_sym = self.sym("$dragSource");
+        let drag_target_sym = self.sym("$dragTarget");
+        env.locals.insert(drag_source_sym, dragged.clone());
+        env.locals.insert(drag_target_sym, dropped.clone());
         // A drop is delivered only when the acceptance expression holds for
         // the pair, and a change to either value or to anything else the
         // roles were given ends the drag before it is delivered.
@@ -3157,7 +3462,7 @@ impl Lower<'_> {
             arguments.push(with(&anchor, &[Step::Flatten]));
         }
         if !agrees {
-            let unknown = self.place(Place::Unknown);
+            let unknown = self.place(InternedPlace::Unknown);
             pc.push((unknown, vec![Step::Control]));
             for argument in &mut arguments {
                 argument.push((unknown, Vec::new()));
@@ -3180,17 +3485,23 @@ impl Lower<'_> {
             .is_some_and(|fallback| !fallback.is_null())
     }
 
-    fn requests(&self) -> Vec<(String, String, NodeId)> {
-        self.out
-            .places
+    fn requests(&self) -> Vec<(Sym, Sym, NodeId)> {
+        let mut out: Vec<(Sym, Sym, NodeId)> = self
+            .place_keys
             .iter()
-            .filter_map(|(place, node)| match place {
-                Place::Request { actor, capability } => {
-                    Some((actor.clone(), capability.clone(), *node))
-                }
+            .enumerate()
+            .filter_map(|(node, place)| match *place {
+                InternedPlace::Request { actor, capability } => Some((actor, capability, node)),
                 _ => None,
             })
-            .collect()
+            .collect();
+        out.sort_by(|(a1, c1, _), (a2, c2, _)| {
+            self.interner
+                .resolve(*a1)
+                .cmp(self.interner.resolve(*a2))
+                .then_with(|| self.interner.resolve(*c1).cmp(self.interner.resolve(*c2)))
+        });
+        out
     }
 
     /// Edges that follow from what a capability is, not from where it is used.
@@ -3203,58 +3514,81 @@ impl Lower<'_> {
         // The passes below are charged to the same budget as the walk, one
         // unit for each item a loop visits, and stop as soon as the walk or
         // the graph is exhausted.
-        let mut state: BTreeMap<(String, String), Vec<NodeId>> = BTreeMap::new();
-        for (place, node) in &self.out.places {
-            if let Place::State { actor, name, .. } = place {
-                state
-                    .entry((actor.clone(), name.clone()))
-                    .or_default()
-                    .push(*node);
+        let mut state: HashMap<_, Vec<_>> = HashMap::new();
+        for (node, place) in self.place_keys.iter().enumerate() {
+            if let InternedPlace::State { actor, scope, name } = *place {
+                state.entry((actor, name)).or_default().push((scope, node));
             }
         }
-        if self.charge(self.out.places.len()) {
+        for nodes in state.values_mut() {
+            nodes.sort_by_key(|(scope, _)| *scope);
+        }
+        if self.charge(self.place_keys.len()) {
             return;
         }
         // Every write of a field, by any action or bound control, changes
         // its version, so each writer's value and context reach the guard of
         // an action that captured the field. The dependency keys do not
         // name a component scope; every scope's field of that name is taken.
-        for (actor_name, action_name) in std::mem::take(&mut self.guarded) {
+        let mut guarded: Vec<(Sym, Sym)> = std::mem::take(&mut self.guarded).into_iter().collect();
+        guarded.sort_by(|(a1, act1), (a2, act2)| {
+            self.interner
+                .resolve(*a1)
+                .cmp(self.interner.resolve(*a2))
+                .then_with(|| {
+                    self.interner
+                        .resolve(*act1)
+                        .cmp(self.interner.resolve(*act2))
+                })
+        });
+        for (actor_sym, action_sym) in guarded {
             if self.spent() {
                 return;
             }
+            let actor_name = self.interner.resolve(actor_sym);
+            let action_name = self.interner.resolve(action_sym);
             let Some(actor) = program.actors.iter().find(|item| item.name == actor_name) else {
                 continue;
             };
             let Some(action) = actor.actions.iter().find(|item| item.name == action_name) else {
                 continue;
             };
-            let fresh = self.member(actor, format!("action:{action_name}"), "fresh");
+            let fresh = self.member(actor, MemberOwner::Action(action_sym), "fresh");
             // What the handlers that dispatch this action held (`fire`)
             // decides whether a run continues after an await and whether a
             // queued run starts, so it reaches every statement.
-            let captured = Place::Member {
-                actor: actor_name.clone(),
-                owner: format!("action:{action_name}"),
+            let captured = InternedPlace::Member {
+                actor: actor_sym,
+                owner: MemberOwner::Action(action_sym),
                 member: "captured",
             };
-            if let Some(captured) = self.out.places.get(&captured).copied() {
-                let called = self.place(Place::Called {
-                    actor: actor_name.clone(),
-                    action: action_name.clone(),
+            if let Some(&captured) = self.places.get(&captured) {
+                let called = self.place(InternedPlace::Called {
+                    actor: actor_sym,
+                    action: action_sym,
                 });
                 self.edge(captured, called, Vec::new());
             }
             for key in &action.dependencies {
                 let mut fields = Vec::new();
                 if let Some(store) = key.strip_prefix("data:") {
-                    fields.push(self.place(Place::Store(store.to_owned())));
+                    let place = if let Some((s, f)) = store.split_once('.') {
+                        let s = self.sym(s);
+                        let f = self.sym(f);
+                        InternedPlace::Store { store: s, field: f }
+                    } else {
+                        let s = self.sym(store);
+                        InternedPlace::StoreRaw(s)
+                    };
+                    fields.push(self.place(place));
                 } else if let Some(field) = key.strip_prefix("state:") {
-                    if let Some(found) = state.get(&(actor_name.clone(), field.to_owned())) {
-                        fields.extend(found);
+                    if let Some(field_sym) = self.interner.get(field)
+                        && let Some(found) = state.get(&(actor_sym, field_sym))
+                    {
+                        fields.extend(found.iter().map(|(_, node)| *node));
                     }
                 } else {
-                    fields.push(self.place(Place::Unknown));
+                    fields.push(self.place(InternedPlace::Unknown));
                 }
                 if self.charge(fields.len() + 1) {
                     return;
@@ -3262,48 +3596,52 @@ impl Lower<'_> {
                 for field in fields {
                     self.edge(field, fresh, vec![Step::Whole, Step::Control]);
                 }
-                if let Some(field) = key.strip_prefix("state:") {
-                    let written = Place::Member {
-                        actor: actor_name.clone(),
-                        owner: format!("state:{field}"),
+                if let Some(field) = key.strip_prefix("state:")
+                    && let Some(field_sym) = self.interner.get(field)
+                {
+                    let written = InternedPlace::Member {
+                        actor: actor_sym,
+                        owner: MemberOwner::State(field_sym),
                         member: "written",
                     };
-                    if let Some(written) = self.out.places.get(&written).copied() {
+                    if let Some(&written) = self.places.get(&written) {
                         self.edge(written, fresh, vec![Step::Flatten, Step::Control]);
                     }
                 }
             }
         }
         let requests = self.requests();
-        if self.charge(self.out.places.len()) {
+        if self.charge(self.place_keys.len()) {
             return;
         }
-        for (actor_name, capability, node) in requests.iter().cloned() {
+        for (actor_sym, cap_sym, node) in requests {
             if self.spent() {
                 return;
             }
+            let capability = self.interner.resolve(cap_sym);
             let uses = match (
-                self.policy.operations.get(&capability),
-                self.bindings.get(&capability),
+                self.policy.operations.get(capability),
+                self.bindings.get(capability),
             ) {
                 (Some(operation), Some(binding)) => (self.reader)(binding, operation.kind),
                 _ => DocumentUse::default(),
             };
+            let actor_name = self.interner.resolve(actor_sym);
             let Some(actor) = program.actors.iter().find(|item| item.name == actor_name) else {
                 continue;
             };
             if uses.images && self.asset_files {
-                let to = self.place(Place::Effect(HostEffect::AssetRequest));
+                let to = self.place(InternedPlace::Effect(HostEffect::AssetRequest));
                 self.edge(node, to, vec![Step::Flatten]);
-                if self.host(&capability) == Some(HostAdapter::DocumentEditor) {
+                if self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::DocumentEditor) {
                     // An editor requests the images of the document it
                     // holds, not only of the one it was given: a command
                     // that inserts an image chooses a request, whether or
                     // not any handler reads the changed document.
-                    let mut editors = self.aims(&actor_name, &capability);
+                    let mut editors = self.aims(actor_sym, cap_sym);
                     editors.insert(Editor::Any);
                     for editor in editors {
-                        let held = self.held(&actor_name, editor);
+                        let held = self.held(actor_sym, editor);
                         self.edge(held, to, vec![Step::Flatten]);
                     }
                 }
@@ -3316,8 +3654,8 @@ impl Lower<'_> {
             // modal dialog that does not hold the reader keeps from it.
             // An enabled shortcut view that matches a press on a focused
             // link keeps the browser from following it (`keys`).
-            let covered = self.layered.then(|| self.place(Place::Layers));
-            let keys = self.shortcut.then(|| self.place(Place::Keys));
+            let covered = self.layered.then(|| self.place(InternedPlace::Layers));
+            let keys = self.shortcut.then(|| self.place(InternedPlace::Keys));
             for granted in &actor.uses {
                 if self.spent() {
                     return;
@@ -3338,23 +3676,26 @@ impl Lower<'_> {
         }
         // The pass above can add a navigation request.
         let requests = self.requests();
-        if self.charge(self.out.places.len()) {
+        if self.charge(self.place_keys.len()) {
             return;
         }
-        for (actor_name, capability, node) in requests {
+        for (actor_sym, cap_sym, node) in requests {
             if self.spent() {
                 return;
             }
-            let Some(kind) = self.kind(&capability) else {
-                self.out.ungranted.insert((actor_name, capability));
+            let Some(kind) = self.kind(self.interner.resolve(cap_sym)) else {
+                self.out.ungranted.insert((
+                    self.interner.resolve(actor_sym).to_owned(),
+                    self.interner.resolve(cap_sym).to_owned(),
+                ));
                 continue;
             };
             let mut arrivals = Vec::new();
             for port in LifecyclePort::ALL {
                 if matches!(port_role(kind, *port), PortRole::Source { .. }) {
-                    let to = self.place(Place::Port {
-                        actor: actor_name.clone(),
-                        capability: capability.clone(),
+                    let to = self.place(InternedPlace::Port {
+                        actor: actor_sym,
+                        capability: cap_sym,
                         port: *port,
                     });
                     self.edge(node, to, vec![Step::Flatten]);
@@ -3366,7 +3707,7 @@ impl Lower<'_> {
             let invalidated: BTreeSet<&String> = self
                 .policy
                 .operations
-                .get(&capability)
+                .get(self.interner.resolve(cap_sym))
                 .into_iter()
                 .flat_map(|operation| &operation.invalidates)
                 .flat_map(|rule| &rule.queries)
@@ -3386,12 +3727,16 @@ impl Lower<'_> {
                     }
                 }
             }
-            if let Some(store) = self.policy.capabilities.get(&capability) {
-                let to = self.place(Place::Store(format!("{}.{}", store.store, store.field)));
+            if let Some(store) = self.policy.capabilities.get(self.interner.resolve(cap_sym)) {
+                let s = self.sym(&store.store);
+                let f = self.sym(&store.field);
+                let to = self.place(InternedPlace::Store { store: s, field: f });
                 self.edge(node, to, Vec::new());
             }
-            if let Some(AdapterEffect::Selectable(effect)) = self.adapter(&capability) {
-                let to = self.place(Place::Effect(effect));
+            if let Some(AdapterEffect::Selectable(effect)) =
+                self.adapter(self.interner.resolve(cap_sym))
+            {
+                let to = self.place(InternedPlace::Effect(effect));
                 self.edge(node, to, vec![Step::Flatten]);
             }
             // A history watch whose binding names a `fallback` route
@@ -3400,19 +3745,19 @@ impl Lower<'_> {
             // each later history arrival and published route. The route it
             // writes is fixed; whether it writes is decided by whether the
             // watch is requested, so by every part of its request.
-            if self.host(&capability) == Some(HostAdapter::HistoryWatch)
-                && self.falls_back(&capability)
+            if self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::HistoryWatch)
+                && self.falls_back(self.interner.resolve(cap_sym))
             {
-                let to = self.place(Place::Effect(HostEffect::RoutePublish));
+                let to = self.place(InternedPlace::Effect(HostEffect::RoutePublish));
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
             // A `focus` call moves focus: the person's next key presses and
             // typed text reach the element it focused, and a `focuswithin`
             // element it moves focus out of is not told and reports
             // differently later.
-            let host = self.host(&capability);
+            let host = self.host(self.interner.resolve(cap_sym));
             if self.focusing && host == Some(HostAdapter::Focus) {
-                let to = self.place(Place::Focus);
+                let to = self.place(InternedPlace::Focus);
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
             if self.selecting
@@ -3429,7 +3774,7 @@ impl Lower<'_> {
                 // Requests include input values and mount/call control. Editor
                 // present/restore, command application, reader restore/reset,
                 // and focus can change the page-wide native Selection.
-                let selection = self.place(Place::Selection);
+                let selection = self.place(InternedPlace::Selection);
                 self.edge(node, selection, vec![Step::Flatten, Step::Control]);
             }
             // A `scroll_to` call scrolls, and a `focus` call scrolls unless
@@ -3442,7 +3787,7 @@ impl Lower<'_> {
                     )
                 )
             {
-                let to = self.place(Place::Scroll);
+                let to = self.place(InternedPlace::Scroll);
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
             // Retiring the page deletes every preference the page wrote or
@@ -3452,7 +3797,7 @@ impl Lower<'_> {
                 host,
                 Some(HostAdapter::SessionEnd | HostAdapter::PreferenceRead)
             ) {
-                let to = self.place(Place::Effect(HostEffect::PreferenceStore));
+                let to = self.place(InternedPlace::Effect(HostEffect::PreferenceStore));
                 self.edge(node, to, vec![Step::Flatten, Step::Control]);
             }
         }
@@ -3465,8 +3810,8 @@ impl Lower<'_> {
         if self.selecting {
             // Include all already-modeled automatic focus paths: mount/fallback,
             // dialog/popup arbitration, form validation and reference eligibility.
-            let focus = self.place(Place::Focus);
-            let selection = self.place(Place::Selection);
+            let focus = self.place(InternedPlace::Focus);
+            let selection = self.place(InternedPlace::Selection);
             self.edge(focus, selection, vec![Step::Flatten, Step::Control]);
         }
         // Last: the passes above add places that hold documents.
@@ -3484,15 +3829,18 @@ impl Lower<'_> {
             return;
         }
         for actor in &program.actors {
-            let mounted = Place::Member {
-                actor: actor.name.clone(),
-                owner: "references".to_owned(),
-                member: "mounted",
-            };
-            let Some(mounted) = self.out.places.get(&mounted).copied() else {
+            let Some(actor_sym) = self.interner.get(&actor.name) else {
                 continue;
             };
-            if self.label_for.contains(&actor.name)
+            let mounted = InternedPlace::Member {
+                actor: actor_sym,
+                owner: MemberOwner::Static("references"),
+                member: "mounted",
+            };
+            let Some(&mounted) = self.places.get(&mounted) else {
+                continue;
+            };
+            if self.label_for.contains(&actor_sym)
                 && let Some((labels, _)) = self.labels(actor).first().cloned()
             {
                 self.edge(mounted, labels, Vec::new());
@@ -3513,7 +3861,7 @@ impl Lower<'_> {
     /// which element a press reaches are not told apart.
     fn shortcuts(&mut self) {
         let stopped = std::mem::take(&mut self.stopped);
-        let Some(keys) = self.out.places.get(&Place::Keys).copied() else {
+        let Some(&keys) = self.places.get(&InternedPlace::Keys) else {
             return;
         };
         let requests = self.requests();
@@ -3521,8 +3869,8 @@ impl Lower<'_> {
             return;
         }
         self.write(&stopped, keys, &[]);
-        for (_, capability, request) in requests {
-            if self.host(&capability) == Some(HostAdapter::Shortcut) {
+        for (_, cap_sym, request) in requests {
+            if self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::Shortcut) {
                 self.edge(request, keys, vec![Step::Flatten, Step::Control]);
             }
         }
@@ -3664,12 +4012,13 @@ impl Lower<'_> {
         if !self.mentions_documents(program) {
             return;
         }
-        let places: Vec<(Place, NodeId)> = self
-            .out
-            .places
+        let mut places: Vec<(Place, NodeId)> = self
+            .place_keys
             .iter()
-            .map(|(place, node)| (place.clone(), *node))
+            .enumerate()
+            .map(|(node, place)| (place.materialize(&self.interner), node))
             .collect();
+        places.sort_by(|(a, _), (b, _)| a.cmp(b));
         if self.charge(places.len()) {
             return;
         }
@@ -3798,7 +4147,7 @@ impl Lower<'_> {
         if held.is_empty() || self.charge(held.len() + decided.len()) {
             return;
         }
-        let ledger = self.place(Place::Documents);
+        let ledger = self.place(InternedPlace::Documents);
         for from in held {
             self.edge(from, ledger, vec![Step::Flatten, Step::Control]);
         }
@@ -3817,35 +4166,37 @@ impl Lower<'_> {
         if self.charge(requests.len()) {
             return;
         }
-        for (actor, capability, _) in requests {
+        for (actor_sym, cap_sym, _) in requests {
             if self.spent() {
                 return;
             }
             if !matches!(
-                self.host(&capability),
+                self.host(self.interner.resolve(cap_sym)),
                 Some(HostAdapter::Focus | HostAdapter::ScrollTo | HostAdapter::DocumentReaderV2)
             ) {
                 continue;
             }
-            let mounted = Place::Member {
-                actor: actor.clone(),
-                owner: "references".to_owned(),
+            let mounted = InternedPlace::Member {
+                actor: actor_sym,
+                owner: MemberOwner::Static("references"),
                 member: "mounted",
             };
-            let Some(mounted) = self.out.places.get(&mounted).copied() else {
+            let Some(&mounted) = self.places.get(&mounted) else {
                 continue;
             };
-            for to in self.sources(&actor, &capability) {
+            for to in self.sources(actor_sym, cap_sym) {
                 self.edge(mounted, to, Vec::new());
             }
             // Eligibility controls whether the browser effect happens, even
             // when the caller discards the adapter's response.
-            if self.focusing && self.host(&capability) == Some(HostAdapter::Focus) {
-                let to = self.place(Place::Focus);
+            if self.focusing
+                && self.host(self.interner.resolve(cap_sym)) == Some(HostAdapter::Focus)
+            {
+                let to = self.place(InternedPlace::Focus);
                 self.edge(mounted, to, vec![Step::Flatten, Step::Control]);
             }
             if self.scrolled {
-                let to = self.place(Place::Scroll);
+                let to = self.place(InternedPlace::Scroll);
                 self.edge(mounted, to, vec![Step::Flatten, Step::Control]);
             }
         }
@@ -3863,22 +4214,22 @@ impl Lower<'_> {
         if self.charge(requests.len()) {
             return;
         }
-        let layers = self.place(Place::Layers);
-        for (actor, capability, _) in requests {
+        let layers = self.place(InternedPlace::Layers);
+        for (actor_sym, cap_sym, _) in requests {
             if self.spent() {
                 return;
             }
-            if self.host(&capability).is_none() {
+            if self.host(self.interner.resolve(cap_sym)).is_none() {
                 continue;
             }
-            let Some(kind) = self.kind(&capability) else {
+            let Some(kind) = self.kind(self.interner.resolve(cap_sym)) else {
                 continue;
             };
             for port in LifecyclePort::ALL {
                 if matches!(port_role(kind, *port), PortRole::Source { .. }) {
-                    let to = self.place(Place::Port {
-                        actor: actor.clone(),
-                        capability: capability.clone(),
+                    let to = self.place(InternedPlace::Port {
+                        actor: actor_sym,
+                        capability: cap_sym,
                         port: *port,
                     });
                     self.edge(layers, to, Vec::new());
@@ -3903,15 +4254,15 @@ impl Lower<'_> {
         }
         let guards: Vec<NodeId> = requests
             .iter()
-            .filter(|(_, capability, _)| {
-                self.host(capability) == Some(HostAdapter::NavigationGuard)
+            .filter(|(_, cap_sym, _)| {
+                self.host(self.interner.resolve(*cap_sym)) == Some(HostAdapter::NavigationGuard)
             })
             .map(|(_, _, node)| *node)
             .collect();
         if guards.is_empty() {
             return;
         }
-        let navigation = self.place(Place::Navigation);
+        let navigation = self.place(InternedPlace::Navigation);
         for guard in guards {
             self.edge(guard, navigation, vec![Step::Flatten, Step::Control]);
         }
@@ -3919,37 +4270,36 @@ impl Lower<'_> {
         // publishes a route, so that effect exists wherever a guard does.
         // An external address is opened only by a link or a capability the
         // walk has already placed.
-        let route = self.place(Place::Effect(HostEffect::RoutePublish));
+        let route = self.place(InternedPlace::Effect(HostEffect::RoutePublish));
         let open = self
-            .out
             .places
-            .get(&Place::Effect(HostEffect::ExternalOpen))
+            .get(&InternedPlace::Effect(HostEffect::ExternalOpen))
             .copied();
         for effect in [Some(route), open].into_iter().flatten() {
             self.edge(effect, navigation, vec![Step::Flatten, Step::Control]);
             self.edge(navigation, effect, Vec::new());
         }
-        for (actor, capability, _) in requests {
+        for (actor_sym, cap_sym, _) in requests {
             if self.spent() {
                 return;
             }
             if !matches!(
-                self.adapter(&capability),
+                self.adapter(self.interner.resolve(cap_sym)),
                 Some(AdapterEffect::Selectable(
                     HostEffect::ExternalOpen | HostEffect::RoutePublish
                 ))
             ) {
                 continue;
             }
-            let Some(kind) = self.kind(&capability) else {
+            let Some(kind) = self.kind(self.interner.resolve(cap_sym)) else {
                 continue;
             };
             // A refused navigation fails its call.
             for port in LifecyclePort::ALL {
                 if matches!(port_role(kind, *port), PortRole::Source { .. }) {
-                    let to = self.place(Place::Port {
-                        actor: actor.clone(),
-                        capability: capability.clone(),
+                    let to = self.place(InternedPlace::Port {
+                        actor: actor_sym,
+                        capability: cap_sym,
                         port: *port,
                     });
                     self.edge(navigation, to, Vec::new());
@@ -3995,59 +4345,73 @@ impl Lower<'_> {
     /// host comes back through another. Only ports some actor reads exist
     /// here; a relay into a port nothing reads would change no result.
     fn relays(&mut self) {
-        if self.charge(self.out.places.len()) {
+        if self.charge(self.place_keys.len()) {
             return;
         }
-        let ports: Vec<(String, String, LifecyclePort, NodeId)> = self
-            .out
-            .places
+        let mut ports: Vec<(Sym, Sym, LifecyclePort, NodeId)> = self
+            .place_keys
             .iter()
-            .filter_map(|(place, node)| match place {
-                Place::Port {
+            .enumerate()
+            .filter_map(|(node, place)| match *place {
+                InternedPlace::Port {
                     actor,
                     capability,
                     port,
-                } => Some((actor.clone(), capability.clone(), *port, *node)),
+                } => Some((actor, capability, port, node)),
                 _ => None,
             })
             .collect();
+        ports.sort_by(|(a1, c1, p1, _), (a2, c2, p2, _)| {
+            self.interner
+                .resolve(*a1)
+                .cmp(self.interner.resolve(*a2))
+                .then_with(|| self.interner.resolve(*c1).cmp(self.interner.resolve(*c2)))
+                .then_with(|| p1.cmp(p2))
+        });
         let requests = self.requests();
-        if self.charge(self.out.places.len()) {
+        if self.charge(self.place_keys.len()) {
             return;
         }
         // A binding whose configuration cannot be read may name any storage,
         // so one such binding puts every preference in a single place.
         let unreadable = requests
             .iter()
-            .filter(|(_, capability, _)| {
-                self.host(capability) == Some(HostAdapter::PreferenceWrite)
+            .filter(|(_, cap_sym, _)| {
+                self.host(self.interner.resolve(*cap_sym)) == Some(HostAdapter::PreferenceWrite)
             })
-            .map(|(actor, capability, _)| (actor, capability))
+            .map(|(actor, cap, _)| (*actor, *cap))
             .chain(
                 ports
                     .iter()
-                    .filter(|(_, capability, ..)| {
-                        self.host(capability) == Some(HostAdapter::PreferenceRead)
+                    .filter(|(_, cap_sym, ..)| {
+                        self.host(self.interner.resolve(*cap_sym))
+                            == Some(HostAdapter::PreferenceRead)
                     })
-                    .map(|(actor, capability, ..)| (actor, capability)),
+                    .map(|(actor, cap, ..)| (*actor, *cap)),
             )
-            .any(|(actor, capability)| self.preference(capability, actor).is_none());
-        let stored = |lower: &mut Self, capability: &str, actor: &str| {
-            let identity = match lower.preference(capability, actor) {
-                Some(identity) if !unreadable => identity,
-                _ => "*".to_owned(),
+            .any(|(actor, cap)| {
+                self.preference(self.interner.resolve(cap), self.interner.resolve(actor))
+                    .is_none()
+            });
+        let stored = |lower: &mut Self, capability: Sym, actor: Sym| {
+            let identity = match lower.preference(
+                lower.interner.resolve(capability),
+                lower.interner.resolve(actor),
+            ) {
+                Some(identity) if !unreadable => lower.sym(&identity),
+                _ => lower.sym("*"),
             };
-            lower.place(Place::Preference(identity))
+            lower.place(InternedPlace::Preference(identity))
         };
         for (writer, capability, node) in requests {
             if self.spent() {
                 return;
             }
-            match self.host(&capability) {
+            match self.host(self.interner.resolve(capability)) {
                 // A stored preference is what a later read returns, as
                 // `{value: option<T>}`.
                 Some(HostAdapter::PreferenceWrite) => {
-                    let to = stored(self, &capability, &writer);
+                    let to = stored(self, capability, writer);
                     self.edge(
                         node,
                         to,
@@ -4064,8 +4428,8 @@ impl Lower<'_> {
                 }
                 // A command is in the editors its capability is aimed at.
                 Some(HostAdapter::EditorCommand) => {
-                    for editor in self.aims(&writer, &capability) {
-                        let held = self.held(&writer, editor);
+                    for editor in self.aims(writer, capability) {
+                        let held = self.held(writer, editor);
                         self.edge(node, held, vec![Step::Flatten]);
                     }
                 }
@@ -4075,9 +4439,9 @@ impl Lower<'_> {
                 // not come from a view is placed here.
                 Some(HostAdapter::DocumentEditor)
                     if !self.apart.contains(&writer)
-                        || self.loose.contains(&(writer.clone(), capability.clone())) =>
+                        || self.loose.contains(&(writer, capability)) =>
                 {
-                    let held = self.held(&writer, Editor::Any);
+                    let held = self.held(writer, Editor::Any);
                     self.edge(node, held, vec![Step::Flatten]);
                 }
                 _ => (),
@@ -4085,41 +4449,46 @@ impl Lower<'_> {
         }
         // Every editor place of each actor that some edge writes: those are
         // created by the view walk and by the loop above.
-        if self.charge(self.out.places.len()) {
+        if self.charge(self.place_keys.len()) {
             return;
         }
-        let mut editors: BTreeMap<String, Vec<NodeId>> = BTreeMap::new();
-        for (place, node) in &self.out.places {
-            if let Place::Member {
+        let mut editors: HashMap<Sym, Vec<(String, NodeId)>> = HashMap::new();
+        for (node, place) in self.place_keys.iter().enumerate() {
+            if let InternedPlace::Member {
                 actor,
+                owner,
                 member: "held",
-                ..
-            } = place
+            } = *place
             {
-                editors.entry(actor.clone()).or_default().push(*node);
+                editors
+                    .entry(actor)
+                    .or_default()
+                    .push((owner.to_string_with(&self.interner), node));
             }
+        }
+        for list in editors.values_mut() {
+            list.sort_by(|(a, _), (b, _)| a.cmp(b));
         }
         // A published route is the page location, which every history watch
         // reports, whichever actor or link published it.
         let published = self
-            .out
             .places
-            .get(&Place::Effect(HostEffect::RoutePublish))
+            .get(&InternedPlace::Effect(HostEffect::RoutePublish))
             .copied();
-        let attachments = self.out.places.get(&Place::Attachments).copied();
+        let attachments = self.places.get(&InternedPlace::Attachments).copied();
         for (actor, capability, port, to) in ports {
             if self.spent() {
                 return;
             }
-            match (self.host(&capability), port) {
+            match (self.host(self.interner.resolve(capability)), port) {
                 (Some(HostAdapter::PreferenceRead), LifecyclePort::Result) => {
-                    let from = stored(self, &capability, &actor);
+                    let from = stored(self, capability, actor);
                     self.edge(from, to, Vec::new());
                 }
                 // A read fails when what is stored is over the reading
                 // binding's own size bound.
                 (Some(HostAdapter::PreferenceRead), LifecyclePort::Error) => {
-                    let from = stored(self, &capability, &actor);
+                    let from = stored(self, capability, actor);
                     self.edge(from, to, vec![Step::Flatten, Step::Control]);
                 }
                 (Some(HostAdapter::HistoryWatch), LifecyclePort::Item) => {
@@ -4132,10 +4501,13 @@ impl Lower<'_> {
                     Some(HostAdapter::EditorCommand | HostAdapter::EditorState),
                     LifecyclePort::Result,
                 ) => {
-                    let mut aims = self.aims(&actor, &capability);
+                    let mut aims = self.aims(actor, capability);
                     let from: Vec<NodeId> = if aims.contains(&Editor::Any) {
-                        let any = self.held(&actor, Editor::Any);
-                        let mut all = editors.get(&actor).cloned().unwrap_or_default();
+                        let any = self.held(actor, Editor::Any);
+                        let mut all: Vec<NodeId> = editors
+                            .get(&actor)
+                            .map(|list| list.iter().map(|(_, node)| *node).collect())
+                            .unwrap_or_default();
                         if !all.contains(&any) {
                             all.push(any);
                         }
@@ -4143,7 +4515,7 @@ impl Lower<'_> {
                     } else {
                         aims.insert(Editor::Any);
                         aims.into_iter()
-                            .map(|editor| self.held(&actor, editor))
+                            .map(|editor| self.held(actor, editor))
                             .collect()
                     };
                     if self.charge(from.len()) {
@@ -4202,6 +4574,10 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
             .map(|f| (f.name.as_str(), f))
             .collect(),
         fn_cache: BTreeMap::new(),
+        interner: Interner::default(),
+        places: HashMap::new(),
+        place_keys: Vec::new(),
+        scope_syms: HashMap::new(),
         out: Lowered {
             graph: Graph {
                 nodes: 0,
@@ -4218,21 +4594,21 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         temps: 0,
         work: 0,
         max_work: max_edges.saturating_mul(crate::limits::flow_lowering_work_per_edge()),
-        guarded: BTreeSet::new(),
+        guarded: HashSet::new(),
         emitted: Vec::new(),
-        apart: BTreeSet::new(),
-        aimed: BTreeMap::new(),
-        loose: BTreeSet::new(),
-        roles: BTreeSet::new(),
+        apart: HashSet::new(),
+        aimed: HashMap::new(),
+        loose: HashSet::new(),
+        roles: HashSet::new(),
         layered: false,
-        anchors: BTreeMap::new(),
-        dynamic_anchors: BTreeSet::new(),
+        anchors: HashMap::new(),
+        dynamic_anchors: HashSet::new(),
         anchor_depth: 0,
         stopped: Val::new(),
         shortcut: false,
-        labelled: BTreeSet::new(),
+        labelled: HashSet::new(),
         labelling: 0,
-        label_for: BTreeSet::new(),
+        label_for: HashSet::new(),
         focusing: false,
         capturing: false,
         scrolled: false,
@@ -4263,15 +4639,16 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         if lower.out.overflow {
             break;
         }
+        let actor_sym = lower.sym(&actor.name);
         if lower.tells_apart(&actor.view) {
-            lower.apart.insert(actor.name.clone());
+            lower.apart.insert(actor_sym);
         }
         let env = Env::default();
         for (index, derived) in actor.derived.iter().enumerate() {
             lower.at(derived.span);
             let value = lower.eval(actor, &env, &derived.value);
-            let node = lower.place(Place::Derived {
-                actor: actor.name.clone(),
+            let node = lower.place(InternedPlace::Derived {
+                actor: actor_sym,
                 index,
             });
             lower.write(&value, node, &[]);
@@ -4282,7 +4659,7 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
             || program.base_schema_version >= crate::ir::INTERACTION_SCHEMA_VERSION
         {
             vec![(
-                lower.place(Place::Layout),
+                lower.place(InternedPlace::Layout),
                 vec![Step::Flatten, Step::Control],
             )]
         } else {
@@ -4295,6 +4672,13 @@ pub fn lower(inputs: &super::analysis::Inputs<'_>, max_edges: usize) -> Lowered 
         }
     }
     lower.finish(program);
+    let interner = &lower.interner;
+    lower.out.places = lower
+        .place_keys
+        .into_iter()
+        .enumerate()
+        .map(|(node, place)| (place.materialize(interner), node))
+        .collect();
     lower.out
 }
 

@@ -2,7 +2,7 @@ use fetch_boundary_checked::{
     authority::{Atom, Handle, Owner},
     dispatch::{self, Field, FieldRule, Invocation, Plan, Request},
     effect_plan::{self, Effect, Grant, Policy, Verdict},
-    mediation::{execute, Command, Frame, Observation, Report},
+    mediation::{execute, Command, Frame, Machine, Observation, Report},
 };
 
 fn grant(kind: u8) -> Grant {
@@ -622,4 +622,103 @@ fn exhaustion_is_explicit_and_does_not_continue_to_a_later_dispatch() {
     assert!(!report.complete);
     assert_eq!(report.observations.last(), Some(&Observation::Incomplete));
     assert_eq!(dispatches(&report), 0);
+}
+
+#[test]
+fn incremental_machine_matches_execute_and_supports_reset() {
+    let g = grant(2);
+    let frames = vec![
+        enter(1),
+        call(g, 1, 0),
+        issue(g, 1, 0, 1),
+        // Replay on already-issued invocation is denied.
+        issue(g, 1, 0, 1),
+        frame(
+            adapter(g, 1, 0),
+            Command::Deliver {
+                invocation: 0,
+                value: vec![Atom::Data],
+            },
+        ),
+        frame(
+            adapter(g, 1, 0),
+            Command::Return {
+                invocation: 0,
+                value: vec![Atom::Data],
+            },
+        ),
+        // Post-return delivery is denied.
+        frame(
+            adapter(g, 1, 0),
+            Command::Deliver {
+                invocation: 0,
+                value: vec![Atom::Data],
+            },
+        ),
+        frame(Owner::Host, Command::ReplaceGeneration),
+        call(g, 2, 0),
+        enter(2),
+        call(g, 2, 2),
+        issue(g, 2, 1, 3),
+        frame(Owner::Host, Command::Dispose),
+        enter(2),
+    ];
+
+    let batch = execute(&policy(g), &vec![plan()], 1, 1, &frames, 1_000_000);
+    assert!(batch.complete);
+
+    let mut machine = Machine::new(policy(g), vec![plan()], 1, 1);
+    assert_eq!(machine.step_count(), 0);
+    assert!(!machine.is_halted());
+    assert_eq!(machine.policy_ref().declared.len(), 1);
+    assert_eq!(machine.plans_ref().len(), 1);
+
+    let mut incremental = Vec::with_capacity(frames.len());
+    for f in &frames {
+        incremental.push(machine.step(f, 1_000_000));
+    }
+    assert_eq!(incremental, batch.observations);
+    assert_eq!(machine.step_count(), frames.len());
+    assert!(!machine.is_halted());
+
+    // Reset clears step count, slots, calls, and halted state while retaining policy/plans.
+    machine.reset(1, 1);
+    assert_eq!(machine.step_count(), 0);
+    assert!(!machine.is_halted());
+    assert_eq!(
+        machine.step(&enter(1), 1_000_000),
+        Observation::Value { slot: 0 }
+    );
+    assert_eq!(machine.step_count(), 1);
+}
+
+#[test]
+fn incremental_machine_latches_exhaustion_and_blocks_later_dispatches() {
+    let g = grant(0);
+    let mut machine = Machine::new(policy(g), vec![plan()], 1, 1);
+    assert_eq!(machine.step(&enter(1), 20), Observation::Value { slot: 0 });
+    assert!(matches!(
+        machine.step(&call(g, 1, 0), 20),
+        Observation::Opened { slot: 1, .. }
+    ));
+    assert_eq!(
+        machine.step(
+            &frame(
+                adapter(g, 1, 0),
+                Command::Capture {
+                    sources: vec![1; 100],
+                },
+            ),
+            20,
+        ),
+        Observation::Incomplete
+    );
+    assert!(machine.is_halted());
+    // Even with a large per-step budget afterward, halted machine never dispatches.
+    assert_eq!(
+        machine.step(&issue(g, 1, 0, 1), 1_000_000),
+        Observation::Incomplete
+    );
+    assert!(machine.is_halted());
+    assert_eq!(machine.step_count(), 4);
 }

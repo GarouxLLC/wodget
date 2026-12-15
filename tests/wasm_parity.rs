@@ -1,0 +1,2178 @@
+//! Comprehensive deterministic unit tests and real headless Chromium CDP parity
+//! tests for Wodget's first-class WebAssembly target (`src/backends/wasm/`):
+//! - Exhaustive 26/26 `HostAdapter` coverage
+//! - Bundled binary image & `@font-face` assets with SHA-256 digests
+//! - `compile-wasm-embed` shared-document `print_page` rejection
+//! - Live Chromium verification of `examples/plan-review`, `examples/uix-presentation`,
+//!   `examples/uix-document-editor` (in-WASM parse/editor/export), `visibility`,
+//!   activation-gated `clipboard_write` & `print_page`, `external_open`, `range`
+//!   snapping, and incremental NDJSON `Kind::Stream` via `gateway_capability_wasm.wasm`.
+//!
+//! Deterministic checks:
+//!   cargo test --locked --test wasm_parity
+//!
+//! Real headless Chromium CDP parity suite:
+//!   cargo test --locked --test wasm_parity -- --ignored --nocapture
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{Read, Write},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Command as ProcessCommand, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use wodget::{
+    assets::bundle::AssetKind,
+    check::Policy as WodgetPolicy,
+    providers::host::HostAdapter,
+    values::documents::{self as doc_codec, Format as DocFormat, NoLinks, ParseOptions},
+    wasm::{
+        WIR_MAGIC, WIR_VERSION, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_embed,
+    },
+    web::profile::Profile,
+};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn strip_js_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = env::temp_dir().join(format!(
+        "wodget-wasm-parity-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn screenshot_dir() -> PathBuf {
+    if let Some(dir) = env::var_os("WODGET_WASM_PARITY_SCREENSHOT_DIR") {
+        let p = PathBuf::from(dir);
+        fs::create_dir_all(&p).unwrap();
+        return p;
+    }
+    let dir = env::temp_dir().join("wodget-wasm-parity-screenshots");
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn assert_clean_wasm_bundle_dir(name: &str, out_dir: &Path) -> WasmManifest {
+    assert!(
+        !out_dir.join("app.js").exists(),
+        "{name}: app.js must not be emitted"
+    );
+    assert!(
+        !out_dir.join("ses.js").exists(),
+        "{name}: ses.js must not be emitted"
+    );
+
+    let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
+    assert!(wir.len() > 16, "{name}: app.wir too small");
+    assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
+    assert_eq!(
+        u32::from_le_bytes(wir[4..8].try_into().unwrap()),
+        WIR_VERSION,
+        "{name}: expected WIR v{WIR_VERSION}"
+    );
+
+    let shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
+    let shell_code = strip_js_comments(&shell);
+    for forbidden in [
+        "eval(",
+        "new Function",
+        "innerHTML",
+        "outerHTML",
+        "document.write",
+        "insertAdjacentHTML",
+        "ses.js",
+        "app.js",
+    ] {
+        assert!(
+            !shell_code.contains(forbidden),
+            "{name}: dom-shell.mjs must not contain `{forbidden}`"
+        );
+    }
+
+    let manifest_text = fs::read_to_string(out_dir.join("manifest.json")).expect("manifest.json");
+    let manifest: WasmManifest =
+        serde_json::from_str(&manifest_text).expect("valid WasmManifest JSON");
+    assert!(!manifest.ses_required, "{name}: ses_required must be false");
+    assert_eq!(manifest.wir_version, WIR_VERSION);
+
+    for (rel, digest_entry) in &manifest.artifacts {
+        let disk_bytes = fs::read(out_dir.join(rel))
+            .unwrap_or_else(|e| panic!("{name}: missing manifest artifact {rel}: {e}"));
+        assert_eq!(
+            disk_bytes.len(),
+            digest_entry.bytes,
+            "{name}: {rel} byte count mismatch"
+        );
+        assert_eq!(
+            sha256_hex(&disk_bytes),
+            digest_entry.sha256,
+            "{name}: {rel} sha256 mismatch"
+        );
+    }
+    manifest
+}
+
+const SERVICES_CONTROLS_STREAM_SOURCE: &str = r#"
+app "WASM Parity Services Controls Stream" {
+  layout workspace;
+
+  type CopyText = text { max_utf8_bytes: 512; };
+  type CopyStatus = enum { values: ["copied"]; };
+  type PrintStatus = enum { values: ["requested"]; };
+  type ScrollBlock = enum { values: ["start", "center", "end", "nearest"]; };
+  type ScrollBehavior = enum { values: ["instant", "smooth"]; };
+  type ScrollStatus = enum { values: ["applied", "not_mounted"]; };
+  type ErrorCode = enum {
+    values: ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"];
+  };
+  type Retry = enum { values: ["never", "explicit", "reconcile"]; };
+  type Message = text { max_utf8_bytes: 512; };
+
+  record Problem { code: ErrorCode; retry: Retry; message: Message; }
+  record CopyInput { text: CopyText; }
+  union CopyReply { Ok(CopyStatus); Error(Problem); }
+  record PrintInput {}
+  union PrintReply { Ok(PrintStatus); Error(Problem); }
+  record ScrollInput { target: element_ref<element>; block: ScrollBlock; behavior: ScrollBehavior; }
+  union ScrollReply { Ok(ScrollStatus); Error(Problem); }
+  record VisInput { enabled: bool; threshold: number; }
+  record VisEvent { visible: bool; }
+  record ClockInput { interval_ms: number; }
+  record ClockEvent { now: number; }
+  record Opened {}
+  record StreamQuery { channel: text; }
+  record StreamChunk { seq: number; msg: text; }
+
+  capability copy mutation(CopyInput) -> CopyReply;
+  capability print mutation(PrintInput) -> PrintReply;
+  capability scroll_target mutation(ScrollInput) -> ScrollReply;
+  capability watch_vis view(VisInput) -> VisEvent;
+  capability tick view(ClockInput) -> ClockEvent;
+  capability open_ext mutation(text) -> Opened;
+  capability events stream(StreamQuery) -> StreamChunk;
+
+  style {
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f6f8fa; color: #1a2433; }
+    .workspace { max-width: 960px; margin: 0 auto; padding: 20px; display: grid; gap: 14px; }
+    .panel { background: #fff; border: 1px solid #d0d9e4; border-radius: 10px; padding: 14px; }
+    .vis-box { height: 48px; background: #e3f2fd; border: 1px solid #90caf9; padding: 8px; }
+    .scroll-box { max-height: 80px; overflow: auto; border: 1px solid #ccc; padding: 8px; }
+    .spacer { height: 160px; }
+  }
+
+  actor main {
+    uses copy, print, scroll_target, watch_vis, tick, open_ext, events;
+
+    ref scroll_dest: element_ref<element>;
+
+    state copy_status: text = "idle";
+    state print_status: text = "idle";
+    state ext_status: text = "idle";
+    state scroll_status: text = "idle";
+    state vis_state: text = "unknown";
+    state clock_now: number = 0;
+    state slider_val: number = 0.3;
+    state selected_tags: list<text> = ["alpha"];
+    state form_name: text = "";
+    state form_status: text = "idle";
+    state stream_log: list<text> = [];
+
+    resource feed: StreamChunk = events(StreamQuery { channel: "live" }) ready on_chunk;
+
+    action on_chunk(chunk: StreamChunk) {
+      set stream_log = append(stream_log, text(chunk.seq) + ":" + chunk.msg);
+    }
+
+    action on_copy(res: outcome<CopyReply>) {
+      match (res) {
+        Returned(reply) => {
+          match (reply) {
+            Ok(v) => { set copy_status = text(v); }
+            Error(e) => { set copy_status = text(e.code); }
+          }
+        }
+        _ => { set copy_status = "failed"; }
+      }
+    }
+
+    action on_print(res: outcome<PrintReply>) {
+      match (res) {
+        Returned(reply) => {
+          match (reply) {
+            Ok(v) => { set print_status = text(v); }
+            Error(e) => { set print_status = text(e.code); }
+          }
+        }
+        _ => { set print_status = "failed"; }
+      }
+    }
+
+    action open_bad() {
+      await settled res = open_ext("https://evil.example/steal");
+      match (res) {
+        Returned(_) => { set ext_status = "opened_bad"; }
+        Failed(_) => { set ext_status = "rejected_bad"; }
+        _ => { set ext_status = "other_bad"; }
+      }
+    }
+
+    action open_good() {
+      await settled res = open_ext("https://docs.example.test/guide");
+      match (res) {
+        Returned(_) => { set ext_status = "opened_good"; }
+        Failed(_) => { set ext_status = "rejected_good"; }
+        _ => { set ext_status = "other_good"; }
+      }
+    }
+
+    action do_scroll() {
+      await settled res = scroll_target(ScrollInput {
+        target: scroll_dest,
+        block: ScrollBlock::literal("nearest"),
+        behavior: ScrollBehavior::literal("instant")
+      });
+      match (res) {
+        Returned(reply) => {
+          match (reply) {
+            Ok(v) => { set scroll_status = text(v); }
+            Error(e) => { set scroll_status = text(e.code); }
+          }
+        }
+        _ => { set scroll_status = "failed"; }
+      }
+    }
+
+    action on_vis(ev: VisEvent) {
+      set vis_state = if ev.visible then "visible" else "hidden";
+    }
+
+    action on_clock(ev: ClockEvent) {
+      set clock_now = ev.now;
+    }
+
+    action on_form_invalid(ev: FormValidationEvent) {
+      set form_status = "invalid:" + text(length(ev.issues));
+    }
+
+    action on_form_submit() {
+      set form_status = "submitted:" + form_name;
+    }
+
+    view {
+      <section class="panel">
+        <h1>WASM Parity Services, Controls &amp; NDJSON Stream</h1>
+        <div class="vis-wrap">
+          <host
+            class="vis-box"
+            capability="watch_vis"
+            value={VisInput { enabled: true, threshold: 0.1 }}
+            on:event={on_vis(event)}
+          ></host>
+        </div>
+        <host
+          class="clock-host"
+          capability="tick"
+          value={ClockInput { interval_ms: 60000 }}
+          on:event={on_clock(event)}
+        ></host>
+        <p class="vis-status">{vis_state}</p>
+        <p class="clock-status">{clock_now}</p>
+
+        <button
+          class="btn-copy"
+          activate:click={copy(CopyInput { text: CopyText::literal("hello-wasm-clipboard") })}
+          on:activation={on_copy(event)}
+        >Copy</button>
+        <span class="copy-status">{copy_status}</span>
+
+        <button
+          class="btn-print"
+          activate:click={print(PrintInput {})}
+          on:activation={on_print(event)}
+        >Print</button>
+        <span class="print-status">{print_status}</span>
+
+        <button class="btn-ext-bad" on:click={open_bad()}>Open Bad</button>
+        <button class="btn-ext-good" on:click={open_good()}>Open Good</button>
+        <span class="ext-status">{ext_status}</span>
+
+        <button class="btn-scroll" on:click={do_scroll()}>Scroll</button>
+        <span class="scroll-status">{scroll_status}</span>
+        <div class="scroll-box" scroll-root="true">
+          <div class="spacer"></div>
+          <p class="scroll-dest" ref={scroll_dest}>Destination</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>Native Controls</h2>
+        <label>Range
+          <input class="range-input" type="range" min="0" max="1" step="0.3" bind:value={slider_val}>
+        </label>
+        <output class="range-val">{slider_val}</output>
+
+        <label>Tags
+          <select class="multi-select" multiple="true" bind:value={selected_tags}>
+            <option value="alpha">Alpha</option>
+            <option value="beta">Beta</option>
+            <option value="gamma">Gamma</option>
+          </select>
+        </label>
+        <output class="select-val">{join(selected_tags, ",")}</output>
+
+        <form class="test-form" on:invalid={on_form_invalid(event)} on:submit={on_form_submit()}>
+          <input class="req-input" type="text" required="true" bind:value={form_name}>
+          <button class="btn-submit" type="submit">Submit</button>
+        </form>
+        <output class="form-status">{form_status}</output>
+      </section>
+
+      <section class="panel">
+        <h2>NDJSON Stream</h2>
+        <p class="stream-status">{feed.status}</p>
+        <ul class="stream-items">
+          {#each stream_log as entry key entry}
+            <li class="stream-entry">{entry}</li>
+          {/each}
+        </ul>
+      </section>
+    }
+  }
+}
+"#;
+
+const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "scalars": {
+    "CopyText": { "kind": "text", "max_utf8_bytes": 512 },
+    "CopyStatus": { "kind": "enum", "values": ["copied"] },
+    "PrintStatus": { "kind": "enum", "values": ["requested"] },
+    "ScrollBlock": { "kind": "enum", "values": ["start", "center", "end", "nearest"] },
+    "ScrollBehavior": { "kind": "enum", "values": ["instant", "smooth"] },
+    "ScrollStatus": { "kind": "enum", "values": ["applied", "not_mounted"] },
+    "ErrorCode": {
+      "kind": "enum",
+      "values": ["denied", "unsupported", "invalid_input", "stale_owner", "stale_handle", "limit_exceeded", "busy", "io_failure", "activation_required", "unknown_completion"]
+    },
+    "Retry": { "kind": "enum", "values": ["never", "explicit", "reconcile"] },
+    "Message": { "kind": "text", "max_utf8_bytes": 512 }
+  },
+  "records": {
+    "Problem": {
+      "code": { "record": "ErrorCode" },
+      "retry": { "record": "Retry" },
+      "message": { "record": "Message" }
+    },
+    "CopyInput": { "text": { "record": "CopyText" } },
+    "PrintInput": {},
+    "ScrollInput": {
+      "target": { "elementref": "element" },
+      "block": { "record": "ScrollBlock" },
+      "behavior": { "record": "ScrollBehavior" }
+    },
+    "VisInput": { "enabled": "bool", "threshold": "number" },
+    "VisEvent": { "visible": "bool" },
+    "ClockInput": { "interval_ms": "number" },
+    "ClockEvent": { "now": "number" },
+    "Opened": {},
+    "StreamQuery": { "channel": "text" },
+    "StreamChunk": { "seq": "number", "msg": "text" }
+  },
+  "unions": {
+    "CopyReply": { "Ok": { "record": "CopyStatus" }, "Error": { "record": "Problem" } },
+    "PrintReply": { "Ok": { "record": "PrintStatus" }, "Error": { "record": "Problem" } },
+    "ScrollReply": { "Ok": { "record": "ScrollStatus" }, "Error": { "record": "Problem" } }
+  },
+  "providers": {
+    "copy": { "transport": "host", "adapter": "clipboard_write", "path": "" },
+    "print": { "transport": "host", "adapter": "print_page", "path": "" },
+    "scroll_target": { "transport": "host", "adapter": "scroll_to", "path": "" },
+    "watch_vis": { "transport": "host", "adapter": "visibility", "path": "" },
+    "tick": { "transport": "host", "adapter": "relative_clock", "path": "" },
+    "open_ext": { "transport": "host", "adapter": "external_open", "configuration": { "hosts": ["docs.example.test"] } },
+    "events": { "transport": "ndjson", "path": "/api/events/stream" }
+  },
+  "operations": {
+    "copy": { "kind": "mutation", "input": { "record": "CopyInput" }, "output": { "record": "CopyReply" }, "binding": "copy" },
+    "print": { "kind": "mutation", "input": { "record": "PrintInput" }, "output": { "record": "PrintReply" }, "binding": "print" },
+    "scroll_target": { "kind": "mutation", "input": { "record": "ScrollInput" }, "output": { "record": "ScrollReply" }, "binding": "scroll_target" },
+    "watch_vis": { "kind": "view", "input": { "record": "VisInput" }, "output": { "record": "VisEvent" }, "binding": "watch_vis" },
+    "tick": { "kind": "view", "input": { "record": "ClockInput" }, "output": { "record": "ClockEvent" }, "binding": "tick" },
+    "open_ext": { "kind": "mutation", "input": "text", "output": { "record": "Opened" }, "binding": "open_ext" },
+    "events": { "kind": "stream", "input": { "record": "StreamQuery" }, "output": { "record": "StreamChunk" }, "binding": "events" }
+  },
+  "actors": {
+    "main": {
+      "reads": [],
+      "uses": ["copy", "print", "scroll_target", "watch_vis", "tick", "open_ext", "events"]
+    }
+  }
+}"#;
+
+// ============================================================================
+// DETERMINISTIC RUST UNIT / CLI TESTS
+// ============================================================================
+
+#[test]
+fn all_27_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+    assert_eq!(
+        HostAdapter::ALL.len(),
+        27,
+        "expected exactly 27 closed HostAdapter variants"
+    );
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
+    let out_base = unique_temp_dir("all27");
+
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Real repository apps covering 23 of 27 HostAdapters via `wodget compile-wasm`.
+    let cli_apps: [(&str, &str, &str, Option<&str>, bool); 8] = [
+        (
+            "uix-document-editor",
+            "examples/uix-document-editor.wodget",
+            "examples/uix-document-editor-policy.json",
+            Some("web-uix-1"),
+            false,
+        ),
+        (
+            "uix-document-reader",
+            "examples/uix-document-reader.wodget",
+            "examples/uix-document-reader-policy.json",
+            Some("web-uix-1"),
+            false,
+        ),
+        (
+            "plan-review",
+            "examples/plan-review/app.wodget",
+            "examples/plan-review/policy.json",
+            Some("web-uix-1"),
+            true,
+        ),
+        (
+            "crm",
+            "examples/crm/app.wodget",
+            "examples/crm/policy.json",
+            None,
+            false,
+        ),
+        (
+            "ui-menu",
+            "examples/ui-menu/app.wodget",
+            "examples/ui-menu/policy.json",
+            Some("web-uix-1"),
+            true,
+        ),
+        (
+            "ui-notices",
+            "examples/ui-notices/app.wodget",
+            "examples/ui-notices/policy.json",
+            Some("web-uix-1"),
+            true,
+        ),
+        (
+            "interactive-map",
+            "examples/wasm-actor-prototype/apps/interactive-map/app.wodget",
+            "examples/wasm-actor-prototype/apps/interactive-map/policy.json",
+            None,
+            false,
+        ),
+        (
+            "viz-force-graph",
+            "examples/viz-force-graph/app.wodget",
+            "examples/viz-force-graph/policy.json",
+            Some("web-uix-1"),
+            false,
+        ),
+    ];
+
+    for (name, source, policy, profile, use_root) in cli_apps {
+        let out_dir = out_base.join(name);
+        let mut cmd = ProcessCommand::new(&wodget_bin);
+        cmd.current_dir(&repo_root);
+        if let Some(p) = profile {
+            cmd.arg(format!("--profile={p}"));
+        }
+        if use_root {
+            cmd.arg("--root").arg(&repo_root);
+        }
+        cmd.arg("compile-wasm")
+            .arg(repo_root.join(source))
+            .arg(repo_root.join(policy))
+            .arg(&out_dir);
+        let output = cmd.output().expect("run compile-wasm");
+        assert!(
+            output.status.success(),
+            "{name}: compile-wasm failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let manifest = assert_clean_wasm_bundle_dir(name, &out_dir);
+        let app_shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
+        for host_op in manifest.host_ops.values() {
+            let needle = format!("'{}'", host_op.adapter);
+            assert!(
+                app_shell.contains(&needle),
+                "{name}: tree-shaken dom-shell.mjs missing handler for declared adapter `{}`",
+                host_op.adapter
+            );
+            covered.insert(host_op.adapter.clone());
+        }
+    }
+
+    // 2. Services, native controls & NDJSON stream app covering the remaining 4 HostAdapters
+    //    (`print_page`, `scroll_to`, `visibility`, `relative_clock`) plus `clipboard_write` & `external_open`.
+    let svc_policy =
+        WodgetPolicy::from_json(SERVICES_CONTROLS_STREAM_POLICY).expect("parse services policy");
+    let svc_bundle = compile_wasm(
+        SERVICES_CONTROLS_STREAM_SOURCE,
+        &svc_policy,
+        Profile::Uix1,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile services/controls/stream app via compile_wasm");
+    let svc_dir = out_base.join("services-controls-stream");
+    svc_bundle.write_to(&svc_dir).unwrap();
+    let svc_manifest = assert_clean_wasm_bundle_dir("services-controls-stream", &svc_dir);
+    for host_op in svc_manifest.host_ops.values() {
+        covered.insert(host_op.adapter.clone());
+    }
+    assert!(
+        svc_manifest
+            .routes
+            .iter()
+            .any(|r| r.path == "/api/events/stream" && r.ndjson),
+        "expected ndjson stream route in manifest"
+    );
+
+    // 3. Exhaustively verify ALL 27 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
+    let expected: BTreeSet<String> = HostAdapter::ALL
+        .iter()
+        .map(|a| a.name().to_owned())
+        .collect();
+    let missing: Vec<&String> = expected.difference(&covered).collect();
+    assert!(
+        missing.is_empty(),
+        "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
+    );
+    assert_eq!(covered.len(), 27);
+
+    // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
+    let svc_shell = &svc_bundle.dom_shell_mjs;
+    for host_op in svc_manifest.host_ops.values() {
+        let needle = format!("'{}'", host_op.adapter);
+        assert!(
+            svc_shell.contains(&needle),
+            "services dom-shell.mjs missing declared adapter `{}`",
+            host_op.adapter
+        );
+    }
+    assert!(!svc_shell.contains("'document_editor'"));
+    assert!(!svc_shell.contains("'canvas_points'"));
+    assert!(!svc_shell.contains("'force_graph'"));
+
+    // Verify full `dom_shell::emit_all()` contains all 27 HostAdapter handlers.
+    let full_shell = wodget::wasm::dom_shell::emit_all();
+    for adapter in HostAdapter::ALL {
+        let needle = format!("'{}'", adapter.name());
+        assert!(
+            full_shell.contains(&needle),
+            "dom_shell::emit_all() missing handler reference for HostAdapter `{}`",
+            adapter.name()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&out_base);
+}
+
+#[test]
+fn plan_review_and_uix_presentation_compile_wasm_with_bundled_assets_and_sha256_digests() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
+    let out_base = unique_temp_dir("assets-and-plan-review");
+
+    // 1. examples/plan-review
+    let pr_dir = out_base.join("plan-review");
+    let pr_out = ProcessCommand::new(&wodget_bin)
+        .current_dir(&repo_root)
+        .arg("--profile=web-uix-1")
+        .arg("--root")
+        .arg(&repo_root)
+        .arg("compile-wasm")
+        .arg(repo_root.join("examples/plan-review/app.wodget"))
+        .arg(repo_root.join("examples/plan-review/policy.json"))
+        .arg(&pr_dir)
+        .output()
+        .expect("compile plan-review");
+    assert!(
+        pr_out.status.success(),
+        "plan-review compile-wasm failed: {}",
+        String::from_utf8_lossy(&pr_out.stderr)
+    );
+    let pr_manifest = assert_clean_wasm_bundle_dir("plan-review", &pr_dir);
+    assert_eq!(
+        pr_manifest
+            .host_ops
+            .get("reader")
+            .map(|h| h.adapter.as_str()),
+        Some("document_reader_v2")
+    );
+    assert_eq!(
+        pr_manifest.host_ops.get("copy").map(|h| h.adapter.as_str()),
+        Some("clipboard_write")
+    );
+    assert!(
+        pr_manifest
+            .routes
+            .iter()
+            .any(|r| r.path == "/demo-api/review_version"),
+        "expected /demo-api/review_version route in plan-review manifest"
+    );
+
+    // 2. examples/uix-presentation (bundled WebP image + TTF font + OFL license!)
+    let pres_dir = out_base.join("uix-presentation");
+    let pres_out = ProcessCommand::new(&wodget_bin)
+        .current_dir(&repo_root)
+        .arg("--profile=web-uix-1")
+        .arg("--root")
+        .arg(&repo_root)
+        .arg("compile-wasm")
+        .arg(repo_root.join("examples/uix-presentation/app.wodget"))
+        .arg(repo_root.join("examples/uix-presentation/policy.json"))
+        .arg(&pres_dir)
+        .output()
+        .expect("compile uix-presentation");
+    assert!(
+        pres_out.status.success(),
+        "uix-presentation compile-wasm failed: {}",
+        String::from_utf8_lossy(&pres_out.stderr)
+    );
+    let pres_manifest = assert_clean_wasm_bundle_dir("uix-presentation", &pres_dir);
+    assert!(
+        pres_manifest.assets.len() >= 2,
+        "expected bundled image and font assets in manifest.assets, got: {:?}",
+        pres_manifest.assets
+    );
+    let has_image = pres_manifest
+        .assets
+        .values()
+        .any(|a| a.kind == AssetKind::Image && a.path.starts_with("assets/"));
+    let font_entry = pres_manifest
+        .assets
+        .values()
+        .find(|a| a.kind == AssetKind::Font && a.path.starts_with("assets/"))
+        .expect("expected bundled font entry in manifest.assets");
+    assert!(has_image, "expected bundled image entry in manifest.assets");
+    assert!(
+        !font_entry.licenses.is_empty(),
+        "expected upstream license file(s) recorded for bundled font"
+    );
+
+    for entry in pres_manifest.assets.values() {
+        let on_disk = fs::read(pres_dir.join(&entry.path))
+            .unwrap_or_else(|e| panic!("missing bundled asset {}: {e}", entry.path));
+        assert_eq!(on_disk.len(), entry.bytes);
+        assert_eq!(sha256_hex(&on_disk), entry.sha256);
+        let art = pres_manifest
+            .artifacts
+            .get(&entry.path)
+            .expect("asset must also be in manifest.artifacts");
+        assert_eq!(art.sha256, entry.sha256);
+        for lic in &entry.licenses {
+            let lic_bytes = fs::read(pres_dir.join(lic))
+                .unwrap_or_else(|e| panic!("missing license file {lic}: {e}"));
+            assert!(!lic_bytes.is_empty());
+        }
+    }
+
+    let css = fs::read_to_string(pres_dir.join("app.css")).expect("app.css");
+    assert!(
+        css.contains("@font-face") && css.contains(&font_entry.path),
+        "app.css must contain @font-face pointing to {}",
+        font_entry.path
+    );
+    let html = fs::read_to_string(pres_dir.join("index.html")).expect("index.html");
+    assert!(
+        html.contains("font-src 'self'") && html.contains(&font_entry.path),
+        "index.html must preload bundled font with font-src 'self'"
+    );
+
+    let _ = fs::remove_dir_all(&out_base);
+}
+
+#[test]
+fn compile_wasm_embed_rejects_print_page_matching_shared_document_policy() {
+    let policy =
+        WodgetPolicy::from_json(SERVICES_CONTROLS_STREAM_POLICY).expect("parse services policy");
+
+    // Standalone compile succeeds with print_page.
+    let standalone = compile_wasm(
+        SERVICES_CONTROLS_STREAM_SOURCE,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions::default(),
+    )
+    .expect("standalone compile_wasm must allow print_page");
+    assert_eq!(
+        standalone
+            .manifest
+            .host_ops
+            .get("print")
+            .map(|h| h.adapter.as_str()),
+        Some("print_page")
+    );
+
+    // Embedded compile MUST reject print_page with SHARED_DOCUMENT_PROFILE!
+    let err = compile_wasm_embed(SERVICES_CONTROLS_STREAM_SOURCE, &policy, Profile::Uix1)
+        .err()
+        .expect("compile_wasm_embed must reject print_page");
+    assert_eq!(
+        err.code, "SHARED_DOCUMENT_PROFILE",
+        "unexpected error code for embed print_page: {err}"
+    );
+}
+
+// ============================================================================
+// REAL HEADLESS CHROMIUM CDP PARITY TESTS (1280x860)
+// ============================================================================
+
+fn locate_or_build_wasm(
+    repo_root: &Path,
+    env_var: &str,
+    crate_dir: &str,
+    wasm_name: &str,
+) -> PathBuf {
+    if let Some(explicit) = env::var_os(env_var) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return p;
+        }
+    }
+    let built = repo_root
+        .join(crate_dir)
+        .join("target/wasm32-wasip1/release")
+        .join(wasm_name);
+    if built.is_file() {
+        return built;
+    }
+    let manifest = repo_root.join(crate_dir).join("Cargo.toml");
+    assert!(
+        manifest.is_file(),
+        "missing {wasm_name}: set {env_var} or ensure {} exists",
+        manifest.display()
+    );
+    let status = ProcessCommand::new("cargo")
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "--target",
+            "wasm32-wasip1",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .status()
+        .expect("invoke cargo build for wasm32-wasip1");
+    assert!(status.success(), "failed to build {}", manifest.display());
+    built
+}
+
+fn load_dir_into_static(dir: &Path, prefix: &str, out: &mut BTreeMap<String, (String, Vec<u8>)>) {
+    fn walk(base: &Path, cur: &Path, prefix: &str, out: &mut BTreeMap<String, (String, Vec<u8>)>) {
+        for entry in fs::read_dir(cur).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if path.is_dir() {
+                walk(base, &path, prefix, out);
+            } else {
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let mime = match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                    "html" => "text/html; charset=utf-8",
+                    "css" => "text/css; charset=utf-8",
+                    "mjs" | "js" => "text/javascript; charset=utf-8",
+                    "json" => "application/json",
+                    "wasm" => "application/wasm",
+                    "webp" => "image/webp",
+                    "png" => "image/png",
+                    "jpg" | "jpeg" => "image/jpeg",
+                    "ttf" => "font/ttf",
+                    "woff2" => "font/woff2",
+                    "txt" => "text/plain; charset=utf-8",
+                    _ => "application/octet-stream",
+                };
+                let url_path = format!("{prefix}/{rel}");
+                out.insert(url_path, (mime.to_owned(), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    walk(dir, dir, prefix, out);
+}
+
+fn parse_markdown_wire(md: &str) -> Value {
+    let parsed = doc_codec::parse(
+        md,
+        DocFormat::Markdown,
+        ParseOptions { references: true },
+        &NoLinks,
+    )
+    .expect("parse markdown fixture");
+    serde_json::from_str(parsed.document.canonical()).expect("valid wire json")
+}
+
+type DynamicHandler =
+    Box<dyn Fn(&str, &str, &[u8], &mut TcpStream) -> bool + Send + Sync + 'static>;
+
+struct ParityServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    unauthorized_hits: Arc<AtomicUsize>,
+}
+
+impl ParityServer {
+    fn start(static_files: BTreeMap<String, (String, Vec<u8>)>, dynamic: DynamicHandler) -> Self {
+        let listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let unauthorized_hits = Arc::new(AtomicUsize::new(0));
+        let unauth_bg = unauthorized_hits.clone();
+        let files = Arc::new(static_files);
+        let dyn_handler = Arc::new(dynamic);
+
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let f = files.clone();
+                        let d = dyn_handler.clone();
+                        let u = unauth_bg.clone();
+                        thread::spawn(move || {
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                            let mut buf = Vec::new();
+                            let mut tmp = [0u8; 4096];
+                            let header_end;
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(n) => {
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if let Some(pos) =
+                                            buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                        {
+                                            header_end = pos + 4;
+                                            break;
+                                        }
+                                        if buf.len() > 65_536 {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                            let header_str = String::from_utf8_lossy(&buf[..header_end]);
+                            let mut lines = header_str.lines();
+                            let req_line = lines.next().unwrap_or("");
+                            let mut parts = req_line.split_whitespace();
+                            let method = parts.next().unwrap_or("GET").to_owned();
+                            let raw_target = parts.next().unwrap_or("/");
+                            let path = raw_target.split('?').next().unwrap_or("/").to_owned();
+                            let content_len: usize = lines
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            while buf.len() < header_end + content_len {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                                }
+                            }
+                            let body = &buf[header_end..(header_end + content_len).min(buf.len())];
+
+                            if d(&method, &path, body, &mut stream) {
+                                return;
+                            }
+                            let lookup = if path == "/" {
+                                "/index.html".to_owned()
+                            } else {
+                                path.clone()
+                            };
+                            if let Some((mime, bytes)) = f.get(&lookup) {
+                                write_http(&mut stream, 200, mime, bytes);
+                                return;
+                            }
+                            if path != "/favicon.ico" {
+                                u.fetch_add(1, Ordering::SeqCst);
+                            }
+                            write_http(
+                                &mut stream,
+                                403,
+                                "application/json",
+                                br#"{"error":"forbidden"}"#,
+                            );
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            addr,
+            stop,
+            handle: Some(handle),
+            unauthorized_hits,
+        }
+    }
+
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.addr.port())
+    }
+}
+
+impl Drop for ParityServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn write_http(stream: &mut TcpStream, status: u16, mime: &str, body: &[u8]) {
+    let reason = if status == 200 { "OK" } else { "Forbidden" };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn with_chromium(
+    label: &str,
+    f: impl FnOnce(&mut CdpClient) -> Result<(), Box<dyn std::error::Error>>,
+) {
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir(label);
+    let profile_dir = work_dir.join("profile");
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-background-mode",
+            "--disable-component-update",
+            "--disable-sync",
+            "--disable-extensions",
+            "--disable-breakpad",
+            "--window-size=1280,860",
+            "--remote-debugging-port=0",
+        ])
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(
+            fs::File::create(work_dir.join("browser.stderr.log")).unwrap(),
+        ))
+        .spawn()
+        .expect("launch Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let res = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Runtime.enable", json!({}))?;
+        cdp.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": true }),
+        )?;
+        cdp.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({ "width": 1280, "height": 860, "deviceScaleFactor": 1, "mobile": false }),
+        )?;
+        f(&mut cdp)?;
+        Ok(())
+    })();
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+    if let Err(err) = res {
+        panic!("Chromium CDP parity test `{label}` failed: {err}");
+    }
+}
+
+fn assert_zero_js_and_zero_errors(cdp: &mut CdpClient) -> Result<(), Box<dyn std::error::Error>> {
+    let resources = cdp.eval_json("performance.getEntriesByType('resource').map(e => e.name)")?;
+    for entry in resources.as_array().ok_or("missing resource list")? {
+        let url = entry.as_str().unwrap_or("");
+        assert!(!url.contains("app.js"), "must not load app.js: {url}");
+        assert!(!url.contains("ses.js"), "must not load ses.js: {url}");
+    }
+    assert!(
+        cdp.console_errors.is_empty(),
+        "unexpected browser console errors: {:?}",
+        cdp.console_errors
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn chromium_plan_review_wasm_parity() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+
+    let out_dir = unique_temp_dir("cdp-plan-review-bundle");
+    let output = ProcessCommand::new(&wodget_bin)
+        .current_dir(&repo_root)
+        .arg("--profile=web-uix-1")
+        .arg("--root")
+        .arg(&repo_root)
+        .arg("compile-wasm")
+        .arg(repo_root.join("examples/plan-review/app.wodget"))
+        .arg(repo_root.join("examples/plan-review/policy.json"))
+        .arg(&out_dir)
+        .output()
+        .expect("compile plan-review");
+    assert!(
+        output.status.success(),
+        "compile plan-review failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut files = BTreeMap::new();
+    load_dir_into_static(&out_dir, "", &mut files);
+    files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+
+    let v1_doc = parse_markdown_wire(
+        "# Release Plan v1\n\n## Scope\n\nDefine the requirements for the initial milestone.\n\n## Rollout\n\nRelease immediately after smoke testing.\n",
+    );
+    let v2_doc = parse_markdown_wire(
+        "# Release Plan v2\n\n## Scope\n\nDefine the requirements and verify security boundaries.\n\n## Rollout\n\nRun the validation checklist before release.\n\nKeep an audit record of the decision.\n",
+    );
+
+    let srv = ParityServer::start(
+        files,
+        Box::new(move |method, path, body, stream| {
+            if method == "POST" && path == "/demo-api/review_version" {
+                let req: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+                let ver = req["version"].as_u64().unwrap_or(1);
+                let doc = if ver == 2 { &v2_doc } else { &v1_doc };
+                let payload =
+                    serde_json::to_vec(&json!({ "version": ver, "document": doc })).unwrap();
+                write_http(stream, 200, "application/json", &payload);
+                return true;
+            }
+            false
+        }),
+    );
+
+    let shot_path = screenshot_dir().join("plan-review-wasm-parity.png");
+    let origin = srv.origin();
+    with_chromium("cdp-plan-review", |cdp| {
+        cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.body?.innerText.includes('Release Plan v1') && document.body?.innerText.includes('Version 1 ready')",
+            "plan-review v1 did not load in document_reader_v2",
+        )?;
+
+        // Switch to Version 2!
+        cdp.eval_json("document.querySelector('button.version-two').click()")?;
+        wait_until(
+            cdp,
+            "document.body.innerText.includes('Release Plan v2') && document.body.innerText.includes('Version 2 ready') && document.body.innerText.includes('validation checklist')",
+            "plan-review did not switch to v2",
+        )?;
+
+        // Add an overall comment in CommentComposer!
+        cdp.eval_json(
+            "const ta = document.querySelector('.review-comments textarea'); ta.focus(); true",
+        )?;
+        for ch in "Checklist verified in WASM".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+        cdp.eval_json(
+            "document.querySelector('.review-comments .ui-comment-composer button').click()",
+        )?;
+        wait_until(
+            cdp,
+            "document.body.innerText.includes('Checklist verified in WASM') && document.body.innerText.includes('Comment saved')",
+            "comment was not saved in plan-review",
+        )?;
+
+        // Click Approve!
+        cdp.eval_json("document.querySelector('button.approve').click()")?;
+        wait_until(
+            cdp,
+            "(document.querySelector('output.decision')?.textContent || '').includes('Version 2: approved')",
+            "Approve decision did not update",
+        )?;
+
+        assert_zero_js_and_zero_errors(cdp)?;
+        assert_eq!(srv.unauthorized_hits.load(Ordering::SeqCst), 0);
+
+        save_screenshot(cdp, &shot_path)?;
+        println!(
+            "Screenshot: {} | Plan review running via WASM document_reader_v2",
+            shot_path.display()
+        );
+        Ok(())
+    });
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn chromium_uix_presentation_bundled_assets_wasm_parity() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+
+    let out_dir = unique_temp_dir("cdp-presentation-bundle");
+    let output = ProcessCommand::new(&wodget_bin)
+        .current_dir(&repo_root)
+        .arg("--profile=web-uix-1")
+        .arg("--root")
+        .arg(&repo_root)
+        .arg("compile-wasm")
+        .arg(repo_root.join("examples/uix-presentation/app.wodget"))
+        .arg(repo_root.join("examples/uix-presentation/policy.json"))
+        .arg(&out_dir)
+        .output()
+        .expect("compile uix-presentation");
+    assert!(
+        output.status.success(),
+        "compile uix-presentation failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut files = BTreeMap::new();
+    load_dir_into_static(&out_dir, "", &mut files);
+    files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+
+    let srv = ParityServer::start(files, Box::new(|_, _, _, _| false));
+    let shot_path = screenshot_dir().join("uix-presentation-wasm-parity.png");
+    let origin = srv.origin();
+
+    with_chromium("cdp-uix-presentation", |cdp| {
+        cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelectorAll('img.company-image').length === 2",
+            "uix-presentation did not render company cards",
+        )?;
+
+        // Verify all bundled <img> elements finished loading with real dimensions AND @font-face loaded!
+        let asset_check = cdp.eval_promise(
+            r#"(async () => {
+              await document.fonts.ready;
+              const imgs = Array.from(document.querySelectorAll('img.company-image'));
+              for (const img of imgs) {
+                if (!img.complete) {
+                  await new Promise((res) => { img.addEventListener('load', res, { once: true }); img.addEventListener('error', res, { once: true }); });
+                }
+              }
+              const loadedFonts = Array.from(document.fonts).filter(f => f.status === 'loaded').map(f => f.family);
+              return {
+                imgCount: imgs.length,
+                allComplete: imgs.every(i => i.complete && i.naturalWidth > 0 && i.naturalHeight > 0),
+                widths: imgs.map(i => i.naturalWidth),
+                loadedFonts,
+              };
+            })()"#,
+        )?;
+        assert_eq!(
+            asset_check["allComplete"].as_bool(),
+            Some(true),
+            "bundled images failed to load: {asset_check}"
+        );
+        assert!(
+            !asset_check["loadedFonts"]
+                .as_array()
+                .unwrap_or(&vec![])
+                .is_empty(),
+            "expected bundled @font-face to load: {asset_check}"
+        );
+
+        // Exercise interactive state updates.
+        cdp.eval_json("document.querySelector('button.update').click()")?;
+        wait_until(
+            cdp,
+            "document.body.innerText.includes('Synthetic amount updated') && document.body.innerText.includes('24,000.00')",
+            "amount update did not render",
+        )?;
+
+        assert_zero_js_and_zero_errors(cdp)?;
+        assert_eq!(srv.unauthorized_hits.load(Ordering::SeqCst), 0);
+
+        save_screenshot(cdp, &shot_path)?;
+        println!(
+            "Screenshot: {} | Presentation app with bundled WebP images and TTF font",
+            shot_path.display()
+        );
+        Ok(())
+    });
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn chromium_document_editor_codecs_wasm_parity() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+
+    let out_dir = unique_temp_dir("cdp-doc-editor-bundle");
+    let output = ProcessCommand::new(&wodget_bin)
+        .current_dir(&repo_root)
+        .arg("--profile=web-uix-1")
+        .arg("compile-wasm")
+        .arg(repo_root.join("examples/uix-document-editor.wodget"))
+        .arg(repo_root.join("examples/uix-document-editor-policy.json"))
+        .arg(&out_dir)
+        .output()
+        .expect("compile uix-document-editor");
+    assert!(
+        output.status.success(),
+        "compile uix-document-editor failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut files = BTreeMap::new();
+    load_dir_into_static(&out_dir, "", &mut files);
+    files.insert(
+        "/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+
+    let initial_md =
+        "# Project Notebook\n\nReview the WASM document engine.\n\n- [ ] Verify task toggle\n";
+    let initial_doc = parse_markdown_wire(initial_md);
+    let initial_src = initial_md.to_owned();
+
+    let srv = ParityServer::start(
+        files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "POST" && path == "/demo-api/document_load" {
+                let payload = serde_json::to_vec(&json!({
+                    "document": initial_doc,
+                    "source": initial_src,
+                }))
+                .unwrap();
+                write_http(stream, 200, "application/json", &payload);
+                return true;
+            }
+            false
+        }),
+    );
+
+    let shot_path = screenshot_dir().join("doc-editor-wasm-parity.png");
+    let origin = srv.origin();
+
+    with_chromium("cdp-doc-editor", |cdp| {
+        cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.editor-surface[contenteditable=\"true\"]') !== null && document.querySelector('.editor-surface').innerText.includes('Project Notebook')",
+            "document_editor did not mount contenteditable surface",
+        )?;
+
+        // Place caret in paragraph and insert text via real keyboard input (beforeinput -> WASM doc_engine!).
+        cdp.eval_json(
+            r#"(() => {
+              const p = document.querySelector('.editor-surface p');
+              const tn = p && p.firstChild;
+              const sel = document.getSelection();
+              const ed = document.querySelector('.editor-surface');
+              ed.focus();
+              if (tn && tn.nodeType === 3) {
+                sel.setBaseAndExtent(tn, tn.data.length, tn, tn.data.length);
+              }
+              return true;
+            })()"#,
+        )?;
+        for ch in " Updated live.".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+        wait_until(
+            cdp,
+            "document.querySelector('.editor-surface').innerText.includes('Updated live.')",
+            "typed text did not commit through WASM editor_input",
+        )?;
+
+        // Execute toolbar heading command (`editor_state` + `editor_command` inside WASM!).
+        cdp.eval_json("document.querySelector('button.heading').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelectorAll('.editor-surface h2').length >= 1",
+            "editor_command heading did not apply in WASM",
+        )?;
+
+        // Toggle task checkbox inside editor!
+        cdp.eval_json("const cb = document.querySelector('.editor-surface [role=\"checkbox\"]'); if (cb) cb.click(); true")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'true'",
+            "task checkbox toggle did not apply in WASM",
+        )?;
+
+        // Undo via toolbar button!
+        cdp.eval_json("document.querySelector('button.undo').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.editor-surface [role=\"checkbox\"]')?.getAttribute('aria-checked') === 'false'",
+            "editor_command undo did not revert task toggle",
+        )?;
+
+        // Export to Markdown inside WASM (`document_export`)!
+        cdp.eval_json("document.querySelector('button.save').click()")?;
+        wait_until(
+            cdp,
+            "(document.querySelector('.status')?.textContent || '').includes('Saved as Markdown')",
+            "document_export did not succeed in WASM",
+        )?;
+
+        // Re-parse saved Markdown inside WASM (`document_parse`)!
+        // Note: `reload()` bumps `reset_epoch`, which triggers `editor_sync`'s `reset` event,
+        // transitioning `.status` from "Saved as Markdown" -> "Reloaded saved document" -> "Ready to edit".
+        cdp.eval_json("document.querySelector('button.reload').click()")?;
+        wait_until(
+            cdp,
+            "((document.querySelector('.status')?.textContent || '').includes('Reloaded saved document') || (document.querySelector('.status')?.textContent || '').includes('Ready to edit')) && document.querySelector('.editor-surface').innerText.includes('Updated live.')",
+            "document_parse reload did not succeed in WASM",
+        )?;
+
+        assert_zero_js_and_zero_errors(cdp)?;
+        assert_eq!(srv.unauthorized_hits.load(Ordering::SeqCst), 0);
+
+        save_screenshot(cdp, &shot_path)?;
+        println!(
+            "Screenshot: {} | Document editor with in-WASM parse, commands, undo, export",
+            shot_path.display()
+        );
+        Ok(())
+    });
+
+    let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and freshly built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm + gateway_capability_wasm.wasm"]
+fn chromium_services_controls_and_ndjson_stream_wasm_parity() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let actor_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_ACTOR_WASM",
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+    ))
+    .unwrap();
+    let broker_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_BROKER_WASM",
+        "crates/fetch-broker-wasm",
+        "fetch_broker_wasm.wasm",
+    ))
+    .unwrap();
+    let cap_wasm = fs::read(locate_or_build_wasm(
+        &repo_root,
+        "WODGET_CAP_WASM",
+        "crates/gateway-capability-wasm",
+        "gateway_capability_wasm.wasm",
+    ))
+    .unwrap();
+    let cap_digest = sha256_hex(&cap_wasm);
+
+    // Compile standalone bundle (allows print_page!) and mount in our test harness page.
+    let policy = WodgetPolicy::from_json(SERVICES_CONTROLS_STREAM_POLICY).unwrap();
+    let bundle = compile_wasm(
+        SERVICES_CONTROLS_STREAM_SOURCE,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile services/controls/stream bundle");
+
+    let host_html = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<title>WASM Parity Services, Controls &amp; NDJSON Stream</title>
+<link rel="stylesheet" href="/bundle/app.css">
+</head>
+<body>
+<main id="app" class="workspace"></main>
+<script type="module" src="/harness.mjs"></script>
+</body>
+</html>
+"#;
+
+    let harness_mjs = format!(
+        r#"import {{ mount }} from '/bundle/dom-shell.mjs';
+
+const capResp = await fetch('/runtime/gateway_capability_wasm.wasm', {{ cache: 'no-store' }});
+const capBytes = new Uint8Array(await capResp.arrayBuffer());
+
+const streamPlan = {{
+  version: 1,
+  ops: [
+    {{
+      op_id: 0,
+      kind: 'stream',
+      origin_id: 1,
+      method: 'POST',
+      credentials: 0,
+      path_template: '/api/events/stream',
+      fixed_headers: [['content-type', 'application/json']],
+      body_mode: 'json_arg',
+      max_body_bytes: 65536,
+      max_response_bytes: 262144,
+    }},
+  ],
+}};
+
+const hookLog = {{ copied: [], printed: 0, opened: [] }};
+
+const handle = await mount(document.getElementById('app'), {{
+  config: '/bundle/manifest.json',
+  wir: '/bundle/app.wir',
+  actorWasm: '/runtime/actor_wasm_runtime.wasm',
+  brokerWasm: '/runtime/fetch_broker_wasm.wasm',
+  disableAmbientFetch: true,
+  clipboard: {{
+    async writeText(text) {{ hookLog.copied.push(text); }},
+  }},
+  print() {{ hookLog.printed += 1; }},
+  externalOpen(url) {{ hookLog.opened.push(url); }},
+  capabilities: {{
+    events: {{
+      kind: 'wasm',
+      stream: true,
+      bytes: capBytes,
+      plan: streamPlan,
+      expectedDigest: {cap_digest_json},
+      opId: 0,
+    }},
+  }},
+}});
+
+globalThis.__PARITY_HARNESS__ = Object.freeze({{ handle, hookLog }});
+document.documentElement.dataset.ready = 'true';
+"#,
+        cap_digest_json = serde_json::to_string(&cap_digest).unwrap(),
+    );
+
+    let mut files: BTreeMap<String, (String, Vec<u8>)> = BTreeMap::new();
+    files.insert(
+        "/index.html".to_owned(),
+        (
+            "text/html; charset=utf-8".to_owned(),
+            host_html.as_bytes().to_vec(),
+        ),
+    );
+    files.insert(
+        "/harness.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            harness_mjs.into_bytes(),
+        ),
+    );
+    files.insert(
+        "/bundle/app.wir".to_owned(),
+        ("application/octet-stream".to_owned(), bundle.app_wir),
+    );
+    files.insert(
+        "/bundle/app.css".to_owned(),
+        (
+            "text/css; charset=utf-8".to_owned(),
+            bundle.app_css.into_bytes(),
+        ),
+    );
+    files.insert(
+        "/bundle/dom-shell.mjs".to_owned(),
+        (
+            "text/javascript; charset=utf-8".to_owned(),
+            bundle.dom_shell_mjs.into_bytes(),
+        ),
+    );
+    files.insert(
+        "/bundle/manifest.json".to_owned(),
+        (
+            "application/json".to_owned(),
+            bundle.manifest_json.into_bytes(),
+        ),
+    );
+    files.insert(
+        "/runtime/actor_wasm_runtime.wasm".to_owned(),
+        ("application/wasm".to_owned(), actor_wasm),
+    );
+    files.insert(
+        "/runtime/fetch_broker_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), broker_wasm),
+    );
+    files.insert(
+        "/runtime/gateway_capability_wasm.wasm".to_owned(),
+        ("application/wasm".to_owned(), cap_wasm),
+    );
+
+    // Gate controlling chunk 2 of the NDJSON stream so we PROVE chunk 1 is delivered before EOF!
+    let release_chunk2 = Arc::new(AtomicBool::new(false));
+    let release_bg = release_chunk2.clone();
+    let stream_hits = Arc::new(AtomicUsize::new(0));
+    let stream_hits_bg = stream_hits.clone();
+
+    let srv = ParityServer::start(
+        files,
+        Box::new(move |method, path, _body, stream| {
+            if method == "POST" && path == "/api/events/stream" {
+                stream_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                );
+                let chunk1 = b"{\"seq\":1,\"msg\":\"chunk-one\"}\n";
+                let frame1 = format!("{:x}\r\n", chunk1.len());
+                let _ = stream.write_all(frame1.as_bytes());
+                let _ = stream.write_all(chunk1);
+                let _ = stream.write_all(b"\r\n");
+                let _ = stream.flush();
+
+                // Hold connection open until Chromium verifies chunk 1 rendered before EOF!
+                let start = Instant::now();
+                while !release_bg.load(Ordering::SeqCst)
+                    && start.elapsed() < Duration::from_secs(10)
+                {
+                    thread::sleep(Duration::from_millis(20));
+                }
+
+                let chunk2 = b"{\"seq\":2,\"msg\":\"chunk-two\"}\n";
+                let frame2 = format!("{:x}\r\n", chunk2.len());
+                let _ = stream.write_all(frame2.as_bytes());
+                let _ = stream.write_all(chunk2);
+                let _ = stream.write_all(b"\r\n0\r\n\r\n");
+                let _ = stream.flush();
+                return true;
+            }
+            false
+        }),
+    );
+
+    let origin = srv.origin();
+    let release_client = release_chunk2.clone();
+    with_chromium("cdp-services-stream", |cdp| {
+        cdp.call("Page.navigate", json!({ "url": format!("{origin}/") }))?;
+        wait_until(
+            cdp,
+            "document.documentElement?.dataset?.ready === 'true'",
+            "services parity harness did not become ready",
+        )?;
+
+        // 1. NDJSON Kind::Stream incremental delivery BEFORE EOF!
+        wait_until(
+            cdp,
+            "document.body.innerText.includes('1:chunk-one') && !document.body.innerText.includes('2:chunk-two')",
+            "NDJSON chunk 1 did not render incrementally before EOF",
+        )?;
+        let mid_stream_status = cdp
+            .eval_json("document.querySelector('.stream-status')?.textContent || ''")?
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        assert_eq!(
+            mid_stream_status, "streaming",
+            "expected stream status='streaming' before EOF"
+        );
+
+        // Release chunk 2 + EOF now!
+        release_client.store(true, Ordering::SeqCst);
+        wait_until(
+            cdp,
+            "document.body.innerText.includes('2:chunk-two') && document.querySelector('.stream-status')?.textContent === 'ready'",
+            "NDJSON chunk 2 + EOF completion did not arrive",
+        )?;
+
+        // 2. Visibility (IntersectionObserver): initially visible -> move offscreen -> hidden!
+        wait_until(
+            cdp,
+            "document.querySelector('.vis-status')?.textContent === 'visible'",
+            "IntersectionObserver did not report initial visible=true",
+        )?;
+        cdp.eval_json("document.querySelector('.vis-wrap').style.marginTop = '2400px'; true")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.vis-status')?.textContent === 'hidden'",
+            "IntersectionObserver did not report offscreen visible=false",
+        )?;
+        cdp.eval_json("document.querySelector('.vis-wrap').style.marginTop = '0px'; true")?;
+
+        // 3. clipboard_write: untrusted programmatic click -> activation_required; real trusted CDP click -> copied!
+        cdp.eval_json("document.querySelector('.btn-copy').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.copy-status')?.textContent === 'activation_required'",
+            "untrusted clipboard_write click did not return activation_required",
+        )?;
+        cdp.click_selector(".btn-copy")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.copy-status')?.textContent === 'copied'",
+            "trusted clipboard_write click did not return copied",
+        )?;
+
+        // 4. print_page: untrusted programmatic click -> activation_required; real trusted CDP click -> requested!
+        cdp.eval_json("document.querySelector('.btn-print').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.print-status')?.textContent === 'activation_required'",
+            "untrusted print_page click did not return activation_required",
+        )?;
+        cdp.click_selector(".btn-print")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.print-status')?.textContent === 'requested'",
+            "trusted print_page click did not return requested",
+        )?;
+
+        // 5. external_open: disallowed host rejected; allowlisted HTTPS host passes guard!
+        cdp.eval_json("document.querySelector('.btn-ext-bad').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.ext-status')?.textContent === 'rejected_bad'",
+            "disallowed external_open host was not rejected",
+        )?;
+        cdp.eval_json("document.querySelector('.btn-ext-good').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.ext-status')?.textContent === 'opened_good'",
+            "allowlisted external_open host did not succeed",
+        )?;
+
+        let hooks = cdp.eval_json("window.__PARITY_HARNESS__.hookLog")?;
+        assert_eq!(hooks["copied"], json!(["hello-wasm-clipboard"]));
+        assert_eq!(hooks["printed"].as_u64(), Some(1));
+        assert_eq!(hooks["opened"], json!(["https://docs.example.test/guide"]));
+
+        // 6. range decimal snapping (`min="0" max="1" step="0.3"` -> 0.75 snaps to 0.9, no binary drift)!
+        cdp.eval_json(
+            r#"(() => {
+              const r = document.querySelector('.range-input');
+              r.value = '0.75';
+              r.dispatchEvent(new Event('input', { bubbles: true }));
+              return true;
+            })()"#,
+        )?;
+        wait_until(
+            cdp,
+            "document.querySelector('.range-val')?.textContent === '0.9'",
+            "range decimal snapping did not snap 0.75 to 0.9",
+        )?;
+
+        // 7. Form constraint validation (`on:invalid` on empty required input)!
+        cdp.eval_json("document.querySelector('.btn-submit').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.form-status')?.textContent === 'invalid:1'",
+            "form constraint validation did not emit on:invalid",
+        )?;
+
+        // 8. scroll_to!
+        cdp.eval_json("document.querySelector('.btn-scroll').click()")?;
+        wait_until(
+            cdp,
+            "document.querySelector('.scroll-status')?.textContent === 'applied'",
+            "scroll_to did not return applied",
+        )?;
+
+        let stats = cdp.eval_json("window.__PARITY_HARNESS__.handle.getStats()")?;
+        assert!(
+            stats["streamItems"].as_u64().unwrap_or(0) >= 2,
+            "expected >= 2 stream items via gateway_capability_wasm.wasm: {stats}"
+        );
+        assert!(
+            stats["blockedAttacks"].as_u64().unwrap_or(0) >= 1,
+            "expected blockedAttacks >= 1 for disallowed external_open: {stats}"
+        );
+
+        assert_zero_js_and_zero_errors(cdp)?;
+        assert_eq!(srv.unauthorized_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(stream_hits.load(Ordering::SeqCst), 1);
+
+        println!(
+            "WASM_PARITY_SERVICES_STREAM_PASS: streamItems={} blockedAttacks={} unauthorizedHits=0",
+            stats["streamItems"], stats["blockedAttacks"]
+        );
+        Ok(())
+    });
+}
+
+// ---- Minimal Loopback CDP Helpers (Zero External Dependencies) ----
+
+fn wait_until(
+    cdp: &mut CdpClient,
+    expr: &str,
+    msg: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
+    loop {
+        if cdp.eval_json(expr)?.as_bool() == Some(true) {
+            return Ok(());
+        }
+        if start.elapsed() > Duration::from_secs(12) {
+            let diag = cdp
+                .eval_json(
+                    "({ ready: document.documentElement?.dataset?.ready, text: document.body?.innerText?.slice(0, 600) })",
+                )
+                .unwrap_or_else(|e| json!({ "evalErr": e.to_string() }));
+            return Err(format!(
+                "{msg}; diag={diag}; console_errors={:?}",
+                cdp.console_errors
+            )
+            .into());
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn save_screenshot(cdp: &mut CdpClient, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let shot = cdp.call(
+        "Page.captureScreenshot",
+        json!({ "format": "png", "captureBeyondViewport": false }),
+    )?;
+    let png = decode_base64(shot["data"].as_str().ok_or("missing screenshot data")?)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, png)?;
+    Ok(())
+}
+
+fn find_browser() -> PathBuf {
+    if let Some(path) = env::var_os("BROWSER_BIN") {
+        return PathBuf::from(path);
+    }
+    for candidate in [
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "/usr/bin/chromium",
+        "/usr/bin/google-chrome",
+    ] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return p;
+        }
+    }
+    panic!("Set BROWSER_BIN to a Chromium executable.");
+}
+
+struct CdpClient {
+    stream: TcpStream,
+    next_id: u64,
+    console_errors: Vec<String>,
+}
+
+impl CdpClient {
+    fn connect_when_ready(
+        active_port_file: &Path,
+        timeout: Duration,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let start = Instant::now();
+        loop {
+            if start.elapsed() > timeout {
+                return Err("timed out waiting for Chromium DevToolsActivePort".into());
+            }
+            if let Ok(text) = fs::read_to_string(active_port_file)
+                && let Some(port) = text.lines().next().and_then(|l| l.parse::<u16>().ok())
+                && let Ok(targets) = Self::list_targets(port)
+                && let Some(ws_url) = targets
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                    .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+            {
+                return Self::connect_ws(ws_url);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn list_targets(port: u16) -> Result<Value, Box<dyn std::error::Error>> {
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        write!(
+            stream,
+            "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut header = Vec::new();
+        let mut byte = [0u8; 1];
+        while !header.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte)?;
+            header.push(byte[0]);
+            if header.len() > 8192 {
+                return Err("debugger headers too large".into());
+            }
+        }
+        let header_str = String::from_utf8(header)?;
+        let length: usize = header_str
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .ok_or("missing debugger content-length")?
+            .1
+            .trim()
+            .parse()?;
+        if length > 1_000_000 {
+            return Err("debugger targets too large".into());
+        }
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body)?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    fn connect_ws(url: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let rest = url
+            .strip_prefix("ws://127.0.0.1:")
+            .ok_or("non-loopback debugger URL")?;
+        let (port_str, path) = rest.split_once('/').ok_or("invalid debugger URL")?;
+        let port: u16 = port_str.parse()?;
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            stream,
+            "GET /{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )?;
+        let mut header = Vec::new();
+        let mut byte = [0u8; 1];
+        while !header.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte)?;
+            header.push(byte[0]);
+            if header.len() > 8192 {
+                return Err("websocket handshake too large".into());
+            }
+        }
+        if !header.starts_with(b"HTTP/1.1 101 ") {
+            return Err("websocket upgrade rejected".into());
+        }
+        Ok(Self {
+            stream,
+            next_id: 0,
+            console_errors: Vec::new(),
+        })
+    }
+
+    fn send_frame(&mut self, payload: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+        let mut header = vec![0x81];
+        if payload.len() < 126 {
+            header.push(0x80 | payload.len() as u8);
+        } else if payload.len() <= 65_535 {
+            header.push(0x80 | 126);
+            header.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            header.push(0x80 | 127);
+            header.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        let mask = [0x13, 0x47, 0x29, 0x81];
+        header.extend_from_slice(&mask);
+        self.stream.write_all(&header)?;
+        let masked: Vec<u8> = payload
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ mask[i % 4])
+            .collect();
+        self.stream.write_all(&masked)?;
+        Ok(())
+    }
+
+    fn recv_frame(&mut self) -> Result<Value, Box<dyn std::error::Error>> {
+        let mut message = Vec::new();
+        loop {
+            let mut h = [0u8; 2];
+            self.stream.read_exact(&mut h)?;
+            let mut len = (h[1] & 0x7f) as u64;
+            if len == 126 {
+                let mut b = [0u8; 2];
+                self.stream.read_exact(&mut b)?;
+                len = u16::from_be_bytes(b) as u64;
+            } else if len == 127 {
+                let mut b = [0u8; 8];
+                self.stream.read_exact(&mut b)?;
+                len = u64::from_be_bytes(b);
+            }
+            if len > 16_000_000 {
+                return Err("CDP frame exceeds 16 MiB".into());
+            }
+            let mut body = vec![0u8; len as usize];
+            self.stream.read_exact(&mut body)?;
+            let opcode = h[0] & 0x0f;
+            if opcode == 8 {
+                return Err("CDP socket closed".into());
+            }
+            if !matches!(opcode, 0 | 1) {
+                continue;
+            }
+            message.extend_from_slice(&body);
+            if h[0] & 0x80 != 0 {
+                return Ok(serde_json::from_slice(&message)?);
+            }
+        }
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, Box<dyn std::error::Error>> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let wire = serde_json::to_vec(&json!({ "id": id, "method": method, "params": params }))?;
+        self.send_frame(&wire)?;
+        loop {
+            let msg = self.recv_frame()?;
+            if msg["id"] == id {
+                if !msg["error"].is_null() {
+                    return Err(format!("CDP {method} error: {}", msg["error"]).into());
+                }
+                return Ok(msg["result"].clone());
+            }
+            if msg["method"] == "Runtime.exceptionThrown" {
+                self.console_errors
+                    .push(format!("exceptionThrown: {}", msg["params"]));
+            } else if msg["method"] == "Runtime.consoleAPICalled"
+                && msg["params"]["type"] == "error"
+            {
+                self.console_errors
+                    .push(format!("console.error: {}", msg["params"]["args"]));
+            }
+        }
+    }
+
+    fn eval_json(&mut self, expr: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "returnByValue": true }),
+        )?;
+        if !res["exceptionDetails"].is_null() {
+            return Err(format!("JS exception in `{expr}`: {}", res["exceptionDetails"]).into());
+        }
+        Ok(res["result"]["value"].clone())
+    }
+
+    fn eval_promise(&mut self, expr: &str) -> Result<Value, Box<dyn std::error::Error>> {
+        let res = self.call(
+            "Runtime.evaluate",
+            json!({ "expression": expr, "awaitPromise": true, "returnByValue": true }),
+        )?;
+        if !res["exceptionDetails"].is_null() {
+            return Err(format!(
+                "JS async exception in `{expr}`: {}",
+                res["exceptionDetails"]
+            )
+            .into());
+        }
+        Ok(res["result"]["value"].clone())
+    }
+
+    fn click_selector(&mut self, selector: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let expr = format!(
+            r#"(() => {{
+              const el = document.querySelector({sel});
+              if (!el) return null;
+              el.scrollIntoView({{ block: 'center' }});
+              const r = el.getBoundingClientRect();
+              return {{ x: r.left + r.width / 2, y: r.top + r.height / 2 }};
+            }})()"#,
+            sel = serde_json::to_string(selector)?
+        );
+        let pt = self.eval_json(&expr)?;
+        let x = pt["x"].as_f64().ok_or("element not found for click")?;
+        let y = pt["y"].as_f64().ok_or("element not found for click")?;
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        )?;
+        self.call(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+        )?;
+        Ok(())
+    }
+
+    fn dispatch_char(&mut self, ch: char) -> Result<(), Box<dyn std::error::Error>> {
+        let text = ch.to_string();
+        let (code, vk) = if ch.is_ascii_alphabetic() {
+            let upper = ch.to_ascii_uppercase();
+            (format!("Key{upper}"), upper as u32)
+        } else if ch == ' ' {
+            ("Space".to_owned(), 32u32)
+        } else {
+            ("Unidentified".to_owned(), 0u32)
+        };
+        self.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyDown",
+                "key": text,
+                "code": code,
+                "text": text,
+                "unmodifiedText": text,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            }),
+        )?;
+        self.call(
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": "keyUp",
+                "key": text,
+                "code": code,
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+            }),
+        )?;
+        Ok(())
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    for c in input.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b'\r' | b'\n' => continue,
+            _ => return Err("invalid base64 byte".into()),
+        };
+        bits = (bits << 6) | u32::from(v);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    Ok(out)
+}

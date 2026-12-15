@@ -1,0 +1,834 @@
+//! Integration tests for serving standalone WebAssembly bundles with
+//! `wodget::server` (`wodget serve`) while preserving Classic bundle serving
+//! and path-traversal protections.
+
+#[path = "support/navigation.rs"]
+mod navigation_fixture;
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use wodget::{
+    boundary::admission as boundary,
+    check::Policy,
+    providers::neutral::{
+        abi::{Delivery, Trust},
+        admission::{Inputs as NeutralInputs, Package as NeutralPackage},
+        binding::{self as neutral_binding, Manifest as NeutralManifest},
+        contract::{
+            self as neutral_contract, Contract as NeutralContract, Limits as NeutralLimits,
+        },
+        plans as neutral_plans,
+    },
+    server, source_files,
+    wasm::{
+        WIR_MAGIC, WasmEmitOptions, WasmManifest, compile_wasm, compile_wasm_linked,
+        compile_wasm_neutral,
+    },
+    web::{ApplicationBase, profile::Profile},
+};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn extract_http_csp(headers: &str) -> Option<&str> {
+    headers
+        .lines()
+        .find_map(|line| line.strip_prefix("Content-Security-Policy: "))
+}
+
+fn extract_meta_csp(html: &str) -> Option<&str> {
+    let marker = r#"<meta http-equiv="Content-Security-Policy" content=""#;
+    let start = html.find(marker)? + marker.len();
+    let rest = &html[start..];
+    let end = rest.find('"')?;
+    Some(&rest[..end])
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = env::temp_dir().join(format!(
+        "wodget-wasm-serve-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Minimal valid WebAssembly binary module (magic + version 1 + custom section).
+fn synthetic_wasm_module(tag: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    // Custom section (id 0): name length + name bytes
+    bytes.push(0x00);
+    bytes.push((1 + tag.len()) as u8);
+    bytes.push(tag.len() as u8);
+    bytes.extend_from_slice(tag);
+    bytes
+}
+
+fn send_raw_http(port: u16, raw: &[u8]) -> (String, Vec<u8>) {
+    let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket.write_all(raw).unwrap();
+    let mut bytes = Vec::new();
+    socket.read_to_end(&mut bytes).unwrap();
+    let split = bytes
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response header terminator")
+        + 4;
+    (
+        String::from_utf8(bytes[..split].to_vec()).unwrap(),
+        bytes[split..].to_vec(),
+    )
+}
+
+fn http_request(port: u16, method: &str, path: &str) -> (String, Vec<u8>) {
+    let raw = format!("{method} {path} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n");
+    send_raw_http(port, raw.as_bytes())
+}
+
+#[test]
+fn standalone_wasm_bundle_serves_all_artifacts_wasm_runtimes_and_bundled_assets() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let runtime_dir = unique_temp_dir("runtimes");
+    let bundle_dir = unique_temp_dir("standalone");
+
+    let actor_core_wasm = synthetic_wasm_module(b"actor_core");
+    let actor_full_wasm = synthetic_wasm_module(b"actor_full");
+    let broker_wasm = synthetic_wasm_module(b"fetch_broker");
+    let gateway_cap_wasm = synthetic_wasm_module(b"gateway_cap");
+    let versioned_cap_wasm = synthetic_wasm_module(b"cap_v1_0");
+
+    fs::write(
+        runtime_dir.join("actor_wasm_runtime_core.wasm"),
+        &actor_core_wasm,
+    )
+    .unwrap();
+    fs::write(
+        runtime_dir.join("actor_wasm_runtime.wasm"),
+        &actor_full_wasm,
+    )
+    .unwrap();
+    fs::write(runtime_dir.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+
+    // Compile a real multi-file Wodget app with bundled font + image assets.
+    let policy: Policy = serde_json::from_str(
+        &fs::read_to_string(repo_root.join("examples/uix-presentation/policy.json")).unwrap(),
+    )
+    .unwrap();
+    let linked = source_files::load(
+        &repo_root.join("examples/uix-presentation/app.wodget"),
+        Some(&repo_root.join("examples/uix-presentation")),
+    )
+    .unwrap();
+    let options = WasmEmitOptions {
+        runtime_dir: Some(runtime_dir.clone()),
+        ..WasmEmitOptions::default()
+    };
+    let bundle = compile_wasm_linked(&linked, &policy, Profile::Uix1, None, &options)
+        .expect("compile_wasm_linked should succeed");
+    bundle.write_to(&bundle_dir).unwrap();
+
+    // Also place full actor runtime + capability .wasm modules at bundle root.
+    fs::write(bundle_dir.join("actor_wasm_runtime.wasm"), &actor_full_wasm).unwrap();
+    fs::write(
+        bundle_dir.join("gateway_capability_wasm.wasm"),
+        &gateway_cap_wasm,
+    )
+    .unwrap();
+    fs::write(bundle_dir.join("cap-v1.0.wasm"), &versioned_cap_wasm).unwrap();
+
+    // Place adversarial / unallowlisted files that must NEVER be served.
+    fs::write(bundle_dir.join("secret.txt"), "top secret").unwrap();
+    fs::write(bundle_dir.join("evil.js"), "alert(1)").unwrap();
+    fs::write(bundle_dir.join("unlisted.mjs"), "export default 1;").unwrap();
+    fs::write(bundle_dir.join(".hidden.wasm"), &gateway_cap_wasm).unwrap();
+    fs::create_dir_all(bundle_dir.join("nested")).unwrap();
+    fs::write(bundle_dir.join("nested/secret.wasm"), &gateway_cap_wasm).unwrap();
+    fs::write(bundle_dir.join("assets/unlisted.png"), b"not-in-manifest").unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || server::serve_listener(served_dir, listener).unwrap());
+
+    // 1. HTML document (/ and /index.html) with WASM CSP ('wasm-unsafe-eval', font-src 'self', no 'unsafe-eval').
+    for path in ["/", "/index.html"] {
+        let (headers, body) = http_request(port, "GET", path);
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{path}: {headers}"
+        );
+        assert!(
+            headers.contains("Content-Type: text/html; charset=utf-8\r\n"),
+            "{path}: {headers}"
+        );
+        assert!(headers.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(
+            headers.contains("Content-Security-Policy:"),
+            "{path}: missing CSP header: {headers}"
+        );
+        assert!(
+            headers.contains("script-src 'self' 'wasm-unsafe-eval'"),
+            "{path}: CSP must allow wasm-unsafe-eval: {headers}"
+        );
+        assert!(
+            headers.contains("font-src 'self'"),
+            "{path}: CSP must allow bundled fonts: {headers}"
+        );
+        assert!(
+            headers.contains("connect-src 'self';"),
+            "{path}: bundle without third-party origins must keep connect-src 'self': {headers}"
+        );
+        assert!(
+            !headers.contains("'unsafe-eval'"),
+            "{path}: WASM CSP must not grant unsafe-eval: {headers}"
+        );
+        assert!(!body.is_empty());
+        let expected_html = bundle.index_html.as_ref().unwrap();
+        assert_eq!(body, expected_html.as_bytes());
+        assert_eq!(
+            extract_http_csp(&headers),
+            extract_meta_csp(expected_html),
+            "{path}: HTTP CSP header must match index.html <meta> CSP"
+        );
+    }
+
+    // 2. /dom-shell.mjs
+    let (headers, body) = http_request(port, "GET", "/dom-shell.mjs");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Type: text/javascript; charset=utf-8\r\n"));
+    assert!(!body.is_empty());
+    assert_eq!(body, bundle.dom_shell_mjs.as_bytes());
+
+    // 3. /manifest.json
+    let (headers, body) = http_request(port, "GET", "/manifest.json");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Type: application/json; charset=utf-8\r\n"));
+    assert!(!body.is_empty());
+    let served_manifest: WasmManifest =
+        serde_json::from_slice(&body).expect("manifest.json must parse as WasmManifest");
+    assert_eq!(served_manifest.target, "wasm-standalone");
+    assert!(!served_manifest.assets.is_empty());
+
+    // 4. /app.wir
+    let (headers, body) = http_request(port, "GET", "/app.wir");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Type: application/octet-stream\r\n"));
+    assert!(body.starts_with(WIR_MAGIC));
+    assert_eq!(body, bundle.app_wir);
+
+    // 5. /app.css and /modules.json
+    let (headers, body) = http_request(port, "GET", "/app.css");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Type: text/css; charset=utf-8\r\n"));
+    assert_eq!(body, bundle.app_css.as_bytes());
+
+    let (headers, body) = http_request(port, "GET", "/modules.json");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Type: application/json; charset=utf-8\r\n"));
+    assert!(!body.is_empty());
+
+    // 6. Root runtime & capability .wasm files
+    for (path, expected) in [
+        ("/actor_wasm_runtime_core.wasm", &actor_core_wasm),
+        ("/actor_wasm_runtime.wasm", &actor_full_wasm),
+        ("/fetch_broker_wasm.wasm", &broker_wasm),
+        ("/gateway_capability_wasm.wasm", &gateway_cap_wasm),
+        ("/cap-v1.0.wasm", &versioned_cap_wasm),
+    ] {
+        let (headers, body) = http_request(port, "GET", path);
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{path}: {headers}"
+        );
+        assert!(
+            headers.contains("Content-Type: application/wasm\r\n"),
+            "{path}: {headers}"
+        );
+        assert!(headers.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert_eq!(&body, expected, "{path}: body mismatch");
+    }
+
+    // 7. Bundled assets (font + image), licenses, and assets.json
+    let (headers, body) = http_request(port, "GET", "/assets.json");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Type: application/json; charset=utf-8\r\n"));
+    assert!(!body.is_empty());
+
+    let mut saw_font = false;
+    let mut saw_image = false;
+    for asset in served_manifest.assets.values() {
+        let req_path = format!("/{}", asset.path);
+        let (headers, body) = http_request(port, "GET", &req_path);
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{req_path}: {headers}"
+        );
+        assert!(
+            headers.contains(&format!("Content-Type: {}\r\n", asset.mime)),
+            "{req_path}: expected MIME {}, got {headers}",
+            asset.mime
+        );
+        assert_eq!(body.len(), asset.bytes, "{req_path}: byte count mismatch");
+        if asset.mime.starts_with("font/") {
+            saw_font = true;
+        }
+        if asset.mime.starts_with("image/") {
+            saw_image = true;
+        }
+        for license in &asset.licenses {
+            let lic_path = format!("/{license}");
+            let (lic_headers, lic_body) = http_request(port, "GET", &lic_path);
+            assert!(
+                lic_headers.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{lic_path}: {lic_headers}"
+            );
+            assert!(
+                lic_headers.contains("Content-Type: text/plain; charset=utf-8\r\n"),
+                "{lic_path}: {lic_headers}"
+            );
+            assert!(!lic_body.is_empty());
+        }
+    }
+    assert!(saw_font, "expected bundled font asset in uix-presentation");
+    assert!(
+        saw_image,
+        "expected bundled image asset in uix-presentation"
+    );
+
+    // 8. HEAD requests return matching Content-Length and empty body.
+    for (path, expected_len) in [
+        ("/", bundle.index_html.as_ref().unwrap().len()),
+        ("/dom-shell.mjs", bundle.dom_shell_mjs.len()),
+        ("/app.wir", bundle.app_wir.len()),
+        ("/fetch_broker_wasm.wasm", broker_wasm.len()),
+    ] {
+        let (headers, body) = http_request(port, "HEAD", path);
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "HEAD {path}");
+        assert!(
+            headers.contains(&format!("Content-Length: {expected_len}\r\n")),
+            "HEAD {path}: {headers}"
+        );
+        assert!(body.is_empty(), "HEAD {path} must have empty body");
+    }
+
+    // 9. Unallowlisted, traversal, nested, and malformed .wasm paths return 404.
+    for denied in [
+        "/secret.txt",
+        "/../Cargo.toml",
+        "/%2e%2e/Cargo.toml",
+        "/evil.js",
+        "/unlisted.mjs",
+        "/nested/secret.wasm",
+        "/../secret.wasm",
+        "/..\\secret.wasm",
+        "/sub\\secret.wasm",
+        "/.wasm",
+        "/.hidden.wasm",
+        "/..wasm",
+        "/a..b.wasm",
+        "/a..wasm",
+        "/%2e%2e%2fsecret.wasm",
+        "/gateway_capability_wasm.WASM",
+        "/missing.wasm",
+        "/assets/unlisted.png",
+        "/flow-contract.evidence.json",
+    ] {
+        let (headers, _) = http_request(port, "GET", denied);
+        assert!(
+            headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "expected 404 for {denied}, got: {headers}"
+        );
+    }
+
+    // Null byte inside a .wasm request path must be rejected with 404.
+    let mut nul_req = b"GET /evil\x00.wasm HTTP/1.1\r\nHost: localhost:".to_vec();
+    nul_req.extend_from_slice(port.to_string().as_bytes());
+    nul_req.extend_from_slice(b"\r\n\r\n");
+    let (headers, _) = send_raw_http(port, &nul_req);
+    assert!(
+        headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "expected 404 for NUL byte .wasm path, got: {headers}"
+    );
+
+    let _ = fs::remove_dir_all(&runtime_dir);
+    let _ = fs::remove_dir_all(&bundle_dir);
+}
+
+#[test]
+fn standalone_wasm_bundle_without_fonts_enforces_font_src_none_and_supports_base_and_routes() {
+    let runtime_dir = unique_temp_dir("base-runtimes");
+    let bundle_dir = unique_temp_dir("base-bundle");
+
+    let actor_core_wasm = synthetic_wasm_module(b"nav_actor_core");
+    let broker_wasm = synthetic_wasm_module(b"nav_broker");
+    fs::write(
+        runtime_dir.join("actor_wasm_runtime_core.wasm"),
+        &actor_core_wasm,
+    )
+    .unwrap();
+    fs::write(runtime_dir.join("fetch_broker_wasm.wasm"), &broker_wasm).unwrap();
+
+    let options = WasmEmitOptions {
+        base: ApplicationBase::parse("/apps/demo/").unwrap(),
+        runtime_dir: Some(runtime_dir.clone()),
+        ..WasmEmitOptions::default()
+    };
+    let bundle = compile_wasm(
+        navigation_fixture::SOURCE,
+        &navigation_fixture::policy(),
+        Profile::Legacy,
+        &options,
+    )
+    .expect("compile_wasm with base_path and routes should succeed");
+    bundle.write_to(&bundle_dir).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || server::serve_listener(served_dir, listener).unwrap());
+
+    // Document at configured base path gets font-src 'none' and wasm-unsafe-eval.
+    let (headers, body) = http_request(port, "GET", "/apps/demo/");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(headers.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(headers.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(headers.contains("connect-src 'self';"));
+    assert!(headers.contains("font-src 'none'"));
+    assert!(!headers.contains("'unsafe-eval'"));
+    let expected_html = bundle.index_html.as_ref().unwrap();
+    assert_eq!(body, expected_html.as_bytes());
+    assert_eq!(
+        extract_http_csp(&headers),
+        extract_meta_csp(expected_html),
+        "HTTP CSP header must match index.html <meta> CSP"
+    );
+
+    // WASM artifacts under base path succeed with exact MIME types.
+    for (path, mime) in [
+        ("/apps/demo/dom-shell.mjs", "text/javascript; charset=utf-8"),
+        (
+            "/apps/demo/manifest.json",
+            "application/json; charset=utf-8",
+        ),
+        ("/apps/demo/app.wir", "application/octet-stream"),
+        (
+            "/apps/demo/actor_wasm_runtime_core.wasm",
+            "application/wasm",
+        ),
+        ("/apps/demo/fetch_broker_wasm.wasm", "application/wasm"),
+    ] {
+        let (headers, body) = http_request(port, "GET", path);
+        assert!(
+            headers.starts_with("HTTP/1.1 200 OK\r\n"),
+            "{path}: {headers}"
+        );
+        assert!(
+            headers.contains(&format!("Content-Type: {mime}\r\n")),
+            "{path}: {headers}"
+        );
+        assert!(!body.is_empty(), "{path}: empty body");
+    }
+
+    // Admitted deep-link route from manifest.json serves index.html.
+    let (headers, body) = http_request(port, "GET", "/apps/demo/items/company-01");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(headers.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert_eq!(body, bundle.index_html.as_ref().unwrap().as_bytes());
+
+    // Paths outside base path or missing .wasm return 404.
+    for denied in ["/", "/dom-shell.mjs", "/apps/demo/missing.wasm"] {
+        let (headers, _) = http_request(port, "GET", denied);
+        assert!(
+            headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "expected 404 for {denied}, got: {headers}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&runtime_dir);
+    let _ = fs::remove_dir_all(&bundle_dir);
+}
+
+#[test]
+fn classic_bundle_serving_and_strict_csp_remain_unchanged() {
+    let dir = unique_temp_dir("classic");
+    let policy: Policy = serde_json::from_str(include_str!("../examples/policy.json")).unwrap();
+    wodget::modules::link(
+        "app.ifc",
+        &BTreeMap::from([(
+            "app.ifc".into(),
+            include_str!("../examples/studio.wodget").into(),
+        )]),
+    )
+    .unwrap()
+    .compile(&policy, true)
+    .unwrap()
+    .write_to(&dir)
+    .unwrap();
+    fs::write(dir.join("secret.txt"), "do not serve").unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = dir.clone();
+    thread::spawn(move || server::serve_listener(served_dir, listener).unwrap());
+
+    let (headers, body) = http_request(port, "GET", "/");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(headers.contains("Content-Type: text/html; charset=utf-8\r\n"));
+    assert!(
+        !headers.contains("Content-Security-Policy:"),
+        "Classic bundle HTTP headers must remain unchanged: {headers}"
+    );
+    assert!(!headers.contains("wasm-unsafe-eval"));
+    let html = String::from_utf8(body).unwrap();
+    assert!(html.contains("script-src 'self' 'unsafe-eval'"));
+    assert!(html.contains("connect-src 'none'"));
+
+    for (path, mime) in [
+        ("/app.js", "text/javascript; charset=utf-8"),
+        ("/ses.js", "text/javascript; charset=utf-8"),
+        ("/app.css", "text/css; charset=utf-8"),
+        ("/ir.json", "application/json; charset=utf-8"),
+        ("/modules.json", "application/json; charset=utf-8"),
+    ] {
+        let (headers, body) = http_request(port, "GET", path);
+        assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{path}");
+        assert!(
+            headers.contains(&format!("Content-Type: {mime}\r\n")),
+            "{path}: {headers}"
+        );
+        assert!(!body.is_empty(), "{path}");
+    }
+
+    for missing in [
+        "/dom-shell.mjs",
+        "/manifest.json",
+        "/app.wir",
+        "/actor_wasm_runtime.wasm",
+        "/fetch_broker_wasm.wasm",
+        "/secret.txt",
+    ] {
+        let (headers, _) = http_request(port, "GET", missing);
+        assert!(
+            headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "expected 404 for {missing}, got: {headers}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn malformed_wasm_manifest_rejects_before_dispatch() {
+    let dir = unique_temp_dir("invalid-manifest");
+    fs::write(dir.join("dom-shell.mjs"), "export function mount() {}").unwrap();
+    for manifest in [
+        r#"{"base_path":"//outside/"}"#.to_owned(),
+        r#"{"base_path":"relative/path/"}"#.to_owned(),
+        "{".to_owned(),
+    ] {
+        fs::write(dir.join("manifest.json"), manifest).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert!(server::serve_listener(dir.clone(), listener).is_err());
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn provider_neutral_wasm_bundle_emits_approved_origins_in_http_csp_and_rejects_tampered_origins() {
+    let source = r#"
+app "Neutral CSP Serve Test" {
+  layout main;
+  record Note { id: text; body: text; }
+  capability list_notes query(text) -> list<Note>;
+  actor notes {
+    uses list_notes;
+    resource all_notes: list<Note> = list_notes("");
+    view {
+      <section><p>Notes</p></section>
+    }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43211";
+    let invocation_plan = json!({
+        "schema_version": 1,
+        "family": "invocation",
+        "audience": "current_invocation",
+        "destination": "host:invocation"
+    });
+    let invocation_digest = sha256_hex(&serde_json::to_vec(&invocation_plan).unwrap());
+
+    let transport_json = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "notes-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "notes"}],
+            "query": {"prefix": 128},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 65536,
+            "response_bytes": 65536,
+            "deadline_ms": 10000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": {"tag": "ok", "variant": null}
+                    }
+                ]
+            }
+        }
+    });
+    let checked_plan = neutral_plans::parse(&transport_json.to_string()).unwrap();
+    let plan_digest = checked_plan.digest().to_owned();
+    let checked_plans = BTreeMap::from([(plan_digest.clone(), checked_plan)]);
+
+    let ports = vec![
+        json!({"id": "pn.identity", "direction": "ingress", "family": "identity", "schema": {"kind": "text"}}),
+        json!({"id": "pn.completion", "direction": "ingress", "family": "completion", "schema": {"kind": "bool"}}),
+        json!({"id": "request", "direction": "egress", "family": "transport", "schema": {"kind": "text"}}),
+        json!({"id": "response", "direction": "ingress", "family": "transport", "schema": {"kind": "text"}}),
+    ];
+    let grants = json!({
+        "pn.identity": {
+            "direction": "ingress",
+            "family": "identity",
+            "audience": "current_invocation",
+            "destination": "host:invocation",
+            "plan_digest": &invocation_digest
+        },
+        "pn.completion": {
+            "direction": "ingress",
+            "family": "completion",
+            "audience": "current_invocation",
+            "destination": "host:invocation",
+            "plan_digest": &invocation_digest
+        },
+        "request": {
+            "direction": "egress",
+            "family": "transport",
+            "audience": "notes-api",
+            "destination": origin,
+            "plan_digest": &plan_digest
+        },
+        "response": {
+            "direction": "ingress",
+            "family": "transport",
+            "audience": "notes-api",
+            "destination": origin,
+            "plan_digest": &plan_digest
+        }
+    });
+
+    let raw_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {
+            "Note": {"kind": "record", "fields": {"id": {"kind": "text"}, "body": {"kind": "text"}}}
+        },
+        "operations": {
+            "list_notes": {
+                "kind": "query",
+                "input": {"kind": "text"},
+                "output": {"kind": "list", "item": {"kind": "named", "name": "Note"}},
+                "ports": ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_contract = neutral_contract::validate(raw_contract.clone()).unwrap();
+    let contract_digest = checked_contract.digest();
+
+    let wasm_digest = sha256_hex(b"\0asm\x01\0\0\0synthetic-neutral-csp-cap");
+    let manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "notes.wasm_cap",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &wasm_digest,
+        "source_digest": &wasm_digest,
+        "allowed_imports": [
+            "wasi_snapshot_preview1.fd_write",
+            "wasi_snapshot_preview1.proc_exit"
+        ],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": {"kind": "bool"},
+            "custody": "browser",
+            "value": {"tag": "bool", "value": false}
+        },
+        "exports": {
+            "list_notes": {
+                "contract_digest": &contract_digest,
+                "operation": "list_notes",
+                "ports": grants.clone()
+            }
+        }
+    }))
+    .unwrap();
+    let checked_binding = neutral_binding::validate(
+        manifest.clone(),
+        &BTreeMap::from([(contract_digest.clone(), checked_contract)]),
+    )
+    .unwrap();
+
+    let package = NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(contract_digest.clone(), raw_contract)]),
+        bindings: BTreeMap::from([("notes.wasm_cap".into(), manifest)]),
+    };
+    let inputs = NeutralInputs::validate(package).expect("validate neutral package");
+    let approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "notes.wasm_cap": {
+                "digest": checked_binding.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "list_notes": {
+                        "contract_digest": &contract_digest,
+                        "operation": "list_notes",
+                        "kind": "query",
+                        "limits": NeutralLimits::default(),
+                        "ports": grants
+                    }
+                }
+            }
+        },
+        "actors": {
+            "notes": {
+                "list_notes": {"binding": "notes.wasm_cap", "export": "list_notes"}
+            }
+        }
+    }))
+    .unwrap();
+    let policy = Policy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Note": {"id": "text", "body": "text"}
+        },
+        "actors": {"notes": {"reads": [], "uses": ["list_notes"]}},
+        "operations": {
+            "list_notes": {
+                "kind": "query",
+                "input": "text",
+                "output": {"list": {"record": "Note"}},
+                "binding": "list_notes"
+            }
+        },
+        "providers": {
+            "list_notes": {
+                "transport": "neutral",
+                "configuration": {"binding": "notes.wasm_cap", "export": "list_notes"}
+            }
+        }
+    }))
+    .unwrap();
+
+    let options = WasmEmitOptions {
+        neutral_plans: checked_plans,
+        ..WasmEmitOptions::default()
+    };
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &options,
+    )
+    .expect("compile_wasm_neutral with third-party origin should succeed");
+
+    let bundle_dir = unique_temp_dir("neutral-origin-csp");
+    bundle.write_to(&bundle_dir).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || server::serve_listener(served_dir, listener).unwrap());
+
+    let (headers, body) = http_request(port, "GET", "/");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    let expected_html = bundle.index_html.as_ref().unwrap();
+    assert_eq!(body, expected_html.as_bytes());
+
+    let http_csp = extract_http_csp(&headers).expect("HTTP Content-Security-Policy header");
+    let meta_csp = extract_meta_csp(expected_html).expect("index.html <meta> CSP");
+    assert!(
+        http_csp.contains("connect-src 'self' http://127.0.0.1:43211;"),
+        "HTTP CSP must include approved third-party origin: {http_csp}"
+    );
+    assert_eq!(
+        http_csp, meta_csp,
+        "HTTP CSP header must match index.html <meta> CSP byte-for-byte"
+    );
+
+    // Tampered manifest.json with invalid or injection origins must fail closed before dispatch.
+    let tampered_dir = unique_temp_dir("tampered-origin-csp");
+    bundle.write_to(&tampered_dir).unwrap();
+    for bad_origin in [
+        "https://evil.com; script-src 'unsafe-inline'",
+        "https://evil.com/path",
+        "https://evil.com?q=1",
+        "https://evil.com#frag",
+        "https://user@evil.com",
+        "https://evil.com,https://other.com",
+        "https://evil.com https://other.com",
+        "https://evil.com\r\nX-Injected: 1",
+        "http://evil.com",
+        "https://evil.com:443",
+        "javascript:alert(1)",
+    ] {
+        let mut parsed: serde_json::Value = serde_json::from_str(&bundle.manifest_json).unwrap();
+        parsed["origins"] = json!({ bad_origin: 2 });
+        fs::write(
+            tampered_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&parsed).unwrap(),
+        )
+        .unwrap();
+        let rejected_listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        assert!(
+            server::serve_listener(tampered_dir.clone(), rejected_listener).is_err(),
+            "serve_listener must fail closed for tampered origin {bad_origin:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&bundle_dir);
+    let _ = fs::remove_dir_all(&tampered_dir);
+}

@@ -16,6 +16,9 @@ pub fn run(root: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>>
         "src",
         "crates/flow-kernel-checked/src",
         "crates/fetch-boundary-checked/src",
+        "crates/actor-wasm-runtime/src",
+        "crates/fetch-broker-wasm/src",
+        "crates/gateway-capability-wasm/src",
     ] {
         sources(&root.join(directory), &mut files)?;
     }
@@ -34,6 +37,12 @@ pub fn run(root: &Path, output: &Path) -> Result<(), Box<dyn std::error::Error>>
         "crates/flow-kernel-checked/Cargo.lock",
         "crates/fetch-boundary-checked/Cargo.toml",
         "crates/fetch-boundary-checked/Cargo.lock",
+        "crates/actor-wasm-runtime/Cargo.toml",
+        "crates/actor-wasm-runtime/Cargo.lock",
+        "crates/fetch-broker-wasm/Cargo.toml",
+        "crates/fetch-broker-wasm/Cargo.lock",
+        "crates/gateway-capability-wasm/Cargo.toml",
+        "crates/gateway-capability-wasm/Cargo.lock",
         "vendor/ses-2.3.0.umd.min.js",
         "vendor/SES-LICENSE",
     ] {
