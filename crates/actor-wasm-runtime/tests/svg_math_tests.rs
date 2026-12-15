@@ -1,8 +1,9 @@
 use actor_wasm_runtime::{
     ir_bin::{
-        Action, Actor, BinaryOp, ERR_RUNTIME, EventBinding, EventInput, EventPayload, Expr, Node,
-        PatchOp, Program, Stmt, decode_response_frame,
-        encode::{encode_event_input, encode_program},
+        Action, Actor, BinaryOp, DataStore, ERR_INVALID_TAG, ERR_RUNTIME, EventBinding, EventInput,
+        EventPayload, Expr, FieldBinding, MatchArm, MatchPattern, Node, PatchOp, Program, Stmt,
+        StyleParam, decode_program, decode_response_frame,
+        encode::{encode_event_input, encode_program, encode_program_v5},
     },
     runtime::Runtime,
     value::Value,
@@ -54,7 +55,7 @@ fn empty_actor(name: &str) -> Actor {
     }
 }
 
-fn single_actor_program(actor: Actor, style_params: Vec<(String, String)>) -> Program {
+fn single_actor_program(actor: Actor, style_params: Vec<StyleParam>) -> Program {
     Program {
         value_profile: Default::default(),
         scalars: vec![],
@@ -63,6 +64,15 @@ fn single_actor_program(actor: Actor, style_params: Vec<(String, String)>) -> Pr
         functions: vec![],
         actors: vec![actor],
         style_params,
+    }
+}
+
+fn style_param(name: &str, unit: &str, min: f64, max: f64) -> StyleParam {
+    StyleParam {
+        name: name.to_owned(),
+        unit: unit.to_owned(),
+        min,
+        max,
     }
 }
 
@@ -721,6 +731,9 @@ fn pillar_b1_dynamic_svg_attr_validators_positive_and_negative() {
     for bad in [
         "",
         "   ",
+        " none ",
+        "none ",
+        " none",
         "-4 2",
         "4,,2",
         "4,",
@@ -770,14 +783,14 @@ fn pillar_b1_dynamic_svg_attr_validators_positive_and_negative() {
         Err("VALUE_REJECTED")
     );
 
-    // Dynamic fill / stroke / stop-color: strict local paint ONLY (MUST reject dynamic url(...))
+    // Dynamic fill / stroke / stop-color: strict local paint ONLY (MUST reject dynamic url(...) and named/system colors)
     for attr in ["fill", "stroke", "stop-color"] {
         for ok in [
             "none",
             "currentColor",
             "transparent",
-            "steelblue",
             "#f0a",
+            "#f0a8",
             "#112233",
             "#112233aa",
             "rgb(255, 0, 128)",
@@ -794,6 +807,10 @@ fn pillar_b1_dynamic_svg_attr_validators_positive_and_negative() {
         }
         for bad in [
             "",
+            "red",
+            "steelblue",
+            "Canvas",
+            "Highlight",
             "url(#my_grad)",
             "URL(#my_grad)",
             "url(https://evil.example/g#a)",
@@ -829,10 +846,12 @@ fn pillar_b1_dynamic_svg_attr_validators_positive_and_negative() {
         );
     }
 
-    // transform: <= 8 ops from translate|rotate|scale|skewX|skewY|matrix
+    // transform: empty/whitespace OR 1..=8 ops from translate|rotate|scale|skewX|skewY|matrix (no ws before '(')
     let ops8 = ["translate(1, 2)"; 8].join(" ");
     let ops9 = ["translate(1, 2)"; 9].join(" ");
     for ok in [
+        "",
+        "   ",
         "translate(10, -20)",
         "translate(10)",
         "rotate(45)",
@@ -851,9 +870,9 @@ fn pillar_b1_dynamic_svg_attr_validators_positive_and_negative() {
         );
     }
     for bad in [
-        "",
-        "   ",
         "none",
+        "translate (10)",
+        "rotate\t(45)",
         "url(#x)",
         "var(--t)",
         "calc(10px)",
@@ -895,6 +914,10 @@ fn pillar_b1_dynamic_svg_attr_validators_positive_and_negative() {
     }
     for bad in [
         "10 20",
+        "L 10 10",
+        "l 10 10",
+        "H 10",
+        "Z",
         "M 10",
         "M 0 NaN",
         "M 0 Infinity",
@@ -1113,8 +1136,8 @@ fn pillar_c2_signed_style_params_accepted_and_invalid_rejected() {
     let program = single_actor_program(
         actor,
         vec![
-            ("--tip-x".into(), "px".into()),
-            ("--tip-y".into(), "%".into()),
+            style_param("--tip-x", "px", -500.0, 500.0),
+            style_param("--tip-y", "%", -100.0, 100.0),
         ],
     );
     let bytes = encode_program(&program);
@@ -1143,8 +1166,8 @@ fn pillar_c2_signed_style_params_accepted_and_invalid_rejected() {
     for bad_expr in [
         nan_expr,
         inf_expr,
-        lit_num(-1_000_001.0),
-        lit_num(1_000_001.0),
+        lit_num(-500.1),
+        lit_num(500.1),
         lit_str("-120px; background:url(x)"),
     ] {
         let mut bad_actor = empty_actor("bad_style");
@@ -1156,7 +1179,7 @@ fn pillar_c2_signed_style_params_accepted_and_invalid_rejected() {
             dynamic: vec![("style:--tip-x".into(), bad_expr)],
             children: vec![],
         });
-        let p = single_actor_program(bad_actor, vec![("--tip-x".into(), "px".into())]);
+        let p = single_actor_program(bad_actor, vec![style_param("--tip-x", "px", -500.0, 500.0)]);
         let b = encode_program(&p);
         let mut r = Runtime::new();
         let l = r.set_input_bytes(&b).unwrap();
@@ -1164,4 +1187,1074 @@ fn pillar_c2_signed_style_params_accepted_and_invalid_rejected() {
         assert_eq!(r.mount(), ERR_RUNTIME);
         assert_eq!(r.last_error(), Some("VALUE_REJECTED"));
     }
+}
+
+#[test]
+fn fix1_style_params_enforce_per_param_min_max_and_reject_undeclared() {
+    // 1. Negative on unsigned/fr parameter [0, 5] fails closed; 0 and 5 succeed.
+    for (val, ok) in [
+        (-0.001, false),
+        (0.0, true),
+        (2.5, true),
+        (5.0, true),
+        (5.001, false),
+    ] {
+        let mut actor = empty_actor("grid");
+        actor.view.push(Node::Element {
+            tag: "div".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![("style:--col".into(), lit_num(val))],
+            children: vec![],
+        });
+        let p = single_actor_program(actor, vec![style_param("--col", "fr", 0.0, 5.0)]);
+        let bytes = encode_program(&p);
+        assert_eq!(decode_program(&bytes).unwrap(), p);
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&bytes).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        if ok {
+            assert_eq!(rt.mount(), 0, "expected {val}fr in [0, 5] to succeed");
+            let frame = decode_response_frame(rt.output()).unwrap();
+            assert!(frame.patches.iter().any(|p| matches!(
+                p,
+                PatchOp::SetAttr { name, value, .. } if name == "style" && value.starts_with("--col:") && value.ends_with("fr")
+            )));
+        } else {
+            assert_eq!(
+                rt.mount(),
+                ERR_RUNTIME,
+                "expected {val}fr outside [0, 5] to fail"
+            );
+            assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+            assert!(rt.output().is_empty());
+        }
+    }
+
+    // 2. Undeclared `--var` must fail closed with VALUE_REJECTED (no fallback to "px").
+    let mut undecl = empty_actor("undecl");
+    undecl.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![("style:--secret".into(), lit_num(10.0))],
+        children: vec![],
+    });
+    let p = single_actor_program(undecl, vec![style_param("--other", "px", 0.0, 100.0)]);
+    let bytes = encode_program(&p);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.mount(), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+
+    // 3. Corrupted WIR with min > max must be rejected at decode time.
+    let bad_bounds = single_actor_program(
+        empty_actor("bad_bounds"),
+        vec![style_param("--bad", "px", 200.0, 100.0)],
+    );
+    let bad_bytes = encode_program(&bad_bounds);
+    assert_eq!(decode_program(&bad_bytes), Err(ERR_INVALID_TAG));
+
+    // 4. Backward compatibility: legacy WIR v5 decodes with default [-1_000_000, 1_000_000] bounds.
+    let v5_prog = single_actor_program(
+        empty_actor("v5"),
+        vec![style_param("--legacy", "px", -1_000_000.0, 1_000_000.0)],
+    );
+    let v5_bytes = encode_program_v5(&v5_prog);
+    let decoded_v5 = decode_program(&v5_bytes).expect("decode legacy v5");
+    assert_eq!(decoded_v5, v5_prog);
+}
+
+#[test]
+fn fix2_math_domain_traps_in_execute_stmt_abort_subsequent_writes() {
+    let cases: Vec<(&str, Vec<Stmt>)> = vec![
+        (
+            "set",
+            vec![
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["x".into()],
+                    value: call("sqrt", vec![lit_num(-1.0)]),
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["y".into()],
+                    value: lit_num(99.0),
+                },
+            ],
+        ),
+        (
+            "update",
+            vec![
+                Stmt::Update {
+                    scope: None,
+                    path: vec!["x".into()],
+                    binding: "cur".into(),
+                    current: state_expr(0, "x"),
+                    value: call("log", vec![lit_num(0.0)]),
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["y".into()],
+                    value: lit_num(99.0),
+                },
+            ],
+        ),
+        (
+            "if",
+            vec![
+                Stmt::If {
+                    cond: Expr::Binary {
+                        op: BinaryOp::Gt,
+                        lhs: Box::new(call("sqrt", vec![lit_num(-4.0)])),
+                        rhs: Box::new(lit_num(0.0)),
+                    },
+                    yes: vec![Stmt::Set {
+                        scope: None,
+                        path: vec!["y".into()],
+                        value: lit_num(1.0),
+                    }],
+                    no: vec![Stmt::Set {
+                        scope: None,
+                        path: vec!["y".into()],
+                        value: lit_num(2.0),
+                    }],
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["y".into()],
+                    value: lit_num(99.0),
+                },
+            ],
+        ),
+        (
+            "match",
+            vec![
+                Stmt::Match {
+                    is_option: false,
+                    value: call("sqrt", vec![lit_num(-9.0)]),
+                    arms: vec![MatchArm {
+                        pattern: MatchPattern::Default,
+                        binding: None,
+                        body: vec![Stmt::Set {
+                            scope: None,
+                            path: vec!["y".into()],
+                            value: lit_num(55.0),
+                        }],
+                    }],
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["y".into()],
+                    value: lit_num(99.0),
+                },
+            ],
+        ),
+        (
+            "for",
+            vec![
+                Stmt::For {
+                    binding: "i".into(),
+                    items: Expr::List(vec![call("sqrt", vec![lit_num(-2.0)])]),
+                    limit: 10,
+                    body: vec![Stmt::Set {
+                        scope: None,
+                        path: vec!["y".into()],
+                        value: lit_num(55.0),
+                    }],
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["y".into()],
+                    value: lit_num(99.0),
+                },
+            ],
+        ),
+        (
+            "await",
+            vec![
+                Stmt::Await {
+                    settled: false,
+                    effect: 1,
+                    name: Some("r".into()),
+                    operation: "op".into(),
+                    argument: call("sqrt", vec![lit_num(-3.0)]),
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["y".into()],
+                    value: lit_num(99.0),
+                },
+            ],
+        ),
+        (
+            "resource_command",
+            vec![
+                Stmt::ResourceCommand {
+                    command: "refresh".into(),
+                    name: "items".into(),
+                    key: Some(call("sqrt", vec![lit_num(-5.0)])),
+                },
+                Stmt::Set {
+                    scope: None,
+                    path: vec!["y".into()],
+                    value: lit_num(99.0),
+                },
+            ],
+        ),
+    ];
+
+    for (label, trap_body) in cases {
+        let mut actor = empty_actor("trap_stmt");
+        actor.state.push(("x".into(), Value::Num(10.0)));
+        actor.state.push(("y".into(), Value::Num(0.0)));
+        actor.actions.push(Action {
+            name: "trap".into(),
+            scope: None,
+            concurrency: 0,
+            lifetime: 0,
+            params: vec![],
+            body: trap_body,
+        });
+        actor.actions.push(Action {
+            name: "bump".into(),
+            scope: None,
+            concurrency: 0,
+            lifetime: 0,
+            params: vec![],
+            body: vec![Stmt::Set {
+                scope: None,
+                path: vec!["x".into()],
+                value: lit_num(42.0),
+            }],
+        });
+        actor.view = vec![
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "trap_btn".into())],
+                binding: None,
+                events: vec![(
+                    "click".into(),
+                    EventBinding {
+                        action: "trap".into(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "button".into(),
+                attributes: vec![("id".into(), "bump_btn".into())],
+                binding: None,
+                events: vec![(
+                    "click".into(),
+                    EventBinding {
+                        action: "bump".into(),
+                        arguments: vec![],
+                        policy: None,
+                        activation: None,
+                    },
+                )],
+                dynamic: vec![],
+                children: vec![],
+            },
+            Node::Element {
+                tag: "span".into(),
+                attributes: vec![("id".into(), "out".into())],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Text {
+                    value: Expr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(state_expr(0, "x")),
+                            rhs: Box::new(lit_str(",")),
+                        }),
+                        rhs: Box::new(state_expr(1, "y")),
+                    },
+                }],
+            },
+        ];
+
+        let program = single_actor_program(actor, vec![]);
+        let bytes = encode_program(&program);
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&bytes).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(rt.mount(), 0);
+        let mount = decode_response_frame(rt.output()).unwrap();
+        let find_lid = |scoped_id: &str| -> u32 {
+            let nid = mount
+                .patches
+                .iter()
+                .find_map(|p| match p {
+                    PatchOp::SetAttr {
+                        node_id,
+                        name,
+                        value,
+                    } if name == "id" && value == scoped_id => Some(*node_id),
+                    _ => None,
+                })
+                .unwrap();
+            mount
+                .patches
+                .iter()
+                .find_map(|p| match p {
+                    PatchOp::SetEventListener {
+                        node_id,
+                        listener_id,
+                        ..
+                    } if *node_id == nid => Some(*listener_id),
+                    _ => None,
+                })
+                .unwrap()
+        };
+
+        let trap_lid = find_lid("w-0--trap_btn");
+        let bump_lid = find_lid("w-0--bump_btn");
+
+        let ev_trap = encode_event_input(&EventInput::DomEvent {
+            listener_id: trap_lid,
+            payload: EventPayload::None { mods: 0 },
+        });
+        let l1 = rt.set_input_bytes(&ev_trap).unwrap();
+        assert_eq!(
+            rt.dispatch_event_from_input(l1),
+            ERR_RUNTIME,
+            "stmt={label}: expected ERR_RUNTIME"
+        );
+        assert_eq!(
+            rt.last_error(),
+            Some("MATH_DOMAIN"),
+            "stmt={label}: expected MATH_DOMAIN"
+        );
+        assert!(rt.output().is_empty());
+
+        // Subsequent valid action proves x was still 10 and y was NEVER mutated to 99/1/2/55!
+        let ev_bump = encode_event_input(&EventInput::DomEvent {
+            listener_id: bump_lid,
+            payload: EventPayload::None { mods: 0 },
+        });
+        let l2 = rt.set_input_bytes(&ev_bump).unwrap();
+        assert_eq!(rt.dispatch_event_from_input(l2), 0);
+        let ok_frame = decode_response_frame(rt.output()).unwrap();
+        assert_eq!(
+            ok_frame.telemetry.state_commits_total, 1,
+            "stmt={label}: failed action must not have committed any state"
+        );
+        assert!(
+            ok_frame
+                .patches
+                .iter()
+                .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "42,0")),
+            "stmt={label}: expected y to remain 0 after aborted trap, got {:?}",
+            ok_frame.patches
+        );
+    }
+}
+
+#[test]
+fn fix2_math_domain_traps_in_vdom_observe_policy_binding_and_host_ref() {
+    let bad_math = || call("sqrt", vec![lit_num(-1.0)]);
+
+    // 1. on:observe argument
+    let mut a_obs = empty_actor("obs");
+    a_obs.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![(
+            "observe".into(),
+            EventBinding {
+                action: "noop".into(),
+                arguments: vec![bad_math()],
+                policy: None,
+                activation: None,
+            },
+        )],
+        dynamic: vec![],
+        children: vec![],
+    });
+
+    // 2. Render-time event policy expression
+    let mut a_pol = empty_actor("pol");
+    a_pol.view.push(Node::Element {
+        tag: "button".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![(
+            "click".into(),
+            EventBinding {
+                action: "noop".into(),
+                arguments: vec![],
+                policy: Some((
+                    Expr::Binary {
+                        op: BinaryOp::Gt,
+                        lhs: Box::new(bad_math()),
+                        rhs: Box::new(lit_num(0.0)),
+                    },
+                    lit_bool(false),
+                )),
+                activation: None,
+            },
+        )],
+        dynamic: vec![],
+        children: vec![],
+    });
+
+    // 3. FieldBinding value expression
+    let mut a_bind = empty_actor("bind");
+    a_bind.view.push(Node::Element {
+        tag: "input".into(),
+        attributes: vec![],
+        binding: Some(FieldBinding {
+            property: "value".into(),
+            path: vec!["x".into()],
+            value: bad_math(),
+        }),
+        events: vec![],
+        dynamic: vec![],
+        children: vec![],
+    });
+
+    // 4. Node::Host reference expression
+    let mut a_host = empty_actor("host");
+    a_host.view.push(Node::Host {
+        operation: "view_op".into(),
+        argument: lit_str("ok"),
+        event: Box::new(EventBinding {
+            action: "noop".into(),
+            arguments: vec![],
+            policy: None,
+            activation: None,
+        }),
+        reference: Some(Box::new(bad_math())),
+        attributes: vec![],
+    });
+
+    for (label, actor) in [
+        ("observe", a_obs),
+        ("policy", a_pol),
+        ("field_binding", a_bind),
+        ("host_ref", a_host),
+    ] {
+        let p = single_actor_program(actor, vec![]);
+        let bytes = encode_program(&p);
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&bytes).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(rt.mount(), ERR_RUNTIME, "{label}: expected ERR_RUNTIME");
+        assert_eq!(
+            rt.last_error(),
+            Some("MATH_DOMAIN"),
+            "{label}: expected MATH_DOMAIN"
+        );
+        assert!(rt.output().is_empty());
+    }
+}
+
+#[test]
+fn fix3_multi_actor_render_is_atomic_and_preserves_actor0_sync() {
+    // Shared data store read by both Actor 0 and Actor 1.
+    // Writing `mode = "bad"` dirties BOTH actors: Actor 0 renders `"updated-bad"` cleanly,
+    // while Actor 1 traps on `sqrt(-1)`! Actor 0's live VDOM tree and dirty flag MUST NOT
+    // be mutated/cleared so that once Actor 1 is fixed, Actor 0 still patches the browser DOM!
+    let mut actor0 = empty_actor("left");
+    actor0.reads = vec!["shared".into()];
+    actor0.actions.push(Action {
+        name: "set_mode".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec!["m".into()],
+        body: vec![Stmt::Invoke {
+            capability: "write_mode".into(),
+            store: "shared".into(),
+            field: "mode".into(),
+            argument: local("m"),
+        }],
+    });
+    actor0.view = vec![
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "btn_bad".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "set_mode".into(),
+                    arguments: vec![lit_str("bad")],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "span".into(),
+            attributes: vec![("id".into(), "left_out".into())],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: Expr::SrcData {
+                    store: "shared".into(),
+                    field: "mode".into(),
+                },
+            }],
+        },
+    ];
+
+    let mut actor1 = empty_actor("right");
+    actor1.reads = vec!["shared".into()];
+    actor1.state.push(("bypass".into(), Value::Bool(false)));
+    actor1.actions.push(Action {
+        name: "fix_right".into(),
+        scope: None,
+        concurrency: 0,
+        lifetime: 0,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["bypass".into()],
+            value: lit_bool(true),
+        }],
+    });
+    actor1.view = vec![
+        Node::Element {
+            tag: "button".into(),
+            attributes: vec![("id".into(), "btn_fix".into())],
+            binding: None,
+            events: vec![(
+                "click".into(),
+                EventBinding {
+                    action: "fix_right".into(),
+                    arguments: vec![],
+                    policy: None,
+                    activation: None,
+                },
+            )],
+            dynamic: vec![],
+            children: vec![],
+        },
+        Node::Element {
+            tag: "span".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: Expr::If {
+                    cond: Box::new(Expr::Binary {
+                        op: BinaryOp::And,
+                        lhs: Box::new(Expr::Binary {
+                            op: BinaryOp::Eq,
+                            lhs: Box::new(Expr::SrcData {
+                                store: "shared".into(),
+                                field: "mode".into(),
+                            }),
+                            rhs: Box::new(lit_str("bad")),
+                        }),
+                        rhs: Box::new(Expr::Unary {
+                            op: actor_wasm_runtime::ir_bin::UnaryOp::Not,
+                            val: Box::new(state_expr(0, "bypass")),
+                        }),
+                    }),
+                    yes: Box::new(call("sqrt", vec![lit_num(-1.0)])),
+                    no: Box::new(lit_str("ok")),
+                },
+            }],
+        },
+    ];
+
+    let program = Program {
+        value_profile: Default::default(),
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![DataStore {
+            name: "shared".into(),
+            fields: vec![("mode".into(), Value::Text("initial".into()))],
+        }],
+        functions: vec![],
+        actors: vec![actor0, actor1],
+        style_params: vec![],
+    };
+
+    let bytes = encode_program(&program);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 2);
+    assert_eq!(rt.mount(), 0);
+    let mount = decode_response_frame(rt.output()).unwrap();
+
+    let find_lid = |scoped_id: &str| -> u32 {
+        let nid = mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetAttr {
+                    node_id,
+                    name,
+                    value,
+                } if name == "id" && value == scoped_id => Some(*node_id),
+                _ => None,
+            })
+            .unwrap();
+        mount
+            .patches
+            .iter()
+            .find_map(|p| match p {
+                PatchOp::SetEventListener {
+                    node_id,
+                    listener_id,
+                    ..
+                } if *node_id == nid => Some(*listener_id),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    let bad_lid = find_lid("w-0--btn_bad");
+    let fix_lid = find_lid("w-1--btn_fix");
+
+    // 1. Triggering `mode = "bad"` dirties Actor 0 and Actor 1; Actor 1 traps -> ERR_RUNTIME, empty output.
+    let ev1 = encode_event_input(&EventInput::DomEvent {
+        listener_id: bad_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l1 = rt.set_input_bytes(&ev1).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l1), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("MATH_DOMAIN"));
+    assert!(rt.output().is_empty());
+
+    // 2. Now fix Actor 1 ONLY (`bypass = true`). Because Actor 0's live tree & dirty flag were NOT
+    //    prematurely committed/cleared on the failed render, this render MUST emit `SetText("bad")`
+    //    for Actor 0 so the browser DOM catches up atomically!
+    let ev2 = encode_event_input(&EventInput::DomEvent {
+        listener_id: fix_lid,
+        payload: EventPayload::None { mods: 0 },
+    });
+    let l2 = rt.set_input_bytes(&ev2).unwrap();
+    assert_eq!(rt.dispatch_event_from_input(l2), 0);
+    let frame = decode_response_frame(rt.output()).unwrap();
+    assert!(
+        frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "bad")),
+        "Actor 0 must still emit SetText(\"bad\") after atomic rollback, got {:?}",
+        frame.patches
+    );
+}
+
+#[test]
+fn fix4_cross_bundle_prefix_and_sibling_each_fragment_id_isolation() {
+    let mut actor = empty_actor("charts");
+    actor
+        .state
+        .push(("keys".into(), Value::list(vec![Value::Text("1".into())])));
+    actor.view = vec![Node::Element {
+        tag: "svg".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![
+            // Actor-level defs + sibling rect inside <g> must STILL share actor-level ID scope!
+            Node::Element {
+                tag: "defs".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Element {
+                    tag: "linearGradient".into(),
+                    attributes: vec![("id".into(), "shared_grad".into())],
+                    binding: None,
+                    events: vec![],
+                    dynamic: vec![],
+                    children: vec![],
+                }],
+            },
+            Node::Element {
+                tag: "g".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![
+                    Node::Element {
+                        tag: "rect".into(),
+                        attributes: vec![("fill".into(), "url(#shared_grad)".into())],
+                        binding: None,
+                        events: vec![],
+                        dynamic: vec![],
+                        children: vec![],
+                    },
+                    // Sibling loop #1 with key "1"
+                    Node::Each {
+                        items: state_expr(0, "keys"),
+                        name: "k".into(),
+                        key: local("k"),
+                        children: vec![
+                            Node::Element {
+                                tag: "linearGradient".into(),
+                                attributes: vec![("id".into(), "row_g".into())],
+                                binding: None,
+                                events: vec![],
+                                dynamic: vec![],
+                                children: vec![],
+                            },
+                            Node::Element {
+                                tag: "rect".into(),
+                                attributes: vec![("fill".into(), "url(#row_g)".into())],
+                                binding: None,
+                                events: vec![],
+                                dynamic: vec![],
+                                children: vec![],
+                            },
+                        ],
+                    },
+                ],
+            },
+            // Sibling <g> with its own `{#each}` ALSO using key "1" -> MUST NOT collide with loop #1!
+            Node::Element {
+                tag: "g".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Each {
+                    items: state_expr(0, "keys"),
+                    name: "k".into(),
+                    key: local("k"),
+                    children: vec![
+                        Node::Element {
+                            tag: "linearGradient".into(),
+                            attributes: vec![("id".into(), "row_g".into())],
+                            binding: None,
+                            events: vec![],
+                            dynamic: vec![],
+                            children: vec![],
+                        },
+                        Node::Element {
+                            tag: "rect".into(),
+                            attributes: vec![("fill".into(), "url(#row_g)".into())],
+                            binding: None,
+                            events: vec![],
+                            dynamic: vec![],
+                            children: vec![],
+                        },
+                    ],
+                }],
+            },
+            // Sibling <g><Fragment> vs <g><Fragment> -> MUST NOT collide!
+            Node::Element {
+                tag: "g".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Fragment {
+                    children: vec![
+                        Node::Element {
+                            tag: "linearGradient".into(),
+                            attributes: vec![("id".into(), "frag_g".into())],
+                            binding: None,
+                            events: vec![],
+                            dynamic: vec![],
+                            children: vec![],
+                        },
+                        Node::Element {
+                            tag: "rect".into(),
+                            attributes: vec![("fill".into(), "url(#frag_g)".into())],
+                            binding: None,
+                            events: vec![],
+                            dynamic: vec![],
+                            children: vec![],
+                        },
+                    ],
+                }],
+            },
+            Node::Element {
+                tag: "g".into(),
+                attributes: vec![],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![Node::Fragment {
+                    children: vec![
+                        Node::Element {
+                            tag: "linearGradient".into(),
+                            attributes: vec![("id".into(), "frag_g".into())],
+                            binding: None,
+                            events: vec![],
+                            dynamic: vec![],
+                            children: vec![],
+                        },
+                        Node::Element {
+                            tag: "rect".into(),
+                            attributes: vec![("fill".into(), "url(#frag_g)".into())],
+                            binding: None,
+                            events: vec![],
+                            dynamic: vec![],
+                            children: vec![],
+                        },
+                    ],
+                }],
+            },
+        ],
+    }];
+
+    let program = single_actor_program(actor, vec![]);
+    let bytes = encode_program(&program);
+
+    let mount_with_prefix = |prefix: &str| -> Vec<(String, String)> {
+        let mut rt = Runtime::new();
+        assert_eq!(rt.set_dom_prefix(prefix), 0);
+        let len = rt.set_input_bytes(&bytes).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(rt.mount(), 0);
+        let frame = decode_response_frame(rt.output()).unwrap();
+        frame
+            .patches
+            .into_iter()
+            .filter_map(|p| match p {
+                PatchOp::SetAttr { name, value, .. } => Some((name, value)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Invalid prefixes must be rejected cleanly.
+    let mut bad_rt = Runtime::new();
+    assert_eq!(bad_rt.set_dom_prefix("1bad"), ERR_INVALID_TAG);
+    assert_eq!(bad_rt.set_dom_prefix("bad space"), ERR_INVALID_TAG);
+    assert_eq!(bad_rt.set_dom_prefix(&"a".repeat(65)), ERR_INVALID_TAG);
+
+    let attrs_a = mount_with_prefix("wm-a");
+    let attrs_b = mount_with_prefix("wm-b");
+
+    // 1. Actor-level shared gradient still matches across <defs> and <g><rect>!
+    assert!(attrs_a.contains(&("id".into(), "wm-a-w-0--shared_grad".into())));
+    assert!(attrs_a.contains(&("fill".into(), "url(#wm-a-w-0--shared_grad)".into())));
+    assert!(attrs_b.contains(&("id".into(), "wm-b-w-0--shared_grad".into())));
+    assert!(attrs_b.contains(&("fill".into(), "url(#wm-b-w-0--shared_grad)".into())));
+
+    // 2. Sibling <g>{#each} loops with identical key "1" get distinct IDs & matching fills!
+    let row_ids_a: Vec<&str> = attrs_a
+        .iter()
+        .filter(|(k, v)| k == "id" && v.ends_with("-row_g"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(row_ids_a.len(), 2);
+    assert_ne!(
+        row_ids_a[0], row_ids_a[1],
+        "sibling {{#each}} loops must not collide"
+    );
+    for id in &row_ids_a {
+        assert!(
+            attrs_a
+                .iter()
+                .any(|(k, v)| k == "fill" && v == &format!("url(#{id})"))
+        );
+    }
+
+    // 3. Sibling <g><Fragment> blocks get distinct IDs & matching fills!
+    let frag_ids_a: Vec<&str> = attrs_a
+        .iter()
+        .filter(|(k, v)| k == "id" && v.ends_with("-frag_g"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(frag_ids_a.len(), 2);
+    assert_ne!(
+        frag_ids_a[0], frag_ids_a[1],
+        "sibling Fragment blocks must not collide"
+    );
+    for id in &frag_ids_a {
+        assert!(
+            attrs_a
+                .iter()
+                .any(|(k, v)| k == "fill" && v == &format!("url(#{id})"))
+        );
+    }
+
+    // 4. Cross-bundle isolation: zero overlap between ALL IDs of bundle A and bundle B!
+    let all_ids_a: std::collections::BTreeSet<&str> = attrs_a
+        .iter()
+        .filter(|(k, _)| k == "id")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    let all_ids_b: std::collections::BTreeSet<&str> = attrs_b
+        .iter()
+        .filter(|(k, _)| k == "id")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(all_ids_a.len(), 5);
+    assert_eq!(all_ids_b.len(), 5);
+    assert!(
+        all_ids_a.is_disjoint(&all_ids_b),
+        "two mounts with distinct prefixes must never share any DOM id"
+    );
+}
+
+#[test]
+fn fix5_static_svg_defense_in_depth_and_orphan_svg_tag_guard() {
+    // 1. Static fill/stroke with leading-whitespace url(...) or disallowed paint rejects fail-closed.
+    for (attr, bad_val) in [
+        ("fill", " url(https://evil.example/g#a)"),
+        ("fill", "  URL(#accent)"),
+        ("fill", "Canvas"),
+        ("stroke", "red"),
+        ("stop-color", "Highlight"),
+        ("stop-color", "url(#a)"),
+        ("clip-path", "none"),
+        ("clip-path", " url(#clip)"),
+        ("marker-start", "bad"),
+        ("marker-mid", "url(https://evil.example/m#a)"),
+        ("marker-end", "none"),
+    ] {
+        let mut actor = empty_actor("static_bad");
+        actor.view.push(Node::Element {
+            tag: "svg".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Element {
+                tag: "rect".into(),
+                attributes: vec![(attr.into(), bad_val.into())],
+                binding: None,
+                events: vec![],
+                dynamic: vec![],
+                children: vec![],
+            }],
+        });
+        let p = single_actor_program(actor, vec![]);
+        let b = encode_program(&p);
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&b).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(
+            rt.mount(),
+            ERR_RUNTIME,
+            "expected static {attr}={bad_val:?} to fail closed"
+        );
+        assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+    }
+
+    // 2. Orphan SVG tag NOT nested under <svg> still validates dynamic SVG attributes (defense-in-depth)!
+    let mut orphan = empty_actor("orphan_svg");
+    orphan.view.push(Node::Element {
+        tag: "rect".into(),
+        attributes: vec![],
+        binding: None,
+        events: vec![],
+        dynamic: vec![("fill".into(), lit_str("url(#x)"))],
+        children: vec![],
+    });
+    let p = single_actor_program(orphan, vec![]);
+    let b = encode_program(&p);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&b).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.mount(), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+}
+
+#[test]
+fn fix6_signed_zero_parity_in_min_max_clamp() {
+    let neg_zero = lit_num(-0.0);
+    let pos_zero = lit_num(0.0);
+
+    // min(-0.0, +0.0) == -0.0 and min(+0.0, -0.0) == -0.0
+    for (a, b) in [
+        (neg_zero.clone(), pos_zero.clone()),
+        (pos_zero.clone(), neg_zero.clone()),
+        (neg_zero.clone(), neg_zero.clone()),
+    ] {
+        let v = eval_math(call("min", vec![a.clone(), b.clone()])).unwrap();
+        let n = v.as_num().unwrap();
+        assert!(n == 0.0 && n.is_sign_negative(), "expected -0.0, got {n:?}");
+
+        // Observable via atan2(min(-0.0, 0.0), -1.0) == -PI!
+        let angle = eval_math(call("atan2", vec![call("min", vec![a, b]), lit_num(-1.0)])).unwrap();
+        let rad = angle.as_num().unwrap();
+        assert!(
+            (rad + std::f64::consts::PI).abs() < 1e-12,
+            "expected -PI, got {rad}"
+        );
+    }
+
+    // max(-0.0, +0.0) == +0.0 and max(+0.0, -0.0) == +0.0
+    for (a, b) in [
+        (neg_zero.clone(), pos_zero.clone()),
+        (pos_zero.clone(), neg_zero.clone()),
+        (pos_zero.clone(), pos_zero.clone()),
+    ] {
+        let v = eval_math(call("max", vec![a.clone(), b.clone()])).unwrap();
+        let n = v.as_num().unwrap();
+        assert!(n == 0.0 && n.is_sign_positive(), "expected +0.0, got {n:?}");
+
+        let angle = eval_math(call("atan2", vec![call("max", vec![a, b]), lit_num(-1.0)])).unwrap();
+        let rad = angle.as_num().unwrap();
+        assert!(
+            (rad - std::f64::consts::PI).abs() < 1e-12,
+            "expected +PI, got {rad}"
+        );
+    }
+
+    // max(-0.0, -0.0) == -0.0
+    let max_nn = eval_math(call("max", vec![neg_zero.clone(), neg_zero.clone()]))
+        .unwrap()
+        .as_num()
+        .unwrap();
+    assert!(max_nn == 0.0 && max_nn.is_sign_negative());
+
+    // Equal non-zero negatives must not collapse to -0.0!
+    assert_num_approx(
+        eval_math(call("min", vec![lit_num(-5.0), lit_num(-5.0)])),
+        -5.0,
+    );
+    assert_num_approx(
+        eval_math(call("max", vec![lit_num(-5.0), lit_num(-5.0)])),
+        -5.0,
+    );
+
+    // clamp matches Math.min(Math.max(x, lo), hi) signed-zero semantics:
+    // clamp(-0.0, 0.0, 1.0) => +0.0
+    let c1 = eval_math(call(
+        "clamp",
+        vec![neg_zero.clone(), pos_zero.clone(), lit_num(1.0)],
+    ))
+    .unwrap()
+    .as_num()
+    .unwrap();
+    assert!(c1 == 0.0 && c1.is_sign_positive());
+
+    // clamp(0.0, -1.0, -0.0) => -0.0
+    let c2 = eval_math(call(
+        "clamp",
+        vec![pos_zero.clone(), lit_num(-1.0), neg_zero.clone()],
+    ))
+    .unwrap()
+    .as_num()
+    .unwrap();
+    assert!(c2 == 0.0 && c2.is_sign_negative());
+
+    // clamp(-0.0, -1.0, 1.0) => -0.0
+    let c3 = eval_math(call("clamp", vec![neg_zero, lit_num(-1.0), lit_num(1.0)]))
+        .unwrap()
+        .as_num()
+        .unwrap();
+    assert!(c3 == 0.0 && c3.is_sign_negative());
 }

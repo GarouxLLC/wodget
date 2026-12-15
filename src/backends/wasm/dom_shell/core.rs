@@ -9,6 +9,7 @@ const enc = new TextEncoder();
 const dec = new TextDecoder();
 
 const WFRM = 0x5746524d;
+const ERR_RUNTIME = -10;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ORIGIN_NONE = 0;
 const ORIGIN_SAME = 1;
@@ -265,10 +266,11 @@ export async function mount(rootEl, hostEnv = {}) {
   }
   const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
   const wirVersion = wirHeader.getUint32(4, true);
-  if (wirVersion === 6 && wirBytes.byteLength < 9) {
-    throw new Error('WIR v6 profile header truncated');
+  const hasProfileByte = wirVersion === 6 || wirVersion === 8;
+  if (hasProfileByte && wirBytes.byteLength < 9) {
+    throw new Error(`WIR v${wirVersion} profile header truncated`);
   }
-  const profileTag = wirVersion === 6 ? wirHeader.getUint8(8) : 0;
+  const profileTag = hasProfileByte ? wirHeader.getUint8(8) : 0;
   const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
   if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
     throw new Error('WIR value profile differs from manifest');
@@ -575,7 +577,7 @@ export async function mount(rootEl, hostEnv = {}) {
     recordError('actor_deliver_response', `actor_deliver_response rc=${res.rc} for effect ${id}`);
     if (res.out && res.out.length >= 8) {
       try { applyFrame(res.out); } catch (e) { recordError('apply_frame', String(e && e.message || e)); }
-    } else {
+    } else if (res.rc !== ERR_RUNTIME) {
       deliverError(id, 'protocol', `actor_deliver_response failed (rc=${res.rc})`);
     }
     return false;
@@ -597,7 +599,7 @@ export async function mount(rootEl, hostEnv = {}) {
     recordError('actor_deliver_tagged_response', `actor_deliver_tagged_response rc=${res.rc} for effect ${id}`);
     if (res.out && res.out.length >= 8) {
       try { applyFrame(res.out); } catch (e) { recordError('apply_frame', String(e && e.message || e)); }
-    } else {
+    } else if (res.rc !== ERR_RUNTIME) {
       deliverError(id, 'protocol', `actor_deliver_tagged_response failed (rc=${res.rc})`);
     }
     return false;
@@ -1354,6 +1356,16 @@ pub(super) const MOUNT_PROBES: &str = r#"
 pub(super) const MOUNT_BOOT_AND_UNMOUNT_OPEN: &str = r#"
   if (callWasm(actorEx, 'actor', 'actor_load_program', wirBytes).rc < 0) {
     throw new Error('actor_load_program failed');
+  }
+  if (typeof actorEx.actor_set_dom_prefix === 'function') {
+    const domPrefix = (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
+      ? hostEnv.domPrefix
+      : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `wm-${crypto.randomUUID()}`
+        : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
+    if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', enc.encode(domPrefix)).rc < 0) {
+      throw new Error('actor_set_dom_prefix failed');
+    }
   }
   const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
   if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);

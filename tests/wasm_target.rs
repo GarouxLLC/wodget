@@ -300,9 +300,9 @@ const DRAG_BOARD_POLICY: &str = r#"{
 fn wasm_cli_value_profile_is_explicit_and_versioned() {
     let out = unique_temp_dir("value-profile");
     for (flags, expected) in [
-        (vec![], Some(("bounded", 5))),
-        (vec!["--value-profile=bounded"], Some(("bounded", 5))),
-        (vec!["--value-profile=complete"], Some(("complete", 6))),
+        (vec![], Some(("bounded", 7))),
+        (vec!["--value-profile=bounded"], Some(("bounded", 7))),
+        (vec!["--value-profile=complete"], Some(("complete", 8))),
         (vec!["--value-profile=other"], None),
         (
             vec!["--value-profile=complete", "--value-profile=bounded"],
@@ -332,7 +332,7 @@ fn wasm_cli_value_profile_is_explicit_and_versioned() {
             assert_eq!(manifest["value_profile"], profile);
             assert_eq!(manifest["wir_version"], version);
             assert_eq!(u32::from_le_bytes(wir[4..8].try_into().unwrap()), version);
-            if version == 6 {
+            if version == 8 {
                 assert_eq!(wir[8], 1);
             }
         }
@@ -617,8 +617,8 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         true,
     );
 
-    // 1. WIR1 v5 magic, version == 5, non-empty StringTable, and smaller .wir size on CRM.
-    assert_eq!(WIR_VERSION, 5);
+    // 1. WIR1 v7 magic, version == 7, non-empty StringTable, and smaller .wir size on CRM.
+    assert_eq!(WIR_VERSION, 7);
     for (name, wir) in [
         ("ui-controls", &ui_wir),
         ("interactive-map", &map_wir),
@@ -629,11 +629,11 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
         assert_eq!(
             u32::from_le_bytes(wir[4..8].try_into().unwrap()),
-            5,
-            "{name}: expected WIR1 v5"
+            WIR_VERSION,
+            "{name}: expected WIR1 v{WIR_VERSION}"
         );
         let str_count = u32::from_le_bytes(wir[8..12].try_into().unwrap());
-        assert!(str_count > 0, "{name}: expected non-empty v5 StringTable");
+        assert!(str_count > 0, "{name}: expected non-empty StringTable");
     }
     // WIR1 v3 baseline for crm was 380,758 B; v4 StringTable interning cuts it dramatically.
     assert!(
@@ -2218,10 +2218,13 @@ app "WIR v5 TypeSpec & AssetBase" {
     )
     .expect("compile WIR v5 app");
 
-    // Parse WIR1 v5 header, StringTable, scalars, and operations section byte-for-byte!
+    // Parse WIR1 v7 header, StringTable, scalars, and operations section byte-for-byte!
     let wir = &bundle.app_wir;
     assert_eq!(&wir[..4], WIR_MAGIC);
-    assert_eq!(u32::from_le_bytes(wir[4..8].try_into().unwrap()), 5);
+    assert_eq!(
+        u32::from_le_bytes(wir[4..8].try_into().unwrap()),
+        WIR_VERSION
+    );
 
     struct Reader<'a> {
         b: &'a [u8],
@@ -16404,4 +16407,71 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         }
     }
     Ok(out)
+}
+
+#[test]
+fn wir_v7_encodes_style_param_bounds_and_dom_shell_guards_prefix_and_runtime_traps() {
+    let source = r#"
+app "WIR v7 Style Params & Shell Guards" {
+  layout workspace;
+  style {
+    @parameter --col-fr { unit: fr; min: 0; max: 5; initial-value: 1; }
+    @parameter --tip-x { unit: px; min: -250; max: 250; initial-value: 0; }
+    .grid { grid-template-columns: var(--col-fr) 1fr; }
+    .tip { translate: var(--tip-x) 0px; }
+  }
+  actor main {
+    state col: number = 1;
+    state tx: number = -20;
+    view {
+      <div class="grid" style:--col-fr={col}>
+        <div class="tip" style:--tip-x={tx}>Hi</div>
+      </div>
+    }
+  }
+}
+"#;
+    let policy = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
+    )
+    .unwrap();
+    let bundle = compile_wasm(source, &policy, Profile::Uix1, &WasmEmitOptions::default())
+        .expect("compile WIR v7 app");
+
+    // 1. WIR v7 header and trailing style_params encode exact (name, unit, min, max) tuples.
+    let wir = &bundle.app_wir;
+    assert_eq!(&wir[..4], WIR_MAGIC);
+    assert_eq!(
+        u32::from_le_bytes(wir[4..8].try_into().unwrap()),
+        WIR_VERSION
+    );
+
+    // Trailing bytes for 2 style params: count(u32=2) + 2 * (name_idx:u32 + unit_idx:u32 + min:f64 + max:f64) = 4 + 2*24 = 52 bytes.
+    assert!(wir.len() >= 52);
+    let tail = &wir[wir.len() - 52..];
+    assert_eq!(u32::from_le_bytes(tail[0..4].try_into().unwrap()), 2);
+    // BTreeMap sorts "--col-fr" before "--tip-x".
+    let min0 = f64::from_le_bytes(tail[12..20].try_into().unwrap());
+    let max0 = f64::from_le_bytes(tail[20..28].try_into().unwrap());
+    let min1 = f64::from_le_bytes(tail[36..44].try_into().unwrap());
+    let max1 = f64::from_le_bytes(tail[44..52].try_into().unwrap());
+    assert_eq!((min0, max0), (0.0, 5.0));
+    assert_eq!((min1, max1), (-250.0, 250.0));
+
+    // 2. dom-shell.mjs sets per-mount DOM prefix via actor_set_dom_prefix, recognizes WIR v8
+    //    profile headers, and avoids sending a spurious protocol deliverError on ERR_RUNTIME.
+    assert!(
+        bundle.dom_shell_mjs.contains("actor_set_dom_prefix"),
+        "dom-shell.mjs must pass a unique per-mount prefix via actor_set_dom_prefix"
+    );
+    assert!(
+        bundle
+            .dom_shell_mjs
+            .contains("wirVersion === 6 || wirVersion === 8"),
+        "dom-shell.mjs must recognize both WIR v6 and v8 profile headers"
+    );
+    assert!(
+        bundle.dom_shell_mjs.contains("res.rc !== ERR_RUNTIME"),
+        "dom-shell.mjs must not emit spurious protocol deliverError after ERR_RUNTIME"
+    );
 }

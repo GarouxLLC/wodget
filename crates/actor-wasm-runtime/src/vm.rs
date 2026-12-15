@@ -11,8 +11,8 @@ use crate::{
     ir_bin::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
         EventPayload, Expr, LIFE_SCOPE, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
-        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, TypeSpec,
-        UnaryOp,
+        POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StyleParam,
+        TypeSpec, UnaryOp,
     },
     value::{
         FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, ScalarSpec, Value, ValueProfile,
@@ -265,6 +265,18 @@ impl PendingEffect {
     }
 }
 
+pub(crate) fn is_fatal_runtime_error(err: &str) -> bool {
+    err == "MATH_DOMAIN" || err == "VALUE_REJECTED"
+}
+
+pub(crate) struct ActorScopeSnapshot {
+    actor_idx: usize,
+    scope_state: IndexedMap<String, FlatMap<String, Value>>,
+    scope_generations: IndexedMap<String, u64>,
+    next_scope_gen: u64,
+    revision: u64,
+}
+
 #[derive(Default)]
 pub struct EvalBudget {
     pub fn_steps: usize,
@@ -284,6 +296,7 @@ pub struct Vm {
     pub state_commits_total: u32,
     pub effects_emitted_total: u32,
     pub global_revision: u64,
+    pub last_error: Option<String>,
     #[cfg(feature = "doc-engine")]
     pub docs: DocEngine,
 }
@@ -357,8 +370,41 @@ impl Vm {
             state_commits_total: 0,
             effects_emitted_total: 0,
             global_revision: 1,
+            last_error: None,
             #[cfg(feature = "doc-engine")]
             docs: DocEngine::new(),
+        }
+    }
+
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub fn clear_last_error(&mut self) {
+        self.last_error = None;
+    }
+
+    pub fn take_last_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+
+    pub(crate) fn snapshot_actor_scopes(&self, actor_idx: usize) -> ActorScopeSnapshot {
+        let actor_rt = &self.actors[actor_idx];
+        ActorScopeSnapshot {
+            actor_idx,
+            scope_state: actor_rt.scope_state.clone(),
+            scope_generations: actor_rt.scope_generations.clone(),
+            next_scope_gen: actor_rt.next_scope_gen,
+            revision: actor_rt.revision,
+        }
+    }
+
+    pub(crate) fn restore_actor_scopes(&mut self, snap: ActorScopeSnapshot) {
+        if let Some(actor_rt) = self.actors.get_mut(snap.actor_idx) {
+            actor_rt.scope_state = snap.scope_state;
+            actor_rt.scope_generations = snap.scope_generations;
+            actor_rt.next_scope_gen = snap.next_scope_gen;
+            actor_rt.revision = snap.revision;
         }
     }
 
@@ -429,12 +475,11 @@ impl Vm {
         current.to_owned()
     }
 
-    pub fn style_unit(&self, var_name: &str) -> &str {
+    pub fn style_param(&self, var_name: &str) -> Option<&StyleParam> {
         self.program
             .style_params
             .iter()
-            .find(|(k, _)| k == var_name)
-            .map_or("px", |(_, u)| u.as_str())
+            .find(|p| p.name == var_name)
     }
 
     pub fn take_effects(&mut self) -> Vec<EffectIntent> {
@@ -655,28 +700,28 @@ impl Vm {
         interaction: &Value,
         scope_tag: &str,
         composing: bool,
-    ) -> u8 {
+    ) -> Result<u8, String> {
         if composing {
-            return 0;
+            return Ok(0);
         }
         let mut flags = 0u8;
-        if self
-            .eval_expr_fresh(actor_idx, &policy.0, locals, Some(interaction), scope_tag)
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            flags |= POLICY_PREVENT_DEFAULT;
+        match self.eval_expr_fresh(actor_idx, &policy.0, locals, Some(interaction), scope_tag) {
+            Ok(v) if v.as_bool().unwrap_or(false) => {
+                flags |= POLICY_PREVENT_DEFAULT;
+            }
+            Ok(_) => {}
+            Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+            Err(_) => {}
         }
-        if self
-            .eval_expr_fresh(actor_idx, &policy.1, locals, Some(interaction), scope_tag)
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
-            flags |= POLICY_STOP_PROPAGATION;
+        match self.eval_expr_fresh(actor_idx, &policy.1, locals, Some(interaction), scope_tag) {
+            Ok(v) if v.as_bool().unwrap_or(false) => {
+                flags |= POLICY_STOP_PROPAGATION;
+            }
+            Ok(_) => {}
+            Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+            Err(_) => {}
         }
-        flags
+        Ok(flags)
     }
 
     pub fn eval_expr_fresh(
@@ -1691,18 +1736,18 @@ impl Vm {
             }
             "min" => {
                 let (a, b) = math_arg2(&vals)?;
-                math_result(if a < b { a } else { b })
+                math_result(js_min(a, b))
             }
             "max" => {
                 let (a, b) = math_arg2(&vals)?;
-                math_result(if a > b { a } else { b })
+                math_result(js_max(a, b))
             }
             "clamp" => {
                 let (x, lo, hi) = math_arg3(&vals)?;
                 if lo > hi {
                     return Err("MATH_DOMAIN".to_owned());
                 }
-                math_result(x.max(lo).min(hi))
+                math_result(js_min(js_max(x, lo), hi))
             }
             "sqrt" => {
                 let x = math_arg1(&vals)?;
@@ -2201,6 +2246,9 @@ impl Vm {
     /// Evaluates all enabled resources across actors and emits `Fetch`/`Cancel` intents.
     pub fn flush_all_resources(&mut self) {
         for actor_idx in 0..self.actors.len() {
+            if self.last_error.is_some() {
+                break;
+            }
             self.flush_actor_resources(actor_idx);
         }
     }
@@ -2216,6 +2264,9 @@ impl Vm {
         for _ in 0..MAX_RESOURCE_FLUSH_PASSES {
             let mut changed_any = false;
             for &res_name in &order {
+                if self.last_error.is_some() {
+                    return;
+                }
                 if self.reconcile_resource(actor_idx, res_name) {
                     changed_any = true;
                 }
@@ -2237,11 +2288,14 @@ impl Vm {
         };
 
         let enabled = match &res_def.when {
-            Some(expr) => self
-                .eval_expr_fresh(actor_idx, expr, &[], None, "")
-                .ok()
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            Some(expr) => match self.eval_expr_fresh(actor_idx, expr, &[], None, "") {
+                Ok(v) => v.as_bool().unwrap_or(false),
+                Err(e) if is_fatal_runtime_error(&e) => {
+                    self.last_error = Some(e);
+                    return false;
+                }
+                Err(_) => false,
+            },
             None => true,
         };
 
@@ -2287,13 +2341,23 @@ impl Vm {
             return true;
         }
 
-        let Ok(arg_val) = self.eval_expr_fresh(actor_idx, &res_def.argument, &[], None, "") else {
-            return false;
+        let arg_val = match self.eval_expr_fresh(actor_idx, &res_def.argument, &[], None, "") {
+            Ok(v) => v,
+            Err(e) if is_fatal_runtime_error(&e) => {
+                self.last_error = Some(e);
+                return false;
+            }
+            Err(_) => return false,
         };
         let watch_val = match &res_def.watch {
-            Some(w) => self
-                .eval_expr_fresh(actor_idx, w, &[], None, "")
-                .unwrap_or(Value::Null),
+            Some(w) => match self.eval_expr_fresh(actor_idx, w, &[], None, "") {
+                Ok(v) => v,
+                Err(e) if is_fatal_runtime_error(&e) => {
+                    self.last_error = Some(e);
+                    return false;
+                }
+                Err(_) => Value::Null,
+            },
             None => Value::Null,
         };
 
@@ -2852,9 +2916,24 @@ impl Vm {
                     }
                     let stmt = stmts[*pc].clone();
                     *pc += 1;
-                    if self.execute_stmt(&mut exec, stmt) {
-                        // Suspended on Await!
-                        return;
+                    match self.execute_stmt(&mut exec, stmt) {
+                        Ok(true) => {
+                            // Suspended on Await!
+                            return;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            // Fatal runtime trap (e.g. MATH_DOMAIN): abort action immediately
+                            // without executing subsequent statements, emitting outputs, or draining queue.
+                            if let Some(rt) =
+                                self.actors[actor_idx].actions.get_mut(&exec.action_name)
+                            {
+                                rt.active_count = rt.active_count.saturating_sub(1);
+                                rt.error = Some(err.clone());
+                            }
+                            self.last_error = Some(err);
+                            return;
+                        }
                     }
                 }
                 ExecFrame::ForLoop {
@@ -2910,15 +2989,20 @@ impl Vm {
         self.drain_next_queued_action(actor_idx, &exec.action_name, emit_depth + 1);
     }
 
-    /// Executes a single statement. Returns `true` if the execution suspended on `Stmt::Await`.
-    fn execute_stmt(&mut self, exec: &mut ActionExecution, stmt: Stmt) -> bool {
+    /// Executes a single statement. Returns `Ok(true)` if the execution suspended on `Stmt::Await`,
+    /// `Ok(false)` to continue, or `Err(code)` on a fatal runtime trap (e.g. `MATH_DOMAIN`).
+    fn execute_stmt(&mut self, exec: &mut ActionExecution, stmt: Stmt) -> Result<bool, String> {
         let actor_idx = exec.actor_idx;
         match stmt {
             Stmt::Set { scope, path, value } => {
-                if let Ok(val) = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "") {
-                    self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                match self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "") {
+                    Ok(val) => {
+                        self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                    }
+                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                    Err(_) => {}
                 }
-                false
+                Ok(false)
             }
             Stmt::Update {
                 scope,
@@ -2927,25 +3011,33 @@ impl Vm {
                 current,
                 value,
             } => {
-                if let Ok(curr_val) =
-                    self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "")
-                {
-                    let saved = exec.locals.len();
-                    exec.locals.push((binding, curr_val));
-                    let next_val = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "");
-                    exec.locals.truncate(saved);
-                    if let Ok(val) = next_val {
-                        self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                match self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "") {
+                    Ok(curr_val) => {
+                        let saved = exec.locals.len();
+                        exec.locals.push((binding, curr_val));
+                        let next_val =
+                            self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "");
+                        exec.locals.truncate(saved);
+                        match next_val {
+                            Ok(val) => {
+                                self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                            }
+                            Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                            Err(_) => {}
+                        }
                     }
+                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                    Err(_) => {}
                 }
-                false
+                Ok(false)
             }
             Stmt::If { cond, yes, no } => {
-                let take_yes = self
-                    .eval_expr_fresh(actor_idx, &cond, &exec.locals, None, "")
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                let take_yes = match self.eval_expr_fresh(actor_idx, &cond, &exec.locals, None, "")
+                {
+                    Ok(v) => v.as_bool().unwrap_or(false),
+                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                    Err(_) => false,
+                };
                 let branch = if take_yes { yes } else { no };
                 if !branch.is_empty() {
                     let saved = exec.locals.len();
@@ -2955,14 +3047,20 @@ impl Vm {
                         prev_locals_len: saved,
                     });
                 }
-                false
+                Ok(false)
             }
             Stmt::Match {
                 is_option,
                 value,
                 arms,
             } => {
-                if let Ok(val) = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "")
+                let matched_val =
+                    match self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "") {
+                        Ok(v) => Some(v),
+                        Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                        Err(_) => None,
+                    };
+                if let Some(val) = matched_val
                     && let Some((arm, payload)) = select_match_arm(is_option, &val, &arms)
                 {
                     let saved = exec.locals.len();
@@ -2979,7 +3077,7 @@ impl Vm {
                         exec.locals.truncate(saved);
                     }
                 }
-                false
+                Ok(false)
             }
             Stmt::For {
                 binding,
@@ -2987,22 +3085,25 @@ impl Vm {
                 limit,
                 body,
             } => {
-                if let Ok(Value::List(list)) =
-                    self.eval_expr_fresh(actor_idx, &items, &exec.locals, None, "")
-                {
-                    let cap =
-                        (limit as usize).min(self.program.value_profile.limit(MAX_LIST_ITEMS));
-                    let bounded: Vec<Value> = list.iter().take(cap).cloned().collect();
-                    let saved = exec.locals.len();
-                    exec.frames.push(ExecFrame::ForLoop {
-                        binding,
-                        items: bounded,
-                        next_idx: 0,
-                        body,
-                        prev_locals_len: saved,
-                    });
+                match self.eval_expr_fresh(actor_idx, &items, &exec.locals, None, "") {
+                    Ok(Value::List(list)) => {
+                        let cap =
+                            (limit as usize).min(self.program.value_profile.limit(MAX_LIST_ITEMS));
+                        let bounded: Vec<Value> = list.iter().take(cap).cloned().collect();
+                        let saved = exec.locals.len();
+                        exec.frames.push(ExecFrame::ForLoop {
+                            binding,
+                            items: bounded,
+                            next_idx: 0,
+                            body,
+                            prev_locals_len: saved,
+                        });
+                    }
+                    Ok(_) => {}
+                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                    Err(_) => {}
                 }
-                false
+                Ok(false)
             }
             Stmt::Await {
                 settled,
@@ -3011,9 +3112,12 @@ impl Vm {
                 operation,
                 argument,
             } => {
-                let mut arg_val = self
-                    .eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
-                    .unwrap_or(Value::Null);
+                let mut arg_val =
+                    match self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "") {
+                        Ok(v) => v,
+                        Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                        Err(_) => Value::Null,
+                    };
                 // Resolve ElementRef aliases for host mutations targeting a mounted element
                 // (focus/scroll_to via `target`, document_editor via `editor`, reader via `reader`).
                 for ref_field in ["target", "editor", "reader"] {
@@ -3057,7 +3161,7 @@ impl Vm {
                     operation,
                     body_json,
                 });
-                true
+                Ok(true)
             }
             Stmt::Refresh { name } => {
                 if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
@@ -3065,7 +3169,7 @@ impl Vm {
                     rt.root.key = None;
                 }
                 self.mark_actor_mutated(actor_idx);
-                false
+                Ok(false)
             }
             Stmt::Cancel { name } => {
                 self.retire_resource(actor_idx, &name);
@@ -3074,18 +3178,21 @@ impl Vm {
                     rt.root.pending = false;
                 }
                 self.mark_actor_mutated(actor_idx);
-                false
+                Ok(false)
             }
             Stmt::CancelAction { name } => {
                 self.cancel_action_executions(actor_idx, &name);
-                false
+                Ok(false)
             }
             Stmt::ResourceCommand { command, name, key } => {
-                let key_val = key.as_ref().and_then(|k| {
-                    self.eval_expr_fresh(actor_idx, k, &exec.locals, None, "")
-                        .ok()
-                        .map(|v| v.to_display_string())
-                });
+                let key_val = match key.as_ref() {
+                    Some(k) => match self.eval_expr_fresh(actor_idx, k, &exec.locals, None, "") {
+                        Ok(v) => Some(v.to_display_string()),
+                        Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                        Err(_) => None,
+                    },
+                    None => None,
+                };
                 match command.as_str() {
                     "refresh" => {
                         if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
@@ -3106,7 +3213,7 @@ impl Vm {
                     }
                     _ => {}
                 }
-                false
+                Ok(false)
             }
             Stmt::Invalidate {
                 query,
@@ -3148,11 +3255,17 @@ impl Vm {
                                 let mut pred_locals = exec.locals.clone();
                                 pred_locals.push((input.clone(), inp));
                                 pred_locals.push((result.clone(), data));
-                                let hit = self
-                                    .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
-                                    .ok()
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
+                                let hit = match self.eval_expr_fresh(
+                                    actor_idx,
+                                    &predicate,
+                                    &pred_locals,
+                                    None,
+                                    "",
+                                ) {
+                                    Ok(v) => v.as_bool().unwrap_or(false),
+                                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                                    Err(_) => false,
+                                };
                                 if hit {
                                     to_force.push(k);
                                 }
@@ -3175,11 +3288,17 @@ impl Vm {
                                 let mut pred_locals = exec.locals.clone();
                                 pred_locals.push((input.clone(), inp));
                                 pred_locals.push((result.clone(), data));
-                                let hit = self
-                                    .eval_expr_fresh(actor_idx, &predicate, &pred_locals, None, "")
-                                    .ok()
-                                    .and_then(|v| v.as_bool())
-                                    .unwrap_or(false);
+                                let hit = match self.eval_expr_fresh(
+                                    actor_idx,
+                                    &predicate,
+                                    &pred_locals,
+                                    None,
+                                    "",
+                                ) {
+                                    Ok(v) => v.as_bool().unwrap_or(false),
+                                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                                    Err(_) => false,
+                                };
                                 if hit
                                     && let Some(rt) =
                                         self.actors[target_actor].resources.get_mut(&res_name)
@@ -3196,7 +3315,7 @@ impl Vm {
                     }
                 }
                 self.mark_actor_mutated(actor_idx);
-                false
+                Ok(false)
             }
             Stmt::Invoke {
                 store,
@@ -3204,11 +3323,14 @@ impl Vm {
                 argument,
                 ..
             } => {
-                if let Ok(val) = self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
-                {
-                    self.write_data_store(&store, &field, val);
+                match self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "") {
+                    Ok(val) => {
+                        self.write_data_store(&store, &field, val);
+                    }
+                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                    Err(_) => {}
                 }
-                false
+                Ok(false)
             }
             Stmt::InvokeUpdate {
                 store,
@@ -3218,18 +3340,25 @@ impl Vm {
                 value,
                 ..
             } => {
-                if let Ok(curr_val) =
-                    self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "")
-                {
-                    let saved = exec.locals.len();
-                    exec.locals.push((binding, curr_val));
-                    let next_val = self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "");
-                    exec.locals.truncate(saved);
-                    if let Ok(val) = next_val {
-                        self.write_data_store(&store, &field, val);
+                match self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "") {
+                    Ok(curr_val) => {
+                        let saved = exec.locals.len();
+                        exec.locals.push((binding, curr_val));
+                        let next_val =
+                            self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "");
+                        exec.locals.truncate(saved);
+                        match next_val {
+                            Ok(val) => {
+                                self.write_data_store(&store, &field, val);
+                            }
+                            Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                            Err(_) => {}
+                        }
                     }
+                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                    Err(_) => {}
                 }
-                false
+                Ok(false)
             }
             Stmt::Emit {
                 binding,
@@ -3237,23 +3366,37 @@ impl Vm {
                 argument,
                 arguments,
             } => {
-                if let Some(target_action) = target
-                    && let Ok(out_val) =
-                        self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "")
-                {
-                    let saved = exec.locals.len();
-                    exec.locals.push((binding, out_val));
-                    let mut evaluated = Vec::with_capacity(arguments.len());
-                    for arg_expr in &arguments {
-                        let v = self
-                            .eval_expr_fresh(actor_idx, arg_expr, &exec.locals, None, "")
-                            .unwrap_or(Value::Null);
-                        evaluated.push(v);
+                if let Some(target_action) = target {
+                    match self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "") {
+                        Ok(out_val) => {
+                            let saved = exec.locals.len();
+                            exec.locals.push((binding, out_val));
+                            let mut evaluated = Vec::with_capacity(arguments.len());
+                            for arg_expr in &arguments {
+                                let v = match self.eval_expr_fresh(
+                                    actor_idx,
+                                    arg_expr,
+                                    &exec.locals,
+                                    None,
+                                    "",
+                                ) {
+                                    Ok(val) => val,
+                                    Err(e) if is_fatal_runtime_error(&e) => {
+                                        exec.locals.truncate(saved);
+                                        return Err(e);
+                                    }
+                                    Err(_) => Value::Null,
+                                };
+                                evaluated.push(v);
+                            }
+                            exec.locals.truncate(saved);
+                            exec.emitted.push((target_action, evaluated));
+                        }
+                        Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                        Err(_) => {}
                     }
-                    exec.locals.truncate(saved);
-                    exec.emitted.push((target_action, evaluated));
                 }
-                false
+                Ok(false)
             }
         }
     }
@@ -3503,15 +3646,20 @@ impl Vm {
                 let eval_scope = scope_tag.as_deref().unwrap_or("");
                 let mut evaluated = Vec::with_capacity(arguments.len());
                 for arg_expr in &arguments {
-                    let val = self
-                        .eval_expr_fresh(
-                            actor_idx,
-                            arg_expr,
-                            &locals,
-                            Some(&interaction),
-                            eval_scope,
-                        )
-                        .unwrap_or(Value::Null);
+                    let val = match self.eval_expr_fresh(
+                        actor_idx,
+                        arg_expr,
+                        &locals,
+                        Some(&interaction),
+                        eval_scope,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) if is_fatal_runtime_error(&e) => {
+                            self.last_error = Some(e);
+                            return Ok(());
+                        }
+                        Err(_) => Value::Null,
+                    };
                     evaluated.push(val);
                 }
                 self.actors[actor_idx].dirty = true;
@@ -3519,7 +3667,9 @@ impl Vm {
                 self.dispatch_action_depth(actor_idx, &action, evaluated, caller, 0);
             }
         }
-        self.flush_all_resources();
+        if self.last_error.is_none() {
+            self.flush_all_resources();
+        }
         Ok(())
     }
 
@@ -3542,9 +3692,14 @@ impl Vm {
                 None => return, // Scope already unmounted.
             }
         };
-        let mut arg_val = self
-            .eval_expr_fresh(actor_idx, arg_expr, locals, None, scope_tag)
-            .unwrap_or(Value::Null);
+        let mut arg_val = match self.eval_expr_fresh(actor_idx, arg_expr, locals, None, scope_tag) {
+            Ok(v) => v,
+            Err(e) if is_fatal_runtime_error(&e) => {
+                self.last_error = Some(e);
+                return;
+            }
+            Err(_) => Value::Null,
+        };
         for ref_field in ["target", "editor", "reader"] {
             if let Some(target_id) = arg_val.get_field(ref_field).and_then(Value::as_str)
                 && target_id.starts_with("wref-")
@@ -3739,15 +3894,20 @@ impl Vm {
                 let eval_scope = scope_tag.as_deref().unwrap_or("");
                 let mut evaluated = Vec::with_capacity(arguments.len());
                 for arg_expr in &arguments {
-                    let val = self
-                        .eval_expr_fresh(
-                            actor_idx,
-                            arg_expr,
-                            &locals,
-                            Some(&interaction),
-                            eval_scope,
-                        )
-                        .unwrap_or(Value::Null);
+                    let val = match self.eval_expr_fresh(
+                        actor_idx,
+                        arg_expr,
+                        &locals,
+                        Some(&interaction),
+                        eval_scope,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) if is_fatal_runtime_error(&e) => {
+                            self.last_error = Some(e);
+                            return;
+                        }
+                        Err(_) => Value::Null,
+                    };
                     evaluated.push(val);
                 }
                 self.actors[actor_idx].dirty = true;
@@ -3911,16 +4071,21 @@ impl Vm {
             ("$dragSource".to_owned(), source_val.clone()),
             ("$dragTarget".to_owned(), target_val.clone()),
         ];
-        let accepted = self
-            .eval_expr_fresh(actor_idx, &inter.accept, &locals, None, "")
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let accepted = match self.eval_expr_fresh(actor_idx, &inter.accept, &locals, None, "") {
+            Ok(v) => v.as_bool().unwrap_or(false),
+            Err(e) if is_fatal_runtime_error(&e) => {
+                self.last_error = Some(e);
+                return false;
+            }
+            Err(_) => false,
+        };
         if !accepted {
             return false;
         }
         self.dispatch_action(actor_idx, &inter.action, vec![source_val, target_val]);
-        self.flush_all_resources();
+        if self.last_error.is_none() {
+            self.flush_all_resources();
+        }
         true
     }
 
@@ -4083,6 +4248,32 @@ fn math_result(res: f64) -> Result<Value, String> {
         Ok(Value::Num(res))
     } else {
         Err("MATH_DOMAIN".to_owned())
+    }
+}
+
+/// ECMAScript `Math.min` signed-zero parity for finite inputs: `min(-0.0, +0.0) == -0.0`.
+fn js_min(a: f64, b: f64) -> f64 {
+    if a < b {
+        a
+    } else if b < a {
+        b
+    } else if a == 0.0 && (a.is_sign_negative() || b.is_sign_negative()) {
+        -0.0
+    } else {
+        a
+    }
+}
+
+/// ECMAScript `Math.max` signed-zero parity for finite inputs: `max(-0.0, +0.0) == +0.0`.
+fn js_max(a: f64, b: f64) -> f64 {
+    if a > b {
+        a
+    } else if b > a {
+        b
+    } else if a == 0.0 && (a.is_sign_positive() || b.is_sign_positive()) {
+        0.0
+    } else {
+        a
     }
 }
 
