@@ -182,6 +182,7 @@ fn first_dom_id_slice(nodes: &[LiveNode]) -> Option<u32> {
     nodes.iter().find_map(LiveNode::first_dom_id)
 }
 
+#[derive(Clone)]
 pub struct VdomEngine {
     actor_trees: Vec<Vec<LiveNode>>,
     next_node_id: u32,
@@ -279,6 +280,10 @@ impl VdomEngine {
                 actor_name,
             });
             self.commit_staged_actor(vm, item, &mut patches);
+            if let Some(err) = vm.take_last_error() {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
         }
         if let Err(err) = self.drain_observations(vm, &mut patches) {
             self.last_error = Some(err.clone());
@@ -310,6 +315,10 @@ impl VdomEngine {
             };
             for item in staged {
                 self.commit_staged_actor(vm, item, &mut patches);
+                if let Some(err) = vm.take_last_error() {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
             }
         }
         if let Err(err) = self.drain_observations(vm, &mut patches) {
@@ -350,6 +359,10 @@ impl VdomEngine {
             let staged = self.stage_actors_batch(vm, &dirty_actors)?;
             for item in staged {
                 self.commit_staged_actor(vm, item, patches);
+                if let Some(err) = vm.take_last_error() {
+                    self.pending_observations.clear();
+                    return Err(err);
+                }
             }
         }
         self.pending_observations.clear();
@@ -1394,7 +1407,11 @@ fn eval_node(
                             rewrite_static_svg_url_ref(dom_prefix, actor_idx, id_scope, v)
                         {
                             attrs.insert(k.clone(), rewritten);
-                        } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url(") {
+                        } else if trimmed
+                            .as_bytes()
+                            .get(..4)
+                            .is_some_and(|b| b.eq_ignore_ascii_case(b"url("))
+                        {
                             return Err("VALUE_REJECTED".to_owned());
                         } else if is_valid_local_paint(v) {
                             attrs.insert(k.clone(), v.clone());
@@ -1589,12 +1606,18 @@ fn eval_node(
                         if !n.is_finite() || n < param.min || n > param.max {
                             return Err("VALUE_REJECTED".to_owned());
                         }
+                        if param.unit == "fr" && n < 0.0 {
+                            return Err("VALUE_REJECTED".to_owned());
+                        }
                         let mut decl = String::with_capacity(var_name.len() + 16);
                         decl.push_str(var_name);
                         decl.push(':');
                         decl.push_str(&format_js_number(n));
                         decl.push_str(&param.unit);
                         style_vars.push(decl);
+                    }
+                    other if other.eq_ignore_ascii_case("style") || other.starts_with("style:") => {
+                        return Err("VALUE_REJECTED".to_owned());
                     }
                     _ => {
                         if validate_svg_attrs && is_validated_svg_attr(k.as_str()) {
@@ -2640,18 +2663,26 @@ fn is_valid_color_fn_args(args: &str, is_hsl: bool) -> bool {
         if args.contains('/') {
             return false;
         }
-        args.split(',').map(str::trim).collect()
+        args.split(',')
+            .map(|p| p.trim_matches([' ', '\t', '\r', '\n']))
+            .collect()
     } else {
         let groups: Vec<&str> = args.split('/').collect();
         if groups.len() > 2 {
             return false;
         }
-        let mut parts: Vec<&str> = groups[0].split_ascii_whitespace().collect();
+        let mut parts: Vec<&str> = groups[0]
+            .split([' ', '\t', '\r', '\n'])
+            .filter(|s| !s.is_empty())
+            .collect();
         if parts.len() != 3 {
             return false;
         }
         if groups.len() == 2 {
-            let alpha_tokens: Vec<&str> = groups[1].split_ascii_whitespace().collect();
+            let alpha_tokens: Vec<&str> = groups[1]
+                .split([' ', '\t', '\r', '\n'])
+                .filter(|s| !s.is_empty())
+                .collect();
             if alpha_tokens.len() != 1 {
                 return false;
             }
