@@ -1677,6 +1677,84 @@ impl Vm {
                 let n = vals.first().and_then(Value::as_num).unwrap_or(0.0);
                 Ok(Value::Num((n + 0.5).floor()))
             }
+            "abs" => {
+                let x = math_arg1(&vals)?;
+                math_result(x.abs())
+            }
+            "floor" => {
+                let x = math_arg1(&vals)?;
+                math_result(x.floor())
+            }
+            "ceil" => {
+                let x = math_arg1(&vals)?;
+                math_result(x.ceil())
+            }
+            "min" => {
+                let (a, b) = math_arg2(&vals)?;
+                math_result(if a < b { a } else { b })
+            }
+            "max" => {
+                let (a, b) = math_arg2(&vals)?;
+                math_result(if a > b { a } else { b })
+            }
+            "clamp" => {
+                let (x, lo, hi) = math_arg3(&vals)?;
+                if lo > hi {
+                    return Err("MATH_DOMAIN".to_owned());
+                }
+                math_result(x.max(lo).min(hi))
+            }
+            "sqrt" => {
+                let x = math_arg1(&vals)?;
+                if x < 0.0 {
+                    return Err("MATH_DOMAIN".to_owned());
+                }
+                math_result(x.sqrt())
+            }
+            "pow" => {
+                let (base, exp) = math_arg2(&vals)?;
+                math_result(base.powf(exp))
+            }
+            "log" => {
+                let x = math_arg1(&vals)?;
+                if x <= 0.0 {
+                    return Err("MATH_DOMAIN".to_owned());
+                }
+                math_result(x.ln())
+            }
+            "log10" => {
+                let x = math_arg1(&vals)?;
+                if x <= 0.0 {
+                    return Err("MATH_DOMAIN".to_owned());
+                }
+                math_result(x.log10())
+            }
+            "exp" => {
+                let x = math_arg1(&vals)?;
+                math_result(x.exp())
+            }
+            "sin" => {
+                let rad = math_arg1(&vals)?;
+                math_result(rad.sin())
+            }
+            "cos" => {
+                let rad = math_arg1(&vals)?;
+                math_result(rad.cos())
+            }
+            "tan" => {
+                let rad = math_arg1(&vals)?;
+                math_result(rad.tan())
+            }
+            "atan2" => {
+                let (y, x) = math_arg2(&vals)?;
+                math_result(y.atan2(x))
+            }
+            "pi" => {
+                if !vals.is_empty() {
+                    return Err("MATH_DOMAIN".to_owned());
+                }
+                Ok(Value::Num(std::f64::consts::PI))
+            }
             "trim" => {
                 let s = vals.first().and_then(Value::as_str).unwrap_or("");
                 Ok(Value::Text(s.trim().to_owned()))
@@ -3965,6 +4043,46 @@ fn set_nested_field(target: &mut Value, path: &[String], val: Value) {
         && let Some((_, next)) = fields.iter_mut().find(|(k, _)| k == &path[0])
     {
         set_nested_field(next, &path[1..], val);
+    }
+}
+
+fn math_finite_arg(val: &Value) -> Result<f64, String> {
+    match val.as_num() {
+        Some(n) if n.is_finite() => Ok(n),
+        _ => Err("MATH_DOMAIN".to_owned()),
+    }
+}
+
+fn math_arg1(vals: &[Value]) -> Result<f64, String> {
+    if vals.len() != 1 {
+        return Err("MATH_DOMAIN".to_owned());
+    }
+    math_finite_arg(&vals[0])
+}
+
+fn math_arg2(vals: &[Value]) -> Result<(f64, f64), String> {
+    if vals.len() != 2 {
+        return Err("MATH_DOMAIN".to_owned());
+    }
+    Ok((math_finite_arg(&vals[0])?, math_finite_arg(&vals[1])?))
+}
+
+fn math_arg3(vals: &[Value]) -> Result<(f64, f64, f64), String> {
+    if vals.len() != 3 {
+        return Err("MATH_DOMAIN".to_owned());
+    }
+    Ok((
+        math_finite_arg(&vals[0])?,
+        math_finite_arg(&vals[1])?,
+        math_finite_arg(&vals[2])?,
+    ))
+}
+
+fn math_result(res: f64) -> Result<Value, String> {
+    if res.is_finite() {
+        Ok(Value::Num(res))
+    } else {
+        Err("MATH_DOMAIN".to_owned())
     }
 }
 

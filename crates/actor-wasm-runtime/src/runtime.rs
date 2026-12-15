@@ -3,10 +3,10 @@
 
 use crate::{
     ir_bin::{
-        ERR_BAD_INPUT_LEN, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES,
-        PatchOp, TelemetryStats, decode_deliver_error, decode_deliver_response_with_profile,
-        decode_deliver_tagged_response_with_profile, decode_event_input_with_profile,
-        decode_program, encode::encode_response_frame,
+        ERR_BAD_INPUT_LEN, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME, ERR_UNINITIALIZED,
+        MAX_INPUT_BYTES, PatchOp, TelemetryStats, decode_deliver_error,
+        decode_deliver_response_with_profile, decode_deliver_tagged_response_with_profile,
+        decode_event_input_with_profile, decode_program, encode::encode_response_frame,
     },
     vdom::VdomEngine,
     vm::Vm,
@@ -73,6 +73,10 @@ impl Runtime {
         &self.output
     }
 
+    pub fn last_error(&self) -> Option<&str> {
+        self.session.as_ref().and_then(|s| s.vdom.last_error())
+    }
+
     pub fn set_input_bytes(&mut self, bytes: &[u8]) -> Result<usize, i32> {
         self.reserve_input(bytes.len()).ok_or(ERR_LIMIT_EXCEEDED)?;
         self.input.truncate(bytes.len());
@@ -110,7 +114,9 @@ impl Runtime {
             return ERR_UNINITIALIZED;
         };
         session.vm.flush_all_resources();
-        let patches = session.vdom.mount_all(&mut session.vm);
+        let Ok(patches) = session.vdom.try_mount_all(&mut session.vm) else {
+            return ERR_RUNTIME;
+        };
         session.mounted = true;
         self.write_frame(patches);
         0
@@ -167,7 +173,9 @@ impl Runtime {
         if session.vm.deliver_response(effect_id, &json).is_err() {
             return ERR_JSON_PARSE;
         }
-        let patches = session.vdom.render_dirty(&mut session.vm);
+        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
+            return ERR_RUNTIME;
+        };
         self.write_frame(patches);
         0
     }
@@ -201,7 +209,9 @@ impl Runtime {
         {
             return ERR_JSON_PARSE;
         }
-        let patches = session.vdom.render_dirty(&mut session.vm);
+        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
+            return ERR_RUNTIME;
+        };
         self.write_frame(patches);
         0
     }
@@ -226,7 +236,9 @@ impl Runtime {
             return ERR_UNINITIALIZED;
         }
         session.vm.deliver_error(effect_id, &code, &message);
-        let patches = session.vdom.render_dirty(&mut session.vm);
+        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
+            return ERR_RUNTIME;
+        };
         self.write_frame(patches);
         0
     }
@@ -240,7 +252,9 @@ impl Runtime {
             return ERR_UNINITIALIZED;
         }
         session.vm.deliver_error(effect_id, "cancelled", "");
-        let patches = session.vdom.render_dirty(&mut session.vm);
+        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
+            return ERR_RUNTIME;
+        };
         self.write_frame(patches);
         0
     }
@@ -254,7 +268,9 @@ impl Runtime {
             return ERR_UNINITIALIZED;
         }
         session.vm.complete_stream(effect_id);
-        let patches = session.vdom.render_dirty(&mut session.vm);
+        let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
+            return ERR_RUNTIME;
+        };
         self.write_frame(patches);
         0
     }
