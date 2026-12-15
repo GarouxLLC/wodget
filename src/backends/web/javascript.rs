@@ -1629,8 +1629,12 @@ fn emit_environment_scoped(
         } else {
             super::host::SOURCE
         },
-        if has_adapter("canvas_points") {
+        if has_adapter("canvas_points") && has_adapter("force_graph") {
+            super::host_adapters::BOTH_SOURCE
+        } else if has_adapter("canvas_points") {
             super::host_adapters::SOURCE
+        } else if has_adapter("force_graph") {
+            super::host_adapters::FORCE_GRAPH_SOURCE
         } else {
             "const hostAdapters={};"
         },

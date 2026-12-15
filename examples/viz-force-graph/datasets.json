@@ -1,0 +1,2579 @@
+{
+    "schema_version":  1,
+    "endpoint":  "/api/force/dataset",
+    "datasets":  {
+                     "mesh":  {
+                                  "dataset_id":  "mesh",
+                                  "title":  "Distributed WASM Microservice Mesh",
+                                  "subtitle":  "38 services and 72 weighted RPC/stream flows across Edge, Core, Security, Data, and AI clusters.",
+                                  "groups":  [
+                                                 "core",
+                                                 "edge",
+                                                 "security",
+                                                 "data",
+                                                 "ai"
+                                             ],
+                                  "nodes":  [
+                                                {
+                                                    "id":  "gw-core",
+                                                    "label":  "Core Gateway",
+                                                    "group":  "core",
+                                                    "radius":  23,
+                                                    "weight":  98,
+                                                    "x":  65,
+                                                    "y":  -62,
+                                                    "summary":  "Primary ingress mesh router fanning traffic to core schedulers and auth brokers."
+                                                },
+                                                {
+                                                    "id":  "sched-01",
+                                                    "label":  "Actor Scheduler",
+                                                    "group":  "core",
+                                                    "radius":  21,
+                                                    "weight":  92,
+                                                    "x":  107,
+                                                    "y":  -69,
+                                                    "summary":  "Deterministic WASM actor execution coordinator with isolated heap pools."
+                                                },
+                                                {
+                                                    "id":  "bus-01",
+                                                    "label":  "State Event Bus",
+                                                    "group":  "core",
+                                                    "radius":  20,
+                                                    "weight":  88,
+                                                    "x":  152,
+                                                    "y":  -61,
+                                                    "summary":  "Typed store replication bus broadcasting state diffs across actors."
+                                                },
+                                                {
+                                                    "id":  "cfg-01",
+                                                    "label":  "Policy Compiler",
+                                                    "group":  "core",
+                                                    "radius":  17,
+                                                    "weight":  74,
+                                                    "x":  197,
+                                                    "y":  -38,
+                                                    "summary":  "Compiles schema v3 least-privilege policy manifests into broker plans."
+                                                },
+                                                {
+                                                    "id":  "reg-01",
+                                                    "label":  "Service Registry",
+                                                    "group":  "core",
+                                                    "radius":  16,
+                                                    "weight":  71,
+                                                    "x":  238,
+                                                    "y":  0,
+                                                    "summary":  "Tracks live healthy endpoints and immutable WASM artifact digests."
+                                                },
+                                                {
+                                                    "id":  "rt-01",
+                                                    "label":  "WASM Runtime A",
+                                                    "group":  "core",
+                                                    "radius":  18,
+                                                    "weight":  82,
+                                                    "x":  123,
+                                                    "y":  24,
+                                                    "summary":  "Core WASM VM pool executing transactional workflow actors."
+                                                },
+                                                {
+                                                    "id":  "rt-02",
+                                                    "label":  "WASM Runtime B",
+                                                    "group":  "core",
+                                                    "radius":  17,
+                                                    "weight":  77,
+                                                    "x":  150,
+                                                    "y":  60,
+                                                    "summary":  "Secondary WASM VM pool executing visualization and reporting actors."
+                                                },
+                                                {
+                                                    "id":  "edge-us",
+                                                    "label":  "Edge PoP US-East",
+                                                    "group":  "edge",
+                                                    "radius":  19,
+                                                    "weight":  86,
+                                                    "x":  -50,
+                                                    "y":  193,
+                                                    "summary":  "Anycast TLS termination node serving North American browser sessions."
+                                                },
+                                                {
+                                                    "id":  "edge-eu",
+                                                    "label":  "Edge PoP EU-West",
+                                                    "group":  "edge",
+                                                    "radius":  18,
+                                                    "weight":  83,
+                                                    "x":  -102,
+                                                    "y":  213,
+                                                    "summary":  "Anycast TLS termination node serving European browser sessions."
+                                                },
+                                                {
+                                                    "id":  "edge-ap",
+                                                    "label":  "Edge PoP AP-South",
+                                                    "group":  "edge",
+                                                    "radius":  16,
+                                                    "weight":  72,
+                                                    "x":  108,
+                                                    "y":  59,
+                                                    "summary":  "Low-latency Asia-Pacific edge POP with Brotli bundle caching."
+                                                },
+                                                {
+                                                    "id":  "cdn-01",
+                                                    "label":  "Immutable CDN",
+                                                    "group":  "edge",
+                                                    "radius":  17,
+                                                    "weight":  79,
+                                                    "x":  124,
+                                                    "y":  101,
+                                                    "summary":  "Serves content-addressed .wasm runtimes and app.wir bytecode."
+                                                },
+                                                {
+                                                    "id":  "waf-01",
+                                                    "label":  "Edge WAF Shield",
+                                                    "group":  "edge",
+                                                    "radius":  16,
+                                                    "weight":  75,
+                                                    "x":  126,
+                                                    "y":  151,
+                                                    "summary":  "Filters malformed requests and rate-limits anomalous burst traffic."
+                                                },
+                                                {
+                                                    "id":  "dns-01",
+                                                    "label":  "Geo Anycast DNS",
+                                                    "group":  "edge",
+                                                    "radius":  14,
+                                                    "weight":  64,
+                                                    "x":  113,
+                                                    "y":  205,
+                                                    "summary":  "Routes global clients to nearest healthy edge PoP."
+                                                },
+                                                {
+                                                    "id":  "cache-01",
+                                                    "label":  "Edge Response Cache",
+                                                    "group":  "edge",
+                                                    "radius":  15,
+                                                    "weight":  69,
+                                                    "x":  37,
+                                                    "y":  115,
+                                                    "summary":  "Short-TTL read-through cache for immutable catalog snapshots."
+                                                },
+                                                {
+                                                    "id":  "brk-01",
+                                                    "label":  "Fetch Broker WASM",
+                                                    "group":  "security",
+                                                    "radius":  22,
+                                                    "weight":  95,
+                                                    "x":  -143,
+                                                    "y":  67,
+                                                    "summary":  "Verus-checked O(1) fetch mediation broker enforcing route plans."
+                                                },
+                                                {
+                                                    "id":  "kms-01",
+                                                    "label":  "Digest KMS Signer",
+                                                    "group":  "security",
+                                                    "radius":  18,
+                                                    "weight":  84,
+                                                    "x":  -189,
+                                                    "y":  48,
+                                                    "summary":  "Issues SHA-256 artifact attestations and verifies capability pins."
+                                                },
+                                                {
+                                                    "id":  "auth-01",
+                                                    "label":  "OIDC Token Mint",
+                                                    "group":  "security",
+                                                    "radius":  19,
+                                                    "weight":  87,
+                                                    "x":  -232,
+                                                    "y":  14,
+                                                    "summary":  "Exchanges user session credentials for short-lived scoped tokens."
+                                                },
+                                                {
+                                                    "id":  "aud-01",
+                                                    "label":  "Immutable Audit Log",
+                                                    "group":  "security",
+                                                    "radius":  17,
+                                                    "weight":  78,
+                                                    "x":  -118,
+                                                    "y":  -16,
+                                                    "summary":  "Append-only ledger recording every approved dispatch and refusal."
+                                                },
+                                                {
+                                                    "id":  "pol-01",
+                                                    "label":  "Origin Policy Gate",
+                                                    "group":  "security",
+                                                    "radius":  16,
+                                                    "weight":  73,
+                                                    "x":  -28,
+                                                    "y":  153,
+                                                    "summary":  "Enforces strict CSP headers and cross-origin allowlists."
+                                                },
+                                                {
+                                                    "id":  "dlp-01",
+                                                    "label":  "Egress DLP Guard",
+                                                    "group":  "security",
+                                                    "radius":  15,
+                                                    "weight":  66,
+                                                    "x":  -70,
+                                                    "y":  180,
+                                                    "summary":  "Inspects outbound gateway payloads against flow-contract sinks."
+                                                },
+                                                {
+                                                    "id":  "sec-01",
+                                                    "label":  "Attestation Verifier",
+                                                    "group":  "security",
+                                                    "radius":  14,
+                                                    "weight":  62,
+                                                    "x":  -123,
+                                                    "y":  195,
+                                                    "summary":  "Validates reproducible source-pin inventories before deployment."
+                                                },
+                                                {
+                                                    "id":  "db-pg",
+                                                    "label":  "Primary Postgres",
+                                                    "group":  "data",
+                                                    "radius":  21,
+                                                    "weight":  91,
+                                                    "x":  -106,
+                                                    "y":  -50,
+                                                    "summary":  "Transactional relational store backing customer and order state."
+                                                },
+                                                {
+                                                    "id":  "db-ro",
+                                                    "label":  "Read Replica Pool",
+                                                    "group":  "data",
+                                                    "radius":  18,
+                                                    "weight":  81,
+                                                    "x":  -125,
+                                                    "y":  -91,
+                                                    "summary":  "Low-latency analytical read replicas serving search \u0026 facets."
+                                                },
+                                                {
+                                                    "id":  "lake-01",
+                                                    "label":  "Parquet Data Lake",
+                                                    "group":  "data",
+                                                    "radius":  19,
+                                                    "weight":  85,
+                                                    "x":  -131,
+                                                    "y":  -139,
+                                                    "summary":  "Columnar object storage retaining historical telemetry partitions."
+                                                },
+                                                {
+                                                    "id":  "strm-01",
+                                                    "label":  "NDJSON Stream Hub",
+                                                    "group":  "data",
+                                                    "radius":  18,
+                                                    "weight":  80,
+                                                    "x":  -122,
+                                                    "y":  -193,
+                                                    "summary":  "Streams bounded real-time NDJSON chunks to subscribed actors."
+                                                },
+                                                {
+                                                    "id":  "idx-01",
+                                                    "label":  "Full-Text Search",
+                                                    "group":  "data",
+                                                    "radius":  16,
+                                                    "weight":  70,
+                                                    "x":  -42,
+                                                    "y":  -107,
+                                                    "summary":  "Inverted index powering sub-10ms catalog and document search."
+                                                },
+                                                {
+                                                    "id":  "vec-01",
+                                                    "label":  "Vector Embedding DB",
+                                                    "group":  "data",
+                                                    "radius":  17,
+                                                    "weight":  76,
+                                                    "x":  -28,
+                                                    "y":  -149,
+                                                    "summary":  "HNSW similarity index serving semantic retrieval queries."
+                                                },
+                                                {
+                                                    "id":  "etl-01",
+                                                    "label":  "CDC Pipeline",
+                                                    "group":  "data",
+                                                    "radius":  15,
+                                                    "weight":  67,
+                                                    "x":  -187,
+                                                    "y":  25,
+                                                    "summary":  "Streams row-level database changes into search and columnar lake."
+                                                },
+                                                {
+                                                    "id":  "ts-01",
+                                                    "label":  "Metrics TimeSeries",
+                                                    "group":  "data",
+                                                    "radius":  16,
+                                                    "weight":  68,
+                                                    "x":  -226,
+                                                    "y":  -13,
+                                                    "summary":  "High-resolution operational metrics store for latency percentiles."
+                                                },
+                                                {
+                                                    "id":  "ai-gw",
+                                                    "label":  "Inference Router",
+                                                    "group":  "ai",
+                                                    "radius":  20,
+                                                    "weight":  90,
+                                                    "x":  -7,
+                                                    "y":  -113,
+                                                    "summary":  "Routes structured tool calls and streaming completions across models."
+                                                },
+                                                {
+                                                    "id":  "ai-emb",
+                                                    "label":  "Embedding Worker",
+                                                    "group":  "ai",
+                                                    "radius":  16,
+                                                    "weight":  73,
+                                                    "x":  19,
+                                                    "y":  -149,
+                                                    "summary":  "Generates dense vector representations for indexed records."
+                                                },
+                                                {
+                                                    "id":  "ai-rag",
+                                                    "label":  "Grounded Retriever",
+                                                    "group":  "ai",
+                                                    "radius":  17,
+                                                    "weight":  78,
+                                                    "x":  58,
+                                                    "y":  -178,
+                                                    "summary":  "Combines BM25 full-text hits with vector neighbors for citations."
+                                                },
+                                                {
+                                                    "id":  "ai-evl",
+                                                    "label":  "Safety Evaluator",
+                                                    "group":  "ai",
+                                                    "radius":  15,
+                                                    "weight":  69,
+                                                    "x":  108,
+                                                    "y":  -196,
+                                                    "summary":  "Checks generated outputs against domain schema and citation policies."
+                                                },
+                                                {
+                                                    "id":  "ai-chk",
+                                                    "label":  "Schema Guard",
+                                                    "group":  "ai",
+                                                    "radius":  15,
+                                                    "weight":  65,
+                                                    "x":  71,
+                                                    "y":  -85,
+                                                    "summary":  "Validates structured JSON model outputs before actor delivery."
+                                                },
+                                                {
+                                                    "id":  "ai-mem",
+                                                    "label":  "Session Context",
+                                                    "group":  "ai",
+                                                    "radius":  14,
+                                                    "weight":  61,
+                                                    "x":  114,
+                                                    "y":  -94,
+                                                    "summary":  "Bounded short-term conversation state isolated per tenant."
+                                                },
+                                                {
+                                                    "id":  "obs-01",
+                                                    "label":  "Trace Collector",
+                                                    "group":  "core",
+                                                    "radius":  15,
+                                                    "weight":  66,
+                                                    "x":  134,
+                                                    "y":  127,
+                                                    "summary":  "Aggregates OpenTelemetry spans across gateway and broker boundaries."
+                                                },
+                                                {
+                                                    "id":  "mon-01",
+                                                    "label":  "SLA Alert Engine",
+                                                    "group":  "edge",
+                                                    "radius":  14,
+                                                    "weight":  60,
+                                                    "x":  195,
+                                                    "y":  106,
+                                                    "summary":  "Triggers pager alerts when P99 latency or error budgets degrade."
+                                                },
+                                                {
+                                                    "id":  "bkp-01",
+                                                    "label":  "Encrypted Snapshots",
+                                                    "group":  "data",
+                                                    "radius":  14,
+                                                    "weight":  58,
+                                                    "x":  -109,
+                                                    "y":  -6,
+                                                    "summary":  "Hourly encrypted point-in-time backups across sovereign regions."
+                                                }
+                                            ],
+                                  "links":  [
+                                                {
+                                                    "id":  "mesh-e-1",
+                                                    "source":  "dns-01",
+                                                    "target":  "edge-us",
+                                                    "weight":  9,
+                                                    "label":  "anycast"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-2",
+                                                    "source":  "dns-01",
+                                                    "target":  "edge-eu",
+                                                    "weight":  8,
+                                                    "label":  "anycast"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-3",
+                                                    "source":  "dns-01",
+                                                    "target":  "edge-ap",
+                                                    "weight":  6,
+                                                    "label":  "anycast"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-4",
+                                                    "source":  "edge-us",
+                                                    "target":  "waf-01",
+                                                    "weight":  10,
+                                                    "label":  "https/3"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-5",
+                                                    "source":  "edge-eu",
+                                                    "target":  "waf-01",
+                                                    "weight":  9,
+                                                    "label":  "https/3"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-6",
+                                                    "source":  "edge-ap",
+                                                    "target":  "waf-01",
+                                                    "weight":  7,
+                                                    "label":  "https/3"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-7",
+                                                    "source":  "edge-us",
+                                                    "target":  "cdn-01",
+                                                    "weight":  8,
+                                                    "label":  "wasm-fetch"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-8",
+                                                    "source":  "edge-eu",
+                                                    "target":  "cdn-01",
+                                                    "weight":  7,
+                                                    "label":  "wasm-fetch"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-9",
+                                                    "source":  "edge-ap",
+                                                    "target":  "cdn-01",
+                                                    "weight":  6,
+                                                    "label":  "wasm-fetch"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-10",
+                                                    "source":  "waf-01",
+                                                    "target":  "gw-core",
+                                                    "weight":  12,
+                                                    "label":  "tls-1.3"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-11",
+                                                    "source":  "waf-01",
+                                                    "target":  "cache-01",
+                                                    "weight":  7,
+                                                    "label":  "cache-hit"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-12",
+                                                    "source":  "cache-01",
+                                                    "target":  "gw-core",
+                                                    "weight":  5,
+                                                    "label":  "miss"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-13",
+                                                    "source":  "gw-core",
+                                                    "target":  "brk-01",
+                                                    "weight":  12,
+                                                    "label":  "mediate"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-14",
+                                                    "source":  "gw-core",
+                                                    "target":  "auth-01",
+                                                    "weight":  10,
+                                                    "label":  "verify-jwt"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-15",
+                                                    "source":  "gw-core",
+                                                    "target":  "sched-01",
+                                                    "weight":  11,
+                                                    "label":  "dispatch"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-16",
+                                                    "source":  "gw-core",
+                                                    "target":  "pol-01",
+                                                    "weight":  8,
+                                                    "label":  "csp-check"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-17",
+                                                    "source":  "brk-01",
+                                                    "target":  "aud-01",
+                                                    "weight":  9,
+                                                    "label":  "log-grant"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-18",
+                                                    "source":  "brk-01",
+                                                    "target":  "dlp-01",
+                                                    "weight":  7,
+                                                    "label":  "sink-check"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-19",
+                                                    "source":  "brk-01",
+                                                    "target":  "kms-01",
+                                                    "weight":  8,
+                                                    "label":  "pin-verify"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-20",
+                                                    "source":  "brk-01",
+                                                    "target":  "db-ro",
+                                                    "weight":  8,
+                                                    "label":  "query"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-21",
+                                                    "source":  "brk-01",
+                                                    "target":  "strm-01",
+                                                    "weight":  9,
+                                                    "label":  "ndjson"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-22",
+                                                    "source":  "brk-01",
+                                                    "target":  "ai-gw",
+                                                    "weight":  9,
+                                                    "label":  "tool-call"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-23",
+                                                    "source":  "auth-01",
+                                                    "target":  "kms-01",
+                                                    "weight":  7,
+                                                    "label":  "sign-key"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-24",
+                                                    "source":  "auth-01",
+                                                    "target":  "aud-01",
+                                                    "weight":  6,
+                                                    "label":  "login-log"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-25",
+                                                    "source":  "pol-01",
+                                                    "target":  "sec-01",
+                                                    "weight":  6,
+                                                    "label":  "inventory"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-26",
+                                                    "source":  "sec-01",
+                                                    "target":  "cfg-01",
+                                                    "weight":  7,
+                                                    "label":  "policy-v3"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-27",
+                                                    "source":  "cfg-01",
+                                                    "target":  "brk-01",
+                                                    "weight":  8,
+                                                    "label":  "compile-plan"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-28",
+                                                    "source":  "cfg-01",
+                                                    "target":  "reg-01",
+                                                    "weight":  6,
+                                                    "label":  "publish"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-29",
+                                                    "source":  "sched-01",
+                                                    "target":  "rt-01",
+                                                    "weight":  10,
+                                                    "label":  "exec-wir"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-30",
+                                                    "source":  "sched-01",
+                                                    "target":  "rt-02",
+                                                    "weight":  9,
+                                                    "label":  "exec-wir"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-31",
+                                                    "source":  "sched-01",
+                                                    "target":  "bus-01",
+                                                    "weight":  10,
+                                                    "label":  "state-diff"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-32",
+                                                    "source":  "rt-01",
+                                                    "target":  "bus-01",
+                                                    "weight":  8,
+                                                    "label":  "write-cap"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-33",
+                                                    "source":  "rt-02",
+                                                    "target":  "bus-01",
+                                                    "weight":  7,
+                                                    "label":  "write-cap"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-34",
+                                                    "source":  "rt-01",
+                                                    "target":  "brk-01",
+                                                    "weight":  9,
+                                                    "label":  "effect-req"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-35",
+                                                    "source":  "rt-02",
+                                                    "target":  "brk-01",
+                                                    "weight":  8,
+                                                    "label":  "effect-req"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-36",
+                                                    "source":  "reg-01",
+                                                    "target":  "cdn-01",
+                                                    "weight":  6,
+                                                    "label":  "digest-pin"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-37",
+                                                    "source":  "reg-01",
+                                                    "target":  "sched-01",
+                                                    "weight":  6,
+                                                    "label":  "route-map"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-38",
+                                                    "source":  "bus-01",
+                                                    "target":  "strm-01",
+                                                    "weight":  8,
+                                                    "label":  "live-push"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-39",
+                                                    "source":  "bus-01",
+                                                    "target":  "obs-01",
+                                                    "weight":  6,
+                                                    "label":  "span"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-40",
+                                                    "source":  "db-pg",
+                                                    "target":  "db-ro",
+                                                    "weight":  11,
+                                                    "label":  "wal-sync"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-41",
+                                                    "source":  "db-pg",
+                                                    "target":  "etl-01",
+                                                    "weight":  9,
+                                                    "label":  "cdc-log"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-42",
+                                                    "source":  "db-pg",
+                                                    "target":  "bkp-01",
+                                                    "weight":  6,
+                                                    "label":  "snapshot"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-43",
+                                                    "source":  "etl-01",
+                                                    "target":  "idx-01",
+                                                    "weight":  8,
+                                                    "label":  "index-doc"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-44",
+                                                    "source":  "etl-01",
+                                                    "target":  "lake-01",
+                                                    "weight":  9,
+                                                    "label":  "parquet"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-45",
+                                                    "source":  "etl-01",
+                                                    "target":  "ai-emb",
+                                                    "weight":  7,
+                                                    "label":  "embed-job"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-46",
+                                                    "source":  "ai-emb",
+                                                    "target":  "vec-01",
+                                                    "weight":  8,
+                                                    "label":  "upsert"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-47",
+                                                    "source":  "ai-gw",
+                                                    "target":  "ai-rag",
+                                                    "weight":  9,
+                                                    "label":  "retrieve"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-48",
+                                                    "source":  "ai-gw",
+                                                    "target":  "ai-evl",
+                                                    "weight":  7,
+                                                    "label":  "guardrail"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-49",
+                                                    "source":  "ai-gw",
+                                                    "target":  "ai-chk",
+                                                    "weight":  8,
+                                                    "label":  "validate"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-50",
+                                                    "source":  "ai-gw",
+                                                    "target":  "ai-mem",
+                                                    "weight":  6,
+                                                    "label":  "context"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-51",
+                                                    "source":  "ai-rag",
+                                                    "target":  "vec-01",
+                                                    "weight":  9,
+                                                    "label":  "ann-search"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-52",
+                                                    "source":  "ai-rag",
+                                                    "target":  "idx-01",
+                                                    "weight":  8,
+                                                    "label":  "bm25"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-53",
+                                                    "source":  "ai-evl",
+                                                    "target":  "aud-01",
+                                                    "weight":  5,
+                                                    "label":  "verdict"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-54",
+                                                    "source":  "ai-chk",
+                                                    "target":  "rt-01",
+                                                    "weight":  6,
+                                                    "label":  "typed-json"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-55",
+                                                    "source":  "strm-01",
+                                                    "target":  "edge-us",
+                                                    "weight":  7,
+                                                    "label":  "stream"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-56",
+                                                    "source":  "strm-01",
+                                                    "target":  "edge-eu",
+                                                    "weight":  6,
+                                                    "label":  "stream"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-57",
+                                                    "source":  "gw-core",
+                                                    "target":  "db-pg",
+                                                    "weight":  9,
+                                                    "label":  "mutation"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-58",
+                                                    "source":  "db-ro",
+                                                    "target":  "idx-01",
+                                                    "weight":  5,
+                                                    "label":  "hydrate"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-59",
+                                                    "source":  "lake-01",
+                                                    "target":  "ts-01",
+                                                    "weight":  6,
+                                                    "label":  "rollup"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-60",
+                                                    "source":  "obs-01",
+                                                    "target":  "ts-01",
+                                                    "weight":  8,
+                                                    "label":  "metrics"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-61",
+                                                    "source":  "ts-01",
+                                                    "target":  "mon-01",
+                                                    "weight":  7,
+                                                    "label":  "sla-eval"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-62",
+                                                    "source":  "mon-01",
+                                                    "target":  "aud-01",
+                                                    "weight":  5,
+                                                    "label":  "incident"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-63",
+                                                    "source":  "obs-01",
+                                                    "target":  "lake-01",
+                                                    "weight":  6,
+                                                    "label":  "archive"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-64",
+                                                    "source":  "dlp-01",
+                                                    "target":  "aud-01",
+                                                    "weight":  6,
+                                                    "label":  "dlp-event"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-65",
+                                                    "source":  "cdn-01",
+                                                    "target":  "sec-01",
+                                                    "weight":  5,
+                                                    "label":  "sha256"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-66",
+                                                    "source":  "rt-02",
+                                                    "target":  "ai-gw",
+                                                    "weight":  6,
+                                                    "label":  "prompt"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-67",
+                                                    "source":  "cache-01",
+                                                    "target":  "db-ro",
+                                                    "weight":  6,
+                                                    "label":  "refresh"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-68",
+                                                    "source":  "ai-mem",
+                                                    "target":  "db-pg",
+                                                    "weight":  5,
+                                                    "label":  "persist"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-69",
+                                                    "source":  "pol-01",
+                                                    "target":  "waf-01",
+                                                    "weight":  7,
+                                                    "label":  "rules"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-70",
+                                                    "source":  "kms-01",
+                                                    "target":  "bkp-01",
+                                                    "weight":  5,
+                                                    "label":  "envelope-key"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-71",
+                                                    "source":  "mon-01",
+                                                    "target":  "gw-core",
+                                                    "weight":  5,
+                                                    "label":  "circuit-brk"
+                                                },
+                                                {
+                                                    "id":  "mesh-e-72",
+                                                    "source":  "strm-01",
+                                                    "target":  "ts-01",
+                                                    "weight":  5,
+                                                    "label":  "lag-metric"
+                                                }
+                                            ]
+                              },
+                     "citations":  {
+                                       "dataset_id":  "citations",
+                                       "title":  "AI, Systems \u0026 Formal Verification Citation Graph",
+                                       "subtitle":  "42 foundational papers and 66 citation/extension relationships across AI, Systems, Security, Core, and Research.",
+                                       "groups":  [
+                                                      "ai",
+                                                      "systems",
+                                                      "security",
+                                                      "core",
+                                                      "research"
+                                                  ],
+                                       "nodes":  [
+                                                     {
+                                                         "id":  "p-att",
+                                                         "label":  "Attention Is All You Need",
+                                                         "group":  "ai",
+                                                         "radius":  24,
+                                                         "weight":  99,
+                                                         "x":  65,
+                                                         "y":  -62,
+                                                         "summary":  "Foundational Transformer architecture replacing recurrence with multi-head self-attention."
+                                                     },
+                                                     {
+                                                         "id":  "p-bert",
+                                                         "label":  "BERT Pretraining",
+                                                         "group":  "ai",
+                                                         "radius":  20,
+                                                         "weight":  91,
+                                                         "x":  107,
+                                                         "y":  -69,
+                                                         "summary":  "Bidirectional masked language modeling establishing transfer learning across NLP."
+                                                     },
+                                                     {
+                                                         "id":  "p-gpt",
+                                                         "label":  "Autoregressive Scaling",
+                                                         "group":  "ai",
+                                                         "radius":  21,
+                                                         "weight":  94,
+                                                         "x":  152,
+                                                         "y":  -61,
+                                                         "summary":  "Demonstrates predictable power-law loss scaling across compute, data, and parameters."
+                                                     },
+                                                     {
+                                                         "id":  "p-rag",
+                                                         "label":  "Retrieval-Augmented Gen",
+                                                         "group":  "ai",
+                                                         "radius":  19,
+                                                         "weight":  88,
+                                                         "x":  197,
+                                                         "y":  -38,
+                                                         "summary":  "Grounds neural generation in nonparametric dense passage retrieval indexes."
+                                                     },
+                                                     {
+                                                         "id":  "p-lora",
+                                                         "label":  "LoRA Low-Rank Adapt",
+                                                         "group":  "ai",
+                                                         "radius":  18,
+                                                         "weight":  85,
+                                                         "x":  238,
+                                                         "y":  0,
+                                                         "summary":  "Injects trainable rank-decomposition matrices for memory-efficient fine-tuning."
+                                                     },
+                                                     {
+                                                         "id":  "p-flash",
+                                                         "label":  "FlashAttention IO-Aware",
+                                                         "group":  "systems",
+                                                         "radius":  21,
+                                                         "weight":  93,
+                                                         "x":  15,
+                                                         "y":  124,
+                                                         "summary":  "Tiles attention blocks inside SRAM to cut HBM memory traffic and speed up long contexts."
+                                                     },
+                                                     {
+                                                         "id":  "p-vllm",
+                                                         "label":  "PagedAttention Serving",
+                                                         "group":  "systems",
+                                                         "radius":  19,
+                                                         "weight":  89,
+                                                         "x":  -11,
+                                                         "y":  162,
+                                                         "summary":  "Applies virtual-memory paging to KV caches for near-zero fragmentation in LLM serving."
+                                                     },
+                                                     {
+                                                         "id":  "p-moe",
+                                                         "label":  "Sparse Mixture of Experts",
+                                                         "group":  "ai",
+                                                         "radius":  19,
+                                                         "weight":  87,
+                                                         "x":  168,
+                                                         "y":  107,
+                                                         "summary":  "Routes tokens dynamically to specialized feed-forward sub-networks."
+                                                     },
+                                                     {
+                                                         "id":  "p-dpo",
+                                                         "label":  "Direct Preference Opt",
+                                                         "group":  "research",
+                                                         "radius":  18,
+                                                         "weight":  84,
+                                                         "x":  207,
+                                                         "y":  -112,
+                                                         "summary":  "Replaces explicit RLHF reward models with closed-form preference classification."
+                                                     },
+                                                     {
+                                                         "id":  "p-cot",
+                                                         "label":  "Chain-of-Thought Reason",
+                                                         "group":  "research",
+                                                         "radius":  18,
+                                                         "weight":  86,
+                                                         "x":  -53,
+                                                         "y":  -111,
+                                                         "summary":  "Elicits multi-step symbolic and arithmetic reasoning via intermediate scratchpads."
+                                                     },
+                                                     {
+                                                         "id":  "p-spec",
+                                                         "label":  "Speculative Decoding",
+                                                         "group":  "systems",
+                                                         "radius":  17,
+                                                         "weight":  80,
+                                                         "x":  124,
+                                                         "y":  101,
+                                                         "summary":  "Uses a fast draft model verified in parallel by a target model for lossless speedup."
+                                                     },
+                                                     {
+                                                         "id":  "p-quant",
+                                                         "label":  "4-Bit Activation Quant",
+                                                         "group":  "systems",
+                                                         "radius":  17,
+                                                         "weight":  79,
+                                                         "x":  126,
+                                                         "y":  151,
+                                                         "summary":  "Preserves salient outlier channels to compress weights with minimal perplexity loss."
+                                                     },
+                                                     {
+                                                         "id":  "p-wasm",
+                                                         "label":  "WebAssembly Formal Spec",
+                                                         "group":  "core",
+                                                         "radius":  22,
+                                                         "weight":  95,
+                                                         "x":  -212,
+                                                         "y":  -99,
+                                                         "summary":  "Defines safe, portable, statically typed stack-machine bytecode with linear memory."
+                                                     },
+                                                     {
+                                                         "id":  "p-cap",
+                                                         "label":  "Object Capabilities",
+                                                         "group":  "security",
+                                                         "radius":  21,
+                                                         "weight":  92,
+                                                         "x":  -98,
+                                                         "y":  71,
+                                                         "summary":  "Unifies designation and authority to eliminate confused-deputy privilege escalation."
+                                                     },
+                                                     {
+                                                         "id":  "p-verus",
+                                                         "label":  "Verus Rust Verification",
+                                                         "group":  "security",
+                                                         "radius":  20,
+                                                         "weight":  90,
+                                                         "x":  -143,
+                                                         "y":  67,
+                                                         "summary":  "Linear-type SMT verification for Rust systems code without separate extraction."
+                                                     },
+                                                     {
+                                                         "id":  "p-ifc",
+                                                         "label":  "Noninterference \u0026 IFC",
+                                                         "group":  "security",
+                                                         "radius":  19,
+                                                         "weight":  86,
+                                                         "x":  -189,
+                                                         "y":  48,
+                                                         "summary":  "Formalizes information-flow bounds between secret sources and public sinks."
+                                                     },
+                                                     {
+                                                         "id":  "p-ses",
+                                                         "label":  "Hardened JS / SES",
+                                                         "group":  "security",
+                                                         "radius":  17,
+                                                         "weight":  77,
+                                                         "x":  -232,
+                                                         "y":  14,
+                                                         "summary":  "Freezes primordial prototypes to isolate mutually untrusted JS compartments."
+                                                     },
+                                                     {
+                                                         "id":  "p-vdom",
+                                                         "label":  "Incremental DOM Diffing",
+                                                         "group":  "core",
+                                                         "radius":  17,
+                                                         "weight":  76,
+                                                         "x":  -22,
+                                                         "y":  -117,
+                                                         "summary":  "Minimizes browser layout thrash by computing compact tree patch operations."
+                                                     },
+                                                     {
+                                                         "id":  "p-act",
+                                                         "label":  "Actor Concurrency Model",
+                                                         "group":  "core",
+                                                         "radius":  19,
+                                                         "weight":  85,
+                                                         "x":  -155,
+                                                         "y":  20,
+                                                         "summary":  "Encapsulates private state behind asynchronous message passing."
+                                                     },
+                                                     {
+                                                         "id":  "p-d3",
+                                                         "label":  "D3 Data-Driven Docs",
+                                                         "group":  "core",
+                                                         "radius":  20,
+                                                         "weight":  88,
+                                                         "x":  -193,
+                                                         "y":  -11,
+                                                         "summary":  "Binds declarative data transformations to SVG/Canvas visual encodings."
+                                                     },
+                                                     {
+                                                         "id":  "p-verl",
+                                                         "label":  "Velocity Verlet Forces",
+                                                         "group":  "research",
+                                                         "radius":  17,
+                                                         "weight":  78,
+                                                         "x":  -15,
+                                                         "y":  -230,
+                                                         "summary":  "Symplectic integrator powering stable interactive force-directed graph layouts."
+                                                     },
+                                                     {
+                                                         "id":  "p-bh",
+                                                         "label":  "Barnes-Hut Quadtree",
+                                                         "group":  "research",
+                                                         "radius":  17,
+                                                         "weight":  75,
+                                                         "x":  14,
+                                                         "y":  -116,
+                                                         "summary":  "Approximates N-body repulsion in O(N log N) using spatial hierarchy."
+                                                     },
+                                                     {
+                                                         "id":  "p-sank",
+                                                         "label":  "Energy Sankey Layouts",
+                                                         "group":  "research",
+                                                         "radius":  16,
+                                                         "weight":  72,
+                                                         "x":  48,
+                                                         "y":  -146,
+                                                         "summary":  "Flow-conserving layered DAG crossing minimization for weighted ribbons."
+                                                     },
+                                                     {
+                                                         "id":  "p-crdt",
+                                                         "label":  "Conflict-Free Replicated",
+                                                         "group":  "systems",
+                                                         "radius":  18,
+                                                         "weight":  82,
+                                                         "x":  24,
+                                                         "y":  190,
+                                                         "summary":  "Convergent algebraic state types enabling offline-first collaborative editing."
+                                                     },
+                                                     {
+                                                         "id":  "p-lsm",
+                                                         "label":  "LSM Storage Engines",
+                                                         "group":  "systems",
+                                                         "radius":  16,
+                                                         "weight":  74,
+                                                         "x":  -15,
+                                                         "y":  228,
+                                                         "summary":  "Write-optimized sorted-run storage powering modern telemetry and KV stores."
+                                                     },
+                                                     {
+                                                         "id":  "p-hnsw",
+                                                         "label":  "HNSW Vector Graphs",
+                                                         "group":  "research",
+                                                         "radius":  18,
+                                                         "weight":  83,
+                                                         "x":  89,
+                                                         "y":  -73,
+                                                         "summary":  "Hierarchical navigable small-world graphs for sub-millisecond ANN search."
+                                                     },
+                                                     {
+                                                         "id":  "p-rust",
+                                                         "label":  "Ownership \u0026 Borrowing",
+                                                         "group":  "core",
+                                                         "radius":  20,
+                                                         "weight":  89,
+                                                         "x":  -28,
+                                                         "y":  -149,
+                                                         "summary":  "Affine type system guaranteeing memory safety and data-race freedom at compile time."
+                                                     },
+                                                     {
+                                                         "id":  "p-smt",
+                                                         "label":  "Z3 SMT Solving",
+                                                         "group":  "security",
+                                                         "radius":  18,
+                                                         "weight":  81,
+                                                         "x":  -34,
+                                                         "y":  186,
+                                                         "summary":  "Satisfiability modulo theories solver discharging automated proof obligations."
+                                                     },
+                                                     {
+                                                         "id":  "p-csp",
+                                                         "label":  "Strict CSP \u0026 Trusted Types",
+                                                         "group":  "security",
+                                                         "radius":  16,
+                                                         "weight":  73,
+                                                         "x":  -82,
+                                                         "y":  211,
+                                                         "summary":  "Browser defense-in-depth mitigating XSS and unapproved script evaluation."
+                                                     },
+                                                     {
+                                                         "id":  "p-wasi",
+                                                         "label":  "WASI Component Model",
+                                                         "group":  "core",
+                                                         "radius":  18,
+                                                         "weight":  80,
+                                                         "x":  -110,
+                                                         "y":  -28,
+                                                         "summary":  "Interface-typed capability boundaries for modular cross-language WebAssembly."
+                                                     },
+                                                     {
+                                                         "id":  "p-trit",
+                                                         "label":  "Triton GPU Kernels",
+                                                         "group":  "systems",
+                                                         "radius":  16,
+                                                         "weight":  75,
+                                                         "x":  72,
+                                                         "y":  131,
+                                                         "summary":  "Block-level Python DSL compiling fused matrix and attention kernels."
+                                                     },
+                                                     {
+                                                         "id":  "p-ring",
+                                                         "label":  "Ring Attention Context",
+                                                         "group":  "systems",
+                                                         "radius":  16,
+                                                         "weight":  73,
+                                                         "x":  58,
+                                                         "y":  178,
+                                                         "summary":  "Distributes million-token attention across devices overlapping comm and compute."
+                                                     },
+                                                     {
+                                                         "id":  "p-tool",
+                                                         "label":  "Tool-Augmented Agents",
+                                                         "group":  "ai",
+                                                         "radius":  18,
+                                                         "weight":  84,
+                                                         "x":  220,
+                                                         "y":  42,
+                                                         "summary":  "Interleaves reasoning traces with typed external API execution."
+                                                     },
+                                                     {
+                                                         "id":  "p-eval",
+                                                         "label":  "Deterministic Evals",
+                                                         "group":  "research",
+                                                         "radius":  15,
+                                                         "weight":  69,
+                                                         "x":  71,
+                                                         "y":  -85,
+                                                         "summary":  "Reproducible benchmark harnesses verifying accuracy and latency regressions."
+                                                     },
+                                                     {
+                                                         "id":  "p-clip",
+                                                         "label":  "Multimodal Contrastive",
+                                                         "group":  "ai",
+                                                         "radius":  17,
+                                                         "weight":  77,
+                                                         "x":  125,
+                                                         "y":  80,
+                                                         "summary":  "Aligns image and text embeddings in a shared metric space."
+                                                     },
+                                                     {
+                                                         "id":  "p-diff",
+                                                         "label":  "Latent Diffusion Models",
+                                                         "group":  "ai",
+                                                         "radius":  18,
+                                                         "weight":  81,
+                                                         "x":  134,
+                                                         "y":  127,
+                                                         "summary":  "Iterative denoising in compressed perceptual latent spaces."
+                                                     },
+                                                     {
+                                                         "id":  "p-zero",
+                                                         "label":  "Zero-Copy Binary Wire",
+                                                         "group":  "systems",
+                                                         "radius":  16,
+                                                         "weight":  71,
+                                                         "x":  195,
+                                                         "y":  106,
+                                                         "summary":  "Compact length-prefixed binary IR minimizing serialization overhead."
+                                                     },
+                                                     {
+                                                         "id":  "p-grad",
+                                                         "label":  "Graph Neural Networks",
+                                                         "group":  "research",
+                                                         "radius":  16,
+                                                         "weight":  74,
+                                                         "x":  -28,
+                                                         "y":  -105,
+                                                         "summary":  "Message-passing neural architectures operating directly on graph topologies."
+                                                     },
+                                                     {
+                                                         "id":  "p-type",
+                                                         "label":  "Refinement Types",
+                                                         "group":  "security",
+                                                         "radius":  17,
+                                                         "weight":  78,
+                                                         "x":  -78,
+                                                         "y":  124,
+                                                         "summary":  "Attaches logical predicates to static types checked at compile time."
+                                                     },
+                                                     {
+                                                         "id":  "p-sand",
+                                                         "label":  "Browser Site Isolation",
+                                                         "group":  "security",
+                                                         "radius":  16,
+                                                         "weight":  74,
+                                                         "x":  -125,
+                                                         "y":  134,
+                                                         "summary":  "Process-per-origin containment protecting cross-site memory from side channels."
+                                                     },
+                                                     {
+                                                         "id":  "p-viz",
+                                                         "label":  "Grammar of Graphics",
+                                                         "group":  "core",
+                                                         "radius":  18,
+                                                         "weight":  82,
+                                                         "x":  -178,
+                                                         "y":  -129,
+                                                         "summary":  "Orthogonal specification of data, marks, scales, coordinates, and guides."
+                                                     },
+                                                     {
+                                                         "id":  "p-perf",
+                                                         "label":  "Frame-Budget Rendering",
+                                                         "group":  "systems",
+                                                         "radius":  15,
+                                                         "weight":  68,
+                                                         "x":  13,
+                                                         "y":  106,
+                                                         "summary":  "Scheduling layout, physics, and rasterization within 16.6 ms budgets."
+                                                     }
+                                                 ],
+                                       "links":  [
+                                                     {
+                                                         "id":  "citations-e-1",
+                                                         "source":  "p-bert",
+                                                         "target":  "p-att",
+                                                         "weight":  11,
+                                                         "label":  "extends"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-2",
+                                                         "source":  "p-gpt",
+                                                         "target":  "p-att",
+                                                         "weight":  12,
+                                                         "label":  "scales"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-3",
+                                                         "source":  "p-moe",
+                                                         "target":  "p-att",
+                                                         "weight":  9,
+                                                         "label":  "sparsifies"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-4",
+                                                         "source":  "p-flash",
+                                                         "target":  "p-att",
+                                                         "weight":  11,
+                                                         "label":  "accelerates"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-5",
+                                                         "source":  "p-vllm",
+                                                         "target":  "p-flash",
+                                                         "weight":  9,
+                                                         "label":  "pairs"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-6",
+                                                         "source":  "p-vllm",
+                                                         "target":  "p-gpt",
+                                                         "weight":  10,
+                                                         "label":  "serves"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-7",
+                                                         "source":  "p-rag",
+                                                         "target":  "p-bert",
+                                                         "weight":  8,
+                                                         "label":  "retrieves"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-8",
+                                                         "source":  "p-rag",
+                                                         "target":  "p-hnsw",
+                                                         "weight":  9,
+                                                         "label":  "indexes"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-9",
+                                                         "source":  "p-rag",
+                                                         "target":  "p-gpt",
+                                                         "weight":  9,
+                                                         "label":  "grounds"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-10",
+                                                         "source":  "p-lora",
+                                                         "target":  "p-gpt",
+                                                         "weight":  9,
+                                                         "label":  "adapts"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-11",
+                                                         "source":  "p-dpo",
+                                                         "target":  "p-gpt",
+                                                         "weight":  9,
+                                                         "label":  "aligns"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-12",
+                                                         "source":  "p-cot",
+                                                         "target":  "p-gpt",
+                                                         "weight":  10,
+                                                         "label":  "prompts"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-13",
+                                                         "source":  "p-tool",
+                                                         "target":  "p-cot",
+                                                         "weight":  9,
+                                                         "label":  "extends"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-14",
+                                                         "source":  "p-tool",
+                                                         "target":  "p-rag",
+                                                         "weight":  8,
+                                                         "label":  "combines"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-15",
+                                                         "source":  "p-tool",
+                                                         "target":  "p-cap",
+                                                         "weight":  7,
+                                                         "label":  "constrains"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-16",
+                                                         "source":  "p-spec",
+                                                         "target":  "p-vllm",
+                                                         "weight":  8,
+                                                         "label":  "speeds"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-17",
+                                                         "source":  "p-quant",
+                                                         "target":  "p-vllm",
+                                                         "weight":  8,
+                                                         "label":  "compresses"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-18",
+                                                         "source":  "p-ring",
+                                                         "target":  "p-flash",
+                                                         "weight":  8,
+                                                         "label":  "distributes"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-19",
+                                                         "source":  "p-trit",
+                                                         "target":  "p-flash",
+                                                         "weight":  8,
+                                                         "label":  "implements"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-20",
+                                                         "source":  "p-clip",
+                                                         "target":  "p-att",
+                                                         "weight":  8,
+                                                         "label":  "applies"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-21",
+                                                         "source":  "p-diff",
+                                                         "target":  "p-clip",
+                                                         "weight":  8,
+                                                         "label":  "conditions"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-22",
+                                                         "source":  "p-eval",
+                                                         "target":  "p-cot",
+                                                         "weight":  6,
+                                                         "label":  "measures"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-23",
+                                                         "source":  "p-eval",
+                                                         "target":  "p-tool",
+                                                         "weight":  7,
+                                                         "label":  "tests"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-24",
+                                                         "source":  "p-grad",
+                                                         "target":  "p-att",
+                                                         "weight":  7,
+                                                         "label":  "attention"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-25",
+                                                         "source":  "p-hnsw",
+                                                         "target":  "p-lsm",
+                                                         "weight":  6,
+                                                         "label":  "persists"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-26",
+                                                         "source":  "p-verus",
+                                                         "target":  "p-rust",
+                                                         "weight":  11,
+                                                         "label":  "verifies"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-27",
+                                                         "source":  "p-verus",
+                                                         "target":  "p-smt",
+                                                         "weight":  10,
+                                                         "label":  "discharges"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-28",
+                                                         "source":  "p-verus",
+                                                         "target":  "p-type",
+                                                         "weight":  8,
+                                                         "label":  "refines"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-29",
+                                                         "source":  "p-verus",
+                                                         "target":  "p-cap",
+                                                         "weight":  8,
+                                                         "label":  "proves"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-30",
+                                                         "source":  "p-ifc",
+                                                         "target":  "p-cap",
+                                                         "weight":  9,
+                                                         "label":  "enforces"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-31",
+                                                         "source":  "p-ifc",
+                                                         "target":  "p-type",
+                                                         "weight":  8,
+                                                         "label":  "tracks"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-32",
+                                                         "source":  "p-wasm",
+                                                         "target":  "p-rust",
+                                                         "weight":  9,
+                                                         "label":  "targets"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-33",
+                                                         "source":  "p-wasm",
+                                                         "target":  "p-wasi",
+                                                         "weight":  10,
+                                                         "label":  "extends"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-34",
+                                                         "source":  "p-wasm",
+                                                         "target":  "p-sand",
+                                                         "weight":  9,
+                                                         "label":  "isolates"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-35",
+                                                         "source":  "p-wasi",
+                                                         "target":  "p-cap",
+                                                         "weight":  9,
+                                                         "label":  "capabilities"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-36",
+                                                         "source":  "p-ses",
+                                                         "target":  "p-cap",
+                                                         "weight":  9,
+                                                         "label":  "js-caps"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-37",
+                                                         "source":  "p-csp",
+                                                         "target":  "p-sand",
+                                                         "weight":  8,
+                                                         "label":  "hardens"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-38",
+                                                         "source":  "p-csp",
+                                                         "target":  "p-wasm",
+                                                         "weight":  7,
+                                                         "label":  "wasm-eval"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-39",
+                                                         "source":  "p-act",
+                                                         "target":  "p-cap",
+                                                         "weight":  9,
+                                                         "label":  "isolates"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-40",
+                                                         "source":  "p-act",
+                                                         "target":  "p-wasm",
+                                                         "weight":  8,
+                                                         "label":  "compiles"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-41",
+                                                         "source":  "p-act",
+                                                         "target":  "p-vdom",
+                                                         "weight":  7,
+                                                         "label":  "patches"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-42",
+                                                         "source":  "p-vdom",
+                                                         "target":  "p-zero",
+                                                         "weight":  8,
+                                                         "label":  "binary-ir"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-43",
+                                                         "source":  "p-zero",
+                                                         "target":  "p-wasm",
+                                                         "weight":  8,
+                                                         "label":  "decodes"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-44",
+                                                         "source":  "p-d3",
+                                                         "target":  "p-viz",
+                                                         "weight":  11,
+                                                         "label":  "realizes"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-45",
+                                                         "source":  "p-d3",
+                                                         "target":  "p-verl",
+                                                         "weight":  9,
+                                                         "label":  "simulates"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-46",
+                                                         "source":  "p-d3",
+                                                         "target":  "p-bh",
+                                                         "weight":  8,
+                                                         "label":  "accelerates"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-47",
+                                                         "source":  "p-d3",
+                                                         "target":  "p-sank",
+                                                         "weight":  8,
+                                                         "label":  "layouts"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-48",
+                                                         "source":  "p-verl",
+                                                         "target":  "p-bh",
+                                                         "weight":  9,
+                                                         "label":  "repulsion"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-49",
+                                                         "source":  "p-verl",
+                                                         "target":  "p-perf",
+                                                         "weight":  7,
+                                                         "label":  "60fps"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-50",
+                                                         "source":  "p-vdom",
+                                                         "target":  "p-perf",
+                                                         "weight":  7,
+                                                         "label":  "budgets"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-51",
+                                                         "source":  "p-crdt",
+                                                         "target":  "p-act",
+                                                         "weight":  7,
+                                                         "label":  "replicates"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-52",
+                                                         "source":  "p-crdt",
+                                                         "target":  "p-lsm",
+                                                         "weight":  6,
+                                                         "label":  "logs"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-53",
+                                                         "source":  "p-sank",
+                                                         "target":  "p-viz",
+                                                         "weight":  7,
+                                                         "label":  "encodes"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-54",
+                                                         "source":  "p-grad",
+                                                         "target":  "p-bh",
+                                                         "weight":  5,
+                                                         "label":  "spatial"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-55",
+                                                         "source":  "p-rust",
+                                                         "target":  "p-zero",
+                                                         "weight":  7,
+                                                         "label":  "layout"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-56",
+                                                         "source":  "p-ses",
+                                                         "target":  "p-csp",
+                                                         "weight":  6,
+                                                         "label":  "defense"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-57",
+                                                         "source":  "p-type",
+                                                         "target":  "p-smt",
+                                                         "weight":  8,
+                                                         "label":  "checks"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-58",
+                                                         "source":  "p-quant",
+                                                         "target":  "p-trit",
+                                                         "weight":  7,
+                                                         "label":  "kernels"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-59",
+                                                         "source":  "p-moe",
+                                                         "target":  "p-ring",
+                                                         "weight":  6,
+                                                         "label":  "sharding"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-60",
+                                                         "source":  "p-dpo",
+                                                         "target":  "p-eval",
+                                                         "weight":  6,
+                                                         "label":  "judges"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-61",
+                                                         "source":  "p-lora",
+                                                         "target":  "p-quant",
+                                                         "weight":  7,
+                                                         "label":  "qlora"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-62",
+                                                         "source":  "p-tool",
+                                                         "target":  "p-ifc",
+                                                         "weight":  7,
+                                                         "label":  "policy"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-63",
+                                                         "source":  "p-act",
+                                                         "target":  "p-ifc",
+                                                         "weight":  8,
+                                                         "label":  "flow-check"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-64",
+                                                         "source":  "p-vdom",
+                                                         "target":  "p-d3",
+                                                         "weight":  6,
+                                                         "label":  "svg-bind"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-65",
+                                                         "source":  "p-wasi",
+                                                         "target":  "p-zero",
+                                                         "weight":  6,
+                                                         "label":  "abi"
+                                                     },
+                                                     {
+                                                         "id":  "citations-e-66",
+                                                         "source":  "p-diff",
+                                                         "target":  "p-trit",
+                                                         "weight":  5,
+                                                         "label":  "fused"
+                                                     }
+                                                 ]
+                                   },
+                     "supply":  {
+                                    "dataset_id":  "supply",
+                                    "title":  "Global Workshop Supply \u0026 Repair Network",
+                                    "subtitle":  "36 foundries, ports, QA labs, fulfillment depots, and circular repair loops connected by 57 freight routes.",
+                                    "groups":  [
+                                                   "core",
+                                                   "edge",
+                                                   "storage",
+                                                   "ops",
+                                                   "product"
+                                               ],
+                                    "nodes":  [
+                                                  {
+                                                      "id":  "s-hq",
+                                                      "label":  "Portland Assembly HQ",
+                                                      "group":  "core",
+                                                      "radius":  23,
+                                                      "weight":  97,
+                                                      "x":  65,
+                                                      "y":  -62,
+                                                      "summary":  "Central optical collimation, softgoods stitching, and quality control lab."
+                                                  },
+                                                  {
+                                                      "id":  "s-osaka",
+                                                      "label":  "Osaka ED Glass Foundry",
+                                                      "group":  "core",
+                                                      "radius":  20,
+                                                      "weight":  90,
+                                                      "x":  107,
+                                                      "y":  -69,
+                                                      "summary":  "Melts extra-low-dispersion fluorite glass blanks and dielectric coatings."
+                                                  },
+                                                  {
+                                                      "id":  "s-taipei",
+                                                      "label":  "Taipei CNC \u0026 PCB Fab",
+                                                      "group":  "core",
+                                                      "radius":  19,
+                                                      "weight":  88,
+                                                      "x":  152,
+                                                      "y":  -61,
+                                                      "summary":  "Machines 6061 aluminum enclosures and assembles high-CRI driver boards."
+                                                  },
+                                                  {
+                                                      "id":  "s-viet",
+                                                      "label":  "Da Nang Technical Mill",
+                                                      "group":  "core",
+                                                      "radius":  18,
+                                                      "weight":  84,
+                                                      "x":  197,
+                                                      "y":  -38,
+                                                      "summary":  "Weaves 420D recycled nylon ripstop and seam-seals waterproof TPU laminates."
+                                                  },
+                                                  {
+                                                      "id":  "s-ger",
+                                                      "label":  "Bavaria Felt \u0026 Optics",
+                                                      "group":  "core",
+                                                      "radius":  17,
+                                                      "weight":  79,
+                                                      "x":  238,
+                                                      "y":  0,
+                                                      "summary":  "Produces 4 mm German wool felt and precision brass attenuators."
+                                                  },
+                                                  {
+                                                      "id":  "s-port-la",
+                                                      "label":  "Port of Los Angeles",
+                                                      "group":  "edge",
+                                                      "radius":  20,
+                                                      "weight":  89,
+                                                      "x":  15,
+                                                      "y":  124,
+                                                      "summary":  "Primary trans-Pacific container terminal with rail intermodal links."
+                                                  },
+                                                  {
+                                                      "id":  "s-port-sea",
+                                                      "label":  "Port of Seattle",
+                                                      "group":  "edge",
+                                                      "radius":  19,
+                                                      "weight":  86,
+                                                      "x":  -11,
+                                                      "y":  162,
+                                                      "summary":  "Pacific Northwest deep-water port 170 miles north of Portland HQ."
+                                                  },
+                                                  {
+                                                      "id":  "s-port-rot",
+                                                      "label":  "Port of Rotterdam",
+                                                      "group":  "edge",
+                                                      "radius":  18,
+                                                      "weight":  83,
+                                                      "x":  -50,
+                                                      "y":  193,
+                                                      "summary":  "European maritime gateway feeding regional rail distribution."
+                                                  },
+                                                  {
+                                                      "id":  "s-air-pdx",
+                                                      "label":  "PDX Air Freight Hub",
+                                                      "group":  "edge",
+                                                      "radius":  17,
+                                                      "weight":  78,
+                                                      "x":  -102,
+                                                      "y":  213,
+                                                      "summary":  "Express air cargo intake for high-value ED prisms and urgent warranty parts."
+                                                  },
+                                                  {
+                                                      "id":  "s-air-fra",
+                                                      "label":  "Frankfurt Cargo Hub",
+                                                      "group":  "edge",
+                                                      "radius":  16,
+                                                      "weight":  74,
+                                                      "x":  108,
+                                                      "y":  59,
+                                                      "summary":  "Central European air consolidation for studio audio and optics shipments."
+                                                  },
+                                                  {
+                                                      "id":  "s-dc-west",
+                                                      "label":  "West Coast Fulfill DC",
+                                                      "group":  "storage",
+                                                      "radius":  20,
+                                                      "weight":  91,
+                                                      "x":  -58,
+                                                      "y":  149,
+                                                      "summary":  "Primary North American dispatch warehouse stocking 32 active SKUs."
+                                                  },
+                                                  {
+                                                      "id":  "s-dc-east",
+                                                      "label":  "Newark East DC",
+                                                      "group":  "storage",
+                                                      "radius":  18,
+                                                      "weight":  84,
+                                                      "x":  -105,
+                                                      "y":  167,
+                                                      "summary":  "2-day ground distribution hub covering Atlantic and Midwest customers."
+                                                  },
+                                                  {
+                                                      "id":  "s-dc-eu",
+                                                      "label":  "Amsterdam EU DC",
+                                                      "group":  "storage",
+                                                      "radius":  17,
+                                                      "weight":  80,
+                                                      "x":  -160,
+                                                      "y":  171,
+                                                      "summary":  "VAT-cleared European warehouse handling direct customer orders."
+                                                  },
+                                                  {
+                                                      "id":  "s-dc-jp",
+                                                      "label":  "Tokyo APAC DC",
+                                                      "group":  "storage",
+                                                      "radius":  16,
+                                                      "weight":  75,
+                                                      "x":  -98,
+                                                      "y":  71,
+                                                      "summary":  "Asia-Pacific stock depot for optics, carry, and studio audio lines."
+                                                  },
+                                                  {
+                                                      "id":  "s-dc-rep",
+                                                      "label":  "Repair Parts Vault",
+                                                      "group":  "storage",
+                                                      "radius":  16,
+                                                      "weight":  73,
+                                                      "x":  -143,
+                                                      "y":  67,
+                                                      "summary":  "Dedicated 10-year stock of buckles, zippers, velour pads, and lens cells."
+                                                  },
+                                                  {
+                                                      "id":  "s-raw-ti",
+                                                      "label":  "Grade-5 Titanium Mill",
+                                                      "group":  "ops",
+                                                      "radius":  15,
+                                                      "weight":  69,
+                                                      "x":  -104,
+                                                      "y":  -165,
+                                                      "summary":  "Supplies CNC titanium bar stock for pocket lanterns and hardware."
+                                                  },
+                                                  {
+                                                      "id":  "s-raw-al",
+                                                      "label":  "Recycled 6061 Billet",
+                                                      "group":  "ops",
+                                                      "radius":  16,
+                                                      "weight":  72,
+                                                      "x":  -84,
+                                                      "y":  -216,
+                                                      "summary":  "Low-carbon hydro-smelted aluminum stock for lamps and macro pads."
+                                                  },
+                                                  {
+                                                      "id":  "s-raw-ny",
+                                                      "label":  "Ocean Recycled Yarn",
+                                                      "group":  "ops",
+                                                      "radius":  16,
+                                                      "weight":  74,
+                                                      "x":  -22,
+                                                      "y":  -117,
+                                                      "summary":  "Extrudes GRS-certified recycled nylon filament from recovered nets."
+                                                  },
+                                                  {
+                                                      "id":  "s-raw-lfp",
+                                                      "label":  "LiFePO4 Cell Plant",
+                                                      "group":  "ops",
+                                                      "radius":  18,
+                                                      "weight":  82,
+                                                      "x":  -155,
+                                                      "y":  20,
+                                                      "summary":  "Produces 3,500-cycle prismatic lithium-iron-phosphate battery packs."
+                                                  },
+                                                  {
+                                                      "id":  "s-raw-br",
+                                                      "label":  "Solid Brass Foundry",
+                                                      "group":  "ops",
+                                                      "radius":  14,
+                                                      "weight":  65,
+                                                      "x":  -193,
+                                                      "y":  -11,
+                                                      "summary":  "Casts knurled rotary dimmers, lantern rings, and keyboard weights."
+                                                  },
+                                                  {
+                                                      "id":  "s-raw-mag",
+                                                      "label":  "Magnesium Die-Cast",
+                                                      "group":  "ops",
+                                                      "radius":  16,
+                                                      "weight":  73,
+                                                      "x":  -223,
+                                                      "y":  -57,
+                                                      "summary":  "Forms lightweight shock-resistant binocular chassis frames."
+                                                  },
+                                                  {
+                                                      "id":  "s-qa-opt",
+                                                      "label":  "Optical Collimator Lab",
+                                                      "group":  "ops",
+                                                      "radius":  16,
+                                                      "weight":  76,
+                                                      "x":  -106,
+                                                      "y":  -50,
+                                                      "summary":  "Tests argon-purge leak rates and twin-barrel parallelism under thermal cycles."
+                                                  },
+                                                  {
+                                                      "id":  "s-qa-ipx",
+                                                      "label":  "IPX7 Storm Test Chamber",
+                                                      "group":  "ops",
+                                                      "radius":  15,
+                                                      "weight":  70,
+                                                      "x":  -125,
+                                                      "y":  -91,
+                                                      "summary":  "Validates seam-sealed packs and lanterns under 1m submersion."
+                                                  },
+                                                  {
+                                                      "id":  "s-qa-ac",
+                                                      "label":  "Anechoic Acoustic Lab",
+                                                      "group":  "ops",
+                                                      "radius":  15,
+                                                      "weight":  71,
+                                                      "x":  -131,
+                                                      "y":  -139,
+                                                      "summary":  "Verifies frequency response curves for every Ref-1 studio headphone pair."
+                                                  },
+                                                  {
+                                                      "id":  "s-prd-pk",
+                                                      "label":  "Carry \u0026 Packs Line",
+                                                      "group":  "product",
+                                                      "radius":  19,
+                                                      "weight":  88,
+                                                      "x":  146,
+                                                      "y":  -175,
+                                                      "summary":  "Ridgepack 28L, Courier 20L, Glacier 60L, and Traverse 42L."
+                                                  },
+                                                  {
+                                                      "id":  "s-prd-op",
+                                                      "label":  "Field Optics Line",
+                                                      "group":  "product",
+                                                      "radius":  19,
+                                                      "weight":  87,
+                                                      "x":  89,
+                                                      "y":  -73,
+                                                      "summary":  "Horizon 8x32 ED, Solstice 10x42, and Kestrel Pocket Monocular."
+                                                  },
+                                                  {
+                                                      "id":  "s-prd-au",
+                                                      "label":  "Studio Audio Line",
+                                                      "group":  "product",
+                                                      "radius":  18,
+                                                      "weight":  83,
+                                                      "x":  134,
+                                                      "y":  -72,
+                                                      "summary":  "Studio Ref-1 Open Monitor, Field-C, and Chronicle 32-Bit Recorder."
+                                                  },
+                                                  {
+                                                      "id":  "s-prd-cp",
+                                                      "label":  "Camp \u0026 Power Line",
+                                                      "group":  "product",
+                                                      "radius":  18,
+                                                      "weight":  82,
+                                                      "x":  -81,
+                                                      "y":  -171,
+                                                      "summary":  "Volta 320Wh/640Wh LiFePO4 Stations and Ember Brass Lantern."
+                                                  },
+                                                  {
+                                                      "id":  "s-prd-dk",
+                                                      "label":  "Desk \u0026 Studio Line",
+                                                      "group":  "product",
+                                                      "radius":  17,
+                                                      "weight":  79,
+                                                      "x":  -57,
+                                                      "y":  -219,
+                                                      "summary":  "Arc CRI-97 Architect Lamp, Tactile-12 Pad, and Keystone 75%."
+                                                  },
+                                                  {
+                                                      "id":  "s-ch-web",
+                                                      "label":  "Direct Web Store",
+                                                      "group":  "product",
+                                                      "radius":  20,
+                                                      "weight":  92,
+                                                      "x":  -7,
+                                                      "y":  -113,
+                                                      "summary":  "Flagship direct-to-customer storefront with 45-day field trial."
+                                                  },
+                                                  {
+                                                      "id":  "s-ch-pro",
+                                                      "label":  "Enterprise \u0026 Gov Outfits",
+                                                      "group":  "product",
+                                                      "radius":  17,
+                                                      "weight":  78,
+                                                      "x":  19,
+                                                      "y":  -149,
+                                                      "summary":  "Bulk institutional kits for field research and broadcast teams."
+                                                  },
+                                                  {
+                                                      "id":  "s-ch-ret",
+                                                      "label":  "Specialty Outfitters",
+                                                      "group":  "product",
+                                                      "radius":  16,
+                                                      "weight":  74,
+                                                      "x":  58,
+                                                      "y":  -178,
+                                                      "summary":  "Curated independent outdoor and audio dealers across 14 cities."
+                                                  },
+                                                  {
+                                                      "id":  "s-ret-rma",
+                                                      "label":  "Lifetime Repair Loop",
+                                                      "group":  "ops",
+                                                      "radius":  17,
+                                                      "weight":  81,
+                                                      "x":  -153,
+                                                      "y":  -164,
+                                                      "summary":  "Inbound repair and refurbishment loop returning serviced gear to owners."
+                                                  },
+                                                  {
+                                                      "id":  "s-carr-g",
+                                                      "label":  "Express Ground Fleet",
+                                                      "group":  "edge",
+                                                      "radius":  16,
+                                                      "weight":  76,
+                                                      "x":  -7,
+                                                      "y":  111,
+                                                      "summary":  "Carbon-balanced 2-4 day regional parcel network."
+                                                  },
+                                                  {
+                                                      "id":  "s-carr-a",
+                                                      "label":  "Priority Air Network",
+                                                      "group":  "edge",
+                                                      "radius":  15,
+                                                      "weight":  71,
+                                                      "x":  -37,
+                                                      "y":  143,
+                                                      "summary":  "Overnight air express for urgent field replacements."
+                                                  },
+                                                  {
+                                                      "id":  "s-cust",
+                                                      "label":  "Global Field Owners",
+                                                      "group":  "product",
+                                                      "radius":  21,
+                                                      "weight":  95,
+                                                      "x":  163,
+                                                      "y":  -88,
+                                                      "summary":  "48,000+ active owners across trail, coastal, and studio environments."
+                                                  }
+                                              ],
+                                    "links":  [
+                                                  {
+                                                      "id":  "supply-e-1",
+                                                      "source":  "s-raw-ny",
+                                                      "target":  "s-viet",
+                                                      "weight":  10,
+                                                      "label":  "yarn"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-2",
+                                                      "source":  "s-raw-al",
+                                                      "target":  "s-taipei",
+                                                      "weight":  9,
+                                                      "label":  "billet"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-3",
+                                                      "source":  "s-raw-ti",
+                                                      "target":  "s-taipei",
+                                                      "weight":  7,
+                                                      "label":  "ti-bar"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-4",
+                                                      "source":  "s-raw-br",
+                                                      "target":  "s-ger",
+                                                      "weight":  7,
+                                                      "label":  "brass"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-5",
+                                                      "source":  "s-raw-br",
+                                                      "target":  "s-taipei",
+                                                      "weight":  6,
+                                                      "label":  "knobs"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-6",
+                                                      "source":  "s-raw-mag",
+                                                      "target":  "s-osaka",
+                                                      "weight":  9,
+                                                      "label":  "chassis"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-7",
+                                                      "source":  "s-raw-lfp",
+                                                      "target":  "s-taipei",
+                                                      "weight":  10,
+                                                      "label":  "lfp-cells"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-8",
+                                                      "source":  "s-osaka",
+                                                      "target":  "s-air-pdx",
+                                                      "weight":  9,
+                                                      "label":  "ed-glass"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-9",
+                                                      "source":  "s-osaka",
+                                                      "target":  "s-port-sea",
+                                                      "weight":  8,
+                                                      "label":  "optics"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-10",
+                                                      "source":  "s-taipei",
+                                                      "target":  "s-port-la",
+                                                      "weight":  10,
+                                                      "label":  "electronics"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-11",
+                                                      "source":  "s-taipei",
+                                                      "target":  "s-air-pdx",
+                                                      "weight":  7,
+                                                      "label":  "pcbs"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-12",
+                                                      "source":  "s-viet",
+                                                      "target":  "s-port-sea",
+                                                      "weight":  11,
+                                                      "label":  "softgoods"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-13",
+                                                      "source":  "s-viet",
+                                                      "target":  "s-port-rot",
+                                                      "weight":  8,
+                                                      "label":  "eu-stock"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-14",
+                                                      "source":  "s-ger",
+                                                      "target":  "s-air-fra",
+                                                      "weight":  7,
+                                                      "label":  "felt-brass"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-15",
+                                                      "source":  "s-ger",
+                                                      "target":  "s-port-rot",
+                                                      "weight":  6,
+                                                      "label":  "parts"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-16",
+                                                      "source":  "s-port-sea",
+                                                      "target":  "s-hq",
+                                                      "weight":  11,
+                                                      "label":  "rail"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-17",
+                                                      "source":  "s-port-la",
+                                                      "target":  "s-dc-west",
+                                                      "weight":  10,
+                                                      "label":  "drayage"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-18",
+                                                      "source":  "s-port-la",
+                                                      "target":  "s-dc-east",
+                                                      "weight":  8,
+                                                      "label":  "intermodal"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-19",
+                                                      "source":  "s-air-pdx",
+                                                      "target":  "s-hq",
+                                                      "weight":  9,
+                                                      "label":  "express"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-20",
+                                                      "source":  "s-port-rot",
+                                                      "target":  "s-dc-eu",
+                                                      "weight":  9,
+                                                      "label":  "barge"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-21",
+                                                      "source":  "s-air-fra",
+                                                      "target":  "s-dc-eu",
+                                                      "weight":  7,
+                                                      "label":  "air-van"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-22",
+                                                      "source":  "s-osaka",
+                                                      "target":  "s-dc-jp",
+                                                      "weight":  8,
+                                                      "label":  "domestic"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-23",
+                                                      "source":  "s-hq",
+                                                      "target":  "s-qa-opt",
+                                                      "weight":  9,
+                                                      "label":  "collimation"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-24",
+                                                      "source":  "s-hq",
+                                                      "target":  "s-qa-ipx",
+                                                      "weight":  8,
+                                                      "label":  "storm-test"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-25",
+                                                      "source":  "s-hq",
+                                                      "target":  "s-qa-ac",
+                                                      "weight":  8,
+                                                      "label":  "acoustic-qa"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-26",
+                                                      "source":  "s-qa-opt",
+                                                      "target":  "s-prd-op",
+                                                      "weight":  9,
+                                                      "label":  "certified"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-27",
+                                                      "source":  "s-qa-ipx",
+                                                      "target":  "s-prd-pk",
+                                                      "weight":  9,
+                                                      "label":  "certified"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-28",
+                                                      "source":  "s-qa-ipx",
+                                                      "target":  "s-prd-cp",
+                                                      "weight":  7,
+                                                      "label":  "certified"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-29",
+                                                      "source":  "s-qa-ac",
+                                                      "target":  "s-prd-au",
+                                                      "weight":  8,
+                                                      "label":  "certified"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-30",
+                                                      "source":  "s-hq",
+                                                      "target":  "s-prd-dk",
+                                                      "weight":  8,
+                                                      "label":  "finished"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-31",
+                                                      "source":  "s-hq",
+                                                      "target":  "s-dc-rep",
+                                                      "weight":  7,
+                                                      "label":  "spares"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-32",
+                                                      "source":  "s-prd-pk",
+                                                      "target":  "s-dc-west",
+                                                      "weight":  9,
+                                                      "label":  "stock"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-33",
+                                                      "source":  "s-prd-op",
+                                                      "target":  "s-dc-west",
+                                                      "weight":  9,
+                                                      "label":  "stock"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-34",
+                                                      "source":  "s-prd-au",
+                                                      "target":  "s-dc-west",
+                                                      "weight":  8,
+                                                      "label":  "stock"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-35",
+                                                      "source":  "s-prd-cp",
+                                                      "target":  "s-dc-west",
+                                                      "weight":  8,
+                                                      "label":  "stock"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-36",
+                                                      "source":  "s-prd-dk",
+                                                      "target":  "s-dc-west",
+                                                      "weight":  7,
+                                                      "label":  "stock"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-37",
+                                                      "source":  "s-dc-west",
+                                                      "target":  "s-dc-east",
+                                                      "weight":  9,
+                                                      "label":  "rebalance"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-38",
+                                                      "source":  "s-dc-west",
+                                                      "target":  "s-ch-web",
+                                                      "weight":  11,
+                                                      "label":  "fulfill"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-39",
+                                                      "source":  "s-dc-east",
+                                                      "target":  "s-ch-web",
+                                                      "weight":  9,
+                                                      "label":  "fulfill"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-40",
+                                                      "source":  "s-dc-eu",
+                                                      "target":  "s-ch-web",
+                                                      "weight":  8,
+                                                      "label":  "eu-fulfill"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-41",
+                                                      "source":  "s-dc-jp",
+                                                      "target":  "s-ch-web",
+                                                      "weight":  7,
+                                                      "label":  "jp-fulfill"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-42",
+                                                      "source":  "s-dc-west",
+                                                      "target":  "s-ch-pro",
+                                                      "weight":  8,
+                                                      "label":  "bulk-kit"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-43",
+                                                      "source":  "s-dc-east",
+                                                      "target":  "s-ch-ret",
+                                                      "weight":  7,
+                                                      "label":  "wholesale"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-44",
+                                                      "source":  "s-dc-eu",
+                                                      "target":  "s-ch-ret",
+                                                      "weight":  6,
+                                                      "label":  "wholesale"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-45",
+                                                      "source":  "s-ch-web",
+                                                      "target":  "s-carr-g",
+                                                      "weight":  11,
+                                                      "label":  "2-4d"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-46",
+                                                      "source":  "s-ch-web",
+                                                      "target":  "s-carr-a",
+                                                      "weight":  7,
+                                                      "label":  "overnight"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-47",
+                                                      "source":  "s-ch-pro",
+                                                      "target":  "s-carr-a",
+                                                      "weight":  7,
+                                                      "label":  "expedite"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-48",
+                                                      "source":  "s-ch-ret",
+                                                      "target":  "s-cust",
+                                                      "weight":  8,
+                                                      "label":  "retail"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-49",
+                                                      "source":  "s-carr-g",
+                                                      "target":  "s-cust",
+                                                      "weight":  12,
+                                                      "label":  "delivery"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-50",
+                                                      "source":  "s-carr-a",
+                                                      "target":  "s-cust",
+                                                      "weight":  8,
+                                                      "label":  "delivery"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-51",
+                                                      "source":  "s-cust",
+                                                      "target":  "s-ret-rma",
+                                                      "weight":  6,
+                                                      "label":  "repair-in"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-52",
+                                                      "source":  "s-ret-rma",
+                                                      "target":  "s-hq",
+                                                      "weight":  7,
+                                                      "label":  "refurb"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-53",
+                                                      "source":  "s-dc-rep",
+                                                      "target":  "s-ret-rma",
+                                                      "weight":  7,
+                                                      "label":  "parts"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-54",
+                                                      "source":  "s-ret-rma",
+                                                      "target":  "s-carr-g",
+                                                      "weight":  6,
+                                                      "label":  "return-ship"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-55",
+                                                      "source":  "s-prd-pk",
+                                                      "target":  "s-dc-eu",
+                                                      "weight":  7,
+                                                      "label":  "direct"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-56",
+                                                      "source":  "s-prd-op",
+                                                      "target":  "s-dc-jp",
+                                                      "weight":  6,
+                                                      "label":  "direct"
+                                                  },
+                                                  {
+                                                      "id":  "supply-e-57",
+                                                      "source":  "s-prd-cp",
+                                                      "target":  "s-dc-east",
+                                                      "weight":  7,
+                                                      "label":  "direct"
+                                                  }
+                                              ]
+                                }
+                 }
+}
