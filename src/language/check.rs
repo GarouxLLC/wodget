@@ -832,6 +832,22 @@ fn check_target<'a>(
                 "reverse",
                 "append",
                 "round",
+                "abs",
+                "floor",
+                "ceil",
+                "min",
+                "max",
+                "clamp",
+                "sqrt",
+                "pow",
+                "log",
+                "log10",
+                "exp",
+                "sin",
+                "cos",
+                "tan",
+                "atan2",
+                "pi",
                 "text",
                 "map",
                 "filter",
@@ -1309,6 +1325,7 @@ fn check_target<'a>(
             let view = nodes(&mut resolver, &actor.view, false)?;
             let interactions = super::drag::compile(&mut resolver, &view)?;
             (target.check_ids)(&actor.view)?;
+            crate::backends::web::admission::check_svg_structure(&view)?;
             resolution_work.retain(&resolver)?;
             warnings.extend(resolver.warnings);
             has_default_match |= resolver.has_default_match;

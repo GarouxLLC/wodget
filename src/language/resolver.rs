@@ -2492,6 +2492,24 @@ impl<'a> Resolver<'a> {
                             a.ty.clone()
                         }
                         ("round", [a]) if a.ty == Type::Number => Type::Number,
+                        (
+                            "abs" | "floor" | "ceil" | "sqrt" | "log" | "log10" | "exp" | "sin"
+                            | "cos" | "tan",
+                            [a],
+                        ) if a.ty == Type::Number => Type::Number,
+                        ("min" | "max" | "pow" | "atan2", [a, b])
+                            if a.ty == Type::Number && b.ty == Type::Number =>
+                        {
+                            Type::Number
+                        }
+                        ("clamp", [a, b, c])
+                            if a.ty == Type::Number
+                                && b.ty == Type::Number
+                                && c.ty == Type::Number =>
+                        {
+                            Type::Number
+                        }
+                        ("pi", []) => Type::Number,
                         ("has_value", [a]) if matches!(a.ty, Type::Option(_)) => Type::Bool,
                         ("selection_anchor", [host])
                             if self.program.native_profile

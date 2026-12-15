@@ -15,12 +15,15 @@ struct TypeInterner {
     uses_thunk: bool,
     uses_cat: bool,
     uses_app: bool,
+    uses_math: bool,
     used_fns: std::collections::BTreeSet<String>,
     fn_lazy_params: BTreeMap<String, Vec<bool>>,
     active_lazy_params: std::collections::BTreeSet<String>,
     has_shared: bool,
     derived_has_call: Vec<bool>,
 }
+
+const MATH_HELPER: &str = "(op,...a)=>{const f=()=>{throw Object.assign(new Error('MATH_DOMAIN'),{code:'MATH_DOMAIN'});};if(!a.every(Number.isFinite))f();let r;switch(op){case'abs':r=Math.abs(a[0]);break;case'floor':r=Math.floor(a[0]);break;case'ceil':r=Math.ceil(a[0]);break;case'min':r=Math.min(a[0],a[1]);break;case'max':r=Math.max(a[0],a[1]);break;case'clamp':if(a[1]>a[2])f();r=Math.min(Math.max(a[0],a[1]),a[2]);break;case'sqrt':if(a[0]<0)f();r=Math.sqrt(a[0]);break;case'pow':r=Math.pow(a[0],a[1]);break;case'log':if(a[0]<=0)f();r=Math.log(a[0]);break;case'log10':if(a[0]<=0)f();r=Math.log10(a[0]);break;case'exp':r=Math.exp(a[0]);break;case'sin':r=Math.sin(a[0]);break;case'cos':r=Math.cos(a[0]);break;case'tan':r=Math.tan(a[0]);break;case'atan2':r=Math.atan2(a[0],a[1]);break;default:f();}if(!Number.isFinite(r))f();return r;}";
 
 fn expr_reaches_user_call(e: &Expr, derived_has_call: &[bool]) -> bool {
     match &e.kind {
@@ -670,6 +673,42 @@ fn expr(e: &Expr) -> String {
                     args.iter().map(expr).collect::<Vec<_>>().join(","),
                     type_json(&e.ty)
                 );
+            }
+            if name == "pi" {
+                return "3.141592653589793".into();
+            }
+            if matches!(
+                name.as_str(),
+                "abs"
+                    | "floor"
+                    | "ceil"
+                    | "min"
+                    | "max"
+                    | "clamp"
+                    | "sqrt"
+                    | "pow"
+                    | "log"
+                    | "log10"
+                    | "exp"
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "atan2"
+            ) {
+                let emitted_args = args.iter().map(expr).collect::<Vec<_>>().join(",");
+                let used = ACTOR_TYPES.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    if let Some(interner) = slot.as_mut() {
+                        interner.uses_math = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if used {
+                    return format!("$math('{name}',{emitted_args})");
+                }
+                return format!("(({MATH_HELPER})('{name}',{emitted_args}))");
             }
             let a = expr(&args[0]);
             if name == "changes" {
@@ -1431,6 +1470,11 @@ fn actor_code_template(
             );
         }
     }
+    if interner.uses_math {
+        expr_helpers.push_str("const $math=");
+        expr_helpers.push_str(MATH_HELPER);
+        expr_helpers.push(';');
+    }
     let body = format!(
         "{expr_helpers}{fns_decl}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
     );
@@ -1780,6 +1824,7 @@ fn emit_environment_scoped(
         runtime
     };
     let runtime = super::control_invalid::runtime(&checked.ir, runtime);
+    let runtime = super::patch::svg_runtime(&checked.ir, runtime);
     let runtime = super::typed_styles::runtime(&checked.program, &runtime);
     let runtime = if checked.formatting.is_some() {
         super::formatting::runtime(runtime)

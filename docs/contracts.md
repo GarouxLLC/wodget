@@ -12,6 +12,28 @@ whole-compiler proof or noninterference claim.
 - **Deterministic admission:** Parsing, module linking, type checking, policy
   admission, asset validation, and flow-contract analysis are pure Rust passes
   with bounded budgets and no network or browser IO.
+- **Local-only SVG presentation (`B11`/`B13`):** Template admission
+  (`src/backends/web/admission.rs`, `src/backends/web/native.rs`) admits safe
+  SVG presentation elements (`ellipse`, `tspan`, `defs`, `linearGradient`,
+  `radialGradient`, `stop`, `clipPath`, `marker`) under closed structural rules
+  (no events or focus attributes on `defs` descendants or `tspan`, 2..=64
+  statically bounded stops per gradient, `tspan` nesting depth <= 4;
+  `<foreignObject>`, `<script>`, `<style>`, `<animate*>`, `<set>`, `<image>`,
+  `<use>`, `<filter>`, `<fe*>`, and `xlink:href` remain unconditionally
+  rejected). Static `url(#id)` references (`fill`/`stroke` ->
+  `linearGradient`/`radialGradient`, `clip-path` -> `clipPath`,
+  `marker-start`/`marker-mid`/`marker-end` -> `marker`) are checked within the
+  owning actor and lexical scope (`DOM_REFERENCE`) and rewritten with
+  actor+scope `localId` scoping in Classic (`src/backends/web/dom.rs`) and WASM
+  (`crates/actor-wasm-runtime/src/vdom.rs`). Dynamic SVG attributes (`d`,
+  `points`, `viewBox`, strict local `paint()` on `fill`/`stroke`/`stop-color`
+  with dynamic `url(...)` forbidden, bounded `transform` <= 8 ops,
+  `stroke-dasharray` <= 32 finite non-negative numbers or `none`, closed enums,
+  and finite/range-checked numeric attributes) are validated fail-closed
+  (`VALUE_REJECTED`) before DOM mutation in both Classic
+  (`src/backends/web/patch.rs`) and WASM. Local-only SVG CSS presentation
+  properties and signed bounded `@parameter` offsets carry zero URL grammar or
+  external-resource authority (C1 test evidence only).
 - **Explicit capability authority:** Every actor declares the capabilities it
   uses and the shared stores it reads; policy files separately approve actor
   grants, operation bindings, and host adapters. Unknown host adapters,

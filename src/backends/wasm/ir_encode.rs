@@ -1,8 +1,9 @@
 //! Direct typed encoder from checked Wodget IR (`crate::ir::Program`),
 //! `crate::ast::Program`, and policy/authority metadata into the compact
-//! deterministic `WIR1` v5 binary format (with deduplicated `StringTable` and
-//! checked operation `output_type` / `item_type` `TypeSpec`s) executed by
-//! `actor_wasm_runtime.wasm` and `actor_wasm_runtime_core.wasm`.
+//! deterministic `WIR1` v7 binary format (with deduplicated `StringTable`,
+//! checked operation `output_type` / `item_type` `TypeSpec`s, and per-parameter
+//! `[min, max]` style bounds) executed by `actor_wasm_runtime.wasm` and
+//! `actor_wasm_runtime_core.wasm`.
 //!
 //! No `ir.json` serialization or `serde_json` round-trip is performed.
 
@@ -19,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 
 /// Current `WIR1` binary format version (matches `crates/actor-wasm-runtime`).
-pub const WIR_VERSION: u32 = 5;
-pub const WIR_PROFILE_VERSION: u32 = 6;
+pub const WIR_VERSION: u32 = 7;
+pub const WIR_PROFILE_VERSION: u32 = 8;
 
 /// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
@@ -1108,17 +1109,24 @@ fn encode_wir_inner<'a>(
         w.slice(&actor.view, encode_node)
     })?;
 
-    // 6. style_params: Vec<(str, str)> (WIR v2 trailing section)
-    let style_params: BTreeMap<&str, &str> = program
+    // 6. style_params: Vec<(str, str, f64, f64)> (WIR v7 per-parameter [min, max] bounds)
+    let style_params: BTreeMap<&str, (&str, f64, f64)> = program
         .styles
         .iter()
         .filter_map(|s| s.parameter.as_ref())
-        .map(|p| (p.name.as_str(), p.unit.as_str()))
+        .map(|p| (p.name.as_str(), (p.unit.as_str(), p.min, p.max)))
         .collect();
     w.usize_u32(style_params.len())?;
-    for (name, unit) in style_params {
+    for (name, (unit, min, max)) in style_params {
+        if !(min.is_finite() && max.is_finite() && min <= max) {
+            return Err(wir_err(format!(
+                "style parameter {name} has invalid bounds [{min}, {max}]"
+            )));
+        }
         w.str(name)?;
         w.str(unit)?;
+        w.f64(min)?;
+        w.f64(max)?;
     }
 
     w.finish(profile)

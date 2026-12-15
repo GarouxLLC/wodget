@@ -5695,7 +5695,7 @@ fn problem_reply(code: &str, retry: &str, message: &str) -> Value {
 // Actor-Scoped Document Engine & `actor_doc_call` Dispatcher
 // ============================================================================
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DocEngine {
     next_handle: u64,
     next_attachment_gen: u64,
