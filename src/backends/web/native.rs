@@ -228,7 +228,7 @@ fn static_attribute(tag: &str, name: &str, value: &str) -> Result<(), Diagnostic
     Ok(())
 }
 fn dynamic_type(tag: &str, input_type: &str, name: &str) -> Result<Type, Diagnostic> {
-    if name == "tabindex" && tag != "dialog" {
+    if name == "tabindex" && tag != "dialog" && !legacy::svg_non_interactive_tag(tag) {
         return Ok(Type::Number);
     }
     if tag == "img" {
@@ -272,6 +272,12 @@ fn binding_type(tag: &str, input_type: &str, property: &str) -> Result<Type, Dia
     legacy::binding_type(tag, input_type, property)
 }
 fn event(tag: &str, button_type: &str, event: &str) -> Result<(), Diagnostic> {
+    if legacy::svg_non_interactive_tag(tag) {
+        return Err(err(
+            "DOM_EVENT",
+            "interaction is incompatible with this element",
+        ));
+    }
     if event == "anchorlost" && ["aside", "div", "section"].contains(&tag) {
         return Ok(());
     }

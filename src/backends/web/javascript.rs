@@ -1780,6 +1780,7 @@ fn emit_environment_scoped(
         runtime
     };
     let runtime = super::control_invalid::runtime(&checked.ir, runtime);
+    let runtime = super::patch::svg_runtime(&checked.ir, runtime);
     let runtime = super::typed_styles::runtime(&checked.program, &runtime);
     let runtime = if checked.formatting.is_some() {
         super::formatting::runtime(runtime)
