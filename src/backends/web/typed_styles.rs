@@ -105,23 +105,33 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
     }
     // Follow ordinary static aliases before checking the terminal CSS property.
     let references = super::styles::variable_references;
-    // Grid fractions (1), unsigned lengths (2), and signed lengths (4) have
-    // distinct terminal-property policies. Propagating three bits bounds each
-    // alias to three monotone updates.
+    // Grid fractions (1), unsigned lengths (2), signed lengths (4), percentage
+    // units (8), and multi-token percentage positions (16, 32) have distinct
+    // terminal-property policies. Propagating six monotone bits bounds updates.
+    const FR: u8 = 1;
+    const UNSIGNED: u8 = 2;
+    const SIGNED: u8 = 4;
+    const PERCENT: u8 = 8;
+    const MULTI_PERCENT_2: u8 = 16;
+    const MULTI_PERCENT_3: u8 = 32;
     let mut aliases: BTreeMap<String, u8> = declared
         .iter()
         .map(|(k, p)| {
-            let bit = if p.unit == "fr" {
-                1
+            let mut bits = if p.unit == "fr" {
+                FR
             } else if p.min < 0.0 {
-                4
+                SIGNED
             } else {
-                2
+                UNSIGNED
             };
-            (k.to_string(), bit)
+            if p.unit == "%" {
+                bits |= PERCENT;
+            }
+            (k.to_string(), bits)
         })
         .collect();
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut custom_defs: Vec<(String, String)> = Vec::new();
     for style in &program.styles {
         if style.parameter.is_some() {
             continue;
@@ -136,6 +146,7 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
                 )
                 .at_span(style.span));
             }
+            custom_defs.push((name.clone(), value.clone()));
             for referenced in references(value)? {
                 dependents
                     .entry(referenced)
@@ -144,18 +155,63 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
             }
         }
     }
-    let mut pending: std::collections::VecDeque<_> = aliases.keys().cloned().collect();
-    let mut queued: BTreeSet<_> = aliases.keys().cloned().collect();
-    while let Some(name) = pending.pop_front() {
-        queued.remove(&name);
-        let inherited = aliases[&name];
-        for dependent in dependents.get(&name).into_iter().flatten() {
-            let entry = aliases.entry(dependent.clone()).or_default();
-            let old = *entry;
-            *entry |= inherited;
-            if old != *entry && queued.insert(dependent.clone()) {
-                pending.push_back(dependent.clone());
+    let propagate = |aliases: &mut BTreeMap<String, u8>,
+                     dependents: &BTreeMap<String, BTreeSet<String>>| {
+        let mut pending: std::collections::VecDeque<_> = aliases.keys().cloned().collect();
+        let mut queued: BTreeSet<_> = aliases.keys().cloned().collect();
+        while let Some(name) = pending.pop_front() {
+            queued.remove(&name);
+            let inherited = aliases[&name];
+            for dependent in dependents.get(&name).into_iter().flatten() {
+                let entry = aliases.entry(dependent.clone()).or_default();
+                let old = *entry;
+                *entry |= inherited;
+                if old != *entry && queued.insert(dependent.clone()) {
+                    pending.push_back(dependent.clone());
+                }
             }
+        }
+    };
+    propagate(&mut aliases, &dependents);
+    // Mark multi-token custom properties that place a percentage parameter (or
+    // percentage literal) at the 2nd or 3rd token position so they cannot land
+    // in the Z component of `translate`.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (name, value) in &custom_defs {
+            let words = super::styles::value_words(value)?;
+            if words.len() < 2 {
+                continue;
+            }
+            let mut extra = 0u8;
+            for (idx, word) in words.iter().enumerate() {
+                let word_bits = references(word)?
+                    .iter()
+                    .filter_map(|r| aliases.get(r))
+                    .fold(0u8, |bits, category| bits | category);
+                let has_pct = word.ends_with('%') || (word_bits & PERCENT != 0);
+                if idx >= 1 && has_pct {
+                    extra |= MULTI_PERCENT_2;
+                }
+                if idx >= 2 && has_pct {
+                    extra |= MULTI_PERCENT_3;
+                }
+                if idx >= 1 && (word_bits & MULTI_PERCENT_2 != 0) {
+                    extra |= MULTI_PERCENT_3;
+                }
+            }
+            if extra != 0 {
+                let entry = aliases.entry(name.clone()).or_default();
+                let old = *entry;
+                *entry |= extra;
+                if old != *entry {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            propagate(&mut aliases, &dependents);
         }
     }
     for style in &program.styles {
@@ -218,25 +274,54 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
                     | "grid-auto-columns"
                     | "grid-auto-rows"
             );
-            for category in [1, 2, 4]
+            for category in [FR, UNSIGNED, SIGNED]
                 .into_iter()
                 .filter(|category| uses & category != 0)
             {
                 let allowed = match category {
-                    1 => matches!(
+                    FR => matches!(
                         name.as_str(),
                         "grid-template-columns"
                             | "grid-template-rows"
                             | "grid-auto-columns"
                             | "grid-auto-rows"
                     ),
-                    2 => is_offset || is_dimension,
-                    4 => is_offset,
+                    UNSIGNED => is_offset || is_dimension,
+                    SIGNED => is_offset,
                     _ => false,
                 };
                 if !allowed || style.keyframes.is_some() {
                     return Err(error(format!("typed style parameter cannot reach {name}"))
                         .at_span(style.span));
+                }
+            }
+            if name == "translate" && uses != 0 {
+                let words = super::styles::value_words(value)?;
+                let word_bits = |word: &str| -> Result<u8, Diagnostic> {
+                    Ok(references(word)?
+                        .iter()
+                        .filter_map(|r| aliases.get(r))
+                        .fold(0u8, |bits, category| bits | category))
+                };
+                let z_percent = match words.as_slice() {
+                    [x] => word_bits(x)? & MULTI_PERCENT_3 != 0,
+                    [x, y] => {
+                        (word_bits(x)? & MULTI_PERCENT_3 != 0)
+                            || (word_bits(y)? & (MULTI_PERCENT_2 | MULTI_PERCENT_3) != 0)
+                    }
+                    [x, y, z] => {
+                        (word_bits(x)? & MULTI_PERCENT_3 != 0)
+                            || (word_bits(y)? & (MULTI_PERCENT_2 | MULTI_PERCENT_3) != 0)
+                            || z.ends_with('%')
+                            || (word_bits(z)? & (PERCENT | MULTI_PERCENT_2 | MULTI_PERCENT_3) != 0)
+                    }
+                    _ => true,
+                };
+                if z_percent {
+                    return Err(error(
+                        "percentage style parameter cannot reach translate z component",
+                    )
+                    .at_span(style.span));
                 }
             }
         }
