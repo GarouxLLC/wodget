@@ -109,7 +109,8 @@ impl TranslateSummary {
     }
 
     const fn rejects_static(self) -> bool {
-        self.invalid_token
+        self.lens == 0
+            || self.invalid_token
             || (self.static_pct & TRANSLATE_PCT_2_PLUS != 0)
             || (self.lens & TRANSLATE_LEN_4_PLUS != 0)
     }

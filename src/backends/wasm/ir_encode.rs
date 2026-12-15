@@ -1118,7 +1118,7 @@ fn encode_wir_inner<'a>(
         .collect();
     w.usize_u32(style_params.len())?;
     for (name, (unit, min, max)) in style_params {
-        if min > max {
+        if !(min.is_finite() && max.is_finite() && min <= max) {
             return Err(wir_err(format!(
                 "style parameter {name} has invalid bounds [{min}, {max}]"
             )));

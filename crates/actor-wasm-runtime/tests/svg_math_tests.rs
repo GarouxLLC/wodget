@@ -3382,3 +3382,111 @@ fn r2_static_svg_multibyte_utf8_no_panic_and_paint_whitespace_parity() {
         }
     }
 }
+
+#[test]
+fn r3_letlazy_propagates_math_domain_on_taken_branch_and_stays_silent_when_untaken() {
+    let build_prog = |flag: bool| {
+        let mut actor = empty_actor("letlazy_math");
+        actor.view.push(Node::Element {
+            tag: "span".into(),
+            attributes: vec![],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![Node::Text {
+                value: Expr::Let {
+                    bindings: vec![(
+                        "$letlazy0_x".into(),
+                        Expr::Call {
+                            name: "sqrt".into(),
+                            args: vec![Expr::Literal(Value::Num(-1.0))],
+                        },
+                    )],
+                    body: Box::new(Expr::If {
+                        cond: Box::new(Expr::Literal(Value::Bool(flag))),
+                        yes: Box::new(Expr::Binary {
+                            op: BinaryOp::Add,
+                            lhs: Box::new(Expr::SrcLocal {
+                                name: "$letlazy0_x".into(),
+                            }),
+                            rhs: Box::new(Expr::SrcLocal {
+                                name: "$letlazy0_x".into(),
+                            }),
+                        }),
+                        no: Box::new(lit_str("off")),
+                    }),
+                },
+            }],
+        });
+        single_actor_program(actor, vec![])
+    };
+
+    // Untaken branch: `$letlazy0_x` is never read -> mounts cleanly with `"off"`.
+    let untaken_bytes = encode_program(&build_prog(false));
+    let mut rt_ok = Runtime::new();
+    let l_ok = rt_ok.set_input_bytes(&untaken_bytes).unwrap();
+    assert_eq!(rt_ok.load_program_from_input(l_ok), 1);
+    assert_eq!(rt_ok.mount(), 0);
+    let frame = decode_response_frame(rt_ok.output()).unwrap();
+    assert!(
+        frame
+            .patches
+            .iter()
+            .any(|p| matches!(p, PatchOp::CreateText { text, .. } if text == "off")),
+        "expected untaken branch text 'off', got {:?}",
+        frame.patches
+    );
+
+    // Taken branch: `$letlazy0_x` is read -> MUST trap with `ERR_RUNTIME` / `MATH_DOMAIN`.
+    let taken_bytes = encode_program(&build_prog(true));
+    let mut rt_err = Runtime::new();
+    let l_err = rt_err.set_input_bytes(&taken_bytes).unwrap();
+    assert_eq!(rt_err.load_program_from_input(l_err), 1);
+    assert_eq!(rt_err.mount(), ERR_RUNTIME);
+    assert_eq!(rt_err.last_error(), Some("MATH_DOMAIN"));
+}
+
+#[test]
+fn r3_set_dom_prefix_rejects_post_mount_mutation() {
+    let mut actor = empty_actor("prefix_guard");
+    actor.view.push(Node::Element {
+        tag: "div".into(),
+        attributes: vec![("id".into(), "box".into())],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![],
+    });
+    let bytes = encode_program(&single_actor_program(actor, vec![]));
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.set_dom_prefix("m1"), 0);
+    assert_eq!(rt.mount(), 0);
+    assert_eq!(rt.set_dom_prefix("m2"), ERR_INVALID_TAG);
+}
+
+#[test]
+fn r3_static_style_and_style_prefix_attributes_fail_closed() {
+    for attr in ["style", "STYLE", "style:color", "style:--w", "STYLE:--w"] {
+        let mut actor = empty_actor("static_style_guard");
+        actor.view.push(Node::Element {
+            tag: "div".into(),
+            attributes: vec![(attr.into(), "color:red".into())],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![],
+        });
+        let bytes = encode_program(&single_actor_program(actor, vec![]));
+        let mut rt = Runtime::new();
+        let len = rt.set_input_bytes(&bytes).unwrap();
+        assert_eq!(rt.load_program_from_input(len), 1);
+        assert_eq!(
+            rt.mount(),
+            ERR_RUNTIME,
+            "expected static {attr:?} to fail closed"
+        );
+        assert_eq!(rt.last_error(), Some("VALUE_REJECTED"));
+    }
+}

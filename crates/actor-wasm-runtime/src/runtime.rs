@@ -1,6 +1,9 @@
 //! Linear-memory session orchestrator combining the `Vm` and `VdomEngine`
 //! behind panic-free, bounded byte-slice entry points.
 
+#[cfg(feature = "doc-engine")]
+use std::sync::Arc;
+
 use crate::{
     ir_bin::{
         ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME,
@@ -85,6 +88,9 @@ impl Runtime {
     }
 
     pub fn set_dom_prefix(&mut self, prefix: &str) -> i32 {
+        if self.session.as_ref().is_some_and(|s| s.mounted) {
+            return ERR_INVALID_TAG;
+        }
         if prefix.len() > MAX_DOM_PREFIX_BYTES || (!prefix.is_empty() && !is_svg_id_ident(prefix)) {
             return ERR_INVALID_TAG;
         }
@@ -353,7 +359,7 @@ impl Runtime {
         };
         #[cfg(feature = "doc-engine")]
         {
-            match session.vm.docs.handle_call_json(_raw_json) {
+            match Arc::make_mut(&mut session.vm.docs).handle_call_json(_raw_json) {
                 Ok(resp) => {
                     session.vm.bump_global_revision();
                     self.output = resp.into_bytes();

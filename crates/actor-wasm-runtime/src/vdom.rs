@@ -1426,6 +1426,11 @@ fn eval_node(
                             return Err("VALUE_REJECTED".to_owned());
                         }
                     }
+                    _ if k.eq_ignore_ascii_case("style")
+                        || (k.len() >= 6 && k.as_bytes()[..6].eq_ignore_ascii_case(b"style:")) =>
+                    {
+                        return Err("VALUE_REJECTED".to_owned());
+                    }
                     _ => {
                         attrs.insert(k.clone(), v.clone());
                     }
@@ -2218,6 +2223,11 @@ fn eval_node(
                             "data-anchor".to_owned(),
                             scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
                         );
+                    }
+                    _ if k.eq_ignore_ascii_case("style")
+                        || (k.len() >= 6 && k.as_bytes()[..6].eq_ignore_ascii_case(b"style:")) =>
+                    {
+                        return Err("VALUE_REJECTED".to_owned());
                     }
                     _ => {
                         attrs.insert(k.clone(), v.clone());

@@ -299,7 +299,7 @@ pub struct Vm {
     pub global_revision: u64,
     pub last_error: Option<String>,
     #[cfg(feature = "doc-engine")]
-    pub docs: DocEngine,
+    pub docs: Arc<DocEngine>,
 }
 
 impl Vm {
@@ -373,7 +373,7 @@ impl Vm {
             global_revision: 1,
             last_error: None,
             #[cfg(feature = "doc-engine")]
-            docs: DocEngine::new(),
+            docs: Arc::new(DocEngine::new()),
         }
     }
 
@@ -823,7 +823,20 @@ impl Vm {
                 }
             }
             Expr::SrcLocal { name } => {
-                Ok(lookup_local(locals, name).cloned().unwrap_or(Value::Null))
+                if name.starts_with("$letlazy") {
+                    let err_key = format!("$letlazy_err:{name}");
+                    for (k, v) in locals.iter().rev() {
+                        if k == name {
+                            return Ok(v.clone());
+                        }
+                        if k == &err_key {
+                            return Err(v.as_str().unwrap_or("MATH_DOMAIN").to_owned());
+                        }
+                    }
+                    Ok(Value::Null)
+                } else {
+                    Ok(lookup_local(locals, name).cloned().unwrap_or(Value::Null))
+                }
             }
             Expr::SrcResource { name, member } => {
                 let Some(res_rt) = actor_rt.resources.get(name) else {
@@ -1169,12 +1182,13 @@ impl Vm {
                         budget,
                         depth + 1,
                     );
-                    let val = match res {
-                        Ok(v) => v,
-                        Err(_) if name.starts_with("$letlazy") => Value::Null,
+                    match res {
+                        Ok(v) => child_locals.push((name.clone(), v)),
+                        Err(e) if name.starts_with("$letlazy") => {
+                            child_locals.push((format!("$letlazy_err:{name}"), Value::Text(e)));
+                        }
                         Err(e) => return Err(e),
-                    };
-                    child_locals.push((name.clone(), val));
+                    }
                 }
                 self.eval_expr(
                     actor_idx,
@@ -4122,7 +4136,7 @@ impl Vm {
 
     pub fn dispose_all(&mut self) {
         #[cfg(feature = "doc-engine")]
-        self.docs.clear();
+        Arc::make_mut(&mut self.docs).clear();
         let ids: Vec<u32> = self.pending_effects.keys().copied().collect();
         self.pending_effects.clear();
         for id in ids {
