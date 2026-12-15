@@ -135,8 +135,21 @@ struct SvgContext<'a> {
     tspan_depth: usize,
 }
 
-fn is_whitespace_literal(expr: &Expr) -> bool {
-    matches!(&expr.kind, ExprKind::Literal(Value::Text(text)) if text.trim().is_empty())
+fn is_ir_whitespace_literal(expr: &crate::ir::Expr) -> bool {
+    matches!(
+        &expr.kind,
+        crate::ir::ExprKind::Literal(Value::Text(text)) if text.trim().is_empty()
+    )
+}
+
+fn with_origins(
+    mut diagnostic: Diagnostic,
+    origins: &[crate::language::source::Origin],
+) -> Diagnostic {
+    for origin in origins {
+        diagnostic = diagnostic.related_span("expanded from here", origin.span);
+    }
+    diagnostic
 }
 
 fn has_focus_attribute(attributes: &[Attribute]) -> bool {
@@ -144,67 +157,412 @@ fn has_focus_attribute(attributes: &[Attribute]) -> bool {
         matches!(
             attr,
             Attribute::Static { name, .. } | Attribute::Dynamic { name, .. }
-                if matches!(name.as_str(), "tabindex" | "focus-on-mount" | "autofocus")
+                if matches!(
+                    name.as_str(),
+                    "tabindex" | "focus-on-mount" | "autofocus" | "focus-fallback"
+                )
         )
     })
 }
 
-fn has_event_attribute(attributes: &[Attribute]) -> bool {
-    attributes
-        .iter()
-        .any(|attr| matches!(attr, Attribute::Event { .. }))
+fn has_ir_focus_attribute(
+    attributes: &BTreeMap<String, String>,
+    dynamic: &BTreeMap<String, crate::ir::Expr>,
+) -> bool {
+    attributes.keys().chain(dynamic.keys()).any(|name| {
+        matches!(
+            name.as_str(),
+            "tabindex" | "focus-on-mount" | "autofocus" | "focus-fallback"
+        )
+    })
 }
 
-fn gradient_stop_bounds(nodes: &[Node]) -> Result<(usize, usize), Diagnostic> {
+fn gradient_stop_bounds_ir(nodes: &[crate::ir::Node]) -> Result<(usize, usize), Diagnostic> {
     let mut min_count = 0usize;
     let mut max_count = 0usize;
     for node in nodes {
         match node {
-            Node::Element { tag, .. } if tag == "stop" => {
+            crate::ir::Node::Element { tag, .. } if tag == "stop" => {
                 min_count = min_count.saturating_add(1);
                 max_count = max_count.saturating_add(1);
             }
-            Node::If { yes, no, .. } => {
-                let (ymin, ymax) = gradient_stop_bounds(yes)?;
-                let (nmin, nmax) = gradient_stop_bounds(no)?;
-                min_count = min_count.saturating_add(ymin.min(nmin));
-                max_count = max_count.saturating_add(ymax.max(nmax));
-            }
-            Node::Outlet { children, .. } => {
-                let (cmin, cmax) = gradient_stop_bounds(children)?;
+            crate::ir::Node::Scope { children, .. }
+            | crate::ir::Node::Fragment { children, .. } => {
+                let (cmin, cmax) = gradient_stop_bounds_ir(children)?;
                 min_count = min_count.saturating_add(cmin);
                 max_count = max_count.saturating_add(cmax);
             }
-            Node::Each { span, .. } => {
-                return Err(err(
-                    "DOM_STRUCTURE",
-                    "gradient stops must be statically bounded (2..=64 stops)",
-                )
-                .at_span(*span));
+            crate::ir::Node::Slot { fallback, .. } => {
+                let (cmin, cmax) = gradient_stop_bounds_ir(fallback)?;
+                min_count = min_count.saturating_add(cmin);
+                max_count = max_count.saturating_add(cmax);
             }
-            Node::Text { value } if is_whitespace_literal(value) => {}
-            Node::Text { value } => {
-                return Err(err("DOM_STRUCTURE", "gradient cannot contain text content")
-                    .at_span(value.span));
+            crate::ir::Node::If {
+                condition, yes, no, ..
+            } => {
+                let (ymin, ymax) = gradient_stop_bounds_ir(yes)?;
+                if matches!(
+                    condition.kind,
+                    crate::ir::ExprKind::Literal(Value::Bool(true))
+                ) && no.is_empty()
+                {
+                    min_count = min_count.saturating_add(ymin);
+                    max_count = max_count.saturating_add(ymax);
+                } else {
+                    let (nmin, nmax) = gradient_stop_bounds_ir(no)?;
+                    min_count = min_count.saturating_add(ymin.min(nmin));
+                    max_count = max_count.saturating_add(ymax.max(nmax));
+                }
             }
-            Node::Element { span, .. } => {
-                return Err(
+            crate::ir::Node::Each { span, origins, .. } => {
+                return Err(with_origins(
+                    err(
+                        "DOM_STRUCTURE",
+                        "gradient stops must be statically bounded (2..=64 stops)",
+                    )
+                    .at_span(*span),
+                    origins,
+                ));
+            }
+            crate::ir::Node::Text { value } if is_ir_whitespace_literal(value) => {}
+            crate::ir::Node::Text { value } => {
+                return Err(with_origins(
+                    err("DOM_STRUCTURE", "gradient cannot contain text content")
+                        .at_span(value.span),
+                    &value.origins,
+                ));
+            }
+            crate::ir::Node::Element { span, origins, .. }
+            | crate::ir::Node::Host { span, origins, .. } => {
+                return Err(with_origins(
                     err("DOM_STRUCTURE", "gradient may only contain stop elements").at_span(*span),
-                );
+                    origins,
+                ));
             }
         }
     }
     Ok((min_count, max_count))
 }
 
-fn check_ids_scoped<'a>(
-    nodes: &'a [Node],
-    isolated_fills: bool,
+fn check_svg_structure_walk<'a>(
+    nodes: &'a [crate::ir::Node],
     ctx: SvgContext<'a>,
 ) -> Result<(), Diagnostic> {
+    for node in nodes {
+        match node {
+            crate::ir::Node::Text { value } => {
+                if !is_ir_whitespace_literal(value)
+                    && matches!(
+                        ctx.parent,
+                        Some("defs" | "linearGradient" | "radialGradient" | "clipPath" | "marker")
+                    )
+                {
+                    return Err(with_origins(
+                        err(
+                            "DOM_STRUCTURE",
+                            "SVG definition container cannot contain text content",
+                        )
+                        .at_span(value.span),
+                        &value.origins,
+                    ));
+                }
+            }
+            crate::ir::Node::Host { span, origins, .. } => {
+                if ctx.in_defs
+                    || matches!(
+                        ctx.parent,
+                        Some(
+                            "defs"
+                                | "linearGradient"
+                                | "radialGradient"
+                                | "clipPath"
+                                | "marker"
+                                | "tspan"
+                        )
+                    )
+                {
+                    return Err(with_origins(
+                        err(
+                            "DOM_STRUCTURE",
+                            "host element is not allowed inside SVG definition or tspan",
+                        )
+                        .at_span(*span),
+                        origins,
+                    ));
+                }
+            }
+            crate::ir::Node::Scope { children, .. }
+            | crate::ir::Node::Fragment { children, .. }
+            | crate::ir::Node::Each { children, .. } => {
+                check_svg_structure_walk(children, ctx)?;
+            }
+            crate::ir::Node::Slot { fallback, .. } => {
+                check_svg_structure_walk(fallback, ctx)?;
+            }
+            crate::ir::Node::If { yes, no, .. } => {
+                check_svg_structure_walk(yes, ctx)?;
+                check_svg_structure_walk(no, ctx)?;
+            }
+            crate::ir::Node::Element {
+                span,
+                origins,
+                tag,
+                attributes,
+                binding,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                let tag_str = tag.as_str();
+                match ctx.parent {
+                    Some("defs")
+                        if !matches!(
+                            tag_str,
+                            "linearGradient" | "radialGradient" | "clipPath" | "marker"
+                        ) =>
+                    {
+                        return Err(with_origins(
+                            err(
+                                "DOM_STRUCTURE",
+                                "defs may only contain linearGradient, radialGradient, clipPath, or marker",
+                            )
+                            .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    Some("linearGradient" | "radialGradient") if tag_str != "stop" => {
+                        return Err(with_origins(
+                            err("DOM_STRUCTURE", "gradient may only contain stop elements")
+                                .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    Some("clipPath")
+                        if !matches!(
+                            tag_str,
+                            "rect" | "circle" | "ellipse" | "polygon" | "path"
+                        ) =>
+                    {
+                        return Err(with_origins(
+                            err(
+                                "DOM_STRUCTURE",
+                                "clipPath may only contain rect, circle, ellipse, polygon, or path",
+                            )
+                            .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    Some("marker")
+                        if !matches!(
+                            tag_str,
+                            "path"
+                                | "polygon"
+                                | "circle"
+                                | "rect"
+                                | "ellipse"
+                                | "line"
+                                | "polyline"
+                        ) =>
+                    {
+                        return Err(with_origins(
+                            err(
+                                "DOM_STRUCTURE",
+                                "marker may only contain path, polygon, circle, rect, ellipse, line, or polyline",
+                            )
+                            .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    Some("tspan") if tag_str != "tspan" => {
+                        return Err(with_origins(
+                            err(
+                                "DOM_STRUCTURE",
+                                "tspan may only contain text or nested tspan elements",
+                            )
+                            .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    _ => {}
+                }
+                match tag_str {
+                    "defs" => {
+                        if !ctx.in_svg || ctx.in_defs {
+                            return Err(with_origins(
+                                err(
+                                    "DOM_STRUCTURE",
+                                    "defs must appear as a descendant of svg outside another defs",
+                                )
+                                .at_span(*span),
+                                origins,
+                            ));
+                        }
+                    }
+                    "linearGradient" | "radialGradient" => {
+                        if !ctx.in_svg || ctx.parent != Some("defs") {
+                            return Err(with_origins(
+                                err("DOM_STRUCTURE", "gradient must be a direct child of defs")
+                                    .at_span(*span),
+                                origins,
+                            ));
+                        }
+                        let (min_stops, max_stops) = gradient_stop_bounds_ir(children)?;
+                        if min_stops < 2 || max_stops > crate::limits::css_gradient_stops() {
+                            return Err(with_origins(
+                                err(
+                                    "DOM_STRUCTURE",
+                                    "gradient requires between 2 and 64 stop children",
+                                )
+                                .at_span(*span),
+                                origins,
+                            ));
+                        }
+                    }
+                    "stop" => {
+                        if !ctx.in_svg
+                            || !matches!(ctx.parent, Some("linearGradient" | "radialGradient"))
+                        {
+                            return Err(with_origins(
+                                err(
+                                    "DOM_STRUCTURE",
+                                    "stop must be a direct child of linearGradient or radialGradient",
+                                )
+                                .at_span(*span),
+                                origins,
+                            ));
+                        }
+                    }
+                    "clipPath" => {
+                        if !ctx.in_svg || ctx.parent != Some("defs") {
+                            return Err(with_origins(
+                                err("DOM_STRUCTURE", "clipPath must be a direct child of defs")
+                                    .at_span(*span),
+                                origins,
+                            ));
+                        }
+                    }
+                    "marker" => {
+                        if !ctx.in_svg || ctx.parent != Some("defs") {
+                            return Err(with_origins(
+                                err("DOM_STRUCTURE", "marker must be a direct child of defs")
+                                    .at_span(*span),
+                                origins,
+                            ));
+                        }
+                    }
+                    "ellipse" => {
+                        if !ctx.in_svg
+                            || !matches!(ctx.parent, Some("svg" | "g" | "clipPath" | "marker"))
+                        {
+                            return Err(with_origins(
+                                err(
+                                    "DOM_STRUCTURE",
+                                    "ellipse must appear inside svg, g, clipPath, or marker",
+                                )
+                                .at_span(*span),
+                                origins,
+                            ));
+                        }
+                    }
+                    "tspan" => {
+                        if !ctx.in_svg || !matches!(ctx.parent, Some("text" | "tspan")) {
+                            return Err(with_origins(
+                                err("DOM_STRUCTURE", "tspan must appear inside text or tspan")
+                                    .at_span(*span),
+                                origins,
+                            ));
+                        }
+                        if ctx.tspan_depth + 1 > 4 {
+                            return Err(with_origins(
+                                err("DOM_STRUCTURE", "tspan nesting depth cannot exceed 4")
+                                    .at_span(*span),
+                                origins,
+                            ));
+                        }
+                    }
+                    other if svg_tag(other) && other != "svg" && !ctx.in_svg => {
+                        return Err(with_origins(
+                            err("DOM_STRUCTURE", format!("{other} must appear inside svg"))
+                                .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    _ => {}
+                }
+                let in_defs = ctx.in_defs || tag_str == "defs";
+                if in_defs {
+                    if !events.is_empty() {
+                        return Err(with_origins(
+                            err(
+                                "DOM_EVENT",
+                                "event handlers are not allowed inside SVG defs",
+                            )
+                            .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    if binding.is_some() {
+                        return Err(with_origins(
+                            err("DOM_STRUCTURE", "bindings are not allowed inside SVG defs")
+                                .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    if has_ir_focus_attribute(attributes, dynamic) {
+                        return Err(with_origins(
+                            err(
+                                "DOM_STRUCTURE",
+                                "focus attributes are not allowed inside SVG defs",
+                            )
+                            .at_span(*span),
+                            origins,
+                        ));
+                    }
+                    if matches!(
+                        tag_str,
+                        "rect"
+                            | "circle"
+                            | "ellipse"
+                            | "line"
+                            | "path"
+                            | "polyline"
+                            | "polygon"
+                            | "stop"
+                    ) && !children.is_empty()
+                    {
+                        return Err(with_origins(
+                            err("DOM_CHILDREN", "void SVG element cannot have children")
+                                .at_span(*span),
+                            origins,
+                        ));
+                    }
+                }
+                let child_ctx = SvgContext {
+                    parent: Some(tag_str),
+                    in_svg: tag_str == "svg" || (ctx.in_svg && svg_tag(tag_str)),
+                    in_defs,
+                    tspan_depth: if tag_str == "tspan" {
+                        ctx.tspan_depth + 1
+                    } else {
+                        0
+                    },
+                };
+                check_svg_structure_walk(children, child_ctx)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_svg_structure(nodes: &[crate::ir::Node]) -> Result<(), Diagnostic> {
+    check_svg_structure_walk(nodes, SvgContext::default())
+}
+
+fn check_ids_scoped(nodes: &[Node], isolated_fills: bool) -> Result<(), Diagnostic> {
     let mut ids = BTreeMap::new();
     let mut references = vec![];
-    check_ids_walk(nodes, isolated_fills, ctx, &mut ids, &mut references)?;
+    check_ids_walk(nodes, isolated_fills, &mut ids, &mut references)?;
     for (key, id, span) in references {
         let Some(target_tag) = ids.get(id) else {
             return Err(err("DOM_REFERENCE", format!("unknown actor-local id {id}")).at_span(span));
@@ -243,38 +601,24 @@ fn check_ids_scoped<'a>(
 fn check_ids_walk<'a>(
     nodes: &'a [Node],
     isolated_fills: bool,
-    ctx: SvgContext<'a>,
     ids: &mut BTreeMap<&'a str, &'a str>,
     references: &mut Vec<(&'static str, &'a str, Span)>,
 ) -> Result<(), Diagnostic> {
     for node in nodes {
         match node {
-            Node::Text { value } => {
-                if !is_whitespace_literal(value)
-                    && matches!(
-                        ctx.parent,
-                        Some("defs" | "linearGradient" | "radialGradient" | "clipPath" | "marker")
-                    )
-                {
-                    return Err(err(
-                        "DOM_STRUCTURE",
-                        "SVG definition container cannot contain text content",
-                    )
-                    .at_span(value.span));
-                }
-            }
+            Node::Text { .. } => {}
             Node::If { yes, no, .. } => {
-                check_ids_walk(yes, isolated_fills, ctx, ids, references)?;
-                check_ids_walk(no, isolated_fills, ctx, ids, references)?;
+                check_ids_walk(yes, isolated_fills, ids, references)?;
+                check_ids_walk(no, isolated_fills, ids, references)?;
             }
             Node::Each { children, .. }
             | Node::Outlet {
                 isolated: true,
                 children,
                 ..
-            } => check_ids_scoped(children, isolated_fills, ctx)?,
+            } => check_ids_scoped(children, isolated_fills)?,
             Node::Outlet { children, .. } => {
-                check_ids_walk(children, isolated_fills, ctx, ids, references)?;
+                check_ids_walk(children, isolated_fills, ids, references)?;
             }
             Node::Element {
                 span,
@@ -285,173 +629,9 @@ fn check_ids_walk<'a>(
             } => {
                 let tag_str = tag.as_str();
                 if isolated_fills && ["fill", "slot"].contains(&tag_str) {
-                    check_ids_scoped(children, isolated_fills, ctx)?;
+                    check_ids_scoped(children, isolated_fills)?;
                     continue;
                 }
-                let is_component = tag_str
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_uppercase());
-                if !is_component {
-                    match ctx.parent {
-                        Some("defs")
-                            if !matches!(
-                                tag_str,
-                                "linearGradient" | "radialGradient" | "clipPath" | "marker"
-                            ) =>
-                        {
-                            return Err(err(
-                                "DOM_STRUCTURE",
-                                "defs may only contain linearGradient, radialGradient, clipPath, or marker",
-                            )
-                            .at_span(*span));
-                        }
-                        Some("linearGradient" | "radialGradient") if tag_str != "stop" => {
-                            return Err(err(
-                                "DOM_STRUCTURE",
-                                "gradient may only contain stop elements",
-                            )
-                            .at_span(*span));
-                        }
-                        Some("clipPath")
-                            if !matches!(
-                                tag_str,
-                                "rect" | "circle" | "ellipse" | "polygon" | "path"
-                            ) =>
-                        {
-                            return Err(err(
-                                "DOM_STRUCTURE",
-                                "clipPath may only contain rect, circle, ellipse, polygon, or path",
-                            )
-                            .at_span(*span));
-                        }
-                        Some("marker")
-                            if !matches!(
-                                tag_str,
-                                "path"
-                                    | "polygon"
-                                    | "circle"
-                                    | "rect"
-                                    | "ellipse"
-                                    | "line"
-                                    | "polyline"
-                            ) =>
-                        {
-                            return Err(err(
-                                "DOM_STRUCTURE",
-                                "marker may only contain path, polygon, circle, rect, ellipse, line, or polyline",
-                            )
-                            .at_span(*span));
-                        }
-                        Some("tspan") if tag_str != "tspan" => {
-                            return Err(err(
-                                "DOM_STRUCTURE",
-                                "tspan may only contain text or nested tspan elements",
-                            )
-                            .at_span(*span));
-                        }
-                        _ => {}
-                    }
-                    match tag_str {
-                        "defs" => {
-                            if !ctx.in_svg || ctx.in_defs {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "defs must appear as a descendant of svg outside another defs",
-                                )
-                                .at_span(*span));
-                            }
-                        }
-                        "linearGradient" | "radialGradient" => {
-                            if ctx.parent != Some("defs") {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "gradient must be a direct child of defs",
-                                )
-                                .at_span(*span));
-                            }
-                            let (min_stops, max_stops) = gradient_stop_bounds(children)?;
-                            if min_stops < 2 || max_stops > crate::limits::css_gradient_stops() {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "gradient requires between 2 and 64 stop children",
-                                )
-                                .at_span(*span));
-                            }
-                        }
-                        "stop" => {
-                            if !matches!(ctx.parent, Some("linearGradient" | "radialGradient")) {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "stop must be a direct child of linearGradient or radialGradient",
-                                )
-                                .at_span(*span));
-                            }
-                        }
-                        "clipPath" => {
-                            if ctx.parent != Some("defs") {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "clipPath must be a direct child of defs",
-                                )
-                                .at_span(*span));
-                            }
-                        }
-                        "marker" => {
-                            if ctx.parent != Some("defs") {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "marker must be a direct child of defs",
-                                )
-                                .at_span(*span));
-                            }
-                        }
-                        "ellipse" => {
-                            if !matches!(ctx.parent, Some("svg" | "g" | "clipPath" | "marker")) {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "ellipse must appear inside svg, g, clipPath, or marker",
-                                )
-                                .at_span(*span));
-                            }
-                        }
-                        "tspan" => {
-                            if !matches!(ctx.parent, Some("text" | "tspan")) {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "tspan must appear inside text or tspan",
-                                )
-                                .at_span(*span));
-                            }
-                            if ctx.tspan_depth + 1 > 4 {
-                                return Err(err(
-                                    "DOM_STRUCTURE",
-                                    "tspan nesting depth cannot exceed 4",
-                                )
-                                .at_span(*span));
-                            }
-                        }
-                        _ => {}
-                    }
-                    let in_defs = ctx.in_defs || tag_str == "defs";
-                    if in_defs {
-                        if has_event_attribute(attributes) {
-                            return Err(err(
-                                "DOM_EVENT",
-                                "event handlers are not allowed inside SVG defs",
-                            )
-                            .at_span(*span));
-                        }
-                        if has_focus_attribute(attributes) {
-                            return Err(err(
-                                "DOM_STRUCTURE",
-                                "focus attributes are not allowed inside SVG defs",
-                            )
-                            .at_span(*span));
-                        }
-                    }
-                }
-
                 if static_attr(attributes, "id").is_some_and(|id| ids.insert(id, tag_str).is_some())
                 {
                     return Err(err("DUPLICATE", "duplicate actor-local id").at_span(*span));
@@ -479,20 +659,14 @@ fn check_ids_walk<'a>(
                         }
                     }
                 }
-                if is_component {
-                    check_ids_scoped(children, isolated_fills, ctx)?;
+                if tag_str
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_uppercase())
+                {
+                    check_ids_scoped(children, isolated_fills)?;
                 } else {
-                    let child_ctx = SvgContext {
-                        parent: Some(tag_str),
-                        in_svg: ctx.in_svg || tag_str == "svg",
-                        in_defs: ctx.in_defs || tag_str == "defs",
-                        tspan_depth: if tag_str == "tspan" {
-                            ctx.tspan_depth + 1
-                        } else {
-                            0
-                        },
-                    };
-                    check_ids_walk(children, isolated_fills, child_ctx, ids, references)?;
+                    check_ids_walk(children, isolated_fills, ids, references)?;
                 }
             }
         }
@@ -504,7 +678,7 @@ pub(crate) fn check_ids(nodes: &[Node]) -> Result<(), Diagnostic> {
     check_ids_mode(nodes, false)
 }
 pub(crate) fn check_ids_mode(nodes: &[Node], isolated_fills: bool) -> Result<(), Diagnostic> {
-    check_ids_scoped(nodes, isolated_fills, SvgContext::default())
+    check_ids_scoped(nodes, isolated_fills)
 }
 
 pub(crate) fn svg_tag(tag: &str) -> bool {
@@ -599,16 +773,24 @@ fn parse_svg_number(value: &str) -> Option<f64> {
     (end == bytes.len()).then_some(n)
 }
 
+fn is_svg_wsp(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn trim_svg_wsp(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\r', '\n'])
+}
+
 fn svg_number_list(value: &str) -> Option<Vec<f64>> {
     let bytes = value.as_bytes();
     let mut i = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+    while i < bytes.len() && is_svg_wsp(bytes[i]) {
         i += 1;
     }
     let mut nums = Vec::new();
     while i < bytes.len() {
         let tok_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b',' {
+        while i < bytes.len() && !is_svg_wsp(bytes[i]) && bytes[i] != b',' {
             i += 1;
         }
         if i == tok_start {
@@ -616,12 +798,12 @@ fn svg_number_list(value: &str) -> Option<Vec<f64>> {
         }
         let token = std::str::from_utf8(&bytes[tok_start..i]).ok()?;
         nums.push(parse_svg_number(token)?);
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        while i < bytes.len() && is_svg_wsp(bytes[i]) {
             i += 1;
         }
         if i < bytes.len() && bytes[i] == b',' {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            while i < bytes.len() && is_svg_wsp(bytes[i]) {
                 i += 1;
             }
             if i == bytes.len() {
@@ -656,9 +838,10 @@ fn valid_svg_viewbox(value: &str) -> bool {
 }
 
 fn valid_svg_dasharray(value: &str) -> bool {
-    value == "none"
-        || svg_number_list(value)
-            .is_some_and(|n| (1..=32).contains(&n.len()) && n.iter().all(|&v| v >= 0.0))
+    value.len() <= crate::limits::attribute_bytes()
+        && (value == "none"
+            || svg_number_list(value)
+                .is_some_and(|n| (1..=32).contains(&n.len()) && n.iter().all(|&v| v >= 0.0)))
 }
 
 fn valid_svg_preserve_aspect_ratio(value: &str) -> bool {
@@ -698,7 +881,7 @@ fn valid_svg_path(value: &str) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0usize;
     let skip_wsp = |i: &mut usize| {
-        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        while *i < bytes.len() && is_svg_wsp(bytes[*i]) {
             *i += 1;
         }
     };
@@ -777,7 +960,7 @@ fn valid_svg_transform(value: &str) -> bool {
     let bytes = value.as_bytes();
     let mut i = 0usize;
     let skip_wsp = |i: &mut usize| {
-        while *i < bytes.len() && bytes[*i].is_ascii_whitespace() {
+        while *i < bytes.len() && is_svg_wsp(bytes[*i]) {
             *i += 1;
         }
     };
@@ -864,18 +1047,25 @@ fn valid_svg_color_function(value: &str) -> bool {
                 if args.contains('/') {
                     return false;
                 }
-                args.split(',').map(str::trim).collect()
+                args.split(',').map(trim_svg_wsp).collect()
             } else {
                 let groups: Vec<_> = args.split('/').collect();
                 if groups.len() > 2 {
                     return false;
                 }
-                let mut parts: Vec<_> = groups[0].split_whitespace().collect();
+                let head = trim_svg_wsp(groups[0]);
+                let mut parts: Vec<_> = if head.is_empty() {
+                    vec![]
+                } else {
+                    head.split([' ', '\t', '\r', '\n'])
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                };
                 if parts.len() != 3 {
                     return false;
                 }
                 if groups.len() == 2 {
-                    parts.push(groups[1].trim());
+                    parts.push(trim_svg_wsp(groups[1]));
                 }
                 parts
             };
@@ -924,13 +1114,12 @@ fn valid_svg_color_function(value: &str) -> bool {
 }
 
 pub(crate) fn paint(value: &str) -> bool {
-    value == "none"
-        || value == "currentColor"
-        || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_alphabetic()))
-        || (value.starts_with('#')
-            && [4, 5, 7, 9].contains(&value.len())
-            && value[1..].bytes().all(|b| b.is_ascii_hexdigit()))
-        || valid_svg_color_function(value)
+    value.len() <= crate::limits::attribute_bytes()
+        && (matches!(value, "none" | "currentColor" | "transparent")
+            || (value.starts_with('#')
+                && [4, 5, 7, 9].contains(&value.len())
+                && value[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+            || valid_svg_color_function(value))
 }
 
 pub(crate) fn static_attribute(tag: &str, name: &str, value: &str) -> Result<(), Diagnostic> {
@@ -1805,5 +1994,310 @@ mod tests {
                 .code,
             "DOM_ATTRIBUTE"
         );
+    }
+
+    #[test]
+    fn svg_component_confinement_and_valid_subcomponents() {
+        // Valid SVG sub-component rendering <ellipse> inside <svg> and <g> compiles cleanly
+        // under both Legacy and Uix1 profiles.
+        let valid_subcomponent = r##"app "SvgSubComp" { layout workspace;
+            component Dot {
+                view { <ellipse cx="5" cy="5" rx="3" ry="2" fill="transparent" stroke="#11223344"></ellipse> }
+            }
+            component ClipRect {
+                view { <rect x="0" y="0" width="10" height="10"></rect> }
+            }
+            actor main {
+                view {
+                    <svg viewBox="0 0 20 20">
+                        <defs><clipPath id="c"><ClipRect></ClipRect></clipPath></defs>
+                        <Dot></Dot>
+                        <g clip-path="url(#c)"><Dot></Dot></g>
+                    </svg>
+                }
+            }
+        }"##;
+        check_src(valid_subcomponent, Profile::Legacy).expect("valid SVG sub-components in Legacy");
+        check_src(valid_subcomponent, Profile::Uix1).expect("valid SVG sub-components in Uix1");
+
+        // Valid SVG sub-component mounted outside <svg> is rejected post-expansion.
+        let dot_outside_svg = r#"app "DotOutside" { layout workspace;
+            component Dot {
+                view { <ellipse cx="5" cy="5" rx="3" ry="2"></ellipse> }
+            }
+            actor main {
+                view { <div><Dot></Dot></div> }
+            }
+        }"#;
+        assert_eq!(
+            check_src(dot_outside_svg, Profile::Legacy)
+                .err()
+                .unwrap()
+                .code,
+            "DOM_STRUCTURE"
+        );
+
+        // Component inside <defs>/<clipPath>/<marker>/<tspan> cannot bypass confinement.
+        let bypass_cases: &[(&str, &str, &str, Profile)] = &[
+            // <defs><Bad /></defs> with disallowed HTML / button autofocus
+            (
+                r#"component Bad { view { <div>x</div> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><Bad></Bad></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <button autofocus="autofocus">x</button> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><Bad></Bad></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            // <clipPath><Bad /></clipPath> with event handler, tabindex, focus-on-mount, disallowed HTML, void children
+            (
+                r#"component Bad { action ping() {} view { <rect x="0" y="0" width="10" height="10" on:click={ping()}></rect> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><Bad></Bad></clipPath></defs></svg>"#,
+                "DOM_EVENT",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { action ping() {} view { <rect x="0" y="0" width="10" height="10" on:pointerenter={ping()}></rect> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><Bad></Bad></clipPath></defs></svg>"#,
+                "DOM_EVENT",
+                Profile::Uix1,
+            ),
+            (
+                r#"component Bad { view { <rect x="0" y="0" width="10" height="10" tabindex="0"></rect> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><Bad></Bad></clipPath></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { state t: number = 0; view { <rect x="0" y="0" width="10" height="10" tabindex={t}></rect> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><Bad></Bad></clipPath></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Uix1,
+            ),
+            (
+                r#"component Bad { view { <rect x="0" y="0" width="10" height="10" focus-on-mount="true"></rect> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><Bad></Bad></clipPath></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <button autofocus="autofocus">x</button> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><Bad></Bad></clipPath></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <rect x="0" y="0" width="10" height="10"><div>x</div></rect> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><Bad></Bad></clipPath></defs></svg>"#,
+                "DOM_CHILDREN",
+                Profile::Legacy,
+            ),
+            // <marker><Bad /></marker> with event handler, tabindex, disallowed HTML, void children
+            (
+                r#"component Bad { action ping() {} view { <path d="M 0 0 L 1 1" on:click={ping()}></path> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><marker id="m"><Bad></Bad></marker></defs></svg>"#,
+                "DOM_EVENT",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <path d="M 0 0 L 1 1" tabindex="-1"></path> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><marker id="m"><Bad></Bad></marker></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <div>x</div> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><marker id="m"><Bad></Bad></marker></defs></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <path d="M 0 0 L 1 1"><span>x</span></path> } }"#,
+                r#"<svg viewBox="0 0 10 10"><defs><marker id="m"><Bad></Bad></marker></defs></svg>"#,
+                "DOM_CHILDREN",
+                Profile::Legacy,
+            ),
+            // <tspan><Bad /></tspan> with disallowed HTML, SVG shape, or depth > 4
+            (
+                r#"component Bad { view { <span>x</span> } }"#,
+                r#"<svg viewBox="0 0 10 10"><text><tspan><Bad></Bad></tspan></text></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <rect x="0" y="0" width="1" height="1"></rect> } }"#,
+                r#"<svg viewBox="0 0 10 10"><text><tspan><Bad></Bad></tspan></text></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+            (
+                r#"component Bad { view { <tspan><tspan><tspan><tspan>deep</tspan></tspan></tspan></tspan> } }"#,
+                r#"<svg viewBox="0 0 10 10"><text><tspan><Bad></Bad></tspan></text></svg>"#,
+                "DOM_STRUCTURE",
+                Profile::Legacy,
+            ),
+        ];
+        for (comp, view, expected_code, profile) in bypass_cases {
+            let src = format!(
+                r#"app "BypassTest" {{ layout workspace; {comp} actor main {{ view {{ {view} }} }} }}"#
+            );
+            let err = check_src(&src, *profile)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {comp} in {view}"));
+            assert_eq!(err.code, *expected_code, "{comp} in {view}");
+        }
+
+        // Lexical id/url(#id) scoping stays isolated across component boundaries.
+        let cross_scope_url = r##"app "CrossScopeUrl" { layout workspace;
+            component Defs {
+                view {
+                    <defs>
+                        <linearGradient id="g">
+                            <stop offset="0" stop-color="#000"></stop>
+                            <stop offset="1" stop-color="#fff"></stop>
+                        </linearGradient>
+                    </defs>
+                }
+            }
+            actor main {
+                view {
+                    <svg viewBox="0 0 10 10">
+                        <Defs></Defs>
+                        <rect x="0" y="0" width="10" height="10" fill="url(#g)"></rect>
+                    </svg>
+                }
+            }
+        }"##;
+        assert_eq!(
+            check_src(cross_scope_url, Profile::Legacy)
+                .err()
+                .unwrap()
+                .code,
+            "DOM_REFERENCE"
+        );
+    }
+
+    #[test]
+    fn svg_in_svg_requirement_and_defs_shape_voidness() {
+        // Bare non-svg SVG elements outside <svg> are rejected.
+        for bad in [
+            r#"<rect x="0" y="0" width="10" height="10"></rect>"#,
+            r#"<div><rect x="0" y="0" width="10" height="10"></rect></div>"#,
+            r#"<circle cx="5" cy="5" r="3"></circle>"#,
+            r#"<g></g>"#,
+            r#"<line x1="0" y1="0" x2="10" y2="10"></line>"#,
+            r#"<path d="M 0 0 L 10 10"></path>"#,
+            r#"<text x="0" y="10">hi</text>"#,
+            r#"<polyline points="0,0 10,10"></polyline>"#,
+            r#"<polygon points="0,0 10,10 20,0"></polygon>"#,
+            r#"<svg viewBox="0 0 10 10"><div><rect x="0" y="0" width="1" height="1"></rect></div></svg>"#,
+        ] {
+            let err = check_view(bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {bad}"));
+            assert_eq!(err.code, "DOM_STRUCTURE", "{bad}");
+        }
+
+        // Void shapes inside defs/clipPath/marker cannot contain children.
+        for bad in [
+            r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><rect x="0" y="0" width="10" height="10"><div>x</div></rect></clipPath></defs></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><circle cx="5" cy="5" r="3">x</circle></clipPath></defs></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><defs><clipPath id="c"><path d="M 0 0 L 1 1"><span>x</span></path></clipPath></defs></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><defs><marker id="m"><line x1="0" y1="0" x2="1" y2="1"><div>x</div></line></marker></defs></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><defs><marker id="m"><polyline points="0,0 1,1">x</polyline></marker></defs></svg>"#,
+            r#"<svg viewBox="0 0 10 10"><defs><marker id="m"><polygon points="0,0 1,1 2,0">x</polygon></marker></defs></svg>"#,
+        ] {
+            let err = check_view(bad)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for {bad}"));
+            assert_eq!(err.code, "DOM_CHILDREN", "{bad}");
+        }
+    }
+
+    #[test]
+    fn unified_svg_validator_grammar_contract() {
+        // Local paint: closed keywords, 3/4/6/8 hex, finite bounded rgb/rgba/hsl/hsla only.
+        for ok in [
+            "none",
+            "currentColor",
+            "transparent",
+            "#abc",
+            "#abcd",
+            "#112233",
+            "#11223344",
+            "rgb(255, 0, 128)",
+            "rgba(255, 0, 128, 0.5)",
+            "rgb(100% 50% 0% / 50%)",
+            "hsl(210, 80%, 55%)",
+            "hsla(210deg 80% 55% / 0.25)",
+        ] {
+            assert!(paint(ok), "expected valid paint: {ok}");
+        }
+        for bad in [
+            "",
+            "Canvas",
+            "Highlight",
+            "VisitedText",
+            "ActiveText",
+            "red",
+            "white",
+            "black",
+            " none ",
+            "#12",
+            "#12345",
+            "#1234567",
+            "#gggggg",
+            "rgb(256, 0, 0)",
+            "rgb(100%, 0, 0)",
+            "hsl(361, 50%, 50%)",
+            "hsl(180%, 50%, 50%)",
+            "url(#g)",
+        ] {
+            assert!(!paint(bad), "expected invalid paint: {bad}");
+        }
+        assert_eq!(
+            check_view(r#"<svg viewBox="0 0 10 10"><rect fill="Canvas"></rect></svg>"#)
+                .err()
+                .unwrap()
+                .code,
+            "DOM_ATTRIBUTE"
+        );
+        assert_eq!(
+            check_view(r##"<svg viewBox="0 0 10 10"><defs><linearGradient id="g"><stop offset="0" stop-color="Highlight"></stop><stop offset="1" stop-color="#fff"></stop></linearGradient></defs></svg>"##)
+                .err()
+                .unwrap()
+                .code,
+            "DOM_ATTRIBUTE"
+        );
+
+        // transform: empty/ASCII-whitespace-only or 1..=8 ops, no whitespace before '(', <=4096 bytes.
+        assert!(valid_svg_transform(""));
+        assert!(valid_svg_transform("   \t\r\n "));
+        assert!(!valid_svg_transform("translate (10, 20)"));
+        assert!(!valid_svg_transform("rotate (45)"));
+        assert!(!valid_svg_transform("translate(1e999)"));
+        let long_transform = format!("translate({})", "1".repeat(4096));
+        assert!(!valid_svg_transform(&long_transform));
+
+        // d path: empty allowed, non-empty must start with M/m, <=4096 bytes.
+        assert!(valid_svg_path(""));
+        assert!(valid_svg_path("   \t\n "));
+        assert!(valid_svg_path("  m 0 0 l 10 10 z"));
+        assert!(!valid_svg_path("L 10 10"));
+        assert!(!valid_svg_path("Z"));
+        assert!(!valid_svg_path("M 0 0, L 10 10"));
+        let long_path = format!("M 0 0 {}", "L 1 1 ".repeat(700));
+        assert!(!valid_svg_path(&long_path));
+
+        // stroke-dasharray: exact "none" (no surrounding whitespace) or 1..=32 non-negative finite numbers.
+        assert!(valid_svg_dasharray("none"));
+        assert!(!valid_svg_dasharray(" none "));
+        assert!(!valid_svg_dasharray("none "));
+        assert!(!valid_svg_dasharray(" none"));
+        assert!(!valid_svg_dasharray(""));
+        assert!(!valid_svg_dasharray("   "));
     }
 }

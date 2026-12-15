@@ -23,6 +23,9 @@ pub(crate) fn variable_references(value: &str) -> Result<Vec<String>, Diagnostic
     syntax::value(value, 0, &mut references)?;
     Ok(references)
 }
+pub(crate) fn value_words(value: &str) -> Result<Vec<&str>, Diagnostic> {
+    syntax::words(value)
+}
 pub fn parse(source: &str, line: usize, column: usize) -> Result<Vec<Style>, Diagnostic> {
     parse_at(source, line, column, 0)
 }
@@ -635,18 +638,26 @@ pub fn property(key: &str, value: &str) -> Result<String, Diagnostic> {
             "box-shadow" => shadows(value),
             "transform" => visual_functions(value, false),
             "translate" => {
-                value == "none" || {
-                    let parts: Vec<_> = value.split_whitespace().collect();
-                    match parts.as_slice() {
-                        [x] => signed_length(x),
-                        [x, y] => signed_length(x) && signed_length(y),
-                        [x, y, z] => {
-                            signed_length(x)
-                                && signed_length(y)
-                                && !z.ends_with('%')
-                                && signed_length(z)
+                if has_var {
+                    let parts = syntax::words(value)?;
+                    if parts.len() > 3 || parts.get(2).is_some_and(|z| z.ends_with('%')) {
+                        return Err(error("unsupported CSS value for translate"));
+                    }
+                    true
+                } else {
+                    value == "none" || {
+                        let parts = syntax::words(value)?;
+                        match parts.as_slice() {
+                            [x] => signed_length(x),
+                            [x, y] => signed_length(x) && signed_length(y),
+                            [x, y, z] => {
+                                signed_length(x)
+                                    && signed_length(y)
+                                    && !z.ends_with('%')
+                                    && signed_length(z)
+                            }
+                            _ => false,
                         }
-                        _ => false,
                     }
                 }
             }

@@ -249,7 +249,64 @@ fn signed_parameters_admitted_for_offsets_and_translate_only() {
     for ok in ["none", "10px", "-10px 50%", "0 -2rem 4px"] {
         wodget::css::property("translate", ok).unwrap();
     }
-    for bad in ["red", "10px 20px 30%", "1fr", "10px 20px 30px 40px"] {
+    for bad in [
+        "red",
+        "10px 20px 30%",
+        "var(--x) 0 30%",
+        "1fr",
+        "10px 20px 30px 40px",
+    ] {
         assert!(wodget::css::property("translate", bad).is_err(), "{bad}");
+    }
+
+    // Valid Z component with px/rem parameters (and % allowed in X/Y).
+    for (styles, view) in [
+        (
+            r#"@parameter --z-px{unit:px;min:-50;max:50;initial-value:0;}.tip{translate:0 0 var(--z-px);}"#,
+            r#"<div class="tip" style:--z-px={x}>Tip</div>"#,
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:-100;max:100;initial-value:0;}@parameter --z-rem{unit:rem;min:0;max:10;initial-value:1;}.tip{translate:var(--pct) var(--pct) var(--z-rem);}"#,
+            r#"<div class="tip" style:--pct={x} style:--z-rem={y}>Tip</div>"#,
+        ),
+    ] {
+        let src = format!(
+            r#"app "ValidTranslateZ"{{layout workspace;style{{{styles}}}actor main{{state x:number=0;state y:number=1;view{{{view}}}}}}}"#
+        );
+        fixture::output(&src);
+    }
+
+    // `%`-unit @parameter cannot reach the 3rd (Z) component of `translate` (directly or via alias).
+    for (params, rule) in [
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ".tip{translate:0 0 var(--pct);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:-100;max:100;initial-value:0;}"#,
+            ".tip{translate:0 0 var(--pct);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ".tip{--z:var(--pct);translate:0 0 var(--z);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ".tip{--pair:0 var(--pct);translate:0 var(--pair);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ".tip{--triple:0 0 var(--pct);translate:var(--triple);}",
+        ),
+    ] {
+        let src = format!(
+            r#"app "BadTranslateZ"{{layout workspace;style{{{params}{rule}}}actor main{{state x:number=0;view{{<div class="tip" style:--pct={{x}}>Tip</div>}}}}}}"#
+        );
+        let parsed = parser::parse(&src).unwrap();
+        let err =
+            check::check_profile(&parsed, &fixture::policy(&src), web::profile::Profile::Uix1)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection for percent translate Z: {rule}"));
+        assert_eq!(err.code, "STYLE_PARAMETER", "{rule}");
     }
 }
