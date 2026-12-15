@@ -6,7 +6,7 @@ use actor_wasm_runtime::{
         MatchArm, MatchPattern, Node, OP_MUTATION, OP_QUERY, OP_STREAM, OperationSpec,
         POLICY_ACTIVATION, POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION,
         POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue, Resource, ResponseFrame,
-        Stmt, decode_deliver_tagged_response, decode_program, decode_response_frame,
+        Stmt, StyleParam, decode_deliver_tagged_response, decode_program, decode_response_frame,
         encode::{
             encode_deliver_error, encode_deliver_response, encode_deliver_tagged_response,
             encode_event_input, encode_program,
@@ -166,7 +166,12 @@ fn wir_roundtrip_and_malformed_rejection() {
             },
         }],
         actors: vec![actor],
-        style_params: vec![("--ui-pane-width".into(), "px".into())],
+        style_params: vec![StyleParam {
+            name: "--ui-pane-width".into(),
+            unit: "px".into(),
+            min: 100.0,
+            max: 800.0,
+        }],
     };
 
     let encoded = encode_program(&program);
@@ -1907,7 +1912,12 @@ fn dynamic_textkeydown_policy_observe_loop_and_ref_alias_resolution() {
         data_stores: vec![],
         functions: vec![],
         actors: vec![actor],
-        style_params: vec![("--ui-pane-width".into(), "px".into())],
+        style_params: vec![StyleParam {
+            name: "--ui-pane-width".into(),
+            unit: "px".into(),
+            min: 100.0,
+            max: 800.0,
+        }],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -3203,7 +3213,12 @@ fn wir_v4_string_table_roundtrip_shrinks_and_rejects_oob_index() {
         data_stores: vec![],
         functions: vec![],
         actors: vec![actor],
-        style_params: vec![("--gap".to_owned(), "px".to_owned())],
+        style_params: vec![StyleParam {
+            name: "--gap".to_owned(),
+            unit: "px".to_owned(),
+            min: -1_000_000.0,
+            max: 1_000_000.0,
+        }],
     };
 
     let v3_bytes = encode_program_v3(&program);
@@ -4231,8 +4246,8 @@ fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses()
     };
 
     let toggle_lid = find_button_lid(&mount.patches, "w-0--toggle");
-    let save_lid = find_button_lid(&mount.patches, "w-0-c0-save");
-    let bg_lid = find_button_lid(&mount.patches, "w-0-c0-bg");
+    let save_lid = find_button_lid(&mount.patches, "w-0-i2_3a1_2fc0-save");
+    let bg_lid = find_button_lid(&mount.patches, "w-0-i2_3a1_2fc0-bg");
 
     // 1. Start both scope-owned `scoped_save` and actor-lifetime `actor_bg`.
     let f_save = dispatch(

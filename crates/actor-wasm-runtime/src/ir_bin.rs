@@ -12,8 +12,10 @@ pub const WIR_VERSION_V1: u32 = 1;
 pub const WIR_VERSION_V2: u32 = 2;
 pub const WIR_VERSION_V3: u32 = 3;
 pub const WIR_VERSION_V4: u32 = 4;
-pub const WIR_VERSION: u32 = 5;
-pub const WIR_PROFILE_VERSION: u32 = 6;
+pub const WIR_VERSION_V5: u32 = 5;
+pub const WIR_VERSION_V6: u32 = 6;
+pub const WIR_VERSION: u32 = 7;
+pub const WIR_PROFILE_VERSION: u32 = 8;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -80,6 +82,14 @@ pub const EFFECT_CANCEL: u8 = 0x02;
 pub const EFFECT_TIMER: u8 = 0x03;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StyleParam {
+    pub name: String,
+    pub unit: String,
+    pub min: f64,
+    pub max: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub value_profile: ValueProfile,
     pub scalars: Vec<(String, ScalarSpec)>,
@@ -87,7 +97,7 @@ pub struct Program {
     pub data_stores: Vec<DataStore>,
     pub functions: Vec<Function>,
     pub actors: Vec<Actor>,
-    pub style_params: Vec<(String, String)>,
+    pub style_params: Vec<StyleParam>,
 }
 
 /// Checked runtime value schema encoded on `OperationSpec` in `WIR1` v5.
@@ -1265,7 +1275,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
     if !(WIR_VERSION_V1..=WIR_PROFILE_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
-    let value_profile = if version == WIR_PROFILE_VERSION {
+    let value_profile = if version == WIR_VERSION_V6 || version == WIR_PROFILE_VERSION {
         match d.read_u8()? {
             0 => ValueProfile::Bounded,
             1 => ValueProfile::Complete,
@@ -1293,12 +1303,12 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
                 d2.read_opt(Decoder::read_str)?,
             ))
         })?;
-        let output_type = if version >= WIR_VERSION {
+        let output_type = if version >= WIR_VERSION_V5 {
             d.read_opt(|d2| d2.read_type_spec(0))?
         } else {
             None
         };
-        let item_type = if version >= WIR_VERSION {
+        let item_type = if version >= WIR_VERSION_V5 {
             d.read_opt(|d2| d2.read_type_spec(0))?
         } else {
             None
@@ -1407,8 +1417,31 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             view,
         })
     })?;
-    let style_params = if version >= WIR_VERSION_V2 {
-        d.read_vec(MAX_VEC_LEN, |d2| Ok((d2.read_str()?, d2.read_str()?)))?
+    let style_params = if version >= WIR_VERSION {
+        d.read_vec(MAX_VEC_LEN, |d2| {
+            let name = d2.read_str()?;
+            let unit = d2.read_str()?;
+            let min = d2.read_f64()?;
+            let max = d2.read_f64()?;
+            if min > max {
+                return Err(ERR_INVALID_TAG);
+            }
+            Ok(StyleParam {
+                name,
+                unit,
+                min,
+                max,
+            })
+        })?
+    } else if version >= WIR_VERSION_V2 {
+        d.read_vec(MAX_VEC_LEN, |d2| {
+            Ok(StyleParam {
+                name: d2.read_str()?,
+                unit: d2.read_str()?,
+                min: -1_000_000.0,
+                max: 1_000_000.0,
+            })
+        })?
     } else {
         Vec::new()
     };
@@ -2291,7 +2324,12 @@ pub mod encode {
         }
     }
 
-    fn write_program_body(e: &mut Encoder, program: &Program, include_v5_types: bool) {
+    fn write_program_body(
+        e: &mut Encoder,
+        program: &Program,
+        include_v5_types: bool,
+        include_v7_style_bounds: bool,
+    ) {
         e.write_vec(&program.scalars, |e, (k, s)| {
             e.write_str(k);
             e.write_scalar(s);
@@ -2386,15 +2424,19 @@ pub mod encode {
             });
             e.write_vec(&actor.view, Encoder::write_node);
         });
-        e.write_vec(&program.style_params, |e, (k, u)| {
-            e.write_str(k);
-            e.write_str(u);
+        e.write_vec(&program.style_params, |e, p| {
+            e.write_str(&p.name);
+            e.write_str(&p.unit);
+            if include_v7_style_bounds {
+                e.write_f64(p.min);
+                e.write_f64(p.max);
+            }
         });
     }
 
     pub fn encode_program(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true);
+        write_program_body(&mut body, program, true, true);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2410,9 +2452,22 @@ pub mod encode {
         out.into_bytes()
     }
 
+    pub fn encode_program_v5(program: &Program) -> Vec<u8> {
+        let mut body = Encoder::with_string_table();
+        write_program_body(&mut body, program, true, false);
+        let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
+
+        let mut out = Encoder::new();
+        out.buf.extend_from_slice(&WIR_MAGIC);
+        out.write_u32(WIR_VERSION_V5);
+        out.write_vec(&table, |e, s| e.write_inline_str(s));
+        out.buf.extend_from_slice(&body.buf);
+        out.into_bytes()
+    }
+
     pub fn encode_program_v4(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, false);
+        write_program_body(&mut body, program, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2427,7 +2482,7 @@ pub mod encode {
         let mut e = Encoder::new();
         e.buf.extend_from_slice(&WIR_MAGIC);
         e.write_u32(WIR_VERSION_V3);
-        write_program_body(&mut e, program, false);
+        write_program_body(&mut e, program, false, false);
         e.into_bytes()
     }
 

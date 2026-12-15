@@ -77,6 +77,16 @@ pub extern "C" fn actor_load_program(len: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn actor_set_dom_prefix(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.set_dom_prefix_from_input(len)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn actor_mount() -> i32 {
     with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.mount())
 }

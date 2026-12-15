@@ -192,7 +192,16 @@ pub struct VdomEngine {
     pub drag_sources: IndexedMap<u32, DragEndpoint>,
     pub drag_targets: IndexedMap<u32, DragEndpoint>,
     pending_observations: Vec<(usize, String, Vec<Value>)>,
+    dom_prefix: String,
     last_error: Option<String>,
+}
+
+struct StagedActorRender {
+    actor_idx: usize,
+    desired: Vec<DesiredNode>,
+    live_scopes: IndexedSet<String>,
+    ref_aliases: IndexedMap<String, String>,
+    derived_evals: u64,
 }
 
 impl VdomEngine {
@@ -207,12 +216,29 @@ impl VdomEngine {
             drag_sources: IndexedMap::new(),
             drag_targets: IndexedMap::new(),
             pending_observations: Vec::new(),
+            dom_prefix: String::new(),
             last_error: None,
         }
     }
 
+    pub fn set_dom_prefix(&mut self, prefix: String) {
+        self.dom_prefix = prefix;
+    }
+
+    pub fn dom_prefix(&self) -> &str {
+        &self.dom_prefix
+    }
+
     pub fn last_error(&self) -> Option<&str> {
         self.last_error.as_deref()
+    }
+
+    pub fn clear_last_error(&mut self) {
+        self.last_error = None;
+    }
+
+    pub fn set_last_error(&mut self, err: String) {
+        self.last_error = Some(err);
     }
 
     fn alloc_node_id(&mut self) -> u32 {
@@ -234,8 +260,17 @@ impl VdomEngine {
 
     pub fn try_mount_all(&mut self, vm: &mut Vm) -> Result<Vec<PatchOp>, String> {
         self.last_error = None;
+        let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
+        let staged = match self.stage_actors_batch(vm, &all_actors) {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
         let mut patches = Vec::new();
-        for actor_idx in 0..vm.actors.len() {
+        for item in staged {
+            let actor_idx = item.actor_idx;
             let root_id = (actor_idx as u32) + 1;
             let actor_name = vm.program.actors[actor_idx].name.clone();
             patches.push(PatchOp::MountRoot {
@@ -243,10 +278,7 @@ impl VdomEngine {
                 actor_idx: actor_idx as u32,
                 actor_name,
             });
-            if let Err(err) = self.render_actor(vm, actor_idx, &mut patches) {
-                self.last_error = Some(err.clone());
-                return Err(err);
-            }
+            self.commit_staged_actor(vm, item, &mut patches);
         }
         if let Err(err) = self.drain_observations(vm, &mut patches) {
             self.last_error = Some(err.clone());
@@ -263,18 +295,21 @@ impl VdomEngine {
         self.last_error = None;
         let mut patches = Vec::new();
         for _ in 0..4 {
-            let mut rendered = false;
-            for actor_idx in 0..vm.actors.len() {
-                if vm.actors[actor_idx].dirty {
-                    if let Err(err) = self.render_actor(vm, actor_idx, &mut patches) {
-                        self.last_error = Some(err.clone());
-                        return Err(err);
-                    }
-                    rendered = true;
-                }
-            }
-            if !rendered {
+            let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                .collect();
+            if dirty_actors.is_empty() {
                 break;
+            }
+            let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            };
+            for item in staged {
+                self.commit_staged_actor(vm, item, &mut patches);
             }
         }
         if let Err(err) = self.drain_observations(vm, &mut patches) {
@@ -296,32 +331,61 @@ impl VdomEngine {
             let queued = std::mem::take(&mut self.pending_observations);
             for (actor_idx, action, args) in queued {
                 vm.dispatch_action(actor_idx, &action, args);
-            }
-            vm.flush_all_resources();
-            let mut any_rendered = false;
-            for actor_idx in 0..vm.actors.len() {
-                if vm.actors[actor_idx].dirty {
-                    self.render_actor(vm, actor_idx, patches)?;
-                    any_rendered = true;
+                if let Some(err) = vm.take_last_error() {
+                    self.pending_observations.clear();
+                    return Err(err);
                 }
             }
-            if !any_rendered {
+            vm.flush_all_resources();
+            if let Some(err) = vm.take_last_error() {
+                self.pending_observations.clear();
+                return Err(err);
+            }
+            let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                .collect();
+            if dirty_actors.is_empty() {
                 break;
+            }
+            let staged = self.stage_actors_batch(vm, &dirty_actors)?;
+            for item in staged {
+                self.commit_staged_actor(vm, item, patches);
             }
         }
         self.pending_observations.clear();
         Ok(())
     }
 
-    fn render_actor(
-        &mut self,
+    /// Evaluates every actor in `actor_indices` into staged desired trees BEFORE
+    /// mutating any `actor_trees`, `dirty` flags, `ref_aliases`, or pruning scopes.
+    /// On ANY error, restores all actor scope snapshots and leaves every actor untouched.
+    fn stage_actors_batch(
+        &self,
+        vm: &mut Vm,
+        actor_indices: &[usize],
+    ) -> Result<Vec<StagedActorRender>, String> {
+        let mut snapshots = Vec::with_capacity(actor_indices.len());
+        let mut staged = Vec::with_capacity(actor_indices.len());
+        for &actor_idx in actor_indices {
+            snapshots.push(vm.snapshot_actor_scopes(actor_idx));
+            match self.stage_actor_render(vm, actor_idx) {
+                Ok(item) => staged.push(item),
+                Err(err) => {
+                    for snap in snapshots.into_iter().rev() {
+                        vm.restore_actor_scopes(snap);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(staged)
+    }
+
+    fn stage_actor_render(
+        &self,
         vm: &mut Vm,
         actor_idx: usize,
-        patches: &mut Vec<PatchOp>,
-    ) -> Result<(), String> {
-        self.renders_total = self.renders_total.saturating_add(1);
-        vm.actors[actor_idx].dirty = false;
-
+    ) -> Result<StagedActorRender, String> {
         let program = Arc::clone(&vm.program);
         let view_nodes = &program.actors[actor_idx].view;
         let (mut derived_cache, mut derived_visiting) = vm.take_derived_cache(actor_idx);
@@ -333,10 +397,12 @@ impl VdomEngine {
 
         let desired_res = eval_nodes(
             vm,
+            &self.dom_prefix,
             actor_idx,
             view_nodes,
             &mut locals,
             &mut locals_snap,
+            "",
             "",
             "",
             false,
@@ -348,21 +414,38 @@ impl VdomEngine {
             &mut ref_aliases,
         );
         vm.restore_derived_cache(actor_idx, derived_cache, derived_visiting);
-        vm.actors[actor_idx].derived_evals_total = vm.actors[actor_idx]
-            .derived_evals_total
-            .saturating_add(budget.derived_evals);
         let mut desired = desired_res?;
-        vm.prune_dead_scopes(actor_idx, &live_scopes);
         if !ref_aliases.is_empty() {
             apply_ref_aliases(&mut desired, &ref_aliases);
         }
-        vm.actors[actor_idx].ref_aliases = ref_aliases;
+        Ok(StagedActorRender {
+            actor_idx,
+            desired,
+            live_scopes,
+            ref_aliases,
+            derived_evals: budget.derived_evals,
+        })
+    }
+
+    fn commit_staged_actor(
+        &mut self,
+        vm: &mut Vm,
+        staged: StagedActorRender,
+        patches: &mut Vec<PatchOp>,
+    ) {
+        let actor_idx = staged.actor_idx;
+        self.renders_total = self.renders_total.saturating_add(1);
+        vm.actors[actor_idx].dirty = false;
+        vm.actors[actor_idx].derived_evals_total = vm.actors[actor_idx]
+            .derived_evals_total
+            .saturating_add(staged.derived_evals);
+        vm.prune_dead_scopes(actor_idx, &staged.live_scopes);
+        vm.actors[actor_idx].ref_aliases = staged.ref_aliases;
 
         let root_id = (actor_idx as u32) + 1;
         let old_tree = std::mem::take(&mut self.actor_trees[actor_idx]);
-        let new_tree = self.diff_children(root_id, old_tree, desired, 0, patches);
+        let new_tree = self.diff_children(root_id, old_tree, staged.desired, 0, patches);
         self.actor_trees[actor_idx] = new_tree;
-        Ok(())
     }
 
     pub fn dispatch_event(
@@ -370,6 +453,8 @@ impl VdomEngine {
         vm: &mut Vm,
         input: EventInput,
     ) -> Result<(u8, Vec<PatchOp>), i32> {
+        self.last_error = None;
+        vm.clear_last_error();
         let mut policy_flags = 0u8;
         match input {
             EventInput::DomEvent {
@@ -399,6 +484,10 @@ impl VdomEngine {
                         };
                         vm.assign_state_path(actor_idx, scope, &locals, &path, new_val);
                         vm.flush_all_resources();
+                        if let Some(err) = vm.take_last_error() {
+                            self.last_error = Some(err);
+                            return Err(ERR_RUNTIME);
+                        }
                     }
                     ListenerKind::Action {
                         actor_idx,
@@ -417,6 +506,10 @@ impl VdomEngine {
                                 &locals,
                                 &scope_tag,
                             );
+                            if let Some(err) = vm.take_last_error() {
+                                self.last_error = Some(err);
+                                return Err(ERR_RUNTIME);
+                            }
                         } else {
                             let composing = matches!(
                                 &payload,
@@ -428,14 +521,20 @@ impl VdomEngine {
                             let interaction =
                                 event_value(&payload, is_textkeydown, vm.program.value_profile);
                             if let Some(policy) = &binding.policy {
-                                policy_flags = vm.eval_event_policy(
+                                policy_flags = match vm.eval_event_policy(
                                     actor_idx,
                                     policy,
                                     &locals,
                                     &interaction,
                                     &scope_tag,
                                     composing,
-                                );
+                                ) {
+                                    Ok(flags) => flags,
+                                    Err(e) => {
+                                        self.last_error = Some(e);
+                                        return Err(ERR_RUNTIME);
+                                    }
+                                };
                             }
                             let mut evaluated = Vec::with_capacity(binding.arguments.len());
                             for arg_expr in &binding.arguments {
@@ -461,7 +560,15 @@ impl VdomEngine {
                                 evaluated,
                                 (!scope_tag.is_empty()).then_some(scope_tag.as_str()),
                             );
+                            if let Some(err) = vm.take_last_error() {
+                                self.last_error = Some(err);
+                                return Err(ERR_RUNTIME);
+                            }
                             vm.flush_all_resources();
+                            if let Some(err) = vm.take_last_error() {
+                                self.last_error = Some(err);
+                                return Err(ERR_RUNTIME);
+                            }
                         }
                     }
                 }
@@ -484,6 +591,10 @@ impl VdomEngine {
                     return Ok((0, Vec::new()));
                 }
                 vm.dispatch_drag_drop(src.actor_idx, &src.interaction, src.value, dst.value);
+                if let Some(err) = vm.take_last_error() {
+                    self.last_error = Some(err);
+                    return Err(ERR_RUNTIME);
+                }
             }
         }
         let patches = self.try_render_dirty(vm).map_err(|_| ERR_RUNTIME)?;
@@ -1117,12 +1228,14 @@ fn snapshot_locals(
 #[allow(clippy::too_many_arguments)]
 fn eval_nodes(
     vm: &mut Vm,
+    dom_prefix: &str,
     actor_idx: usize,
     nodes: &[Node],
     locals: &mut Vec<(String, Value)>,
     locals_snap: &mut Option<Arc<[(String, Value)]>>,
     scope_tag: &str,
     id_scope: &str,
+    tree_path: &str,
     in_svg: bool,
     drag_disabled: bool,
     derived_cache: &mut [Option<Value>],
@@ -1135,6 +1248,7 @@ fn eval_nodes(
     for (idx, node) in nodes.iter().enumerate() {
         out.push(eval_node(
             vm,
+            dom_prefix,
             actor_idx,
             node,
             idx,
@@ -1142,6 +1256,7 @@ fn eval_nodes(
             locals_snap,
             scope_tag,
             id_scope,
+            tree_path,
             in_svg,
             drag_disabled,
             derived_cache,
@@ -1157,6 +1272,7 @@ fn eval_nodes(
 #[allow(clippy::too_many_arguments)]
 fn eval_node(
     vm: &mut Vm,
+    dom_prefix: &str,
     actor_idx: usize,
     node: &Node,
     sibling_idx: usize,
@@ -1164,6 +1280,7 @@ fn eval_node(
     locals_snap: &mut Option<Arc<[(String, Value)]>>,
     scope_tag: &str,
     id_scope: &str,
+    tree_path: &str,
     in_svg: bool,
     drag_disabled: bool,
     derived_cache: &mut [Option<Value>],
@@ -1199,26 +1316,9 @@ fn eval_node(
             dynamic,
             children,
         } => {
-            let is_svg = tag == "svg"
-                || (in_svg
-                    && matches!(
-                        tag.as_str(),
-                        "g" | "circle"
-                            | "rect"
-                            | "ellipse"
-                            | "line"
-                            | "path"
-                            | "text"
-                            | "tspan"
-                            | "polyline"
-                            | "polygon"
-                            | "defs"
-                            | "linearGradient"
-                            | "radialGradient"
-                            | "stop"
-                            | "clipPath"
-                            | "marker"
-                    ));
+            let is_svg_tag_name = is_svg_element_tag(tag.as_str());
+            let is_svg = tag == "svg" || (in_svg && is_svg_tag_name);
+            let validate_svg_attrs = is_svg || is_svg_tag_name;
 
             let mut attrs = FlatMap::new();
             let mut props = FlatMap::new();
@@ -1268,23 +1368,45 @@ fn eval_node(
                     "anchor" => {
                         attrs.insert(
                             "data-anchor".to_owned(),
-                            scope_local_id_list(actor_idx, id_scope, v),
+                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
                         );
                     }
                     "id" | "for" | "aria-labelledby" | "aria-describedby" => {
-                        attrs.insert(k.clone(), scope_local_id_list(actor_idx, id_scope, v));
+                        attrs.insert(
+                            k.clone(),
+                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
+                        );
                     }
-                    "fill" | "stroke" | "clip-path" | "marker-start" | "marker-mid"
-                    | "marker-end"
-                        if is_svg =>
+                    "clip-path" | "marker-start" | "marker-mid" | "marker-end"
+                        if validate_svg_attrs =>
                     {
-                        if let Some(rewritten) = rewrite_static_svg_url_ref(actor_idx, id_scope, v)
+                        if let Some(rewritten) =
+                            rewrite_static_svg_url_ref(dom_prefix, actor_idx, id_scope, v)
                         {
                             attrs.insert(k.clone(), rewritten);
-                        } else if v.len() >= 4 && v[..4].eq_ignore_ascii_case("url(") {
-                            return Err("VALUE_REJECTED".to_owned());
                         } else {
+                            return Err("VALUE_REJECTED".to_owned());
+                        }
+                    }
+                    "fill" | "stroke" if validate_svg_attrs => {
+                        let trimmed = v.trim_start();
+                        if let Some(rewritten) =
+                            rewrite_static_svg_url_ref(dom_prefix, actor_idx, id_scope, v)
+                        {
+                            attrs.insert(k.clone(), rewritten);
+                        } else if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("url(") {
+                            return Err("VALUE_REJECTED".to_owned());
+                        } else if is_valid_local_paint(v) {
                             attrs.insert(k.clone(), v.clone());
+                        } else {
+                            return Err("VALUE_REJECTED".to_owned());
+                        }
+                    }
+                    "stop-color" if validate_svg_attrs => {
+                        if is_valid_local_paint(v) {
+                            attrs.insert(k.clone(), v.clone());
+                        } else {
+                            return Err("VALUE_REJECTED".to_owned());
                         }
                     }
                     _ => {
@@ -1458,22 +1580,24 @@ fn eval_node(
                     }
                     other if other.starts_with("style:--") => {
                         let var_name = &other["style:".len()..];
-                        let unit = vm.style_unit(var_name);
+                        let Some(param) = vm.style_param(var_name) else {
+                            return Err("VALUE_REJECTED".to_owned());
+                        };
                         let Some(n) = val.as_num() else {
                             return Err("VALUE_REJECTED".to_owned());
                         };
-                        if !n.is_finite() || !(-1_000_000.0..=1_000_000.0).contains(&n) {
+                        if !n.is_finite() || n < param.min || n > param.max {
                             return Err("VALUE_REJECTED".to_owned());
                         }
                         let mut decl = String::with_capacity(var_name.len() + 16);
                         decl.push_str(var_name);
                         decl.push(':');
                         decl.push_str(&format_js_number(n));
-                        decl.push_str(unit);
+                        decl.push_str(&param.unit);
                         style_vars.push(decl);
                     }
                     _ => {
-                        if is_svg && is_validated_svg_attr(k.as_str()) {
+                        if validate_svg_attrs && is_validated_svg_attr(k.as_str()) {
                             let validated = validate_dynamic_svg_attr(k.as_str(), &val)
                                 .map_err(str::to_owned)?;
                             attrs.insert(k.clone(), validated);
@@ -1504,19 +1628,21 @@ fn eval_node(
                 if ev_name == "observe" {
                     let mut obs_args = Vec::with_capacity(ev_binding.arguments.len());
                     for arg_expr in &ev_binding.arguments {
-                        let v = vm
-                            .eval_expr(
-                                actor_idx,
-                                arg_expr,
-                                locals,
-                                None,
-                                scope_tag,
-                                derived_cache,
-                                derived_visiting,
-                                budget,
-                                0,
-                            )
-                            .unwrap_or(Value::Null);
+                        let v = match vm.eval_expr(
+                            actor_idx,
+                            arg_expr,
+                            locals,
+                            None,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            0,
+                        ) {
+                            Ok(val) => val,
+                            Err(e) if is_fatal_view_error(&e) => return Err(e),
+                            Err(_) => Value::Null,
+                        };
                         obs_args.push(v);
                     }
                     let snapshot = Value::list(obs_args.clone()).to_canonical_json();
@@ -1544,43 +1670,45 @@ fn eval_node(
                     flags |= POLICY_ACTIVATION;
                 }
                 if let Some((prevent_expr, stop_expr)) = &ev_binding.policy {
-                    if !expr_uses_interaction(prevent_expr)
-                        && vm
-                            .eval_expr(
-                                actor_idx,
-                                prevent_expr,
-                                locals,
-                                None,
-                                scope_tag,
-                                derived_cache,
-                                derived_visiting,
-                                budget,
-                                0,
-                            )
-                            .ok()
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                    {
-                        flags |= POLICY_PREVENT_DEFAULT;
+                    if !expr_uses_interaction(prevent_expr) {
+                        match vm.eval_expr(
+                            actor_idx,
+                            prevent_expr,
+                            locals,
+                            None,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            0,
+                        ) {
+                            Ok(v) if v.as_bool().unwrap_or(false) => {
+                                flags |= POLICY_PREVENT_DEFAULT;
+                            }
+                            Ok(_) => {}
+                            Err(e) if is_fatal_view_error(&e) => return Err(e),
+                            Err(_) => {}
+                        }
                     }
-                    if !expr_uses_interaction(stop_expr)
-                        && vm
-                            .eval_expr(
-                                actor_idx,
-                                stop_expr,
-                                locals,
-                                None,
-                                scope_tag,
-                                derived_cache,
-                                derived_visiting,
-                                budget,
-                                0,
-                            )
-                            .ok()
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false)
-                    {
-                        flags |= crate::ir_bin::POLICY_STOP_PROPAGATION;
+                    if !expr_uses_interaction(stop_expr) {
+                        match vm.eval_expr(
+                            actor_idx,
+                            stop_expr,
+                            locals,
+                            None,
+                            scope_tag,
+                            derived_cache,
+                            derived_visiting,
+                            budget,
+                            0,
+                        ) {
+                            Ok(v) if v.as_bool().unwrap_or(false) => {
+                                flags |= crate::ir_bin::POLICY_STOP_PROPAGATION;
+                            }
+                            Ok(_) => {}
+                            Err(e) if is_fatal_view_error(&e) => return Err(e),
+                            Err(_) => {}
+                        }
                     }
                 }
                 let dom_ev = if is_textkeydown {
@@ -1607,19 +1735,21 @@ fn eval_node(
                 value,
             }) = binding
             {
-                let cur_val = vm
-                    .eval_expr(
-                        actor_idx,
-                        value,
-                        locals,
-                        None,
-                        scope_tag,
-                        derived_cache,
-                        derived_visiting,
-                        budget,
-                        0,
-                    )
-                    .unwrap_or(Value::Null);
+                let cur_val = match vm.eval_expr(
+                    actor_idx,
+                    value,
+                    locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                ) {
+                    Ok(val) => val,
+                    Err(e) if is_fatal_view_error(&e) => return Err(e),
+                    Err(_) => Value::Null,
+                };
                 let target_scope = expr_state_scope(value);
                 if property == "checked" {
                     props.insert(
@@ -1699,14 +1829,17 @@ fn eval_node(
                 None
             };
 
+            let elem_tree_path = push_tree_segment(tree_path, 'n', sibling_idx as u64);
             let child_desired = eval_nodes(
                 vm,
+                dom_prefix,
                 actor_idx,
                 children,
                 locals,
                 locals_snap,
                 scope_tag,
                 id_scope,
+                &elem_tree_path,
                 is_svg,
                 local_drag_disabled,
                 derived_cache,
@@ -1760,6 +1893,9 @@ fn eval_node(
             push_u64(&mut branch_path, sibling_idx as u64);
             branch_path.push(':');
             branch_path.push(if taken { '1' } else { '0' });
+            let mut branch_tree_path = push_tree_segment(tree_path, 'i', sibling_idx as u64);
+            branch_tree_path.push(':');
+            branch_tree_path.push(if taken { '1' } else { '0' });
             live_scopes.insert(branch_path.clone());
             vm.ensure_scope_mounted(actor_idx, &branch_path);
             let saved = locals.len();
@@ -1768,12 +1904,14 @@ fn eval_node(
             let branch = if taken { yes } else { no };
             let children = eval_nodes(
                 vm,
+                dom_prefix,
                 actor_idx,
                 branch,
                 locals,
                 &mut branch_snap,
                 &branch_path,
                 id_scope,
+                &branch_tree_path,
                 in_svg,
                 drag_disabled,
                 derived_cache,
@@ -1851,22 +1989,16 @@ fn eval_node(
                 push_u64(&mut row_path, sibling_idx as u64);
                 row_path.push(':');
                 row_path.push_str(&key_val);
-                let mut row_id_scope = String::with_capacity(id_scope.len() + key_val.len() + 8);
-                if !id_scope.is_empty() {
-                    row_id_scope.push_str(id_scope);
-                    row_id_scope.push('/');
-                }
-                row_id_scope.push('e');
-                push_u64(&mut row_id_scope, sibling_idx as u64);
-                row_id_scope.push(':');
+                let mut row_tree_path = push_tree_segment(tree_path, 'e', sibling_idx as u64);
+                row_tree_path.push(':');
                 for &b in key_val.as_bytes() {
                     if b.is_ascii_alphanumeric() {
-                        row_id_scope.push(b as char);
+                        row_tree_path.push(b as char);
                     } else {
                         const HEX: &[u8; 16] = b"0123456789abcdef";
-                        row_id_scope.push('_');
-                        row_id_scope.push(HEX[(b >> 4) as usize] as char);
-                        row_id_scope.push(HEX[(b & 0x0f) as usize] as char);
+                        row_tree_path.push('_');
+                        row_tree_path.push(HEX[(b >> 4) as usize] as char);
+                        row_tree_path.push(HEX[(b & 0x0f) as usize] as char);
                     }
                 }
                 live_scopes.insert(row_path.clone());
@@ -1875,12 +2007,14 @@ fn eval_node(
                 let mut row_snap: Option<Arc<[(String, Value)]>> = None;
                 let row_children = eval_nodes(
                     vm,
+                    dom_prefix,
                     actor_idx,
                     children,
                     locals,
                     &mut row_snap,
                     &row_path,
-                    &row_id_scope,
+                    &row_tree_path,
+                    &row_tree_path,
                     in_svg,
                     drag_disabled,
                     derived_cache,
@@ -1895,22 +2029,18 @@ fn eval_node(
             Ok(DesiredNode::Each { rows })
         }
         Node::Fragment { children } => {
-            let mut frag_id_scope = String::with_capacity(id_scope.len() + 8);
-            if !id_scope.is_empty() {
-                frag_id_scope.push_str(id_scope);
-                frag_id_scope.push('/');
-            }
-            frag_id_scope.push('f');
-            push_u64(&mut frag_id_scope, sibling_idx as u64);
+            let frag_tree_path = push_tree_segment(tree_path, 'f', sibling_idx as u64);
             Ok(DesiredNode::Group {
                 children: eval_nodes(
                     vm,
+                    dom_prefix,
                     actor_idx,
                     children,
                     locals,
                     locals_snap,
                     scope_tag,
-                    &frag_id_scope,
+                    &frag_tree_path,
+                    &frag_tree_path,
                     in_svg,
                     drag_disabled,
                     derived_cache,
@@ -1938,33 +2068,31 @@ fn eval_node(
             scope_path.push_str(&base_path);
             scope_path.push_str("/c");
             push_u64(&mut scope_path, u64::from(*instance));
-            let mut child_id_scope = String::with_capacity(id_scope.len() + 10);
-            if !id_scope.is_empty() {
-                child_id_scope.push_str(id_scope);
-                child_id_scope.push('/');
-            }
-            child_id_scope.push('c');
-            push_u64(&mut child_id_scope, u64::from(*instance));
+            let child_tree_path = push_tree_segment(tree_path, 'c', u64::from(*instance));
             live_scopes.insert(scope_path.clone());
             vm.ensure_scope_initialized(actor_idx, *instance, &scope_path);
 
             let saved = locals.len();
             let mut evaluated_consumers = Vec::with_capacity(reference_aliases.len());
             for (consumer_expr, _) in reference_aliases {
-                let c = vm
-                    .eval_expr(
-                        actor_idx,
-                        consumer_expr,
-                        locals,
-                        None,
-                        scope_tag,
-                        derived_cache,
-                        derived_visiting,
-                        budget,
-                        0,
-                    )
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned));
+                let c = match vm.eval_expr(
+                    actor_idx,
+                    consumer_expr,
+                    locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                ) {
+                    Ok(v) => v.as_str().map(str::to_owned),
+                    Err(e) if is_fatal_view_error(&e) => {
+                        locals.truncate(saved);
+                        return Err(e);
+                    }
+                    Err(_) => None,
+                };
                 evaluated_consumers.push(c);
             }
             locals.push(("$path".to_owned(), Value::Text(scope_path.clone())));
@@ -1973,20 +2101,24 @@ fn eval_node(
             push_u64(&mut scope_var, u64::from(*instance));
             locals.push((scope_var, Value::Text(scope_path.clone())));
             for (c, (_, exported_expr)) in evaluated_consumers.into_iter().zip(reference_aliases) {
-                let e = vm
-                    .eval_expr(
-                        actor_idx,
-                        exported_expr,
-                        locals,
-                        None,
-                        &scope_path,
-                        derived_cache,
-                        derived_visiting,
-                        budget,
-                        0,
-                    )
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned));
+                let e = match vm.eval_expr(
+                    actor_idx,
+                    exported_expr,
+                    locals,
+                    None,
+                    &scope_path,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                ) {
+                    Ok(v) => v.as_str().map(str::to_owned),
+                    Err(e) if is_fatal_view_error(&e) => {
+                        locals.truncate(saved);
+                        return Err(e);
+                    }
+                    Err(_) => None,
+                };
                 if let (Some(c_id), Some(e_id)) = (c, e)
                     && !c_id.is_empty()
                     && !e_id.is_empty()
@@ -1997,12 +2129,14 @@ fn eval_node(
             let mut scope_snap: Option<Arc<[(String, Value)]>> = None;
             let rendered = eval_nodes(
                 vm,
+                dom_prefix,
                 actor_idx,
                 children,
                 locals,
                 &mut scope_snap,
                 &scope_path,
-                &child_id_scope,
+                &child_tree_path,
+                &child_tree_path,
                 in_svg,
                 drag_disabled,
                 derived_cache,
@@ -2016,24 +2150,29 @@ fn eval_node(
                 children: rendered?,
             })
         }
-        Node::Slot { fallback, .. } => Ok(DesiredNode::Group {
-            children: eval_nodes(
-                vm,
-                actor_idx,
-                fallback,
-                locals,
-                locals_snap,
-                scope_tag,
-                id_scope,
-                in_svg,
-                drag_disabled,
-                derived_cache,
-                derived_visiting,
-                budget,
-                live_scopes,
-                ref_aliases,
-            )?,
-        }),
+        Node::Slot { fallback, .. } => {
+            let slot_tree_path = push_tree_segment(tree_path, 's', sibling_idx as u64);
+            Ok(DesiredNode::Group {
+                children: eval_nodes(
+                    vm,
+                    dom_prefix,
+                    actor_idx,
+                    fallback,
+                    locals,
+                    locals_snap,
+                    scope_tag,
+                    id_scope,
+                    &slot_tree_path,
+                    in_svg,
+                    drag_disabled,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    live_scopes,
+                    ref_aliases,
+                )?,
+            })
+        }
         Node::Host {
             operation,
             argument,
@@ -2046,12 +2185,15 @@ fn eval_node(
             for (k, v) in attributes {
                 match k.as_str() {
                     "id" | "for" | "aria-labelledby" | "aria-describedby" => {
-                        attrs.insert(k.clone(), scope_local_id_list(actor_idx, id_scope, v));
+                        attrs.insert(
+                            k.clone(),
+                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
+                        );
                     }
                     "anchor" => {
                         attrs.insert(
                             "data-anchor".to_owned(),
-                            scope_local_id_list(actor_idx, id_scope, v),
+                            scope_local_id_list(dom_prefix, actor_idx, id_scope, v),
                         );
                     }
                     _ => {
@@ -2060,19 +2202,21 @@ fn eval_node(
                 }
             }
             if let Some(ref_expr) = reference {
-                let ref_val = vm
-                    .eval_expr(
-                        actor_idx,
-                        ref_expr,
-                        locals,
-                        None,
-                        scope_tag,
-                        derived_cache,
-                        derived_visiting,
-                        budget,
-                        0,
-                    )
-                    .unwrap_or(Value::Null);
+                let ref_val = match vm.eval_expr(
+                    actor_idx,
+                    ref_expr,
+                    locals,
+                    None,
+                    scope_tag,
+                    derived_cache,
+                    derived_visiting,
+                    budget,
+                    0,
+                ) {
+                    Ok(v) => v,
+                    Err(e) if is_fatal_view_error(&e) => return Err(e),
+                    Err(_) => Value::Null,
+                };
                 if let Value::Text(id) = ref_val
                     && !id.is_empty()
                 {
@@ -2257,13 +2401,51 @@ const MAX_SVG_ATTR_BYTES: usize = 4096;
 const MAX_STROKE_DASHARRAY_ITEMS: usize = 32;
 const MAX_SVG_TRANSFORM_OPS: usize = 8;
 
+fn is_svg_element_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "svg"
+            | "g"
+            | "circle"
+            | "rect"
+            | "ellipse"
+            | "line"
+            | "path"
+            | "text"
+            | "tspan"
+            | "polyline"
+            | "polygon"
+            | "defs"
+            | "linearGradient"
+            | "radialGradient"
+            | "stop"
+            | "clipPath"
+            | "marker"
+    )
+}
+
+fn push_tree_segment(base: &str, kind: char, index: u64) -> String {
+    let mut out = String::with_capacity(base.len() + 12);
+    if !base.is_empty() {
+        out.push_str(base);
+        out.push('/');
+    }
+    out.push(kind);
+    push_u64(&mut out, index);
+    out
+}
+
 fn is_fatal_view_error(err: &str) -> bool {
     err == "MATH_DOMAIN" || err == "VALUE_REJECTED"
 }
 
-fn scope_local_id(actor_idx: usize, id_scope: &str, id: &str) -> String {
+fn scope_local_id(dom_prefix: &str, actor_idx: usize, id_scope: &str, id: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(8 + id_scope.len() + id.len());
+    let mut out = String::with_capacity(dom_prefix.len() + 9 + id_scope.len() + id.len());
+    if !dom_prefix.is_empty() {
+        out.push_str(dom_prefix);
+        out.push('-');
+    }
     out.push_str("w-");
     push_u64(&mut out, actor_idx as u64);
     out.push('-');
@@ -2281,18 +2463,18 @@ fn scope_local_id(actor_idx: usize, id_scope: &str, id: &str) -> String {
     out
 }
 
-fn scope_local_id_list(actor_idx: usize, id_scope: &str, raw: &str) -> String {
+fn scope_local_id_list(dom_prefix: &str, actor_idx: usize, id_scope: &str, raw: &str) -> String {
     let mut out = String::new();
     for (i, tok) in raw.split_whitespace().enumerate() {
         if i > 0 {
             out.push(' ');
         }
-        out.push_str(&scope_local_id(actor_idx, id_scope, tok));
+        out.push_str(&scope_local_id(dom_prefix, actor_idx, id_scope, tok));
     }
     out
 }
 
-fn is_svg_id_ident(s: &str) -> bool {
+pub(crate) fn is_svg_id_ident(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes
         .first()
@@ -2302,12 +2484,17 @@ fn is_svg_id_ident(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
-fn rewrite_static_svg_url_ref(actor_idx: usize, id_scope: &str, raw: &str) -> Option<String> {
+fn rewrite_static_svg_url_ref(
+    dom_prefix: &str,
+    actor_idx: usize,
+    id_scope: &str,
+    raw: &str,
+) -> Option<String> {
     let id = raw.strip_prefix("url(#")?.strip_suffix(')')?;
     if !is_svg_id_ident(id) {
         return None;
     }
-    let scoped = scope_local_id(actor_idx, id_scope, id);
+    let scoped = scope_local_id(dom_prefix, actor_idx, id_scope, id);
     let mut out = String::with_capacity(6 + scoped.len());
     out.push_str("url(#");
     out.push_str(&scoped);
@@ -2432,16 +2619,7 @@ fn is_valid_local_paint(s: &str) -> bool {
         return true;
     }
     if let Some(hex) = s.strip_prefix('#') {
-        return matches!(hex.len(), 3 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
-    }
-    if s.len() <= 32
-        && s.bytes().all(|b| b.is_ascii_alphabetic())
-        && !s.eq_ignore_ascii_case("nan")
-        && !s.eq_ignore_ascii_case("infinity")
-        && !s.eq_ignore_ascii_case("null")
-        && !s.eq_ignore_ascii_case("undefined")
-    {
-        return true;
+        return matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit());
     }
     for (prefix, is_hsl) in [
         ("rgb(", false),
@@ -2544,7 +2722,7 @@ fn parse_unsigned_decimal(s: &str) -> Option<f64> {
 }
 
 fn skip_ws(bytes: &[u8], pos: &mut usize) {
-    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\r' | b'\n') {
         *pos += 1;
     }
 }
@@ -2641,17 +2819,13 @@ fn parse_delimited_svg_numbers(s: &str, max_items: usize) -> Option<Vec<f64>> {
 }
 
 fn is_valid_stroke_dasharray(s: &str) -> bool {
-    if s.len() > MAX_SVG_ATTR_BYTES {
+    if s.is_empty() || s.len() > MAX_SVG_ATTR_BYTES {
         return false;
     }
-    let trimmed = s.trim();
-    if trimmed == "none" {
+    if s == "none" {
         return true;
     }
-    if trimmed.is_empty() {
-        return false;
-    }
-    let Some(nums) = parse_delimited_svg_numbers(trimmed, MAX_STROKE_DASHARRAY_ITEMS) else {
+    let Some(nums) = parse_delimited_svg_numbers(s, MAX_STROKE_DASHARRAY_ITEMS) else {
         return false;
     };
     !nums.is_empty()
@@ -2668,7 +2842,7 @@ fn is_valid_svg_transform(s: &str) -> bool {
     let mut ops = 0usize;
     skip_ws(bytes, &mut pos);
     if pos == bytes.len() {
-        return false;
+        return true;
     }
     while pos < bytes.len() {
         ops += 1;
@@ -2688,7 +2862,6 @@ fn is_valid_svg_transform(s: &str) -> bool {
         ) {
             return false;
         }
-        skip_ws(bytes, &mut pos);
         if pos >= bytes.len() || bytes[pos] != b'(' {
             return false;
         }
@@ -2774,6 +2947,9 @@ fn is_valid_svg_path_d(s: &str) -> bool {
     skip_ws(bytes, &mut pos);
     if pos == bytes.len() {
         return true;
+    }
+    if !matches!(bytes[pos], b'M' | b'm') {
+        return false;
     }
     while pos < bytes.len() {
         let cmd = bytes[pos];

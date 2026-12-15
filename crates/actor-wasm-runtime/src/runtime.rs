@@ -3,14 +3,16 @@
 
 use crate::{
     ir_bin::{
-        ERR_BAD_INPUT_LEN, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME, ERR_UNINITIALIZED,
-        MAX_INPUT_BYTES, PatchOp, TelemetryStats, decode_deliver_error,
+        ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME,
+        ERR_UNINITIALIZED, MAX_INPUT_BYTES, PatchOp, TelemetryStats, decode_deliver_error,
         decode_deliver_response_with_profile, decode_deliver_tagged_response_with_profile,
         decode_event_input_with_profile, decode_program, encode::encode_response_frame,
     },
-    vdom::VdomEngine,
+    vdom::{VdomEngine, is_svg_id_ident},
     vm::Vm,
 };
+
+const MAX_DOM_PREFIX_BYTES: usize = 64;
 
 struct LoadedSession {
     vm: Vm,
@@ -21,6 +23,7 @@ struct LoadedSession {
 pub struct Runtime {
     input: Vec<u8>,
     output: Vec<u8>,
+    dom_prefix: String,
     session: Option<LoadedSession>,
 }
 
@@ -37,6 +40,7 @@ impl Runtime {
         Self {
             input: Vec::new(),
             output: Vec::new(),
+            dom_prefix: String::new(),
             session: None,
         }
     }
@@ -74,7 +78,34 @@ impl Runtime {
     }
 
     pub fn last_error(&self) -> Option<&str> {
-        self.session.as_ref().and_then(|s| s.vdom.last_error())
+        self.session
+            .as_ref()
+            .and_then(|s| s.vdom.last_error().or_else(|| s.vm.last_error()))
+    }
+
+    pub fn set_dom_prefix(&mut self, prefix: &str) -> i32 {
+        if prefix.len() > MAX_DOM_PREFIX_BYTES || (!prefix.is_empty() && !is_svg_id_ident(prefix)) {
+            return ERR_INVALID_TAG;
+        }
+        self.dom_prefix = prefix.to_owned();
+        if let Some(session) = self.session.as_mut() {
+            session.vdom.set_dom_prefix(self.dom_prefix.clone());
+        }
+        0
+    }
+
+    pub fn set_dom_prefix_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let Ok(prefix) = std::str::from_utf8(&self.input[..len]) else {
+            self.release_oversized_input();
+            return ERR_INVALID_TAG;
+        };
+        let owned = prefix.to_owned();
+        self.release_oversized_input();
+        self.set_dom_prefix(&owned)
     }
 
     pub fn set_input_bytes(&mut self, bytes: &[u8]) -> Result<usize, i32> {
@@ -99,7 +130,10 @@ impl Runtime {
         self.release_oversized_input();
         let actor_count = program.actors.len();
         let vm = Vm::new(program);
-        let vdom = VdomEngine::new(actor_count);
+        let mut vdom = VdomEngine::new(actor_count);
+        if !self.dom_prefix.is_empty() {
+            vdom.set_dom_prefix(self.dom_prefix.clone());
+        }
         self.session = Some(LoadedSession {
             vm,
             vdom,
@@ -113,7 +147,13 @@ impl Runtime {
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
         session.vm.flush_all_resources();
+        if let Some(err) = session.vm.take_last_error() {
+            session.vdom.set_last_error(err);
+            return ERR_RUNTIME;
+        }
         let Ok(patches) = session.vdom.try_mount_all(&mut session.vm) else {
             return ERR_RUNTIME;
         };
@@ -170,8 +210,14 @@ impl Runtime {
         if !session.mounted {
             return ERR_UNINITIALIZED;
         }
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
         if session.vm.deliver_response(effect_id, &json).is_err() {
             return ERR_JSON_PARSE;
+        }
+        if let Some(err) = session.vm.take_last_error() {
+            session.vdom.set_last_error(err);
+            return ERR_RUNTIME;
         }
         let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
             return ERR_RUNTIME;
@@ -202,12 +248,18 @@ impl Runtime {
         if !session.mounted {
             return ERR_UNINITIALIZED;
         }
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
         if session
             .vm
             .deliver_tagged_response(effect_id, &variant, &raw_json)
             .is_err()
         {
             return ERR_JSON_PARSE;
+        }
+        if let Some(err) = session.vm.take_last_error() {
+            session.vdom.set_last_error(err);
+            return ERR_RUNTIME;
         }
         let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
             return ERR_RUNTIME;
@@ -235,7 +287,13 @@ impl Runtime {
         if !session.mounted {
             return ERR_UNINITIALIZED;
         }
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
         session.vm.deliver_error(effect_id, &code, &message);
+        if let Some(err) = session.vm.take_last_error() {
+            session.vdom.set_last_error(err);
+            return ERR_RUNTIME;
+        }
         let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
             return ERR_RUNTIME;
         };
@@ -251,7 +309,13 @@ impl Runtime {
         if !session.mounted {
             return ERR_UNINITIALIZED;
         }
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
         session.vm.deliver_error(effect_id, "cancelled", "");
+        if let Some(err) = session.vm.take_last_error() {
+            session.vdom.set_last_error(err);
+            return ERR_RUNTIME;
+        }
         let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
             return ERR_RUNTIME;
         };
@@ -267,7 +331,13 @@ impl Runtime {
         if !session.mounted {
             return ERR_UNINITIALIZED;
         }
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
         session.vm.complete_stream(effect_id);
+        if let Some(err) = session.vm.take_last_error() {
+            session.vdom.set_last_error(err);
+            return ERR_RUNTIME;
+        }
         let Ok(patches) = session.vdom.try_render_dirty(&mut session.vm) else {
             return ERR_RUNTIME;
         };
