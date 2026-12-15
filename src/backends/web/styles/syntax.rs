@@ -452,6 +452,7 @@ pub(super) fn value(
                     "scaleX",
                     "scaleY",
                     "linear-gradient",
+                    "radial-gradient",
                     "brightness",
                     "saturate",
                     "contrast",
@@ -494,6 +495,11 @@ pub(super) fn value(
                 if name == "linear-gradient" && !super::graphics::gradient(arguments) {
                     return Err(error(
                         "linear-gradient requires an optional direction and 2..64 literal color stops",
+                    ));
+                }
+                if name == "radial-gradient" && !super::graphics::radial_gradient(arguments) {
+                    return Err(error(
+                        "radial-gradient requires an optional shape/origin and 2..64 literal color stops",
                     ));
                 }
                 if ["scaleX", "scaleY"].contains(&name) && !super::graphics::scale(arguments) {

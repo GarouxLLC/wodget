@@ -61,14 +61,14 @@ pub(crate) fn declaration(
             .ok_or_else(|| error("style parameter bounds must be finite decimal literals"))
     };
     let (min, max, initial) = (number("min")?, number("max")?, number("initial-value")?);
-    if min < 0.0
-        || min > initial
-        || initial > max
-        || max > crate::limits::css_parameter_max() as f64
-    {
-        return Err(error(
-            "style parameter requires 0 <= min <= initial-value <= max <= 1000000",
-        ));
+    let limit = crate::limits::css_parameter_max() as f64;
+    let lower_bound = if unit == "fr" { 0.0 } else { -limit };
+    if min < lower_bound || min > initial || initial > max || max > limit {
+        return Err(error(if unit == "fr" {
+            "fr style parameter requires 0 <= min <= initial-value <= max <= 1000000"
+        } else {
+            "style parameter requires -1000000 <= min <= initial-value <= max <= 1000000"
+        }));
     }
     Ok(StyleParameter {
         name: name.into(),
@@ -105,11 +105,21 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
     }
     // Follow ordinary static aliases before checking the terminal CSS property.
     let references = super::styles::variable_references;
-    // Only grid fractions and ordinary lengths have distinct use policies.
-    // Propagating two bits bounds each alias to two monotone updates.
+    // Grid fractions (1), unsigned lengths (2), and signed lengths (4) have
+    // distinct terminal-property policies. Propagating three bits bounds each
+    // alias to three monotone updates.
     let mut aliases: BTreeMap<String, u8> = declared
         .iter()
-        .map(|(k, p)| (k.to_string(), if p.unit == "fr" { 1 } else { 2 }))
+        .map(|(k, p)| {
+            let bit = if p.unit == "fr" {
+                1
+            } else if p.min < 0.0 {
+                4
+            } else {
+                2
+            };
+            (k.to_string(), bit)
+        })
         .collect();
     let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for style in &program.styles {
@@ -160,54 +170,69 @@ pub(crate) fn validate(program: &Program) -> Result<(), Diagnostic> {
                 .iter()
                 .filter_map(|r| aliases.get(r))
                 .fold(0, |bits, category| bits | category);
-            for category in [1, 2].into_iter().filter(|category| uses & category != 0) {
-                let allowed = if category == 1 {
-                    matches!(
+            let is_offset = matches!(
+                name.as_str(),
+                "top"
+                    | "right"
+                    | "bottom"
+                    | "left"
+                    | "inset"
+                    | "inset-inline"
+                    | "inset-block"
+                    | "inset-inline-start"
+                    | "inset-inline-end"
+                    | "inset-block-start"
+                    | "inset-block-end"
+                    | "margin"
+                    | "margin-top"
+                    | "margin-right"
+                    | "margin-bottom"
+                    | "margin-left"
+                    | "margin-inline"
+                    | "margin-block"
+                    | "margin-inline-start"
+                    | "margin-inline-end"
+                    | "margin-block-start"
+                    | "margin-block-end"
+                    | "translate"
+            );
+            let is_dimension = matches!(
+                name.as_str(),
+                "width"
+                    | "height"
+                    | "min-width"
+                    | "max-width"
+                    | "min-height"
+                    | "max-height"
+                    | "flex-basis"
+                    | "gap"
+                    | "row-gap"
+                    | "column-gap"
+                    | "padding"
+                    | "padding-left"
+                    | "padding-right"
+                    | "padding-top"
+                    | "padding-bottom"
+                    | "grid-template-columns"
+                    | "grid-template-rows"
+                    | "grid-auto-columns"
+                    | "grid-auto-rows"
+            );
+            for category in [1, 2, 4]
+                .into_iter()
+                .filter(|category| uses & category != 0)
+            {
+                let allowed = match category {
+                    1 => matches!(
                         name.as_str(),
                         "grid-template-columns"
                             | "grid-template-rows"
                             | "grid-auto-columns"
                             | "grid-auto-rows"
-                    )
-                } else {
-                    matches!(
-                        name.as_str(),
-                        "width"
-                            | "top"
-                            | "right"
-                            | "bottom"
-                            | "left"
-                            | "inset"
-                            | "inset-inline"
-                            | "inset-block"
-                            | "inset-inline-start"
-                            | "inset-inline-end"
-                            | "inset-block-start"
-                            | "inset-block-end"
-                            | "margin"
-                            | "margin-top"
-                            | "margin-right"
-                            | "margin-bottom"
-                            | "margin-left"
-                            | "height"
-                            | "min-width"
-                            | "max-width"
-                            | "min-height"
-                            | "max-height"
-                            | "flex-basis"
-                            | "gap"
-                            | "row-gap"
-                            | "column-gap"
-                            | "padding"
-                            | "padding-left"
-                            | "padding-right"
-                            | "padding-top"
-                            | "padding-bottom"
-                            | "grid-template-columns"
-                            | "grid-template-rows"
-                            | "grid-auto-columns"
-                            | "grid-auto-rows"
-                    )
+                    ),
+                    2 => is_offset || is_dimension,
+                    4 => is_offset,
+                    _ => false,
                 };
                 if !allowed || style.keyframes.is_some() {
                     return Err(error(format!("typed style parameter cannot reach {name}"))

@@ -157,3 +157,99 @@ fn animated_and_static_geometry_share_the_documented_flow_exclusion() {
         }
     }
 }
+
+#[test]
+fn signed_parameters_admitted_for_offsets_and_translate_only() {
+    let valid_cases = [
+        (
+            r#"@parameter --tip-x{unit:px;min:-500;max:500;initial-value:-10;}@parameter --tip-y{unit:%;min:-100;max:100;initial-value:0;}.tip{translate:var(--tip-x) var(--tip-y);}"#,
+            r#"<div class="tip" style:--tip-x={x} style:--tip-y={y}>Tip</div>"#,
+        ),
+        (
+            r#"@parameter --shift{unit:rem;min:-20;max:20;initial-value:-1.5;}.tip{translate:var(--shift);}"#,
+            r#"<div class="tip" style:--shift={x}>Tip</div>"#,
+        ),
+        (
+            r#"@parameter --dx{unit:px;min:-1000000;max:1000000;initial-value:-24;}.tip{left:var(--dx);top:var(--dx);right:var(--dx);bottom:var(--dx);inset:var(--dx);inset-inline-start:var(--dx);margin-left:var(--dx);margin-inline:var(--dx);}"#,
+            r#"<div class="tip" style:--dx={x}>Tip</div>"#,
+        ),
+        (
+            r#"@parameter --pos-x{unit:px;min:0;max:500;initial-value:12;}.tip{translate:var(--pos-x) 0;}"#,
+            r#"<div class="tip" style:--pos-x={x}>Tip</div>"#,
+        ),
+    ];
+    for (styles, view) in valid_cases {
+        let src = format!(
+            r#"app "SignedParams"{{layout workspace;style{{{styles}}}actor main{{state x:number=0;state y:number=0;view{{{view}}}}}}}"#
+        );
+        let out = fixture::output(&src);
+        assert!(out.files["app.js"].contains("typedStyleValue"));
+    }
+
+    // Signed parameters must be rejected on dimension properties (directly and through aliases).
+    for prop in [
+        "width",
+        "height",
+        "min-width",
+        "max-width",
+        "min-height",
+        "max-height",
+        "padding",
+        "padding-left",
+        "gap",
+        "row-gap",
+        "column-gap",
+        "flex-basis",
+        "grid-template-columns",
+        "grid-template-rows",
+        "grid-auto-columns",
+        "grid-auto-rows",
+    ] {
+        for rule in [
+            format!(".box{{{prop}:var(--neg);}}"),
+            format!(".box{{--alias:var(--neg);{prop}:var(--alias);}}"),
+        ] {
+            let src = format!(
+                r#"app "NegDim"{{layout workspace;style{{@parameter --neg{{unit:px;min:-50;max:200;initial-value:0;}}{rule}}}actor main{{state x:number=0;view{{<div class="box" style:--neg={{x}}>Hi</div>}}}}}}"#
+            );
+            let parsed = parser::parse(&src).unwrap();
+            let err =
+                check::check_profile(&parsed, &fixture::policy(&src), web::profile::Profile::Uix1)
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("expected rejection for signed param reaching {prop}: {rule}")
+                    });
+            assert_eq!(err.code, "STYLE_PARAMETER");
+        }
+    }
+
+    // `fr` cannot be negative and cannot reach `translate`.
+    for bad_decl in [
+        "unit:fr;min:-1;max:5;initial-value:1;",
+        "unit:px;min:-1000001;max:0;initial-value:0;",
+        "unit:px;min:-10;max:10;initial-value:-11;",
+    ] {
+        let src = format!(
+            r#"app "BadParam"{{layout workspace;style{{@parameter --x{{{bad_decl}}}}}actor main{{view{{<p>Hi</p>}}}}}}"#
+        );
+        assert!(parser::parse(&src).is_err(), "{bad_decl}");
+    }
+    let fr_translate = r#"app "FrTranslate"{layout workspace;style{@parameter --f{unit:fr;min:0;max:5;initial-value:1;}.tip{translate:var(--f);}}actor main{state f:number=1;view{<div class="tip" style:--f={f}>Tip</div>}}}"#;
+    let parsed = parser::parse(fr_translate).unwrap();
+    let err = check::check_profile(
+        &parsed,
+        &fixture::policy(fr_translate),
+        web::profile::Profile::Uix1,
+    )
+    .err()
+    .unwrap();
+    assert_eq!(err.code, "STYLE_PARAMETER");
+
+    // Literal CSS `translate` validation.
+    for ok in ["none", "10px", "-10px 50%", "0 -2rem 4px"] {
+        wodget::css::property("translate", ok).unwrap();
+    }
+    for bad in ["red", "10px 20px 30%", "1fr", "10px 20px 30px 40px"] {
+        assert!(wodget::css::property("translate", bad).is_err(), "{bad}");
+    }
+}

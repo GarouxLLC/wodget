@@ -239,3 +239,116 @@ fn touch_rule_browser_state_rejection_preserves_hover_paint() {
         }
     }
 }
+
+#[test]
+fn svg_presentation_css_and_radial_gradient_admitted_and_bounded() {
+    let valid_styles = [
+        ".score{fill-opacity:0.5;stroke-opacity:1;stroke-dasharray:4 2;stroke-dashoffset:-2.5px;}",
+        ".score{stroke-dasharray:none;stroke-dashoffset:0;stroke-linecap:round;stroke-linejoin:bevel;}",
+        ".score{stroke-dasharray:1.5, 3, 0.5px, 2%;stroke-dashoffset:-4;}",
+        ".score{vector-effect:non-scaling-stroke;paint-order:stroke;}",
+        ".score{paint-order:stroke fill markers;dominant-baseline:central;text-anchor:middle;shape-rendering:crispEdges;}",
+        ".score{paint-order:normal;vector-effect:none;dominant-baseline:text-before-edge;text-anchor:end;shape-rendering:geometricPrecision;}",
+        ".field{background-image:radial-gradient(red,blue);}",
+        ".field{background-image:radial-gradient(circle,#fff 0%,rgba(0,0,0,.5) 60%,#000 100%);}",
+        ".field{background-image:radial-gradient(ellipse at top right,#fff 0% 20%,#000 100%);}",
+        ".field{background-image:radial-gradient(at 30% 40%,red,blue);}",
+        ".field{background:radial-gradient(circle at center,red,blue);}",
+    ];
+    for profile in [Profile::Legacy, Profile::Uix1] {
+        for style in valid_styles {
+            let out = compile(style, profile).unwrap_or_else(|e| panic!("{style}: {e}"));
+            assert!(
+                out.files["features.json"].contains("UIX-14.graphics"),
+                "{style}"
+            );
+            assert!(!out.files["app.css"].contains("url("));
+        }
+    }
+
+    // 32 dash items is accepted; 33 is rejected.
+    let dashes_32 = vec!["2"; 32].join(" ");
+    let dashes_33 = vec!["2"; 33].join(" ");
+    css::property("stroke-dasharray", &dashes_32).unwrap();
+    assert!(css::property("stroke-dasharray", &dashes_33).is_err());
+
+    // 64 radial gradient stops is accepted; 65 is rejected.
+    let stops_64 = vec!["red"; 64].join(",");
+    let stops_65 = vec!["red"; 65].join(",");
+    css::property("background-image", &format!("radial-gradient({stops_64})")).unwrap();
+    assert!(css::property("background-image", &format!("radial-gradient({stops_65})")).is_err());
+
+    for (property, value) in [
+        ("fill-opacity", "-0.1"),
+        ("fill-opacity", "1.1"),
+        ("fill-opacity", "50%"),
+        ("fill-opacity", "1."),
+        ("fill-opacity", "var(--x)"),
+        ("stroke-opacity", "-1"),
+        ("stroke-opacity", "2"),
+        ("stroke-dasharray", "-4 2"),
+        ("stroke-dasharray", "4,,2"),
+        ("stroke-dasharray", "4,"),
+        ("stroke-dasharray", ",4"),
+        ("stroke-dasharray", "1fr 2fr"),
+        ("stroke-dasharray", "var(--x)"),
+        ("stroke-dashoffset", "1."),
+        ("stroke-dashoffset", "1fr"),
+        ("stroke-dashoffset", "auto"),
+        ("stroke-dashoffset", "var(--x)"),
+        ("stroke-linecap", "miter"),
+        ("stroke-linejoin", "butt"),
+        ("vector-effect", "non-scaling-size"),
+        ("paint-order", "stroke stroke"),
+        ("paint-order", "normal stroke"),
+        ("paint-order", "fill stroke markers fill"),
+        ("paint-order", "other"),
+        ("dominant-baseline", "baseline"),
+        ("text-anchor", "left"),
+        ("shape-rendering", "optimizeSpeed"),
+        (
+            "background-image",
+            "radial-gradient(url(https://evil.example/a.png),blue)",
+        ),
+        ("background-image", "radial-gradient(red,url(#grad))"),
+        ("background-image", "radial-gradient(circle,red)"),
+        ("background-image", "radial-gradient(circle at,red,blue)"),
+        (
+            "background-image",
+            "radial-gradient(circle at left right,red,blue)",
+        ),
+        (
+            "background-image",
+            "radial-gradient(circle at center center 10px,red,blue)",
+        ),
+        ("background-image", "radial-gradient(in oklab,red,blue)"),
+        ("background-image", "radial-gradient(closest-side,red,blue)"),
+        ("background", "radial-gradient(red var(--x),blue)"),
+    ] {
+        assert!(
+            css::property(property, value).is_err(),
+            "expected rejection for {property}: {value}"
+        );
+    }
+
+    // Quoted radial-gradient text in content does not opt into UIX-14.graphics.
+    let out = compile(
+        ".field::before{content:\"radial-gradient(\";}",
+        Profile::Uix1,
+    )
+    .unwrap();
+    assert!(!out.files["features.json"].contains("UIX-14.graphics"));
+
+    // Literal radial-gradient cannot fall through variable admission in background.
+    for value in [
+        "radial-gradient(red,blue),var(--layer)",
+        "var(--layer,radial-gradient(red,blue))",
+    ] {
+        let source = format!(".field{{--layer:radial-gradient(black,white);background:{value};}}");
+        assert_eq!(
+            compile(&source, Profile::Uix1).err().unwrap().code,
+            "STYLE_VALUE",
+            "{value}"
+        );
+    }
+}

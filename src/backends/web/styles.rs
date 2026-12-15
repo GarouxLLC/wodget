@@ -634,6 +634,22 @@ pub fn property(key: &str, value: &str) -> Result<String, Diagnostic> {
             "z-index" => value == "auto" || value.parse::<i16>().is_ok(),
             "box-shadow" => shadows(value),
             "transform" => visual_functions(value, false),
+            "translate" => {
+                value == "none" || {
+                    let parts: Vec<_> = value.split_whitespace().collect();
+                    match parts.as_slice() {
+                        [x] => signed_length(x),
+                        [x, y] => signed_length(x) && signed_length(y),
+                        [x, y, z] => {
+                            signed_length(x)
+                                && signed_length(y)
+                                && !z.ends_with('%')
+                                && signed_length(z)
+                        }
+                        _ => false,
+                    }
+                }
+            }
             "filter" => visual_functions(value, true),
             "box-sizing" => ["border-box", "content-box"].contains(&value),
             "color-scheme" => ["light", "dark", "light dark", "normal"].contains(&value),
