@@ -697,18 +697,16 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
         );
     }
 
-    // 2. pn3.embed.wasm.confined.v1 classification (applicable_conditional or incomplete if dev pins stale, never ineligible).
+    // 2. pn3.embed.wasm.confined.v1 classification (`applicable_conditional`, `ses_required: false`).
     assert_eq!(
         bundle.manifest.fetch_profile.scope,
         "pn3.embed.wasm.confined.v1"
     );
     assert!(!bundle.manifest.fetch_profile.ses_required);
-    assert!(
-        matches!(
-            bundle.manifest.fetch_profile.status,
-            FetchProfileStatus::ApplicableConditional | FetchProfileStatus::Incomplete
-        ),
-        "expected pn3.embed.wasm.confined.v1 applicable_conditional/incomplete, got {:?} ({:?})",
+    assert_eq!(
+        bundle.manifest.fetch_profile.status,
+        FetchProfileStatus::ApplicableConditional,
+        "expected pn3.embed.wasm.confined.v1 applicable_conditional, got {:?} ({:?})",
         bundle.manifest.fetch_profile.status,
         bundle.manifest.fetch_profile.reasons
     );
@@ -1496,10 +1494,9 @@ fn real_chromium_sankey_wasm_layout_e2e_and_all_five_security_controls() {
     // Control 5: Schema mismatch WASM returning `{}` (missing `nodes` / `links`) with matching SHA-256
     let schema_mismatch_wasm = build_local_cap_wasm(2, b"{}");
 
-    // Bind a temporary port first so we know the exact origin for Neutral transport plans.
-    let probe = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
+    // Bind an ephemeral loopback port once and retain the listener to avoid a port TOCTOU race.
+    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
     let origin = format!("http://127.0.0.1:{port}");
 
     let sankey_digest = sha256_hex(&sankey_wasm);
@@ -1774,9 +1771,7 @@ document.documentElement.dataset.ready = 'true';
         rogue_hits: AtomicUsize::new(0),
     });
 
-    // Bind specifically to the pre-selected port matching `origin`.
-    let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
-        .expect("rebind loopback port");
+    // Serve directly on the already-bound loopback listener matching `origin`.
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
@@ -1930,6 +1925,16 @@ document.documentElement.dataset.ready = 'true';
         );
         assert_eq!(neg["rogue"]["ribbonCount"].as_u64(), Some(0));
         assert_eq!(
+            neg["rogue"]["stillPending"].as_bool(),
+            Some(false),
+            "Control 2: rogue transport denial must NOT strand pending layout resource"
+        );
+        assert_eq!(
+            neg["rogue"]["interactiveAfterError"].as_bool(),
+            Some(true),
+            "Control 2: actor must remain responsive after rogue transport denial"
+        );
+        assert_eq!(
             state.rogue_hits.load(Ordering::SeqCst),
             0,
             "Control 2: rogue transport WASM must produce ZERO network fetches!"
@@ -1953,6 +1958,16 @@ document.documentElement.dataset.ready = 'true';
                 >= 1
         );
         assert_eq!(neg["tamperedMount"]["ribbonCount"].as_u64(), Some(0));
+        assert_eq!(
+            neg["tamperedMount"]["stillPending"].as_bool(),
+            Some(false),
+            "Control 3: digest mismatch must NOT strand pending layout resource"
+        );
+        assert_eq!(
+            neg["tamperedMount"]["interactiveAfterError"].as_bool(),
+            Some(true),
+            "Control 3: actor must remain responsive after digest mismatch"
+        );
 
         // Control 4: Forbidden import (`env.fetch`) -> CAP_FORBIDDEN_IMPORT
         let forbidden_direct = neg["forbiddenDirect"].as_str().unwrap_or("");
@@ -1972,13 +1987,34 @@ document.documentElement.dataset.ready = 'true';
                 >= 1
         );
         assert_eq!(neg["forbiddenMount"]["ribbonCount"].as_u64(), Some(0));
+        assert_eq!(
+            neg["forbiddenMount"]["stillPending"].as_bool(),
+            Some(false),
+            "Control 4: forbidden import rejection must NOT strand pending layout resource"
+        );
+        assert_eq!(
+            neg["forbiddenMount"]["interactiveAfterError"].as_bool(),
+            Some(true),
+            "Control 4: actor must remain responsive after forbidden import rejection"
+        );
 
-        // Control 5: Schema mismatch (`{}` missing nodes/links) -> rejected cleanly without stranding!
+        // Control 5: Schema mismatch (`{}` missing nodes/links) -> WIR1 TypeSpec::Record decode rejection without stranding!
         let schema_err = neg["schema"]["errorText"].as_str().unwrap_or("");
         assert!(
-            schema_err.contains("Layout Error:")
-                || schema_err.contains("WASM layout capability rejected"),
-            "Control 5: expected typed schema rejection error in actor UI, got: {schema_err}"
+            schema_err.contains("record field count mismatch")
+                || schema_err.contains("missing required record field"),
+            "Control 5: expected WIR1 TypeSpec::Record decode rejection in actor UI, got: {schema_err}"
+        );
+        assert!(
+            neg["schema"]["stats"]["wasmCapCalls"].as_u64().unwrap_or(0) >= 2,
+            "Control 5: expected >= 2 WASM capability calls (load_scenario + compute_sankey returning rc=2 before WIR1 schema rejection), got: {}",
+            neg["schema"]
+        );
+        assert_eq!(
+            neg["schema"]["stats"]["blockedAttacks"].as_u64(),
+            Some(0),
+            "Control 5: schema mismatch must fail at WIR1 decode, not broker denial: {}",
+            neg["schema"]
         );
         assert_eq!(neg["schema"]["ribbonCount"].as_u64(), Some(0));
         assert_eq!(

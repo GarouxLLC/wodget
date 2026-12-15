@@ -676,7 +676,6 @@ fn read_http_request(stream: &mut TcpStream) -> io::Result<Option<(String, Strin
         match stream.read(&mut chunk) {
             Ok(0) => return Ok(None),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
             Err(err) => return Err(err),
         }
     };

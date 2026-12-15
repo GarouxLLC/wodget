@@ -412,12 +412,34 @@ app "Wodget WASM Layout · Interactive Sankey Studio" {
       }
     }
 
+    action pick_node_key(node_id: text, key: text) {
+      if (key == "Enter" || key == " ") {
+        if (selected_node_id == node_id) {
+          set selected_node_id = "";
+        } else {
+          set selected_link_id = "";
+          set selected_node_id = node_id;
+        }
+      }
+    }
+
     action pick_link(link_id: text) {
       if (selected_link_id == link_id) {
         set selected_link_id = "";
       } else {
         set selected_node_id = "";
         set selected_link_id = link_id;
+      }
+    }
+
+    action pick_link_key(link_id: text, key: text) {
+      if (key == "Enter" || key == " ") {
+        if (selected_link_id == link_id) {
+          set selected_link_id = "";
+        } else {
+          set selected_node_id = "";
+          set selected_link_id = link_id;
+        }
       }
     }
 
@@ -602,6 +624,7 @@ app "Wodget WASM Layout · Interactive Sankey Studio" {
                   tabindex="0"
                   aria-label={node_label(scenario.nodes, link.source) + " to " + node_label(scenario.nodes, link.target) + ": " + text(link.value) + " " + scenario.unit}
                   on:click={pick_link(link.id)}
+                  on:keydown={pick_link_key(link.id, event.key)}
                 ></path>
               {/each}
             </g>
@@ -614,6 +637,7 @@ app "Wodget WASM Layout · Interactive Sankey Studio" {
                   tabindex="0"
                   aria-label={node_label(scenario.nodes, node.id) + ": " + text(node.value) + " " + scenario.unit}
                   on:click={pick_node(node.id)}
+                  on:keydown={pick_node_key(node.id, event.key)}
                 >
                   <rect
                     class={"sankey-node-rect " + node_paint_class(node_group(scenario.nodes, node.id), color_mode)}
@@ -851,7 +875,13 @@ app "Wodget WASM Layout · Interactive Sankey Studio" {
 
           <div class="table-wrap">
             {#if length(ledger_rows) == 0}
-              <p class="empty-state">No links match the active search or selection.</p>
+              <p class="empty-state">
+                {if raw_scenario.pending then "Fetching raw scenario graph..."
+                  else if layout_res.pending then "Computing Sankey layout in WASM..."
+                  else if has_value(raw_scenario.error) then "Flow ledger unavailable: scenario query failed."
+                  else if has_value(layout_res.error) then "Flow ledger unavailable: WASM layout failed."
+                  else "No links match the active search or selection."}
+              </p>
             {:else}
               <table class="ledger-table">
                 <thead>

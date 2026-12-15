@@ -52,7 +52,7 @@ flowchart LR
 | **Zero network authority** | Contract declares zero `family: "transport"` ports -> compiler emits `local_only: true` (`ORIGIN_NONE = 0`, `METHOD_NONE = 255`, `CREDENTIALS_NONE = 255`). If a module ever returns `STATUS_NEED_TRANSPORT (rc = 1)`, `dom-shell.mjs` rejects as `denied` with zero `fetch()` calls. |
 | **SHA-256 binary pinning** | `trust: "confined_wasm"` requires a 64-hex `source_digest`. `preloadWasmCapabilities()` copies a private `rawBytes.slice()` snapshot and checks SHA-256 during `mount()` before `actor_mount` (`CAP_DIGEST_MISMATCH`). |
 | **Zero cross-call leakage** | `runWasmCapability()` instantiates a fresh linear-memory WASM instance per invocation and calls `cap_dispose()` in `finally`. |
-| **Typed output validation** | Output JSON passes `broker_check_data` and strict `WIR1` `TypeSpec` validation in `actor-wasm-runtime` before reaching actor state. |
+| **Typed output validation** | WASM capability returns pass `brokerReturn` in `dom-shell.mjs` (`broker_check_data` is used for injected JS capabilities) and strict `WIR1` `TypeSpec` validation in `actor-wasm-runtime` before reaching actor state. |
 | **Deterministic & bounded** | Zero RNG or hash-map iteration ordering (`BTreeMap` / sorted indices only); explicit hard caps on nodes, links, iterations, and input/output byte budgets return `STATUS_COMPLETE_ERR (rc = 3)` instead of trapping. |
 
 ### Local-Only WASM Capability ABI v1 Exports
@@ -205,13 +205,19 @@ capability compute_treemap query(TreemapLayoutInput) -> TreemapLayoutOutput;
   collision resolution, and pinned nodes (`fixed: bool`).
 - **Hard Bounds**: `max_nodes = 2_000`, `max_links = 8_000`,
   `max_iterations = 300`.
+- **Optional-Field Semantics**: Omit `x` and `y` on `ForceRawNode` (or declare
+  `option<number>` and pass `null`) to use deterministic phyllotaxis seeding —
+  passing `0, 0` supplies explicit initial coordinates and pins initial node
+  positions to the origin `(0, 0)`. Optional numeric/boolean fields (`radius`,
+  `fixed`, `weight`, `charge`, `link_distance`, `gravity`, `collision_pad`,
+  `iterations`) may likewise be omitted or `null` to accept module defaults.
 
 ```wodget
 record ForceRawNode {
   id: text;
   radius: number;
-  x: number;
-  y: number;
+  x: option<number>;   // omit or pass null for phyllotaxis seeding (0, 0 pins to origin)
+  y: option<number>;   // omit or pass null for phyllotaxis seeding (0, 0 pins to origin)
   fixed: bool;
 }
 record ForceRawLink {
@@ -259,6 +265,17 @@ capability compute_force query(ForceLayoutInput) -> ForceLayoutOutput;
   over `(x, y)` scatter points (`mode: "kde"`).
 - **Hard Bounds**: `max_grid_cells = 16_384` (128×128), `max_points = 5_000`,
   `max_levels = 32`.
+- **Optional-Field Semantics**:
+  - Omit `levels` (or declare `option<list<number>>` and pass `null`) to compute
+    8 automatic threshold levels; passing an empty list `[]` requests zero
+    thresholds and returns empty `{ bands: [], lines: [] }`.
+  - In `"kde"` mode, pass a strictly positive `bandwidth > 0` (or omit / pass
+    `null` for the automatic default); passing `0` fails with `invalid_input`
+    (`bandwidth must be positive`).
+  - `"grid"` mode requires `cols`, `rows`, and `values` (`rows * cols` entries);
+    `"kde"` mode requires `points` (optional per-point `weight`, default `1`)
+    and accepts optional `cols`/`rows` (default `64`, max `128`) and optional
+    domain bounds `x_min`, `x_max`, `y_min`, `y_max`.
 
 ```wodget
 record ContourPoint {
@@ -271,10 +288,10 @@ record ContourLayoutInput {
   height: number;
   cols: number;
   rows: number;
-  bandwidth: number;
-  levels: list<number>;
-  values: list<number>;
-  points: list<ContourPoint>;
+  bandwidth: option<number>;       // positive (> 0) in "kde" mode, or omit/null for default
+  levels: option<list<number>>;    // omit or pass null for 8 auto-levels ([] returns empty)
+  values: list<number>;            // used in "grid" mode (length = rows * cols)
+  points: list<ContourPoint>;      // used in "kde" mode
 }
 record ContourPath {
   level_idx: number;
@@ -293,12 +310,24 @@ capability compute_contour query(ContourLayoutInput) -> ContourLayoutOutput;
 
 ### Module 5: `platform.layout.hierarchy.v1` — Tidy Tree, Dendrogram, Sunburst & Circle Pack
 
-- **Algorithm**: Four flat-table hierarchy layouts selected by `mode`:
-  - `"tree"`: Reingold–Tilford linear/radial tidy tree + cubic-Bézier link `path_d`.
-  - `"cluster"`: Leaf-aligned dendrogram.
-  - `"sunburst"`: Radial partition arcs (`arc_d`, `label_x`, `label_y`, `angle_deg`).
-  - `"pack"`: Front-chain circle packing (`x`, `y`, `r`).
+- **Algorithm**: Four flat-table hierarchy layouts selected by `mode` (or by
+  `op_id` `0..3` when `mode` is omitted):
+  - `"tree"` (`op_id = 0`): Reingold–Tilford linear/radial tidy tree +
+    cubic-Bézier link `path_d`.
+  - `"cluster"` (`op_id = 1`): Leaf-aligned dendrogram + cubic-Bézier link
+    `path_d`.
+  - `"sunburst"` (`op_id = 2`): Radial partition arcs (`x0`, `x1`, `y0`, `y1`,
+    `arc_d`, `label_x`, `label_y`, `angle_deg`; no `links`).
+  - `"pack"` (`op_id = 3`): Front-chain circle packing (`cx`, `cy`, `r`; no
+    `links`).
 - **Hard Bounds**: `max_nodes = 2_000`, `max_depth = 16`.
+- **Optional Input Fields & Per-Mode Output Contracts**: `HierarchyLayoutInput`
+  accepts optional `mode` (`"tree" | "cluster" | "sunburst" | "pack"`),
+  `orientation` (`"horizontal"` default, `"vertical"`, or `"radial"`, used by
+  `"tree"`/`"cluster"`), `padding` (default `0`), and `inner_radius` (default
+  `0`, used by `"sunburst"`), and reads either `nodes` or `items`. Because
+  `WIR1` `TypeSpec::Record` enforces exact output field names and counts, bind
+  each mode shape to its matching output record and `op_id`.
 
 ```wodget
 record HierarchyRawNode {
@@ -307,36 +336,71 @@ record HierarchyRawNode {
   value: number;
 }
 record HierarchyLayoutInput {
-  mode: text;
+  mode: option<text>;          // "tree" | "cluster" | "sunburst" | "pack" (or omit to use op_id 0..3)
+  orientation: option<text>;   // "horizontal" (default) | "vertical" | "radial" (tree/cluster)
   width: number;
   height: number;
-  padding: number;
+  padding: option<number>;
+  inner_radius: option<number>; // sunburst center cutout radius (default 0)
   nodes: list<HierarchyRawNode>;
 }
-record HierarchyNodeGeom {
+
+// --- Modes "tree" (op_id = 0) and "cluster" (op_id = 1) ---
+record HierarchyTreeNode {
   id: text;
   parent_id: text;
   depth: number;
   value: number;
   x: number;
   y: number;
-  r: number;
-  arc_d: text;
-  label_x: number;
-  label_y: number;
-  angle_deg: number;
 }
 record HierarchyLinkGeom {
   source: text;
   target: text;
   path_d: text;
 }
-record HierarchyLayoutOutput {
-  nodes: list<HierarchyNodeGeom>;
+record HierarchyTreeOutput {
+  nodes: list<HierarchyTreeNode>;
   links: list<HierarchyLinkGeom>;
 }
 
-capability compute_hierarchy query(HierarchyLayoutInput) -> HierarchyLayoutOutput;
+// --- Mode "sunburst" (op_id = 2; no `links` field) ---
+record HierarchySunburstNode {
+  id: text;
+  parent_id: text;
+  depth: number;
+  value: number;
+  x0: number;
+  x1: number;
+  y0: number;
+  y1: number;
+  arc_d: text;
+  label_x: number;
+  label_y: number;
+  angle_deg: number;
+}
+record HierarchySunburstOutput {
+  nodes: list<HierarchySunburstNode>;
+}
+
+// --- Mode "pack" (op_id = 3; no `links` field) ---
+record HierarchyPackNode {
+  id: text;
+  parent_id: text;
+  depth: number;
+  value: number;
+  cx: number;
+  cy: number;
+  r: number;
+}
+record HierarchyPackOutput {
+  nodes: list<HierarchyPackNode>;
+}
+
+capability compute_hierarchy_tree query(HierarchyLayoutInput) -> HierarchyTreeOutput;         // op_id: 0
+capability compute_hierarchy_cluster query(HierarchyLayoutInput) -> HierarchyTreeOutput;      // op_id: 1
+capability compute_hierarchy_sunburst query(HierarchyLayoutInput) -> HierarchySunburstOutput; // op_id: 2
+capability compute_hierarchy_pack query(HierarchyLayoutInput) -> HierarchyPackOutput;         // op_id: 3
 ```
 
 ---
@@ -346,41 +410,52 @@ capability compute_hierarchy query(HierarchyLayoutInput) -> HierarchyLayoutOutpu
 - **Algorithm**: Angular group arc partitioning with configurable `pad_angle`,
   crossing-minimizing ribbon sorting, outer group arc `path_d`, interior
   quadratic-Bézier ribbon `path_d`, and label anchors `(label_x, label_y, angle_deg)`.
-- **Hard Bounds**: `max_groups = 64` (up to `4_096` matrix entries).
+- **Hard Bounds**: `max_groups = 64` (square $N \times N$ `matrix`, up to
+  `4_096` entries).
+- **Optional Input Fields**: `width`, `height`, and `matrix` are required;
+  `labels` (length must match `matrix` dimension; defaults to `"0"`, `"1"`, ...),
+  `label_offset` (default `10`), `pad_angle` (default `0.04`), `inner_radius`
+  (default `outer_radius * 0.88`), and `outer_radius` (default derived from
+  `min(width, height)`) may be omitted or passed as `null`.
 
 ```wodget
-record ChordMatrixEntry {
-  source: text;
-  target: text;
-  value: number;
-}
 record ChordLayoutInput {
   width: number;
   height: number;
-  inner_radius: number;
-  outer_radius: number;
-  pad_angle: number;
-  groups: list<text>;
-  entries: list<ChordMatrixEntry>;
+  matrix: list<list<number>>;
+  labels: option<list<text>>;
+  label_offset: option<number>;
+  pad_angle: option<number>;
+  inner_radius: option<number>;
+  outer_radius: option<number>;
 }
 record ChordGroupArc {
-  id: text;
+  index: number;
+  label: text;
   value: number;
   start_angle: number;
   end_angle: number;
-  arc_d: text;
+  path_d: text;
   label_x: number;
   label_y: number;
   angle_deg: number;
 }
 record ChordRibbonGeom {
-  source: text;
-  target: text;
+  source: number;
+  target: number;
   source_value: number;
   target_value: number;
+  source_start_angle: number;
+  source_end_angle: number;
+  target_start_angle: number;
+  target_end_angle: number;
   path_d: text;
 }
 record ChordLayoutOutput {
+  cx: number;
+  cy: number;
+  inner_radius: number;
+  outer_radius: number;
   groups: list<ChordGroupArc>;
   ribbons: list<ChordRibbonGeom>;
 }
@@ -398,26 +473,38 @@ capability compute_chord query(ChordLayoutInput) -> ChordLayoutOutput;
   passed from the actor's data query (zero tile fetches, zero external GeoJSON
   fetches).
 - **Hard Bounds**: `max_features = 1_000`, `max_vertices = 50_000`.
+- **Optional Input Fields**: `width`, `height`, and `features` are required
+  (each feature's `rings` is `list<list<GeoCoord>>`, with no wrapper record);
+  `projection` (default `"equal_earth"`), `padding` (default `0`),
+  `simplify_tolerance` (default `0`), `center_lon` (default `0`), `center_lat`
+  (default `0`), and `fit_extent` (default `true`) may be omitted or passed as
+  `null`.
 
 ```wodget
 record GeoCoord {
   lon: number;
   lat: number;
 }
-record GeoRing {
-  points: list<GeoCoord>;
-}
 record GeoRawFeature {
   id: text;
-  rings: list<GeoRing>;
+  rings: list<list<GeoCoord>>;
 }
 record GeoProjectInput {
-  projection: text;
   width: number;
   height: number;
-  padding: number;
-  simplify_tolerance: number;
+  projection: option<text>;
+  padding: option<number>;
+  simplify_tolerance: option<number>;
+  center_lon: option<number>;
+  center_lat: option<number>;
+  fit_extent: option<bool>;
   features: list<GeoRawFeature>;
+}
+record GeoBounds {
+  min_x: number;
+  min_y: number;
+  max_x: number;
+  max_y: number;
 }
 record GeoProjectedFeature {
   id: text;
@@ -426,8 +513,9 @@ record GeoProjectedFeature {
   cy: number;
 }
 record GeoProjectOutput {
-  features: list<GeoProjectedFeature>;
   view_box: text;
+  bounds: GeoBounds;
+  features: list<GeoProjectedFeature>;
 }
 
 capability compute_geo_project query(GeoProjectInput) -> GeoProjectOutput;
