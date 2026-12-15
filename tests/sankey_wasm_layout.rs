@@ -1096,7 +1096,9 @@ impl Drop for LoopbackServer {
 }
 
 fn handle_e2e_client(mut stream: TcpStream, state: &E2eServerState) {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
     let header_end = loop {
