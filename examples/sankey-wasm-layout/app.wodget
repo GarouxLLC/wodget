@@ -1,0 +1,927 @@
+// Interactive Multi-Stage Sankey Studio powered by a zero-import, local-only
+// ConfinedWasm layout capability (`platform.layout.sankey.v1`) with 100% of
+// SVG visual display, path isolation, filtering, and analytics in `.wodget`.
+app "Wodget WASM Layout · Interactive Sankey Studio" {
+  import "./theme.wodget";
+
+  layout sankey-wasm-studio;
+
+  // --- Section 4 Module 1 Exact Contract (`platform.layout.sankey.v1`) ---
+  record SankeyRawNode {
+    id: text;
+    label: text;
+    stage: number;
+    group: text;
+  }
+
+  record SankeyRawLink {
+    id: text;
+    source: text;
+    target: text;
+    value: number;
+  }
+
+  record SankeyLayoutInput {
+    width: number;
+    height: number;
+    node_width: number;
+    node_padding: number;
+    iterations: number;
+    nodes: list<SankeyRawNode>;
+    links: list<SankeyRawLink>;
+  }
+
+  record SankeyNodeBox {
+    id: text;
+    stage: number;
+    value: number;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    upstream_ids: list<text>;
+    downstream_ids: list<text>;
+  }
+
+  record SankeyLinkRibbon {
+    id: text;
+    source: text;
+    target: text;
+    value: number;
+    stroke_width: number;
+    y0: number;
+    y1: number;
+    path_d: text;
+  }
+
+  record SankeyLayoutOutput {
+    nodes: list<SankeyNodeBox>;
+    links: list<SankeyLinkRibbon>;
+  }
+
+  // --- Raw Domain Scenario API Contract (ZERO layout geometry) ---
+  record ScenarioQuery {
+    dataset_id: text;
+    scenario_id: text;
+  }
+
+  record StageMeta {
+    index: number;
+    label: text;
+    sublabel: text;
+  }
+
+  record RawScenario {
+    dataset_id: text;
+    dataset_title: text;
+    scenario_id: text;
+    scenario_title: text;
+    scenario_summary: text;
+    unit: text;
+    stages: list<StageMeta>;
+    nodes: list<SankeyRawNode>;
+    links: list<SankeyRawLink>;
+  }
+
+  // --- Brokered Neutral ConfinedWasm Capabilities ---
+  capability load_scenario query(ScenarioQuery) -> RawScenario;
+  capability compute_sankey query(SankeyLayoutInput) -> SankeyLayoutOutput;
+
+  // --- Pure Analytical & Styling Helpers ---
+  fn empty_scenario() -> RawScenario = RawScenario {
+    dataset_id: "energy",
+    dataset_title: "Loading Raw Sankey Graph...",
+    scenario_id: "baseline",
+    scenario_title: "Fetching raw domain nodes & links",
+    scenario_summary: "Awaiting raw graph data from /api/sankey/scenario before invoking platform.layout.sankey.v1 in WASM.",
+    unit: "TWh",
+    stages: [],
+    nodes: [],
+    links: []
+  };
+
+  fn empty_layout() -> SankeyLayoutOutput = SankeyLayoutOutput {
+    nodes: [],
+    links: []
+  };
+
+  fn empty_raw_node() -> SankeyRawNode = SankeyRawNode {
+    id: "",
+    label: "",
+    stage: 0,
+    group: "core"
+  };
+
+  fn empty_node_box() -> SankeyNodeBox = SankeyNodeBox {
+    id: "",
+    stage: 0,
+    value: 0,
+    x: 0,
+    y: 0,
+    w: 0,
+    h: 0,
+    upstream_ids: [],
+    downstream_ids: []
+  };
+
+  fn empty_link_ribbon() -> SankeyLinkRibbon = SankeyLinkRibbon {
+    id: "",
+    source: "",
+    target: "",
+    value: 0,
+    stroke_width: 0,
+    y0: 0,
+    y1: 0,
+    path_d: ""
+  };
+
+  fn has_id(ids: list<text>, target: text) -> bool =
+    any(ids, item => item == target);
+
+  fn find_raw_node(nodes: list<SankeyRawNode>, target_id: text) -> SankeyRawNode =
+    value_or(find(nodes, n => n.id == target_id), empty_raw_node());
+
+  fn find_node_box(nodes: list<SankeyNodeBox>, target_id: text) -> SankeyNodeBox =
+    value_or(find(nodes, n => n.id == target_id), empty_node_box());
+
+  fn find_link_ribbon(links: list<SankeyLinkRibbon>, target_id: text) -> SankeyLinkRibbon =
+    value_or(find(links, l => l.id == target_id), empty_link_ribbon());
+
+  fn is_loss_group(grp: text) -> bool =
+    grp == "loss" || grp == "churn";
+
+  fn round1(x: number) -> number =
+    round(x * 10) / 10;
+
+  fn pct_of(part: number, whole: number) -> number =
+    if whole <= 0 then 0 else round1((part * 100) / whole);
+
+  fn node_label(raw_nodes: list<SankeyRawNode>, node_id: text) -> text =
+    find_raw_node(raw_nodes, node_id).label;
+
+  fn node_group(raw_nodes: list<SankeyRawNode>, node_id: text) -> text =
+    find_raw_node(raw_nodes, node_id).group;
+
+  fn link_group(raw_nodes: list<SankeyRawNode>, link: SankeyLinkRibbon) -> text =
+    if is_loss_group(node_group(raw_nodes, link.target)) then node_group(raw_nodes, link.target)
+    else node_group(raw_nodes, link.source);
+
+  fn link_is_loss(raw_nodes: list<SankeyRawNode>, link: SankeyLinkRibbon) -> bool =
+    is_loss_group(node_group(raw_nodes, link.target)) || is_loss_group(node_group(raw_nodes, link.source));
+
+  fn stage_center_x(nodes: list<SankeyNodeBox>, stage_idx: number) -> number =
+    if has_value(find(nodes, n => n.stage == stage_idx)) then
+      value_or(find(nodes, n => n.stage == stage_idx), empty_node_box()).x
+        + (value_or(find(nodes, n => n.stage == stage_idx), empty_node_box()).w / 2)
+    else
+      stage_idx * 235 + 9;
+
+  fn stage_title(stages: list<StageMeta>, stage_idx: number) -> text =
+    value_or(find(stages, s => s.index == stage_idx), StageMeta { index: stage_idx, label: "STAGE " + text(stage_idx + 1), sublabel: "" }).label;
+
+  fn node_matches_search(raw: SankeyRawNode, q: text) -> bool =
+    if trim(q) == "" then true
+    else contains(lower_ascii(raw.label), lower_ascii(trim(q)))
+      || contains(lower_ascii(raw.group), lower_ascii(trim(q)));
+
+  fn link_matches_search(raw_nodes: list<SankeyRawNode>, link: SankeyLinkRibbon, q: text) -> bool =
+    if trim(q) == "" then true
+    else node_matches_search(find_raw_node(raw_nodes, link.source), q)
+      || node_matches_search(find_raw_node(raw_nodes, link.target), q);
+
+  // Multi-hop path isolation using `upstream_ids` and `downstream_ids` computed by WASM!
+  fn link_on_node_path(link: SankeyLinkRibbon, active_node: SankeyNodeBox) -> bool =
+    ((link.target == active_node.id || has_id(active_node.upstream_ids, link.target))
+      && has_id(active_node.upstream_ids, link.source))
+    || ((link.source == active_node.id || has_id(active_node.downstream_ids, link.source))
+      && has_id(active_node.downstream_ids, link.target));
+
+  fn node_is_focused(node: SankeyNodeBox, raw_nodes: list<SankeyRawNode>, active_node: SankeyNodeBox, active_link: SankeyLinkRibbon, search_q: text) -> bool =
+    if active_node.id != "" then
+      node.id == active_node.id
+        || has_id(active_node.upstream_ids, node.id)
+        || has_id(active_node.downstream_ids, node.id)
+    else if active_link.id != "" then
+      node.id == active_link.source || node.id == active_link.target
+    else if trim(search_q) != "" then
+      node_matches_search(find_raw_node(raw_nodes, node.id), search_q)
+    else
+      true;
+
+  fn ribbon_paint_class(grp: text, is_loss: bool, color_mode: text) -> text =
+    if color_mode == "mono" then "ribbon-mono"
+    else if color_mode == "losses" then (if is_loss then "ribbon-loss" else "ribbon-mono-soft")
+    else "ribbon-" + grp;
+
+  fn node_paint_class(grp: text, color_mode: text) -> text =
+    if color_mode == "mono" then "node-mono"
+    else if color_mode == "losses" then (if is_loss_group(grp) then "node-loss" else "node-mono-soft")
+    else "node-" + grp;
+
+  fn ribbon_css_class(
+    link: SankeyLinkRibbon,
+    raw_nodes: list<SankeyRawNode>,
+    color_mode: text,
+    active_node: SankeyNodeBox,
+    selected_link_id: text,
+    search_q: text
+  ) -> text =
+    if active_node.id != "" then
+      (if link_on_node_path(link, active_node) then
+        "sankey-ribbon " + ribbon_paint_class(link_group(raw_nodes, link), link_is_loss(raw_nodes, link), color_mode) + " ribbon-focus"
+      else
+        "sankey-ribbon " + ribbon_paint_class(link_group(raw_nodes, link), link_is_loss(raw_nodes, link), color_mode) + " ribbon-dim")
+    else if selected_link_id != "" then
+      (if link.id == selected_link_id then
+        "sankey-ribbon " + ribbon_paint_class(link_group(raw_nodes, link), link_is_loss(raw_nodes, link), color_mode) + " ribbon-focus ribbon-selected"
+      else
+        "sankey-ribbon " + ribbon_paint_class(link_group(raw_nodes, link), link_is_loss(raw_nodes, link), color_mode) + " ribbon-dim")
+    else if trim(search_q) != "" then
+      (if link_matches_search(raw_nodes, link, search_q) then
+        "sankey-ribbon " + ribbon_paint_class(link_group(raw_nodes, link), link_is_loss(raw_nodes, link), color_mode) + " ribbon-focus"
+      else
+        "sankey-ribbon " + ribbon_paint_class(link_group(raw_nodes, link), link_is_loss(raw_nodes, link), color_mode) + " ribbon-dim")
+    else
+      "sankey-ribbon " + ribbon_paint_class(link_group(raw_nodes, link), link_is_loss(raw_nodes, link), color_mode);
+
+  fn node_group_css_class(
+    node: SankeyNodeBox,
+    raw_nodes: list<SankeyRawNode>,
+    active_node: SankeyNodeBox,
+    active_link: SankeyLinkRibbon,
+    search_q: text
+  ) -> text =
+    if active_node.id != "" then
+      (if node.id == active_node.id then
+        "sankey-node-group node-focus node-selected"
+      else if node_is_focused(node, raw_nodes, active_node, active_link, search_q) then
+        "sankey-node-group node-focus"
+      else
+        "sankey-node-group node-dim")
+    else if active_link.id != "" then
+      (if node_is_focused(node, raw_nodes, active_node, active_link, search_q) then
+        "sankey-node-group node-focus"
+      else
+        "sankey-node-group node-dim")
+    else if trim(search_q) != "" then
+      (if node_matches_search(find_raw_node(raw_nodes, node.id), search_q) then
+        "sankey-node-group node-focus"
+      else
+        "sankey-node-group node-dim")
+    else
+      "sankey-node-group";
+
+  fn sort_ribbons(items: list<SankeyLinkRibbon>, raw_nodes: list<SankeyRawNode>, mode: text) -> list<SankeyLinkRibbon> =
+    if mode == "value_asc" then sort_by(items, l => l.value)
+    else if mode == "stage" then sort_by(items, l => find_raw_node(raw_nodes, l.source).stage * 10000 - l.value)
+    else sort_desc_by(items, l => l.value);
+
+  fn ledger_row_class(link: SankeyLinkRibbon, raw_nodes: list<SankeyRawNode>, selected_link_id: text) -> text =
+    if link.id == selected_link_id then "ledger-row ledger-row-selected"
+    else if link_is_loss(raw_nodes, link) then "ledger-row ledger-row-loss"
+    else "ledger-row";
+
+  fn swatch_class(grp: text) -> text =
+    "swatch swatch-" + grp;
+
+  // =========================================================================
+  // ACTOR: Interactive Sankey Studio (Chained API Query -> ConfinedWasm Layout)
+  // =========================================================================
+  actor sankey_studio {
+    uses load_scenario, compute_sankey;
+
+    state dataset_id: text = "energy";
+    state scenario_id: text = "baseline";
+    state iterations: number = 24;
+    state color_mode: text = "category";
+    state search_query: text = "";
+    state selected_node_id: text = "";
+    state selected_link_id: text = "";
+    state ledger_sort: text = "value_desc";
+
+    // Step 1: Fetch raw domain graph (ZERO layout geometry) from loopback API
+    resource raw_scenario: RawScenario = load_scenario(ScenarioQuery {
+      dataset_id: dataset_id,
+      scenario_id: scenario_id
+    });
+
+    derive scenario: RawScenario = value_or(raw_scenario.data, empty_scenario());
+
+    // Step 2: Run live Gauss-Seidel vertical relaxation in zero-import ConfinedWasm
+    resource layout_res: SankeyLayoutOutput = compute_sankey(SankeyLayoutInput {
+      width: 960,
+      height: 480,
+      node_width: 18,
+      node_padding: 14,
+      iterations: iterations,
+      nodes: scenario.nodes,
+      links: scenario.links
+    }) when has_value(raw_scenario.data);
+
+    derive layout: SankeyLayoutOutput = value_or(layout_res.data, empty_layout());
+
+    // Derived KPIs computed 100% in .wodget from layout outputs
+    derive total_throughput: number =
+      fold(filter(layout.nodes, n => n.stage == 0), 0, (acc, n) => acc + n.value);
+
+    derive loss_total: number =
+      fold(
+        filter(layout.nodes, n => n.stage == 4 && is_loss_group(node_group(scenario.nodes, n.id))),
+        0,
+        (acc, n) => acc + n.value
+      );
+
+    derive useful_output: number =
+      if total_throughput >= loss_total then total_throughput - loss_total else 0;
+
+    derive efficiency_pct: number = pct_of(useful_output, total_throughput);
+    derive loss_pct: number = pct_of(loss_total, total_throughput);
+
+    derive active_node: SankeyNodeBox = find_node_box(layout.nodes, selected_node_id);
+    derive active_raw_node: SankeyRawNode = find_raw_node(scenario.nodes, selected_node_id);
+    derive active_link: SankeyLinkRibbon = find_link_ribbon(layout.links, selected_link_id);
+
+    derive active_node_inflows: list<SankeyLinkRibbon> =
+      if active_node.id == "" then []
+      else sort_desc_by(filter(layout.links, l => l.target == active_node.id), l => l.value);
+
+    derive active_node_outflows: list<SankeyLinkRibbon> =
+      if active_node.id == "" then []
+      else sort_desc_by(filter(layout.links, l => l.source == active_node.id), l => l.value);
+
+    derive active_link_source_box: SankeyNodeBox =
+      if active_link.id == "" then empty_node_box()
+      else find_node_box(layout.nodes, active_link.source);
+
+    derive active_link_target_box: SankeyNodeBox =
+      if active_link.id == "" then empty_node_box()
+      else find_node_box(layout.nodes, active_link.target);
+
+    derive top_flows: list<SankeyLinkRibbon> = take(sort_desc_by(layout.links, l => l.value), 5);
+    derive top_losses: list<SankeyLinkRibbon> =
+      take(sort_desc_by(filter(layout.links, l => link_is_loss(scenario.nodes, l)), l => l.value), 5);
+
+    derive ledger_filtered: list<SankeyLinkRibbon> =
+      filter(
+        layout.links,
+        l => if active_node.id != "" then link_on_node_path(l, active_node)
+          else if trim(search_query) != "" then link_matches_search(scenario.nodes, l, search_query)
+          else true
+      );
+
+    derive ledger_rows: list<SankeyLinkRibbon> = sort_ribbons(ledger_filtered, scenario.nodes, ledger_sort);
+
+    derive has_any_filter: bool =
+      selected_node_id != ""
+      || selected_link_id != ""
+      || trim(search_query) != ""
+      || color_mode != "category";
+
+    action switch_dataset(next_dataset: text) {
+      set dataset_id = next_dataset;
+      set scenario_id = "baseline";
+      set selected_node_id = "";
+      set selected_link_id = "";
+      set search_query = "";
+    }
+
+    action switch_scenario(next_scenario: text) {
+      set scenario_id = next_scenario;
+      set selected_node_id = "";
+      set selected_link_id = "";
+    }
+
+    action choose_iterations(next_iters: number) {
+      set iterations = next_iters;
+    }
+
+    action choose_color_mode(next_mode: text) {
+      set color_mode = next_mode;
+    }
+
+    action update_search(q: text) {
+      set search_query = q;
+    }
+
+    action pick_node(node_id: text) {
+      if (selected_node_id == node_id) {
+        set selected_node_id = "";
+      } else {
+        set selected_link_id = "";
+        set selected_node_id = node_id;
+      }
+    }
+
+    action pick_node_key(node_id: text, key: text) {
+      if (key == "Enter" || key == " ") {
+        if (selected_node_id == node_id) {
+          set selected_node_id = "";
+        } else {
+          set selected_link_id = "";
+          set selected_node_id = node_id;
+        }
+      }
+    }
+
+    action pick_link(link_id: text) {
+      if (selected_link_id == link_id) {
+        set selected_link_id = "";
+      } else {
+        set selected_node_id = "";
+        set selected_link_id = link_id;
+      }
+    }
+
+    action pick_link_key(link_id: text, key: text) {
+      if (key == "Enter" || key == " ") {
+        if (selected_link_id == link_id) {
+          set selected_link_id = "";
+        } else {
+          set selected_node_id = "";
+          set selected_link_id = link_id;
+        }
+      }
+    }
+
+    action inspect_node(node_id: text) {
+      set selected_link_id = "";
+      set selected_node_id = node_id;
+    }
+
+    action set_sort(mode: text) {
+      set ledger_sort = mode;
+    }
+
+    action clear_selection() {
+      set selected_node_id = "";
+      set selected_link_id = "";
+    }
+
+    action reset_all() {
+      set color_mode = "category";
+      set search_query = "";
+      set selected_node_id = "";
+      set selected_link_id = "";
+    }
+
+    view {
+      <header class="studio-header">
+        <div class="masthead-row">
+          <div class="brand-col">
+            <div class="eyebrow-row">
+              <span class="eyebrow">WODGET CONFINED-WASM LAYOUT</span>
+              <span class="wasm-badge">platform.layout.sankey.v1 · 0 Imports · Local-Only</span>
+              {#if raw_scenario.pending}
+                <span class="pending-badge">Fetching Raw Graph...</span>
+              {/if}
+              {#if layout_res.pending}
+                <span class="pending-badge">Relaxing Layout in WASM ({iterations} iters)...</span>
+              {/if}
+              {#if has_value(layout_res.error)}
+                <span class="error-badge">Layout Error: {value_or(layout_res.error, "")}</span>
+              {/if}
+            </div>
+            <h1 class="studio-title">{scenario.dataset_title}</h1>
+            <p class="studio-subtitle">{scenario.scenario_title} — {scenario.scenario_summary}</p>
+          </div>
+
+          <div class="dataset-switcher">
+            <div class="tab-row" role="group" aria-label="Select Sankey dataset">
+              <button type="button" class={if dataset_id == "energy" then "dataset-tab dataset-tab-active" else "dataset-tab"} on:click={switch_dataset("energy")}>Global Energy Grid</button>
+              <button type="button" class={if dataset_id == "saas" then "dataset-tab dataset-tab-active" else "dataset-tab"} on:click={switch_dataset("saas")}>SaaS Revenue Flow</button>
+              <button type="button" class={if dataset_id == "cloud" then "dataset-tab dataset-tab-active" else "dataset-tab"} on:click={switch_dataset("cloud")}>Cloud Cost Allocation</button>
+            </div>
+
+            {#if dataset_id == "energy"}
+              <div class="scenario-toggle" role="group" aria-label="Energy what-if scenario">
+                <span class="scenario-label">What-If</span>
+                <button type="button" class={if scenario_id == "baseline" then "scenario-btn scenario-btn-active" else "scenario-btn"} on:click={switch_scenario("baseline")}>2026 Grid Baseline</button>
+                <button type="button" class={if scenario_id == "clean_2035" then "scenario-btn scenario-btn-active" else "scenario-btn"} on:click={switch_scenario("clean_2035")}>2035 High-Renewables</button>
+              </div>
+            {/if}
+
+            {#if dataset_id == "saas"}
+              <div class="scenario-toggle" role="group" aria-label="SaaS what-if scenario">
+                <span class="scenario-label">What-If</span>
+                <button type="button" class={if scenario_id == "baseline" then "scenario-btn scenario-btn-active" else "scenario-btn"} on:click={switch_scenario("baseline")}>FY26 Operating Plan</button>
+                <button type="button" class={if scenario_id == "expansion" then "scenario-btn scenario-btn-active" else "scenario-btn"} on:click={switch_scenario("expansion")}>Net-Retention Expansion</button>
+              </div>
+            {/if}
+
+            {#if dataset_id == "cloud"}
+              <div class="scenario-toggle" role="group" aria-label="Cloud what-if scenario">
+                <span class="scenario-label">What-If</span>
+                <button type="button" class={if scenario_id == "baseline" then "scenario-btn scenario-btn-active" else "scenario-btn"} on:click={switch_scenario("baseline")}>Q4 Multi-Region Baseline</button>
+                <button type="button" class={if scenario_id == "finops_optimized" then "scenario-btn scenario-btn-active" else "scenario-btn"} on:click={switch_scenario("finops_optimized")}>FinOps Spot &amp; Graviton</button>
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        {#if has_value(raw_scenario.error)}
+          <div class="error-banner" role="alert">Scenario API error: {value_or(raw_scenario.error, "")}</div>
+        {/if}
+
+        {#if has_value(layout_res.error)}
+          <div class="error-banner" role="alert">WASM layout capability rejected response: {value_or(layout_res.error, "")}</div>
+        {/if}
+
+        <div class="kpi-grid" aria-label="System KPI Summary">
+          <div class="kpi-card">
+            <span class="kpi-label">Total System Throughput</span>
+            <span class="kpi-value">{total_throughput} {scenario.unit}</span>
+            <span class="kpi-sub">Conserved across {length(scenario.stages)} stages</span>
+          </div>
+          <div class="kpi-card kpi-card-ok">
+            <span class="kpi-label">Productive Efficiency</span>
+            <span class="kpi-value kpi-value-ok">{efficiency_pct}%</span>
+            <span class="kpi-sub">{useful_output} {scenario.unit} useful delivery</span>
+          </div>
+          <div class="kpi-card kpi-card-loss">
+            <span class="kpi-label">Losses &amp; Waste</span>
+            <span class="kpi-value kpi-value-loss">{loss_pct}%</span>
+            <span class="kpi-sub">{loss_total} {scenario.unit} rejected or shed</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">WASM Layout Engine</span>
+            <span class="kpi-value">{length(layout.nodes)} nodes · {length(layout.links)} ribbons</span>
+            <span class="kpi-sub">Gauss-Seidel relaxation: {iterations} iterations</span>
+          </div>
+        </div>
+
+        <div class="toolbar-row">
+          <div class="control-group" role="group" aria-label="WASM relaxation iterations">
+            <span class="control-label">WASM Relaxation</span>
+            <button type="button" class={if iterations == 8 then "pill-btn pill-btn-active iter-btn-8" else "pill-btn iter-btn-8"} on:click={choose_iterations(8)}>8 Iters (Fast)</button>
+            <button type="button" class={if iterations == 24 then "pill-btn pill-btn-active iter-btn-24" else "pill-btn iter-btn-24"} on:click={choose_iterations(24)}>24 Iters (Balanced)</button>
+            <button type="button" class={if iterations == 48 then "pill-btn pill-btn-active iter-btn-48" else "pill-btn iter-btn-48"} on:click={choose_iterations(48)}>48 Iters (Tight)</button>
+          </div>
+
+          <div class="control-group" role="group" aria-label="Color mode">
+            <span class="control-label">Color Mode</span>
+            <button type="button" class={if color_mode == "category" then "pill-btn pill-btn-active" else "pill-btn"} on:click={choose_color_mode("category")}>Domain Palette</button>
+            <button type="button" class={if color_mode == "losses" then "pill-btn pill-btn-loss" else "pill-btn"} on:click={choose_color_mode("losses")}>Highlight Losses</button>
+            <button type="button" class={if color_mode == "mono" then "pill-btn pill-btn-active" else "pill-btn"} on:click={choose_color_mode("mono")}>Monochrome Slate</button>
+          </div>
+
+          <div class="control-group">
+            <input
+              type="search"
+              class="search-input"
+              aria-label="Filter nodes and ribbons"
+              placeholder="Filter nodes or groups..."
+              value={search_query}
+              on:input={update_search(event.value)}
+            >
+            {#if has_any_filter}
+              <button type="button" class="clear-btn" on:click={reset_all()}>Reset View</button>
+            {/if}
+          </div>
+        </div>
+      </header>
+
+      <section class="stage-card" aria-label="Interactive WASM-Computed Sankey Diagram">
+        <div class="stage-topbar">
+          <div class="stage-heading">
+            <h2 class="stage-title">5-Stage Live WASM Sankey Topology</h2>
+            <span class="stage-meta">Geometry computed on-device by zero-import <strong>sankey_layout_v1.wasm</strong>; click any node to isolate its multi-hop upstream/downstream closure.</span>
+          </div>
+
+          {#if active_node.id != ""}
+            <div class="selection-banner">
+              <span>Isolated: <strong>{active_raw_node.label}</strong> ({length(active_node.upstream_ids)} upstream, {length(active_node.downstream_ids)} downstream nodes)</span>
+              <button type="button" class="selection-clear" on:click={clear_selection()}>Clear</button>
+            </div>
+          {/if}
+
+          {#if active_link.id != ""}
+            <div class="selection-banner">
+              <span>Ribbon: <strong>{node_label(scenario.nodes, active_link.source)} → {node_label(scenario.nodes, active_link.target)}</strong> ({active_link.value} {scenario.unit})</span>
+              <button type="button" class="selection-clear" on:click={clear_selection()}>Clear</button>
+            </div>
+          {/if}
+        </div>
+
+        <div class="stage-viewport">
+          <svg class="sankey-svg" viewBox="-175 -68 1310 580" role="img" aria-label={scenario.dataset_title + " — " + scenario.scenario_title}>
+            <rect class="stage-header-band" x="-165" y="-60" width="1290" height="40"></rect>
+            {#each scenario.stages as st key text(st.index)}
+              <g>
+                <line class="stage-guide-line" x1={stage_center_x(layout.nodes, st.index)} y1="-18" x2={stage_center_x(layout.nodes, st.index)} y2="496"></line>
+                <text class="stage-header-title" x={stage_center_x(layout.nodes, st.index)} y="-43" text-anchor="middle">{st.label}</text>
+                <text class="stage-header-sub" x={stage_center_x(layout.nodes, st.index)} y="-28" text-anchor="middle">{st.sublabel}</text>
+              </g>
+            {/each}
+
+            <g>
+              {#each layout.links as link key link.id}
+                <path
+                  class={ribbon_css_class(link, scenario.nodes, color_mode, active_node, selected_link_id, search_query)}
+                  d={link.path_d}
+                  stroke-width={link.stroke_width}
+                  stroke-linecap="butt"
+                  role="button"
+                  tabindex="0"
+                  aria-label={node_label(scenario.nodes, link.source) + " to " + node_label(scenario.nodes, link.target) + ": " + text(link.value) + " " + scenario.unit}
+                  on:click={pick_link(link.id)}
+                  on:keydown={pick_link_key(link.id, event.key)}
+                ></path>
+              {/each}
+            </g>
+
+            <g>
+              {#each layout.nodes as node key node.id}
+                <g
+                  class={node_group_css_class(node, scenario.nodes, active_node, active_link, search_query)}
+                  role="button"
+                  tabindex="0"
+                  aria-label={node_label(scenario.nodes, node.id) + ": " + text(node.value) + " " + scenario.unit}
+                  on:click={pick_node(node.id)}
+                  on:keydown={pick_node_key(node.id, event.key)}
+                >
+                  <rect
+                    class={"sankey-node-rect " + node_paint_class(node_group(scenario.nodes, node.id), color_mode)}
+                    x={node.x}
+                    y={node.y}
+                    width={node.w}
+                    height={node.h}
+                  ></rect>
+
+                  {#if node.stage == 0 || node.stage == 3}
+                    <text class="sankey-node-label" x={node.x - 10} y={node.y + (node.h / 2) - 2} text-anchor="end">{node_label(scenario.nodes, node.id)}</text>
+                  {/if}
+                  {#if (node.stage == 0 || node.stage == 3) && node.h >= 24}
+                    <text class="sankey-node-val" x={node.x - 10} y={node.y + (node.h / 2) + 11} text-anchor="end">{node.value} {scenario.unit} ({pct_of(node.value, total_throughput)}%)</text>
+                  {/if}
+
+                  {#if node.stage != 0 && node.stage != 3}
+                    <text class="sankey-node-label" x={node.x + node.w + 10} y={node.y + (node.h / 2) - 2} text-anchor="start">{node_label(scenario.nodes, node.id)}</text>
+                  {/if}
+                  {#if node.stage != 0 && node.stage != 3 && node.h >= 24}
+                    <text class="sankey-node-val" x={node.x + node.w + 10} y={node.y + (node.h / 2) + 11} text-anchor="start">{node.value} {scenario.unit} ({pct_of(node.value, total_throughput)}%)</text>
+                  {/if}
+                </g>
+              {/each}
+            </g>
+          </svg>
+        </div>
+
+        <div class="stage-footer">
+          {#if dataset_id == "energy"}
+            <div class="legend-row">
+              <span class="legend-item"><span class="swatch swatch-solar"></span>Solar &amp; BESS</span>
+              <span class="legend-item"><span class="swatch swatch-wind"></span>Wind</span>
+              <span class="legend-item"><span class="swatch swatch-hydro"></span>Hydro</span>
+              <span class="legend-item"><span class="swatch swatch-nuclear"></span>Nuclear</span>
+              <span class="legend-item"><span class="swatch swatch-gas"></span>Gas</span>
+              <span class="legend-item"><span class="swatch swatch-coal"></span>Coal</span>
+              <span class="legend-item"><span class="swatch swatch-grid"></span>Grid</span>
+              <span class="legend-item"><span class="swatch swatch-growth"></span>Useful Work</span>
+              <span class="legend-item"><span class="swatch swatch-loss"></span>Rejected Loss</span>
+            </div>
+          {/if}
+
+          {#if dataset_id == "saas"}
+            <div class="legend-row">
+              <span class="legend-item"><span class="swatch swatch-core"></span>Core Platform</span>
+              <span class="legend-item"><span class="swatch swatch-grid"></span>Mid-Market &amp; Analytics</span>
+              <span class="legend-item"><span class="swatch swatch-solar"></span>PLG &amp; GTM</span>
+              <span class="legend-item"><span class="swatch swatch-sec"></span>SecOps &amp; AI</span>
+              <span class="legend-item"><span class="swatch swatch-industry"></span>COGS &amp; Services</span>
+              <span class="legend-item"><span class="swatch swatch-growth"></span>Margin &amp; FCF</span>
+              <span class="legend-item"><span class="swatch swatch-churn"></span>Churn &amp; Drain</span>
+            </div>
+          {/if}
+
+          {#if dataset_id == "cloud"}
+            <div class="legend-row">
+              <span class="legend-item"><span class="swatch swatch-edge"></span>US-East &amp; K8s</span>
+              <span class="legend-item"><span class="swatch swatch-grid"></span>EU-West &amp; Data</span>
+              <span class="legend-item"><span class="swatch swatch-wind"></span>AP-South</span>
+              <span class="legend-item"><span class="swatch swatch-nuclear"></span>GPU &amp; ML</span>
+              <span class="legend-item"><span class="swatch swatch-core"></span>Postgres &amp; API</span>
+              <span class="legend-item"><span class="swatch swatch-solar"></span>Storage &amp; CDN</span>
+              <span class="legend-item"><span class="swatch swatch-growth"></span>Productive Spend</span>
+              <span class="legend-item"><span class="swatch swatch-loss"></span>Idle &amp; Egress Waste</span>
+            </div>
+          {/if}
+
+          <span>100% pure .wodget SVG · {length(layout.nodes)} boxes · {length(layout.links)} cubic-Bézier ribbons · {iterations} WASM iters</span>
+        </div>
+      </section>
+
+      <div class="analytics-deck">
+        <aside class="panel-card" aria-label="Flow Detail Inspector">
+          {#if active_link.id != ""}
+            <div class="panel-head">
+              <h2 class="panel-title">Ribbon Flow Inspector</h2>
+              <span class={if link_is_loss(scenario.nodes, active_link) then "panel-tag panel-tag-loss" else "panel-tag panel-tag-ok"}>
+                {if link_is_loss(scenario.nodes, active_link) then "Loss / Waste" else "Productive Flow"}
+              </span>
+            </div>
+
+            <div class="inspector-hero">
+              <span class="metric-k">WASM Ribbon Geometry · stroke-width {round1(active_link.stroke_width)}px</span>
+              <h3 class="inspector-name">{node_label(scenario.nodes, active_link.source)} → {node_label(scenario.nodes, active_link.target)}</h3>
+              <p class="inspector-desc">Anchor endpoints y0={round1(active_link.y0)}, y1={round1(active_link.y1)} computed in isolated linear memory.</p>
+            </div>
+
+            <div class="metric-grid">
+              <div class="metric-box">
+                <span class="metric-k">Flow Volume</span>
+                <span class="metric-v">{active_link.value} {scenario.unit}</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-k">% of Total System</span>
+                <span class="metric-v">{pct_of(active_link.value, total_throughput)}%</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-k">% of Source Outflow</span>
+                <span class="metric-v">{pct_of(active_link.value, active_link_source_box.value)}%</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-k">% of Target Inflow</span>
+                <span class="metric-v">{pct_of(active_link.value, active_link_target_box.value)}%</span>
+              </div>
+            </div>
+
+            <div class="jump-pair">
+              <button type="button" class="action-btn" on:click={inspect_node(active_link.source)}>Isolate Source</button>
+              <button type="button" class="action-btn" on:click={inspect_node(active_link.target)}>Isolate Target</button>
+              <button type="button" class="action-btn" on:click={clear_selection()}>Overview</button>
+            </div>
+          {/if}
+
+          {#if active_node.id != "" && active_link.id == ""}
+            <div class="panel-head">
+              <h2 class="panel-title">Multi-Hop Node Inspector</h2>
+              <span class={if is_loss_group(active_raw_node.group) then "panel-tag panel-tag-loss" else "panel-tag"}>
+                Stage {active_node.stage + 1} · {active_raw_node.group}
+              </span>
+            </div>
+
+            <div class="inspector-hero">
+              <span class="metric-k">{stage_title(scenario.stages, active_node.stage)}</span>
+              <h3 class="inspector-name">{active_raw_node.label}</h3>
+              <p class="inspector-desc">Box ({round1(active_node.x)}, {round1(active_node.y)}) · {round1(active_node.w)}×{round1(active_node.h)}px computed by <strong>platform.layout.sankey.v1</strong>.</p>
+            </div>
+
+            <div class="metric-grid">
+              <div class="metric-box">
+                <span class="metric-k">Node Throughput</span>
+                <span class="metric-v">{active_node.value} {scenario.unit}</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-k">System Share</span>
+                <span class="metric-v">{pct_of(active_node.value, total_throughput)}%</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-k">Upstream Nodes</span>
+                <span class="metric-v">{length(active_node.upstream_ids)}</span>
+              </div>
+              <div class="metric-box">
+                <span class="metric-k">Downstream Nodes</span>
+                <span class="metric-v">{length(active_node.downstream_ids)}</span>
+              </div>
+            </div>
+
+            {#if length(active_node_inflows) > 0}
+              <h3 class="sub-heading">Direct Inflows ({length(active_node_inflows)})</h3>
+              <ul class="flow-mini-list">
+                {#each active_node_inflows as lk key lk.id}
+                  <li>
+                    <button type="button" class="flow-mini-btn" on:click={pick_link(lk.id)}>
+                      <span>{node_label(scenario.nodes, lk.source)}</span>
+                      <span class="flow-mini-val">{lk.value} {scenario.unit} ({pct_of(lk.value, active_node.value)}%)</span>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+
+            {#if length(active_node_outflows) > 0}
+              <h3 class="sub-heading">Direct Outflows ({length(active_node_outflows)})</h3>
+              <ul class="flow-mini-list">
+                {#each active_node_outflows as lk key lk.id}
+                  <li>
+                    <button type="button" class="flow-mini-btn" on:click={pick_link(lk.id)}>
+                      <span>→ {node_label(scenario.nodes, lk.target)}</span>
+                      <span class="flow-mini-val">{lk.value} {scenario.unit} ({pct_of(lk.value, active_node.value)}%)</span>
+                    </button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+
+            <div class="jump-pair">
+              <button type="button" class="action-btn" on:click={clear_selection()}>Clear Node Isolation</button>
+            </div>
+          {/if}
+
+          {#if active_node.id == "" && active_link.id == ""}
+            <div class="panel-head">
+              <h2 class="panel-title">Scenario Overview</h2>
+              <span class="panel-tag">{scenario.scenario_id}</span>
+            </div>
+
+            <div class="inspector-hero">
+              <span class="metric-k">{scenario.dataset_title}</span>
+              <h3 class="inspector-name">{scenario.scenario_title}</h3>
+              <p class="inspector-desc">{scenario.scenario_summary}</p>
+            </div>
+
+            <h3 class="sub-heading">Top 5 Dominant Ribbons</h3>
+            <ul class="flow-mini-list">
+              {#each top_flows as lk key lk.id}
+                <li>
+                  <button type="button" class="flow-mini-btn" on:click={pick_link(lk.id)}>
+                    <span>{node_label(scenario.nodes, lk.source)} → {node_label(scenario.nodes, lk.target)}</span>
+                    <span class="flow-mini-val">{lk.value} {scenario.unit}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+
+            <h3 class="sub-heading">Largest Losses &amp; Waste</h3>
+            <ul class="flow-mini-list">
+              {#each top_losses as lk key lk.id}
+                <li>
+                  <button type="button" class="flow-mini-btn" on:click={pick_link(lk.id)}>
+                    <span>{node_label(scenario.nodes, lk.source)} → {node_label(scenario.nodes, lk.target)}</span>
+                    <span class="flow-mini-val">{lk.value} {scenario.unit}</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </aside>
+
+        <section class="panel-card" aria-label="Sortable Flow Ledger">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Flow Ledger ({length(ledger_rows)} links)</h2>
+              <p class="stage-meta">
+                {if active_node.id != "" then "Filtered to multi-hop closure of " + active_raw_node.label else "Click any row to highlight its cubic-Bézier ribbon on the SVG stage."}
+              </p>
+            </div>
+
+            <div class="ledger-controls" role="group" aria-label="Sort flow ledger">
+              <span class="control-label">Sort</span>
+              <button type="button" class={if ledger_sort == "value_desc" then "pill-btn pill-btn-active" else "pill-btn"} on:click={set_sort("value_desc")}>Value Desc</button>
+              <button type="button" class={if ledger_sort == "value_asc" then "pill-btn pill-btn-active" else "pill-btn"} on:click={set_sort("value_asc")}>Value Asc</button>
+              <button type="button" class={if ledger_sort == "stage" then "pill-btn pill-btn-active" else "pill-btn"} on:click={set_sort("stage")}>Stage Order</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            {#if length(ledger_rows) == 0}
+              <p class="empty-state">
+                {if raw_scenario.pending then "Fetching raw scenario graph..."
+                  else if layout_res.pending then "Computing Sankey layout in WASM..."
+                  else if has_value(raw_scenario.error) then "Flow ledger unavailable: scenario query failed."
+                  else if has_value(layout_res.error) then "Flow ledger unavailable: WASM layout failed."
+                  else "No links match the active search or selection."}
+              </p>
+            {:else}
+              <table class="ledger-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Flow Path</th>
+                    <th scope="col">Stages</th>
+                    <th scope="col" class="num-col">Volume</th>
+                    <th scope="col" class="num-col">Stroke</th>
+                    <th scope="col" class="num-col">% System</th>
+                    <th scope="col">Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {#each ledger_rows as row key row.id}
+                    <tr class={ledger_row_class(row, scenario.nodes, selected_link_id)} on:click={pick_link(row.id)}>
+                      <td>
+                        <div class="path-cell">
+                          <span class={swatch_class(link_group(scenario.nodes, row))}></span>
+                          <span>{node_label(scenario.nodes, row.source)}</span>
+                          <span class="arrow-sep">→</span>
+                          <span>{node_label(scenario.nodes, row.target)}</span>
+                        </div>
+                      </td>
+                      <td>S{find_raw_node(scenario.nodes, row.source).stage + 1} → S{find_raw_node(scenario.nodes, row.target).stage + 1}</td>
+                      <td class="num-col"><strong>{row.value}</strong> {scenario.unit}</td>
+                      <td class="num-col">{round1(row.stroke_width)}px</td>
+                      <td class="num-col">{pct_of(row.value, total_throughput)}%</td>
+                      <td>
+                        <span class={if link_is_loss(scenario.nodes, row) then "status-pill status-loss" else "status-pill status-ok"}>
+                          {if link_is_loss(scenario.nodes, row) then "Loss / Waste" else "Productive"}
+                        </span>
+                      </td>
+                    </tr>
+                  {/each}
+                </tbody>
+              </table>
+            {/if}
+          </div>
+        </section>
+      </div>
+    }
+  }
+}

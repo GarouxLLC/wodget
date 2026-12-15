@@ -1,0 +1,18 @@
+[package]
+name = "sankey-layout-v1"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-import WASM layout capability: platform.layout.sankey.v1"
+
+[lib]
+name = "sankey_layout_v1"
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+layout-cap-abi = { path = "../layout-cap-abi" }

@@ -1,0 +1,154 @@
+{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "ScenarioQuery": {
+      "dataset_id": "text",
+      "scenario_id": "text"
+    },
+    "StageMeta": {
+      "index": "number",
+      "label": "text",
+      "sublabel": "text"
+    },
+    "SankeyRawNode": {
+      "id": "text",
+      "label": "text",
+      "stage": "number",
+      "group": "text"
+    },
+    "SankeyRawLink": {
+      "id": "text",
+      "source": "text",
+      "target": "text",
+      "value": "number"
+    },
+    "RawScenario": {
+      "dataset_id": "text",
+      "dataset_title": "text",
+      "scenario_id": "text",
+      "scenario_title": "text",
+      "scenario_summary": "text",
+      "unit": "text",
+      "stages": {
+        "list": {
+          "record": "StageMeta"
+        }
+      },
+      "nodes": {
+        "list": {
+          "record": "SankeyRawNode"
+        }
+      },
+      "links": {
+        "list": {
+          "record": "SankeyRawLink"
+        }
+      }
+    },
+    "SankeyLayoutInput": {
+      "width": "number",
+      "height": "number",
+      "node_width": "number",
+      "node_padding": "number",
+      "iterations": "number",
+      "nodes": {
+        "list": {
+          "record": "SankeyRawNode"
+        }
+      },
+      "links": {
+        "list": {
+          "record": "SankeyRawLink"
+        }
+      }
+    },
+    "SankeyNodeBox": {
+      "id": "text",
+      "stage": "number",
+      "value": "number",
+      "x": "number",
+      "y": "number",
+      "w": "number",
+      "h": "number",
+      "upstream_ids": {
+        "list": "text"
+      },
+      "downstream_ids": {
+        "list": "text"
+      }
+    },
+    "SankeyLinkRibbon": {
+      "id": "text",
+      "source": "text",
+      "target": "text",
+      "value": "number",
+      "stroke_width": "number",
+      "y0": "number",
+      "y1": "number",
+      "path_d": "text"
+    },
+    "SankeyLayoutOutput": {
+      "nodes": {
+        "list": {
+          "record": "SankeyNodeBox"
+        }
+      },
+      "links": {
+        "list": {
+          "record": "SankeyLinkRibbon"
+        }
+      }
+    }
+  },
+  "providers": {
+    "load_scenario": {
+      "transport": "neutral",
+      "configuration": {
+        "binding": "sankey.scenario_api.v1",
+        "export": "load_scenario"
+      }
+    },
+    "compute_sankey": {
+      "transport": "neutral",
+      "configuration": {
+        "binding": "platform.layout.sankey.v1",
+        "export": "compute_sankey"
+      }
+    }
+  },
+  "operations": {
+    "load_scenario": {
+      "kind": "query",
+      "input": {
+        "record": "ScenarioQuery"
+      },
+      "output": {
+        "record": "RawScenario"
+      },
+      "binding": "load_scenario",
+      "invalidates": []
+    },
+    "compute_sankey": {
+      "kind": "query",
+      "input": {
+        "record": "SankeyLayoutInput"
+      },
+      "output": {
+        "record": "SankeyLayoutOutput"
+      },
+      "binding": "compute_sankey",
+      "invalidates": []
+    }
+  },
+  "actors": {
+    "sankey_studio": {
+      "reads": [],
+      "uses": [
+        "load_scenario",
+        "compute_sankey"
+      ]
+    }
+  }
+}

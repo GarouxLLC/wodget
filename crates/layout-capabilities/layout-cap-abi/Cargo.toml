@@ -1,0 +1,13 @@
+[package]
+name = "layout-cap-abi"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Zero-dependency WASM Capability ABI v1 helper crate for local-only layout modules"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
