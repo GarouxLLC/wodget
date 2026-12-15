@@ -4230,9 +4230,9 @@ fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses()
             .unwrap_or_else(|| panic!("missing listener for {id_val}"))
     };
 
-    let toggle_lid = find_button_lid(&mount.patches, "toggle");
-    let save_lid = find_button_lid(&mount.patches, "save");
-    let bg_lid = find_button_lid(&mount.patches, "bg");
+    let toggle_lid = find_button_lid(&mount.patches, "w-0--toggle");
+    let save_lid = find_button_lid(&mount.patches, "w-0-c0-save");
+    let bg_lid = find_button_lid(&mount.patches, "w-0-c0-bg");
 
     // 1. Start both scope-owned `scoped_save` and actor-lifetime `actor_bg`.
     let f_save = dispatch(
@@ -4752,6 +4752,7 @@ fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settl
 
     let (mut rt, mount) = load_and_mount(&program);
     let find_lid = |id_val: &str| -> u32 {
+        let scoped = format!("w-0--{id_val}");
         let nid = mount
             .patches
             .iter()
@@ -4760,7 +4761,7 @@ fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settl
                     node_id,
                     name,
                     value,
-                } if name == "id" && value == id_val => Some(*node_id),
+                } if name == "id" && value == &scoped => Some(*node_id),
                 _ => None,
             })
             .unwrap();
@@ -5138,6 +5139,7 @@ fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_g
 
     let (mut rt, mount) = load_and_mount(&program);
     let find_lid = |id_val: &str| -> u32 {
+        let scoped = format!("w-0--{id_val}");
         let nid = mount
             .patches
             .iter()
@@ -5146,7 +5148,7 @@ fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_g
                     node_id,
                     name,
                     value,
-                } if name == "id" && value == id_val => Some(*node_id),
+                } if name == "id" && value == &scoped => Some(*node_id),
                 _ => None,
             })
             .unwrap();
