@@ -494,6 +494,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/tile_map.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/tile_map.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/timers.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

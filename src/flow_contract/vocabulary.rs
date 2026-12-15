@@ -85,7 +85,8 @@ pub const fn host_adapter_effect(adapter: HostAdapter) -> AdapterEffect {
         | HostAdapter::TimerCountdown
         | HostAdapter::HistoryWatch
         | HostAdapter::CanvasPoints
-        | HostAdapter::ForceGraph => NoOutwardEffect,
+        | HostAdapter::ForceGraph
+        | HostAdapter::TileMap => NoOutwardEffect,
     }
 }
 

@@ -1771,6 +1771,11 @@ fn emit_environment_scoped(
     } else {
         super::navigation_runtime::emit(base)
     };
+    let host_adapters = super::host_adapters::emit(
+        has_adapter("canvas_points"),
+        has_adapter("force_graph"),
+        has_adapter("tile_map"),
+    );
     let web_runtime = [
         super::controls::SOURCE,
         super::native_runtime::SOURCE,
@@ -1798,15 +1803,7 @@ fn emit_environment_scoped(
         } else {
             super::host::SOURCE
         },
-        if has_adapter("canvas_points") && has_adapter("force_graph") {
-            super::host_adapters::BOTH_SOURCE
-        } else if has_adapter("canvas_points") {
-            super::host_adapters::SOURCE
-        } else if has_adapter("force_graph") {
-            super::host_adapters::FORCE_GRAPH_SOURCE
-        } else {
-            "const hostAdapters={};"
-        },
+        host_adapters.as_str(),
         &navigation,
         if has_adapter("timer_once") {
             super::timers::SOURCE

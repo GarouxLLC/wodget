@@ -17,6 +17,7 @@ mod drag;
 mod force_graph;
 mod history;
 mod services;
+mod tile_map;
 mod timers;
 
 use crate::{
@@ -33,6 +34,8 @@ pub struct DomShellFeatures {
     pub has_canvas: bool,
     #[serde(default)]
     pub has_force_graph: bool,
+    #[serde(default)]
+    pub has_tile_map: bool,
     pub has_documents: bool,
     pub has_history: bool,
     pub has_timers_shortcuts: bool,
@@ -49,6 +52,7 @@ impl DomShellFeatures {
             has_drag: true,
             has_canvas: true,
             has_force_graph: true,
+            has_tile_map: true,
             has_documents: true,
             has_history: true,
             has_timers_shortcuts: true,
@@ -84,6 +88,7 @@ impl DomShellFeatures {
                 }
                 "canvas_points" => features.has_canvas = true,
                 "force_graph" => features.has_force_graph = true,
+                "tile_map" => features.has_tile_map = true,
                 "history_watch" | "history_push" | "history_replace" | "navigation_guard" => {
                     features.has_history = true;
                 }
@@ -224,6 +229,9 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     }
     if features.has_force_graph {
         out.push_str(force_graph::HOST_VIEW_FORCE_GRAPH);
+    }
+    if features.has_tile_map {
+        out.push_str(tile_map::HOST_VIEW_TILE_MAP);
     }
     if features.has_timers_shortcuts {
         out.push_str(timers::HOST_VIEW_TIMERS_SHORTCUTS);
@@ -461,7 +469,15 @@ mod tests {
                 ..DomShellFeatures::default()
             },
             DomShellFeatures {
+                has_tile_map: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
                 has_clipboard_print: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_tile_map: true,
                 ..DomShellFeatures::default()
             },
             DomShellFeatures {

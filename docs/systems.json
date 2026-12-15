@@ -72,6 +72,7 @@
                                           "src/backends/wasm/dom_shell/force_graph.rs",
                                           "src/backends/wasm/dom_shell/history.rs",
                                           "src/backends/wasm/dom_shell/services.rs",
+                                          "src/backends/wasm/dom_shell/tile_map.rs",
                                           "src/backends/wasm/dom_shell/timers.rs",
                                           "src/backends/wasm/ir_encode.rs",
                                           "src/backends/wasm/manifest.rs",
@@ -97,6 +98,7 @@
                                           "crates/gateway-capability-wasm/src/plan.rs",
                                           "crates/gateway-capability-wasm/src/json.rs",
                                           "tests/pn_wasm_admission.rs",
+                                          "tests/tile_map.rs",
                                           "tests/wasm_parity.rs",
                                           "tests/wasm_serve.rs",
                                           "tests/wasm_target.rs"

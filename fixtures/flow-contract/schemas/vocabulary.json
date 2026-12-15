@@ -121,6 +121,9 @@
     "shortcut": {
       "position": "no_outward_effect"
     },
+    "tile_map": {
+      "position": "no_outward_effect"
+    },
     "timer_countdown": {
       "position": "no_outward_effect"
     },
