@@ -3,7 +3,35 @@
 version = 4
 
 [[package]]
+name = "chord-layout-v1"
+version = "0.1.0"
+dependencies = [
+ "layout-cap-abi",
+]
+
+[[package]]
+name = "contour-layout-v1"
+version = "0.1.0"
+dependencies = [
+ "layout-cap-abi",
+]
+
+[[package]]
 name = "force-layout-v1"
+version = "0.1.0"
+dependencies = [
+ "layout-cap-abi",
+]
+
+[[package]]
+name = "geo-project-layout-v1"
+version = "0.1.0"
+dependencies = [
+ "layout-cap-abi",
+]
+
+[[package]]
+name = "hierarchy-layout-v1"
 version = "0.1.0"
 dependencies = [
  "layout-cap-abi",

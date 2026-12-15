@@ -5,6 +5,10 @@ members = [
     "sankey",
     "treemap",
     "force",
+    "contour",
+    "hierarchy",
+    "chord",
+    "geo-project",
 ]
 
 [workspace.package]
