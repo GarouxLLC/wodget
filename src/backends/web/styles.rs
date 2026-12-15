@@ -23,8 +23,264 @@ pub(crate) fn variable_references(value: &str) -> Result<Vec<String>, Diagnostic
     syntax::value(value, 0, &mut references)?;
     Ok(references)
 }
-pub(crate) fn value_words(value: &str) -> Result<Vec<&str>, Diagnostic> {
-    syntax::words(value)
+
+const TRANSLATE_LEN_0: u8 = 1 << 0;
+const TRANSLATE_LEN_1: u8 = 1 << 1;
+const TRANSLATE_LEN_4_PLUS: u8 = 1 << 4;
+const TRANSLATE_PCT_0: u8 = 1 << 0;
+const TRANSLATE_PCT_2_PLUS: u8 = 1 << 2;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TranslateSummary {
+    /// Bit `k` in `0..=3` means expansion can produce `k` tokens;
+    /// bit `4` means expansion can produce `>= 4` tokens.
+    lens: u8,
+    /// Bit `k` in `0..=1` means a static `%` can land at token index `k`;
+    /// bit `2` means a static `%` can land at token index `>= 2`.
+    static_pct: u8,
+    /// Bit `k` in `0..=1` means a `%`-unit `@parameter` can land at token index `k`;
+    /// bit `2` means a `%`-unit `@parameter` can land at token index `>= 2`.
+    param_pct: u8,
+    /// True if any token is outside the admitted `translate` token grammar.
+    invalid_token: bool,
+}
+
+impl TranslateSummary {
+    const fn empty() -> Self {
+        Self {
+            lens: TRANSLATE_LEN_0,
+            static_pct: 0,
+            param_pct: 0,
+            invalid_token: false,
+        }
+    }
+
+    const fn single(static_pct: bool, param_pct: bool) -> Self {
+        Self {
+            lens: TRANSLATE_LEN_1,
+            static_pct: if static_pct { TRANSLATE_PCT_0 } else { 0 },
+            param_pct: if param_pct { TRANSLATE_PCT_0 } else { 0 },
+            invalid_token: false,
+        }
+    }
+
+    const fn join(self, other: Self) -> Self {
+        Self {
+            lens: self.lens | other.lens,
+            static_pct: self.static_pct | other.static_pct,
+            param_pct: self.param_pct | other.param_pct,
+            invalid_token: self.invalid_token | other.invalid_token,
+        }
+    }
+
+    fn shift_pct(lens: u8, pct: u8) -> u8 {
+        let mut out = 0u8;
+        for len in 0..=4u8 {
+            if lens & (1 << len) == 0 {
+                continue;
+            }
+            for pos in 0..=2u8 {
+                if pct & (1 << pos) != 0 {
+                    out |= 1 << (len + pos).min(2);
+                }
+            }
+        }
+        out
+    }
+
+    fn concat(self, other: Self) -> Self {
+        let mut lens = 0u8;
+        for a in 0..=4u8 {
+            if self.lens & (1 << a) == 0 {
+                continue;
+            }
+            for b in 0..=4u8 {
+                if other.lens & (1 << b) != 0 {
+                    lens |= 1 << (a + b).min(4);
+                }
+            }
+        }
+        Self {
+            lens,
+            static_pct: self.static_pct | Self::shift_pct(self.lens, other.static_pct),
+            param_pct: self.param_pct | Self::shift_pct(self.lens, other.param_pct),
+            invalid_token: self.invalid_token | other.invalid_token,
+        }
+    }
+
+    const fn rejects_static(self) -> bool {
+        self.invalid_token
+            || (self.static_pct & TRANSLATE_PCT_2_PLUS != 0)
+            || (self.lens & TRANSLATE_LEN_4_PLUS != 0)
+    }
+}
+
+fn split_pure_call(word: &str) -> Result<Option<(&str, &str)>, Diagnostic> {
+    let Some((name, tail)) = word.split_once('(') else {
+        return Ok(None);
+    };
+    if !word.ends_with(')') {
+        return Ok(None);
+    }
+    let Some(end) = syntax::until(tail, ')')? else {
+        return Ok(None);
+    };
+    if end + 1 != tail.len() {
+        return Ok(None);
+    }
+    Ok(Some((name, &tail[..end])))
+}
+
+fn translate_word_summary(
+    word: &str,
+    env: Option<(
+        &std::collections::BTreeMap<String, TranslateSummary>,
+        &std::collections::BTreeSet<String>,
+    )>,
+) -> Result<TranslateSummary, Diagnostic> {
+    if let Some((name, args)) = split_pure_call(word)? {
+        if name == "var" {
+            let (var_name, fallback) = match syntax::until(args, ',')? {
+                Some(comma) => (args[..comma].trim(), Some(&args[comma + 1..])),
+                None => (args.trim(), None),
+            };
+            let mut summary = match env {
+                Some((summaries, defined)) if defined.contains(var_name) => {
+                    summaries.get(var_name).copied().unwrap_or_default()
+                }
+                _ => TranslateSummary::single(false, false),
+            };
+            if let Some(fb) = fallback {
+                summary = summary.join(translate_value_summary(fb, env)?);
+            }
+            return Ok(summary);
+        }
+        if matches!(name, "calc" | "min" | "max" | "clamp") {
+            let mut static_pct = args.contains('%');
+            let mut param_pct = false;
+            if let Some((summaries, _)) = env {
+                for reference in variable_references(args)? {
+                    if let Some(s) = summaries.get(&reference) {
+                        static_pct |= s.static_pct != 0;
+                        param_pct |= s.param_pct != 0;
+                    }
+                }
+            }
+            return Ok(TranslateSummary::single(static_pct, param_pct));
+        }
+    }
+    if signed_length(word) {
+        return Ok(TranslateSummary::single(word.ends_with('%'), false));
+    }
+    if matches!(word, "none" | "inherit" | "initial" | "unset" | "revert") {
+        return Ok(TranslateSummary::single(false, false));
+    }
+    let mut static_pct = if word.contains('%') {
+        TRANSLATE_PCT_0
+    } else {
+        0
+    };
+    let mut param_pct = 0u8;
+    if let Some((summaries, _)) = env {
+        for reference in variable_references(word)? {
+            if let Some(s) = summaries.get(&reference) {
+                if s.static_pct != 0 {
+                    static_pct |= TRANSLATE_PCT_0;
+                }
+                if s.param_pct != 0 {
+                    param_pct |= TRANSLATE_PCT_0;
+                }
+            }
+        }
+    }
+    Ok(TranslateSummary {
+        lens: TRANSLATE_LEN_1,
+        static_pct,
+        param_pct,
+        invalid_token: true,
+    })
+}
+
+fn translate_value_summary(
+    value: &str,
+    env: Option<(
+        &std::collections::BTreeMap<String, TranslateSummary>,
+        &std::collections::BTreeSet<String>,
+    )>,
+) -> Result<TranslateSummary, Diagnostic> {
+    let words = syntax::words(value)?;
+    let mut acc = TranslateSummary::empty();
+    for word in words {
+        acc = acc.concat(translate_word_summary(word, env)?);
+    }
+    Ok(acc)
+}
+
+/// Ensures no static `%`, `%`-bearing `var()` fallback, or `%`-unit `@parameter`
+/// can land at expanded token index `>= 2` (the Z component) of `translate`,
+/// including across multi-token static or dynamic custom property chains.
+pub(crate) fn validate_translate(styles: &[Style]) -> Result<(), Diagnostic> {
+    use std::collections::{BTreeMap, BTreeSet};
+    if !styles.iter().any(|style| {
+        style.parameter.is_none() && style.properties.iter().any(|(key, _)| key == "translate")
+    }) {
+        return Ok(());
+    }
+    let mut summaries: BTreeMap<String, TranslateSummary> = BTreeMap::new();
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+    let mut custom_defs: Vec<(String, String)> = Vec::new();
+    for style in styles {
+        if let Some(parameter) = &style.parameter {
+            defined.insert(parameter.name.clone());
+            let entry = summaries.entry(parameter.name.clone()).or_default();
+            *entry = entry.join(TranslateSummary::single(false, parameter.unit == "%"));
+            continue;
+        }
+        for (key, value) in &style.properties {
+            if key.starts_with("--") {
+                defined.insert(key.clone());
+                custom_defs.push((key.clone(), value.clone()));
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (name, value) in &custom_defs {
+            let summary = translate_value_summary(value, Some((&summaries, &defined)))?;
+            let entry = summaries.entry(name.clone()).or_default();
+            let next = entry.join(summary);
+            if next != *entry {
+                *entry = next;
+                changed = true;
+            }
+        }
+    }
+    for style in styles {
+        if style.parameter.is_some() {
+            continue;
+        }
+        for (i, (key, value)) in style.properties.iter().enumerate() {
+            if key != "translate" {
+                continue;
+            }
+            let span = style.property_spans.get(i).copied().unwrap_or(style.span);
+            let summary = translate_value_summary(value, Some((&summaries, &defined)))?;
+            if summary.param_pct & TRANSLATE_PCT_2_PLUS != 0 {
+                return Err(Diagnostic::new(
+                    "STYLE_PARAMETER",
+                    "percentage style parameter cannot reach translate z component",
+                    0,
+                    0,
+                )
+                .at_span(span));
+            }
+            if summary.rejects_static() {
+                return Err(error("unsupported CSS value for translate").at_span(span));
+            }
+        }
+    }
+    Ok(())
 }
 pub fn parse(source: &str, line: usize, column: usize) -> Result<Vec<Style>, Diagnostic> {
     parse_at(source, line, column, 0)
@@ -180,6 +436,7 @@ pub fn validate(styles: &[Style]) -> Result<(), Diagnostic> {
             return Err(error("CSS variable expansion limit").at_span(span));
         }
     }
+    validate_translate(styles)?;
     Ok(())
 }
 pub fn identifier(s: &str) -> bool {
@@ -639,8 +896,8 @@ pub fn property(key: &str, value: &str) -> Result<String, Diagnostic> {
             "transform" => visual_functions(value, false),
             "translate" => {
                 if has_var {
-                    let parts = syntax::words(value)?;
-                    if parts.len() > 3 || parts.get(2).is_some_and(|z| z.ends_with('%')) {
+                    let summary = translate_value_summary(value, None)?;
+                    if summary.rejects_static() {
                         return Err(error("unsupported CSS value for translate"));
                     }
                     true
