@@ -1735,7 +1735,7 @@ impl Builder<'_> {
     fn app_host_page(&self, current: Section) -> String {
         let base = &self.options.base;
         format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n<main id=\"app\" class=\"workspace\"></main>\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n<main id=\"app\" class=\"workspace\"></main>\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
             self.header(base, current, "app"),
             self.footer(base),
         )
@@ -1803,6 +1803,25 @@ impl Builder<'_> {
   markCurrent();
   window.addEventListener('popstate', markCurrent);
   new MutationObserver(markCurrent).observe(root, {{ childList: true, subtree: true }});
+  // Keep in-app header navigation (Home, Playground, Components) client-side
+  // so switching tabs reuses the live WASM runtime instead of reloading.
+  const spaLinks = appLinks.concat(Array.from(document.querySelectorAll('.site-header a.brand')));
+  spaLinks.forEach(function (link) {{
+    link.addEventListener('click', function (event) {{
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const target = new URL(link.href, location.href);
+      if (target.origin !== location.origin) return;
+      const nextPath = target.pathname === base + 'index.html' ? base : target.pathname;
+      const relative = nextPath.indexOf(base) === 0 ? nextPath.slice(base.length) : nextPath;
+      if (!served(relative)) return;
+      event.preventDefault();
+      if (location.pathname + location.search !== nextPath + target.search) {{
+        history.pushState(null, '', nextPath + target.search);
+      }}
+      markCurrent();
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }});
+  }});
   let mounted = null;
   window.addEventListener('pagehide', function () {{
     if (mounted && typeof mounted.unmount === 'function') {{
@@ -1810,17 +1829,53 @@ impl Builder<'_> {
       mounted = null;
     }}
   }});
-  Promise.all([import('{base}app/dom-shell.mjs'), import('{base}host/provider.mjs')])
-    .then(function (modules) {{
-      return modules[0].mount(root, {{
-        manifest: '{base}app/manifest.json',
+  function compileWasmUrl(url) {{
+    const req = fetch(url, {{ credentials: 'omit' }});
+    if (typeof WebAssembly.compileStreaming === 'function') {{
+      return WebAssembly.compileStreaming(req).catch(function () {{
+        return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+          if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+          return r.arrayBuffer();
+        }}).then(WebAssembly.compile);
+      }});
+    }}
+    return req.then(function (r) {{
+      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+      return r.arrayBuffer();
+    }}).then(WebAssembly.compile);
+  }}
+  function fetchJson(url) {{
+    return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+      return r.json();
+    }});
+  }}
+  function fetchBytes(url) {{
+    return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+      if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
+      return r.arrayBuffer();
+    }}).then(function (buf) {{ return new Uint8Array(buf); }});
+  }}
+  // Fetch modules, manifest, WIR bytecode, and streaming-compiled WASM runtimes
+  // in parallel to eliminate sequential boot waterfalls.
+  Promise.all([
+    import('{base}app/dom-shell.mjs'),
+    import('{base}host/provider.mjs'),
+    fetchJson('{base}app/manifest.json'),
+    fetchBytes('{base}app/app.wir'),
+    compileWasmUrl('{base}runtime/{actor_wasm_file}'),
+    compileWasmUrl('{base}runtime/fetch_broker_wasm.wasm'),
+  ])
+    .then(function (loaded) {{
+      return loaded[0].mount(root, {{
+        manifest: loaded[2],
         assetBase: new URL('{base}app/', location.href).href,
-        wir: '{base}app/app.wir',
-        actorWasm: '{base}runtime/{actor_wasm_file}',
-        brokerWasm: '{base}runtime/fetch_broker_wasm.wasm',
+        wir: loaded[3],
+        actorWasm: loaded[4],
+        brokerWasm: loaded[5],
         navigation: true,
         capabilities: {{
-          {binding}: {{ kind: 'js', create: modules[1].compilerCapability }},
+          {binding}: {{ kind: 'js', create: loaded[1].compilerCapability }},
         }},
       }});
     }})

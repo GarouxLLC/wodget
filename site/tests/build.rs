@@ -125,8 +125,8 @@ fn guide_examples_and_notices_build_with_checked_links() {
     let host_js = text(&site, "host.js");
     assert!(!host_js.contains("lockdown("));
     assert!(host_js.contains("import('/app/dom-shell.mjs')"));
-    assert!(host_js.contains("actorWasm: '/runtime/actor_wasm_runtime_core.wasm'"));
-    assert!(host_js.contains("brokerWasm: '/runtime/fetch_broker_wasm.wasm'"));
+    assert!(host_js.contains("compileWasmUrl('/runtime/actor_wasm_runtime_core.wasm')"));
+    assert!(host_js.contains("compileWasmUrl('/runtime/fetch_broker_wasm.wasm')"));
     assert!(host_js.contains("compilerCapability"));
     let home = text(&site, "overview.html");
     assert!(home.contains("<span class=\"verdict-ok\">Admitted program</span>"));
@@ -256,6 +256,6 @@ fn a_subpath_base_only_changes_absolute_host_pages() {
     );
     let nested_host = text(&nested, "host.js");
     assert!(nested_host.contains("import('/wodget/app/dom-shell.mjs')"));
-    assert!(nested_host.contains("actorWasm: '/wodget/runtime/actor_wasm_runtime_core.wasm'"));
-    assert!(nested_host.contains("brokerWasm: '/wodget/runtime/fetch_broker_wasm.wasm'"));
+    assert!(nested_host.contains("compileWasmUrl('/wodget/runtime/actor_wasm_runtime_core.wasm')"));
+    assert!(nested_host.contains("compileWasmUrl('/wodget/runtime/fetch_broker_wasm.wasm')"));
 }
