@@ -33,57 +33,69 @@ pub fn inspect_wasm_binary(bytes: &[u8]) -> Result<WasmSummary, &'static str> {
         }
         if sec_id == 2 {
             // Import section
-            let mut sp = pos;
-            let count = read_varu32(bytes, &mut sp)?;
+            let sec = &bytes[pos..sec_end];
+            let mut sp = 0usize;
+            let count = read_varu32(sec, &mut sp)?;
             for _ in 0..count {
-                let module = read_name(bytes, &mut sp, sec_end)?;
-                let name = read_name(bytes, &mut sp, sec_end)?;
-                let kind = *bytes.get(sp).ok_or("truncated import desc")?;
+                let module = read_name(sec, &mut sp)?;
+                let name = read_name(sec, &mut sp)?;
+                let kind = *sec.get(sp).ok_or("truncated import desc")?;
                 sp += 1;
                 match kind {
                     0x00 => {
-                        let _type_idx = read_varu32(bytes, &mut sp)?;
+                        let _type_idx = read_varu32(sec, &mut sp)?;
                     }
                     0x01 => {
                         // table: elemtype + limits
-                        sp = sp.checked_add(1).ok_or("overflow")?;
-                        skip_limits(bytes, &mut sp, sec_end)?;
+                        if sp >= sec.len() {
+                            return Err("truncated table import");
+                        }
+                        sp += 1;
+                        skip_limits(sec, &mut sp)?;
                     }
                     0x02 => {
                         // memory: limits
-                        skip_limits(bytes, &mut sp, sec_end)?;
+                        skip_limits(sec, &mut sp)?;
                     }
                     0x03 => {
                         // global: valtype + mutability
-                        sp = sp.checked_add(2).ok_or("overflow")?;
+                        let next = sp.checked_add(2).ok_or("overflow")?;
+                        if next > sec.len() {
+                            return Err("truncated global import");
+                        }
+                        sp = next;
                     }
                     0x04 => {
                         // tag: attribute + typeidx
-                        sp = sp.checked_add(1).ok_or("overflow")?;
-                        let _ = read_varu32(bytes, &mut sp)?;
+                        if sp >= sec.len() {
+                            return Err("truncated tag import");
+                        }
+                        sp += 1;
+                        let _ = read_varu32(sec, &mut sp)?;
                     }
                     _ => return Err("unknown import kind"),
                 }
-                if sp > sec_end {
-                    return Err("import section overrun");
-                }
                 imports.push(WasmImport { module, name });
+            }
+            if sp != sec_len {
+                return Err("import section trailing bytes");
             }
         } else if sec_id == 7 {
             // Export section
-            let mut sp = pos;
-            let count = read_varu32(bytes, &mut sp)?;
+            let sec = &bytes[pos..sec_end];
+            let mut sp = 0usize;
+            let count = read_varu32(sec, &mut sp)?;
             for _ in 0..count {
-                let name = read_name(bytes, &mut sp, sec_end)?;
-                if sp >= sec_end {
+                let name = read_name(sec, &mut sp)?;
+                if sp >= sec.len() {
                     return Err("truncated export desc");
                 }
                 sp += 1; // export kind
-                let _idx = read_varu32(bytes, &mut sp)?;
-                if sp > sec_end {
-                    return Err("export section overrun");
-                }
+                let _idx = read_varu32(sec, &mut sp)?;
                 exports.push(name);
+            }
+            if sp != sec_len {
+                return Err("export section trailing bytes");
             }
         }
         pos = sec_end;
@@ -110,26 +122,21 @@ fn read_varu32(bytes: &[u8], pos: &mut usize) -> Result<u32, &'static str> {
     }
 }
 
-fn read_name(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<String, &'static str> {
+fn read_name(bytes: &[u8], pos: &mut usize) -> Result<String, &'static str> {
     let len = read_varu32(bytes, pos)? as usize;
     let end = pos.checked_add(len).ok_or("name overflow")?;
-    if end > limit {
-        return Err("truncated wasm name");
-    }
-    let s = std::str::from_utf8(&bytes[*pos..end]).map_err(|_| "invalid utf8 in wasm name")?;
+    let slice = bytes.get(*pos..end).ok_or("truncated wasm name")?;
+    let s = std::str::from_utf8(slice).map_err(|_| "invalid utf8 in wasm name")?;
     *pos = end;
     Ok(s.to_owned())
 }
 
-fn skip_limits(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<(), &'static str> {
+fn skip_limits(bytes: &[u8], pos: &mut usize) -> Result<(), &'static str> {
     let flags = *bytes.get(*pos).ok_or("truncated limits")?;
     *pos += 1;
     let _min = read_varu32(bytes, pos)?;
     if (flags & 0x01) != 0 {
         let _max = read_varu32(bytes, pos)?;
-    }
-    if *pos > limit {
-        return Err("limits overrun");
     }
     Ok(())
 }

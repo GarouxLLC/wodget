@@ -100,6 +100,38 @@ fn chord_numerical_hygiene_edge_cases() {
 }
 
 #[test]
+fn chord_full_circle_ribbons_split_into_two_valid_half_arcs() {
+    let cases = [
+        // Single-group self-loop (s_sweep == 2*PI)
+        r#"{"width":400,"height":400,"pad_angle":0,"matrix":[[42]]}"#,
+        // Two-group one-way flow with pad_angle=0 (s_sweep == 2*PI)
+        r#"{"width":400,"height":400,"pad_angle":0,"matrix":[[0,50],[0,0]]}"#,
+        // Two-group reverse one-way flow with pad_angle=0 (t_sweep == 2*PI)
+        r#"{"width":400,"height":400,"pad_angle":0,"matrix":[[0,0],[50,0]]}"#,
+    ];
+
+    for case in cases {
+        let (rc, out) = invoke_json(case, handle);
+        assert_eq!(rc, STATUS_COMPLETE_OK, "case failed: {case} -> {out}");
+        assert_no_non_finite_tokens(&out);
+        let parsed = parse(&out).unwrap();
+        let ribbons = parsed.req_array("ribbons").unwrap();
+        assert_eq!(ribbons.len(), 1, "case={case}");
+        let d = ribbons[0].req_str("path_d").unwrap();
+        let arc_count = d.matches(" A ").count();
+        assert_eq!(
+            arc_count, 2,
+            "full-circle ribbon must split into 2 half-arcs, got {arc_count} in {d}"
+        );
+        // Each split arc uses large_arc=0 (not a degenerate 360-degree single arc with identical endpoints).
+        assert!(
+            !d.contains(" 0 1,1 "),
+            "full-circle split arcs should use large_arc=0, got {d}"
+        );
+    }
+}
+
+#[test]
 fn chord_rejects_invalid_inputs_and_budgets() {
     // Non-square matrix -> invalid_input
     let (rc, out) = invoke_json(r#"{"width":400,"height":400,"matrix":[[1,2],[3]]}"#, handle);

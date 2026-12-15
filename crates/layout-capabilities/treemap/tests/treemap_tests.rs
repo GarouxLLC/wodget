@@ -141,4 +141,26 @@ fn treemap_rejects_negative_values_cycles_and_budgets() {
     let (rc, out) = invoke_json(&many, handle);
     assert_eq!(rc, STATUS_COMPLETE_ERR);
     assert_eq!(parse(&out).unwrap().req_str("code").unwrap(), "budget");
+
+    // Extreme-float aggregated child sum overflow (1e308 + 1e308 -> Inf) -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":400,"height":300,"items":[{"id":"r","parent_id":"","value":0},{"id":"a","parent_id":"r","value":1e308},{"id":"b","parent_id":"r","value":1e308}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
+
+    // Extreme-float root sum overflow (1e308 + 1e308 -> Inf) -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":400,"height":300,"items":[{"id":"a","parent_id":"","value":1e308},{"id":"b","parent_id":"","value":1e308}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
 }

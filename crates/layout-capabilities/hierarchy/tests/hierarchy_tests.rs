@@ -164,6 +164,62 @@ fn hierarchy_pack_front_chain_containment() {
 }
 
 #[test]
+fn hierarchy_pack_twelve_plus_siblings_non_overlap_and_enclosed() {
+    for (label, values) in [
+        ("equal", vec![10.0; 14]),
+        (
+            "varied",
+            vec![
+                100.0, 81.0, 64.0, 49.0, 36.0, 25.0, 20.0, 16.0, 12.0, 9.0, 6.0, 4.0, 2.0, 1.0,
+            ],
+        ),
+    ] {
+        let mut items = String::from(r#"[{"id":"root","parent_id":"","value":0}"#);
+        for (i, v) in values.iter().enumerate() {
+            items.push_str(&format!(
+                r#",{{"id":"c{i}","parent_id":"root","value":{v}}}"#
+            ));
+        }
+        items.push(']');
+        let input =
+            format!(r#"{{"width":1000,"height":1000,"mode":"pack","padding":10,"items":{items}}}"#);
+        let (rc, out) = invoke_json(&input, handle);
+        assert_eq!(rc, STATUS_COMPLETE_OK, "{label}: {out}");
+        assert_no_non_finite_tokens(&out);
+        let parsed = parse(&out).unwrap();
+        let nodes = parsed.req_array("nodes").unwrap();
+        assert_eq!(nodes.len(), values.len() + 1);
+
+        let root_cx = nodes[0].req_f64("cx").unwrap();
+        let root_cy = nodes[0].req_f64("cy").unwrap();
+        let root_r = nodes[0].req_f64("r").unwrap();
+        let children = &nodes[1..];
+        for (i, ci) in children.iter().enumerate() {
+            let x1 = ci.req_f64("cx").unwrap();
+            let y1 = ci.req_f64("cy").unwrap();
+            let r1 = ci.req_f64("r").unwrap();
+            let d_root = ((x1 - root_cx).powi(2) + (y1 - root_cy).powi(2)).sqrt();
+            assert!(
+                d_root + r1 <= root_r + 0.05,
+                "{label}: child {i} overflows root: {} > {root_r}",
+                d_root + r1
+            );
+            for (j, cj) in children.iter().enumerate().skip(i + 1) {
+                let x2 = cj.req_f64("cx").unwrap();
+                let y2 = cj.req_f64("cy").unwrap();
+                let r2 = cj.req_f64("r").unwrap();
+                let dist = ((x1 - x2).powi(2) + (y1 - y2).powi(2)).sqrt();
+                assert!(
+                    dist + 0.05 >= r1 + r2,
+                    "{label}: children {i} and {j} overlap: dist={dist} < {}",
+                    r1 + r2
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn hierarchy_numerical_hygiene_edge_cases() {
     let modes = ["tree", "cluster", "sunburst", "pack"];
     let payloads = [

@@ -53,6 +53,9 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
     if width <= 0.0 || height <= 0.0 {
         return Err(CapError::invalid("width and height must be positive"));
     }
+    if !(width * height).is_finite() {
+        return Err(CapError::invalid("treemap viewport area overflow"));
+    }
 
     let padding_outer = input.opt_f64("padding_outer")?.unwrap_or(0.0);
     let padding_inner = input.opt_f64("padding_inner")?.unwrap_or(0.0);
@@ -203,6 +206,9 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
                 })
                 .unwrap_or(0.0)
         };
+        if !val.is_finite() {
+            return Err(CapError::invalid("aggregated item value overflow"));
+        }
         if let Some(it) = items.get_mut(idx) {
             it.agg_value = val;
         }
@@ -213,6 +219,9 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
         .filter_map(|&r| items.get(r))
         .map(|it| it.agg_value)
         .sum();
+    if !total_val.is_finite() {
+        return Err(CapError::invalid("total treemap value overflow"));
+    }
 
     let outer_rect = Rect {
         x: padding_outer.min(width * 0.5),
@@ -310,7 +319,13 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
 // Avoid `f64::clamp`, whose panic formatting pulls ~22 KB of `flt2dec` into WASM.
 #[allow(clippy::manual_clamp)]
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
-    v.max(lo).min(hi)
+    if v.is_nan() || v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
 }
 
 fn cmp_f64(a: f64, b: f64) -> Ordering {
@@ -684,5 +699,18 @@ fn tile_slice_dice(
             }
             cy += ch;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_f64_handles_nan() {
+        assert_eq!(clamp_f64(f64::NAN, 0.0, 1.0), 0.0);
+        assert_eq!(clamp_f64(-2.0, 0.0, 1.0), 0.0);
+        assert_eq!(clamp_f64(3.0, 0.0, 1.0), 1.0);
+        assert_eq!(clamp_f64(0.5, 0.0, 1.0), 0.5);
     }
 }

@@ -157,3 +157,57 @@ fn force_rejects_invalid_and_budget_exceeded() {
     assert_eq!(rc, STATUS_COMPLETE_ERR);
     assert_eq!(parse(&out).unwrap().req_str("code").unwrap(), "budget");
 }
+
+#[test]
+fn force_coincident_and_distant_nodes_finite_output() {
+    let input = r#"{
+        "width": 1000,
+        "height": 1000,
+        "charge": -30,
+        "gravity": 0.05,
+        "iterations": 30,
+        "nodes": [
+            {"id": "a", "x": 10, "y": 10, "radius": 5},
+            {"id": "b", "x": 10, "y": 10, "radius": 5},
+            {"id": "c", "x": 400, "y": 400, "radius": 5},
+            {"id": "d", "x": 900, "y": 900, "radius": 5}
+        ],
+        "links": []
+    }"#;
+    let (rc, out) = invoke_json(input, handle);
+    assert_eq!(rc, STATUS_COMPLETE_OK);
+    assert!(!out.contains("NaN"));
+    assert!(!out.contains("Infinity"));
+    let parsed = parse(&out).unwrap();
+    let nodes = parsed.req_array("nodes").unwrap();
+    assert_eq!(nodes.len(), 4);
+    for nd in nodes {
+        assert!(nd.req_f64("x").unwrap().is_finite());
+        assert!(nd.req_f64("y").unwrap().is_finite());
+    }
+}
+
+#[test]
+fn force_collinear_x_zero_2000_nodes_fast_and_finite() {
+    // 2,000 nodes all sharing x = 0 spaced in y (adversarial 1D X-sweep case).
+    let mut input = String::from(
+        r#"{"width":800,"height":800,"charge":0,"gravity":0,"collision_pad":2,"iterations":50,"nodes":["#,
+    );
+    for i in 0..2000 {
+        if i > 0 {
+            input.push(',');
+        }
+        input.push_str(&format!(
+            r#"{{"id":"n{i}","radius":5,"x":0,"y":{}}}"#,
+            i * 20
+        ));
+    }
+    input.push_str(r#"],"links":[]}"#);
+
+    let (rc, out) = invoke_json(&input, handle);
+    assert_eq!(rc, STATUS_COMPLETE_OK);
+    assert!(!out.contains("NaN"));
+    assert!(!out.contains("Infinity"));
+    let parsed = parse(&out).unwrap();
+    assert_eq!(parsed.req_array("nodes").unwrap().len(), 2000);
+}

@@ -48,7 +48,7 @@ fn f_set(s: &mut [f64], i: usize, v: f64) {
 
 #[inline(always)]
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
-    if v < lo {
+    if v.is_nan() || v < lo {
         lo
     } else if v > hi {
         hi
@@ -179,11 +179,22 @@ fn parse_grid(input: &JsonVal) -> Result<(usize, usize, Vec<f64>), CapError> {
         return Err(CapError::invalid("values length must equal rows * cols"));
     }
     let mut grid = Vec::with_capacity(cells);
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
     for v in values_json {
         let n = v
             .as_f64()
             .ok_or_else(|| CapError::invalid("each grid value must be a finite number"))?;
+        if n < min_v {
+            min_v = n;
+        }
+        if n > max_v {
+            max_v = n;
+        }
         grid.push(n);
+    }
+    if !grid.is_empty() && !(max_v - min_v).is_finite() {
+        return Err(CapError::invalid("grid value span overflow"));
     }
     Ok((rows, cols, grid))
 }
@@ -222,6 +233,9 @@ fn compute_kde_grid(
 
     let domain_w = x_max - x_min;
     let domain_h = y_max - y_min;
+    if !domain_w.is_finite() || !domain_h.is_finite() {
+        return Err(CapError::invalid("domain span overflow"));
+    }
     let default_bw = (domain_w.min(domain_h) * 0.08).max(1e-3);
     let bandwidth = input.opt_f64("bandwidth")?.unwrap_or(default_bw);
     if bandwidth <= 0.0 {
@@ -241,6 +255,9 @@ fn compute_kde_grid(
             return Err(CapError::invalid("point weight must be non-negative"));
         }
         total_w += w;
+        if !total_w.is_finite() {
+            return Err(CapError::invalid("point weight sum overflow"));
+        }
         points.push(Point { x, y, w });
     }
 
@@ -306,6 +323,9 @@ fn compute_kde_grid(
                     acc += f_at(&grid, row_off + c + d) * kv;
                 }
             }
+            if !acc.is_finite() {
+                return Err(CapError::invalid("kde density overflow"));
+            }
             f_set(&mut tmp, row_off + c, acc);
         }
     }
@@ -322,6 +342,9 @@ fn compute_kde_grid(
                 if r + d < rows {
                     acc += f_at(&tmp, (r + d) * cols + c) * kv;
                 }
+            }
+            if !acc.is_finite() {
+                return Err(CapError::invalid("kde density overflow"));
             }
             f_set(&mut grid, r * cols + c, acc);
         }
@@ -378,7 +401,7 @@ fn auto_levels(grid: &[f64], count: usize) -> Vec<f64> {
 #[inline(always)]
 fn interp_t(v0: f64, v1: f64, threshold: f64) -> f64 {
     let denom = v1 - v0;
-    if denom.abs() < 1e-12 {
+    if !denom.is_finite() || denom.abs() < 1e-12 {
         0.5
     } else {
         clamp_f64((threshold - v0) / denom, 0.0, 1.0)
@@ -463,7 +486,7 @@ fn extract_isolines(
             if case == 0 || case == 15 {
                 continue;
             }
-            let center_above = 0.25 * (v0 + v1 + v2 + v3) >= threshold;
+            let center_above = 0.25 * v0 + 0.25 * v1 + 0.25 * v2 + 0.25 * v3 >= threshold;
             let (count, pairs) = cell_pairs(case, center_above);
             for pair in pairs.iter().take(count) {
                 let (e0, e1) = *pair;
@@ -552,7 +575,9 @@ fn extract_isobands(
                 continue;
             }
             let center_above = match (s0, s1, s2, s3) {
-                (Some(v0), Some(v1), Some(v2), Some(v3)) => 0.25 * (v0 + v1 + v2 + v3) >= threshold,
+                (Some(v0), Some(v1), Some(v2), Some(v3)) => {
+                    0.25 * v0 + 0.25 * v1 + 0.25 * v2 + 0.25 * v3 >= threshold
+                }
                 _ => false,
             };
             let (count, pairs) = cell_pairs(case, center_above);
@@ -759,4 +784,17 @@ fn push_dedup_pt(pts: &mut Vec<(f64, f64)>, x: f64, y: f64) {
         return;
     }
     pts.push((rx, ry));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_f64_handles_nan() {
+        assert_eq!(clamp_f64(f64::NAN, 0.0, 1.0), 0.0);
+        assert_eq!(clamp_f64(-0.5, 0.0, 1.0), 0.0);
+        assert_eq!(clamp_f64(1.5, 0.0, 1.0), 1.0);
+        assert_eq!(clamp_f64(0.4, 0.0, 1.0), 0.4);
+    }
 }

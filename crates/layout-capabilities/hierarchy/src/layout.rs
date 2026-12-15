@@ -370,6 +370,9 @@ pub fn handle(op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), C
             }
             (sv, sw)
         };
+        if !val.is_finite() {
+            return Err(CapError::invalid("aggregated node value overflow"));
+        }
         if let Some(nd) = nodes.get_mut(u) {
             nd.agg_value = val;
             nd.weight = unit_w;
@@ -1119,7 +1122,7 @@ fn pack_siblings(nodes: &mut [Node<'_>], order: &[usize]) -> Circle {
         let ca = circle_of(nodes, order, a);
         let cb = circle_of(nodes, order, b);
         let mut ci = circle_of(nodes, order, i);
-        place_tangent(ca, cb, &mut ci);
+        place_tangent(cb, ca, &mut ci);
         set_pos(nodes, order, i, ci.x, ci.y);
 
         let mut j = next_of(nodes, b);
@@ -1293,5 +1296,74 @@ fn enclose_circles(nodes: &[Node<'_>], order: &[usize]) -> Circle {
         x: best_x,
         y: best_y,
         r: best_r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_pack_nodes(radii: &[f64]) -> Vec<Node<'static>> {
+        radii
+            .iter()
+            .map(|&r| Node {
+                id: "",
+                parent_id: "",
+                parent: NONE,
+                first_child: NONE,
+                last_child: NONE,
+                prev_sib: NONE,
+                next_sib: NONE,
+                raw_value: r * r,
+                agg_value: r * r,
+                weight: r * r,
+                depth: 1,
+                is_virtual: false,
+                x: 0.0,
+                y: 0.0,
+                r,
+                a0: 0.0,
+                a1: 0.0,
+                thread: 0,
+                ancestor: 0,
+                sib_idx: 0,
+                aux_u: 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pack_siblings_equal_and_varied_non_overlapping_and_enclosed() {
+        // 16 equal-radius siblings
+        let equal_radii = vec![10.0_f64; 16];
+        // 15 varied-radius siblings (sorted descending like layout_pack)
+        let varied_radii = vec![
+            25.0, 20.0, 18.0, 15.0, 13.0, 12.0, 10.0, 9.0, 8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0,
+        ];
+
+        for (label, radii) in [("equal", equal_radii), ("varied", varied_radii)] {
+            let mut nodes = make_pack_nodes(&radii);
+            let order: Vec<usize> = (0..nodes.len()).collect();
+            let enc = pack_siblings(&mut nodes, &order);
+            assert!(enc.r.is_finite() && enc.r > 0.0, "{label}: bad enc.r");
+
+            for (i, ci) in nodes.iter().enumerate() {
+                let d_enc = ((ci.x - enc.x).powi(2) + (ci.y - enc.y).powi(2)).sqrt();
+                assert!(
+                    d_enc + ci.r <= enc.r + 1e-6,
+                    "{label}: circle {i} exceeds parent radius: {d_enc} + {} > {}",
+                    ci.r,
+                    enc.r
+                );
+                for (j, cj) in nodes.iter().enumerate().skip(i + 1) {
+                    let dist = ((ci.x - cj.x).powi(2) + (ci.y - cj.y).powi(2)).sqrt();
+                    assert!(
+                        dist + 1e-6 >= ci.r + cj.r,
+                        "{label}: circles {i} and {j} overlap: dist={dist} < r_i+r_j={}",
+                        ci.r + cj.r
+                    );
+                }
+            }
+        }
     }
 }

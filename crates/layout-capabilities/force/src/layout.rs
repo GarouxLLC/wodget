@@ -13,6 +13,7 @@ const BARNES_HUT_THETA: f64 = 0.9;
 const BARNES_HUT_THETA2: f64 = BARNES_HUT_THETA * BARNES_HUT_THETA;
 const MAX_QUAD_DEPTH: usize = 24;
 const VELOCITY_DECAY: f64 = 0.6;
+const MAX_COLLISION_CHECKS_PER_NODE: usize = 64;
 
 struct RawLink {
     source: usize,
@@ -519,13 +520,23 @@ fn insert_body(arena: &mut Vec<QuadNode>, body_idx: usize, px: f64, py: f64) {
                 oc.mass = 1.0;
             }
         } else if !node.has_children() {
-            let new_mass = node.mass + 1.0;
-            if let Some(slot) = arena.get_mut(cur) {
-                slot.cx = (node.cx * node.mass + px) / new_mass;
-                slot.cy = (node.cy * node.mass + py) / new_mass;
-                slot.mass = new_mass;
+            if (node.cx - px).abs() < 1e-9 && (node.cy - py).abs() < 1e-9 {
+                let new_mass = node.mass + 1.0;
+                if let Some(slot) = arena.get_mut(cur) {
+                    slot.cx = (node.cx * node.mass + px) / new_mass;
+                    slot.cy = (node.cy * node.mass + py) / new_mass;
+                    slot.mass = new_mass;
+                }
+                return;
             }
-            return;
+            let old_q = quadrant_of(&node, node.cx, node.cy);
+            let old_child = get_or_create_child(arena, cur, old_q);
+            if let Some(oc) = arena.get_mut(old_child) {
+                oc.body = -2;
+                oc.cx = node.cx;
+                oc.cy = node.cy;
+                oc.mass = node.mass;
+            }
         }
         let q = quadrant_of(&node, px, py);
         cur = get_or_create_child(arena, cur, q);
@@ -550,6 +561,9 @@ fn build_quadtree(x: &[f64], y: &[f64], arena: &mut Vec<QuadNode>) {
     let span = (max_x - min_x).max(max_y - min_y).max(1.0);
     let pad = span * 0.05 + 1.0;
     let size = span + pad * 2.0;
+    if !size.is_finite() {
+        return;
+    }
     arena.push(QuadNode::empty(min_x - pad, min_y - pad, size));
 
     for i in 0..x.len() {
@@ -651,9 +665,37 @@ fn resolve_collisions(
     fixed: &[bool],
     pad: f64,
 ) {
+    let n = order.len();
+    if n < 2 {
+        return;
+    }
+
+    let mut any_movable = false;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..n {
+        if !b_at(fixed, i) {
+            any_movable = true;
+        }
+        let xi = f_at(x, i);
+        let yi = f_at(y, i);
+        min_x = min_x.min(xi);
+        max_x = max_x.max(xi);
+        min_y = min_y.min(yi);
+        max_y = max_y.max(yi);
+    }
+    if !any_movable {
+        return;
+    }
+
+    // Sweep along the axis with larger coordinate spread so collinear distributions
+    // (e.g. all nodes at x = 0 spaced in y) break out of the inner loop immediately.
+    let sweep_y = (max_y - min_y) > (max_x - min_x);
     stable_sort_by(order, |&a, &b| {
-        let la = f_at(x, a) - f_at(radius, a);
-        let lb = f_at(x, b) - f_at(radius, b);
+        let la = if sweep_y { f_at(y, a) } else { f_at(x, a) } - f_at(radius, a);
+        let lb = if sweep_y { f_at(y, b) } else { f_at(x, b) } - f_at(radius, b);
         if la < lb {
             Ordering::Less
         } else if la > lb {
@@ -663,18 +705,19 @@ fn resolve_collisions(
         }
     });
 
-    let n = order.len();
     for oi in 0..n {
         let a = u_at(order, oi);
-        let max_reach = f_at(x, a) + f_at(radius, a) + pad;
+        let fa = b_at(fixed, a);
+        let primary_a = if sweep_y { f_at(y, a) } else { f_at(x, a) };
+        let max_reach = primary_a + f_at(radius, a) + pad;
         let Some(rest) = order.get((oi + 1)..n) else {
             continue;
         };
-        for &b in rest {
-            if f_at(x, b) - f_at(radius, b) > max_reach {
+        for &b in rest.iter().take(MAX_COLLISION_CHECKS_PER_NODE) {
+            let primary_b = if sweep_y { f_at(y, b) } else { f_at(x, b) };
+            if primary_b - f_at(radius, b) > max_reach {
                 break;
             }
-            let fa = b_at(fixed, a);
             let fb = b_at(fixed, b);
             if fa && fb {
                 continue;
@@ -713,5 +756,48 @@ fn resolve_collisions(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quadtree_subdivides_after_coincident_root_nodes() {
+        // Nodes 0 and 1 are coincident at (10, 10); nodes 2 and 3 are distant.
+        let x = [10.0, 10.0, 400.0, 900.0];
+        let y = [10.0, 10.0, 400.0, 900.0];
+        let mut arena = Vec::new();
+        build_quadtree(&x, &y, &mut arena);
+
+        assert!(
+            arena.len() > 1,
+            "quadtree collapsed to root leaf on coincident nodes: arena.len()={}",
+            arena.len()
+        );
+        assert!(arena[0].has_children(), "root node must have children");
+        assert!(
+            (arena[0].mass - 4.0).abs() < 1e-9,
+            "root mass should be 4.0, got {}",
+            arena[0].mass
+        );
+        assert!(arena[0].cx.is_finite() && arena[0].cy.is_finite());
+
+        // Also confirm Barnes-Hut forces are finite and non-zero.
+        let fixed = [false; 4];
+        let mut vx = [0.0; 4];
+        let mut vy = [0.0; 4];
+        let mut stack = Vec::new();
+        apply_barnes_hut(&arena, &x, &y, &fixed, &mut vx, &mut vy, -30.0, &mut stack);
+        for i in 0..4 {
+            assert!(vx[i].is_finite() && vy[i].is_finite());
+        }
+        assert!(
+            vx[3] > 0.0 && vy[3] > 0.0,
+            "distant node D should be repelled outward, got ({}, {})",
+            vx[3],
+            vy[3]
+        );
     }
 }

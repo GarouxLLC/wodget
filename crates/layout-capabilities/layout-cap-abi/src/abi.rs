@@ -45,14 +45,39 @@ impl CapError {
         }
     }
 
+    #[inline(never)]
     pub fn to_json(&self) -> String {
-        let mut w = JsonWriter::with_max_bytes(4096);
-        w.begin_obj();
-        w.field_str("code", self.code);
-        w.field_str("message", &self.message);
-        w.end_obj();
-        w.into_string()
+        const MAX_ERR_JSON_BYTES: usize = 4096;
+        const SAFE_CODE_BYTES: usize = 64;
+        const SAFE_MSG_BYTES: usize = 512;
+
+        let mut code = self.code;
+        let mut msg = self.message.as_str();
+        for _ in 0..2 {
+            let mut w = JsonWriter::with_max_bytes(MAX_ERR_JSON_BYTES);
+            w.begin_obj();
+            w.field_str("code", code);
+            w.field_str("message", msg);
+            w.end_obj();
+            if !w.is_overflow() {
+                return w.into_string();
+            }
+            code = truncate_utf8(self.code, SAFE_CODE_BYTES);
+            msg = truncate_utf8(&self.message, SAFE_MSG_BYTES);
+        }
+        String::from(r#"{"code":"error","message":"error message truncated"}"#)
     }
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.get(..end).unwrap_or("")
 }
 
 pub type LayoutHandler = fn(u32, &JsonVal, &mut JsonWriter) -> Result<(), CapError>;
