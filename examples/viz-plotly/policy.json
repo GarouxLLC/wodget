@@ -1,0 +1,359 @@
+{
+  "schema_version": 3,
+  "data": {
+    "studio_state": {
+      "fields": {
+        "layout_mode": "text",
+        "active_chart": "text",
+        "colorscale": "text",
+        "inspection": {
+          "record": "InspectionCard"
+        }
+      }
+    }
+  },
+  "records": {
+    "Empty": {},
+    "InspectionCard": {
+      "chart": "text",
+      "item_id": "text",
+      "trace": "text",
+      "title": "text",
+      "summary": "text",
+      "k1": "text",
+      "v1": "text",
+      "k2": "text",
+      "v2": "text",
+      "k3": "text",
+      "v3": "text",
+      "k4": "text",
+      "v4": "text"
+    },
+    "CandleBar": {
+      "id": "text",
+      "idx": "number",
+      "date": "text",
+      "open": "number",
+      "high": "number",
+      "low": "number",
+      "close": "number",
+      "volume": "number",
+      "pct_change": "number",
+      "sma7": "number",
+      "sma20": "number",
+      "is_up": "bool"
+    },
+    "BoxCohort": {
+      "id": "text",
+      "label": "text",
+      "n": "number",
+      "min_v": "number",
+      "q1": "number",
+      "median": "number",
+      "q3": "number",
+      "max_v": "number",
+      "mean_v": "number",
+      "iqr": "number",
+      "std_dev": "number",
+      "cx": "number",
+      "y_min": "number",
+      "y_q1": "number",
+      "y_med": "number",
+      "y_q3": "number",
+      "y_max": "number",
+      "y_mean": "number",
+      "color_class": "text"
+    },
+    "BoxSample": {
+      "id": "text",
+      "cohort_id": "text",
+      "jx": "number",
+      "jy": "number",
+      "val": "number",
+      "is_outlier": "bool",
+      "color_class": "text"
+    },
+    "HeatmapCell": {
+      "id": "text",
+      "row": "number",
+      "col": "number",
+      "x_val": "number",
+      "y_val": "number",
+      "z_val": "number",
+      "grad": "number",
+      "bin": "number",
+      "rx": "number",
+      "ry": "number"
+    },
+    "ContourLine": {
+      "id": "text",
+      "level": "text",
+      "path_d": "text"
+    },
+    "RadarAxis": {
+      "id": "text",
+      "label": "text",
+      "unit": "text",
+      "x2": "number",
+      "y2": "number",
+      "lx": "number",
+      "ly": "number",
+      "wasm_score": "number",
+      "ses_score": "number",
+      "spa_score": "number",
+      "wasm_raw": "text",
+      "ses_raw": "text",
+      "spa_raw": "text"
+    },
+    "RadarTrace": {
+      "id": "text",
+      "name": "text",
+      "polygon_points": "text",
+      "avg_score": "number",
+      "css_class": "text"
+    },
+    "RadarVertex": {
+      "id": "text",
+      "trace_id": "text",
+      "axis_id": "text",
+      "cx": "number",
+      "cy": "number",
+      "score": "number"
+    },
+    "WaterfallStep": {
+      "id": "text",
+      "scenario": "text",
+      "idx": "number",
+      "label": "text",
+      "kind": "text",
+      "delta": "number",
+      "start_val": "number",
+      "end_val": "number",
+      "delta_label": "text",
+      "pct_impact": "text",
+      "bx": "number",
+      "by": "number",
+      "bh": "number",
+      "label_y": "number",
+      "connector_d": "text"
+    },
+    "FunnelStage": {
+      "id": "text",
+      "segment": "text",
+      "idx": "number",
+      "label": "text",
+      "count": "number",
+      "count_label": "text",
+      "step_pct": "number",
+      "cum_pct": "number",
+      "drop_count": "number",
+      "median_time": "text",
+      "poly_points": "text",
+      "cy": "number",
+      "css_class": "text"
+    },
+    "SurfaceEdge": {
+      "id": "text",
+      "x1": "number",
+      "y1": "number",
+      "z1": "number",
+      "x2": "number",
+      "y2": "number",
+      "z2": "number",
+      "band": "text"
+    },
+    "Scatter3dPoint": {
+      "id": "text",
+      "label": "text",
+      "cluster": "text",
+      "x": "number",
+      "y": "number",
+      "z": "number",
+      "energy": "number",
+      "css_class": "text"
+    },
+    "GaugeMetric": {
+      "id": "text",
+      "mode": "text",
+      "label": "text",
+      "value_label": "text",
+      "target_label": "text",
+      "delta_label": "text",
+      "status": "text",
+      "cx": "number",
+      "cy": "number",
+      "track_d": "text",
+      "fill_d": "text",
+      "target_x1": "number",
+      "target_y1": "number",
+      "target_x2": "number",
+      "target_y2": "number",
+      "sla_note": "text"
+    },
+    "BulletMetric": {
+      "id": "text",
+      "mode": "text",
+      "label": "text",
+      "value_label": "text",
+      "target_label": "text",
+      "delta_label": "text",
+      "status": "text",
+      "ry": "number",
+      "band_low_w": "number",
+      "band_mid_w": "number",
+      "band_high_w": "number",
+      "bar_w": "number",
+      "target_x": "number",
+      "sla_note": "text"
+    },
+    "PlotlyDataset": {
+      "dataset_version": "text",
+      "generated_note": "text",
+      "candles": {
+        "list": {
+          "record": "CandleBar"
+        }
+      },
+      "box_cohorts": {
+        "list": {
+          "record": "BoxCohort"
+        }
+      },
+      "box_samples": {
+        "list": {
+          "record": "BoxSample"
+        }
+      },
+      "heatmap_cells": {
+        "list": {
+          "record": "HeatmapCell"
+        }
+      },
+      "contour_lines": {
+        "list": {
+          "record": "ContourLine"
+        }
+      },
+      "radar_rings": {
+        "list": "text"
+      },
+      "radar_axes": {
+        "list": {
+          "record": "RadarAxis"
+        }
+      },
+      "radar_traces": {
+        "list": {
+          "record": "RadarTrace"
+        }
+      },
+      "radar_vertices": {
+        "list": {
+          "record": "RadarVertex"
+        }
+      },
+      "waterfall_steps": {
+        "list": {
+          "record": "WaterfallStep"
+        }
+      },
+      "funnel_stages": {
+        "list": {
+          "record": "FunnelStage"
+        }
+      },
+      "surface_edges": {
+        "list": {
+          "record": "SurfaceEdge"
+        }
+      },
+      "scatter3d_points": {
+        "list": {
+          "record": "Scatter3dPoint"
+        }
+      },
+      "gauges": {
+        "list": {
+          "record": "GaugeMetric"
+        }
+      },
+      "bullets": {
+        "list": {
+          "record": "BulletMetric"
+        }
+      }
+    }
+  },
+  "capabilities": {
+    "set_layout_mode": {
+      "store": "studio_state",
+      "field": "layout_mode"
+    },
+    "set_active_chart": {
+      "store": "studio_state",
+      "field": "active_chart"
+    },
+    "set_colorscale": {
+      "store": "studio_state",
+      "field": "colorscale"
+    },
+    "set_inspection": {
+      "store": "studio_state",
+      "field": "inspection"
+    }
+  },
+  "actors": {
+    "plotly_header": {
+      "reads": [
+        "studio_state"
+      ],
+      "uses": [
+        "set_layout_mode",
+        "set_active_chart",
+        "set_colorscale"
+      ]
+    },
+    "trace_inspector": {
+      "reads": [
+        "studio_state"
+      ],
+      "uses": [
+        "load_plotly_dataset",
+        "set_active_chart",
+        "set_layout_mode",
+        "set_inspection"
+      ]
+    },
+    "plotly_studio": {
+      "reads": [
+        "studio_state"
+      ],
+      "uses": [
+        "load_plotly_dataset",
+        "set_colorscale",
+        "set_inspection",
+        "set_active_chart",
+        "set_layout_mode"
+      ]
+    }
+  },
+  "operations": {
+    "load_plotly_dataset": {
+      "binding": "load_plotly_dataset",
+      "kind": "query",
+      "input": {
+        "record": "Empty"
+      },
+      "output": {
+        "record": "PlotlyDataset"
+      },
+      "invalidates": []
+    }
+  },
+  "providers": {
+    "load_plotly_dataset": {
+      "transport": "json",
+      "path": "/api/plotly/dataset"
+    }
+  }
+}

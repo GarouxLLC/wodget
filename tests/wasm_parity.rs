@@ -459,21 +459,21 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
-fn all_26_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+fn all_27_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
-        26,
-        "expected exactly 26 closed HostAdapter variants"
+        27,
+        "expected exactly 27 closed HostAdapter variants"
     );
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let wodget_bin = PathBuf::from(env!("CARGO_BIN_EXE_wodget"));
-    let out_base = unique_temp_dir("all26");
+    let out_base = unique_temp_dir("all27");
 
     let mut covered: BTreeSet<String> = BTreeSet::new();
 
-    // 1. Real repository apps covering 22 of 26 HostAdapters via `wodget compile-wasm`.
-    let cli_apps: [(&str, &str, &str, Option<&str>, bool); 7] = [
+    // 1. Real repository apps covering 23 of 27 HostAdapters via `wodget compile-wasm`.
+    let cli_apps: [(&str, &str, &str, Option<&str>, bool); 8] = [
         (
             "uix-document-editor",
             "examples/uix-document-editor.wodget",
@@ -521,6 +521,13 @@ fn all_26_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
             "examples/wasm-actor-prototype/apps/interactive-map/app.wodget",
             "examples/wasm-actor-prototype/apps/interactive-map/policy.json",
             None,
+            false,
+        ),
+        (
+            "viz-force-graph",
+            "examples/viz-force-graph/app.wodget",
+            "examples/viz-force-graph/policy.json",
+            Some("web-uix-1"),
             false,
         ),
     ];
@@ -584,7 +591,7 @@ fn all_26_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
         "expected ndjson stream route in manifest"
     );
 
-    // 3. Exhaustively verify ALL 26 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
+    // 3. Exhaustively verify ALL 27 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
     let expected: BTreeSet<String> = HostAdapter::ALL
         .iter()
         .map(|a| a.name().to_owned())
@@ -594,7 +601,7 @@ fn all_26_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
         missing.is_empty(),
         "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
     );
-    assert_eq!(covered.len(), 26);
+    assert_eq!(covered.len(), 27);
 
     // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
     let svc_shell = &svc_bundle.dom_shell_mjs;
@@ -608,8 +615,9 @@ fn all_26_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
     }
     assert!(!svc_shell.contains("'document_editor'"));
     assert!(!svc_shell.contains("'canvas_points'"));
+    assert!(!svc_shell.contains("'force_graph'"));
 
-    // Verify full `dom_shell::emit_all()` contains all 26 HostAdapter handlers.
+    // Verify full `dom_shell::emit_all()` contains all 27 HostAdapter handlers.
     let full_shell = wodget::wasm::dom_shell::emit_all();
     for adapter in HostAdapter::ALL {
         let needle = format!("'{}'", adapter.name());

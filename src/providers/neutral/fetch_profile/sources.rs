@@ -470,6 +470,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/force_graph.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/force_graph.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/history.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

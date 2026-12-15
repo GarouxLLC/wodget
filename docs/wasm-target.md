@@ -163,7 +163,7 @@ ultra-thin ES module DOM shell (`dom-shell.mjs`):
      `actor_deliver_response`/`actor_deliver_tagged_response`/`actor_deliver_error`
      return codes, attaches `.catch()` guards to every async effect dispatch,
      and resolves relative bundle/runtime/capability URLs against `assetBase`.
-   - Implements **26/26 `HostAdapter` parity** (`dom_shell::emit_all()`) with
+   - Implements **27/27 `HostAdapter` parity** (`dom_shell::emit_all()`) with
      the Classic web target: binary `WFRM` DOM patching, controlled-input
      caret/IME preservation, synchronous `preventDefault()`/`stopPropagation()`
      policy flags, user-activation-gated `clipboard_write` and `print_page`
@@ -214,8 +214,8 @@ Complete mode removes the generic JSON byte, node, record-width and list-length 
 | `app.wir` | Yes | Yes | Deterministic `WIR1` v5 binary IR (`StringTable` deduplication + checked output/stream-item `TypeSpec` schemas) |
 | `app.css` | Yes | Yes | Compiled stylesheets (including drag/focus rules & `@font-face`) |
 | `assets/*` | Optional (when declared) | Optional (when declared) | Bundled binary image and font assets, recorded with SHA-256 digests in `manifest.json` (`assets`) |
-| `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell (`mount`, `verifyWasmCapability`, feature-gated adapters up to 26/26 parity, Wire/Neutral/NDJSON lowering, `assetBase` resolution) |
-| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `value_profile`, `wir_version` (5 bounded or 6 complete), `runtime_profile` (`"core" \| "full"`), `needs_doc_engine`, `dom_shell_features`, bundled `assets`, `ses_required: false`, checked `fetch_profile` (`pn3.embed.wasm.confined.v1` verified against the 325-pin `verification/actor-fetch/runtime-sources.json` inventory covering `src/**` and WASM runtime crates), `origins` (`origin_id >= 2` table for approved third-party origins), `actor_names`, `actor_host_ops`, independent (always serialized, even when empty) `broker_declared` / `broker_approved` / `actor_grants` per-actor tables, verified broker routes/plans (Wire plans with type-derived `required` query specs, verified Neutral `CheckedPlan` routes with `query_params`, `neutral_responses`, `max_response_headers`, `deadline_ms`, and split `stream_limits` (`max_chunks`, `max_chunk_bytes`, optional `max_items`, `max_bytes`, `staging_bytes`), `local_only` zero-transport routes, exact `request_bytes`/`response_bytes`, `ndjson: true` stream routes), authoritative capability pins (`trust`, `source_digest`, `allowed_imports`), `op_to_binding`, `flow_contract` digest & status |
+| `dom-shell.mjs` | Yes | Yes | Modular, tree-shaken ES module DOM shell (`mount`, `verifyWasmCapability`, feature-gated adapters up to 27/27 parity including `force_graph` `B19`, Wire/Neutral/NDJSON lowering, `assetBase` resolution) |
+| `manifest.json` | Yes | Yes | Schema v1 manifest: SHA-256 digests, `value_profile`, `wir_version` (5 bounded or 6 complete), `runtime_profile` (`"core" \| "full"`), `needs_doc_engine`, `dom_shell_features`, bundled `assets`, `ses_required: false`, checked `fetch_profile` (`pn3.embed.wasm.confined.v1` verified against the 326-pin `verification/actor-fetch/runtime-sources.json` inventory covering `src/**` and WASM runtime crates), `origins` (`origin_id >= 2` table for approved third-party origins), `actor_names`, `actor_host_ops`, independent (always serialized, even when empty) `broker_declared` / `broker_approved` / `actor_grants` per-actor tables, verified broker routes/plans (Wire plans with type-derived `required` query specs, verified Neutral `CheckedPlan` routes with `query_params`, `neutral_responses`, `max_response_headers`, `deadline_ms`, and split `stream_limits` (`max_chunks`, `max_chunk_bytes`, optional `max_items`, `max_bytes`, `staging_bytes`), `local_only` zero-transport routes, exact `request_bytes`/`response_bytes`, `ndjson: true` stream routes), authoritative capability pins (`trust`, `source_digest`, `allowed_imports`), `op_to_binding`, `flow_contract` digest & status |
 | `flow-contract.evidence.json` | Yes | Yes | Flow-contract canonical identity and `not_requested` / `checked` status |
 | `index.html` | Yes | No | Minimal standalone host page with strict CSP and zero inline scripts |
 | `actor_wasm_runtime_core.wasm` / `actor_wasm_runtime.wasm`, `fetch_broker_wasm.wasm` | Optional (`--runtime-dir`) | Optional (`--runtime-dir`) | Prebuilt WASM runtime binaries copied into bundle & hashed in `manifest.json` (`--runtime-dir` selects `actor_wasm_runtime_core.wasm` automatically for `"core"` bundles when present) |
@@ -428,7 +428,8 @@ memoization cut browser `Event->Patch` latency by **15–67%**:
 
 ### Parity Verification (`LAB-048`, C1 Test Evidence)
 
-`tests/wasm_parity.rs` exercises deterministic 26/26 `HostAdapter` coverage,
+`tests/wasm_parity.rs` exercises deterministic 27/27 `HostAdapter` coverage
+(with `tests/viz_showcase.rs` covering confined `force_graph` `B19` and the D3/Plotly/Sankey/Force Graph WASM studios),
 bundled binary image/font asset emission and SHA-256 manifest digests,
 `compile-wasm-embed` shared-document `print_page` rejection, and an ignored
 real headless Chromium CDP suite covering `examples/plan-review`,
