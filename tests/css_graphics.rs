@@ -352,3 +352,67 @@ fn svg_presentation_css_and_radial_gradient_admitted_and_bounded() {
         );
     }
 }
+
+#[test]
+fn translate_z_percentage_bypasses_are_rejected_across_static_vars_and_fallbacks() {
+    // Direct property-level rejections (including var() fallbacks, calc(), and unspaced tokens).
+    for value in [
+        "10px 20px var(--other, 5%)",
+        "10px var(--other, 20px 5%)",
+        "var(--other, 10px 20px 5%)",
+        "var(--other, 10px 20px) 5%",
+        "10px 20px var(--a, var(--b, 5%))",
+        "var(--x) 20px calc(5% + 1px)",
+        "10px 20px var(--other, calc(5% + 1px))",
+        "var(--x)var(--y)var(--z)",
+        "10%20% var(--x)",
+        "10px 20px var(--x)%",
+    ] {
+        assert_eq!(
+            css::property("translate", value).err().unwrap().code,
+            "STYLE_VALUE",
+            "expected property rejection for translate: {value}"
+        );
+    }
+
+    // Stylesheet-level static-only custom-property and fallback expansion rejections
+    // (must be rejected even with zero `@parameter` declarations in both profiles).
+    for style in [
+        ":root{--z:10px 20px 50%;}.field{translate:var(--z);}",
+        ":root{--xy:10px 20px;}.field{translate:var(--xy) 5%;}",
+        ":root{--a:10px;--b:20px;--c:5%;--ab:var(--a) var(--b);--abc:var(--ab) var(--c);}.field{translate:var(--abc);}",
+        ":root{--other:10px;}.field{translate:10px 20px var(--other, 5%);}",
+        ":root{--other:10px;}.field{translate:var(--other, 10px 20px) 5%;}",
+        ":root{--other:10px;}.field{translate:10px var(--other, 20px 5%);}",
+        ":root{--other:10px;}.field{translate:var(--other, 10px 20px 5%);}",
+        ":root{--a:10px;--b:20px;}.field{translate:10px 20px var(--a, var(--b, 5%));}",
+        ":root{--a:10px;}.alt{--a:10px 20px;}.field{translate:var(--a) 5%;}",
+        ":root{--x:10px;--y:var(--x, 10px 20px);}.field{translate:var(--y) 5%;}",
+        ":root{--p:5%;}.field{translate:10px 20px calc(var(--p) + 1px);}",
+        ":root{--xy:10px 20px;}.field{translate:var(--xy) var(--xy);}",
+    ] {
+        for profile in [Profile::Legacy, Profile::Uix1] {
+            let err = compile(style, profile)
+                .err()
+                .unwrap_or_else(|| panic!("expected rejection in {profile:?}: {style}"));
+            assert_eq!(err.code, "STYLE_VALUE", "{style}");
+        }
+    }
+
+    // Valid static and variable `translate` usages continue to compile cleanly.
+    for style in [
+        ":root{--tx:10px;--ty:20px;}.field{translate:var(--tx) var(--ty);}",
+        ":root{--px:10px;--pct:50%;}.field{translate:var(--px) var(--pct);}",
+        ":root{--tx:10px;--ty:50%;--tz:4px;}.field{translate:var(--tx) var(--ty) var(--tz);}",
+        ":root{--xy:10px 50%;--tz:4px;}.field{translate:var(--xy) var(--tz);}",
+        ":root{--tx:10px;--tz:4px;}.field{translate:var(--tx) var(--tx, 50%) var(--tz, 8px);}",
+        ":root{--tx:10px;}.field{translate:10px 20px calc(var(--tx) + 4px);}",
+        ":root{--n:2;}.field{translate:10px 20px calc(var(--n) * 4px);}",
+    ] {
+        for profile in [Profile::Legacy, Profile::Uix1] {
+            compile(style, profile).unwrap_or_else(|e| {
+                panic!("expected valid translate in {profile:?}: {style}: {e}")
+            });
+        }
+    }
+}

@@ -269,6 +269,18 @@ fn signed_parameters_admitted_for_offsets_and_translate_only() {
             r#"@parameter --pct{unit:%;min:-100;max:100;initial-value:0;}@parameter --z-rem{unit:rem;min:0;max:10;initial-value:1;}.tip{translate:var(--pct) var(--pct) var(--z-rem);}"#,
             r#"<div class="tip" style:--pct={x} style:--z-rem={y}>Tip</div>"#,
         ),
+        (
+            r#"@parameter --tx{unit:px;min:-50;max:50;initial-value:0;}@parameter --ty{unit:px;min:-50;max:50;initial-value:0;}.tip{translate:var(--tx) var(--ty);}"#,
+            r#"<div class="tip" style:--tx={x} style:--ty={y}>Tip</div>"#,
+        ),
+        (
+            r#"@parameter --px{unit:px;min:-50;max:50;initial-value:0;}@parameter --pct{unit:%;min:-100;max:100;initial-value:0;}.tip{translate:var(--px) var(--pct);}"#,
+            r#"<div class="tip" style:--px={x} style:--pct={y}>Tip</div>"#,
+        ),
+        (
+            r#"@parameter --tx{unit:px;min:-50;max:50;initial-value:0;}@parameter --ty{unit:px;min:-50;max:50;initial-value:0;}@parameter --tz-px{unit:px;min:-50;max:50;initial-value:0;}.tip{translate:var(--tx) var(--ty) var(--tz-px);}"#,
+            r#"<div class="tip" style:--tx={x} style:--ty={y} style:--tz-px={x}>Tip</div>"#,
+        ),
     ] {
         let src = format!(
             r#"app "ValidTranslateZ"{{layout workspace;style{{{styles}}}actor main{{state x:number=0;state y:number=1;view{{{view}}}}}}}"#
@@ -276,7 +288,8 @@ fn signed_parameters_admitted_for_offsets_and_translate_only() {
         fixture::output(&src);
     }
 
-    // `%`-unit @parameter cannot reach the 3rd (Z) component of `translate` (directly or via alias).
+    // `%`-unit @parameter cannot reach the 3rd (Z) component of `translate` (directly,
+    // via alias, via multi-token custom properties, via var() fallbacks, or via calc()).
     for (params, rule) in [
         (
             r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
@@ -298,6 +311,30 @@ fn signed_parameters_admitted_for_offsets_and_translate_only() {
             r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
             ".tip{--triple:0 0 var(--pct);translate:var(--triple);}",
         ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ":root{--xy:10px 20px;}.tip{translate:var(--xy) var(--pct);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ":root{--xy:10px 20px;--triple:var(--xy) var(--pct);}.tip{translate:var(--triple);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ":root{--other:10px;}.tip{translate:10px 20px var(--other, var(--pct));}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ":root{--other:10px;}.tip{translate:var(--other, 10px 20px) var(--pct);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ":root{--a:10px;}.alt{--a:10px 20px;}.tip{translate:var(--a) var(--pct);}",
+        ),
+        (
+            r#"@parameter --pct{unit:%;min:0;max:100;initial-value:10;}"#,
+            ":root{--x:10px;}.tip{translate:var(--x) 20px calc(var(--pct) + 1px);}",
+        ),
     ] {
         let src = format!(
             r#"app "BadTranslateZ"{{layout workspace;style{{{params}{rule}}}actor main{{state x:number=0;view{{<div class="tip" style:--pct={{x}}>Tip</div>}}}}}}"#
@@ -309,4 +346,17 @@ fn signed_parameters_admitted_for_offsets_and_translate_only() {
                 .unwrap_or_else(|| panic!("expected rejection for percent translate Z: {rule}"));
         assert_eq!(err.code, "STYLE_PARAMETER", "{rule}");
     }
+
+    // Non-% @parameter in a multi-token custom property shifting a static `%` literal into Z
+    // must also be rejected.
+    let shifted_static_pct = r#"app "BadTranslateZStatic"{layout workspace;style{@parameter --tx{unit:px;min:0;max:100;initial-value:10;}:root{--xy-p:var(--tx) 20px;}.tip{translate:var(--xy-p) 5%;}}actor main{state x:number=0;view{<div class="tip" style:--tx={x}>Tip</div>}}}"#;
+    let parsed = parser::parse(shifted_static_pct).unwrap();
+    let err = check::check_profile(
+        &parsed,
+        &fixture::policy(shifted_static_pct),
+        web::profile::Profile::Uix1,
+    )
+    .err()
+    .expect("expected rejection for multi-token param shifting static % into translate Z");
+    assert_eq!(err.code, "STYLE_VALUE");
 }
