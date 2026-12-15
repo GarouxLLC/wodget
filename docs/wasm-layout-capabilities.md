@@ -808,7 +808,7 @@ const handle = await mount(document.getElementById('app'), {
     // 'platform.layout.hierarchy.v1': {
     //   kind: 'wasm',
     //   url: '/platform-caps/hierarchy-layout-v1.wasm',
-    //   opIds: { compute_tree: 0, compute_cluster: 1, compute_sunburst: 2, compute_pack: 3 },
+    //   opIds: { compute_hierarchy_tree: 0, compute_hierarchy_cluster: 1, compute_hierarchy_sunburst: 2, compute_hierarchy_pack: 3 },
     // },
     // Real backend API capabilities sit alongside seamlessly
     'sankey.scenario_api.v1': {

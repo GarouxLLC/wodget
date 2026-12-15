@@ -723,13 +723,14 @@ fn resolve_collisions(
                 continue;
             }
             let min_dist = f_at(radius, a) + f_at(radius, b) + pad;
-            if min_dist <= 0.0 || !min_dist.is_finite() {
+            let min_dist2 = min_dist * min_dist;
+            if min_dist <= 0.0 || !min_dist2.is_finite() {
                 continue;
             }
             let mut dx = f_at(x, b) - f_at(x, a);
             let mut dy = f_at(y, b) - f_at(y, a);
             let d2 = dx * dx + dy * dy;
-            if d2 < min_dist * min_dist {
+            if d2 < min_dist2 {
                 let dist = if d2 < 1e-12 {
                     let (jx, jy) = deterministic_jiggle(a, b);
                     dx = jx;
