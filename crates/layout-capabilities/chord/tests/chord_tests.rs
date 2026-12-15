@@ -110,7 +110,7 @@ fn chord_full_circle_ribbons_split_into_two_valid_half_arcs() {
         r#"{"width":400,"height":400,"pad_angle":0,"matrix":[[0,0],[50,0]]}"#,
     ];
 
-    for case in cases {
+    for (idx, case) in cases.iter().enumerate() {
         let (rc, out) = invoke_json(case, handle);
         assert_eq!(rc, STATUS_COMPLETE_OK, "case failed: {case} -> {out}");
         assert_no_non_finite_tokens(&out);
@@ -128,6 +128,31 @@ fn chord_full_circle_ribbons_split_into_two_valid_half_arcs() {
             !d.contains(" 0 1,1 "),
             "full-circle split arcs should use large_arc=0, got {d}"
         );
+        if idx == 0 {
+            assert!(
+                !d.contains(" Q "),
+                "full-circle self-loop should omit center-to-rim quad spur, got {d}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chord_tiny_positive_matrix_preserves_angular_sweep() {
+    let input = r#"{"width":400,"height":400,"pad_angle":0,"matrix":[[0,1e-10],[1e-10,0]]}"#;
+    let (rc, out) = invoke_json(input, handle);
+    assert_eq!(rc, STATUS_COMPLETE_OK, "{out}");
+    assert_no_non_finite_tokens(&out);
+    let parsed = parse(&out).unwrap();
+    let groups = parsed.req_array("groups").unwrap();
+    assert_eq!(groups.len(), 2);
+    for g in groups {
+        let sweep = g.req_f64("end_angle").unwrap() - g.req_f64("start_angle").unwrap();
+        assert!(
+            (sweep - std::f64::consts::PI).abs() < 0.01,
+            "expected ~PI group sweep for equal tiny flows, got {sweep}"
+        );
+        assert!(g.req_str("path_d").unwrap().starts_with("M "));
     }
 }
 

@@ -760,7 +760,7 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
     assert!(layout_route.plan.fields.is_empty());
 
     // 5. Verified fetch-boundary-checked reference machine allows Call+Return on `compute_sankey`
-    //    and mathematically Denies ANY network Issue attempt!
+    //    and denies ANY network Issue attempt!
     let ag = bundle
         .manifest
         .actor_grants
@@ -849,7 +849,7 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
     assert_eq!(
         report.observations[2],
         Observation::Denied,
-        "local_only compute_sankey route must mathematically Deny every Issue attempt"
+        "local_only compute_sankey route must deny every Issue attempt"
     );
     assert_eq!(
         report.observations[3],
@@ -1512,6 +1512,10 @@ fn real_chromium_sankey_wasm_layout_e2e_and_all_five_security_controls() {
     let schema_bundle = compile_sankey_sample(&repo_root, &origin, &schema_digest, &gateway_digest);
 
     assert_eq!(
+        happy_bundle.manifest.fetch_profile.status,
+        FetchProfileStatus::ApplicableConditional
+    );
+    assert_eq!(
         happy_bundle.manifest.fetch_profile.scope,
         "pn3.embed.wasm.confined.v1"
     );
@@ -1872,6 +1876,20 @@ document.documentElement.dataset.ready = 'true';
             &mut cdp,
             "document.querySelectorAll('#app path.ribbon-focus').length > 0 && document.querySelectorAll('#app path.ribbon-dim').length > 0 && document.querySelectorAll('#app g.node-selected').length === 1",
             "clicking Sankey node did not isolate upstream/downstream ribbons",
+        )?;
+
+        // Keyboard Enter on the selected node toggles isolation off, and Enter again re-isolates it!
+        cdp.eval_json("document.querySelector('#app g.sankey-node-group').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelectorAll('#app g.node-selected').length === 0 && document.querySelectorAll('#app path.ribbon-focus').length === 0",
+            "Enter keydown on selected Sankey node did not clear isolation",
+        )?;
+        cdp.eval_json("document.querySelector('#app g.sankey-node-group').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelectorAll('#app path.ribbon-focus').length > 0 && document.querySelectorAll('#app g.node-selected').length === 1",
+            "Enter keydown on Sankey node did not re-isolate upstream/downstream ribbons",
         )?;
 
         // Switch relaxation iterations (24 -> 48) -> recomputes LIVE in sankey_layout_v1.wasm without re-fetching scenario!

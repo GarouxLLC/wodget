@@ -207,17 +207,18 @@ capability compute_treemap query(TreemapLayoutInput) -> TreemapLayoutOutput;
   `max_iterations = 300`.
 - **Optional-Field Semantics**: Omit `x` and `y` on `ForceRawNode` (or declare
   `option<number>` and pass `null`) to use deterministic phyllotaxis seeding —
-  passing `0, 0` supplies explicit initial coordinates and pins initial node
-  positions to the origin `(0, 0)`. Optional numeric/boolean fields (`radius`,
-  `fixed`, `weight`, `charge`, `link_distance`, `gravity`, `collision_pad`,
-  `iterations`) may likewise be omitted or `null` to accept module defaults.
+  passing `0, 0` supplies explicit initial coordinates and initializes node
+  positions at `(0, 0)` (set `fixed: true` to pin a node in place). Optional
+  numeric/boolean fields (`radius`, `fixed`, `weight`, `charge`,
+  `link_distance`, `gravity`, `collision_pad`, `iterations`) may likewise be
+  omitted or `null` to accept module defaults.
 
 ```wodget
 record ForceRawNode {
   id: text;
   radius: number;
-  x: option<number>;   // omit or pass null for phyllotaxis seeding (0, 0 pins to origin)
-  y: option<number>;   // omit or pass null for phyllotaxis seeding (0, 0 pins to origin)
+  x: option<number>;   // omit or pass null for phyllotaxis seeding (0, 0 initializes at (0, 0))
+  y: option<number>;   // omit or pass null for phyllotaxis seeding (0, 0 initializes at (0, 0))
   fixed: bool;
 }
 record ForceRawLink {
@@ -803,6 +804,12 @@ const handle = await mount(document.getElementById('app'), {
       kind: 'wasm',
       url: '/platform-caps/sankey-layout-v1.wasm',
     },
+    // Multi-op bindings (such as platform.layout.hierarchy.v1) map operation names to op_ids via `opIds`:
+    // 'platform.layout.hierarchy.v1': {
+    //   kind: 'wasm',
+    //   url: '/platform-caps/hierarchy-layout-v1.wasm',
+    //   opIds: { compute_tree: 0, compute_cluster: 1, compute_sunburst: 2, compute_pack: 3 },
+    // },
     // Real backend API capabilities sit alongside seamlessly
     'sankey.scenario_api.v1': {
       kind: 'wasm',

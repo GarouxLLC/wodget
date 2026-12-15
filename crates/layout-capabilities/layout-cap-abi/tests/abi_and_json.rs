@@ -112,6 +112,10 @@ fn wasm_inspect_detects_imports_and_validates_built_modules() {
         "sankey_layout_v1.wasm",
         "treemap_layout_v1.wasm",
         "force_layout_v1.wasm",
+        "contour_layout_v1.wasm",
+        "hierarchy_layout_v1.wasm",
+        "chord_layout_v1.wasm",
+        "geo_project_layout_v1.wasm",
     ];
     let required_exports = [
         "memory",

@@ -220,6 +220,102 @@ fn hierarchy_pack_twelve_plus_siblings_non_overlap_and_enclosed() {
 }
 
 #[test]
+fn hierarchy_pack_extreme_value_scales_normalized_non_overlapping() {
+    let cases = [
+        ("tiny_1e-10", "1e-10", 4usize),
+        ("tiny_1e-20", "1e-20", 4usize),
+        ("large_1e22", "1e22", 8usize),
+        ("huge_5e307", "5e307", 3usize),
+    ];
+
+    for (label, val_str, count) in cases {
+        let mut items = String::from(r#"[{"id":"root","parent_id":"","value":0}"#);
+        for i in 0..count {
+            items.push_str(&format!(
+                r#",{{"id":"c{i}","parent_id":"root","value":{val_str}}}"#
+            ));
+        }
+        items.push(']');
+        let input =
+            format!(r#"{{"width":600,"height":600,"mode":"pack","padding":10,"items":{items}}}"#);
+        let (rc, out) = invoke_json(&input, handle);
+        assert_eq!(rc, STATUS_COMPLETE_OK, "{label}: {out}");
+        assert_no_non_finite_tokens(&out);
+
+        let parsed = parse(&out).unwrap();
+        let nodes = parsed.req_array("nodes").unwrap();
+        assert_eq!(nodes.len(), count + 1, "{label}: node count");
+
+        let root_cx = nodes[0].req_f64("cx").unwrap();
+        let root_cy = nodes[0].req_f64("cy").unwrap();
+        let root_r = nodes[0].req_f64("r").unwrap();
+        assert!(
+            root_r.is_finite() && root_r > 200.0 && root_r <= 290.01,
+            "{label}: expected full-scale root_r, got {root_r}"
+        );
+
+        let children = &nodes[1..];
+        for (i, ci) in children.iter().enumerate() {
+            let x1 = ci.req_f64("cx").unwrap();
+            let y1 = ci.req_f64("cy").unwrap();
+            let r1 = ci.req_f64("r").unwrap();
+            assert!(
+                x1.is_finite() && y1.is_finite() && r1.is_finite() && r1 > 0.0,
+                "{label}: child {i} invalid circle ({x1}, {y1}, {r1})"
+            );
+            let d_root = ((x1 - root_cx).powi(2) + (y1 - root_cy).powi(2)).sqrt();
+            assert!(
+                d_root + r1 <= root_r + 1e-2,
+                "{label}: child {i} overflows root: {} > {root_r}",
+                d_root + r1
+            );
+            for (j, cj) in children.iter().enumerate().skip(i + 1) {
+                let x2 = cj.req_f64("cx").unwrap();
+                let y2 = cj.req_f64("cy").unwrap();
+                let r2 = cj.req_f64("r").unwrap();
+                let dist = ((x1 - x2).powi(2) + (y1 - y2).powi(2)).sqrt();
+                assert!(
+                    dist + 0.05 >= r1 + r2,
+                    "{label}: children {i} and {j} overlap: dist={dist} < {}",
+                    r1 + r2
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hierarchy_sunburst_tiny_positive_values_preserve_angular_sweep() {
+    let input = r#"{
+        "width": 400,
+        "height": 400,
+        "mode": "sunburst",
+        "items": [
+            {"id": "root", "parent_id": "", "value": 0},
+            {"id": "a", "parent_id": "root", "value": 1e-10},
+            {"id": "b", "parent_id": "root", "value": 1e-10}
+        ]
+    }"#;
+    let (rc, out) = invoke_json(input, handle);
+    assert_eq!(rc, STATUS_COMPLETE_OK, "{out}");
+    assert_no_non_finite_tokens(&out);
+    let parsed = parse(&out).unwrap();
+    let nodes = parsed.req_array("nodes").unwrap();
+    assert_eq!(nodes.len(), 3);
+    for child in &nodes[1..] {
+        let sweep = child.req_f64("x1").unwrap() - child.req_f64("x0").unwrap();
+        assert!(
+            (sweep - std::f64::consts::PI).abs() < 0.01,
+            "expected ~PI sweep for equal tiny siblings, got {sweep}"
+        );
+        assert!(
+            child.req_str("arc_d").unwrap().starts_with("M "),
+            "expected non-empty arc_d"
+        );
+    }
+}
+
+#[test]
 fn hierarchy_numerical_hygiene_edge_cases() {
     let modes = ["tree", "cluster", "sunburst", "pack"];
     let payloads = [
