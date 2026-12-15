@@ -480,8 +480,18 @@ module {
     .sankey-ribbon {
       fill: none;
       cursor: pointer;
+      outline: none;
       opacity: 0.44;
       transition: opacity 150ms ease;
+    }
+
+    .sankey-ribbon:focus,
+    .sankey-ribbon:focus-visible {
+      outline: none;
+    }
+
+    .sankey-ribbon:focus-visible {
+      opacity: 0.96;
     }
 
     .sankey-ribbon:hover {
@@ -490,7 +500,18 @@ module {
 
     .sankey-node-group {
       cursor: pointer;
+      outline: none;
       transition: opacity 150ms ease;
+    }
+
+    .sankey-node-group:focus,
+    .sankey-node-group:focus-visible {
+      outline: none;
+    }
+
+    .sankey-node-group:focus-visible .sankey-node-rect {
+      stroke: #14191f;
+      stroke-width: 2.4;
     }
 
     .sankey-node-rect {
