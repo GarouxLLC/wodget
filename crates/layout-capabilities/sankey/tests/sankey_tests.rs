@@ -216,6 +216,28 @@ fn sankey_rejects_cycles_invalid_inputs_and_budgets() {
     let (rc, out) = invoke_json(&big, handle);
     assert_eq!(rc, STATUS_COMPLETE_ERR);
     assert_eq!(parse(&out).unwrap().req_str("code").unwrap(), "budget");
+
+    // Extreme-float flow sum overflow (1e308 + 1e308 -> Inf) -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":400,"height":200,"nodes":[{"id":"a","stage":0},{"id":"b","stage":1},{"id":"c","stage":1}],"links":[{"id":"l1","source":"a","target":"b","value":1e308},{"id":"l2","source":"a","target":"c","value":1e308}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
+
+    // Extreme-float column sum overflow -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":400,"height":200,"nodes":[{"id":"a1","stage":0},{"id":"a2","stage":0},{"id":"b1","stage":1},{"id":"b2","stage":1}],"links":[{"id":"l1","source":"a1","target":"b1","value":1e308},{"id":"l2","source":"a2","target":"b2","value":1e308}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
 }
 
 #[test]

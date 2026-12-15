@@ -149,3 +149,113 @@ fn wasm_inspect_detects_imports_and_validates_built_modules() {
         }
     }
 }
+
+#[test]
+fn json_parse_leading_fractional_zeros() {
+    let cases: [(&str, f64); 7] = [
+        ("0.05", 0.05),
+        ("0.001", 0.001),
+        ("-0.00025", -0.00025),
+        ("0.005e-2", 0.00005),
+        ("0.0000", 0.0),
+        ("1.005", 1.005),
+        ("0.0000001", 0.0000001),
+    ];
+    for (src, expected) in cases {
+        let val = parse(src).unwrap_or_else(|e| panic!("failed to parse {src}: {e:?}"));
+        let got = val.as_f64().expect("number");
+        let tol = (expected.abs() * 1e-12).max(1e-15);
+        assert!(
+            (got - expected).abs() <= tol,
+            "src={src}: expected {expected}, got {got}"
+        );
+    }
+}
+
+#[test]
+fn json_object_duplicate_keys_last_wins_and_large_object_linear() {
+    let dup = parse(r#"{"a":1,"b":2,"a":3,"b":4,"a":5}"#).expect("parse dup keys");
+    assert_eq!(dup.req_i64("a").unwrap(), 5);
+    assert_eq!(dup.req_i64("b").unwrap(), 4);
+
+    // 20,000 distinct keys should parse quickly in O(K) time (well under node limit).
+    let mut big = String::with_capacity(20_000 * 14);
+    big.push('{');
+    for i in 0..20_000 {
+        if i > 0 {
+            big.push(',');
+        }
+        big.push('"');
+        big.push('k');
+        big.push_str(&i.to_string());
+        big.push_str("\":");
+        big.push_str(&i.to_string());
+    }
+    big.push('}');
+    let parsed = parse(&big).expect("parse 20k-key object");
+    assert_eq!(parsed.req_i64("k0").unwrap(), 0);
+    assert_eq!(parsed.req_i64("k19999").unwrap(), 19_999);
+}
+
+#[test]
+fn wasm_inspect_rejects_malformed_sections() {
+    // sec_id = 2 (Import), sec_len = 0, followed by a valid custom section.
+    // Without section slicing, read_varu32 could read past sec_end into the next section.
+    let mut bad_zero_len_import = Vec::new();
+    bad_zero_len_import.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+    bad_zero_len_import.extend_from_slice(&[2, 0]);
+    bad_zero_len_import.extend_from_slice(&[0, 1, 0]);
+    assert!(
+        inspect_wasm_binary(&bad_zero_len_import).is_err(),
+        "empty import section (missing count) must fail"
+    );
+
+    // Import section with trailing garbage byte after 0-count.
+    let mut trailing_import = Vec::new();
+    trailing_import.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+    trailing_import.extend_from_slice(&[2, 2, 0, 0xff]);
+    assert!(
+        inspect_wasm_binary(&trailing_import).is_err(),
+        "import section with trailing bytes must fail"
+    );
+
+    // Export section with sec_len = 0 followed by trailing section.
+    let mut bad_zero_len_export = Vec::new();
+    bad_zero_len_export.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+    bad_zero_len_export.extend_from_slice(&[7, 0, 0, 1, 0]);
+    assert!(
+        inspect_wasm_binary(&bad_zero_len_export).is_err(),
+        "empty export section must fail"
+    );
+
+    // Export section with trailing garbage byte.
+    let mut trailing_export = Vec::new();
+    trailing_export.extend_from_slice(b"\0asm\x01\x00\x00\x00");
+    trailing_export.extend_from_slice(&[7, 2, 0, 0xaa]);
+    assert!(
+        inspect_wasm_binary(&trailing_export).is_err(),
+        "export section with trailing bytes must fail"
+    );
+}
+
+#[test]
+fn cap_error_to_json_never_truncates_into_invalid_json() {
+    let huge_ascii = CapError::invalid("x".repeat(10_000));
+    let json1 = huge_ascii.to_json();
+    let parsed1 = parse(&json1).expect("oversized ASCII error must still be valid JSON");
+    assert_eq!(parsed1.req_str("code").unwrap(), "invalid_input");
+    assert!(!parsed1.req_str("message").unwrap().is_empty());
+
+    // Control chars expand 6x (`\u0001`), overflowing 4096 bytes even for 1000 chars.
+    let ctrl_bomb = CapError::budget("\x01".repeat(1_000));
+    let json2 = ctrl_bomb.to_json();
+    let parsed2 = parse(&json2).expect("control-char bomb error must still be valid JSON");
+    assert_eq!(parsed2.req_str("code").unwrap(), "budget");
+    assert!(!parsed2.req_str("message").unwrap().is_empty());
+
+    // Multibyte UTF-8 characters near truncation boundary.
+    let utf8_huge = CapError::invalid("\u{1F600}".repeat(2_000));
+    let json3 = utf8_huge.to_json();
+    let parsed3 = parse(&json3).expect("multibyte UTF-8 oversized error must be valid JSON");
+    assert_eq!(parsed3.req_str("code").unwrap(), "invalid_input");
+}

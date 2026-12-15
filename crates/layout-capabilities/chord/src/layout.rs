@@ -127,8 +127,14 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
             f_set(&mut matrix, i * n + j, v);
             row_sum += v;
         }
+        if !row_sum.is_finite() {
+            return Err(CapError::invalid("matrix row sum overflow"));
+        }
         f_set(&mut group_sums, i, row_sum);
         grand_total += row_sum;
+        if !grand_total.is_finite() {
+            return Err(CapError::invalid("matrix grand total overflow"));
+        }
     }
 
     let cx = width * 0.5;
@@ -351,7 +357,11 @@ fn write_ribbon_path(
     out.push(',');
     fmt_num(out, sy0);
 
-    if s_sweep > 1e-6 {
+    if s_sweep >= TWO_PI - 1e-5 {
+        let (sxm, sym) = polar(cx, cy, r, sa0 + PI);
+        push_arc(out, r, false, true, sxm, sym);
+        push_arc(out, r, false, true, sx1, sy1);
+    } else if s_sweep > 1e-6 {
         push_arc(out, r, s_sweep > PI, true, sx1, sy1);
     }
 
@@ -366,7 +376,11 @@ fn write_ribbon_path(
     let t_sweep = ta1 - ta0;
 
     push_quad(out, cx, cy, tx0, ty0);
-    if t_sweep > 1e-6 {
+    if t_sweep >= TWO_PI - 1e-5 {
+        let (txm, tym) = polar(cx, cy, r, ta0 + PI);
+        push_arc(out, r, false, true, txm, tym);
+        push_arc(out, r, false, true, tx1, ty1);
+    } else if t_sweep > 1e-6 {
         push_arc(out, r, t_sweep > PI, true, tx1, ty1);
     }
     push_quad(out, cx, cy, sx0, sy0);

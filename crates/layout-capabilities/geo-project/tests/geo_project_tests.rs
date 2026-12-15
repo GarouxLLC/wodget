@@ -169,6 +169,46 @@ fn geo_project_rejects_invalid_inputs_and_budgets() {
 }
 
 #[test]
+fn geo_project_rdp_adversarial_alternating_ring_and_overflow_guard() {
+    // 50,000-vertex adversarial alternating ring through full ABI handler.
+    let mut ring = String::with_capacity(50_000 * 10 + 128);
+    ring.push_str(
+        r#"{"width":800,"height":400,"projection":"mercator","simplify_tolerance":0.001,"features":[{"id":"saw","rings":[["#,
+    );
+    for i in 0..50_000usize {
+        if i > 0 {
+            ring.push(',');
+        }
+        let y = if i % 2 == 0 { 0 } else { 50 };
+        ring.push('[');
+        ring.push_str(&i.to_string());
+        ring.push(',');
+        ring.push_str(&y.to_string());
+        ring.push(']');
+    }
+    ring.push_str("]]}]}");
+    let (rc, out) = invoke_json(&ring, handle);
+    assert_eq!(rc, STATUS_COMPLETE_OK, "adversarial ring failed: {out}");
+    assert_no_non_finite_tokens(&out);
+    let parsed = parse(&out).unwrap();
+    let d = parsed.req_array("features").unwrap()[0]
+        .req_str("path_d")
+        .unwrap();
+    assert!(d.starts_with("M "));
+
+    // Extreme-float coordinate difference overflow (1e308 - (-1e308) -> Inf) -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":600,"height":400,"projection":"mercator","center_lon":-1e308,"features":[{"id":"ovf","rings":[[[1e308,0],[1e308,10],[0,10]]]}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
+}
+
+#[test]
 fn geo_project_c_abi_and_wasm_inspection() {
     assert_eq!(cap_abi_version(), ABI_VERSION);
     assert_eq!(cap_input_ptr(u32::MAX), 0);

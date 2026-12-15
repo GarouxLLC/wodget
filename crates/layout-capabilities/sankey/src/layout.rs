@@ -242,6 +242,9 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
                     .sum()
             })
             .unwrap_or(0.0);
+        if !in_sum.is_finite() || !out_sum.is_finite() {
+            return Err(CapError::invalid("flow value sum overflow"));
+        }
         f_set(&mut node_values, i, in_sum.max(out_sum));
     }
 
@@ -274,6 +277,9 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
     for (c, col) in columns.iter().enumerate() {
         let count = col.len();
         let col_val: f64 = col.iter().map(|&u| f_at(&node_values, u)).sum();
+        if !col_val.is_finite() {
+            return Err(CapError::invalid("flow value sum overflow"));
+        }
         let gaps = count.saturating_sub(1) as f64;
         let pad = if count <= 1 {
             0.0
@@ -322,33 +328,15 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
 
             for c in 1..num_cols {
                 if let Some(col) = columns.get_mut(c) {
-                    for &v in col.iter() {
-                        let mut weighted = 0.0_f64;
-                        let mut total_w = 0.0_f64;
-                        if let Some(ins) = in_links.get(v) {
-                            for &li in ins {
-                                if let Some(link) = links.get(li)
-                                    && link.value > 0.0
-                                {
-                                    let sc = f_at(&node_y, link.source)
-                                        + f_at(&node_h, link.source) * 0.5;
-                                    weighted += sc * link.value;
-                                    total_w += link.value;
-                                }
-                            }
-                        }
-                        if total_w > 0.0 {
-                            let desired = weighted / total_w;
-                            let cur = f_at(&node_y, v) + f_at(&node_h, v) * 0.5;
-                            let next_y = f_at(&node_y, v) + (desired - cur) * alpha;
-                            f_set(&mut node_y, v, next_y);
-                        }
-                    }
-                    sort_column_by_center(col, &node_y, &node_h);
-                    resolve_column_collisions(
+                    relax_column(
                         col,
+                        &in_links,
+                        &links,
+                        true,
                         &mut node_y,
                         &node_h,
+                        ky,
+                        alpha,
                         f_at(&col_pads, c),
                         height,
                     );
@@ -357,33 +345,15 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
 
             for c in (0..(num_cols - 1)).rev() {
                 if let Some(col) = columns.get_mut(c) {
-                    for &u in col.iter() {
-                        let mut weighted = 0.0_f64;
-                        let mut total_w = 0.0_f64;
-                        if let Some(outs) = out_links.get(u) {
-                            for &li in outs {
-                                if let Some(link) = links.get(li)
-                                    && link.value > 0.0
-                                {
-                                    let tc = f_at(&node_y, link.target)
-                                        + f_at(&node_h, link.target) * 0.5;
-                                    weighted += tc * link.value;
-                                    total_w += link.value;
-                                }
-                            }
-                        }
-                        if total_w > 0.0 {
-                            let desired = weighted / total_w;
-                            let cur = f_at(&node_y, u) + f_at(&node_h, u) * 0.5;
-                            let next_y = f_at(&node_y, u) + (desired - cur) * alpha;
-                            f_set(&mut node_y, u, next_y);
-                        }
-                    }
-                    sort_column_by_center(col, &node_y, &node_h);
-                    resolve_column_collisions(
+                    relax_column(
                         col,
+                        &out_links,
+                        &links,
+                        false,
                         &mut node_y,
                         &node_h,
+                        ky,
+                        alpha,
                         f_at(&col_pads, c),
                         height,
                     );
@@ -503,7 +473,7 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
         let x1 = f_at(&node_x, link.target);
         let y0 = f_at(&link_y0, li);
         let y1 = f_at(&link_y1, li);
-        let cx = (x0 + x1) * 0.5;
+        let cx = x0 + (x1 - x0) * 0.5;
 
         path_buf.clear();
         path_buf.push_str("M ");
@@ -554,6 +524,51 @@ fn cmp_f64(a: f64, b: f64) -> Ordering {
     } else {
         Ordering::Equal
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn relax_column(
+    col: &mut [usize],
+    adj: &[Vec<usize>],
+    links: &[RawLink<'_>],
+    use_source: bool,
+    node_y: &mut [f64],
+    node_h: &[f64],
+    ky: f64,
+    alpha: f64,
+    pad: f64,
+    height: f64,
+) {
+    for &u in col.iter() {
+        let mut weighted = 0.0_f64;
+        let mut total_w = 0.0_f64;
+        if let Some(list) = adj.get(u) {
+            for &li in list {
+                if let Some(link) = links.get(li)
+                    && link.value > 0.0
+                {
+                    let nb = if use_source { link.source } else { link.target };
+                    let center = f_at(node_y, nb) + f_at(node_h, nb) * 0.5;
+                    let w = if ky > 0.0 {
+                        link.value * ky
+                    } else {
+                        link.value
+                    };
+                    weighted += center * w;
+                    total_w += w;
+                }
+            }
+        }
+        if total_w > 0.0 && total_w.is_finite() && weighted.is_finite() {
+            let desired = weighted / total_w;
+            let cur = f_at(node_y, u) + f_at(node_h, u) * 0.5;
+            let next_y = f_at(node_y, u) + (desired - cur) * alpha;
+            f_set(node_y, u, next_y);
+        }
+    }
+    sort_column_by_center(col, node_y, node_h);
+    resolve_column_collisions(col, node_y, node_h, pad, height);
 }
 
 fn sort_column_by_center(col: &mut [usize], node_y: &[f64], node_h: &[f64]) {

@@ -7,6 +7,7 @@ use layout_cap_abi::{CapError, JsonVal, JsonWriter, fmt_num};
 
 pub const MAX_FEATURES: usize = 1_000;
 pub const MAX_VERTICES: usize = 50_000;
+const MAX_RDP_EVALS: usize = 2_000_000;
 
 const DEG_TO_RAD: f64 = PI / 180.0;
 const EPS: f64 = 1e-9;
@@ -61,7 +62,7 @@ fn cos_f64(x: f64) -> f64 {
 
 #[inline(always)]
 fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
-    if v < lo {
+    if v.is_nan() || v < lo {
         lo
     } else if v > hi {
         hi
@@ -185,6 +186,9 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
         for ring in &mut feat.rings {
             for pt in ring.iter_mut() {
                 let (px, py) = project_point(projection, pt.x, pt.y, center_lon, center_lat);
+                if !px.is_finite() || !py.is_finite() {
+                    return Err(CapError::invalid("projected coordinate overflow"));
+                }
                 pt.x = px;
                 pt.y = py;
                 if px < p_min_x {
@@ -212,6 +216,11 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
     let (scale, tx, ty) = if fit_extent {
         let dx = p_max_x - p_min_x;
         let dy = p_max_y - p_min_y;
+        let sum_x = p_min_x + p_max_x;
+        let sum_y = p_min_y + p_max_y;
+        if !dx.is_finite() || !dy.is_finite() || !sum_x.is_finite() || !sum_y.is_finite() {
+            return Err(CapError::invalid("projected bounding span overflow"));
+        }
         let s = if dx <= EPS && dy <= EPS {
             1.0
         } else if dx <= EPS {
@@ -221,9 +230,13 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
         } else {
             (avail_w / dx).min(avail_h / dy)
         };
-        let cx_p = 0.5 * (p_min_x + p_max_x);
-        let cy_p = 0.5 * (p_min_y + p_max_y);
-        (s, width * 0.5 - cx_p * s, height * 0.5 - cy_p * s)
+        let cx_p = 0.5 * sum_x;
+        let cy_p = 0.5 * sum_y;
+        let res = (s, width * 0.5 - cx_p * s, height * 0.5 - cy_p * s);
+        if !res.0.is_finite() || !res.1.is_finite() || !res.2.is_finite() {
+            return Err(CapError::invalid("viewport transform overflow"));
+        }
+        res
     } else {
         let s = avail_w.min(avail_h) / (2.0 * PI);
         (s, width * 0.5, height * 0.5)
@@ -234,15 +247,19 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
     let mut out_min_y = f64::INFINITY;
     let mut out_max_x = f64::NEG_INFINITY;
     let mut out_max_y = f64::NEG_INFINITY;
+    let mut rdp_evals = 0usize;
 
     for feat in &mut features {
         for ring in &mut feat.rings {
             for pt in ring.iter_mut() {
                 pt.x = pt.x * scale + tx;
                 pt.y = pt.y * scale + ty;
+                if !pt.x.is_finite() || !pt.y.is_finite() {
+                    return Err(CapError::invalid("viewport coordinate overflow"));
+                }
             }
             if simplify_tol > 0.0 && ring.len() > 3 {
-                *ring = simplify_rdp(ring, simplify_tol);
+                *ring = simplify_rdp(ring, simplify_tol, &mut rdp_evals);
             }
             for pt in ring.iter() {
                 if pt.x < out_min_x {
@@ -460,7 +477,7 @@ fn albers_conic(
     (rho * sin_f64(theta), -(rho0 - rho * cos_f64(theta)))
 }
 
-fn simplify_rdp(ring: &[Pt], tol: f64) -> Vec<Pt> {
+fn simplify_rdp(ring: &[Pt], tol: f64, evals: &mut usize) -> Vec<Pt> {
     let mut m = ring.len();
     if m >= 2
         && let (Some(first), Some(last)) = (ring.first(), ring.last())
@@ -482,11 +499,23 @@ fn simplify_rdp(ring: &[Pt], tol: f64) -> Vec<Pt> {
         *e = true;
     }
 
+    let fallback_stride = (m / 512).max(1);
     let mut stack: Vec<(usize, usize)> = Vec::with_capacity(64);
     stack.push((0, m - 1));
 
     while let Some((start, end)) = stack.pop() {
         if end <= start + 1 {
+            continue;
+        }
+        // Bound worst-case O(N^2) RDP evaluations deterministically.
+        if *evals >= MAX_RDP_EVALS {
+            let mut idx = start.saturating_add(fallback_stride);
+            while idx < end {
+                if let Some(slot) = keep.get_mut(idx) {
+                    *slot = true;
+                }
+                idx = idx.saturating_add(fallback_stride);
+            }
             continue;
         }
         let Some(&a) = ring.get(start) else {
@@ -495,6 +524,7 @@ fn simplify_rdp(ring: &[Pt], tol: f64) -> Vec<Pt> {
         let Some(&b) = ring.get(end) else {
             continue;
         };
+        *evals = evals.saturating_add(end - start - 1);
         let mut best_idx = start;
         let mut best_d2 = -1.0_f64;
         for idx in (start + 1)..end {
@@ -636,5 +666,42 @@ fn feature_centroid(rings: &[Vec<Pt>]) -> (f64, f64) {
         (sum_x / count as f64, sum_y / count as f64)
     } else {
         (0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_f64_handles_nan_and_infinities() {
+        assert_eq!(clamp_f64(f64::NAN, -1.0, 1.0), -1.0);
+        assert_eq!(clamp_f64(f64::NEG_INFINITY, -1.0, 1.0), -1.0);
+        assert_eq!(clamp_f64(f64::INFINITY, -1.0, 1.0), 1.0);
+        assert_eq!(clamp_f64(0.25, -1.0, 1.0), 0.25);
+    }
+
+    #[test]
+    fn simplify_rdp_adversarial_50k_alternating_ring_bounded() {
+        // Adversarial monotone sawtooth with 50,000 vertices where the farthest point
+        // from each chord sits near the boundary, triggering O(N^2) without an eval budget.
+        let mut ring = Vec::with_capacity(MAX_VERTICES);
+        for i in 0..MAX_VERTICES {
+            let x = i as f64;
+            let y = if i % 2 == 0 {
+                0.0
+            } else {
+                // Strictly decreasing spike height forces splits at start + 1 every step.
+                1000.0 - (i as f64) * 0.01
+            };
+            ring.push(Pt { x, y });
+        }
+        let mut evals = 0usize;
+        let out = simplify_rdp(&ring, 0.001, &mut evals);
+        assert!(out.len() >= 3 && out.len() <= MAX_VERTICES);
+        assert!(
+            evals <= MAX_RDP_EVALS + MAX_VERTICES,
+            "RDP exceeded eval budget: evals={evals}"
+        );
     }
 }

@@ -85,6 +85,7 @@ impl JsonVal {
     pub fn get(&self, key: &str) -> Option<&JsonVal> {
         self.as_object()?
             .iter()
+            .rev()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
     }
@@ -835,6 +836,9 @@ impl<'a> Parser<'a> {
 
         let mut feed_digit = |d: u8, is_frac: bool| {
             if sig_digits == 0 && d == 0 {
+                if is_frac {
+                    exp10 = exp10.saturating_sub(1);
+                }
                 return;
             }
             if sig_digits < 18 {
@@ -947,16 +951,13 @@ impl<'a> Parser<'a> {
                 return Err(JsonError::Syntax);
             }
             let key = self.parse_string()?;
+            self.bump_node()?;
             self.skip_ws();
             if self.next() != Some(b':') {
                 return Err(JsonError::Syntax);
             }
             let val = self.parse_value(depth)?;
-            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == &key) {
-                *slot = val;
-            } else {
-                fields.push((key, val));
-            }
+            fields.push((key, val));
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,

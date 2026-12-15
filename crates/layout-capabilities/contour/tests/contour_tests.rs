@@ -189,6 +189,39 @@ fn contour_budget_and_validation_errors() {
         parse(&out).unwrap().req_str("code").unwrap(),
         "invalid_input"
     );
+
+    // Extreme-float grid value span overflow (-1e308 to 1e308) -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":400,"height":400,"cols":2,"rows":2,"values":[-1e308,1e308,0,0]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
+
+    // Extreme-float KDE weight sum overflow (1e308 + 1e308) -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":400,"height":400,"mode":"kde","cols":8,"rows":8,"points":[{"x":100,"y":100,"weight":1e308},{"x":100,"y":100,"weight":1e308}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
+
+    // Extreme-float KDE domain span overflow -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":400,"height":400,"mode":"kde","x_min":-1e308,"x_max":1e308,"points":[{"x":0,"y":0}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
 }
 
 #[test]
