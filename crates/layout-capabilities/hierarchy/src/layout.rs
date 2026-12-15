@@ -851,7 +851,7 @@ fn layout_sunburst(
         while c != NONE {
             let next_c = if let Some(cn) = nodes.get_mut(c) {
                 let next = cursor
-                    + if child_sum > EPS {
+                    + if child_sum > 0.0 {
                         span * (cn.weight / child_sum)
                     } else {
                         0.0
@@ -1009,7 +1009,12 @@ fn layout_pack(
 
     let root_r = nodes.get(root_idx).map(|n| n.r).unwrap_or(0.0);
     let target_r = (0.5 * width.min(height) - padding).max(0.0);
-    let scale = if root_r > EPS { target_r / root_r } else { 0.0 };
+    let scale = if root_r > 0.0 && root_r.is_finite() {
+        let s = target_r / root_r;
+        if s.is_finite() { s } else { 0.0 }
+    } else {
+        0.0
+    };
 
     if let Some(root) = nodes.get_mut(root_idx) {
         root.x = width * 0.5;
@@ -1043,7 +1048,7 @@ fn layout_pack(
     out.end_obj();
 }
 
-#[inline(always)]
+#[inline(never)]
 fn circle_of(nodes: &[Node<'_>], order: &[usize], pos: usize) -> Circle {
     nodes
         .get(u_at(order, pos))
@@ -1055,7 +1060,7 @@ fn circle_of(nodes: &[Node<'_>], order: &[usize], pos: usize) -> Circle {
         .unwrap_or_default()
 }
 
-#[inline(always)]
+#[inline(never)]
 fn set_pos(nodes: &mut [Node<'_>], order: &[usize], pos: usize, x: f64, y: f64) {
     if let Some(n) = nodes.get_mut(u_at(order, pos)) {
         n.x = x;
@@ -1069,127 +1074,153 @@ fn pack_siblings(nodes: &mut [Node<'_>], order: &[usize]) -> Circle {
     if n == 0 {
         return Circle::default();
     }
+    let max_r = circle_of(nodes, order, 0).r;
+    if !max_r.is_finite() || max_r <= 0.0 {
+        for pos in 0..n {
+            set_pos(nodes, order, pos, 0.0, 0.0);
+        }
+        return Circle::default();
+    }
     if n == 1 {
         set_pos(nodes, order, 0, 0.0, 0.0);
         return circle_of(nodes, order, 0);
+    }
+
+    for &u in order {
+        if let Some(nd) = nodes.get_mut(u) {
+            nd.r /= max_r;
+        }
     }
 
     let r0 = circle_of(nodes, order, 0).r;
     let r1 = circle_of(nodes, order, 1).r;
     set_pos(nodes, order, 0, -r1, 0.0);
     set_pos(nodes, order, 1, r0, 0.0);
-    if n == 2 {
-        return Circle {
+    let enc = if n == 2 {
+        Circle {
             x: 0.0,
             y: 0.0,
             r: r0 + r1,
+        }
+    } else {
+        let c0 = circle_of(nodes, order, 0);
+        let c1 = circle_of(nodes, order, 1);
+        let mut c2 = circle_of(nodes, order, 2);
+        place_tangent(c1, c0, &mut c2);
+        set_pos(nodes, order, 2, c2.x, c2.y);
+
+        let set_chain = |nodes: &mut [Node<'_>], from: usize, to: usize| {
+            if let Some(nf) = nodes.get_mut(u_at(order, from)) {
+                nf.thread = to;
+            }
+            if let Some(nt) = nodes.get_mut(u_at(order, to)) {
+                nt.ancestor = from;
+            }
         };
-    }
+        let next_of = |nodes: &[Node<'_>], pos: usize| -> usize {
+            nodes.get(u_at(order, pos)).map(|n| n.thread).unwrap_or(0)
+        };
+        let prev_of = |nodes: &[Node<'_>], pos: usize| -> usize {
+            nodes.get(u_at(order, pos)).map(|n| n.ancestor).unwrap_or(0)
+        };
 
-    let c0 = circle_of(nodes, order, 0);
-    let c1 = circle_of(nodes, order, 1);
-    let mut c2 = circle_of(nodes, order, 2);
-    place_tangent(c1, c0, &mut c2);
-    set_pos(nodes, order, 2, c2.x, c2.y);
+        set_chain(nodes, 0, 2);
+        set_chain(nodes, 2, 1);
+        set_chain(nodes, 1, 0);
 
-    let set_chain = |nodes: &mut [Node<'_>], from: usize, to: usize| {
-        if let Some(nf) = nodes.get_mut(u_at(order, from)) {
-            nf.thread = to;
-        }
-        if let Some(nt) = nodes.get_mut(u_at(order, to)) {
-            nt.ancestor = from;
-        }
-    };
-    let next_of = |nodes: &[Node<'_>], pos: usize| -> usize {
-        nodes.get(u_at(order, pos)).map(|n| n.thread).unwrap_or(0)
-    };
-    let prev_of = |nodes: &[Node<'_>], pos: usize| -> usize {
-        nodes.get(u_at(order, pos)).map(|n| n.ancestor).unwrap_or(0)
-    };
+        let mut a = 0usize;
+        let mut b = 2usize;
 
-    set_chain(nodes, 0, 2);
-    set_chain(nodes, 2, 1);
-    set_chain(nodes, 1, 0);
+        let mut i = 3usize;
+        let mut guard = 0usize;
+        let max_guard = n * 8 + 32;
+        while i < n && guard < max_guard {
+            guard += 1;
+            let ca = circle_of(nodes, order, a);
+            let cb = circle_of(nodes, order, b);
+            let mut ci = circle_of(nodes, order, i);
+            place_tangent(cb, ca, &mut ci);
+            set_pos(nodes, order, i, ci.x, ci.y);
 
-    let mut a = 0usize;
-    let mut b = 2usize;
+            let mut j = next_of(nodes, b);
+            let mut k = prev_of(nodes, a);
+            let mut sj = cb.r;
+            let mut sk = ca.r;
+            let mut hit = 0u8;
 
-    let mut i = 3usize;
-    let mut guard = 0usize;
-    let max_guard = n * 8 + 32;
-    while i < n && guard < max_guard {
-        guard += 1;
-        let ca = circle_of(nodes, order, a);
-        let cb = circle_of(nodes, order, b);
-        let mut ci = circle_of(nodes, order, i);
-        place_tangent(cb, ca, &mut ci);
-        set_pos(nodes, order, i, ci.x, ci.y);
-
-        let mut j = next_of(nodes, b);
-        let mut k = prev_of(nodes, a);
-        let mut sj = cb.r;
-        let mut sk = ca.r;
-        let mut hit = 0u8;
-
-        let mut scan_steps = 0usize;
-        while scan_steps <= n {
-            scan_steps += 1;
-            if sj <= sk {
-                let cj = circle_of(nodes, order, j);
-                if circles_intersect(cj, ci) {
-                    hit = 1;
+            let mut scan_steps = 0usize;
+            while scan_steps <= n {
+                scan_steps += 1;
+                if sj <= sk {
+                    let cj = circle_of(nodes, order, j);
+                    if circles_intersect(cj, ci) {
+                        hit = 1;
+                        break;
+                    }
+                    sj += cj.r;
+                    j = next_of(nodes, j);
+                } else {
+                    let ck = circle_of(nodes, order, k);
+                    if circles_intersect(ck, ci) {
+                        hit = 2;
+                        break;
+                    }
+                    sk += ck.r;
+                    k = prev_of(nodes, k);
+                }
+                if j == next_of(nodes, k) {
                     break;
                 }
-                sj += cj.r;
-                j = next_of(nodes, j);
-            } else {
-                let ck = circle_of(nodes, order, k);
-                if circles_intersect(ck, ci) {
-                    hit = 2;
-                    break;
+            }
+
+            if hit == 1 {
+                set_chain(nodes, a, j);
+                b = j;
+                continue;
+            }
+            if hit == 2 {
+                set_chain(nodes, k, b);
+                a = k;
+                continue;
+            }
+
+            set_chain(nodes, a, i);
+            set_chain(nodes, i, b);
+
+            let mut best_a = a;
+            let mut best_score = pair_score(nodes, order, a, next_of(nodes, a));
+            let mut cur = next_of(nodes, a);
+            let mut walk_steps = 0usize;
+            while cur != a && walk_steps <= n {
+                walk_steps += 1;
+                let nxt = next_of(nodes, cur);
+                let sc = pair_score(nodes, order, cur, nxt);
+                if sc < best_score {
+                    best_score = sc;
+                    best_a = cur;
                 }
-                sk += ck.r;
-                k = prev_of(nodes, k);
+                cur = nxt;
             }
-            if j == next_of(nodes, k) {
-                break;
-            }
+            a = best_a;
+            b = next_of(nodes, a);
+            i += 1;
         }
 
-        if hit == 1 {
-            set_chain(nodes, a, j);
-            b = j;
-            continue;
-        }
-        if hit == 2 {
-            set_chain(nodes, k, b);
-            a = k;
-            continue;
-        }
+        enclose_circles(nodes, order)
+    };
 
-        set_chain(nodes, a, i);
-        set_chain(nodes, i, b);
-
-        let mut best_a = a;
-        let mut best_score = pair_score(nodes, order, a, next_of(nodes, a));
-        let mut cur = next_of(nodes, a);
-        let mut walk_steps = 0usize;
-        while cur != a && walk_steps <= n {
-            walk_steps += 1;
-            let nxt = next_of(nodes, cur);
-            let sc = pair_score(nodes, order, cur, nxt);
-            if sc < best_score {
-                best_score = sc;
-                best_a = cur;
-            }
-            cur = nxt;
+    for &u in order {
+        if let Some(nd) = nodes.get_mut(u) {
+            nd.x *= max_r;
+            nd.y *= max_r;
+            nd.r *= max_r;
         }
-        a = best_a;
-        b = next_of(nodes, a);
-        i += 1;
     }
-
-    enclose_circles(nodes, order)
+    Circle {
+        x: enc.x * max_r,
+        y: enc.y * max_r,
+        r: enc.r * max_r,
+    }
 }
 
 #[inline(never)]
@@ -1361,6 +1392,62 @@ mod tests {
                         dist + 1e-6 >= ci.r + cj.r,
                         "{label}: circles {i} and {j} overlap: dist={dist} < r_i+r_j={}",
                         ci.r + cj.r
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pack_siblings_extreme_scales_full_precision_non_overlapping() {
+        let cases = [
+            ("tiny_1e-10", 1e-10_f64, 4usize),
+            ("tiny_1e-20", 1e-20_f64, 4usize),
+            ("large_1e22", 1e22_f64, 8usize),
+            ("huge_5e307", 5e307_f64, 3usize),
+        ];
+        let target_r = 290.0_f64;
+
+        for (label, value, count) in cases {
+            let radii = vec![value.sqrt(); count];
+            let mut nodes = make_pack_nodes(&radii);
+            let order: Vec<usize> = (0..nodes.len()).collect();
+            let enc = pack_siblings(&mut nodes, &order);
+            assert!(
+                enc.r.is_finite() && enc.r > 0.0,
+                "{label}: bad enc.r={}",
+                enc.r
+            );
+
+            let scale = target_r / enc.r;
+            assert!(
+                scale.is_finite() && scale > 0.0,
+                "{label}: bad scale={scale}"
+            );
+
+            for (i, ci) in nodes.iter().enumerate() {
+                let xi = (ci.x - enc.x) * scale;
+                let yi = (ci.y - enc.y) * scale;
+                let ri = ci.r * scale;
+                assert!(
+                    xi.is_finite() && yi.is_finite() && ri.is_finite() && ri > 0.0,
+                    "{label}: circle {i} non-finite or collapsed"
+                );
+                let d_enc = (xi * xi + yi * yi).sqrt();
+                assert!(
+                    d_enc + ri <= target_r + 1e-4,
+                    "{label}: circle {i} exceeds target_r: {} > {target_r}",
+                    d_enc + ri
+                );
+                for (j, cj) in nodes.iter().enumerate().skip(i + 1) {
+                    let xj = (cj.x - enc.x) * scale;
+                    let yj = (cj.y - enc.y) * scale;
+                    let rj = cj.r * scale;
+                    let dist = ((xi - xj).powi(2) + (yi - yj).powi(2)).sqrt();
+                    assert!(
+                        dist + 1e-4 >= ri + rj,
+                        "{label}: circles {i} and {j} overlap: dist={dist} < {}",
+                        ri + rj
                     );
                 }
             }

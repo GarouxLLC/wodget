@@ -230,7 +230,7 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
         h: (height - 2.0 * padding_outer).max(0.0),
     };
 
-    tile_children(&roots, outer_rect, 0, tiling, padding_inner, &mut items);
+    tile_children(&roots, outer_rect, 0, tiling, padding_inner, &mut items)?;
 
     let mut queue: Vec<usize> = roots;
     let mut head = 0usize;
@@ -253,7 +253,7 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
             tiling,
             padding_inner,
             &mut items,
-        );
+        )?;
         queue.extend(children);
     }
 
@@ -345,15 +345,15 @@ fn tile_children(
     mode: TilingMode,
     padding_inner: f64,
     items: &mut [Item<'_>],
-) {
+) -> Result<(), CapError> {
     if children.is_empty() {
-        return;
+        return Ok(());
     }
     if children.len() == 1 {
         if let Some(it) = children.first().and_then(|&c| items.get_mut(c)) {
             it.rect = rect;
         }
-        return;
+        return Ok(());
     }
     if rect.w <= 0.0 || rect.h <= 0.0 {
         for &c in children {
@@ -366,7 +366,7 @@ fn tile_children(
                 };
             }
         }
-        return;
+        return Ok(());
     }
 
     let half_pad = padding_inner * 0.5;
@@ -376,6 +376,9 @@ fn tile_children(
         w: rect.w + padding_inner,
         h: rect.h + padding_inner,
     };
+    if !(work_rect.w * work_rect.h).is_finite() {
+        return Err(CapError::invalid("treemap work area overflow"));
+    }
 
     let mut ordered: Vec<usize> = children.to_vec();
     if mode != TilingMode::SliceDice {
@@ -402,7 +405,7 @@ fn tile_children(
                 };
             }
         }
-        return;
+        return Ok(());
     }
 
     match mode {
@@ -437,14 +440,14 @@ fn tile_children(
             }
         }
     }
+    Ok(())
 }
 
 fn tile_squarify(ordered: &[usize], total_val: f64, rect: Rect, items: &mut [Item<'_>]) {
     let total_area = rect.w * rect.h;
-    let scale = total_area / total_val;
     let areas: Vec<f64> = ordered
         .iter()
-        .map(|&c| items.get(c).map(|it| it.agg_value).unwrap_or(0.0) * scale)
+        .map(|&c| (items.get(c).map(|it| it.agg_value).unwrap_or(0.0) / total_val) * total_area)
         .collect();
 
     let mut rx = rect.x;
@@ -469,7 +472,6 @@ fn tile_squarify(ordered: &[usize], total_val: f64, rect: Rect, items: &mut [Ite
         }
 
         let side = rw.min(rh);
-        let side2 = side * side;
         let mut row_sum = a0;
         let mut row_min = a0;
         let mut row_max = a0;
@@ -478,10 +480,13 @@ fn tile_squarify(ordered: &[usize], total_val: f64, rect: Rect, items: &mut [Ite
         while end < ordered.len() && f_at(&areas, end) > 0.0 {
             let next_a = f_at(&areas, end);
             let cand_sum = row_sum + next_a;
+            if !cand_sum.is_finite() {
+                break;
+            }
             let cand_min = row_min.min(next_a);
             let cand_max = row_max.max(next_a);
-            if worst_ratio(cand_sum, cand_min, cand_max, side2)
-                <= worst_ratio(row_sum, row_min, row_max, side2)
+            if worst_ratio(cand_sum, cand_min, cand_max, side)
+                <= worst_ratio(row_sum, row_min, row_max, side)
             {
                 row_sum = cand_sum;
                 row_min = cand_min;
@@ -540,13 +545,16 @@ fn tile_squarify(ordered: &[usize], total_val: f64, rect: Rect, items: &mut [Ite
     }
 }
 
-fn worst_ratio(sum: f64, min_a: f64, max_a: f64, side2: f64) -> f64 {
-    if sum <= 0.0 || min_a <= 0.0 || side2 <= 0.0 {
+fn worst_ratio(sum: f64, min_a: f64, max_a: f64, side: f64) -> f64 {
+    if sum <= 0.0 || min_a <= 0.0 || side <= 0.0 {
         return f64::INFINITY;
     }
-    let s2 = sum * sum;
-    let r1 = (side2 * max_a) / s2;
-    let r2 = s2 / (side2 * min_a);
+    let strip = sum / side;
+    if strip <= 0.0 || !strip.is_finite() {
+        return f64::INFINITY;
+    }
+    let r1 = (max_a / strip) / strip;
+    let r2 = strip / (min_a / strip);
     r1.max(r2)
 }
 

@@ -113,6 +113,8 @@ fn force_numerical_hygiene_edge_cases() {
         r#"{"width":600,"height":400,"iterations":0,"nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],"links":[{"source":"a","target":"b","weight":0}]}"#,
         // Extreme aspect ratio
         r#"{"width":10000,"height":2,"iterations":10,"nodes":[{"id":"a","x":0,"y":0},{"id":"b","x":0,"y":0}],"links":[]}"#,
+        // Huge radii that overflow radius_a + radius_b + pad in collision resolution
+        r#"{"width":600,"height":400,"collision_pad":5,"iterations":10,"nodes":[{"id":"a","radius":1e308,"x":100,"y":100},{"id":"b","radius":1e308,"x":110,"y":100}],"links":[]}"#,
     ];
 
     for case in cases {

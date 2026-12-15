@@ -163,4 +163,76 @@ fn treemap_rejects_negative_values_cycles_and_budgets() {
         parse(&out).unwrap().req_str("code").unwrap(),
         "invalid_input"
     );
+
+    // Work rect area overflow via padding_inner on extreme viewport -> invalid_input
+    let (rc, out) = invoke_json(
+        r#"{"width":1e154,"height":1e154,"padding_inner":1e154,"tiling":"squarify","items":[{"id":"a","parent_id":"","value":10},{"id":"b","parent_id":"","value":20}]}"#,
+        handle,
+    );
+    assert_eq!(rc, STATUS_COMPLETE_ERR);
+    assert_eq!(
+        parse(&out).unwrap().req_str("code").unwrap(),
+        "invalid_input"
+    );
+}
+
+#[test]
+fn treemap_squarify_tiny_values_and_extreme_viewport_stay_finite() {
+    // Tiny positive values (5e-306): total_area / total_val would overflow f64,
+    // but (agg_value / total_val) * total_area stays exact and finite.
+    let tiny_in = r#"{
+        "width": 800,
+        "height": 500,
+        "tiling": "squarify",
+        "items": [
+            {"id": "a", "parent_id": "", "value": 5e-306},
+            {"id": "b", "parent_id": "", "value": 5e-306},
+            {"id": "c", "parent_id": "", "value": 5e-306}
+        ]
+    }"#;
+    let (rc, out) = invoke_json(tiny_in, handle);
+    assert_eq!(rc, STATUS_COMPLETE_OK, "tiny_in failed: {out}");
+    assert!(!out.contains("NaN"));
+    assert!(!out.contains("Infinity"));
+    let parsed = parse(&out).unwrap();
+    let leaves = parsed.req_array("leaves").unwrap();
+    assert_eq!(leaves.len(), 3);
+    let mut area_sum = 0.0;
+    for leaf in leaves {
+        let w = leaf.req_f64("w").unwrap();
+        let h = leaf.req_f64("h").unwrap();
+        assert!(w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
+        area_sum += w * h;
+    }
+    assert!(
+        (area_sum - 400_000.0).abs() < 10.0,
+        "expected full viewport coverage, got area_sum={area_sum}"
+    );
+
+    // Extreme finite viewport (1e154 x 1e154 -> area 1e308 < f64::MAX)
+    let extreme_in = r#"{
+        "width": 1e154,
+        "height": 1e154,
+        "tiling": "squarify",
+        "items": [
+            {"id": "a", "parent_id": "", "value": 60},
+            {"id": "b", "parent_id": "", "value": 30},
+            {"id": "c", "parent_id": "", "value": 10}
+        ]
+    }"#;
+    let (rc, out) = invoke_json(extreme_in, handle);
+    assert_eq!(rc, STATUS_COMPLETE_OK, "extreme_in failed: {out}");
+    assert!(!out.contains("NaN"));
+    assert!(!out.contains("Infinity"));
+    let parsed = parse(&out).unwrap();
+    let leaves = parsed.req_array("leaves").unwrap();
+    assert_eq!(leaves.len(), 3);
+    for leaf in leaves {
+        let x = leaf.req_f64("x").unwrap();
+        let y = leaf.req_f64("y").unwrap();
+        let w = leaf.req_f64("w").unwrap();
+        let h = leaf.req_f64("h").unwrap();
+        assert!(x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite());
+        assert!(w > 0.0 && h > 0.0);
+    }
 }

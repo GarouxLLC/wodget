@@ -723,7 +723,7 @@ fn resolve_collisions(
                 continue;
             }
             let min_dist = f_at(radius, a) + f_at(radius, b) + pad;
-            if min_dist <= 0.0 {
+            if min_dist <= 0.0 || !min_dist.is_finite() {
                 continue;
             }
             let mut dx = f_at(x, b) - f_at(x, a);

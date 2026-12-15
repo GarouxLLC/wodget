@@ -8,7 +8,6 @@ use layout_cap_abi::{CapError, JsonVal, JsonWriter, fmt_num};
 pub const MAX_GROUPS: usize = 64;
 
 const TWO_PI: f64 = 2.0 * PI;
-const EPS: f64 = 1e-9;
 
 const FRAC_PI_2: f64 = PI * 0.5;
 
@@ -163,11 +162,6 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
         pad_angle
     };
     let avail_angle = (TWO_PI - eff_pad * n as f64).max(0.0);
-    let k = if grand_total > EPS {
-        avail_angle / grand_total
-    } else {
-        0.0
-    };
 
     let mut g_start = vec![0.0_f64; n];
     let mut g_end = vec![0.0_f64; n];
@@ -183,7 +177,12 @@ pub fn handle(_op_id: u32, input: &JsonVal, out: &mut JsonWriter) -> Result<(), 
         for step in (0..n).rev() {
             let j = (i + step) % n;
             let val = f_at(&matrix, i * n + j);
-            let next = sub_cur + val * k;
+            let next = sub_cur
+                + if grand_total > 0.0 {
+                    avail_angle * (val / grand_total)
+                } else {
+                    0.0
+                };
             f_set(&mut sub_start, i * n + j, sub_cur);
             f_set(&mut sub_end, i * n + j, next);
             sub_cur = next;
@@ -357,7 +356,8 @@ fn write_ribbon_path(
     out.push(',');
     fmt_num(out, sy0);
 
-    if s_sweep >= TWO_PI - 1e-5 {
+    let full_s = s_sweep >= TWO_PI - 1e-5;
+    if full_s {
         let (sxm, sym) = polar(cx, cy, r, sa0 + PI);
         push_arc(out, r, false, true, sxm, sym);
         push_arc(out, r, false, true, sx1, sy1);
@@ -366,7 +366,9 @@ fn write_ribbon_path(
     }
 
     if is_self {
-        push_quad(out, cx, cy, sx0, sy0);
+        if !full_s {
+            push_quad(out, cx, cy, sx0, sy0);
+        }
         out.push_str(" Z");
         return;
     }
