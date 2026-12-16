@@ -1080,7 +1080,17 @@ pub(crate) fn parse_and_validate_json_with_profile(
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
     let raw = parse_raw_json(input, true, profile)?;
-    validate_raw_json_depth(profile, &raw, ty, scalars, 0)
+    validate_raw_json_depth(profile, &raw, ty, scalars, 0, false)
+}
+
+pub(crate) fn parse_and_validate_wire_json_with_profile(
+    profile: ValueProfile,
+    input: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+) -> Result<Value, &'static str> {
+    let raw = parse_raw_json(input, true, profile)?;
+    validate_raw_json_depth(profile, &raw, ty, scalars, 0, true)
 }
 
 /// Panic-free, bounded schema-directed decoder for a host-tagged Wire v2
@@ -1122,7 +1132,7 @@ pub(crate) fn parse_and_validate_tagged_json_with_profile(
     let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == variant) else {
         return Err("unknown union variant");
     };
-    let validated_payload = validate_raw_json_depth(profile, &raw, payload_ty, scalars, 0)?;
+    let validated_payload = validate_raw_json_depth(profile, &raw, payload_ty, scalars, 0, false)?;
     Ok(Value::variant(variant.to_owned(), validated_payload))
 }
 
@@ -1402,6 +1412,7 @@ fn validate_raw_json_depth(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
     depth: usize,
+    strict_wire_integers: bool,
 ) -> Result<Value, &'static str> {
     if depth > MAX_JSON_DEPTH {
         return Err("schema validation depth exceeded");
@@ -1454,17 +1465,28 @@ fn validate_raw_json_depth(
                     .normalize_for(tok, profile)
                     .map(Value::Text)
                     .ok_or("scalar validation failed"),
-                (_, RawJson::Text(s)) => spec
+                (ScalarSpec::Integer { .. }, RawJson::Text(s)) if !strict_wire_integers => spec
                     .normalize_for(s, profile)
                     .map(Value::Text)
                     .ok_or("scalar validation failed"),
                 (ScalarSpec::Integer { .. }, _) => Err("expected integer scalar"),
+                (_, RawJson::Text(s)) => spec
+                    .normalize_for(s, profile)
+                    .map(Value::Text)
+                    .ok_or("scalar validation failed"),
                 _ => Err("expected scalar string"),
             }
         }
         TypeSpec::Option(inner) => match raw {
             RawJson::Null => Ok(Value::Null),
-            other => validate_raw_json_depth(profile, other, inner, scalars, depth + 1),
+            other => validate_raw_json_depth(
+                profile,
+                other,
+                inner,
+                scalars,
+                depth + 1,
+                strict_wire_integers,
+            ),
         },
         TypeSpec::List(elem) => {
             let RawJson::List(items) = raw else {
@@ -1481,6 +1503,7 @@ fn validate_raw_json_depth(
                     elem,
                     scalars,
                     depth + 1,
+                    strict_wire_integers,
                 )?);
             }
             Ok(Value::list(out))
@@ -1499,7 +1522,14 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     fname.clone(),
-                    validate_raw_json_depth(profile, fval, fty, scalars, depth + 1)?,
+                    validate_raw_json_depth(
+                        profile,
+                        fval,
+                        fty,
+                        scalars,
+                        depth + 1,
+                        strict_wire_integers,
+                    )?,
                 ));
             }
             Ok(Value::record(out))
@@ -1518,7 +1548,14 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     k.clone(),
-                    validate_raw_json_depth(profile, v, fty, scalars, depth + 1)?,
+                    validate_raw_json_depth(
+                        profile,
+                        v,
+                        fty,
+                        scalars,
+                        depth + 1,
+                        strict_wire_integers,
+                    )?,
                 ));
             }
             Ok(Value::record(out))
@@ -1539,8 +1576,14 @@ fn validate_raw_json_depth(
             let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
                 return Err("unknown union variant");
             };
-            let checked =
-                validate_raw_json_depth(profile, payload, payload_ty, scalars, depth + 1)?;
+            let checked = validate_raw_json_depth(
+                profile,
+                payload,
+                payload_ty,
+                scalars,
+                depth + 1,
+                strict_wire_integers,
+            )?;
             Ok(Value::variant(tag.clone(), checked))
         }
         TypeSpec::Document(kind) => match kind {

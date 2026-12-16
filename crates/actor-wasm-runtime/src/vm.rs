@@ -21,10 +21,10 @@ use crate::{
         encode_typed_json_with_profile, epoch_ms_to_instant, exact_number_from_str,
         format_radix_int, instant_in_zone, instant_to_epoch_ms, int_from_dec, int_from_number,
         int_to_decimal, normalize_instant, number_to_fixed, parse_and_validate_json_with_profile,
-        parse_and_validate_tagged_json_with_profile, parse_dec_lenient, parse_dec_rounded,
-        parse_exact_integer, parse_instant_parts, parse_int_lenient, parse_json_number,
-        parse_json_with_profile, parse_radix_int, push_u64, round_f64_to_decimal_digits,
-        validate_date, widen_decimal, zone_offset_at_utc,
+        parse_and_validate_tagged_json_with_profile, parse_and_validate_wire_json_with_profile,
+        parse_dec_lenient, parse_dec_rounded, parse_exact_integer, parse_instant_parts,
+        parse_int_lenient, parse_json_number, parse_json_with_profile, parse_radix_int, push_u64,
+        round_f64_to_decimal_digits, validate_date, widen_decimal, zone_offset_at_utc,
     },
 };
 use std::{
@@ -2533,7 +2533,7 @@ impl Vm {
             let Some(raw) = vals.first().and_then(Value::as_str) else {
                 return Some(Ok(Value::Null));
             };
-            let decoded = parse_and_validate_json_with_profile(
+            let decoded = parse_and_validate_wire_json_with_profile(
                 self.program.value_profile,
                 raw,
                 ty,

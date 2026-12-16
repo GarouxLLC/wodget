@@ -832,18 +832,336 @@ fn encode_node(w: &mut BinWriter, ctx: &EncodeCtx<'_>, node: &ir::Node) -> Resul
     }
 }
 
-fn encode_date_parts_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
-    w.u8(9); // Record
-    w.usize_u32(4)?;
-    w.str("year")?;
-    w.u8(3); // Number
-    w.str("month")?;
-    w.u8(3); // Number
-    w.str("day")?;
-    w.u8(3); // Number
-    w.str("weekday")?;
-    w.u8(3); // Number
-    Ok(())
+fn collect_type_builtin_scalars(
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+    visiting: &mut BTreeSet<String>,
+) {
+    match ty {
+        ast::Type::List(inner) | ast::Type::Option(inner) | ast::Type::Patch(inner) => {
+            collect_type_builtin_scalars(inner, program, ir_program, out, visiting);
+        }
+        ast::Type::Record(name) => {
+            if let Some(scalar) = crate::values::scalar(program, ty) {
+                if !ir_program.scalars.contains_key(name) {
+                    out.insert(name.clone(), scalar.clone());
+                }
+                return;
+            }
+            if !visiting.insert(name.clone()) {
+                return;
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                for (_, payload) in variants {
+                    if let Some(p) = payload {
+                        collect_type_builtin_scalars(&p, program, ir_program, out, visiting);
+                    }
+                }
+            } else if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                for f in &rec.fields {
+                    collect_type_builtin_scalars(&f.ty, program, ir_program, out, visiting);
+                }
+            }
+            visiting.remove(name);
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_conversion_scalars(
+    e: &ir::Expr,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+) {
+    match &e.kind {
+        ir::ExprKind::Call(name, args) => {
+            if name == "$decode_json" {
+                let inner = match &e.ty {
+                    ast::Type::Option(t) => t.as_ref(),
+                    other => other,
+                };
+                let mut visiting = BTreeSet::new();
+                collect_type_builtin_scalars(inner, program, ir_program, out, &mut visiting);
+            } else if name.starts_with("$encode_json:")
+                && let Some(arg) = args.first()
+            {
+                let mut visiting = BTreeSet::new();
+                collect_type_builtin_scalars(&arg.ty, program, ir_program, out, &mut visiting);
+            }
+            for a in args {
+                collect_expr_conversion_scalars(a, program, ir_program, out);
+            }
+        }
+        ir::ExprKind::UserCall { arguments, .. } | ir::ExprKind::List(arguments) => {
+            for a in arguments {
+                collect_expr_conversion_scalars(a, program, ir_program, out);
+            }
+        }
+        ir::ExprKind::Record(fields) => {
+            for (_, v) in fields {
+                collect_expr_conversion_scalars(v, program, ir_program, out);
+            }
+        }
+        ir::ExprKind::Let { bindings, body } => {
+            for (_, v) in bindings {
+                collect_expr_conversion_scalars(v, program, ir_program, out);
+            }
+            collect_expr_conversion_scalars(body, program, ir_program, out);
+        }
+        ir::ExprKind::Binary(_, l, r) => {
+            collect_expr_conversion_scalars(l, program, ir_program, out);
+            collect_expr_conversion_scalars(r, program, ir_program, out);
+        }
+        ir::ExprKind::Unary(_, a) | ir::ExprKind::Length(a) | ir::ExprKind::Field(a, _) => {
+            collect_expr_conversion_scalars(a, program, ir_program, out);
+        }
+        ir::ExprKind::If(c, y, n) => {
+            collect_expr_conversion_scalars(c, program, ir_program, out);
+            collect_expr_conversion_scalars(y, program, ir_program, out);
+            collect_expr_conversion_scalars(n, program, ir_program, out);
+        }
+        ir::ExprKind::Match { value, arms } => {
+            collect_expr_conversion_scalars(value, program, ir_program, out);
+            for arm in arms {
+                collect_expr_conversion_scalars(&arm.body, program, ir_program, out);
+            }
+        }
+        ir::ExprKind::Transform { items, body, .. } => {
+            collect_expr_conversion_scalars(items, program, ir_program, out);
+            collect_expr_conversion_scalars(body, program, ir_program, out);
+        }
+        ir::ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            collect_expr_conversion_scalars(items, program, ir_program, out);
+            if let Some(o) = other {
+                collect_expr_conversion_scalars(o, program, ir_program, out);
+            }
+            collect_expr_conversion_scalars(body, program, ir_program, out);
+        }
+        ir::ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            collect_expr_conversion_scalars(items, program, ir_program, out);
+            collect_expr_conversion_scalars(initial, program, ir_program, out);
+            collect_expr_conversion_scalars(body, program, ir_program, out);
+        }
+        ir::ExprKind::Reference { owner, key, .. } => {
+            if let Some(o) = owner {
+                collect_expr_conversion_scalars(o, program, ir_program, out);
+            }
+            if let Some(k) = key {
+                collect_expr_conversion_scalars(k, program, ir_program, out);
+            }
+        }
+        ir::ExprKind::Literal(_) | ir::ExprKind::Source(_) | ir::ExprKind::Derived { .. } => {}
+    }
+}
+
+fn collect_stmt_conversion_scalars(
+    stmts: &[ir::Statement],
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+) {
+    for s in stmts {
+        match s {
+            ir::Statement::Set { value, .. } => {
+                collect_expr_conversion_scalars(value, program, ir_program, out);
+            }
+            ir::Statement::Update { current, value, .. }
+            | ir::Statement::InvokeUpdate { current, value, .. } => {
+                collect_expr_conversion_scalars(current, program, ir_program, out);
+                collect_expr_conversion_scalars(value, program, ir_program, out);
+            }
+            ir::Statement::If {
+                condition, yes, no, ..
+            } => {
+                collect_expr_conversion_scalars(condition, program, ir_program, out);
+                collect_stmt_conversion_scalars(yes, program, ir_program, out);
+                collect_stmt_conversion_scalars(no, program, ir_program, out);
+            }
+            ir::Statement::Match { value, arms, .. } => {
+                collect_expr_conversion_scalars(value, program, ir_program, out);
+                for arm in arms {
+                    collect_stmt_conversion_scalars(&arm.body, program, ir_program, out);
+                }
+            }
+            ir::Statement::For { items, body, .. } => {
+                collect_expr_conversion_scalars(items, program, ir_program, out);
+                collect_stmt_conversion_scalars(body, program, ir_program, out);
+            }
+            ir::Statement::Await { argument, .. } | ir::Statement::Invoke { argument, .. } => {
+                collect_expr_conversion_scalars(argument, program, ir_program, out);
+            }
+            ir::Statement::ResourceCommand { key: Some(k), .. } => {
+                collect_expr_conversion_scalars(k, program, ir_program, out);
+            }
+            ir::Statement::Invalidate { predicate, .. } => {
+                collect_expr_conversion_scalars(predicate, program, ir_program, out);
+            }
+            ir::Statement::Emit {
+                argument,
+                arguments,
+                ..
+            } => {
+                collect_expr_conversion_scalars(argument, program, ir_program, out);
+                for a in arguments {
+                    collect_expr_conversion_scalars(a, program, ir_program, out);
+                }
+            }
+            ir::Statement::ResourceCommand { key: None, .. }
+            | ir::Statement::Refresh(_, _)
+            | ir::Statement::Cancel(_, _)
+            | ir::Statement::CancelAction(_, _) => {}
+        }
+    }
+}
+
+fn collect_node_conversion_scalars(
+    nodes: &[ir::Node],
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+) {
+    for node in nodes {
+        match node {
+            ir::Node::Text { value } => {
+                collect_expr_conversion_scalars(value, program, ir_program, out);
+            }
+            ir::Node::Element {
+                binding,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                if let Some(b) = binding {
+                    collect_expr_conversion_scalars(&b.value, program, ir_program, out);
+                }
+                for ev in events.values() {
+                    for a in &ev.arguments {
+                        collect_expr_conversion_scalars(a, program, ir_program, out);
+                    }
+                    if let Some(p) = &ev.policy {
+                        for e in p.iter() {
+                            collect_expr_conversion_scalars(e, program, ir_program, out);
+                        }
+                    }
+                    if let Some(act) = &ev.activation {
+                        collect_expr_conversion_scalars(&act.argument, program, ir_program, out);
+                    }
+                }
+                for e in dynamic.values() {
+                    collect_expr_conversion_scalars(e, program, ir_program, out);
+                }
+                collect_node_conversion_scalars(children, program, ir_program, out);
+            }
+            ir::Node::If {
+                condition, yes, no, ..
+            } => {
+                collect_expr_conversion_scalars(condition, program, ir_program, out);
+                collect_node_conversion_scalars(yes, program, ir_program, out);
+                collect_node_conversion_scalars(no, program, ir_program, out);
+            }
+            ir::Node::Each {
+                items,
+                key,
+                children,
+                ..
+            } => {
+                collect_expr_conversion_scalars(items, program, ir_program, out);
+                collect_expr_conversion_scalars(key, program, ir_program, out);
+                collect_node_conversion_scalars(children, program, ir_program, out);
+            }
+            ir::Node::Fragment { children, .. } => {
+                collect_node_conversion_scalars(children, program, ir_program, out);
+            }
+            ir::Node::Scope {
+                props,
+                reference_aliases,
+                children,
+                ..
+            } => {
+                for e in props.values() {
+                    collect_expr_conversion_scalars(e, program, ir_program, out);
+                }
+                for a in reference_aliases {
+                    collect_expr_conversion_scalars(&a.consumer, program, ir_program, out);
+                    collect_expr_conversion_scalars(&a.exported, program, ir_program, out);
+                }
+                collect_node_conversion_scalars(children, program, ir_program, out);
+            }
+            ir::Node::Slot {
+                arguments,
+                fallback,
+                ..
+            } => {
+                for e in arguments.values() {
+                    collect_expr_conversion_scalars(e, program, ir_program, out);
+                }
+                collect_node_conversion_scalars(fallback, program, ir_program, out);
+            }
+            ir::Node::Host {
+                argument,
+                event,
+                reference,
+                ..
+            } => {
+                collect_expr_conversion_scalars(argument, program, ir_program, out);
+                for a in &event.arguments {
+                    collect_expr_conversion_scalars(a, program, ir_program, out);
+                }
+                if let Some(r) = reference {
+                    collect_expr_conversion_scalars(r, program, ir_program, out);
+                }
+            }
+        }
+    }
+}
+
+fn collect_conversion_builtin_scalars(
+    ir_program: &ir::Program,
+    program: &ast::Program,
+) -> BTreeMap<String, Scalar> {
+    let mut out = BTreeMap::new();
+    for f in &ir_program.functions {
+        collect_expr_conversion_scalars(&f.body, program, ir_program, &mut out);
+    }
+    for actor in &ir_program.actors {
+        for d in &actor.derived {
+            collect_expr_conversion_scalars(&d.value, program, ir_program, &mut out);
+        }
+        for r in &actor.resources {
+            collect_expr_conversion_scalars(&r.argument, program, ir_program, &mut out);
+            if let Some(w) = &r.when {
+                collect_expr_conversion_scalars(w, program, ir_program, &mut out);
+            }
+            if let Some(w) = &r.watch {
+                collect_expr_conversion_scalars(w, program, ir_program, &mut out);
+            }
+        }
+        for i in &actor.interactions {
+            collect_expr_conversion_scalars(&i.accept, program, ir_program, &mut out);
+        }
+        for act in &actor.actions {
+            collect_stmt_conversion_scalars(&act.body, program, ir_program, &mut out);
+        }
+        collect_node_conversion_scalars(&actor.view, program, ir_program, &mut out);
+    }
+    out
 }
 
 fn encode_host_problem_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
@@ -940,18 +1258,21 @@ fn encode_type_spec(
             Ok(())
         }
         ast::Type::Record(name) => {
-            if ir_program.scalars.contains_key(name) || program.scalars.contains_key(name) {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
                 w.u8(6); // Scalar
                 return w.str(name);
             }
-            if let Some(u) = program.unions.iter().find(|u| u.name == *name) {
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
                 if !visiting.insert(name.clone()) {
                     w.u8(0);
                     return Ok(());
                 }
                 w.u8(11); // Union
-                w.usize_u32(u.variants.len())?;
-                for (vname, payload) in &u.variants {
+                w.usize_u32(variants.len())?;
+                for (vname, payload) in &variants {
                     w.str(vname)?;
                     match payload {
                         None => w.u8(1), // Null
@@ -970,7 +1291,13 @@ fn encode_type_spec(
                 visiting.remove(name);
                 return Ok(());
             }
-            if let Some(rec) = program.records.iter().find(|r| r.name == *name) {
+            if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
                 if !visiting.insert(name.clone()) {
                     w.u8(0);
                     return Ok(());
@@ -989,9 +1316,6 @@ fn encode_type_spec(
             }
             if name == "RequestReceipt" {
                 return encode_request_receipt_type(w);
-            }
-            if name == "DateParts" {
-                return encode_date_parts_type(w);
             }
             w.u8(0); // Any
             Ok(())
@@ -1053,8 +1377,13 @@ fn encode_wir_inner<'a>(
     };
 
     // 1. scalars: Vec<(str, ScalarSpec)>
-    w.usize_u32(ir_program.scalars.len())?;
+    let extra_scalars = collect_conversion_builtin_scalars(ir_program, program);
+    w.usize_u32(ir_program.scalars.len() + extra_scalars.len())?;
     for (name, spec) in &ir_program.scalars {
+        w.str(name)?;
+        encode_scalar(&mut w, spec)?;
+    }
+    for (name, spec) in &extra_scalars {
         w.str(name)?;
         encode_scalar(&mut w, spec)?;
     }

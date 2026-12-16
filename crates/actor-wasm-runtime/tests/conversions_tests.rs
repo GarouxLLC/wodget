@@ -1548,9 +1548,10 @@ fn tier3_radix_code_points_and_typed_json() {
     let decoded = eval_call(&mut vm, "$decode_json:0", vec![encoded]).unwrap();
     assert!(decoded.structural_eq(&val));
 
-    // $decode_json returns Value::Null (never traps) on malformed / schema-mismatched / duplicate keys
+    // $decode_json returns Value::Null (never traps) on malformed / schema-mismatched / duplicate keys / quoted integer strings
     for bad_json in [
         "{not json",
+        r#"{"id":"1","amount":"19.95","note":null,"tags":[],"status":{"tag":"Active","value":null}}"#,
         r#"{"id":9223372036854775808,"amount":"19.95","note":null,"tags":[],"status":{"tag":"Active","value":null}}"#,
         r#"{"id":1,"id":2,"amount":"19.95","note":null,"tags":[],"status":{"tag":"Active","value":null}}"#,
         r#"{"id":1,"amount":"19.95","note":null,"tags":[],"status":{"tag":"Unknown","value":null}}"#,
