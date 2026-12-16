@@ -1778,7 +1778,7 @@ fn review_remediation_regressions() {
                 Value::Text("h24".into()),
             ],
         );
-        assert_eq!(t, Ok(Value::Text(non_ascii.into())));
+        assert_eq!(t, Err("invalid_input".to_owned()));
     }
 
     // 4. P0 #1 & P1 #10: IANA zone_start_utc..zone_end_utc clamping vs fixed-offset 0001..9999.
@@ -2119,4 +2119,141 @@ fn review_remediation_regressions() {
             Ok(Value::Null)
         );
     }
+
+    // 8. Round 4 P1 #3: JSON union encoding charges the serialized `"tag"` string node so
+    // encode never emits JSON that decode rejects on node budget.
+    let unit_union = TypeSpec::Union(vec![("Unit".to_owned(), TypeSpec::Null)]);
+    let nested_unions = TypeSpec::List(Box::new(TypeSpec::List(Box::new(unit_union))));
+    let patch_type = TypeSpec::Patch(vec![
+        ("a".to_owned(), TypeSpec::Text),
+        ("z".to_owned(), TypeSpec::Text),
+    ]);
+    let mut union_vm = make_vm(
+        ValueProfile::Complete,
+        vec![nested_unions, patch_type],
+        vec![],
+    );
+    let make_union_val = || {
+        Value::record(vec![
+            ("tag".to_owned(), Value::Text("Unit".to_owned())),
+            ("value".to_owned(), Value::Null),
+        ])
+    };
+    let make_batch = |lists: usize, per_list: usize| {
+        Value::list(
+            (0..lists)
+                .map(|_| Value::list((0..per_list).map(|_| make_union_val()).collect()))
+                .collect(),
+        )
+    };
+    // 7 * 1000 unit unions => 1 + 7 + 7000*3 = 21_008 JSON nodes (> 20_000) => must fail closed!
+    assert_eq!(
+        eval_call(
+            &mut union_vm,
+            "$encode_json:0:Json",
+            vec![make_batch(7, 1000)]
+        ),
+        Ok(Value::Null)
+    );
+    // 6 * 1000 unit unions => 1 + 6 + 6000*3 = 18_007 JSON nodes (<= 20_000) => encodes and decodes!
+    let encoded_6k = eval_call(
+        &mut union_vm,
+        "$encode_json:0:Json",
+        vec![make_batch(6, 1000)],
+    )
+    .expect("encode 6k unions");
+    assert!(matches!(encoded_6k, Value::Text(_)));
+    let decoded_6k =
+        eval_call(&mut union_vm, "$decode_json:0", vec![encoded_6k]).expect("decode 6k unions");
+    assert!(matches!(decoded_6k, Value::List(ref l) if l.len() == 6));
+
+    // 9. Round 4 P2 #5: ECMA-262 Number::toString parity & sorted Patch JSON serialization.
+    for (num, expected) in [
+        (0.0000001_f64, "1e-7"),
+        (0.000001_f64, "0.000001"),
+        (1e20_f64, "100000000000000000000"),
+        (1e21_f64, "1e+21"),
+        (-0.0000001_f64, "-1e-7"),
+        (1.5e-7_f64, "1.5e-7"),
+        (1.5e21_f64, "1.5e+21"),
+        (5e-324_f64, "5e-324"),
+        (-0.0_f64, "0"),
+    ] {
+        assert_eq!(
+            eval_call(&mut vm, "$try_text", vec![Value::Num(num)]),
+            Ok(Value::Text(expected.to_owned())),
+            "try_text({num:?}) must match JS String(n)"
+        );
+    }
+    let unsorted_patch = Value::record(vec![
+        ("z".to_owned(), Value::Text("x".to_owned())),
+        ("a".to_owned(), Value::Text("y".to_owned())),
+    ]);
+    assert_eq!(
+        eval_call(&mut union_vm, "$encode_json:1:Json", vec![unsorted_patch]),
+        Ok(Value::Text(r#"{"a":"y","z":"x"}"#.to_owned()))
+    );
+
+    // 10. Round 4 P2 #6: format_time and format_instant reject failed timezone lookup
+    // instead of silently falling back to UTC clock fields.
+    let mut tz_vm = make_vm(
+        ValueProfile::Bounded,
+        vec![],
+        vec![ZoneTable {
+            name: "America/New_York".to_owned(),
+            start_utc: TEST_ZONE_START_UTC,
+            end_utc: TEST_ZONE_END_UTC,
+            initial_offset: -18_000,
+            transitions: vec![],
+        }],
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_time",
+            vec![
+                Value::Text("2101-01-01T00:00:00.000Z".into()),
+                Value::Text("America/New_York".into()),
+                Value::Text("h24".into()),
+            ]
+        ),
+        Err("invalid_input".to_owned())
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_instant",
+            vec![
+                Value::Text("2101-01-01T00:00:00.000Z".into()),
+                Value::Text("America/New_York".into()),
+                Value::Text("iso".into()),
+                Value::Text("h24".into()),
+            ]
+        ),
+        Err("invalid_input".to_owned())
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_time",
+            vec![
+                Value::Text("2025-01-01T00:00:00.000Z".into()),
+                Value::Text("No/Such_Zone".into()),
+                Value::Text("h24".into()),
+            ]
+        ),
+        Err("invalid_input".to_owned())
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_time",
+            vec![
+                Value::Text("2025-01-01T00:00:00.000Z".into()),
+                Value::Text("utc".into()),
+                Value::Text("h24".into()),
+            ]
+        ),
+        Ok(Value::Text("00:00".into()))
+    );
 }

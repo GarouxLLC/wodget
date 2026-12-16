@@ -2590,23 +2590,203 @@ fn emitted_js_json_codecs_enforce_bounded_mode_independent_of_complete_values() 
     let app_js = artifacts.files.get("app.js").expect("app.js");
     parse_js_clean(app_js);
     assert!(
-        app_js.contains("function typed(v,t,depth=0,budget={n:0},bounded=false){\n  const complete=completeValues&&!bounded&&!budget.bounded;"),
-        "typed() must gate complete-value relaxations on !bounded"
+        app_js.contains("function convTyped(v,t,depth=0,budget={n:0}){"),
+        "conversion runtime must emit bounded convTyped helper"
     );
     assert!(
-        app_js.contains("function wireDecode(v,t,depth=0,budget={n:0},bounded=false){"),
-        "wireDecode() must accept bounded mode"
+        app_js.contains("function convWireDecode(v,t,depth=0,budget={n:0}){"),
+        "conversion runtime must emit bounded convWireDecode helper"
     );
     assert!(
-        app_js.contains("function wireEncode(v,t,bounded=false){\n v=typed(v,t,0,{n:0},bounded);"),
-        "wireEncode() must thread bounded mode into typed()"
+        app_js.contains("function convWireEncode(v,t){\n v=convTyped(v,t);"),
+        "conversion runtime must emit bounded convWireEncode helper"
     );
     assert!(
-        app_js.contains("function decodeJson(raw,t){try{return typed(wireDecode(wireParse(raw),t,0,{n:0},true),t,0,{n:0},true);}catch{return null;}}"),
+        app_js.contains("if(t.record&&program.unions[t.record]){if(depth+1>"),
+        "convWireEncode must charge serialized union tag string node and depth"
+    );
+    assert!(
+        app_js.contains("if(t.patch)return '{'+Object.keys(v).sort()"),
+        "convWireEncode must emit patch keys in sorted order"
+    );
+    assert!(
+        app_js.contains("function decodeJson(raw,t){try{return convTyped(convWireDecode(wireParse(raw),t),t);}catch{return null;}}"),
         "decodeJson() must enforce bounded wire budgets regardless of completeValues"
     );
     assert!(
-        app_js.contains("function encodeJson(v,t,alias){try{const raw=wireEncode(v,t,true);return scalarParse(alias,raw);}catch{return null;}}"),
+        app_js.contains("function encodeJson(v,t,alias){try{const raw=convWireEncode(v,t);return scalarParse(alias,raw);}catch{return null;}}"),
         "encodeJson() must enforce bounded wire budgets regardless of completeValues"
+    );
+
+    // An app that does NOT use conversions must omit all conversion runtime helpers.
+    let plain_src = r#"app "NoConversions" {
+        layout workspace;
+        actor main {
+            state label: text = "hello";
+            view { <p>{label}</p> }
+        }
+    }"#;
+    let plain_prog = parser::parse(plain_src).expect("parse NoConversions");
+    let plain_policy = empty_policy(&plain_prog);
+    let plain_checked = check_profile(&plain_prog, &plain_policy, Profile::Legacy).expect("check");
+    let plain_js = web::emit(&plain_checked).files.remove("app.js").unwrap();
+    assert!(!plain_js.contains("function convertValue("));
+    assert!(!plain_js.contains("function convTyped("));
+    assert!(!plain_js.contains("decodeJson:(raw,type)=>"));
+}
+
+#[test]
+fn named_scalar_constructors_keep_precedence_over_fallback_builtins() {
+    let legacy_src = r#"app "ScalarPrecedence" {
+        layout workspace;
+        type try_text = integer { bits: 32; signed: true; };
+        type format_number = integer { bits: 32; signed: true; };
+        type to_fixed = integer { bits: 32; signed: true; };
+        actor main {
+            derive a: option<try_text> = try_text("7");
+            derive b: option<format_number> = format_number("42");
+            derive c: option<to_fixed> = to_fixed("9");
+            view { <p>{text(has_value(a))} {text(has_value(b))} {text(has_value(c))}</p> }
+        }
+    }"#;
+    let program = parser::parse(legacy_src).expect("parse ScalarPrecedence");
+    let policy = empty_policy(&program);
+    for profile in [Profile::Legacy, Profile::Uix1] {
+        let checked = check_profile(&program, &policy, profile)
+            .unwrap_or_else(|e| panic!("ScalarPrecedence must compile in {profile:?}: {e}"));
+        let artifacts = web::emit(&checked);
+        let ir: Json = serde_json::from_str(&artifacts.files["ir.json"]).expect("ir.json");
+        let derived = ir["actors"][0]["derived"].as_array().expect("derived");
+        assert_eq!(
+            derived[0]["value"]["ty"],
+            serde_json::json!({"option": {"record": "try_text"}})
+        );
+        assert_eq!(derived[0]["value"]["kind"]["Call"][0], "$parse:try_text");
+        assert_eq!(
+            derived[1]["value"]["ty"],
+            serde_json::json!({"option": {"record": "format_number"}})
+        );
+        assert_eq!(
+            derived[1]["value"]["kind"]["Call"][0],
+            "$parse:format_number"
+        );
+        assert_eq!(
+            derived[2]["value"]["ty"],
+            serde_json::json!({"option": {"record": "to_fixed"}})
+        );
+        assert_eq!(derived[2]["value"]["kind"]["Call"][0], "$parse:to_fixed");
+    }
+}
+
+#[test]
+fn wasm_schema_traversal_is_linear_and_type_spec_expansion_is_bounded() {
+    // 15-level x 5-ref shared DAG record hierarchy (would expand 5^15 = 30.5B times without memoization)
+    let mut records = String::from("record L0 { leaf: text; }\n");
+    for level in 1..=15 {
+        let prev = level - 1;
+        records.push_str(&format!(
+            "record L{level} {{ a: L{prev}; b: L{prev}; c: L{prev}; d: L{prev}; e: L{prev}; }}\n"
+        ));
+    }
+
+    // 1) App with no conversions referencing L15 must encode WIR swiftly.
+    let no_conv = format!(
+        r#"app "SharedDagNoConv" {{
+            layout workspace;
+            {records}
+            actor main {{
+                state item: option<L15> = null;
+                derive ok: bool = has_value(item);
+                view {{ <p>{{text(ok)}}</p> }}
+            }}
+        }}"#
+    );
+    let prog1 = parser::parse(&no_conv).expect("parse SharedDagNoConv");
+    let pol1 = empty_policy(&prog1);
+    let bundle1 = compile_wasm(
+        &no_conv,
+        &pol1,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("SharedDagNoConv WIR encode must succeed linearly");
+    assert!(!bundle1.app_wir.is_empty());
+
+    // 2) App calling decode_json::<L15> must fail closed rapidly on the TypeSpec node budget
+    //    rather than expanding 5^15 nodes.
+    let with_conv = format!(
+        r#"app "SharedDagDecode" {{
+            layout workspace;
+            type Payload = json;
+            {records}
+            actor main {{
+                state raw: Payload = "{{}}";
+                derive parsed: option<L15> = decode_json::<L15>(raw);
+                view {{ <p>{{text(has_value(parsed))}}</p> }}
+            }}
+        }}"#
+    );
+    let prog2 = parser::parse(&with_conv).expect("parse SharedDagDecode");
+    let pol2 = empty_policy(&prog2);
+    let err = compile_wasm(
+        &with_conv,
+        &pol2,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .err()
+    .expect("exponential shared-DAG TypeSpec must hit structural node budget");
+    assert_eq!(err.code, "WASM_IR_ENCODE");
+    assert!(
+        err.message.contains("structural node budget"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn wir_record_fields_are_sorted_to_match_classic_js_json_order() {
+    let source = r#"app "RecordFieldOrder" {
+        layout workspace;
+        type Payload = json;
+        record ZFirst { z: text; a: text; }
+        actor main {
+            derive enc: option<Payload> = Payload::encode(ZFirst { z: "x", a: "y" });
+            view { <p>{text(has_value(enc))}</p> }
+        }
+    }"#;
+    let program = parser::parse(source).expect("parse RecordFieldOrder");
+    let policy = empty_policy(&program);
+    let checked = check_profile(&program, &policy, Profile::Legacy).expect("check");
+    let bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile_wasm RecordFieldOrder");
+    let app_js = web::emit(&checked).files.remove("app.js").unwrap();
+    parse_js_clean(&app_js);
+    assert!(
+        app_js.contains(r#""ZFirst":{"a":"text","z":"text"}"#),
+        "Classic JS runtime schema emits sorted ZFirst fields"
+    );
+    let (ver, _, strings) = read_wir_header(&bundle.app_wir);
+    assert_eq!(ver, WIR_CONV_VERSION);
+    let idx_a = strings.iter().position(|s| s == "a").expect("a in WIR") as u32;
+    let idx_z = strings.iter().position(|s| s == "z").expect("z in WIR") as u32;
+    // The type_table encodes Record(9), len(2u32), str_idx("a"), Text(5), str_idx("z"), Text(5).
+    let mut expected_rec_bytes = Vec::new();
+    expected_rec_bytes.push(9u8);
+    expected_rec_bytes.extend_from_slice(&2u32.to_le_bytes());
+    expected_rec_bytes.extend_from_slice(&idx_a.to_le_bytes());
+    expected_rec_bytes.push(5u8);
+    expected_rec_bytes.extend_from_slice(&idx_z.to_le_bytes());
+    expected_rec_bytes.push(5u8);
+    assert!(
+        bundle
+            .app_wir
+            .windows(expected_rec_bytes.len())
+            .any(|w| w == expected_rec_bytes.as_slice()),
+        "WIR TypeSpec for ZFirst must emit fields in sorted order (a before z)"
     );
 }

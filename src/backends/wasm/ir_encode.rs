@@ -28,6 +28,7 @@ pub const WIR_CONV_VERSION: u32 = 9;
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 
 const MAX_TYPE_SPEC_DEPTH: usize = 120;
+const MAX_TYPE_SPEC_NODES: usize = 4096;
 
 fn wir_err(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("WASM_IR_ENCODE", message, 0, 0)
@@ -201,7 +202,8 @@ impl BinWriter {
     fn intern_type_spec(&mut self, ty: &ast::Type, ctx: &EncodeCtx<'_>) -> Result<u32, Diagnostic> {
         let saved = std::mem::take(&mut self.buf);
         let mut visiting = BTreeSet::new();
-        let res = encode_type_spec(self, ty, ctx.program, ctx.ir, 0, &mut visiting);
+        let mut nodes = 0usize;
+        let res = encode_type_spec(self, ty, ctx.program, ctx.ir, 0, &mut visiting, &mut nodes);
         let encoded = std::mem::replace(&mut self.buf, saved);
         res?;
         if let Some(&idx) = self.type_table_index.get(&encoded) {
@@ -851,7 +853,7 @@ fn collect_type_builtin_scalars(
     program: &ast::Program,
     ir_program: &ir::Program,
     out: &mut BTreeMap<String, Scalar>,
-    visiting: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<String>,
 ) {
     match ty {
         ast::Type::List(inner)
@@ -859,7 +861,7 @@ fn collect_type_builtin_scalars(
         | ast::Type::Patch(inner)
         | ast::Type::Outcome(inner)
         | ast::Type::Snapshot(inner) => {
-            collect_type_builtin_scalars(inner, program, ir_program, out, visiting);
+            collect_type_builtin_scalars(inner, program, ir_program, out, visited);
         }
         ast::Type::Record(name) => {
             if let Some(scalar) = crate::values::scalar(program, ty) {
@@ -868,13 +870,13 @@ fn collect_type_builtin_scalars(
                 }
                 return;
             }
-            if !visiting.insert(name.clone()) {
+            if !visited.insert(name.clone()) {
                 return;
             }
             if let Some(variants) = crate::language::builtins::variants(program, ty) {
                 for (_, payload) in variants {
                     if let Some(p) = payload {
-                        collect_type_builtin_scalars(&p, program, ir_program, out, visiting);
+                        collect_type_builtin_scalars(&p, program, ir_program, out, visited);
                     }
                 }
             } else if let Some(rec) = program
@@ -885,10 +887,9 @@ fn collect_type_builtin_scalars(
                 .or_else(|| crate::language::builtins::record_for(program, name))
             {
                 for f in &rec.fields {
-                    collect_type_builtin_scalars(&f.ty, program, ir_program, out, visiting);
+                    collect_type_builtin_scalars(&f.ty, program, ir_program, out, visited);
                 }
             }
-            visiting.remove(name);
         }
         _ => {}
     }
@@ -899,9 +900,9 @@ fn collect_expr_conversion_scalars(
     program: &ast::Program,
     ir_program: &ir::Program,
     out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
 ) {
-    let mut visiting = BTreeSet::new();
-    collect_type_builtin_scalars(&e.ty, program, ir_program, out, &mut visiting);
+    collect_type_builtin_scalars(&e.ty, program, ir_program, out, visited);
     match &e.kind {
         ir::ExprKind::Call(name, args) => {
             if name == "$decode_json" {
@@ -909,13 +910,11 @@ fn collect_expr_conversion_scalars(
                     ast::Type::Option(t) => t.as_ref(),
                     other => other,
                 };
-                let mut visiting = BTreeSet::new();
-                collect_type_builtin_scalars(inner, program, ir_program, out, &mut visiting);
+                collect_type_builtin_scalars(inner, program, ir_program, out, visited);
             } else if let Some(scalar_name) = name.strip_prefix("$encode_json:") {
                 collect_named_builtin_scalar(scalar_name, program, ir_program, out);
                 if let Some(arg) = args.first() {
-                    let mut visiting = BTreeSet::new();
-                    collect_type_builtin_scalars(&arg.ty, program, ir_program, out, &mut visiting);
+                    collect_type_builtin_scalars(&arg.ty, program, ir_program, out, visited);
                 }
             } else if name.starts_with('$')
                 && let Some((_, scalar_name)) = name.split_once(':')
@@ -923,55 +922,55 @@ fn collect_expr_conversion_scalars(
                 collect_named_builtin_scalar(scalar_name, program, ir_program, out);
             }
             for a in args {
-                collect_expr_conversion_scalars(a, program, ir_program, out);
+                collect_expr_conversion_scalars(a, program, ir_program, out, visited);
             }
         }
         ir::ExprKind::UserCall { arguments, .. } | ir::ExprKind::List(arguments) => {
             for a in arguments {
-                collect_expr_conversion_scalars(a, program, ir_program, out);
+                collect_expr_conversion_scalars(a, program, ir_program, out, visited);
             }
         }
         ir::ExprKind::Record(fields) => {
             for (_, v) in fields {
-                collect_expr_conversion_scalars(v, program, ir_program, out);
+                collect_expr_conversion_scalars(v, program, ir_program, out, visited);
             }
         }
         ir::ExprKind::Let { bindings, body } => {
             for (_, v) in bindings {
-                collect_expr_conversion_scalars(v, program, ir_program, out);
+                collect_expr_conversion_scalars(v, program, ir_program, out, visited);
             }
-            collect_expr_conversion_scalars(body, program, ir_program, out);
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
         }
         ir::ExprKind::Binary(_, l, r) => {
-            collect_expr_conversion_scalars(l, program, ir_program, out);
-            collect_expr_conversion_scalars(r, program, ir_program, out);
+            collect_expr_conversion_scalars(l, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(r, program, ir_program, out, visited);
         }
         ir::ExprKind::Unary(_, a) | ir::ExprKind::Length(a) | ir::ExprKind::Field(a, _) => {
-            collect_expr_conversion_scalars(a, program, ir_program, out);
+            collect_expr_conversion_scalars(a, program, ir_program, out, visited);
         }
         ir::ExprKind::If(c, y, n) => {
-            collect_expr_conversion_scalars(c, program, ir_program, out);
-            collect_expr_conversion_scalars(y, program, ir_program, out);
-            collect_expr_conversion_scalars(n, program, ir_program, out);
+            collect_expr_conversion_scalars(c, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(y, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(n, program, ir_program, out, visited);
         }
         ir::ExprKind::Match { value, arms } => {
-            collect_expr_conversion_scalars(value, program, ir_program, out);
+            collect_expr_conversion_scalars(value, program, ir_program, out, visited);
             for arm in arms {
-                collect_expr_conversion_scalars(&arm.body, program, ir_program, out);
+                collect_expr_conversion_scalars(&arm.body, program, ir_program, out, visited);
             }
         }
         ir::ExprKind::Transform { items, body, .. } => {
-            collect_expr_conversion_scalars(items, program, ir_program, out);
-            collect_expr_conversion_scalars(body, program, ir_program, out);
+            collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
         }
         ir::ExprKind::PairTransform {
             items, other, body, ..
         } => {
-            collect_expr_conversion_scalars(items, program, ir_program, out);
+            collect_expr_conversion_scalars(items, program, ir_program, out, visited);
             if let Some(o) = other {
-                collect_expr_conversion_scalars(o, program, ir_program, out);
+                collect_expr_conversion_scalars(o, program, ir_program, out, visited);
             }
-            collect_expr_conversion_scalars(body, program, ir_program, out);
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
         }
         ir::ExprKind::Fold {
             items,
@@ -979,16 +978,16 @@ fn collect_expr_conversion_scalars(
             body,
             ..
         } => {
-            collect_expr_conversion_scalars(items, program, ir_program, out);
-            collect_expr_conversion_scalars(initial, program, ir_program, out);
-            collect_expr_conversion_scalars(body, program, ir_program, out);
+            collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(initial, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
         }
         ir::ExprKind::Reference { owner, key, .. } => {
             if let Some(o) = owner {
-                collect_expr_conversion_scalars(o, program, ir_program, out);
+                collect_expr_conversion_scalars(o, program, ir_program, out, visited);
             }
             if let Some(k) = key {
-                collect_expr_conversion_scalars(k, program, ir_program, out);
+                collect_expr_conversion_scalars(k, program, ir_program, out, visited);
             }
         }
         ir::ExprKind::Literal(_) | ir::ExprKind::Source(_) | ir::ExprKind::Derived { .. } => {}
@@ -1000,51 +999,52 @@ fn collect_stmt_conversion_scalars(
     program: &ast::Program,
     ir_program: &ir::Program,
     out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
 ) {
     for s in stmts {
         match s {
             ir::Statement::Set { value, .. } => {
-                collect_expr_conversion_scalars(value, program, ir_program, out);
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
             }
             ir::Statement::Update { current, value, .. }
             | ir::Statement::InvokeUpdate { current, value, .. } => {
-                collect_expr_conversion_scalars(current, program, ir_program, out);
-                collect_expr_conversion_scalars(value, program, ir_program, out);
+                collect_expr_conversion_scalars(current, program, ir_program, out, visited);
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
             }
             ir::Statement::If {
                 condition, yes, no, ..
             } => {
-                collect_expr_conversion_scalars(condition, program, ir_program, out);
-                collect_stmt_conversion_scalars(yes, program, ir_program, out);
-                collect_stmt_conversion_scalars(no, program, ir_program, out);
+                collect_expr_conversion_scalars(condition, program, ir_program, out, visited);
+                collect_stmt_conversion_scalars(yes, program, ir_program, out, visited);
+                collect_stmt_conversion_scalars(no, program, ir_program, out, visited);
             }
             ir::Statement::Match { value, arms, .. } => {
-                collect_expr_conversion_scalars(value, program, ir_program, out);
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
                 for arm in arms {
-                    collect_stmt_conversion_scalars(&arm.body, program, ir_program, out);
+                    collect_stmt_conversion_scalars(&arm.body, program, ir_program, out, visited);
                 }
             }
             ir::Statement::For { items, body, .. } => {
-                collect_expr_conversion_scalars(items, program, ir_program, out);
-                collect_stmt_conversion_scalars(body, program, ir_program, out);
+                collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+                collect_stmt_conversion_scalars(body, program, ir_program, out, visited);
             }
             ir::Statement::Await { argument, .. } | ir::Statement::Invoke { argument, .. } => {
-                collect_expr_conversion_scalars(argument, program, ir_program, out);
+                collect_expr_conversion_scalars(argument, program, ir_program, out, visited);
             }
             ir::Statement::ResourceCommand { key: Some(k), .. } => {
-                collect_expr_conversion_scalars(k, program, ir_program, out);
+                collect_expr_conversion_scalars(k, program, ir_program, out, visited);
             }
             ir::Statement::Invalidate { predicate, .. } => {
-                collect_expr_conversion_scalars(predicate, program, ir_program, out);
+                collect_expr_conversion_scalars(predicate, program, ir_program, out, visited);
             }
             ir::Statement::Emit {
                 argument,
                 arguments,
                 ..
             } => {
-                collect_expr_conversion_scalars(argument, program, ir_program, out);
+                collect_expr_conversion_scalars(argument, program, ir_program, out, visited);
                 for a in arguments {
-                    collect_expr_conversion_scalars(a, program, ir_program, out);
+                    collect_expr_conversion_scalars(a, program, ir_program, out, visited);
                 }
             }
             ir::Statement::ResourceCommand { key: None, .. }
@@ -1060,17 +1060,18 @@ fn collect_event_conversion_scalars(
     program: &ast::Program,
     ir_program: &ir::Program,
     out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
 ) {
     for a in &ev.arguments {
-        collect_expr_conversion_scalars(a, program, ir_program, out);
+        collect_expr_conversion_scalars(a, program, ir_program, out, visited);
     }
     if let Some(p) = &ev.policy {
         for e in p.iter() {
-            collect_expr_conversion_scalars(e, program, ir_program, out);
+            collect_expr_conversion_scalars(e, program, ir_program, out, visited);
         }
     }
     if let Some(act) = &ev.activation {
-        collect_expr_conversion_scalars(&act.argument, program, ir_program, out);
+        collect_expr_conversion_scalars(&act.argument, program, ir_program, out, visited);
     }
 }
 
@@ -1079,11 +1080,12 @@ fn collect_node_conversion_scalars(
     program: &ast::Program,
     ir_program: &ir::Program,
     out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
 ) {
     for node in nodes {
         match node {
             ir::Node::Text { value } => {
-                collect_expr_conversion_scalars(value, program, ir_program, out);
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
             }
             ir::Node::Element {
                 binding,
@@ -1093,22 +1095,22 @@ fn collect_node_conversion_scalars(
                 ..
             } => {
                 if let Some(b) = binding {
-                    collect_expr_conversion_scalars(&b.value, program, ir_program, out);
+                    collect_expr_conversion_scalars(&b.value, program, ir_program, out, visited);
                 }
                 for ev in events.values() {
-                    collect_event_conversion_scalars(ev, program, ir_program, out);
+                    collect_event_conversion_scalars(ev, program, ir_program, out, visited);
                 }
                 for e in dynamic.values() {
-                    collect_expr_conversion_scalars(e, program, ir_program, out);
+                    collect_expr_conversion_scalars(e, program, ir_program, out, visited);
                 }
-                collect_node_conversion_scalars(children, program, ir_program, out);
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
             }
             ir::Node::If {
                 condition, yes, no, ..
             } => {
-                collect_expr_conversion_scalars(condition, program, ir_program, out);
-                collect_node_conversion_scalars(yes, program, ir_program, out);
-                collect_node_conversion_scalars(no, program, ir_program, out);
+                collect_expr_conversion_scalars(condition, program, ir_program, out, visited);
+                collect_node_conversion_scalars(yes, program, ir_program, out, visited);
+                collect_node_conversion_scalars(no, program, ir_program, out, visited);
             }
             ir::Node::Each {
                 items,
@@ -1116,12 +1118,12 @@ fn collect_node_conversion_scalars(
                 children,
                 ..
             } => {
-                collect_expr_conversion_scalars(items, program, ir_program, out);
-                collect_expr_conversion_scalars(key, program, ir_program, out);
-                collect_node_conversion_scalars(children, program, ir_program, out);
+                collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+                collect_expr_conversion_scalars(key, program, ir_program, out, visited);
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
             }
             ir::Node::Fragment { children, .. } => {
-                collect_node_conversion_scalars(children, program, ir_program, out);
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
             }
             ir::Node::Scope {
                 props,
@@ -1130,13 +1132,13 @@ fn collect_node_conversion_scalars(
                 ..
             } => {
                 for e in props.values() {
-                    collect_expr_conversion_scalars(e, program, ir_program, out);
+                    collect_expr_conversion_scalars(e, program, ir_program, out, visited);
                 }
                 for a in reference_aliases {
-                    collect_expr_conversion_scalars(&a.consumer, program, ir_program, out);
-                    collect_expr_conversion_scalars(&a.exported, program, ir_program, out);
+                    collect_expr_conversion_scalars(&a.consumer, program, ir_program, out, visited);
+                    collect_expr_conversion_scalars(&a.exported, program, ir_program, out, visited);
                 }
-                collect_node_conversion_scalars(children, program, ir_program, out);
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
             }
             ir::Node::Slot {
                 arguments,
@@ -1144,9 +1146,9 @@ fn collect_node_conversion_scalars(
                 ..
             } => {
                 for e in arguments.values() {
-                    collect_expr_conversion_scalars(e, program, ir_program, out);
+                    collect_expr_conversion_scalars(e, program, ir_program, out, visited);
                 }
-                collect_node_conversion_scalars(fallback, program, ir_program, out);
+                collect_node_conversion_scalars(fallback, program, ir_program, out, visited);
             }
             ir::Node::Host {
                 argument,
@@ -1154,10 +1156,10 @@ fn collect_node_conversion_scalars(
                 reference,
                 ..
             } => {
-                collect_expr_conversion_scalars(argument, program, ir_program, out);
-                collect_event_conversion_scalars(event, program, ir_program, out);
+                collect_expr_conversion_scalars(argument, program, ir_program, out, visited);
+                collect_event_conversion_scalars(event, program, ir_program, out, visited);
                 if let Some(r) = reference {
-                    collect_expr_conversion_scalars(r, program, ir_program, out);
+                    collect_expr_conversion_scalars(r, program, ir_program, out, visited);
                 }
             }
         }
@@ -1170,33 +1172,39 @@ fn collect_conversion_builtin_scalars<'a>(
     operations: &[(&'a str, OperationKind, &'a [Invalidation], &'a ast::Type)],
 ) -> BTreeMap<String, Scalar> {
     let mut out = BTreeMap::new();
+    let mut visited = BTreeSet::new();
     for (_, _, _, output_ty) in operations {
-        let mut visiting = BTreeSet::new();
-        collect_type_builtin_scalars(output_ty, program, ir_program, &mut out, &mut visiting);
+        collect_type_builtin_scalars(output_ty, program, ir_program, &mut out, &mut visited);
     }
     for f in &ir_program.functions {
-        collect_expr_conversion_scalars(&f.body, program, ir_program, &mut out);
+        collect_expr_conversion_scalars(&f.body, program, ir_program, &mut out, &mut visited);
     }
     for actor in &ir_program.actors {
         for d in &actor.derived {
-            collect_expr_conversion_scalars(&d.value, program, ir_program, &mut out);
+            collect_expr_conversion_scalars(&d.value, program, ir_program, &mut out, &mut visited);
         }
         for r in &actor.resources {
-            collect_expr_conversion_scalars(&r.argument, program, ir_program, &mut out);
+            collect_expr_conversion_scalars(
+                &r.argument,
+                program,
+                ir_program,
+                &mut out,
+                &mut visited,
+            );
             if let Some(w) = &r.when {
-                collect_expr_conversion_scalars(w, program, ir_program, &mut out);
+                collect_expr_conversion_scalars(w, program, ir_program, &mut out, &mut visited);
             }
             if let Some(w) = &r.watch {
-                collect_expr_conversion_scalars(w, program, ir_program, &mut out);
+                collect_expr_conversion_scalars(w, program, ir_program, &mut out, &mut visited);
             }
         }
         for i in &actor.interactions {
-            collect_expr_conversion_scalars(&i.accept, program, ir_program, &mut out);
+            collect_expr_conversion_scalars(&i.accept, program, ir_program, &mut out, &mut visited);
         }
         for act in &actor.actions {
-            collect_stmt_conversion_scalars(&act.body, program, ir_program, &mut out);
+            collect_stmt_conversion_scalars(&act.body, program, ir_program, &mut out, &mut visited);
         }
-        collect_node_conversion_scalars(&actor.view, program, ir_program, &mut out);
+        collect_node_conversion_scalars(&actor.view, program, ir_program, &mut out, &mut visited);
     }
     out
 }
@@ -1227,7 +1235,12 @@ fn encode_type_spec(
     ir_program: &ir::Program,
     depth: usize,
     visiting: &mut BTreeSet<String>,
+    nodes: &mut usize,
 ) -> Result<(), Diagnostic> {
+    *nodes += 1;
+    if *nodes > MAX_TYPE_SPEC_NODES {
+        return Err(wir_err("WIR type schema exceeds structural node budget"));
+    }
     if depth >= MAX_TYPE_SPEC_DEPTH {
         w.u8(0); // Any
         return Ok(());
@@ -1270,11 +1283,11 @@ fn encode_type_spec(
         }
         ast::Type::List(elem) => {
             w.u8(7);
-            encode_type_spec(w, elem, program, ir_program, depth + 1, visiting)
+            encode_type_spec(w, elem, program, ir_program, depth + 1, visiting, nodes)
         }
         ast::Type::Option(inner) => {
             w.u8(8);
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)
+            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting, nodes)
         }
         ast::Type::Patch(inner) => {
             if let ast::Type::Record(name) = inner.as_ref()
@@ -1282,11 +1295,21 @@ fn encode_type_spec(
                 && let Some(rec) = program.records.iter().find(|r| r.name == *name)
             {
                 visiting.insert(name.clone());
+                let mut fields: Vec<_> = rec.fields.iter().collect();
+                fields.sort_by(|a, b| a.name.cmp(&b.name));
                 w.u8(10); // Patch
-                w.usize_u32(rec.fields.len())?;
-                for field in &rec.fields {
+                w.usize_u32(fields.len())?;
+                for field in fields {
                     w.str(&field.name)?;
-                    encode_type_spec(w, &field.ty, program, ir_program, depth + 1, visiting)?;
+                    encode_type_spec(
+                        w,
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                    )?;
                 }
                 visiting.remove(name);
                 return Ok(());
@@ -1321,6 +1344,7 @@ fn encode_type_spec(
                                 ir_program,
                                 depth + 1,
                                 visiting,
+                                nodes,
                             )?;
                         }
                     }
@@ -1339,11 +1363,21 @@ fn encode_type_spec(
                     w.u8(0);
                     return Ok(());
                 }
+                let mut fields: Vec<_> = rec.fields.iter().collect();
+                fields.sort_by(|a, b| a.name.cmp(&b.name));
                 w.u8(9); // Record
-                w.usize_u32(rec.fields.len())?;
-                for field in &rec.fields {
+                w.usize_u32(fields.len())?;
+                for field in fields {
                     w.str(&field.name)?;
-                    encode_type_spec(w, &field.ty, program, ir_program, depth + 1, visiting)?;
+                    encode_type_spec(
+                        w,
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                    )?;
                 }
                 visiting.remove(name);
                 return Ok(());
@@ -1361,7 +1395,7 @@ fn encode_type_spec(
             w.u8(11); // Union
             w.usize_u32(4)?;
             w.str("Returned")?;
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)?;
+            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting, nodes)?;
             w.str("Failed")?;
             encode_host_problem_type(w)?;
             w.str("Unknown")?;
@@ -1376,7 +1410,7 @@ fn encode_type_spec(
             w.str("Pending")?;
             w.u8(1); // Null
             w.str("Ready")?;
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)?;
+            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting, nodes)?;
             w.str("Failed")?;
             encode_host_problem_type(w)?;
             w.str("Cancelled")?;
@@ -1441,11 +1475,21 @@ fn encode_wir_inner<'a>(
         // output_type: Option<TypeSpec>
         w.u8(1);
         let mut visiting = BTreeSet::new();
-        encode_type_spec(&mut w, output_ty, program, ir_program, 0, &mut visiting)?;
+        let mut nodes = 0usize;
+        encode_type_spec(
+            &mut w,
+            output_ty,
+            program,
+            ir_program,
+            0,
+            &mut visiting,
+            &mut nodes,
+        )?;
         // item_type: Option<TypeSpec> (set for OP_STREAM, else None)
         if kind == OperationKind::Stream {
             w.u8(1);
             let mut item_visiting = BTreeSet::new();
+            let mut item_nodes = 0usize;
             encode_type_spec(
                 &mut w,
                 output_ty,
@@ -1453,6 +1497,7 @@ fn encode_wir_inner<'a>(
                 ir_program,
                 0,
                 &mut item_visiting,
+                &mut item_nodes,
             )?;
         } else {
             w.u8(0);
@@ -1763,11 +1808,13 @@ app "HostEventScalars" {
             attributes: BTreeMap::new(),
         };
         let mut policy_out = BTreeMap::new();
+        let mut visited = BTreeSet::new();
         collect_node_conversion_scalars(
             &[host_policy_only],
             &program,
             &ir_program,
             &mut policy_out,
+            &mut visited,
         );
         assert!(
             policy_out.contains_key("Rounding"),
@@ -1795,11 +1842,13 @@ app "HostEventScalars" {
             attributes: BTreeMap::new(),
         };
         let mut activation_out = BTreeMap::new();
+        let mut visited = BTreeSet::new();
         collect_node_conversion_scalars(
             &[host_activation_only],
             &program,
             &ir_program,
             &mut activation_out,
+            &mut visited,
         );
         assert!(
             activation_out.contains_key("Rounding"),

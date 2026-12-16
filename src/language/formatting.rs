@@ -103,7 +103,9 @@ pub(crate) fn prepare(program: &mut Program, policy: Option<&Policy>) -> Result<
 }
 pub(crate) fn is_formatting_call(program: &Program, name: &str) -> bool {
     FUNCTIONS.contains(&name)
-        || (name == "format_number" && !program.functions.iter().any(|f| f.name == "format_number"))
+        || (name == "format_number"
+            && !program.functions.iter().any(|f| f.name == "format_number")
+            && !program.scalars.contains_key("format_number"))
 }
 pub(crate) fn type_name(name: &str) -> bool {
     TYPES.contains(&name)
@@ -524,7 +526,8 @@ pub(crate) fn used_calls(program: &mut Program) -> bool {
     }
     let mut uses = Uses {
         used: false,
-        user_format_number: program.functions.iter().any(|f| f.name == "format_number"),
+        user_format_number: program.functions.iter().any(|f| f.name == "format_number")
+            || program.scalars.contains_key("format_number"),
     };
     super::source_visit::program(program, &mut uses);
     uses.used

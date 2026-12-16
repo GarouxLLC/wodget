@@ -435,6 +435,7 @@ pub(crate) struct FunctionSummary {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProgramFunctionInfo {
     pub summaries: BTreeMap<String, FunctionSummary>,
+    pub format_number_shadowed: bool,
 }
 
 impl ProgramFunctionInfo {
@@ -939,6 +940,7 @@ fn expr_param_feeds_formatting(
         A::Call(callee, args) => {
             if super::formatting::FUNCTIONS.contains(&callee.as_str())
                 || (callee == "format_number"
+                    && !fn_info.is_some_and(|info| info.format_number_shadowed)
                     && fn_info
                         .and_then(|info| info.summary("format_number"))
                         .is_none())
@@ -1469,6 +1471,7 @@ pub(super) fn ast_param_feeds_formatting_step(
     param_used: &[Vec<bool>],
 ) -> Vec<bool> {
     struct WalkCtx<'a> {
+        program: &'a ast::Program,
         param_names: &'a [&'a str],
         fn_index: &'a BTreeMap<&'a str, usize>,
         callee_masks: &'a [Vec<bool>],
@@ -1601,8 +1604,7 @@ pub(super) fn ast_param_feeds_formatting_step(
                 }
             }
             A::Call(callee, args) => {
-                if super::formatting::FUNCTIONS.contains(&callee.as_str())
-                    || (callee == "format_number" && !ctx.fn_index.contains_key("format_number"))
+                if super::formatting::is_formatting_call(ctx.program, callee)
                     || super::formatting::type_name(callee)
                 {
                     for a in args {
@@ -1631,6 +1633,7 @@ pub(super) fn ast_param_feeds_formatting_step(
     let mut shadowed = BTreeSet::new();
     let result_is_fmt = type_contains_formatting_option(program, &f.result);
     let ctx = WalkCtx {
+        program,
         param_names: &param_names,
         fn_index,
         callee_masks,
@@ -2679,170 +2682,6 @@ impl<'a> Resolver<'a> {
                             Type::Patch(Box::new(a.ty.clone()))
                         }
                         ("patch_empty", [a]) if matches!(a.ty, Type::Patch(_)) => Type::Bool,
-                        ("number", [a]) => {
-                            if crate::values::text_type(self.program, &a.ty) {
-                                ir_name = Some("$parse_number".into());
-                                Type::Option(Box::new(Type::Number))
-                            } else if a.ty == Type::Number {
-                                return Ok(out.remove(0));
-                            } else if let Some(s) = crate::values::scalar(self.program, &a.ty) {
-                                match s {
-                                    crate::values::Scalar::Integer { bits, .. } if *bits <= 32 => {
-                                        ir_name = Some("$to_number".into());
-                                        Type::Number
-                                    }
-                                    crate::values::Scalar::Decimal { precision, scale }
-                                        if *scale == 0 && *precision <= 15 =>
-                                    {
-                                        ir_name = Some("$to_number".into());
-                                        Type::Number
-                                    }
-                                    crate::values::Scalar::Integer { .. }
-                                    | crate::values::Scalar::Decimal { .. } => {
-                                        return Err(error(
-                                            "TYPE",
-                                            "number() is lossless only for Int8/16/32 or scale-0 precision<=15 decimals; use exact_number(x) or approx_number(x)",
-                                            span,
-                                        ));
-                                    }
-                                    _ => {
-                                        return Err(error(
-                                            "TYPE",
-                                            "number() requires text, number, or a small integer/decimal scalar",
-                                            span,
-                                        ));
-                                    }
-                                }
-                            } else {
-                                return Err(error(
-                                    "TYPE",
-                                    "number() requires text, number, or a small integer/decimal scalar",
-                                    span,
-                                ));
-                            }
-                        }
-                        ("exact_number", [a])
-                            if matches!(
-                                crate::values::scalar(self.program, &a.ty),
-                                Some(
-                                    crate::values::Scalar::Integer { .. }
-                                        | crate::values::Scalar::Decimal { .. }
-                                )
-                            ) =>
-                        {
-                            ir_name = Some("$exact_number".into());
-                            Type::Option(Box::new(Type::Number))
-                        }
-                        ("approx_number", [a])
-                            if matches!(
-                                crate::values::scalar(self.program, &a.ty),
-                                Some(
-                                    crate::values::Scalar::Integer { .. }
-                                        | crate::values::Scalar::Decimal { .. }
-                                )
-                            ) =>
-                        {
-                            if let Some(crate::values::Scalar::Decimal { precision, scale }) =
-                                crate::values::scalar(self.program, &a.ty)
-                                && precision.saturating_sub(*scale) > 308
-                            {
-                                return Err(error(
-                                    "TYPE",
-                                    "approx_number() requires decimal precision - scale <= 308 to guarantee a finite number",
-                                    span,
-                                ));
-                            }
-                            ir_name = Some("$approx_number".into());
-                            Type::Number
-                        }
-                        ("bool", [a]) if crate::values::text_type(self.program, &a.ty) => {
-                            ir_name = Some("$parse_bool".into());
-                            Type::Option(Box::new(Type::Bool))
-                        }
-                        ("trunc", [a]) if a.ty == Type::Number => Type::Number,
-                        ("to_fixed", [a, b]) if a.ty == Type::Number && b.ty == Type::Number => {
-                            ir_name = Some("$to_fixed".into());
-                            Type::Option(Box::new(Type::Text))
-                        }
-                        ("try_text", [a])
-                            if matches!(a.ty, Type::Text | Type::Number | Type::Bool)
-                                || crate::values::scalar(self.program, &a.ty).is_some() =>
-                        {
-                            ir_name = Some("$try_text".into());
-                            Type::Option(Box::new(Type::Text))
-                        }
-                        ("epoch_ms", [a])
-                            if matches!(
-                                crate::values::scalar(self.program, &a.ty),
-                                Some(crate::values::Scalar::Instant)
-                            ) =>
-                        {
-                            ir_name = Some("$epoch_ms".into());
-                            Type::Number
-                        }
-                        ("date_parts", [a])
-                            if matches!(
-                                crate::values::scalar(self.program, &a.ty),
-                                Some(crate::values::Scalar::Date)
-                            ) =>
-                        {
-                            if super::builtins::fallback_record(self.program, "DateParts").is_none()
-                            {
-                                return Err(error(
-                                    "TYPE",
-                                    "date_parts requires the built-in DateParts record, which is shadowed by a user type declaration",
-                                    span,
-                                ));
-                            }
-                            ir_name = Some("$date_parts".into());
-                            Type::Record("DateParts".into())
-                        }
-                        ("format_radix", [a, b])
-                            if (a.ty == Type::Number
-                                || matches!(
-                                    crate::values::scalar(self.program, &a.ty),
-                                    Some(crate::values::Scalar::Integer { .. })
-                                ))
-                                && b.ty == Type::Number =>
-                        {
-                            ir_name = Some("$format_radix".into());
-                            Type::Option(Box::new(Type::Text))
-                        }
-                        ("code_point_at", [a, b])
-                            if crate::values::text_type(self.program, &a.ty)
-                                && b.ty == Type::Number =>
-                        {
-                            ir_name = Some("$code_point_at".into());
-                            Type::Option(Box::new(Type::Number))
-                        }
-                        ("from_code_point", [a]) if a.ty == Type::Number => {
-                            ir_name = Some("$from_code_point".into());
-                            Type::Option(Box::new(Type::Text))
-                        }
-                        ("decode_json", [a])
-                            if matches!(
-                                crate::values::scalar(self.program, &a.ty),
-                                Some(crate::values::Scalar::Json)
-                            ) =>
-                        {
-                            let [target] = source.type_arguments.as_slice() else {
-                                return Err(error(
-                                    "TYPE",
-                                    "decode_json requires one explicit target type argument, e.g. decode_json::<T>(j)",
-                                    span,
-                                ));
-                            };
-                            validate_decode_json_target(self.program, target, span)?;
-                            if !is_json_wire_type(self.program, target, false) {
-                                return Err(error(
-                                    "TYPE",
-                                    "decode_json target type must be a non-option Wire type",
-                                    span,
-                                ));
-                            }
-                            ir_name = Some("$decode_json".into());
-                            Type::Option(Box::new(target.clone()))
-                        }
                         (n, [a])
                             if crate::values::scalar(self.program, &Type::Record(n.into()))
                                 .is_some() =>
@@ -2960,6 +2799,190 @@ impl<'a> Resolver<'a> {
                                     }
                                 }
                             }
+                        }
+                        ("number", [a]) => {
+                            if crate::values::text_type(self.program, &a.ty) {
+                                ir_name = Some("$parse_number".into());
+                                Type::Option(Box::new(Type::Number))
+                            } else if a.ty == Type::Number {
+                                return Ok(out.remove(0));
+                            } else if let Some(s) = crate::values::scalar(self.program, &a.ty) {
+                                match s {
+                                    crate::values::Scalar::Integer { bits, .. } if *bits <= 32 => {
+                                        ir_name = Some("$to_number".into());
+                                        Type::Number
+                                    }
+                                    crate::values::Scalar::Decimal { precision, scale }
+                                        if *scale == 0 && *precision <= 15 =>
+                                    {
+                                        ir_name = Some("$to_number".into());
+                                        Type::Number
+                                    }
+                                    crate::values::Scalar::Integer { .. }
+                                    | crate::values::Scalar::Decimal { .. } => {
+                                        return Err(error(
+                                            "TYPE",
+                                            "number() is lossless only for Int8/16/32 or scale-0 precision<=15 decimals; use exact_number(x) or approx_number(x)",
+                                            span,
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err(error(
+                                            "TYPE",
+                                            "number() requires text, number, or a small integer/decimal scalar",
+                                            span,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                return Err(error(
+                                    "TYPE",
+                                    "number() requires text, number, or a small integer/decimal scalar",
+                                    span,
+                                ));
+                            }
+                        }
+                        ("exact_number", [a])
+                            if !self.program.scalars.contains_key("exact_number")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(
+                                        crate::values::Scalar::Integer { .. }
+                                            | crate::values::Scalar::Decimal { .. }
+                                    )
+                                ) =>
+                        {
+                            ir_name = Some("$exact_number".into());
+                            Type::Option(Box::new(Type::Number))
+                        }
+                        ("approx_number", [a])
+                            if !self.program.scalars.contains_key("approx_number")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(
+                                        crate::values::Scalar::Integer { .. }
+                                            | crate::values::Scalar::Decimal { .. }
+                                    )
+                                ) =>
+                        {
+                            if let Some(crate::values::Scalar::Decimal { precision, scale }) =
+                                crate::values::scalar(self.program, &a.ty)
+                                && precision.saturating_sub(*scale) > 308
+                            {
+                                return Err(error(
+                                    "TYPE",
+                                    "approx_number() requires decimal precision - scale <= 308 to guarantee a finite number",
+                                    span,
+                                ));
+                            }
+                            ir_name = Some("$approx_number".into());
+                            Type::Number
+                        }
+                        ("bool", [a]) if crate::values::text_type(self.program, &a.ty) => {
+                            ir_name = Some("$parse_bool".into());
+                            Type::Option(Box::new(Type::Bool))
+                        }
+                        ("trunc", [a])
+                            if !self.program.scalars.contains_key("trunc")
+                                && a.ty == Type::Number =>
+                        {
+                            Type::Number
+                        }
+                        ("to_fixed", [a, b])
+                            if !self.program.scalars.contains_key("to_fixed")
+                                && a.ty == Type::Number
+                                && b.ty == Type::Number =>
+                        {
+                            ir_name = Some("$to_fixed".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("try_text", [a])
+                            if !self.program.scalars.contains_key("try_text")
+                                && (matches!(a.ty, Type::Text | Type::Number | Type::Bool)
+                                    || crate::values::scalar(self.program, &a.ty).is_some()) =>
+                        {
+                            ir_name = Some("$try_text".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("epoch_ms", [a])
+                            if !self.program.scalars.contains_key("epoch_ms")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Instant)
+                                ) =>
+                        {
+                            ir_name = Some("$epoch_ms".into());
+                            Type::Number
+                        }
+                        ("date_parts", [a])
+                            if !self.program.scalars.contains_key("date_parts")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Date)
+                                ) =>
+                        {
+                            if super::builtins::fallback_record(self.program, "DateParts").is_none()
+                            {
+                                return Err(error(
+                                    "TYPE",
+                                    "date_parts requires the built-in DateParts record, which is shadowed by a user type declaration",
+                                    span,
+                                ));
+                            }
+                            ir_name = Some("$date_parts".into());
+                            Type::Record("DateParts".into())
+                        }
+                        ("format_radix", [a, b])
+                            if !self.program.scalars.contains_key("format_radix")
+                                && (a.ty == Type::Number
+                                    || matches!(
+                                        crate::values::scalar(self.program, &a.ty),
+                                        Some(crate::values::Scalar::Integer { .. })
+                                    ))
+                                && b.ty == Type::Number =>
+                        {
+                            ir_name = Some("$format_radix".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("code_point_at", [a, b])
+                            if !self.program.scalars.contains_key("code_point_at")
+                                && crate::values::text_type(self.program, &a.ty)
+                                && b.ty == Type::Number =>
+                        {
+                            ir_name = Some("$code_point_at".into());
+                            Type::Option(Box::new(Type::Number))
+                        }
+                        ("from_code_point", [a])
+                            if !self.program.scalars.contains_key("from_code_point")
+                                && a.ty == Type::Number =>
+                        {
+                            ir_name = Some("$from_code_point".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("decode_json", [a])
+                            if !self.program.scalars.contains_key("decode_json")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Json)
+                                ) =>
+                        {
+                            let [target] = source.type_arguments.as_slice() else {
+                                return Err(error(
+                                    "TYPE",
+                                    "decode_json requires one explicit target type argument, e.g. decode_json::<T>(j)",
+                                    span,
+                                ));
+                            };
+                            validate_decode_json_target(self.program, target, span)?;
+                            if !is_json_wire_type(self.program, target, false) {
+                                return Err(error(
+                                    "TYPE",
+                                    "decode_json target type must be a non-option Wire type",
+                                    span,
+                                ));
+                            }
+                            ir_name = Some("$decode_json".into());
+                            Type::Option(Box::new(target.clone()))
                         }
                         ("checked_add", [a, b])
                             if a.ty == b.ty

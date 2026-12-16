@@ -761,7 +761,57 @@ pub fn format_js_number(n: f64) -> String {
         push_i64(&mut s, n as i64);
         return s;
     }
-    format!("{n}")
+    // ECMA-262 §7.1.12.1 Number::toString (base 10) using Rust's shortest round-trip
+    // decimal significand from `{:e}`.
+    let neg = n.is_sign_negative();
+    let sci = format!("{:e}", n.abs());
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return format!("{n}");
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return format!("{n}");
+    };
+    let mut digits = String::with_capacity(mantissa.len());
+    for ch in mantissa.chars() {
+        if ch != '.' {
+            digits.push(ch);
+        }
+    }
+    let k = digits.len() as i32;
+    let dec_pos = exp + 1;
+    let mut out = String::with_capacity(digits.len() + 8);
+    if neg {
+        out.push('-');
+    }
+    if k <= dec_pos && dec_pos <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(dec_pos - k) {
+            out.push('0');
+        }
+    } else if 0 < dec_pos && dec_pos <= 21 {
+        let split = dec_pos as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < dec_pos && dec_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-dec_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp > 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    }
+    out
 }
 
 fn write_json_str(out: &mut String, s: &str) {
@@ -3179,17 +3229,35 @@ fn encode_typed_json_depth(
             if actual.len() > schema_fields.len() {
                 return Err("patch contains unknown fields");
             }
-            out.push('{');
-            for (idx, (k, v)) in actual.iter().enumerate() {
-                let Some((_, fty)) = schema_fields.iter().find(|(fname, _)| fname == k) else {
+            for (k, _) in actual.iter() {
+                if !schema_fields.iter().any(|(fname, _)| fname == k) {
                     return Err("unknown patch field");
-                };
-                if idx > 0 {
-                    out.push(',');
                 }
-                write_json_str(out, k);
-                out.push(':');
-                encode_typed_json_depth(profile, budget, v, fty, scalars, depth + 1, nodes, out)?;
+            }
+            out.push('{');
+            let mut emitted = 0usize;
+            for (fname, fty) in schema_fields {
+                if let Some((_, v)) = actual.iter().find(|(k, _)| k == fname) {
+                    if emitted > 0 {
+                        out.push(',');
+                    }
+                    emitted += 1;
+                    write_json_str(out, fname);
+                    out.push(':');
+                    encode_typed_json_depth(
+                        profile,
+                        budget,
+                        v,
+                        fty,
+                        scalars,
+                        depth + 1,
+                        nodes,
+                        out,
+                    )?;
+                }
+            }
+            if emitted != actual.len() {
+                return Err("duplicate patch field");
             }
             out.push('}');
             Ok(())
@@ -3210,6 +3278,15 @@ fn encode_typed_json_depth(
             let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
                 return Err("unknown union variant");
             };
+            // Charge the serialized JSON `"tag"` string node so encode never produces
+            // more JSON nodes or depth than the wire decoder admits.
+            if depth + 1 > budget.max_depth {
+                return Err("json depth exceeded");
+            }
+            *nodes += 1;
+            if *nodes > budget.max_nodes {
+                return Err("json node limit exceeded");
+            }
             out.push_str("{\"tag\":");
             write_json_str(out, tag);
             out.push_str(",\"value\":");

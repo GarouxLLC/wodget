@@ -5520,26 +5520,24 @@ fn eval_format_builtin(
             Ok(Value::Text(out))
         }
         "format_time" => {
-            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
-            let zone = vals.get(1).and_then(Value::as_str).unwrap_or("utc");
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let zone = vals
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
             let style = vals.get(2).and_then(Value::as_str).unwrap_or("short");
-            let (hour, min, sec) = if let Some((utc_sec, _)) = parse_instant_parts(raw)
-                && let Some(off) = zone_offset_at_utc(zone, utc_sec, zone_tables)
-                && let Some(dt) = utc_sec
-                    .checked_add(i64::from(off))
-                    .and_then(civil_from_unix_seconds)
-            {
-                (dt.hour as usize, dt.minute as usize, dt.second as usize)
-            } else {
-                if !raw.is_ascii() || raw.len() < 19 {
-                    return Ok(Value::Text(raw.to_owned()));
-                }
-                (
-                    raw[11..13].parse().unwrap_or(0),
-                    raw[14..16].parse().unwrap_or(0),
-                    raw[17..19].parse().unwrap_or(0),
-                )
-            };
+            let (utc_sec, _) =
+                parse_instant_parts(raw).ok_or_else(|| "invalid_input".to_owned())?;
+            let off = zone_offset_at_utc(zone, utc_sec, zone_tables)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let dt = utc_sec
+                .checked_add(i64::from(off))
+                .and_then(civil_from_unix_seconds)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let (hour, min, sec) = (dt.hour as usize, dt.minute as usize, dt.second as usize);
             let out = match style {
                 "h24" => format!("{hour:02}:{min:02}"),
                 "seconds" => format!(
@@ -5564,12 +5562,15 @@ fn eval_format_builtin(
             Ok(Value::Text(out))
         }
         "format_instant" => {
-            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
             let zone = vals
                 .get(1)
                 .cloned()
-                .unwrap_or(Value::Text("utc".to_owned()));
-            let zone_str = zone.as_str().unwrap_or("utc");
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let zone_str = zone.as_str().ok_or_else(|| "invalid_input".to_owned())?;
             let dstyle = vals
                 .get(2)
                 .cloned()
@@ -5578,8 +5579,8 @@ fn eval_format_builtin(
                 .get(3)
                 .cloned()
                 .unwrap_or(Value::Text("short".to_owned()));
-            let local_date =
-                date_in_zone(raw, zone_str, zone_tables).unwrap_or_else(|| raw.to_owned());
+            let local_date = date_in_zone(raw, zone_str, zone_tables)
+                .ok_or_else(|| "invalid_input".to_owned())?;
             let d = eval_format_builtin(
                 "format_date",
                 &[Value::Text(local_date), dstyle],

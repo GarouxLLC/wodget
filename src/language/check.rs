@@ -2572,7 +2572,10 @@ fn plan_shared_functions_core(
             active_components: BTreeSet::new(),
             active_slot_fallbacks: BTreeSet::new(),
             fn_eligible_callees: Vec::new(),
-            fn_info: super::resolver::ProgramFunctionInfo::default(),
+            fn_info: super::resolver::ProgramFunctionInfo {
+                summaries: BTreeMap::new(),
+                format_number_shadowed: program.scalars.contains_key("format_number"),
+            },
             estimator_visits: 0,
             planner_node_visits: 0,
             prop_fmt_visits: 0,
@@ -2919,7 +2922,9 @@ fn plan_shared_functions_core(
                         *entry = entry.saturating_add(1).min(MAX_CALL_COUNT);
                     }
                     let call_all_fmt = super::formatting::FUNCTIONS.contains(&name.as_str())
-                        || (name == "format_number" && callee_idx.is_none())
+                        || (name == "format_number"
+                            && callee_idx.is_none()
+                            && !self.program.scalars.contains_key("format_number"))
                         || super::formatting::type_name(name);
                     for (arg_idx, arg) in args.iter().enumerate() {
                         if self.skip_discarded
@@ -3614,6 +3619,8 @@ fn plan_shared_functions_core(
                 (f.name.clone(), super::resolver::FunctionSummary { params })
             })
             .collect(),
+        format_number_shadowed: program.scalars.contains_key("format_number")
+            || program.functions.iter().any(|f| f.name == "format_number"),
     };
 
     let mut visit_ctx = VisitCtx {
