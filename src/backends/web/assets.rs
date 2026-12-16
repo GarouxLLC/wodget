@@ -153,8 +153,8 @@ fn extend_source(runtime: &mut String, source: &str) {
     );
     replace(
         runtime,
-        "  if(depth>(completeValues?__IFC_LIMIT_complete_value_depth__:__IFC_LIMIT_value_depth__)||(!completeValues&&++budget.n>__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');",
-        "  if(depth>(completeValues?__IFC_LIMIT_complete_value_depth__:__IFC_LIMIT_value_depth__)||(!completeValues&&++budget.n>__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');\n  if(t.asset){if(typeof v!=='string'||!Object.hasOwn(program.assets||{},v)||program.assets[v].kind!==t.asset)fail('ASSET_VALUE');return v;}",
+        "  if(depth>(complete?__IFC_LIMIT_complete_value_depth__:__IFC_LIMIT_value_depth__)||(!complete&&++budget.n>__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');",
+        "  if(depth>(complete?__IFC_LIMIT_complete_value_depth__:__IFC_LIMIT_value_depth__)||(!complete&&++budget.n>__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');\n  if(t.asset){if(typeof v!=='string'||!Object.hasOwn(program.assets||{},v)||program.assets[v].kind!==t.asset)fail('ASSET_VALUE');return v;}",
         1,
     );
     replace(runtime, "'UIX-02.refs',", "'UIX-02.refs','UIX-04.v1',", 1);

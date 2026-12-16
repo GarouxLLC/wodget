@@ -37,6 +37,7 @@
                                           "src/language/modules/asset_names.rs",
                                           "src/language/formatter/mod.rs",
                                           "src/flow_contract/lower.rs",
+                                          "src/backends/web/assets.rs",
                                           "src/backends/web/runtime_schemas.rs",
                                           "src/backends/web/javascript.rs",
                                           "src/runtime/authority.rs",

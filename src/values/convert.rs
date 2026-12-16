@@ -562,7 +562,7 @@ pub fn parse_dec_rounded(
         return target.normalize(&canonical);
     }
     let kept = &frac[..target_scale];
-    let discarded = frac[target_scale..].as_bytes();
+    let discarded = &frac.as_bytes()[target_scale..];
     let first = discarded[0];
     let rest_nonzero = discarded[1..].iter().any(|&b| b != b'0');
     let inc = match rounding {
