@@ -53,6 +53,180 @@ fn error(code: &str, message: impl Into<String>, span: ast::Span) -> Diagnostic 
     Diagnostic::new(code, message, span.line, span.column).at_span(span)
 }
 
+fn validate_decode_json_target(
+    program: &ast::Program,
+    ty: &ast::Type,
+    span: ast::Span,
+) -> Result<(), Diagnostic> {
+    fn walk(
+        program: &ast::Program,
+        ty: &ast::Type,
+        named: usize,
+        depth: usize,
+        visiting: &mut BTreeSet<String>,
+        heights: &mut BTreeMap<String, (usize, usize)>,
+        span: ast::Span,
+    ) -> Result<(usize, usize), Diagnostic> {
+        use ast::Type as T;
+        if depth > crate::limits::schema_depth() || named > crate::limits::schema_named_depth() {
+            return Err(error(
+                "TYPE_CYCLE",
+                "recursive/deep schemas are not supported",
+                span,
+            ));
+        }
+        let (h_named, h_total) = match ty {
+            T::Text | T::Number | T::Bool | T::ElementRef(_) => (0, 0),
+            T::Anchor => {
+                return Err(error(
+                    "TYPE",
+                    "anchor is allowed only in view attributes, component props and scoped-slot parameters",
+                    span,
+                ));
+            }
+            T::Document | T::DocumentValue | T::DocText => {
+                if !program.native_profile {
+                    return Err(error(
+                        "UIX_PROFILE",
+                        "document values require web-uix-1",
+                        span,
+                    ));
+                }
+                (0, 0)
+            }
+            T::Asset(_) => {
+                if !program.native_profile {
+                    return Err(error("UIX_PROFILE", "asset types require web-uix-1", span));
+                }
+                (0, 0)
+            }
+            T::Application(..) => {
+                return Err(error(
+                    "GENERIC",
+                    "type application was not specialized",
+                    span,
+                ));
+            }
+            T::Abstract(..) if program.abstract_generics => (0, 0),
+            T::Abstract(..) => {
+                return Err(error(
+                    "GENERIC",
+                    "abstract type cannot cross the checked program boundary",
+                    span,
+                ));
+            }
+            T::Null | T::Never => {
+                return Err(error(
+                    "TYPE",
+                    "inferred null/empty types cannot be declared",
+                    span,
+                ));
+            }
+            T::Option(inner) if matches!(inner.as_ref(), T::Option(_)) => {
+                return Err(error(
+                    "TYPE",
+                    "nested options have no distinct representation; use a named record",
+                    span,
+                ));
+            }
+            T::List(inner)
+            | T::Option(inner)
+            | T::Outcome(inner)
+            | T::Snapshot(inner)
+            | T::QueryEntry(inner) => {
+                let (hn, ht) = walk(program, inner, named, depth + 1, visiting, heights, span)?;
+                (hn, ht + 1)
+            }
+            T::Patch(inner)
+            | T::Form(inner)
+            | T::Submission(inner)
+            | T::Issue(inner)
+            | T::Flags(inner) => {
+                if !matches!(inner.as_ref(), T::Record(n) if program.records.iter().any(|r| &r.name == n))
+                {
+                    return Err(error(
+                        "TYPE",
+                        "patch requires a declared closed editable record",
+                        span,
+                    ));
+                }
+                let (hn, ht) = walk(program, inner, named, depth + 1, visiting, heights, span)?;
+                (hn, ht + 1)
+            }
+            T::Record(name) => {
+                if crate::values::scalar(program, ty).is_some()
+                    || super::builtins::record_for(program, name).is_some()
+                    || super::formatting::variants(program, name).is_some()
+                {
+                    (0, 0)
+                } else if let Some(&cached) = heights.get(name.as_str()) {
+                    cached
+                } else if !visiting.insert(name.clone()) {
+                    return Err(error(
+                        "TYPE_CYCLE",
+                        "recursive schemas are not supported",
+                        span,
+                    ));
+                } else {
+                    let mut h = (0usize, 0usize);
+                    if let Some(u) = program.unions.iter().find(|u| u.name == *name) {
+                        for (_, payload) in &u.variants {
+                            if let Some(t) = payload {
+                                let (hn, ht) = walk(
+                                    program,
+                                    t,
+                                    named + 1,
+                                    depth + 1,
+                                    visiting,
+                                    heights,
+                                    span,
+                                )?;
+                                h.0 = h.0.max(hn);
+                                h.1 = h.1.max(ht);
+                            }
+                        }
+                    } else if let Some(r) = program.records.iter().find(|r| r.name == *name) {
+                        for f in &r.fields {
+                            let (hn, ht) = walk(
+                                program,
+                                &f.ty,
+                                named + 1,
+                                depth + 1,
+                                visiting,
+                                heights,
+                                span,
+                            )?;
+                            h.0 = h.0.max(hn);
+                            h.1 = h.1.max(ht);
+                        }
+                    } else {
+                        visiting.remove(name.as_str());
+                        return Err(error("UNKNOWN_TYPE", name, span));
+                    }
+                    visiting.remove(name.as_str());
+                    h.0 += 1;
+                    h.1 += 1;
+                    heights.insert(name.clone(), h);
+                    h
+                }
+            }
+        };
+        if named + h_named > crate::limits::schema_named_depth()
+            || depth + h_total > crate::limits::schema_depth()
+        {
+            return Err(error(
+                "TYPE_CYCLE",
+                "recursive/deep schemas are not supported",
+                span,
+            ));
+        }
+        Ok((h_named, h_total))
+    }
+    let mut visiting = BTreeSet::new();
+    let mut heights = BTreeMap::new();
+    walk(program, ty, 0, 0, &mut visiting, &mut heights, span).map(|_| ())
+}
+
 pub(crate) fn is_json_wire_type(
     program: &ast::Program,
     ty: &ast::Type,
@@ -84,7 +258,9 @@ pub(crate) fn is_json_wire_type(
             }
             T::Record(name) => {
                 if crate::values::scalar(program, ty).is_some() {
-                    return true;
+                    return !(program.native_profile
+                        && !program.scalars.contains_key(name)
+                        && matches!(name.as_str(), "Zone" | "CurrencyCode"));
                 }
                 if let Some(&cached) = memo.get(name.as_str()) {
                     return cached;
@@ -2634,8 +2810,7 @@ impl<'a> Resolver<'a> {
                                     span,
                                 ));
                             };
-                            crate::types::validate(self.program, target, &[])
-                                .map_err(|e| e.with_fallback_span(span))?;
+                            validate_decode_json_target(self.program, target, span)?;
                             if !is_json_wire_type(self.program, target, false) {
                                 return Err(error(
                                     "TYPE",
@@ -3714,17 +3889,20 @@ impl<'a> Resolver<'a> {
                 value,
             } => {
                 if crate::values::scalar(self.program, &Type::Record(union.clone())).is_some() {
-                    if variant != "literal"
-                        && let Some(value) = value
-                        && let Some(expr) = self.resolve_scalar_associated_call(
-                            union,
-                            variant,
-                            std::slice::from_ref(value.as_ref()),
-                            span,
-                            depth,
-                        )?
-                    {
-                        return Ok(expr);
+                    if variant != "literal" {
+                        let args = value.as_deref().map(std::slice::from_ref).unwrap_or(&[]);
+                        if let Some(expr) =
+                            self.resolve_scalar_associated_call(union, variant, args, span, depth)?
+                        {
+                            return Ok(expr);
+                        }
+                        if value.is_none() {
+                            return Err(error(
+                                "TYPE",
+                                format!("invalid arguments for {union}::{variant}"),
+                                span,
+                            ));
+                        }
                     }
                     let Some(value) = value else {
                         return Err(error(
@@ -4129,7 +4307,10 @@ impl<'a> Resolver<'a> {
                     Some(Scalar::Instant)
                 ) && z.ty == Type::Record("Zone".into()) =>
             {
-                (format!("$date_zone:{target}"), target_ty)
+                (
+                    format!("$date_zone:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
             }
             (Scalar::Date, "from_parts", [y, m, d])
                 if y.ty == Type::Number && m.ty == Type::Number && d.ty == Type::Number =>
@@ -4560,7 +4741,7 @@ mod conversion_tests {
                 derive t2_from_epoch_f: option<Stamp> = Stamp::from_epoch_ms(n);
                 derive t2_from_epoch_i: option<Stamp> = Stamp::from_epoch_ms(i64);
                 derive t2_date_utc: Day = Day::from_instant_utc(ts);
-                derive t2_date_zone: Day = Day::from_instant(ts, z);
+                derive t2_date_zone: option<Day> = Day::from_instant(ts, z);
                 derive t2_inst_utc: Stamp = Stamp::from_date_utc(d);
                 derive t2_inst_zone: option<Stamp> = Stamp::from_date(d, z);
                 derive t2_parts: DateParts = date_parts(d);
@@ -4831,7 +5012,7 @@ mod conversion_tests {
             ),
             // Date::from_instant in web-legacy rejected
             (
-                r#"app "E6" { layout workspace; type Day = date; type Ts = instant; actor main { state ts: Ts = "2024-01-01T00:00:00.000Z"; derive d: Day = Day::from_instant(ts, "utc"); view { <p>x</p> } } }"#,
+                r#"app "E6" { layout workspace; type Day = date; type Ts = instant; actor main { state ts: Ts = "2024-01-01T00:00:00.000Z"; derive d: option<Day> = Day::from_instant(ts, "utc"); view { <p>x</p> } } }"#,
                 Profile::Legacy,
                 "UIX_PROFILE",
             ),
@@ -4840,6 +5021,47 @@ mod conversion_tests {
                 r#"app "E7" { layout workspace; actor main { state n: number = 1; derive s: text = format_number(n, n); view { <p>{s}</p> } } }"#,
                 Profile::Legacy,
                 "UIX_FORMAT",
+            ),
+            // decode_json::<Zone> rejected in web-uix-1 (UIX-13 table-validated scalar)
+            (
+                r#"app "E8" { layout workspace; type J = json; actor main { state j: J = "\"utc\""; derive z: option<Zone> = decode_json::<Zone>(j); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "TYPE",
+            ),
+            // decode_json::<CurrencyCode> rejected in web-uix-1
+            (
+                r#"app "E9" { layout workspace; type J = json; actor main { state j: J = "\"USD\""; derive c: option<CurrencyCode> = decode_json::<CurrencyCode>(j); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "TYPE",
+            ),
+            // Json::encode(Zone) rejected in web-uix-1
+            (
+                r#"app "E10" { layout workspace; type J = json; actor main { state z: Zone = "utc"; derive j: option<J> = J::encode(z); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "TYPE",
+            ),
+            // 0-arg scalar associated call emits TYPE (not SCALAR_LITERAL)
+            (
+                r#"app "E11" { layout workspace; type Money = decimal { precision: 10; scale: 2; }; actor main { derive m: option<Money> = Money::from_number(); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            (
+                r#"app "E12" { layout workspace; type I32 = integer { bits: 32; signed: true; }; actor main { derive x: option<I32> = I32::parse(); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            // 0-arg literal still emits SCALAR_LITERAL
+            (
+                r#"app "E13" { layout workspace; type Money = decimal { precision: 10; scale: 2; }; actor main { derive m: Money = Money::literal(); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "SCALAR_LITERAL",
+            ),
+            // decode_json::<UnknownType> emits UNKNOWN_TYPE
+            (
+                r#"app "E14" { layout workspace; type J = json; actor main { state j: J = "{}"; derive ok: bool = has_value(decode_json::<NoSuchType>(j)); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "UNKNOWN_TYPE",
             ),
         ];
         for (src, profile, expected_code) in bad_cases {
@@ -4853,6 +5075,40 @@ mod conversion_tests {
                 err.message
             );
         }
+    }
+
+    #[test]
+    fn decode_json_retains_formatting_and_image_event_schemas_in_uix1() {
+        let policy = main_policy();
+        let fmt_src = r#"app "FmtJson" {
+            layout workspace;
+            type J = json;
+            actor main {
+                state raw: J = "{}";
+                derive ok: bool = has_value(decode_json::<DecimalFormat>(raw));
+                view { <p>{text(ok)}</p> }
+            }
+        }"#;
+        let fmt_program = crate::parser::parse(fmt_src).unwrap();
+        let fmt_checked =
+            crate::check::check_profile(&fmt_program, &policy, Profile::Uix1).unwrap();
+        assert!(fmt_checked.formatting.is_some());
+        assert!(fmt_checked.schemas.contains_key("DecimalFormat"));
+        assert!(fmt_checked.unions.contains_key("FractionRule"));
+
+        let img_src = r#"app "ImgJson" {
+            layout workspace;
+            type J = json;
+            actor main {
+                state raw: J = "{}";
+                derive ok: bool = has_value(decode_json::<ImageEvent>(raw));
+                view { <p>{text(ok)}</p> }
+            }
+        }"#;
+        let img_program = crate::parser::parse(img_src).unwrap();
+        let img_checked =
+            crate::check::check_profile(&img_program, &policy, Profile::Uix1).unwrap();
+        assert!(img_checked.schemas.contains_key("ImageEvent"));
     }
 
     #[test]

@@ -158,6 +158,9 @@ fn parse_canonical_decimal(s: &str) -> Option<(bool, BigUint, u16)> {
     {
         return None;
     }
+    if fraction.len() > crate::limits::decimal_precision() {
+        return None;
+    }
     let scale = u16::try_from(fraction.len()).ok()?;
     let digits = format!("{whole}{fraction}");
     if digits.trim_start_matches('0').len() > crate::limits::decimal_precision() {
@@ -317,7 +320,10 @@ pub fn exact_number(s: &str) -> Option<f64> {
     } else {
         lhs_base == (&dec_mag << ((-pow2) as u32))
     };
-    exact.then(|| normalize_zero(n))
+    if !exact || (n.fract() == 0.0 && n.abs() > MAX_SAFE_INTEGER_F64) {
+        return None;
+    }
+    Some(normalize_zero(n))
 }
 
 /// Approximate (IEEE-754 round-to-nearest-even) conversion from integer or decimal string to `f64`.
@@ -328,6 +334,9 @@ pub fn approx_number(s: &str) -> Option<f64> {
 
 /// Convert a finite integral `f64` to an integer scalar (enforcing `|n| <= 2^53 - 1` for 64-bit).
 pub fn int_from_number(n: f64, bits: u8, signed: bool) -> Option<String> {
+    if !(Scalar::Integer { bits, signed }).valid() {
+        return None;
+    }
     if !n.is_finite() || n.fract() != 0.0 {
         return None;
     }
@@ -632,7 +641,7 @@ fn ordinal_to_ymd(ordinal: i64) -> (i64, i64, i64) {
 }
 
 fn fixed_zone_offset(zone: &str) -> Option<i32> {
-    if matches!(zone, "utc" | "UTC" | "Etc/UTC") {
+    if zone == "utc" {
         return Some(0);
     }
     let bytes = zone.as_bytes();
@@ -1001,6 +1010,19 @@ mod tests {
         );
         assert_eq!(exact_number("9007199254740992"), None);
         assert_eq!(exact_number("-9007199254740992"), None);
+        assert_eq!(
+            exact_number("9007199254740991.0"),
+            Some(9_007_199_254_740_991.0)
+        );
+        assert_eq!(
+            exact_number("-9007199254740991.00"),
+            Some(-9_007_199_254_740_991.0)
+        );
+        assert_eq!(exact_number("9007199254740992.0"), None);
+        assert_eq!(exact_number("-9007199254740992.00"), None);
+        // Oversized fractional precision is rejected without unbounded power allocation.
+        let huge_frac = format!("0.{}1", "0".repeat(crate::limits::decimal_precision()));
+        assert_eq!(exact_number(&huge_frac), None);
 
         // Dyadic rationals are exact in binary64; non-dyadic decimals are rejected.
         assert_eq!(exact_number("0.5"), Some(0.5));
@@ -1045,6 +1067,10 @@ mod tests {
         );
         assert_eq!(int_from_number(9_007_199_254_740_992.0, 64, true), None);
         assert_eq!(int_from_number(-9_007_199_254_740_992.0, 64, true), None);
+        // Invalid bit widths return None instead of panicking on shift.
+        assert_eq!(int_from_number(1.0, 0, true), None);
+        assert_eq!(int_from_number(1.0, 12, false), None);
+        assert_eq!(int_from_number(1.0, 128, false), None);
 
         // conv_int
         assert_eq!(conv_int("127", 8, true), Some("127".into()));
@@ -1357,6 +1383,33 @@ mod tests {
         assert_eq!(
             date_from_instant_zone("2024-03-10T01:00:00.000Z", "-02:00", &tables),
             Some("2024-03-09".into())
+        );
+        // Fixed zones accept only "utc" and "[+-]HH:MM" (matching calendar.rs),
+        // and work across full 0001..=9999 even outside IANA table bounds.
+        assert_eq!(
+            date_from_instant_zone("0001-01-01T00:00:00.000Z", "utc", &tables),
+            Some("0001-01-01".into())
+        );
+        assert_eq!(
+            date_from_instant_zone("0001-01-01T00:00:00.000Z", "-01:00", &tables),
+            None
+        );
+        assert_eq!(
+            date_from_instant_zone("9999-12-31T23:00:00.000Z", "+02:00", &tables),
+            None
+        );
+        assert_eq!(
+            date_from_instant_zone("2024-03-10T01:00:00.000Z", "UTC", &tables),
+            None
+        );
+        assert_eq!(
+            date_from_instant_zone("2024-03-10T01:00:00.000Z", "Etc/UTC", &tables),
+            None
+        );
+        assert_eq!(instant_from_date_zone("2024-03-10", "UTC", &tables), None);
+        assert_eq!(
+            instant_from_date_zone("0001-01-01", "utc", &tables),
+            Some("0001-01-01T00:00:00.000Z".into())
         );
     }
 

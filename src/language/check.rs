@@ -1735,7 +1735,7 @@ fn check_target<'a>(
     }
     (target.links)(program, configuration)?;
     let mut schemas = crate::language::builtins::records_for(program);
-    if !asset_feature {
+    if !asset_feature && !program_or_ir_uses_type(program, &ir, "ImageEvent") {
         schemas.remove("ImageEvent");
     }
     if !formatting_feature {

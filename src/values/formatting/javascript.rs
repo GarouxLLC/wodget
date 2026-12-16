@@ -132,11 +132,38 @@ function formatUtcSeconds(seconds){
  const time=((seconds%86400)+86400)%86400;
  return String(low).padStart(4,'0')+'-'+String(month).padStart(2,'0')+'-'+String(day+1).padStart(2,'0')+'T'+String(Math.floor(time/3600)).padStart(2,'0')+':'+String(Math.floor(time/60)%60).padStart(2,'0')+':'+String(time%60).padStart(2,'0')+'.000Z';
 }
+function formatDateZone(value,zone,data){
+ if(typeof value!=='string'||value.length>35)return null;
+ const match=/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+ if(!match||match[0].length!==value.length)return null;
+ const y=Number(match[1].slice(0,4)),mo=Number(match[1].slice(5,7)),da=Number(match[1].slice(8));
+ const h=Number(match[2]),m=Number(match[3]),s=Number(match[4]),srcOff=formatOffset(match[6]==='Z'?'utc':match[6]);
+ if(y<1||mo<1||mo>12||da<1||da>formatMonthDays(y,mo)||h>23||m>59||s>59||srcOff===null)return null;
+ let ord=formatBeforeYear(y)+da-1;for(let k=1;k<mo;k++)ord+=formatMonthDays(y,k);
+ const utcSec=(ord-719162)*86400+h*3600+m*60+s-srcOff;
+ if(utcSec<-62135596800||utcSec>=253402300800)return null;
+ let offset=formatOffset(zone);
+ if(offset===null){
+   if(utcSec<data.tables.start||utcSec>=data.tables.end||typeof zone!=='string'||!Object.hasOwn(data.tables.zones,zone))return null;
+   const table=data.tables.zones[zone],rows=table.transitions;let low=0,high=rows.length;
+   while(low<high){const mid=(low+high)>>>1;if(rows[mid].at<=utcSec)low=mid+1;else high=mid;}
+   offset=low?rows[low-1].offset:table.initial_offset;
+ }
+ const localSec=utcSec+offset;if(localSec<-62135596800||localSec>=253402300800)return null;
+ const localOrd=Math.floor(localSec/86400)+719162;let low=1,high=10000;
+ while(low+1<high){const mid=(low+high)>>>1;if(formatBeforeYear(mid)<=localOrd)low=mid;else high=mid;}
+ let day=localOrd-formatBeforeYear(low),month=1;while(day>=formatMonthDays(low,month)){day-=formatMonthDays(low,month);month++;}
+ return String(low).padStart(4,'0')+'-'+String(month).padStart(2,'0')+'-'+String(day+1).padStart(2,'0');
+}
 function formatInstantZone(value,zone,data){
- const d=formatDateParts(value),localSec=(d.ordinal-719162)*86400;
+ if(typeof value!=='string'||value.length!==10||!/^\d{4}-\d{2}-\d{2}$/.test(value))return null;
+ const y=Number(value.slice(0,4)),mo=Number(value.slice(5,7)),da=Number(value.slice(8));
+ if(y<1||mo<1||mo>12||da<1||da>formatMonthDays(y,mo))return null;
+ let ord=formatBeforeYear(y)+da-1;for(let k=1;k<mo;k++)ord+=formatMonthDays(y,k);
+ const localSec=(ord-719162)*86400;
  const fixed=formatOffset(zone);
  if(fixed!==null)return formatUtcSeconds(localSec-fixed);
- if(typeof zone!=='string'||!Object.hasOwn(data.tables.zones,zone))formatInvalid();
+ if(typeof zone!=='string'||!Object.hasOwn(data.tables.zones,zone))return null;
  const table=data.tables.zones[zone],rows=table.transitions;
  let low=0,high=rows.length;
  while(low<high){const mid=(low+high)>>>1;if(rows[mid].at<=localSec-86400)low=mid+1;else high=mid;}
@@ -178,7 +205,7 @@ function formatValue(name,args,data){
    const n=formatIntegerValue(a);if(typeof b!=='string'||typeof c!=='string'||!b.isWellFormed()||!c.isWellFormed())formatInvalid();
    if(new TextEncoder().encode(b).length>__IFC_LIMIT_text_bytes__||new TextEncoder().encode(c).length>__IFC_LIMIT_text_bytes__)formatInvalid('too_large');result=n===1n?b:c;
  }
- else if(name==='date_zone')result=formatDateText(formatLocal(a,b,data),'iso',data);
+ else if(name==='date_zone'){result=formatDateZone(a,b,data);if(result===null)return null;}
  else if(name==='instant_zone'){result=formatInstantZone(a,b,data);if(result===null)return null;}
  if(typeof result!=='string'||new TextEncoder().encode(result).length>__IFC_LIMIT_text_bytes__)formatInvalid('too_large');return result;
 }

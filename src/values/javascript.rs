@@ -174,13 +174,15 @@ function convertValue(op,args){
      const n=Number(bi);return n===0?0:n;
    }
    const m=/^(-?)(0|[1-9][0-9]*)\.([0-9]+)$/.exec(a);if(!m)return null;
+   const scale=m[3].length;if(scale>__IFC_LIMIT_decimal_precision__)return null;
    const n=Number(a);if(!Number.isFinite(n))return null;
-   const neg=m[1]==='-',scale=m[3].length,decAbs=BigInt(m[2]+m[3]);
+   const neg=m[1]==='-',decAbs=BigInt(m[2]+m[3]);
    if(decAbs===0n)return 0;
    const f=f64Parts(n);if(f.sign!==neg)return null;
    const p10=10n**BigInt(scale);
    const eq=f.e>=0?decAbs===(f.m<<BigInt(f.e))*p10:(decAbs<<BigInt(-f.e))===f.m*p10;
-   return eq?(n===0?0:n):null;
+   if(!eq||(Math.trunc(n)===n&&!Number.isSafeInteger(n)))return null;
+   return n===0?0:n;
  }
  if(op==='from_number'){
    const t=program.scalars[a];if(!t||t.kind!=='integer')return null;
@@ -193,8 +195,9 @@ function convertValue(op,args){
  }
  if(op==='widen_dec'){
    const t=program.scalars[a];if(!t||t.kind!=='decimal'||typeof b!=='string')return null;
-   const parts=b.split('.'),frac=parts[1]??'';if(parts.length>2||frac.length>t.scale)return null;
-   const out=t.scale===0?parts[0]:parts[0]+'.'+frac.padEnd(t.scale,'0');
+   const m=/^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?$/.exec(b);if(!m)return null;
+   const frac=m[3]??'';if(frac.length>t.scale)return null;
+   const out=t.scale===0?m[1]+m[2]:m[1]+m[2]+'.'+frac.padEnd(t.scale,'0');
    return scalarParse(a,out);
  }
  if(op==='dec_from_number'){

@@ -468,6 +468,36 @@ fn evaluate(program: &Program, name: &str, args: &[serde_json::Value]) -> f::Res
         _ => Err(f::Error::InvalidInput),
     }
 }
+fn type_uses_formatting(ty: &Type) -> bool {
+    match ty {
+        Type::Record(name) => type_name(name),
+        Type::List(inner)
+        | Type::Option(inner)
+        | Type::Patch(inner)
+        | Type::Outcome(inner)
+        | Type::Form(inner)
+        | Type::Submission(inner)
+        | Type::Issue(inner)
+        | Type::Flags(inner)
+        | Type::Snapshot(inner)
+        | Type::QueryEntry(inner) => type_uses_formatting(inner),
+        Type::Application(app) => {
+            type_name(&app.name) || app.arguments.iter().any(type_uses_formatting)
+        }
+        Type::Abstract(_, _)
+        | Type::Asset(_)
+        | Type::ElementRef(_)
+        | Type::Anchor
+        | Type::Text
+        | Type::Document
+        | Type::DocumentValue
+        | Type::DocText
+        | Type::Number
+        | Type::Bool
+        | Type::Null
+        | Type::Never => false,
+    }
+}
 pub(crate) fn used_calls(program: &mut Program) -> bool {
     struct Uses {
         used: bool,
@@ -477,6 +507,7 @@ pub(crate) fn used_calls(program: &mut Program) -> bool {
         fn span(&mut self, _: &mut crate::ast::Span) {}
         fn expression(&mut self, expr: &mut crate::ast::Expr) {
             use crate::ast::ExprKind as A;
+            self.used |= expr.type_arguments.iter().any(type_uses_formatting);
             self.used |= match &expr.kind {
                 A::Call(name, _) => {
                     FUNCTIONS.contains(&name.as_str())

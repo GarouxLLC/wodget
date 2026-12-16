@@ -2144,7 +2144,7 @@ mod tests {
             (
                 "$date_zone:Date",
                 vec![ts, z.clone()],
-                Type::Record("Date".into()),
+                Type::Option(Box::new(Type::Record("Date".into()))),
                 "api.format('date_zone',[locals[\"ts\"],locals[\"z\"]])",
             ),
             (
