@@ -195,7 +195,8 @@ Callback bindings are lexical. Filtering, sorting and selecting values retain
 their source/control dependencies. Bounds reject excess work rather than silently
 dropping arbitrary data; `take` is an explicit application decision to select a
 prefix. An action's bounded `for ... in ... limit ...` provides effectful iteration
-over a captured list; it is not an unrestricted loop construct.
+over a captured list; it is not an unrestricted loop construct (see
+[Bounded action loops](#bounded-action-loops)).
 
 ## 5. HTML-style views and CSS
 
@@ -341,6 +342,37 @@ success interpretation is introduced.
 Local read/write and shared-read versions guard async continuations. Cancellation
 and disposal prevent stale publication but do not promise server rollback.
 Statements are sequential, not atomic as a group. Use `await settled` outcomes when effect ambiguity matters.
+
+### Bounded action loops
+
+Actions (in actors, components, or behaviors) support bounded sequential
+iteration over a captured `list<T>` with `for ... in ... limit ...`:
+
+```ifc
+action publish_batch(items: list<text>) {
+  if (length(items) <= 20) {
+    for item in items limit 20 {
+      invoke publish(item);
+    }
+  }
+}
+```
+
+- **Header syntax:** Write `for binding in list_expr limit N { ... }` with **no
+  parentheses** around the header (unlike `if (...)` and `match (...)`).
+- **Scope:** Allowed only as an action statement — not in pure `fn` or `derive`
+  expressions (use `fold`, `map`, `filter`, etc.) or `view` templates (use
+  `{#each ... as ... key ...}...{/each}`).
+- **Types and shadowing:** `list_expr` must evaluate to `list<T>`. `binding` is
+  scoped to the loop body, cannot be `event`, and cannot shadow any existing
+  local, parameter, ref, shared `data`, `state`, `derive`, `resource`, `action`,
+  or component member.
+- **Static bounds:** `limit` is required and must be an integer literal in
+  `1..=100` (default `action_loop_iterations`). Across an action, static
+  estimates cap total iterations (`limit * (nested_iterations + 1)`) at `1,000`
+  (`action_iterations`) and total effects (`limit * nested_effects`) at `1,000`
+  (`action_effects`). Use `take(items, N)` or an explicit `length(items) <= N`
+  guard when inputs may exceed `limit`.
 
 ## 8. Resources model asynchronous observations
 
