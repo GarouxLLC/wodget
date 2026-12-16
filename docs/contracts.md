@@ -163,13 +163,13 @@ whole-compiler proof or noninterference claim.
     legacy fallback `Rounding` referenced by conversion calls. On the WASM
     target, `src/backends/wasm/ir_encode.rs` upgrades `app.wir` to `WIR1` v9
     (`WIR_CONV_VERSION = 9`) with trailing `type_table` (deduplicated
-    `TypeSpec` schemas for `$decode_json:<idx>` / `$encode_json:<idx>:<scalar>`)
-    and pinned `zone_tables` (including `[start, end)` UTC validity bounds for
-    zoned conversions and TZ formatting) whenever JSON codecs or named
-    `policy.zones` tables are needed; existing UIX-13 apps with named
-    `policy.zones` using TZ formatting also upgrade to `WIR1` v9, while apps
-    without JSON codecs or named zones remain byte-identical `WIR1` v7/v8
-    binaries. `crates/actor-wasm-runtime/src/ir_bin.rs` retains full backwards
+    `TypeSpec` schemas with `TypeSpec::Ref` tag `14` for shared DAGs and
+    `$decode_json:<idx>` / `$encode_json:<idx>:<scalar>`) and pinned
+    `zone_tables` (including `[start, end)` UTC validity bounds for zoned
+    conversions and TZ formatting) whenever JSON codecs, named `policy.zones`
+    tables, or shared-DAG operation schemas needing reference encoding are
+    present; ordinary apps without JSON codecs or named zones remain
+    byte-identical `WIR1` v7/v8 binaries. `crates/actor-wasm-runtime/src/ir_bin.rs` retains full backwards
     compatibility for `WIR1` v1..v8 binaries.
   - *Dual WASM / Classic JS parity and C1 scope:* Both the WebAssembly actor VM
     (`crates/actor-wasm-runtime/src/{value.rs,vm.rs}`) and the Classic JS + SES

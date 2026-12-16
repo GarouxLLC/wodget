@@ -28,7 +28,7 @@ pub const WIR_CONV_VERSION: u32 = 9;
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 
 const MAX_TYPE_SPEC_DEPTH: usize = 120;
-const MAX_TYPE_SPEC_NODES: usize = 4096;
+const INLINE_OP_SPEC_SOFT_LIMIT: usize = 4096;
 
 fn wir_err(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("WASM_IR_ENCODE", message, 0, 0)
@@ -94,6 +94,7 @@ struct BinWriter {
     string_index: HashMap<String, u32>,
     type_table: Vec<Vec<u8>>,
     type_table_index: HashMap<Vec<u8>, u32>,
+    named_type_index: HashMap<(u8, String), u32>,
     uses_zone_tables: bool,
 }
 
@@ -105,6 +106,7 @@ impl BinWriter {
             string_index: HashMap::with_capacity(256),
             type_table: Vec::new(),
             type_table_index: HashMap::new(),
+            named_type_index: HashMap::new(),
             uses_zone_tables: false,
         }
     }
@@ -200,10 +202,11 @@ impl BinWriter {
     }
 
     fn intern_type_spec(&mut self, ty: &ast::Type, ctx: &EncodeCtx<'_>) -> Result<u32, Diagnostic> {
+        if let Some(idx) = try_intern_named_type(self, ty, ctx.program, ctx.ir)? {
+            return Ok(idx);
+        }
         let saved = std::mem::take(&mut self.buf);
-        let mut visiting = BTreeSet::new();
-        let mut nodes = 0usize;
-        let res = encode_type_spec(self, ty, ctx.program, ctx.ir, 0, &mut visiting, &mut nodes);
+        let res = encode_type_spec_interned(self, ty, ctx.program, ctx.ir, 0);
         let encoded = std::mem::replace(&mut self.buf, saved);
         res?;
         if let Some(&idx) = self.type_table_index.get(&encoded) {
@@ -1227,8 +1230,11 @@ fn encode_request_receipt_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-/// Encodes a checked Wodget `ast::Type` into the `WIR1` v5 `TypeSpec` binary wire format.
-fn encode_type_spec(
+/// Encodes a checked Wodget `ast::Type` inline into the legacy `WIR1` v5–v8 `TypeSpec`
+/// format (declaration field order, no `TypeSpec::Ref` tags). Returns `Ok(false)` without
+/// error if expansion exceeds `INLINE_OP_SPEC_SOFT_LIMIT` so the caller can fall back to
+/// shared-reference encoding via `WIR1` v9 `type_table`.
+fn encode_type_spec_inline(
     w: &mut BinWriter,
     ty: &ast::Type,
     program: &ast::Program,
@@ -1236,13 +1242,352 @@ fn encode_type_spec(
     depth: usize,
     visiting: &mut BTreeSet<String>,
     nodes: &mut usize,
-) -> Result<(), Diagnostic> {
+) -> Result<bool, Diagnostic> {
     *nodes += 1;
-    if *nodes > MAX_TYPE_SPEC_NODES {
-        return Err(wir_err("WIR type schema exceeds structural node budget"));
+    if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+        return Ok(false);
     }
     if depth >= MAX_TYPE_SPEC_DEPTH {
         w.u8(0); // Any
+        return Ok(true);
+    }
+    match ty {
+        ast::Type::Null => {
+            w.u8(1);
+            Ok(true)
+        }
+        ast::Type::Bool => {
+            w.u8(2);
+            Ok(true)
+        }
+        ast::Type::Number => {
+            w.u8(3);
+            Ok(true)
+        }
+        ast::Type::Text | ast::Type::Asset(_) => {
+            w.u8(5);
+            Ok(true)
+        }
+        ast::Type::Document => {
+            w.u8(12);
+            w.u8(0);
+            Ok(true)
+        }
+        ast::Type::DocumentValue => {
+            w.u8(12);
+            w.u8(1);
+            Ok(true)
+        }
+        ast::Type::DocText => {
+            w.u8(12);
+            w.u8(2);
+            Ok(true)
+        }
+        ast::Type::Never => {
+            w.u8(13);
+            Ok(true)
+        }
+        ast::Type::List(elem) => {
+            w.u8(7);
+            encode_type_spec_inline(w, elem, program, ir_program, depth + 1, visiting, nodes)
+        }
+        ast::Type::Option(inner) => {
+            w.u8(8);
+            encode_type_spec_inline(w, inner, program, ir_program, depth + 1, visiting, nodes)
+        }
+        ast::Type::Patch(inner) => {
+            if let ast::Type::Record(name) = inner.as_ref()
+                && !visiting.contains(name)
+                && let Some(rec) = program.records.iter().find(|r| r.name == *name)
+            {
+                visiting.insert(name.clone());
+                w.u8(10); // Patch
+                w.usize_u32(rec.fields.len())?;
+                for field in &rec.fields {
+                    w.str(&field.name)?;
+                    if !encode_type_spec_inline(
+                        w,
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                    )? {
+                        visiting.remove(name);
+                        return Ok(false);
+                    }
+                }
+                visiting.remove(name);
+                return Ok(true);
+            }
+            w.u8(0); // Any
+            Ok(true)
+        }
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                w.u8(6); // Scalar
+                w.str(name)?;
+                return Ok(true);
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                if !visiting.insert(name.clone()) {
+                    w.u8(0);
+                    return Ok(true);
+                }
+                w.u8(11); // Union
+                w.usize_u32(variants.len())?;
+                for (vname, payload) in &variants {
+                    w.str(vname)?;
+                    match payload {
+                        None => w.u8(1), // Null
+                        Some(payload_ty) => {
+                            if !encode_type_spec_inline(
+                                w,
+                                payload_ty,
+                                program,
+                                ir_program,
+                                depth + 1,
+                                visiting,
+                                nodes,
+                            )? {
+                                visiting.remove(name);
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                visiting.remove(name);
+                return Ok(true);
+            }
+            if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                if !visiting.insert(name.clone()) {
+                    w.u8(0);
+                    return Ok(true);
+                }
+                w.u8(9); // Record
+                w.usize_u32(rec.fields.len())?;
+                for field in &rec.fields {
+                    w.str(&field.name)?;
+                    if !encode_type_spec_inline(
+                        w,
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                    )? {
+                        visiting.remove(name);
+                        return Ok(false);
+                    }
+                }
+                visiting.remove(name);
+                return Ok(true);
+            }
+            if name == "HostProblem" {
+                encode_host_problem_type(w)?;
+                return Ok(true);
+            }
+            if name == "RequestReceipt" {
+                encode_request_receipt_type(w)?;
+                return Ok(true);
+            }
+            w.u8(0); // Any
+            Ok(true)
+        }
+        ast::Type::Outcome(inner) => {
+            w.u8(11); // Union
+            w.usize_u32(4)?;
+            w.str("Returned")?;
+            if !encode_type_spec_inline(w, inner, program, ir_program, depth + 1, visiting, nodes)?
+            {
+                return Ok(false);
+            }
+            w.str("Failed")?;
+            encode_host_problem_type(w)?;
+            w.str("Unknown")?;
+            encode_request_receipt_type(w)?;
+            w.str("Cancelled")?;
+            w.u8(1); // Null
+            Ok(true)
+        }
+        ast::Type::Snapshot(inner) => {
+            w.u8(11); // Union
+            w.usize_u32(4)?;
+            w.str("Pending")?;
+            w.u8(1); // Null
+            w.str("Ready")?;
+            if !encode_type_spec_inline(w, inner, program, ir_program, depth + 1, visiting, nodes)?
+            {
+                return Ok(false);
+            }
+            w.str("Failed")?;
+            encode_host_problem_type(w)?;
+            w.str("Cancelled")?;
+            w.u8(1); // Null
+            Ok(true)
+        }
+        ast::Type::ElementRef(_)
+        | ast::Type::Anchor
+        | ast::Type::Form(_)
+        | ast::Type::Submission(_)
+        | ast::Type::Issue(_)
+        | ast::Type::Flags(_)
+        | ast::Type::QueryEntry(_)
+        | ast::Type::Application(_)
+        | ast::Type::Abstract(_, _) => {
+            w.u8(0); // Any
+            Ok(true)
+        }
+    }
+}
+
+/// Interns a named `Record`, `Patch<Record>`, or `Union` into `w.type_table` once in O(V + E)
+/// time, using sorted `Record`/`Patch` fields for canonical JSON parity and `TypeSpec::Ref`
+/// for nested named types so shared DAGs never expand exponentially.
+fn try_intern_named_type(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+) -> Result<Option<u32>, Diagnostic> {
+    match ty {
+        ast::Type::Patch(inner) => {
+            let ast::Type::Record(name) = inner.as_ref() else {
+                return Ok(None);
+            };
+            let Some(rec) = program.records.iter().find(|r| r.name == *name) else {
+                return Ok(None);
+            };
+            let key = (1u8, name.clone());
+            if let Some(&idx) = w.named_type_index.get(&key) {
+                return Ok(Some(idx));
+            }
+            let idx = u32::try_from(w.type_table.len())
+                .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+            w.type_table.push(Vec::new());
+            w.named_type_index.insert(key, idx);
+
+            let saved = std::mem::take(&mut w.buf);
+            let mut fields: Vec<_> = rec.fields.iter().collect();
+            fields.sort_by(|a, b| a.name.cmp(&b.name));
+            w.u8(10); // Patch
+            let res = (|| -> Result<(), Diagnostic> {
+                w.usize_u32(fields.len())?;
+                for field in fields {
+                    w.str(&field.name)?;
+                    encode_type_spec_interned(w, &field.ty, program, ir_program, 1)?;
+                }
+                Ok(())
+            })();
+            let encoded = std::mem::replace(&mut w.buf, saved);
+            res?;
+            w.type_table[idx as usize] = encoded;
+            Ok(Some(idx))
+        }
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                return Ok(None);
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                let key = (2u8, name.clone());
+                if let Some(&idx) = w.named_type_index.get(&key) {
+                    return Ok(Some(idx));
+                }
+                let idx = u32::try_from(w.type_table.len())
+                    .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+                w.type_table.push(Vec::new());
+                w.named_type_index.insert(key, idx);
+
+                let saved = std::mem::take(&mut w.buf);
+                w.u8(11); // Union
+                let res = (|| -> Result<(), Diagnostic> {
+                    w.usize_u32(variants.len())?;
+                    for (vname, payload) in &variants {
+                        w.str(vname)?;
+                        match payload {
+                            None => w.u8(1), // Null
+                            Some(payload_ty) => {
+                                encode_type_spec_interned(w, payload_ty, program, ir_program, 1)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                let encoded = std::mem::replace(&mut w.buf, saved);
+                res?;
+                w.type_table[idx as usize] = encoded;
+                return Ok(Some(idx));
+            }
+            if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                let key = (0u8, name.clone());
+                if let Some(&idx) = w.named_type_index.get(&key) {
+                    return Ok(Some(idx));
+                }
+                let idx = u32::try_from(w.type_table.len())
+                    .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+                w.type_table.push(Vec::new());
+                w.named_type_index.insert(key, idx);
+
+                let saved = std::mem::take(&mut w.buf);
+                let mut fields: Vec<_> = rec.fields.iter().collect();
+                fields.sort_by(|a, b| a.name.cmp(&b.name));
+                w.u8(9); // Record
+                let res = (|| -> Result<(), Diagnostic> {
+                    w.usize_u32(fields.len())?;
+                    for field in fields {
+                        w.str(&field.name)?;
+                        encode_type_spec_interned(w, &field.ty, program, ir_program, 1)?;
+                    }
+                    Ok(())
+                })();
+                let encoded = std::mem::replace(&mut w.buf, saved);
+                res?;
+                w.type_table[idx as usize] = encoded;
+                return Ok(Some(idx));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Encodes a checked Wodget `ast::Type` in WIR v9 shared-reference form: every named
+/// `Record`, `Patch<Record>`, or `Union` is interned once in `w.type_table` and referenced
+/// via `TypeSpec::Ref(idx)` (tag 14).
+fn encode_type_spec_interned(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    depth: usize,
+) -> Result<(), Diagnostic> {
+    if depth >= MAX_TYPE_SPEC_DEPTH {
+        w.u8(0); // Any
+        return Ok(());
+    }
+    if let Some(idx) = try_intern_named_type(w, ty, program, ir_program)? {
+        w.u8(14); // Ref
+        w.u32(idx);
         return Ok(());
     }
     match ty {
@@ -1283,37 +1628,13 @@ fn encode_type_spec(
         }
         ast::Type::List(elem) => {
             w.u8(7);
-            encode_type_spec(w, elem, program, ir_program, depth + 1, visiting, nodes)
+            encode_type_spec_interned(w, elem, program, ir_program, depth + 1)
         }
         ast::Type::Option(inner) => {
             w.u8(8);
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting, nodes)
+            encode_type_spec_interned(w, inner, program, ir_program, depth + 1)
         }
-        ast::Type::Patch(inner) => {
-            if let ast::Type::Record(name) = inner.as_ref()
-                && !visiting.contains(name)
-                && let Some(rec) = program.records.iter().find(|r| r.name == *name)
-            {
-                visiting.insert(name.clone());
-                let mut fields: Vec<_> = rec.fields.iter().collect();
-                fields.sort_by(|a, b| a.name.cmp(&b.name));
-                w.u8(10); // Patch
-                w.usize_u32(fields.len())?;
-                for field in fields {
-                    w.str(&field.name)?;
-                    encode_type_spec(
-                        w,
-                        &field.ty,
-                        program,
-                        ir_program,
-                        depth + 1,
-                        visiting,
-                        nodes,
-                    )?;
-                }
-                visiting.remove(name);
-                return Ok(());
-            }
+        ast::Type::Patch(_) => {
             w.u8(0); // Any
             Ok(())
         }
@@ -1324,63 +1645,6 @@ fn encode_type_spec(
             {
                 w.u8(6); // Scalar
                 return w.str(name);
-            }
-            if let Some(variants) = crate::language::builtins::variants(program, ty) {
-                if !visiting.insert(name.clone()) {
-                    w.u8(0);
-                    return Ok(());
-                }
-                w.u8(11); // Union
-                w.usize_u32(variants.len())?;
-                for (vname, payload) in &variants {
-                    w.str(vname)?;
-                    match payload {
-                        None => w.u8(1), // Null
-                        Some(payload_ty) => {
-                            encode_type_spec(
-                                w,
-                                payload_ty,
-                                program,
-                                ir_program,
-                                depth + 1,
-                                visiting,
-                                nodes,
-                            )?;
-                        }
-                    }
-                }
-                visiting.remove(name);
-                return Ok(());
-            }
-            if let Some(rec) = program
-                .records
-                .iter()
-                .find(|r| r.name == *name)
-                .cloned()
-                .or_else(|| crate::language::builtins::record_for(program, name))
-            {
-                if !visiting.insert(name.clone()) {
-                    w.u8(0);
-                    return Ok(());
-                }
-                let mut fields: Vec<_> = rec.fields.iter().collect();
-                fields.sort_by(|a, b| a.name.cmp(&b.name));
-                w.u8(9); // Record
-                w.usize_u32(fields.len())?;
-                for field in fields {
-                    w.str(&field.name)?;
-                    encode_type_spec(
-                        w,
-                        &field.ty,
-                        program,
-                        ir_program,
-                        depth + 1,
-                        visiting,
-                        nodes,
-                    )?;
-                }
-                visiting.remove(name);
-                return Ok(());
             }
             if name == "HostProblem" {
                 return encode_host_problem_type(w);
@@ -1395,7 +1659,7 @@ fn encode_type_spec(
             w.u8(11); // Union
             w.usize_u32(4)?;
             w.str("Returned")?;
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting, nodes)?;
+            encode_type_spec_interned(w, inner, program, ir_program, depth + 1)?;
             w.str("Failed")?;
             encode_host_problem_type(w)?;
             w.str("Unknown")?;
@@ -1410,7 +1674,7 @@ fn encode_type_spec(
             w.str("Pending")?;
             w.u8(1); // Null
             w.str("Ready")?;
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting, nodes)?;
+            encode_type_spec_interned(w, inner, program, ir_program, depth + 1)?;
             w.str("Failed")?;
             encode_host_problem_type(w)?;
             w.str("Cancelled")?;
@@ -1429,6 +1693,29 @@ fn encode_type_spec(
             w.u8(0); // Any
             Ok(())
         }
+    }
+}
+
+/// Encodes an operation `output_type`/`item_type`, keeping ordinary schemas byte-identical
+/// to legacy WIR v5–v8 inline encoding while transparently falling back to WIR v9 shared
+/// `TypeSpec::Ref` encoding when shared records would otherwise expand exponentially.
+fn encode_operation_type_spec(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+) -> Result<(), Diagnostic> {
+    let saved = std::mem::take(&mut w.buf);
+    let mut visiting = BTreeSet::new();
+    let mut nodes = 0usize;
+    let inline_ok =
+        encode_type_spec_inline(w, ty, program, ir_program, 0, &mut visiting, &mut nodes);
+    let inline_bytes = std::mem::replace(&mut w.buf, saved);
+    if inline_ok? {
+        w.buf.extend_from_slice(&inline_bytes);
+        Ok(())
+    } else {
+        encode_type_spec_interned(w, ty, program, ir_program, 0)
     }
 }
 
@@ -1474,31 +1761,11 @@ fn encode_wir_inner<'a>(
         })?;
         // output_type: Option<TypeSpec>
         w.u8(1);
-        let mut visiting = BTreeSet::new();
-        let mut nodes = 0usize;
-        encode_type_spec(
-            &mut w,
-            output_ty,
-            program,
-            ir_program,
-            0,
-            &mut visiting,
-            &mut nodes,
-        )?;
+        encode_operation_type_spec(&mut w, output_ty, program, ir_program)?;
         // item_type: Option<TypeSpec> (set for OP_STREAM, else None)
         if kind == OperationKind::Stream {
             w.u8(1);
-            let mut item_visiting = BTreeSet::new();
-            let mut item_nodes = 0usize;
-            encode_type_spec(
-                &mut w,
-                output_ty,
-                program,
-                ir_program,
-                0,
-                &mut item_visiting,
-                &mut item_nodes,
-            )?;
+            encode_operation_type_spec(&mut w, output_ty, program, ir_program)?;
         } else {
             w.u8(0);
         }

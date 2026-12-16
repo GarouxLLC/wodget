@@ -2679,8 +2679,8 @@ fn named_scalar_constructors_keep_precedence_over_fallback_builtins() {
 }
 
 #[test]
-fn wasm_schema_traversal_is_linear_and_type_spec_expansion_is_bounded() {
-    // 15-level x 5-ref shared DAG record hierarchy (would expand 5^15 = 30.5B times without memoization)
+fn wasm_schema_traversal_is_linear_and_shared_dags_encode_by_reference() {
+    // 15-level x 5-ref shared DAG record hierarchy (would expand 5^15 = 30.5B times without memoization/refs)
     let mut records = String::from("record L0 { leaf: text; }\n");
     for level in 1..=15 {
         let prev = level - 1;
@@ -2689,7 +2689,42 @@ fn wasm_schema_traversal_is_linear_and_type_spec_expansion_is_bounded() {
         ));
     }
 
-    // 1) App with no conversions referencing L15 must encode WIR swiftly.
+    // 1) 6-level x 5-ref shared-DAG query (no conversions) must compile cleanly in compact WIR.
+    let mut records6 = String::from("record L0 { leaf: text; }\n");
+    for level in 1..=6 {
+        let prev = level - 1;
+        records6.push_str(&format!(
+            "record L{level} {{ a: L{prev}; b: L{prev}; c: L{prev}; d: L{prev}; e: L{prev}; }}\n"
+        ));
+    }
+    let dag_query = format!(
+        r#"app "SharedDagQuery6" {{
+            layout workspace;
+            {records6}
+            capability fetch_dag query(text) -> L6;
+            actor main {{
+                uses fetch_dag;
+                resource dag: L6 = fetch_dag("1");
+                view {{ <p>{{text(has_value(dag.data))}}</p> }}
+            }}
+        }}"#
+    );
+    let prog_q6 = parser::parse(&dag_query).expect("parse SharedDagQuery6");
+    let dag_query_pol = empty_policy(&prog_q6);
+    let bundle_q6 = compile_wasm(
+        &dag_query,
+        &dag_query_pol,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("6-level shared-DAG query must compile cleanly via TypeSpec::Ref");
+    assert!(
+        bundle_q6.app_wir.len() < 4096,
+        "shared-DAG query should encode compactly via TypeSpec::Ref, got {} bytes",
+        bundle_q6.app_wir.len()
+    );
+
+    // 2) 15-level x 5-ref app with no conversions referencing L15 must encode WIR swiftly.
     let no_conv = format!(
         r#"app "SharedDagNoConv" {{
             layout workspace;
@@ -2712,8 +2747,8 @@ fn wasm_schema_traversal_is_linear_and_type_spec_expansion_is_bounded() {
     .expect("SharedDagNoConv WIR encode must succeed linearly");
     assert!(!bundle1.app_wir.is_empty());
 
-    // 2) App calling decode_json::<L15> must fail closed rapidly on the TypeSpec node budget
-    //    rather than expanding 5^15 nodes.
+    // 3) 15-level x 5-ref app calling decode_json::<L15> must also compile compactly via
+    //    WIR v9 TypeSpec::Ref rather than expanding 5^15 nodes or hitting an arbitrary cap.
     let with_conv = format!(
         r#"app "SharedDagDecode" {{
             layout workspace;
@@ -2728,18 +2763,59 @@ fn wasm_schema_traversal_is_linear_and_type_spec_expansion_is_bounded() {
     );
     let prog2 = parser::parse(&with_conv).expect("parse SharedDagDecode");
     let pol2 = empty_policy(&prog2);
-    let err = compile_wasm(
+    let bundle2 = compile_wasm(
         &with_conv,
         &pol2,
         Profile::Legacy,
         &WasmEmitOptions::default(),
     )
-    .err()
-    .expect("exponential shared-DAG TypeSpec must hit structural node budget");
-    assert_eq!(err.code, "WASM_IR_ENCODE");
+    .expect("15-level shared-DAG decode_json must compile compactly via TypeSpec::Ref");
     assert!(
-        err.message.contains("structural node budget"),
-        "unexpected error: {err}"
+        bundle2.app_wir.len() < 4096,
+        "15-level shared-DAG decode_json should encode compactly via TypeSpec::Ref, got {} bytes",
+        bundle2.app_wir.len()
+    );
+}
+
+#[test]
+fn legacy_query_unsorted_record_preserves_wir_v7_declaration_field_order() {
+    let source = r#"app "LegacyQueryFieldOrder" {
+        layout workspace;
+        record ZFirst { z: text; a: text; }
+        capability get_z query(text) -> ZFirst;
+        actor main {
+            uses get_z;
+            resource item: ZFirst = get_z("1");
+            view { <p>{text(has_value(item.data))}</p> }
+        }
+    }"#;
+    let prog = parser::parse(source).expect("parse LegacyQueryFieldOrder");
+    let policy = empty_policy(&prog);
+    let bundle = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile_wasm LegacyQueryFieldOrder");
+    let (ver, _, strings) = read_wir_header(&bundle.app_wir);
+    assert_eq!(ver, 7, "legacy query without conversions must stay WIR v7");
+    let idx_z = strings.iter().position(|s| s == "z").expect("z in WIR") as u32;
+    let idx_a = strings.iter().position(|s| s == "a").expect("a in WIR") as u32;
+    // Legacy inline Record(9), len(2), str_idx("z"), Text(5), str_idx("a"), Text(5).
+    let mut legacy_rec_bytes = Vec::new();
+    legacy_rec_bytes.push(9u8);
+    legacy_rec_bytes.extend_from_slice(&2u32.to_le_bytes());
+    legacy_rec_bytes.extend_from_slice(&idx_z.to_le_bytes());
+    legacy_rec_bytes.push(5u8);
+    legacy_rec_bytes.extend_from_slice(&idx_a.to_le_bytes());
+    legacy_rec_bytes.push(5u8);
+    assert!(
+        bundle
+            .app_wir
+            .windows(legacy_rec_bytes.len())
+            .any(|w| w == legacy_rec_bytes.as_slice()),
+        "legacy WIR v7 query output_type must preserve declaration field order (z before a)"
     );
 }
 

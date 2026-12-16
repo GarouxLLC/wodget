@@ -15,12 +15,12 @@ use crate::{
         TypeSpec, UnaryOp, ZoneTable,
     },
     value::{
-        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, MAX_SAFE_INT_F64, MAX_TEXT_BYTES,
-        RoundingMode, ScalarSpec, Value, ValueProfile, civil_from_unix_seconds, date_from_ymd_f64,
-        date_in_zone, date_parts_from_str, dec_from_number, dec_rescale, encode_typed_json_wire,
-        epoch_ms_to_instant, exact_number_from_str, format_radix_int, instant_in_zone,
-        instant_to_epoch_ms, int_from_dec, int_from_number, int_to_decimal, normalize_instant,
-        number_to_fixed, parse_and_validate_json_with_profile,
+        CivilDateTime, FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, MAX_SAFE_INT_F64,
+        MAX_TEXT_BYTES, RoundingMode, ScalarSpec, Value, ValueProfile, civil_from_unix_seconds,
+        date_from_ymd_f64, date_in_zone, date_parts_from_str, dec_from_number, dec_rescale,
+        encode_typed_json_wire, epoch_ms_to_instant, exact_number_from_str, format_radix_int,
+        instant_in_zone, instant_to_epoch_ms, int_from_dec, int_from_number, int_to_decimal,
+        normalize_instant, number_to_fixed, parse_and_validate_json_with_profile,
         parse_and_validate_tagged_json_with_profile, parse_and_validate_wire_json,
         parse_dec_lenient, parse_dec_rounded, parse_exact_integer, parse_instant_parts,
         parse_int_lenient, parse_json_number, parse_json_with_profile, parse_radix_int, push_u64,
@@ -2535,7 +2535,12 @@ impl Vm {
             let Some(raw) = vals.first().and_then(Value::as_str) else {
                 return Some(Ok(Value::Null));
             };
-            let decoded = parse_and_validate_wire_json(raw, ty, &self.program.scalars);
+            let decoded = parse_and_validate_wire_json(
+                raw,
+                ty,
+                &self.program.scalars,
+                &self.program.type_table,
+            );
             return Some(Ok(decoded.unwrap_or(Value::Null)));
         }
 
@@ -2552,7 +2557,9 @@ impl Vm {
             let Some(val) = vals.first() else {
                 return Some(Ok(Value::Null));
             };
-            let encoded = encode_typed_json_wire(val, ty, &self.program.scalars).ok();
+            let encoded =
+                encode_typed_json_wire(val, ty, &self.program.scalars, &self.program.type_table)
+                    .ok();
             return Some(Ok(self.normalize_scalar_opt(scalar_name, encoded)));
         }
 
@@ -3973,10 +3980,10 @@ impl Vm {
 
     pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
         let profile = self.program.value_profile;
-        self.deliver_response_with(effect_id, |schema, scalars| match schema {
-            Some(schema) => {
-                parse_and_validate_json_with_profile(profile, json_str, &schema, scalars)
-            }
+        self.deliver_response_with(effect_id, |schema, scalars, type_table| match schema {
+            Some(schema) => parse_and_validate_json_with_profile(
+                profile, json_str, &schema, scalars, type_table,
+            ),
             None => parse_json_with_profile(profile, json_str),
         })
     }
@@ -3988,9 +3995,9 @@ impl Vm {
         raw_json: &str,
     ) -> Result<(), &'static str> {
         let profile = self.program.value_profile;
-        self.deliver_response_with(effect_id, |schema, scalars| match schema {
+        self.deliver_response_with(effect_id, |schema, scalars, type_table| match schema {
             Some(schema) => parse_and_validate_tagged_json_with_profile(
-                profile, variant, raw_json, &schema, scalars,
+                profile, variant, raw_json, &schema, scalars, type_table,
             ),
             None => Err("missing tagged union output schema"),
         })
@@ -3999,7 +4006,11 @@ impl Vm {
     fn deliver_response_with(
         &mut self,
         effect_id: u32,
-        decode: impl FnOnce(Option<TypeSpec>, &[(String, ScalarSpec)]) -> Result<Value, &'static str>,
+        decode: impl FnOnce(
+            Option<TypeSpec>,
+            &[(String, ScalarSpec)],
+            &[TypeSpec],
+        ) -> Result<Value, &'static str>,
     ) -> Result<(), &'static str> {
         let is_stream = matches!(
             self.pending_effects.get(&effect_id),
@@ -4061,7 +4072,7 @@ impl Vm {
         };
 
         let schema = self.operation_schema(&op_name, is_stream);
-        let decode_result = decode(schema, &self.program.scalars);
+        let decode_result = decode(schema, &self.program.scalars, &self.program.type_table);
         let validated = match decode_result {
             Ok(v) => v,
             Err(err_msg) => {
@@ -5529,37 +5540,8 @@ fn eval_format_builtin(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "invalid_input".to_owned())?;
             let style = vals.get(2).and_then(Value::as_str).unwrap_or("short");
-            let (utc_sec, _) =
-                parse_instant_parts(raw).ok_or_else(|| "invalid_input".to_owned())?;
-            let off = zone_offset_at_utc(zone, utc_sec, zone_tables)
-                .ok_or_else(|| "invalid_input".to_owned())?;
-            let dt = utc_sec
-                .checked_add(i64::from(off))
-                .and_then(civil_from_unix_seconds)
-                .ok_or_else(|| "invalid_input".to_owned())?;
-            let (hour, min, sec) = (dt.hour as usize, dt.minute as usize, dt.second as usize);
-            let out = match style {
-                "h24" => format!("{hour:02}:{min:02}"),
-                "seconds" => format!(
-                    "{}:{min:02}:{sec:02} {}",
-                    if hour.is_multiple_of(12) {
-                        12
-                    } else {
-                        hour % 12
-                    },
-                    if hour < 12 { "AM" } else { "PM" }
-                ),
-                _ => format!(
-                    "{}:{min:02} {}",
-                    if hour.is_multiple_of(12) {
-                        12
-                    } else {
-                        hour % 12
-                    },
-                    if hour < 12 { "AM" } else { "PM" }
-                ),
-            };
-            Ok(Value::Text(out))
+            let dt = format_local_dt(raw, zone, zone_tables)?;
+            Ok(Value::Text(format_time_from_dt(&dt, style)?))
         }
         "format_instant" => {
             let raw = vals
@@ -5568,38 +5550,233 @@ fn eval_format_builtin(
                 .ok_or_else(|| "invalid_input".to_owned())?;
             let zone = vals
                 .get(1)
-                .cloned()
+                .and_then(Value::as_str)
                 .ok_or_else(|| "invalid_input".to_owned())?;
-            let zone_str = zone.as_str().ok_or_else(|| "invalid_input".to_owned())?;
-            let dstyle = vals
+            let dstyle = vals.get(2).and_then(Value::as_str).unwrap_or("medium");
+            let tstyle = vals.get(3).and_then(Value::as_str).unwrap_or("short");
+            let dt = format_local_dt(raw, zone, zone_tables)?;
+            let d = format_date_from_ymd(dt.year, dt.month as usize, dt.day as usize, dstyle)?;
+            let t = format_time_from_dt(&dt, tstyle)?;
+            Ok(Value::Text(format!("{d}, {t}")))
+        }
+        "format_relative_day" => {
+            const WEEKDAYS: [&str; 7] = [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ];
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let now = vals
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let zone = vals
                 .get(2)
-                .cloned()
-                .unwrap_or(Value::Text("medium".to_owned()));
-            let tstyle = vals
-                .get(3)
-                .cloned()
-                .unwrap_or(Value::Text("short".to_owned()));
-            let local_date = date_in_zone(raw, zone_str, zone_tables)
+                .and_then(Value::as_str)
                 .ok_or_else(|| "invalid_input".to_owned())?;
-            let d = eval_format_builtin(
-                "format_date",
-                &[Value::Text(local_date), dstyle],
-                zone_tables,
-            )?;
-            let t = eval_format_builtin(
-                "format_time",
-                &[Value::Text(raw.to_owned()), zone, tstyle],
-                zone_tables,
-            )?;
-            Ok(Value::Text(format!(
-                "{}, {}",
-                d.to_display_string(),
-                t.to_display_string()
-            )))
+            let value_dt = format_local_dt(raw, zone, zone_tables)?;
+            let now_dt = format_local_dt(now, zone, zone_tables)?;
+            let out = match value_dt.ordinal - now_dt.ordinal {
+                0 => "today".to_owned(),
+                -1 => "yesterday".to_owned(),
+                1 => "tomorrow".to_owned(),
+                -6..=-2 | 2..=6 => WEEKDAYS[value_dt.ordinal.rem_euclid(7) as usize].to_owned(),
+                _ => format_date_from_ymd(
+                    value_dt.year,
+                    value_dt.month as usize,
+                    value_dt.day as usize,
+                    "medium",
+                )?,
+            };
+            Ok(Value::Text(out))
+        }
+        "format_elapsed" => {
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let now = vals
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let style = vals
+                .get(2)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            if !matches!(style, "long" | "short") {
+                return Err("invalid_input".to_owned());
+            }
+            let a = format_stamp_nanos(raw, zone_tables)?;
+            let b = format_stamp_nanos(now, zone_tables)?;
+            let delta = a - b;
+            let seconds = delta.unsigned_abs() / 1_000_000_000;
+            if seconds < 45 {
+                return Ok(Value::Text("just now".to_owned()));
+            }
+            let (unit, divisor) = if seconds < 2700 {
+                (0usize, 60u128)
+            } else if seconds < 79200 {
+                (1, 3600)
+            } else if seconds < 2_246_400 {
+                (2, 86400)
+            } else if seconds < 27_648_000 {
+                (3, 2_592_000)
+            } else {
+                (4, 31_536_000)
+            };
+            let n = (seconds + divisor / 2) / divisor;
+            let unit_name = if style == "long" {
+                let stem = ["minute", "hour", "day", "month", "year"][unit];
+                if n == 1 {
+                    stem.to_owned()
+                } else {
+                    format!("{stem}s")
+                }
+            } else if unit == 2 {
+                if n == 1 {
+                    "day".to_owned()
+                } else {
+                    "days".to_owned()
+                }
+            } else {
+                ["min", "hr", "day", "mo", "yr"][unit].to_owned()
+            };
+            let out = if delta < 0 {
+                format!("{n} {unit_name} ago")
+            } else {
+                format!("in {n} {unit_name}")
+            };
+            Ok(Value::Text(out))
         }
         _ => Ok(Value::Text(
             vals.first()
                 .map_or_else(String::new, Value::to_display_string),
         )),
+    }
+}
+
+/// Pinned UIX-13 formatting validity window `[1900-01-01T00:00:00Z, 2101-01-01T00:00:00Z)`,
+/// matching `src/values/formatting/pinned.rs`.
+const FORMAT_START_UTC: i64 = -2_208_988_800;
+const FORMAT_END_UTC: i64 = 4_133_980_800;
+
+fn format_window(zone_tables: &[ZoneTable]) -> (i64, i64) {
+    zone_tables
+        .first()
+        .map_or((FORMAT_START_UTC, FORMAT_END_UTC), |t| {
+            (t.start_utc, t.end_utc)
+        })
+}
+
+fn format_stamp_nanos(raw: &str, zone_tables: &[ZoneTable]) -> Result<i128, String> {
+    let norm = normalize_instant(raw).ok_or_else(|| "invalid_input".to_owned())?;
+    let (utc_sec, _) = parse_instant_parts(&norm).ok_or_else(|| "invalid_input".to_owned())?;
+    let (start, end) = format_window(zone_tables);
+    if utc_sec < start || utc_sec >= end {
+        return Err("invalid_input".to_owned());
+    }
+    let tail = norm[19..]
+        .strip_suffix('Z')
+        .ok_or_else(|| "invalid_input".to_owned())?;
+    let nanos: i128 = if tail.is_empty() {
+        0
+    } else {
+        let frac = tail
+            .strip_prefix('.')
+            .ok_or_else(|| "invalid_input".to_owned())?;
+        let mut padded = [b'0'; 9];
+        for (i, b) in frac.bytes().take(9).enumerate() {
+            padded[i] = b;
+        }
+        std::str::from_utf8(&padded)
+            .ok()
+            .and_then(|s| s.parse::<i128>().ok())
+            .ok_or_else(|| "invalid_input".to_owned())?
+    };
+    Ok(i128::from(utc_sec) * 1_000_000_000 + nanos)
+}
+
+fn format_local_dt(
+    raw: &str,
+    zone: &str,
+    zone_tables: &[ZoneTable],
+) -> Result<CivilDateTime, String> {
+    let (utc_sec, _) = parse_instant_parts(raw).ok_or_else(|| "invalid_input".to_owned())?;
+    let (start, end) = format_window(zone_tables);
+    if utc_sec < start || utc_sec >= end {
+        return Err("invalid_input".to_owned());
+    }
+    let off =
+        zone_offset_at_utc(zone, utc_sec, zone_tables).ok_or_else(|| "invalid_input".to_owned())?;
+    utc_sec
+        .checked_add(i64::from(off))
+        .and_then(civil_from_unix_seconds)
+        .ok_or_else(|| "invalid_input".to_owned())
+}
+
+fn format_date_from_ymd(
+    year: i64,
+    month: usize,
+    day: usize,
+    style: &str,
+) -> Result<String, String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    if !(1..=12).contains(&month) {
+        return Err("invalid_input".to_owned());
+    }
+    match style {
+        "iso" => Ok(format!("{year:04}-{month:02}-{day:02}")),
+        "short" => Ok(format!("{month}/{day}/{year:04}")),
+        "medium" => Ok(format!("{} {day}, {year:04}", &MONTHS[month - 1][..3])),
+        "long" => Ok(format!("{} {day}, {year:04}", MONTHS[month - 1])),
+        _ => Err("invalid_input".to_owned()),
+    }
+}
+
+fn format_time_from_dt(dt: &CivilDateTime, style: &str) -> Result<String, String> {
+    let hour = dt.hour as usize;
+    let min = dt.minute as usize;
+    let sec = dt.second as usize;
+    match style {
+        "h24" => Ok(format!("{hour:02}:{min:02}")),
+        "seconds" => Ok(format!(
+            "{}:{min:02}:{sec:02} {}",
+            if hour.is_multiple_of(12) {
+                12
+            } else {
+                hour % 12
+            },
+            if hour < 12 { "AM" } else { "PM" }
+        )),
+        "short" => Ok(format!(
+            "{}:{min:02} {}",
+            if hour.is_multiple_of(12) {
+                12
+            } else {
+                hour % 12
+            },
+            if hour < 12 { "AM" } else { "PM" }
+        )),
+        _ => Err("invalid_input".to_owned()),
     }
 }

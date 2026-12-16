@@ -2256,4 +2256,192 @@ fn review_remediation_regressions() {
         ),
         Ok(Value::Text("00:00".into()))
     );
+
+    // 11. Round 5 P1 #1: WIR v9 TypeSpec::Ref shared-DAG encode/decode round-trip + OOB/cycle rejection.
+    let ref_type_table = vec![
+        TypeSpec::Record(vec![
+            ("a".to_owned(), TypeSpec::Ref(1)),
+            ("b".to_owned(), TypeSpec::Ref(1)),
+        ]),
+        TypeSpec::Record(vec![("leaf".to_owned(), TypeSpec::Text)]),
+    ];
+    let mut ref_vm = make_vm(ValueProfile::Bounded, ref_type_table.clone(), vec![]);
+    let dag_json = r#"{"a":{"leaf":"hi"},"b":{"leaf":"there"}}"#;
+    let decoded_dag = eval_call(
+        &mut ref_vm,
+        "$decode_json:0",
+        vec![Value::Text(dag_json.into())],
+    )
+    .expect("decode TypeSpec::Ref DAG");
+    assert_eq!(
+        eval_call(&mut ref_vm, "$encode_json:0:Json", vec![decoded_dag]),
+        Ok(Value::Text(dag_json.into()))
+    );
+    // Reject OOB and cyclic TypeSpec::Ref at WIR decode time.
+    let oob_wir = encode_program(&Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![],
+        style_params: vec![],
+        type_table: vec![TypeSpec::List(Box::new(TypeSpec::Ref(99)))],
+        zone_tables: vec![],
+    });
+    assert!(decode_program(&oob_wir).is_err());
+    let cyclic_wir = encode_program(&Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![],
+        style_params: vec![],
+        type_table: vec![TypeSpec::Ref(0)],
+        zone_tables: vec![],
+    });
+    assert!(decode_program(&cyclic_wir).is_err());
+
+    // 12. Round 5 P2 #2: Separate typed-value vs. serialized-JSON node budgets allow
+    //     6,000 optional unit-union values (18,007 typed nodes, 18,007 JSON nodes) to
+    //     decode and re-encode identically.
+    let opt_unit_union = TypeSpec::Option(Box::new(TypeSpec::Union(vec![(
+        "Unit".to_owned(),
+        TypeSpec::Null,
+    )])));
+    let nested_opt_unions = TypeSpec::List(Box::new(TypeSpec::List(Box::new(opt_unit_union))));
+    let mut opt_union_vm = make_vm(ValueProfile::Bounded, vec![nested_opt_unions], vec![]);
+    let opt_6k_val = make_batch(6, 1000);
+    let opt_6k_json = eval_call(&mut opt_union_vm, "$encode_json:0:Json", vec![opt_6k_val])
+        .expect("encode 6k optional unit unions");
+    let Value::Text(opt_6k_str) = opt_6k_json else {
+        panic!("expected encoded JSON text for 6k optional unit unions, got {opt_6k_json:?}");
+    };
+    let opt_6k_dec = eval_call(
+        &mut opt_union_vm,
+        "$decode_json:0",
+        vec![Value::Text(opt_6k_str.clone())],
+    )
+    .expect("decode 6k optional unit unions");
+    assert_eq!(
+        eval_call(&mut opt_union_vm, "$encode_json:0:Json", vec![opt_6k_dec]),
+        Ok(Value::Text(opt_6k_str))
+    );
+
+    // 13. Round 5 P2 #3: ECMA-262 round-half-to-even tie-breaking on equidistant midpoints.
+    let mut num_vm = make_vm(ValueProfile::Bounded, vec![TypeSpec::Number], vec![]);
+    for (num_src, expected) in [
+        ("1000000000000000.25", "1000000000000000.2"),
+        ("-1000000000000000.25", "-1000000000000000.2"),
+        ("1000000000000000.75", "1000000000000000.8"),
+    ] {
+        let num: f64 = num_src.parse().unwrap();
+        assert_eq!(
+            eval_call(&mut num_vm, "$try_text", vec![Value::Num(num)]),
+            Ok(Value::Text(expected.to_owned()))
+        );
+        assert_eq!(
+            eval_call(&mut num_vm, "$encode_json:0:Json", vec![Value::Num(num)]),
+            Ok(Value::Text(expected.to_owned()))
+        );
+    }
+
+    // 14. Round 5 P2 #4: UTC formatting window [1900, 2101) & format_relative_day/elapsed/plural.
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_time",
+            vec![
+                Value::Text("2101-01-01T00:00:00.000Z".into()),
+                Value::Text("utc".into()),
+                Value::Text("h24".into()),
+            ]
+        ),
+        Err("invalid_input".to_owned())
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_time",
+            vec![
+                Value::Text("1899-12-31T23:59:59.000Z".into()),
+                Value::Text("utc".into()),
+                Value::Text("h24".into()),
+            ]
+        ),
+        Err("invalid_input".to_owned())
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_relative_day",
+            vec![
+                Value::Text("2025-06-15T12:00:00.000Z".into()),
+                Value::Text("2025-06-15T12:00:00.000Z".into()),
+                Value::Text("utc".into()),
+            ]
+        ),
+        Ok(Value::Text("today".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_relative_day",
+            vec![
+                Value::Text("2025-06-14T12:00:00.000Z".into()),
+                Value::Text("2025-06-15T12:00:00.000Z".into()),
+                Value::Text("utc".into()),
+            ]
+        ),
+        Ok(Value::Text("yesterday".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_relative_day",
+            vec![
+                Value::Text("2025-06-16T12:00:00.000Z".into()),
+                Value::Text("2025-06-15T12:00:00.000Z".into()),
+                Value::Text("utc".into()),
+            ]
+        ),
+        Ok(Value::Text("tomorrow".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "format_elapsed",
+            vec![
+                Value::Text("2025-06-15T12:05:00.000Z".into()),
+                Value::Text("2025-06-15T12:00:00.000Z".into()),
+                Value::Text("long".into()),
+            ]
+        ),
+        Ok(Value::Text("in 5 minutes".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "plural",
+            vec![
+                Value::Text("1".into()),
+                Value::Text("item".into()),
+                Value::Text("items".into()),
+            ]
+        ),
+        Ok(Value::Text("item".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "plural",
+            vec![
+                Value::Text("2".into()),
+                Value::Text("item".into()),
+                Value::Text("items".into()),
+            ]
+        ),
+        Ok(Value::Text("items".into()))
+    );
 }

@@ -742,6 +742,68 @@ impl Value {
     }
 }
 
+/// Applies ECMA-262 §6.1.6.1.20 round-half-to-even tie-breaking on the shortest
+/// decimal significand when `abs` lies at an exact decimal midpoint between two
+/// equally close shortest representations (e.g., `1000000000000000.25` -> `...0.2`).
+fn ecma_shortest_even_digits(abs: f64, digits: u64, pow10: i32) -> (u64, i32) {
+    if digits.is_multiple_of(2) {
+        return (digits, pow10);
+    }
+    let bits = abs.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut m, mut e) = if exp_bits == 0 {
+        (frac, -1074)
+    } else {
+        ((1u64 << 52) | frac, exp_bits - 1075)
+    };
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e += tz as i32;
+    if e != pow10 - 1 {
+        return (digits, pow10);
+    }
+    let d = u128::from(digits);
+    let m = u128::from(m);
+    let tie_cand = if pow10 >= 0 {
+        let p = pow10 as u32;
+        5u128.checked_pow(p).and_then(|p5| {
+            if (2 * d - 1).checked_mul(p5) == Some(m) {
+                Some(digits - 1)
+            } else if (2 * d + 1).checked_mul(p5) == Some(m) {
+                Some(digits + 1)
+            } else {
+                None
+            }
+        })
+    } else {
+        let q = (-pow10) as u32;
+        5u128
+            .checked_pow(q)
+            .and_then(|p5| m.checked_mul(p5))
+            .and_then(|lhs| {
+                if lhs == 2 * d - 1 {
+                    Some(digits - 1)
+                } else if lhs == 2 * d + 1 {
+                    Some(digits + 1)
+                } else {
+                    None
+                }
+            })
+    };
+    if let Some(mut cand) = tie_cand
+        && format!("{cand}e{pow10}").parse::<f64>() == Ok(abs)
+    {
+        let mut p = pow10;
+        while cand > 0 && cand.is_multiple_of(10) {
+            cand /= 10;
+            p += 1;
+        }
+        return (cand, p);
+    }
+    (digits, pow10)
+}
+
 pub fn format_js_number(n: f64) -> String {
     if n == 0.0 {
         return "0".to_owned();
@@ -761,22 +823,32 @@ pub fn format_js_number(n: f64) -> String {
         push_i64(&mut s, n as i64);
         return s;
     }
-    // ECMA-262 §7.1.12.1 Number::toString (base 10) using Rust's shortest round-trip
-    // decimal significand from `{:e}`.
+    // ECMA-262 §6.1.6.1.20 Number::toString (base 10): shortest round-trip
+    // decimal significand with round-half-to-even tie-breaking.
     let neg = n.is_sign_negative();
-    let sci = format!("{:e}", n.abs());
+    let abs = n.abs();
+    let sci = format!("{abs:e}");
     let Some((mantissa, exp_str)) = sci.split_once('e') else {
         return format!("{n}");
     };
-    let Ok(exp) = exp_str.parse::<i32>() else {
+    let Ok(raw_exp) = exp_str.parse::<i32>() else {
         return format!("{n}");
     };
-    let mut digits = String::with_capacity(mantissa.len());
+    let mut raw_digits = String::with_capacity(mantissa.len());
     for ch in mantissa.chars() {
         if ch != '.' {
-            digits.push(ch);
+            raw_digits.push(ch);
         }
     }
+    let (digits, exp) = if let Ok(d_val) = raw_digits.parse::<u64>() {
+        let pow10 = raw_exp - (raw_digits.len() as i32 - 1);
+        let (even_d, even_p) = ecma_shortest_even_digits(abs, d_val, pow10);
+        let s = even_d.to_string();
+        let e = even_p + (s.len() as i32 - 1);
+        (s, e)
+    } else {
+        (raw_digits, raw_exp)
+    };
     let k = digits.len() as i32;
     let dec_pos = exp + 1;
     let mut out = String::with_capacity(digits.len() + 8);
@@ -1235,12 +1307,29 @@ pub(crate) fn parse_json_with_profile(
 /// validates 64-bit integers verbatim without ever passing through `f64`.
 /// Rejects duplicate JSON object keys, fractional/exponent numbers for integer
 /// scalars, wrong shapes, and excessive depth/size without panicking.
+fn resolve_type_ref<'a>(
+    mut ty: &'a TypeSpec,
+    type_table: &'a [TypeSpec],
+) -> Result<&'a TypeSpec, &'static str> {
+    for _ in 0..32 {
+        match ty {
+            TypeSpec::Ref(idx) => {
+                ty = type_table
+                    .get(*idx as usize)
+                    .ok_or("invalid type reference")?;
+            }
+            _ => return Ok(ty),
+        }
+    }
+    Err("cyclic type reference")
+}
+
 pub fn parse_and_validate_json(
     input: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    parse_and_validate_json_with_profile(ValueProfile::Bounded, input, ty, scalars)
+    parse_and_validate_json_with_profile(ValueProfile::Bounded, input, ty, scalars, &[])
 }
 
 pub(crate) fn parse_and_validate_json_with_profile(
@@ -1248,17 +1337,21 @@ pub(crate) fn parse_and_validate_json_with_profile(
     input: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
 ) -> Result<Value, &'static str> {
     let budget = JsonBudget::for_profile(profile);
     let raw = parse_raw_json_budget(input, true, budget)?;
     let mut nodes = 0usize;
-    validate_raw_json_depth(profile, budget, &raw, ty, scalars, 0, &mut nodes)
+    validate_raw_json_depth(
+        profile, budget, &raw, ty, scalars, type_table, 0, &mut nodes,
+    )
 }
 
 pub(crate) fn parse_and_validate_wire_json(
     input: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
 ) -> Result<Value, &'static str> {
     let budget = JsonBudget::wire_conversion();
     let raw = parse_raw_json_budget(input, true, budget)?;
@@ -1269,6 +1362,7 @@ pub(crate) fn parse_and_validate_wire_json(
         &raw,
         ty,
         scalars,
+        type_table,
         0,
         &mut nodes,
     )
@@ -1296,6 +1390,7 @@ pub fn parse_and_validate_tagged_json(
         raw_json,
         ty,
         scalars,
+        &[],
     )
 }
 
@@ -1305,9 +1400,11 @@ pub(crate) fn parse_and_validate_tagged_json_with_profile(
     raw_json: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
 ) -> Result<Value, &'static str> {
     let budget = JsonBudget::for_profile(profile);
     let raw = parse_raw_json_budget(raw_json, true, budget)?;
+    let ty = resolve_type_ref(ty, type_table)?;
     let TypeSpec::Union(variants) = ty else {
         return Err("expected tagged union output schema");
     };
@@ -1315,8 +1412,9 @@ pub(crate) fn parse_and_validate_tagged_json_with_profile(
         return Err("unknown union variant");
     };
     let mut nodes = 0usize;
-    let validated_payload =
-        validate_raw_json_depth(profile, budget, &raw, payload_ty, scalars, 0, &mut nodes)?;
+    let validated_payload = validate_raw_json_depth(
+        profile, budget, &raw, payload_ty, scalars, type_table, 0, &mut nodes,
+    )?;
     Ok(Value::variant(variant.to_owned(), validated_payload))
 }
 
@@ -1590,12 +1688,14 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_raw_json_depth(
     profile: ValueProfile,
     budget: JsonBudget,
     raw: &RawJson<'_>,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
     depth: usize,
     nodes: &mut usize,
 ) -> Result<Value, &'static str> {
@@ -1606,7 +1706,9 @@ fn validate_raw_json_depth(
     if *nodes > budget.max_nodes {
         return Err("json node limit exceeded");
     }
+    let ty = resolve_type_ref(ty, type_table)?;
     match ty {
+        TypeSpec::Ref(_) => unreachable!("resolve_type_ref resolves all Ref hops"),
         TypeSpec::Any => raw.to_value(depth, budget.max_depth),
         TypeSpec::Never => Err("value rejected by uninhabited type"),
         TypeSpec::Null => match raw {
@@ -1667,9 +1769,16 @@ fn validate_raw_json_depth(
         }
         TypeSpec::Option(inner) => match raw {
             RawJson::Null => Ok(Value::Null),
-            other => {
-                validate_raw_json_depth(profile, budget, other, inner, scalars, depth + 1, nodes)
-            }
+            other => validate_raw_json_depth(
+                profile,
+                budget,
+                other,
+                inner,
+                scalars,
+                type_table,
+                depth + 1,
+                nodes,
+            ),
         },
         TypeSpec::List(elem) => {
             let RawJson::List(items) = raw else {
@@ -1686,6 +1795,7 @@ fn validate_raw_json_depth(
                     item,
                     elem,
                     scalars,
+                    type_table,
                     depth + 1,
                     nodes,
                 )?);
@@ -1706,7 +1816,16 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     fname.clone(),
-                    validate_raw_json_depth(profile, budget, fval, fty, scalars, depth + 1, nodes)?,
+                    validate_raw_json_depth(
+                        profile,
+                        budget,
+                        fval,
+                        fty,
+                        scalars,
+                        type_table,
+                        depth + 1,
+                        nodes,
+                    )?,
                 ));
             }
             Ok(Value::record(out))
@@ -1725,7 +1844,16 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     k.clone(),
-                    validate_raw_json_depth(profile, budget, v, fty, scalars, depth + 1, nodes)?,
+                    validate_raw_json_depth(
+                        profile,
+                        budget,
+                        v,
+                        fty,
+                        scalars,
+                        type_table,
+                        depth + 1,
+                        nodes,
+                    )?,
                 ));
             }
             Ok(Value::record(out))
@@ -1752,6 +1880,7 @@ fn validate_raw_json_depth(
                 payload,
                 payload_ty,
                 scalars,
+                type_table,
                 depth + 1,
                 nodes,
             )?;
@@ -1800,19 +1929,22 @@ pub fn validate_value(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    validate_value_depth(val, ty, scalars, 0)
+    validate_value_depth(val, ty, scalars, &[], 0)
 }
 
 fn validate_value_depth(
     val: &Value,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
     depth: usize,
 ) -> Result<Value, &'static str> {
     if depth > MAX_JSON_DEPTH {
         return Err("schema validation depth exceeded");
     }
+    let ty = resolve_type_ref(ty, type_table)?;
     match ty {
+        TypeSpec::Ref(_) => unreachable!("resolve_type_ref resolves all Ref hops"),
         TypeSpec::Any => Ok(val.clone()),
         TypeSpec::Never => Err("value rejected by uninhabited type"),
         TypeSpec::Null => {
@@ -1866,7 +1998,7 @@ fn validate_value_depth(
             if val.is_null() {
                 Ok(Value::Null)
             } else {
-                validate_value_depth(val, inner, scalars, depth + 1)
+                validate_value_depth(val, inner, scalars, type_table, depth + 1)
             }
         }
         TypeSpec::List(elem) => {
@@ -1878,7 +2010,13 @@ fn validate_value_depth(
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items.iter() {
-                out.push(validate_value_depth(item, elem, scalars, depth + 1)?);
+                out.push(validate_value_depth(
+                    item,
+                    elem,
+                    scalars,
+                    type_table,
+                    depth + 1,
+                )?);
             }
             Ok(Value::list(out))
         }
@@ -1896,7 +2034,7 @@ fn validate_value_depth(
                 };
                 out.push((
                     fname.clone(),
-                    validate_value_depth(fval, fty, scalars, depth + 1)?,
+                    validate_value_depth(fval, fty, scalars, type_table, depth + 1)?,
                 ));
             }
             Ok(Value::record(out))
@@ -1913,7 +2051,10 @@ fn validate_value_depth(
                 let Some((_, fty)) = schema_fields.iter().find(|(fname, _)| fname == k) else {
                     return Err("unknown patch field");
                 };
-                out.push((k.clone(), validate_value_depth(v, fty, scalars, depth + 1)?));
+                out.push((
+                    k.clone(),
+                    validate_value_depth(v, fty, scalars, type_table, depth + 1)?,
+                ));
             }
             Ok(Value::record(out))
         }
@@ -1933,7 +2074,8 @@ fn validate_value_depth(
             let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
                 return Err("unknown union variant");
             };
-            let checked = validate_value_depth(payload, payload_ty, scalars, depth + 1)?;
+            let checked =
+                validate_value_depth(payload, payload_ty, scalars, type_table, depth + 1)?;
             Ok(Value::variant(tag.clone(), checked))
         }
         TypeSpec::Document(kind) => match kind {
@@ -3037,18 +3179,23 @@ pub fn encode_typed_json_wire(
     val: &Value,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
 ) -> Result<String, &'static str> {
     let budget = JsonBudget::wire_conversion();
     let mut out = String::new();
-    let mut nodes = 0usize;
+    let mut typed_nodes = 0usize;
+    let mut json_nodes = 0usize;
     encode_typed_json_depth(
         ValueProfile::Bounded,
         budget,
         val,
         ty,
         scalars,
+        type_table,
         0,
-        &mut nodes,
+        0,
+        &mut typed_nodes,
+        &mut json_nodes,
         &mut out,
     )?;
     if out.len() > budget.max_bytes {
@@ -3064,22 +3211,67 @@ fn encode_typed_json_depth(
     val: &Value,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
-    depth: usize,
-    nodes: &mut usize,
+    type_table: &[TypeSpec],
+    typed_depth: usize,
+    json_depth: usize,
+    typed_nodes: &mut usize,
+    json_nodes: &mut usize,
     out: &mut String,
 ) -> Result<(), &'static str> {
-    if depth > budget.max_depth {
+    if typed_depth > budget.max_depth {
         return Err("json depth exceeded");
     }
-    *nodes += 1;
-    if *nodes > budget.max_nodes {
+    *typed_nodes += 1;
+    if *typed_nodes > budget.max_nodes {
         return Err("json node limit exceeded");
     }
     if out.len() > budget.max_bytes {
         return Err("json exceeds size limit");
     }
+    let ty = resolve_type_ref(ty, type_table)?;
+    // Option wrappers consume typed-value depth/nodes on Some(v), while serialized JSON
+    // only emits a node when null (matching parse_raw_json_budget + validate_raw_json_depth
+    // and Classic JS convTyped + convWireEncode).
+    if let TypeSpec::Option(inner) = ty {
+        if val.is_null() {
+            if json_depth > budget.max_depth {
+                return Err("json depth exceeded");
+            }
+            *json_nodes += 1;
+            if *json_nodes > budget.max_nodes {
+                return Err("json node limit exceeded");
+            }
+            out.push_str("null");
+            return Ok(());
+        }
+        return encode_typed_json_depth(
+            profile,
+            budget,
+            val,
+            inner,
+            scalars,
+            type_table,
+            typed_depth + 1,
+            json_depth,
+            typed_nodes,
+            json_nodes,
+            out,
+        );
+    }
+    if matches!(ty, TypeSpec::Any) {
+        return encode_any_json_depth(budget, val, json_depth, json_nodes, out);
+    }
+    if json_depth > budget.max_depth {
+        return Err("json depth exceeded");
+    }
+    *json_nodes += 1;
+    if *json_nodes > budget.max_nodes {
+        return Err("json node limit exceeded");
+    }
     match ty {
-        TypeSpec::Any => encode_any_json_depth(budget, val, depth, nodes, out),
+        TypeSpec::Ref(_) | TypeSpec::Option(_) | TypeSpec::Any => {
+            unreachable!("handled before serialized JSON node dispatch")
+        }
         TypeSpec::Never => Err("value rejected by uninhabited type"),
         TypeSpec::Null => {
             if val.is_null() {
@@ -3157,14 +3349,6 @@ fn encode_typed_json_depth(
                 _ => Err("scalar representation mismatch"),
             }
         }
-        TypeSpec::Option(inner) => {
-            if val.is_null() {
-                out.push_str("null");
-                Ok(())
-            } else {
-                encode_typed_json_depth(profile, budget, val, inner, scalars, depth + 1, nodes, out)
-            }
-        }
         TypeSpec::List(elem) => {
             let Value::List(items) = val else {
                 return Err("expected list");
@@ -3183,8 +3367,11 @@ fn encode_typed_json_depth(
                     item,
                     elem,
                     scalars,
-                    depth + 1,
-                    nodes,
+                    type_table,
+                    typed_depth + 1,
+                    json_depth + 1,
+                    typed_nodes,
+                    json_nodes,
                     out,
                 )?;
             }
@@ -3214,8 +3401,11 @@ fn encode_typed_json_depth(
                     fval,
                     fty,
                     scalars,
-                    depth + 1,
-                    nodes,
+                    type_table,
+                    typed_depth + 1,
+                    json_depth + 1,
+                    typed_nodes,
+                    json_nodes,
                     out,
                 )?;
             }
@@ -3250,8 +3440,11 @@ fn encode_typed_json_depth(
                         v,
                         fty,
                         scalars,
-                        depth + 1,
-                        nodes,
+                        type_table,
+                        typed_depth + 1,
+                        json_depth + 1,
+                        typed_nodes,
+                        json_nodes,
                         out,
                     )?;
                 }
@@ -3278,13 +3471,14 @@ fn encode_typed_json_depth(
             let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
                 return Err("unknown union variant");
             };
-            // Charge the serialized JSON `"tag"` string node so encode never produces
-            // more JSON nodes or depth than the wire decoder admits.
-            if depth + 1 > budget.max_depth {
+            // Charge the serialized JSON `"tag"` string node on the JSON budget only so
+            // typed-value wrappers (e.g. Option) and JSON tags are accounted separately,
+            // matching decode and Classic JS.
+            if json_depth + 1 > budget.max_depth {
                 return Err("json depth exceeded");
             }
-            *nodes += 1;
-            if *nodes > budget.max_nodes {
+            *json_nodes += 1;
+            if *json_nodes > budget.max_nodes {
                 return Err("json node limit exceeded");
             }
             out.push_str("{\"tag\":");
@@ -3296,8 +3490,11 @@ fn encode_typed_json_depth(
                 payload,
                 payload_ty,
                 scalars,
-                depth + 1,
-                nodes,
+                type_table,
+                typed_depth + 1,
+                json_depth + 1,
+                typed_nodes,
+                json_nodes,
                 out,
             )?;
             out.push('}');
@@ -3389,17 +3586,24 @@ mod profile_tests {
         let ty = TypeSpec::List(Box::new(TypeSpec::Int));
         assert!(parse_and_validate_json(&json, &ty, &[]).is_err());
         let complete = ValueProfile::Complete;
-        let decoded = parse_and_validate_json_with_profile(complete, &json, &ty, &[]).unwrap();
+        let decoded = parse_and_validate_json_with_profile(complete, &json, &ty, &[], &[]).unwrap();
         assert_eq!(decoded.as_list().unwrap().len(), count);
         let tagged = TypeSpec::Union(vec![("Rows".into(), ty.clone())]);
         assert!(
-            parse_and_validate_tagged_json_with_profile(complete, "Rows", &json, &tagged, &[])
+            parse_and_validate_tagged_json_with_profile(complete, "Rows", &json, &tagged, &[], &[])
                 .is_ok()
         );
         let invalid = format!("[{values},false]");
         assert!(
-            parse_and_validate_tagged_json_with_profile(complete, "Rows", &invalid, &tagged, &[])
-                .is_err()
+            parse_and_validate_tagged_json_with_profile(
+                complete,
+                "Rows",
+                &invalid,
+                &tagged,
+                &[],
+                &[]
+            )
+            .is_err()
         );
     }
 
@@ -3409,8 +3613,8 @@ mod profile_tests {
         let json = format!(r#""{text}""#);
         assert!(parse_and_validate_json(&json, &TypeSpec::Text, &[]).is_err());
         let profile = ValueProfile::Complete;
-        let value =
-            parse_and_validate_json_with_profile(profile, &json, &TypeSpec::Text, &[]).unwrap();
+        let value = parse_and_validate_json_with_profile(profile, &json, &TypeSpec::Text, &[], &[])
+            .unwrap();
         assert_eq!(value.as_str(), Some(text.as_str()));
         let ty = TypeSpec::Scalar("Code".into());
         let scalars = [(
@@ -3420,10 +3624,16 @@ mod profile_tests {
                 max_utf16_units: None,
             },
         )];
-        assert!(parse_and_validate_json_with_profile(profile, &json, &ty, &scalars).is_err());
+        assert!(parse_and_validate_json_with_profile(profile, &json, &ty, &scalars, &[]).is_err());
         assert!(
-            parse_and_validate_json_with_profile(profile, r#"{"a":1,"a":2}"#, &TypeSpec::Any, &[])
-                .is_err()
+            parse_and_validate_json_with_profile(
+                profile,
+                r#"{"a":1,"a":2}"#,
+                &TypeSpec::Any,
+                &[],
+                &[]
+            )
+            .is_err()
         );
         let depth = MAX_JSON_DEPTH + 1;
         assert!(

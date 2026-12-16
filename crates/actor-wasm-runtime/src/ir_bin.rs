@@ -150,6 +150,8 @@ pub enum TypeSpec {
     Document(u8),
     /// Tag 13: Uninhabited bottom type (`Never`) — rejects every value.
     Never,
+    /// Tag 14: Reference to an entry in `Program::type_table` (WIR v9 shared DAG schemas).
+    Ref(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -944,6 +946,7 @@ impl<'a> Decoder<'a> {
                 Ok(TypeSpec::Document(doc_kind))
             }
             13 => Ok(TypeSpec::Never),
+            14 => Ok(TypeSpec::Ref(self.read_u32()?)),
             _ => Err(ERR_INVALID_TAG),
         }
     }
@@ -1545,6 +1548,18 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         (Vec::new(), Vec::new())
     };
 
+    for op in &operations {
+        if let Some(ty) = &op.output_type {
+            validate_type_refs(ty, &type_table, 0)?;
+        }
+        if let Some(ty) = &op.item_type {
+            validate_type_refs(ty, &type_table, 0)?;
+        }
+    }
+    for ty in &type_table {
+        validate_type_refs(ty, &type_table, 0)?;
+    }
+
     d.finish()?;
     Ok(Program {
         value_profile,
@@ -1557,6 +1572,43 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         type_table,
         zone_tables,
     })
+}
+
+fn validate_type_refs(ty: &TypeSpec, type_table: &[TypeSpec], depth: usize) -> Result<(), i32> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    match ty {
+        TypeSpec::Any
+        | TypeSpec::Null
+        | TypeSpec::Bool
+        | TypeSpec::Number
+        | TypeSpec::Int
+        | TypeSpec::Text
+        | TypeSpec::Scalar(_)
+        | TypeSpec::Document(_)
+        | TypeSpec::Never => Ok(()),
+        TypeSpec::List(inner) | TypeSpec::Option(inner) => {
+            validate_type_refs(inner, type_table, depth + 1)
+        }
+        TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
+            for (_, fty) in fields {
+                validate_type_refs(fty, type_table, depth + 1)?;
+            }
+            Ok(())
+        }
+        TypeSpec::Ref(idx) => {
+            let mut cur = *idx as usize;
+            for _ in 0..32 {
+                let target = type_table.get(cur).ok_or(ERR_INVALID_TAG)?;
+                match target {
+                    TypeSpec::Ref(next) => cur = *next as usize,
+                    _ => return Ok(()),
+                }
+            }
+            Err(ERR_INVALID_TAG)
+        }
+    }
 }
 
 fn validate_style_param(name: &str, unit: &str, min: f64, max: f64) -> Result<(), i32> {
@@ -1994,6 +2046,10 @@ pub mod encode {
                     self.write_u8(*kind);
                 }
                 TypeSpec::Never => self.write_u8(13),
+                TypeSpec::Ref(idx) => {
+                    self.write_u8(14);
+                    self.write_u32(*idx);
+                }
             }
         }
 
