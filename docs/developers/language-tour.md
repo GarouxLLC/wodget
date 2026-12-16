@@ -91,7 +91,8 @@ derive preview: option<text> = try_text(note);            // null if > 4096 UTF-
 derive ms: number = epoch_ms(ts);                         // Unix epoch milliseconds
 derive rebuilt: option<Moment> = Moment::from_epoch_ms(ms);
 derive utc_day: Day = Day::from_instant_utc(ts);
-derive local_day: Day = Day::from_instant(ts, z);         // web-uix-1 pinned Zone tables
+derive local_day: option<Day> = Day::from_instant(ts, z); // fixed offsets 0001..=9999; IANA 1900..2101
+derive local_ts: option<Moment> = Moment::from_date(utc_day, z);
 derive parts: DateParts = date_parts(utc_day);            // { year, month, day, weekday }
 derive hex: option<text> = format_radix(i32, 16);         // bases 2, 8, 10, 16
 derive cp: option<number> = code_point_at(raw, 0);        // Unicode scalar value
@@ -101,9 +102,15 @@ derive decoded: option<Entry> = decode_json::<Entry>(payload);
 Narrowing or rescaling a decimal (`Money::rescale`), rounding human input
 (`Money::parse_rounded`), and converting decimals to integers
 (`Int32::from_decimal`) all require an explicit `Rounding` mode (`half_even`,
-`half_up`, `down`, or `exact`). `decode_json::<T>` and `Payload::encode` accept
-only `Wire` types (rejecting handles such as `document` or `anchor`, and
-rejecting top-level `option<T>` on `decode_json`). See
+`half_up`, `down`, or `exact`). Both zone-aware conversions
+(`Day::from_instant` and `Moment::from_date`) return `option<T>`: fixed offsets
+(`"utc"` and `[+-]HH:MM`) cover the full `0001..=9999` calendar range
+(returning `null` on year `0000`/`10000` overflow), while IANA policy zones
+operate over the pinned `1900-01-01..2101-01-01` transition window (returning
+`null` outside that window or on DST midnight gaps). `decode_json::<T>` and
+`Payload::encode` admit only the **JSON-wire subset** (excluding `Zone`,
+`CurrencyCode`, `Document`/`DocText`/`DocumentValue`, handles/forms/outcomes,
+and top-level `option<T>` on `decode_json`). See
 [Explicit type conversions](language.md#explicit-type-conversions-tiers-13) for
 every signature and fallback precedence rule.
 

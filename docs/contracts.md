@@ -104,8 +104,9 @@ whole-compiler proof or noninterference claim.
     with `precision <= 15` (plus identity `number(n)` and strict JSON-number
     parsing `number(text) -> option<number>`). Wide integers (such as 64-bit)
     and scaled/wide decimals require `exact_number(x) -> option<number>` (exact
-    IEEE-754 binary64 representation, `|n| <= 2^53 - 1` for integers and exact
-    dyadic rationals for decimals) or `approx_number(x) -> number`
+    IEEE-754 binary64 safe-integer bound `|n| <= 2^53 - 1` for integers and
+    integer-valued decimals, and exact dyadic rational representability for
+    fractional decimals) or `approx_number(x) -> number`
     (round-to-nearest-even). Integer/decimal narrowing, `number -> decimal`, and
     decimal rescaling require explicit `Rounding` (`half_even`, `half_up`,
     `down`, `exact`) via associated calls (`Dec::from_number`, `Dec::rescale`,
@@ -114,13 +115,26 @@ whole-compiler proof or noninterference claim.
     `format_number`, safe bounded text narrowing `try_text` (`option<text>`
     against `text_bytes()`), `epoch_ms` / `Instant::from_epoch_ms`, UTC and
     zone-aware date/instant conversions (`Date::from_instant_utc`,
-    `Instant::from_date_utc`, and `web-uix-1` `Date::from_instant` /
-    `Instant::from_date` over pinned zone tables with DST gap rejection and
-    earlier-instant overlap resolution), and `date_parts` / `Date::from_parts`.
-    Tier 3 adds radix (`2`, `8`, `10`, `16`) integer parsing/formatting,
-    Unicode scalar `code_point_at` / `from_code_point` (rejecting surrogates),
-    and `Wire`-constrained `decode_json::<T>` (rejecting non-`Wire` and
-    top-level `option<T>` targets) / `Json::encode`.
+    `Instant::from_date_utc`, and `web-uix-1`
+    `Date::from_instant(ts, zone) -> option<Date>` /
+    `Instant::from_date(d, zone) -> option<Instant>`, where fixed offsets
+    `"utc"` and `[+-]HH:MM` operate across the full `0001..=9999` calendar
+    range and return `null` on year `0000`/`10000` overflow, while IANA policy
+    zones operate over the pinned `1900-01-01..2101-01-01` transition window,
+    returning `null` outside that window or on DST midnight gaps and resolving
+    DST fall-back overlaps to the earlier UTC instant), and `date_parts` /
+    `Date::from_parts`. Tier 3 adds radix (`2`, `8`, `10`, `16`) integer
+    parsing/formatting, Unicode scalar `code_point_at` / `from_code_point`
+    (rejecting surrogates), and JSON-wire-subset `decode_json::<T>` /
+    `Json::encode`. Both JSON codecs admit only the **JSON-wire subset**
+    (closed wire primitives, non-table named scalars, lists, options, records,
+    unions, and patches) and exclude `Zone`, `CurrencyCode`, `Document`,
+    `DocText`, `DocumentValue`, `Anchor`, `ElementRef`, `Asset`,
+    `Form`/`Submission`/`Issue`/`Flags`, `Outcome`/`Snapshot`/`QueryEntry`,
+    and top-level `option<T>` on `decode_json::<T>`. Abstract generic
+    `T: Wire` parameters are checked against the JSON-wire subset at
+    monomorphization, rejecting valid `Wire` types outside the JSON-wire
+    subset (such as `document` or `outcome<T>`) at instantiation.
   - *Non-reserving fallback built-in precedence:* New conversion free-function
     names (`exact_number`, `approx_number`, `trunc`, `to_fixed`,
     `format_number`, `try_text`, `epoch_ms`, `date_parts`, `format_radix`,
@@ -141,9 +155,12 @@ whole-compiler proof or noninterference claim.
     target, `src/backends/wasm/ir_encode.rs` upgrades `app.wir` to `WIR1` v9
     (`WIR_CONV_VERSION = 9`) with trailing `type_table` (deduplicated
     `TypeSpec` schemas for `$decode_json:<idx>` / `$encode_json:<idx>:<scalar>`)
-    and `zone_tables` (pinned TZ transition tables for zoned conversions and
-    formatting) only when JSON or TZ tables are needed, while
-    `crates/actor-wasm-runtime/src/ir_bin.rs` retains full backwards
+    and pinned `zone_tables` (including `[start, end)` UTC validity bounds for
+    zoned conversions and TZ formatting) whenever JSON codecs or named
+    `policy.zones` tables are needed; existing UIX-13 apps with named
+    `policy.zones` using TZ formatting also upgrade to `WIR1` v9, while apps
+    without JSON codecs or named zones remain byte-identical `WIR1` v7/v8
+    binaries. `crates/actor-wasm-runtime/src/ir_bin.rs` retains full backwards
     compatibility for `WIR1` v1..v8 binaries.
   - *Dual WASM / Classic JS parity and C1 scope:* Both the WebAssembly actor VM
     (`crates/actor-wasm-runtime/src/{value.rs,vm.rs}`) and the Classic JS + SES

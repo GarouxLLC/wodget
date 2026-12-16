@@ -141,8 +141,10 @@ Tier 1–3 conversions to bridge between native primitives (`number`, `text`,
   - Calling `number(x)` on a 64-bit integer (`Int64`) or scaled/wide decimal
     (`Money`) is a compile-time `TYPE` error. Choose explicitly between:
     - `exact_number(x) -> option<number>`, which succeeds only if the value is
-      representable without rounding (`|n| <= 2^53 - 1` for integers, or exact
-      dyadic rationals such as `0.25` for decimals), and
+      representable without rounding: integers and integer-valued decimals must
+      satisfy the exact IEEE-754 safe-integer bound (`|n| <= 2^53 - 1`), and
+      fractional decimals must be exact dyadic rationals (such as `0.25`)
+      representable in binary64, and
     - `approx_number(x) -> number`, which converts using IEEE-754
       round-to-nearest-even.
 - **Constructing and widening numeric scalars:**
@@ -193,10 +195,15 @@ Tier 1–3 conversions to bridge between native primitives (`number`, `text`,
   - UTC conversions: `Day::from_instant_utc(moment) -> Day` and
     `Moment::from_date_utc(day) -> Moment`.
   - Zone-aware conversions (`web-uix-1`, over pinned `Zone` transition tables):
-    `Day::from_instant(moment, zone) -> Day` and
-    `Moment::from_date(day, zone) -> option<Moment>` (returns `null` if local
-    midnight falls in a DST spring-forward gap, and selects the earlier UTC
-    instant on a DST fall-back overlap).
+    `Day::from_instant(moment, zone) -> option<Day>` and
+    `Moment::from_date(day, zone) -> option<Moment>` (matching `Date::from_instant(ts, zone) -> option<Date>`
+    and `Instant::from_date(d, zone) -> option<Instant>`). Fixed offsets
+    (`"utc"` and `[+-]HH:MM`) operate across the full `0001..=9999` calendar
+    range and return `null` on year `0000`/`10000` overflow. IANA policy zones
+    operate over the pinned transition window (`1900-01-01..2101-01-01`),
+    returning `null` outside that window or when local midnight falls in a DST
+    spring-forward gap, and selecting the earlier UTC instant on a DST
+    fall-back overlap.
   - Calendar parts: `date_parts(day) -> DateParts` returns
     `{ year: number, month: number, day: number, weekday: number }` with ISO
     weekday `1` (Monday) through `7` (Sunday); `Day::from_parts(y, m, d)`
@@ -214,14 +221,21 @@ Tier 1–3 conversions to bridge between native primitives (`number`, `text`,
   the Unicode scalar value at 0-based scalar index `idx`;
   `from_code_point(cp) -> option<text>` converts `0..=0x10FFFF` (rejecting
   surrogates `0xD800..=0xDFFF`) to 1-character `text`.
-- **Typed JSON (`Wire`-constrained):**
+- **Typed JSON (JSON-wire subset):**
   - `decode_json::<T>(payload) -> option<T>` parses a `json` scalar against an
-    explicit non-option `Wire` target type `T` (primitives, named scalars,
-    records, unions, lists, and patches composed of `Wire` types; non-`Wire`
-    types such as `document`, `anchor`, or `element_ref`, and top-level
-    `option<T>`, are rejected at compile time).
-  - `Payload::encode(value) -> option<Payload>` encodes any `Wire` value
-    (including top-level `option<T>`) into a validated `json` scalar.
+    explicit target type `T` in the **JSON-wire subset** (closed wire
+    primitives, non-table named scalars, lists, options, records, unions, and
+    patches), rejecting top-level `option<T>`.
+  - `Payload::encode(value) -> option<Payload>` (i.e., `Json::encode`) encodes
+    any value in the **JSON-wire subset** (including top-level `option<T>`)
+    into a validated `json` scalar.
+  - Both operations exclude `Zone`, `CurrencyCode`, `Document`, `DocText`,
+    `DocumentValue`, `Anchor`, `ElementRef`, `Asset`,
+    `Form`/`Submission`/`Issue`/`Flags`, and
+    `Outcome`/`Snapshot`/`QueryEntry` at compile time. Abstract generic
+    `T: Wire` parameters are checked against the JSON-wire subset at
+    monomorphization, so valid `Wire` types outside the JSON-wire subset (such
+    as `document` or `outcome<T>`) are rejected at instantiation.
 
 ```ifc
 type Int32 = integer { bits: 32; signed: true; };
@@ -241,7 +255,7 @@ fn example_amount(count: Int32, wide: Int64, rate: number, raw: text, body: Note
 // exact_number(wide) -> option<number>; approx_number(wide) -> number
 // Int32::parse(" +0042 ") -> option<Int32>; Money::parse(" 12.5 ") -> option<Money>
 // try_text(body) -> option<text>
-// Day::from_instant_utc(moment) -> Day; date_parts(day).weekday -> number
+// Day::from_instant_utc(moment) -> Day; Day::from_instant(moment, zone) -> option<Day>; date_parts(day).weekday -> number
 // decode_json::<LineItem>(payload) -> option<LineItem>; Payload::encode(item) -> option<Payload>
 ```
 

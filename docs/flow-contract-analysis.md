@@ -594,7 +594,7 @@ missing from the graph.
       comparison, `take_while` and `drop_while` over more than 1000 items,
       `flatten` of more than 1000 items; `fold` and `join` of more than 1000
       items; fold accumulator value limits at each step and its 100,000 nested
-      body-evaluation budget; join's result text limits (including explicit named outputs); item_at/drop index/count/result bounds; map_indexed/zip_with input/output bounds and unequal paired lengths; document_outline heading counts/label limits; numeric style-parameter range admission; and `format_number` option/input validation (which shares the existing UIX-13 formatting refusal surface). By contrast, fallible Tier 1–3 type conversions return `option<T>` rather than throwing, so malformed or out-of-range inputs stay inside the modelled flow graph. Unmodelled runtime refusals remain
+      body-evaluation budget; join's result text limits (including explicit named outputs); item_at/drop index/count/result bounds; map_indexed/zip_with input/output bounds and unequal paired lengths; document_outline heading counts/label limits; numeric style-parameter range admission; and `format_number` option/input validation (which shares the existing UIX-13 formatting refusal surface). By contrast, fallible Tier 1–3 type conversions—including both `Date::from_instant` (`option<Date>`) and `Instant::from_date` (`option<Instant>`)—return `option<T>` rather than throwing, so malformed, out-of-window, calendar-overflow, or DST-gap inputs stay inside the modelled flow graph. Unmodelled runtime refusals remain
       outside the graph under limits 25/26 (owner decision retained);
     - transport refusals of a call a statement makes (`await`, `await
       settled`): the wire transport refuses a path parameter whose text is
@@ -2292,9 +2292,13 @@ argument's data dependencies survive across:
   `match` on `option<T>`), preventing malformed-input presence/absence channels
   from acting as declassification holes.
 
-Fallible Tier 1–3 conversions return `option<T>` so parse, range, precision,
-DST-gap, size-bound (`try_text`), and JSON-schema failures remain ordinary
-values inside the modelled flow graph rather than unmodelled action aborts.
-`format_number` option and input validation shares the existing UIX-13
-formatting refusal surface under limits 25 and 26. No new transfer operation or
-formal proof/noninterference claim is introduced (C1 test evidence only).
+Fallible Tier 1–3 conversions—including both `Date::from_instant(ts, zone) -> option<Date>`
+and `Instant::from_date(d, zone) -> option<Instant>`—return `option<T>` so
+parse, range, precision, calendar-overflow (fixed-offset `"utc"` / `[+-]HH:MM`
+year `0000`/`10000` outside `0001..=9999`), pinned IANA transition-window
+(`1900-01-01..2101-01-01`), DST-gap, size-bound (`try_text`), and JSON-schema
+failures remain ordinary values inside the modelled flow graph rather than
+unmodelled action aborts. `format_number` option and input validation shares
+the existing UIX-13 formatting refusal surface under limits 25 and 26. No new
+transfer operation or formal proof/noninterference claim is introduced (C1 test
+evidence only).
