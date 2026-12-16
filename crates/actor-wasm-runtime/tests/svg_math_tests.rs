@@ -68,6 +68,8 @@ fn single_actor_program(actor: Actor, style_params: Vec<StyleParam>) -> Program 
         functions: vec![],
         actors: vec![actor],
         style_params,
+        type_table: vec![],
+        zone_tables: vec![],
     }
 }
 
@@ -533,6 +535,8 @@ fn pillar_b2_actor_and_scope_id_scoping_and_url_ref_rewriting() {
         functions: vec![],
         actors: vec![make_svg_actor("left"), make_svg_actor("right")],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
     let bytes = encode_program(&program);
     let mut rt = Runtime::new();
@@ -1791,6 +1795,8 @@ fn fix3_multi_actor_render_is_atomic_and_preserves_actor0_sync() {
         functions: vec![],
         actors: vec![actor0, actor1],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let bytes = encode_program(&program);

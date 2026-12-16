@@ -22,6 +22,7 @@ pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 /// Current `WIR1` binary format version (matches `crates/actor-wasm-runtime`).
 pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
+pub const WIR_CONV_VERSION: u32 = 9;
 
 /// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
@@ -81,10 +82,18 @@ fn lifetime_code(mode: Lifetime) -> u8 {
     }
 }
 
+struct EncodeCtx<'a> {
+    program: &'a ast::Program,
+    ir: &'a ir::Program,
+}
+
 struct BinWriter {
     buf: Vec<u8>,
     strings: Vec<String>,
     string_index: HashMap<String, u32>,
+    type_table: Vec<Vec<u8>>,
+    type_table_index: HashMap<Vec<u8>, u32>,
+    uses_zone_tables: bool,
 }
 
 impl BinWriter {
@@ -93,6 +102,9 @@ impl BinWriter {
             buf: Vec::with_capacity(4096),
             strings: Vec::with_capacity(256),
             string_index: HashMap::with_capacity(256),
+            type_table: Vec::new(),
+            type_table_index: HashMap::new(),
+            uses_zone_tables: false,
         }
     }
 
@@ -109,6 +121,14 @@ impl BinWriter {
     }
 
     fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -178,11 +198,30 @@ impl BinWriter {
         Ok(())
     }
 
-    fn finish(self, profile: super::ValueProfile) -> Result<Vec<u8>, Diagnostic> {
+    fn intern_type_spec(&mut self, ty: &ast::Type, ctx: &EncodeCtx<'_>) -> Result<u32, Diagnostic> {
+        let saved = std::mem::take(&mut self.buf);
+        let mut visiting = BTreeSet::new();
+        let res = encode_type_spec(self, ty, ctx.program, ctx.ir, 0, &mut visiting);
+        let encoded = std::mem::replace(&mut self.buf, saved);
+        res?;
+        if let Some(&idx) = self.type_table_index.get(&encoded) {
+            return Ok(idx);
+        }
+        let idx = u32::try_from(self.type_table.len())
+            .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+        self.type_table.push(encoded.clone());
+        self.type_table_index.insert(encoded, idx);
+        Ok(idx)
+    }
+
+    fn finish(self, profile: super::ValueProfile, needs_v9: bool) -> Result<Vec<u8>, Diagnostic> {
         let table_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
-        let mut out = Vec::with_capacity(12 + table_bytes + self.buf.len());
+        let mut out = Vec::with_capacity(13 + table_bytes + self.buf.len());
         out.extend_from_slice(WIR_MAGIC);
-        if profile == super::ValueProfile::Complete {
+        if needs_v9 {
+            out.extend_from_slice(&WIR_CONV_VERSION.to_le_bytes());
+            out.push(u8::from(profile == super::ValueProfile::Complete));
+        } else if profile == super::ValueProfile::Complete {
             out.extend_from_slice(&WIR_PROFILE_VERSION.to_le_bytes());
             out.push(1); // WIR6 complete application values.
         } else {
@@ -338,7 +377,7 @@ fn encode_arm<T>(
     encode_body(w, &arm.body)
 }
 
-fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
+fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Result<(), Diagnostic> {
     match &expr.kind {
         ir::ExprKind::Literal(val) => {
             w.u8(0);
@@ -383,63 +422,87 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
         ir::ExprKind::Binary(op, l, r) => {
             w.u8(8);
             w.u8(binary_op_code(*op));
-            encode_expr(w, l)?;
-            encode_expr(w, r)
+            encode_expr(w, ctx, l)?;
+            encode_expr(w, ctx, r)
         }
         ir::ExprKind::Unary(op, inner) => {
             w.u8(9);
             w.u8(unary_op_code(*op));
-            encode_expr(w, inner)
+            encode_expr(w, ctx, inner)
         }
         ir::ExprKind::If(c, y, n) => {
             w.u8(10);
-            encode_expr(w, c)?;
-            encode_expr(w, y)?;
-            encode_expr(w, n)
+            encode_expr(w, ctx, c)?;
+            encode_expr(w, ctx, y)?;
+            encode_expr(w, ctx, n)
         }
         ir::ExprKind::Length(inner) => {
             w.u8(11);
-            encode_expr(w, inner)
+            encode_expr(w, ctx, inner)
         }
         ir::ExprKind::Record(fields) => {
             w.u8(12);
             w.slice(fields, |w, (k, v)| {
                 w.str(k)?;
-                encode_expr(w, v)
+                encode_expr(w, ctx, v)
             })
         }
         ir::ExprKind::List(items) => {
             w.u8(13);
-            w.slice(items, encode_expr)
+            w.slice(items, |w, item| encode_expr(w, ctx, item))
         }
         ir::ExprKind::Field(target, name) => {
             w.u8(14);
-            encode_expr(w, target)?;
+            encode_expr(w, ctx, target)?;
             w.str(name)
         }
         ir::ExprKind::Call(name, args) => {
             w.u8(15);
-            w.str(name)?;
-            w.slice(args, encode_expr)
+            if name == "$decode_json" {
+                let inner_ty = match &expr.ty {
+                    ast::Type::Option(inner) => inner.as_ref(),
+                    other => other,
+                };
+                let idx = w.intern_type_spec(inner_ty, ctx)?;
+                w.str(&format!("$decode_json:{idx}"))?;
+            } else if let Some(scalar_name) = name.strip_prefix("$encode_json:") {
+                let arg_ty = args.first().map(|a| &a.ty).unwrap_or(&ast::Type::Null);
+                let idx = w.intern_type_spec(arg_ty, ctx)?;
+                w.str(&format!("$encode_json:{idx}:{scalar_name}"))?;
+            } else {
+                if name.starts_with("$date_zone:")
+                    || name.starts_with("$instant_zone:")
+                    || matches!(
+                        name.as_str(),
+                        "format_time" | "format_instant" | "format_relative_day"
+                    )
+                {
+                    w.uses_zone_tables = true;
+                }
+                w.str(name)?;
+            }
+            w.slice(args, |w, arg| encode_expr(w, ctx, arg))
         }
         ir::ExprKind::UserCall { name, arguments } => {
             w.u8(16);
             w.str(name)?;
-            w.slice(arguments, encode_expr)
+            w.slice(arguments, |w, arg| encode_expr(w, ctx, arg))
         }
         ir::ExprKind::Let { bindings, body } => {
             w.u8(17);
             w.slice(bindings, |w, (k, v)| {
                 w.str(k)?;
-                encode_expr(w, v)
+                encode_expr(w, ctx, v)
             })?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::Match { value, arms } => {
             w.u8(18);
             w.bool(matches!(value.ty, ast::Type::Option(_)));
-            encode_expr(w, value)?;
-            w.slice(arms, |w, arm| encode_arm(w, arm, encode_expr))
+            encode_expr(w, ctx, value)?;
+            w.slice(arms, |w, arm| {
+                encode_arm(w, arm, |w, body| encode_expr(w, ctx, body))
+            })
         }
         ir::ExprKind::Transform {
             name,
@@ -449,9 +512,9 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
         } => {
             w.u8(19);
             w.str(name)?;
-            encode_expr(w, items)?;
+            encode_expr(w, ctx, items)?;
             w.str(binding)?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::PairTransform {
             name,
@@ -463,11 +526,11 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
         } => {
             w.u8(20);
             w.str(name)?;
-            encode_expr(w, items)?;
-            w.opt(other.as_deref(), encode_expr)?;
+            encode_expr(w, ctx, items)?;
+            w.opt(other.as_deref(), |w, o| encode_expr(w, ctx, o))?;
             w.str(first)?;
             w.str(second)?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::Fold {
             items,
@@ -477,11 +540,11 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
             body,
         } => {
             w.u8(21);
-            encode_expr(w, items)?;
-            encode_expr(w, initial)?;
+            encode_expr(w, ctx, items)?;
+            encode_expr(w, ctx, initial)?;
             w.str(accumulator)?;
             w.str(binding)?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::Reference {
             owner,
@@ -489,14 +552,18 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
             key,
         } => {
             w.u8(22);
-            w.opt(owner.as_deref(), encode_expr)?;
+            w.opt(owner.as_deref(), |w, o| encode_expr(w, ctx, o))?;
             w.usize_u32(*declaration)?;
-            w.opt(key.as_deref(), encode_expr)
+            w.opt(key.as_deref(), |w, k| encode_expr(w, ctx, k))
         }
     }
 }
 
-fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic> {
+fn encode_stmt(
+    w: &mut BinWriter,
+    ctx: &EncodeCtx<'_>,
+    stmt: &ir::Statement,
+) -> Result<(), Diagnostic> {
     match stmt {
         ir::Statement::Set {
             scope, path, value, ..
@@ -504,7 +571,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(0);
             w.opt(scope.as_ref(), |w, s| w.usize_u32(s.0))?;
             w.slice(path, |w, p| w.str(p))?;
-            encode_expr(w, value)
+            encode_expr(w, ctx, value)
         }
         ir::Statement::Update {
             scope,
@@ -518,23 +585,25 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.opt(scope.as_ref(), |w, s| w.usize_u32(s.0))?;
             w.slice(path, |w, p| w.str(p))?;
             w.str(binding)?;
-            encode_expr(w, current)?;
-            encode_expr(w, value)
+            encode_expr(w, ctx, current)?;
+            encode_expr(w, ctx, value)
         }
         ir::Statement::If {
             condition, yes, no, ..
         } => {
             w.u8(2);
-            encode_expr(w, condition)?;
-            w.slice(yes, encode_stmt)?;
-            w.slice(no, encode_stmt)
+            encode_expr(w, ctx, condition)?;
+            w.slice(yes, |w, s| encode_stmt(w, ctx, s))?;
+            w.slice(no, |w, s| encode_stmt(w, ctx, s))
         }
         ir::Statement::Match { value, arms, .. } => {
             w.u8(3);
             w.bool(matches!(value.ty, ast::Type::Option(_)));
-            encode_expr(w, value)?;
+            encode_expr(w, ctx, value)?;
             w.slice(arms, |w, arm| {
-                encode_arm(w, arm, |w, body| w.slice(body, encode_stmt))
+                encode_arm(w, arm, |w, body| {
+                    w.slice(body, |w, s| encode_stmt(w, ctx, s))
+                })
             })
         }
         ir::Statement::For {
@@ -546,9 +615,9 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
         } => {
             w.u8(4);
             w.str(binding)?;
-            encode_expr(w, items)?;
+            encode_expr(w, ctx, items)?;
             w.usize_u32(*limit)?;
-            w.slice(body, encode_stmt)
+            w.slice(body, |w, s| encode_stmt(w, ctx, s))
         }
         ir::Statement::Await {
             settled,
@@ -563,7 +632,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(op_kind_code(*effect));
             w.opt(name.as_ref(), |w, n| w.str(n))?;
             w.str(operation)?;
-            encode_expr(w, argument)
+            encode_expr(w, ctx, argument)
         }
         ir::Statement::Refresh(name, _) => {
             w.u8(6);
@@ -583,7 +652,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(9);
             w.str(command)?;
             w.str(name)?;
-            w.opt(key.as_ref(), encode_expr)
+            w.opt(key.as_ref(), |w, k| encode_expr(w, ctx, k))
         }
         ir::Statement::Invalidate {
             query,
@@ -597,7 +666,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.str(query)?;
             w.str(input)?;
             w.str(result)?;
-            encode_expr(w, predicate)?;
+            encode_expr(w, ctx, predicate)?;
             w.slice(targets, |w, t| w.str(t))
         }
         ir::Statement::Invoke {
@@ -609,7 +678,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.str(&capability.name)?;
             w.str(&capability.store)?;
             w.str(&capability.field)?;
-            encode_expr(w, argument)
+            encode_expr(w, ctx, argument)
         }
         ir::Statement::InvokeUpdate {
             capability,
@@ -623,8 +692,8 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.str(&capability.store)?;
             w.str(&capability.field)?;
             w.str(binding)?;
-            encode_expr(w, current)?;
-            encode_expr(w, value)
+            encode_expr(w, ctx, current)?;
+            encode_expr(w, ctx, value)
         }
         ir::Statement::Emit {
             binding,
@@ -636,30 +705,30 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(13);
             w.str(binding)?;
             w.opt(target.as_ref(), |w, t| w.str(t))?;
-            encode_expr(w, argument)?;
-            w.slice(arguments, encode_expr)
+            encode_expr(w, ctx, argument)?;
+            w.slice(arguments, |w, a| encode_expr(w, ctx, a))
         }
     }
 }
 
-fn encode_event(w: &mut BinWriter, ev: &ir::Event) -> Result<(), Diagnostic> {
+fn encode_event(w: &mut BinWriter, ctx: &EncodeCtx<'_>, ev: &ir::Event) -> Result<(), Diagnostic> {
     w.str(&ev.action)?;
-    w.slice(&ev.arguments, encode_expr)?;
+    w.slice(&ev.arguments, |w, a| encode_expr(w, ctx, a))?;
     w.opt(ev.policy.as_deref(), |w, [prevent, stop]| {
-        encode_expr(w, prevent)?;
-        encode_expr(w, stop)
+        encode_expr(w, ctx, prevent)?;
+        encode_expr(w, ctx, stop)
     })?;
     w.opt(ev.activation.as_ref(), |w, act| {
         w.str(&act.operation)?;
-        encode_expr(w, &act.argument)
+        encode_expr(w, ctx, &act.argument)
     })
 }
 
-fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
+fn encode_node(w: &mut BinWriter, ctx: &EncodeCtx<'_>, node: &ir::Node) -> Result<(), Diagnostic> {
     match node {
         ir::Node::Text { value } => {
             w.u8(0);
-            encode_expr(w, value)
+            encode_expr(w, ctx, value)
         }
         ir::Node::Element {
             tag,
@@ -680,27 +749,27 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             w.opt(binding.as_ref(), |w, b| {
                 w.str(&b.property)?;
                 w.slice(&b.path, |w, p| w.str(p))?;
-                encode_expr(w, &b.value)
+                encode_expr(w, ctx, &b.value)
             })?;
             w.usize_u32(events.len())?;
             for (name, ev) in events {
                 w.str(name)?;
-                encode_event(w, ev)?;
+                encode_event(w, ctx, ev)?;
             }
             w.usize_u32(dynamic.len())?;
             for (name, expr) in dynamic {
                 w.str(name)?;
-                encode_expr(w, expr)?;
+                encode_expr(w, ctx, expr)?;
             }
-            w.slice(children, encode_node)
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::If {
             condition, yes, no, ..
         } => {
             w.u8(2);
-            encode_expr(w, condition)?;
-            w.slice(yes, encode_node)?;
-            w.slice(no, encode_node)
+            encode_expr(w, ctx, condition)?;
+            w.slice(yes, |w, n| encode_node(w, ctx, n))?;
+            w.slice(no, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Each {
             items,
@@ -710,14 +779,14 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             ..
         } => {
             w.u8(3);
-            encode_expr(w, items)?;
+            encode_expr(w, ctx, items)?;
             w.str(name)?;
-            encode_expr(w, key)?;
-            w.slice(children, encode_node)
+            encode_expr(w, ctx, key)?;
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Fragment { children, .. } => {
             w.u8(4);
-            w.slice(children, encode_node)
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Scope {
             name,
@@ -730,15 +799,15 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             w.str(name)?;
             w.usize_u32(instance.0)?;
             w.slice(reference_aliases, |w, alias| {
-                encode_expr(w, &alias.consumer)?;
-                encode_expr(w, &alias.exported)
+                encode_expr(w, ctx, &alias.consumer)?;
+                encode_expr(w, ctx, &alias.exported)
             })?;
-            w.slice(children, encode_node)
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Slot { name, fallback, .. } => {
             w.u8(6);
             w.str(name)?;
-            w.slice(fallback, encode_node)
+            w.slice(fallback, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Host {
             operation,
@@ -750,9 +819,9 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
         } => {
             w.u8(7);
             w.str(operation)?;
-            encode_expr(w, argument)?;
-            encode_event(w, event)?;
-            w.opt(reference.as_ref(), encode_expr)?;
+            encode_expr(w, ctx, argument)?;
+            encode_event(w, ctx, event)?;
+            w.opt(reference.as_ref(), |w, r| encode_expr(w, ctx, r))?;
             w.usize_u32(attributes.len())?;
             for (k, v) in attributes {
                 w.str(k)?;
@@ -761,6 +830,20 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             Ok(())
         }
     }
+}
+
+fn encode_date_parts_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
+    w.u8(9); // Record
+    w.usize_u32(4)?;
+    w.str("year")?;
+    w.u8(3); // Number
+    w.str("month")?;
+    w.u8(3); // Number
+    w.str("day")?;
+    w.u8(3); // Number
+    w.str("weekday")?;
+    w.u8(3); // Number
+    Ok(())
 }
 
 fn encode_host_problem_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
@@ -907,6 +990,9 @@ fn encode_type_spec(
             if name == "RequestReceipt" {
                 return encode_request_receipt_type(w);
             }
+            if name == "DateParts" {
+                return encode_date_parts_type(w);
+            }
             w.u8(0); // Any
             Ok(())
         }
@@ -955,11 +1041,16 @@ fn encode_wir_inner<'a>(
     profile: super::ValueProfile,
     ir_program: &ir::Program,
     program: &ast::Program,
+    zones: Option<&BTreeMap<String, crate::values::formatting::ZoneTable>>,
     operations: impl ExactSizeIterator<
         Item = (&'a str, OperationKind, &'a [Invalidation], &'a ast::Type),
     >,
 ) -> Result<Vec<u8>, Diagnostic> {
     let mut w = BinWriter::new();
+    let ctx = EncodeCtx {
+        program,
+        ir: ir_program,
+    };
 
     // 1. scalars: Vec<(str, ScalarSpec)>
     w.usize_u32(ir_program.scalars.len())?;
@@ -1014,7 +1105,7 @@ fn encode_wir_inner<'a>(
     w.slice(&ir_program.functions, |w, func| {
         w.str(&func.name)?;
         w.slice(&func.parameters, |w, p| w.str(&p.name))?;
-        encode_expr(w, &func.body)
+        encode_expr(w, &ctx, &func.body)
     })?;
 
     // 5. actors: Vec<Actor>
@@ -1042,7 +1133,7 @@ fn encode_wir_inner<'a>(
         // derived: Vec<(str, Expr)>
         w.slice(&actor.derived, |w, d| {
             w.str(&d.name)?;
-            encode_expr(w, &d.value)
+            encode_expr(w, &ctx, &d.value)
         })?;
 
         // resources: Vec<Resource>
@@ -1052,9 +1143,9 @@ fn encode_wir_inner<'a>(
             let kind = op_kinds.get(res.operation.as_str()).copied().unwrap_or(0);
             w.u8(kind);
             w.opt(res.query.as_ref(), |w, q| w.str(q))?;
-            encode_expr(w, &res.argument)?;
-            w.opt(res.when.as_ref(), encode_expr)?;
-            w.opt(res.watch.as_ref(), encode_expr)?;
+            encode_expr(w, &ctx, &res.argument)?;
+            w.opt(res.when.as_ref(), |w, e| encode_expr(w, &ctx, e))?;
+            w.opt(res.watch.as_ref(), |w, e| encode_expr(w, &ctx, e))?;
             w.opt(res.ready.as_ref(), |w, r| w.str(r))?;
             w.opt(res.options.family.as_ref(), |w, fam| {
                 w.str(&fam.key)?;
@@ -1092,7 +1183,7 @@ fn encode_wir_inner<'a>(
         w.slice(&actor.interactions, |w, inter| {
             w.str(&inter.name)?;
             w.str(&inter.action)?;
-            encode_expr(w, &inter.accept)
+            encode_expr(w, &ctx, &inter.accept)
         })?;
 
         // actions
@@ -1102,11 +1193,11 @@ fn encode_wir_inner<'a>(
             w.u8(concurrency_code(act.concurrency));
             w.u8(lifetime_code(act.lifetime));
             w.slice(&act.parameters, |w, p| w.str(&p.name))?;
-            w.slice(&act.body, encode_stmt)
+            w.slice(&act.body, |w, s| encode_stmt(w, &ctx, s))
         })?;
 
         // view: Vec<Node>
-        w.slice(&actor.view, encode_node)
+        w.slice(&actor.view, |w, n| encode_node(w, &ctx, n))
     })?;
 
     // 6. style_params: Vec<(str, str, f64, f64)> (WIR v7 per-parameter [min, max] bounds)
@@ -1129,7 +1220,33 @@ fn encode_wir_inner<'a>(
         w.f64(max)?;
     }
 
-    w.finish(profile)
+    let include_zones = w.uses_zone_tables && zones.is_some_and(|z| !z.is_empty());
+    let needs_v9 = !w.type_table.is_empty() || include_zones;
+    if needs_v9 {
+        // 7. type_table: Vec<TypeSpec> (WIR v9 deduplicated conversion schemas)
+        let types = std::mem::take(&mut w.type_table);
+        w.usize_u32(types.len())?;
+        for encoded_ty in types {
+            w.buf.extend_from_slice(&encoded_ty);
+        }
+        // 8. zone_tables: Vec<ZoneTable> (WIR v9 pinned TZ transition tables)
+        if include_zones && let Some(zone_map) = zones {
+            w.usize_u32(zone_map.len())?;
+            for (name, zt) in zone_map {
+                w.str(name)?;
+                w.i32(zt.initial_offset);
+                w.slice(&zt.transitions, |w, t| {
+                    w.i64(t.at);
+                    w.i32(t.offset);
+                    Ok(())
+                })?;
+            }
+        } else {
+            w.u32(0);
+        }
+    }
+
+    w.finish(profile, needs_v9)
 }
 
 /// Encodes directly from typed `crate::ir::Program`, `crate::ast::Program`, and
@@ -1143,6 +1260,10 @@ pub fn encode_wir(
         super::ValueProfile::Bounded,
         ir_program,
         program,
+        program
+            .formatting
+            .as_ref()
+            .map(|p| &p.artifact.tables.zones),
         policy.operations.iter().map(|(name, op)| {
             (
                 name.as_str(),
@@ -1169,10 +1290,22 @@ pub(super) fn encode_with_profile(
     checked: &Checked<'_>,
     profile: super::ValueProfile,
 ) -> Result<Vec<u8>, Diagnostic> {
+    let zones = checked
+        .formatting
+        .as_ref()
+        .map(|a| &a.tables.zones)
+        .or_else(|| {
+            checked
+                .program
+                .formatting
+                .as_ref()
+                .map(|p| &p.artifact.tables.zones)
+        });
     encode_wir_inner(
         profile,
         &checked.ir,
         &checked.program,
+        zones,
         checked.authority.operations.iter().map(|(name, op)| {
             (
                 name.as_str(),
