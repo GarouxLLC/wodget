@@ -1055,6 +1055,25 @@ fn collect_stmt_conversion_scalars(
     }
 }
 
+fn collect_event_conversion_scalars(
+    ev: &ir::Event,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+) {
+    for a in &ev.arguments {
+        collect_expr_conversion_scalars(a, program, ir_program, out);
+    }
+    if let Some(p) = &ev.policy {
+        for e in p.iter() {
+            collect_expr_conversion_scalars(e, program, ir_program, out);
+        }
+    }
+    if let Some(act) = &ev.activation {
+        collect_expr_conversion_scalars(&act.argument, program, ir_program, out);
+    }
+}
+
 fn collect_node_conversion_scalars(
     nodes: &[ir::Node],
     program: &ast::Program,
@@ -1077,17 +1096,7 @@ fn collect_node_conversion_scalars(
                     collect_expr_conversion_scalars(&b.value, program, ir_program, out);
                 }
                 for ev in events.values() {
-                    for a in &ev.arguments {
-                        collect_expr_conversion_scalars(a, program, ir_program, out);
-                    }
-                    if let Some(p) = &ev.policy {
-                        for e in p.iter() {
-                            collect_expr_conversion_scalars(e, program, ir_program, out);
-                        }
-                    }
-                    if let Some(act) = &ev.activation {
-                        collect_expr_conversion_scalars(&act.argument, program, ir_program, out);
-                    }
+                    collect_event_conversion_scalars(ev, program, ir_program, out);
                 }
                 for e in dynamic.values() {
                     collect_expr_conversion_scalars(e, program, ir_program, out);
@@ -1146,9 +1155,7 @@ fn collect_node_conversion_scalars(
                 ..
             } => {
                 collect_expr_conversion_scalars(argument, program, ir_program, out);
-                for a in &event.arguments {
-                    collect_expr_conversion_scalars(a, program, ir_program, out);
-                }
+                collect_event_conversion_scalars(event, program, ir_program, out);
                 if let Some(r) = reference {
                     collect_expr_conversion_scalars(r, program, ir_program, out);
                 }
@@ -1680,4 +1687,123 @@ pub(super) fn encode_with_profile(
 /// backend and showcase/prototype tooling.
 pub fn encode_program(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
     encode_checked(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    fn dummy_expr(kind: ir::ExprKind, ty: ast::Type) -> ir::Expr {
+        ir::Expr {
+            origins: Vec::new(),
+            kind,
+            ty,
+            span: ast::Span::default(),
+            dependencies: ir::DepMap::default(),
+            computed_fields: ir::NameSet::default(),
+            derived_depth: 0,
+            evaluation_depth: 0,
+        }
+    }
+
+    #[test]
+    fn collect_node_conversion_scalars_walks_host_event_policy_and_activation() {
+        let program = parser::parse(
+            r#"
+app "HostEventScalars" {
+  layout workspace;
+  actor main {
+    view { <p>{"ok"}</p> }
+  }
+}
+"#,
+        )
+        .expect("parse stub program");
+        let ir_program = ir::Program {
+            runtime_limits: BTreeMap::new(),
+            provider_bindings: BTreeMap::new(),
+            functions: Vec::new(),
+            span: ast::Span::default(),
+            sources: BTreeMap::new(),
+            scalars: BTreeMap::new(),
+            schema_version: ir::SCHEMA_VERSION,
+            base_schema_version: ir::SCHEMA_VERSION,
+            components: Vec::new(),
+            actors: Vec::new(),
+        };
+
+        let policy_call = dummy_expr(
+            ir::ExprKind::Call("$parse:Rounding".to_owned(), Vec::new()),
+            ast::Type::Bool,
+        );
+        let stop_expr = dummy_expr(
+            ir::ExprKind::Literal(ast::Value::Bool(false)),
+            ast::Type::Bool,
+        );
+        let activation_arg = dummy_expr(
+            ir::ExprKind::Call("$parse:Rounding".to_owned(), Vec::new()),
+            ast::Type::Text,
+        );
+
+        let host_policy_only = ir::Node::Host {
+            span: ast::Span::default(),
+            origins: Vec::new(),
+            operation: "host_op".to_owned(),
+            argument: dummy_expr(ir::ExprKind::Literal(ast::Value::Null), ast::Type::Null),
+            event: Box::new(ir::Event {
+                span: ast::Span::default(),
+                activation: None,
+                policy: Some(Box::new([policy_call, stop_expr])),
+                payload: ast::Type::Null,
+                action: "on_host".to_owned(),
+                arguments: Vec::new(),
+            }),
+            reference: None,
+            attributes: BTreeMap::new(),
+        };
+        let mut policy_out = BTreeMap::new();
+        collect_node_conversion_scalars(
+            &[host_policy_only],
+            &program,
+            &ir_program,
+            &mut policy_out,
+        );
+        assert!(
+            policy_out.contains_key("Rounding"),
+            "built-in scalar referenced only in Node::Host event.policy must be collected"
+        );
+
+        let host_activation_only = ir::Node::Host {
+            span: ast::Span::default(),
+            origins: Vec::new(),
+            operation: "host_op".to_owned(),
+            argument: dummy_expr(ir::ExprKind::Literal(ast::Value::Null), ast::Type::Null),
+            event: Box::new(ir::Event {
+                span: ast::Span::default(),
+                activation: Some(ir::Activation {
+                    operation: "act_op".to_owned(),
+                    argument: activation_arg,
+                    output: ast::Type::Null,
+                }),
+                policy: None,
+                payload: ast::Type::Null,
+                action: "on_host".to_owned(),
+                arguments: Vec::new(),
+            }),
+            reference: None,
+            attributes: BTreeMap::new(),
+        };
+        let mut activation_out = BTreeMap::new();
+        collect_node_conversion_scalars(
+            &[host_activation_only],
+            &program,
+            &ir_program,
+            &mut activation_out,
+        );
+        assert!(
+            activation_out.contains_key("Rounding"),
+            "built-in scalar referenced only in Node::Host event.activation must be collected"
+        );
+    }
 }

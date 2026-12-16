@@ -266,7 +266,7 @@ export async function mount(rootEl, hostEnv = {}) {
   }
   const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
   const wirVersion = wirHeader.getUint32(4, true);
-  const hasProfileByte = wirVersion === 6 || wirVersion === 8;
+  const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9;
   if (hasProfileByte && wirBytes.byteLength < 9) {
     throw new Error(`WIR v${wirVersion} profile header truncated`);
   }
