@@ -76,7 +76,11 @@ fn expression(e: &mut Expr, env: &Bindings, locals: &Locals) {
                 expression(e, env, locals);
             }
         }
-        Call(_, args) | List(args) => {
+        Call(_, args)
+        | List(args)
+        | AssociatedCall {
+            arguments: args, ..
+        } => {
             for e in args {
                 expression(e, env, locals);
             }

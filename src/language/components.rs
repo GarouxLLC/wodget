@@ -106,6 +106,15 @@ pub(super) fn expression(e: &Expr, env: &Substitutions) -> Expr {
             variant: variant.clone(),
             value: value.as_ref().map(|v| Box::new(expression(v, env))),
         },
+        AssociatedCall {
+            target,
+            method,
+            arguments,
+        } => AssociatedCall {
+            target: target.clone(),
+            method: method.clone(),
+            arguments: arguments.iter().map(|e| expression(e, env)).collect(),
+        },
         Match { value, arms } => Match {
             value: Box::new(expression(value, env)),
             arms: arms
@@ -229,6 +238,11 @@ pub(crate) fn names(e: &Expr, out: &mut BTreeSet<String>) {
         }
         Variant { value, .. } => {
             if let Some(e) = value {
+                names(e, out);
+            }
+        }
+        AssociatedCall { arguments, .. } => {
+            for e in arguments {
                 names(e, out);
             }
         }

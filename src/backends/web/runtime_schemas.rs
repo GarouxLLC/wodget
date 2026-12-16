@@ -40,7 +40,9 @@ impl<'a> Reachable<'a> {
                 self.visit_type(ty);
             }
         }
-        if self.checked.program.scalars.contains_key(name) {
+        if self.checked.program.scalars.contains_key(name)
+            || crate::language::builtins::fallback_scalar(&self.checked.program, name).is_some()
+        {
             self.scalars.insert(name.to_owned());
         }
     }
@@ -146,6 +148,24 @@ impl<'a> Reachable<'a> {
                 if let Some(target) = name
                     .strip_prefix("$join:")
                     .or_else(|| name.strip_prefix("$parse:"))
+                    .or_else(|| name.strip_prefix("$from_number:"))
+                    .or_else(|| name.strip_prefix("$conv_int:"))
+                    .or_else(|| name.strip_prefix("$int_to_dec:"))
+                    .or_else(|| name.strip_prefix("$widen_dec:"))
+                    .or_else(|| name.strip_prefix("$dec_from_number:"))
+                    .or_else(|| name.strip_prefix("$dec_rescale:"))
+                    .or_else(|| name.strip_prefix("$int_from_dec:"))
+                    .or_else(|| name.strip_prefix("$parse_int:"))
+                    .or_else(|| name.strip_prefix("$parse_dec:"))
+                    .or_else(|| name.strip_prefix("$parse_dec_rounded:"))
+                    .or_else(|| name.strip_prefix("$from_epoch_ms:"))
+                    .or_else(|| name.strip_prefix("$date_utc:"))
+                    .or_else(|| name.strip_prefix("$date_zone:"))
+                    .or_else(|| name.strip_prefix("$instant_utc:"))
+                    .or_else(|| name.strip_prefix("$instant_zone:"))
+                    .or_else(|| name.strip_prefix("$date_from_parts:"))
+                    .or_else(|| name.strip_prefix("$parse_radix:"))
+                    .or_else(|| name.strip_prefix("$encode_json:"))
                 {
                     self.visit_name(target);
                 }
@@ -423,6 +443,11 @@ pub(super) fn select(checked: &Checked<'_>) -> RuntimeSchemas {
     if checked.formatting.is_some() {
         scalars.extend(crate::language::formatting::scalars().clone());
     }
+    if visitor.scalars.contains("Rounding")
+        && let Some(rounding) = crate::language::builtins::fallback_scalar(p, "Rounding")
+    {
+        scalars.insert("Rounding".into(), rounding.clone());
+    }
     for (name, scalar) in &p.scalars {
         if visitor.scalars.contains(name) {
             scalars.insert(name.clone(), scalar.clone());
@@ -432,5 +457,73 @@ pub(super) fn select(checked: &Checked<'_>) -> RuntimeSchemas {
         records,
         unions,
         scalars,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::check::{ActorPolicy, POLICY_SCHEMA_VERSION, Policy};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn retains_imported_scalars_referenced_by_conversion_calls_and_legacy_rounding() {
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "types.wodget".into(),
+            r#"module {
+                type Money = decimal { precision: 10; scale: 2; };
+                type Payload = json;
+                export { Money, Payload };
+            }"#
+            .into(),
+        );
+        sources.insert(
+            "app.wodget".into(),
+            r#"app "ImportedConv" {
+                layout workspace;
+                import { Money, Payload } from "./types.wodget";
+                actor main {
+                    state n: number = 1.25;
+                    derive m: option<Money> = Money::from_number(n, Rounding::literal("half_even"));
+                    derive j: option<Payload> = Payload::encode(n);
+                    view { <p>{text(has_value(m))}</p><p>{text(has_value(j))}</p> }
+                }
+            }"#
+            .into(),
+        );
+        let linked = crate::language::modules::link("app.wodget", &sources).unwrap();
+        let policy = Policy {
+            formatting: None,
+            scalars: BTreeMap::new(),
+            unions: BTreeMap::new(),
+            schema_version: POLICY_SCHEMA_VERSION,
+            data: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
+            actors: BTreeMap::from([(
+                "main".into(),
+                ActorPolicy {
+                    reads: vec![],
+                    uses: vec![],
+                },
+            )]),
+            operations: BTreeMap::new(),
+            records: BTreeMap::new(),
+            providers: BTreeMap::new(),
+        };
+        let checked = linked.check(&policy).unwrap();
+        let selected = select(&checked);
+        assert!(selected.scalars.contains_key("M$types.wodget::Money"));
+        assert!(selected.scalars.contains_key("M$types.wodget::Payload"));
+        assert!(selected.scalars.contains_key("Rounding"));
+
+        // Unchanged legacy app does not include Rounding in RuntimeSchemas.
+        let unchanged = crate::parser::parse(
+            r#"app "Plain" { layout workspace; actor main { state n: number = 1; view { <p>{text(n)}</p> } } }"#,
+        )
+        .unwrap();
+        let plain_checked = crate::check::check(&unchanged, &policy).unwrap();
+        let plain_selected = select(&plain_checked);
+        assert!(!plain_selected.scalars.contains_key("Rounding"));
     }
 }

@@ -124,7 +124,11 @@ fn expression(e: &mut Expr, names: &Names) -> Result<(), Diagnostic> {
                 expression(v, names)?;
             }
         }
-        Call(_, args) | List(args) => {
+        Call(_, args)
+        | List(args)
+        | AssociatedCall {
+            arguments: args, ..
+        } => {
             for arg in args {
                 expression(arg, names)?;
             }

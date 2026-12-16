@@ -1,6 +1,7 @@
 //! Pure bounded scalar semantics. Exact numbers are canonical decimal strings in
 //! language values; wire integers are decoded from their original JSON lexemes.
 pub mod collections;
+pub mod convert;
 pub mod documents;
 pub mod formatting;
 pub(crate) mod javascript;
@@ -139,7 +140,7 @@ impl Scalar {
         })
     }
 }
-fn integer(s: &str) -> Option<i128> {
+pub(crate) fn integer(s: &str) -> Option<i128> {
     let digits = s.strip_prefix('-').unwrap_or(s);
     if digits.is_empty()
         || digits.len() > 38
@@ -150,7 +151,7 @@ fn integer(s: &str) -> Option<i128> {
     }
     s.parse().ok()
 }
-fn decimal(s: &str, precision: u16, scale: u16) -> Option<num_bigint::BigInt> {
+pub(crate) fn decimal(s: &str, precision: u16, scale: u16) -> Option<num_bigint::BigInt> {
     let (whole, fraction) = if scale == 0 {
         (s, "")
     } else {
@@ -171,7 +172,7 @@ fn decimal(s: &str, precision: u16, scale: u16) -> Option<num_bigint::BigInt> {
     }
     format!("{whole}{fraction}").parse().ok()
 }
-fn format_decimal(n: num_bigint::BigInt, scale: u16) -> String {
+pub(crate) fn format_decimal(n: num_bigint::BigInt, scale: u16) -> String {
     if scale == 0 {
         return n.to_string();
     }
@@ -188,10 +189,10 @@ fn format_decimal(n: num_bigint::BigInt, scale: u16) -> String {
         &digits[at..]
     )
 }
-fn leap(y: i64) -> bool {
+pub(crate) fn leap(y: i64) -> bool {
     y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
 }
-fn month_days(y: i64, m: i64) -> i64 {
+pub(crate) fn month_days(y: i64, m: i64) -> i64 {
     match m {
         2 => {
             if leap(y) {
@@ -205,7 +206,7 @@ fn month_days(y: i64, m: i64) -> i64 {
         _ => 0,
     }
 }
-fn date(s: &str) -> Option<(i64, i64, i64)> {
+pub(crate) fn date(s: &str) -> Option<(i64, i64, i64)> {
     if s.len() != 10
         || !s.bytes().enumerate().all(|(i, c)| {
             if i == 4 || i == 7 {
@@ -222,11 +223,11 @@ fn date(s: &str) -> Option<(i64, i64, i64)> {
     let d = s[8..].parse().ok()?;
     (y >= 1 && (1..=12).contains(&m) && d >= 1 && d <= month_days(y, m)).then_some((y, m, d))
 }
-fn before_year(y: i64) -> i64 {
+pub(crate) fn before_year(y: i64) -> i64 {
     let n = y - 1;
     365 * n + n / 4 - n / 100 + n / 400
 }
-fn instant(s: &str) -> Option<String> {
+pub(crate) fn instant(s: &str) -> Option<String> {
     if !(20..=35).contains(&s.len()) || !s.is_ascii() {
         return None;
     }
@@ -317,6 +318,7 @@ pub fn scalar<'a>(p: &'a crate::ast::Program, t: &crate::ast::Type) -> Option<&'
         p.scalars
             .get(n)
             .or_else(|| crate::language::builtins::scalars_for(p).get(n))
+            .or_else(|| crate::language::builtins::fallback_scalar(p, n))
     } else {
         None
     }

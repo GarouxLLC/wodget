@@ -1606,6 +1606,23 @@ impl Lower<'_> {
                     with(&option, &[Step::Whole, Step::Control]),
                 )
             }
+            // Every other builtin call, including all Tier 1–3 type conversions
+            // (`$parse_number`, `$parse_bool`, `$to_number`, `$exact_number`,
+            // `$approx_number`, `$from_number:*`, `$conv_int:*`, `$int_to_dec:*`,
+            // `$widen_dec:*`, `$dec_from_number:*`, `$dec_rescale:*`,
+            // `$int_from_dec:*`, `$parse_int:*`, `$parse_dec:*`,
+            // `$parse_dec_rounded:*`, `$to_fixed`, `format_number`, `$try_text`,
+            // `$epoch_ms`, `$from_epoch_ms:*`, `$date_utc:*`, `$date_zone:*`,
+            // `$instant_utc:*`, `$instant_zone:*`, `$date_parts`,
+            // `$date_from_parts:*`, `$parse_radix:*`, `$format_radix`,
+            // `$code_point_at`, `$from_code_point`, `$decode_json`,
+            // `$encode_json:*`, and `trunc`), MUST use `Step::Flatten` across
+            // every argument and NEVER `Step::Wrap(variant("some"))`:
+            // `Step::Flatten` sets `path = []`, so both payload projections
+            // (`Step::Select(variant("some"))`) and option-presence / validity
+            // checks (`Step::Whole` via `has_value` or `match`) preserve taint
+            // from every argument (including rounding mode, radix, zone, and
+            // malformed-input presence channels).
             ExprKind::Call(name, arguments) => {
                 let whole = name == "has_value"
                     && arguments.len() == 1

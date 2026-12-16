@@ -101,6 +101,10 @@ pub(crate) fn prepare(program: &mut Program, policy: Option<&Policy>) -> Result<
     );
     Ok(())
 }
+pub(crate) fn is_formatting_call(program: &Program, name: &str) -> bool {
+    FUNCTIONS.contains(&name)
+        || (name == "format_number" && !program.functions.iter().any(|f| f.name == "format_number"))
+}
 pub(crate) fn type_name(name: &str) -> bool {
     TYPES.contains(&name)
 }
@@ -193,6 +197,7 @@ pub(crate) fn infer(program: &Program, name: &str, args: &[Expr]) -> Result<Type
         "format_decimal" | "format_percent" => {
             args.len() == 2 && decimal(0) && is(1, "DecimalFormat")
         }
+        "format_number" => args.len() == 2 && args[0].ty == Type::Number && is(1, "DecimalFormat"),
         "format_currency" => {
             args.len() == 3 && decimal(0) && is(1, "CurrencyCode") && is(2, "CurrencyFormat")
         }
@@ -375,6 +380,9 @@ pub(crate) fn fold(
     name: &str,
     args: &[Expr],
 ) -> Result<Option<Value>, Diagnostic> {
+    if name == "format_number" && args.iter().any(|arg| !arg.dependencies.is_empty()) {
+        return Ok(None);
+    }
     let Some(args) = args
         .iter()
         .map(|arg| constant(arg, 0))
@@ -419,6 +427,13 @@ fn evaluate(program: &Program, name: &str, args: &[serde_json::Value]) -> f::Res
     match name {
         "format_integer" => f::integer(text(0)?, option(args, 1)?),
         "format_decimal" => f::decimal(text(0)?, decimal_options(&args[1])?),
+        "format_number" => {
+            let n = args
+                .first()
+                .and_then(serde_json::Value::as_f64)
+                .ok_or(f::Error::InvalidInput)?;
+            crate::values::convert::format_number(n, decimal_options(&args[1])?)
+        }
         "format_percent" => f::percent(text(0)?, decimal_options(&args[1])?),
         "format_bytes" => f::bytes(text(0)?, option(args, 1)?),
         "format_date" => f::date(text(0)?, option(args, 1)?),
@@ -454,19 +469,32 @@ fn evaluate(program: &Program, name: &str, args: &[serde_json::Value]) -> f::Res
     }
 }
 pub(crate) fn used_calls(program: &mut Program) -> bool {
-    struct Uses(bool);
+    struct Uses {
+        used: bool,
+        user_format_number: bool,
+    }
     impl super::source_visit::Visitor for Uses {
         fn span(&mut self, _: &mut crate::ast::Span) {}
         fn expression(&mut self, expr: &mut crate::ast::Expr) {
             use crate::ast::ExprKind as A;
-            self.0 |= match &expr.kind {
-                A::Call(name, _) => FUNCTIONS.contains(&name.as_str()) || type_name(name),
+            self.used |= match &expr.kind {
+                A::Call(name, _) => {
+                    FUNCTIONS.contains(&name.as_str())
+                        || (!self.user_format_number && name == "format_number")
+                        || type_name(name)
+                }
                 A::Record(name, _) | A::Variant { union: name, .. } => type_name(name),
+                A::AssociatedCall { target, method, .. } => {
+                    type_name(target) || matches!(method.as_str(), "from_instant" | "from_date")
+                }
                 _ => false,
             };
         }
     }
-    let mut uses = Uses(false);
+    let mut uses = Uses {
+        used: false,
+        user_format_number: program.functions.iter().any(|f| f.name == "format_number"),
+    };
     super::source_visit::program(program, &mut uses);
-    uses.0
+    uses.used
 }

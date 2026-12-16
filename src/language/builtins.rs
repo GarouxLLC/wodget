@@ -68,20 +68,57 @@ pub(crate) fn records_for(program: &Program) -> BTreeMap<String, BTreeMap<String
     }
     result
 }
+pub(crate) fn user_declares_type(program: &Program, name: &str) -> bool {
+    program.records.iter().any(|r| r.name == name)
+        || program.unions.iter().any(|u| u.name == name)
+        || program.scalars.contains_key(name)
+}
+pub(crate) fn fallback_rounding() -> &'static crate::values::Scalar {
+    static ROUNDING: LazyLock<crate::values::Scalar> =
+        LazyLock::new(|| crate::values::Scalar::Enum {
+            values: ["half_even", "half_up", "down", "exact"]
+                .map(str::to_owned)
+                .to_vec(),
+        });
+    &ROUNDING
+}
+pub(crate) fn fallback_date_parts() -> BTreeMap<String, Type> {
+    BTreeMap::from([
+        ("year".into(), Type::Number),
+        ("month".into(), Type::Number),
+        ("day".into(), Type::Number),
+        ("weekday".into(), Type::Number),
+    ])
+}
+/// Non-breaking `web-legacy` fallback for `Rounding` when not declared by the author.
+pub(crate) fn fallback_scalar(
+    program: &Program,
+    name: &str,
+) -> Option<&'static crate::values::Scalar> {
+    (!program.native_profile && name == "Rounding" && !user_declares_type(program, "Rounding"))
+        .then(fallback_rounding)
+}
+/// Non-breaking fallback for `DateParts` when not declared by the author.
+pub(crate) fn fallback_record(program: &Program, name: &str) -> Option<BTreeMap<String, Type>> {
+    (name == "DateParts" && !user_declares_type(program, "DateParts")).then(fallback_date_parts)
+}
 pub(crate) fn record_for(program: &Program, name: &str) -> Option<Record> {
-    records_for(program).remove(name).map(|fields| Record {
-        type_parameters: vec![],
-        span: Default::default(),
-        name: name.into(),
-        fields: fields
-            .into_iter()
-            .map(|(name, ty)| Parameter {
-                span: Default::default(),
-                name,
-                ty,
-            })
-            .collect(),
-    })
+    records_for(program)
+        .remove(name)
+        .or_else(|| fallback_record(program, name))
+        .map(|fields| Record {
+            type_parameters: vec![],
+            span: Default::default(),
+            name: name.into(),
+            fields: fields
+                .into_iter()
+                .map(|(name, ty)| Parameter {
+                    span: Default::default(),
+                    name,
+                    ty,
+                })
+                .collect(),
+        })
 }
 pub(crate) fn reserved_for(program: &Program, name: &str) -> bool {
     records_for(program).contains_key(name)

@@ -1726,6 +1726,13 @@ fn check_target<'a>(
             crate::ir::PN_FUNCTION_SCHEMA_VERSION
         };
     }
+    if ir_uses_conversion(&ir) {
+        ir.schema_version = if ir.provider_bindings.is_empty() {
+            crate::ir::CONVERSION_SCHEMA_VERSION
+        } else {
+            crate::ir::PN_CONVERSION_SCHEMA_VERSION
+        };
+    }
     (target.links)(program, configuration)?;
     let mut schemas = crate::language::builtins::records_for(program);
     if !asset_feature {
@@ -1735,6 +1742,11 @@ fn check_target<'a>(
         for name in super::formatting::records().keys() {
             schemas.remove(name);
         }
+    }
+    if let Some(fields) = super::builtins::fallback_record(program, "DateParts")
+        && program_or_ir_uses_type(program, &ir, "DateParts")
+    {
+        schemas.insert("DateParts".into(), fields);
     }
     for r in &program.records {
         schemas.insert(
@@ -1916,6 +1928,8 @@ fn schema_authority(
     match ty {
         Type::Record(name) => {
             if super::builtins::scalars_for(program).contains_key(name)
+                || super::builtins::fallback_scalar(program, name).is_some()
+                || super::builtins::fallback_record(program, name).is_some()
                 || (program.native_profile && super::formatting::type_name(name))
                 || ["HostProblem", "RequestReceipt"].contains(&name.as_str())
             {
@@ -2144,6 +2158,288 @@ fn ir_uses_let(ir: &crate::ir::Program) -> bool {
         })
 }
 
+fn is_conversion_call_name(name: &str) -> bool {
+    matches!(
+        name,
+        "trunc"
+            | "format_number"
+            | "$parse_number"
+            | "$to_number"
+            | "$exact_number"
+            | "$approx_number"
+            | "$parse_bool"
+            | "$to_fixed"
+            | "$try_text"
+            | "$epoch_ms"
+            | "$date_parts"
+            | "$format_radix"
+            | "$code_point_at"
+            | "$from_code_point"
+            | "$decode_json"
+    ) || [
+        "$from_number:",
+        "$conv_int:",
+        "$int_to_dec:",
+        "$widen_dec:",
+        "$dec_from_number:",
+        "$dec_rescale:",
+        "$int_from_dec:",
+        "$parse_int:",
+        "$parse_dec:",
+        "$parse_dec_rounded:",
+        "$from_epoch_ms:",
+        "$date_utc:",
+        "$date_zone:",
+        "$instant_utc:",
+        "$instant_zone:",
+        "$date_from_parts:",
+        "$parse_radix:",
+        "$encode_json:",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+fn ir_any_expr(ir: &crate::ir::Program, pred: &impl Fn(&crate::ir::Expr) -> bool) -> bool {
+    fn visit_expr(e: &crate::ir::Expr, pred: &impl Fn(&crate::ir::Expr) -> bool) -> bool {
+        use crate::ir::ExprKind;
+        if pred(e) {
+            return true;
+        }
+        match &e.kind {
+            ExprKind::Let { bindings, body } => {
+                bindings.iter().any(|(_, v)| visit_expr(v, pred)) || visit_expr(body, pred)
+            }
+            ExprKind::PairTransform {
+                items, other, body, ..
+            } => {
+                visit_expr(items, pred)
+                    || other.as_deref().is_some_and(|o| visit_expr(o, pred))
+                    || visit_expr(body, pred)
+            }
+            ExprKind::Fold {
+                items,
+                initial,
+                body,
+                ..
+            } => visit_expr(items, pred) || visit_expr(initial, pred) || visit_expr(body, pred),
+            ExprKind::Reference { owner, key, .. } => {
+                owner.as_deref().is_some_and(|o| visit_expr(o, pred))
+                    || key.as_deref().is_some_and(|k| visit_expr(k, pred))
+            }
+            ExprKind::Transform { items, body, .. } | ExprKind::Binary(_, items, body) => {
+                visit_expr(items, pred) || visit_expr(body, pred)
+            }
+            ExprKind::Match { value, arms } => {
+                visit_expr(value, pred) || arms.iter().any(|arm| visit_expr(&arm.body, pred))
+            }
+            ExprKind::Unary(_, a) | ExprKind::Length(a) | ExprKind::Field(a, _) => {
+                visit_expr(a, pred)
+            }
+            ExprKind::If(a, b, c) => {
+                visit_expr(a, pred) || visit_expr(b, pred) || visit_expr(c, pred)
+            }
+            ExprKind::Record(fields) => fields.iter().any(|(_, v)| visit_expr(v, pred)),
+            ExprKind::List(items)
+            | ExprKind::Call(_, items)
+            | ExprKind::UserCall {
+                arguments: items, ..
+            } => items.iter().any(|v| visit_expr(v, pred)),
+            ExprKind::Literal(_) | ExprKind::Source(_) | ExprKind::Derived { .. } => false,
+        }
+    }
+    fn visit_stmts(
+        stmts: &[crate::ir::Statement],
+        pred: &impl Fn(&crate::ir::Expr) -> bool,
+    ) -> bool {
+        use crate::ir::Statement as S;
+        stmts.iter().any(|s| match s {
+            S::Emit {
+                argument,
+                arguments,
+                ..
+            } => visit_expr(argument, pred) || arguments.iter().any(|a| visit_expr(a, pred)),
+            S::For { items, body, .. } => visit_expr(items, pred) || visit_stmts(body, pred),
+            S::ResourceCommand { key, .. } => key.as_ref().is_some_and(|k| visit_expr(k, pred)),
+            S::Invalidate { predicate, .. } => visit_expr(predicate, pred),
+            S::InvokeUpdate { current, value, .. } | S::Update { current, value, .. } => {
+                visit_expr(current, pred) || visit_expr(value, pred)
+            }
+            S::Set { value, .. } => visit_expr(value, pred),
+            S::Invoke { argument, .. } | S::Await { argument, .. } => visit_expr(argument, pred),
+            S::Match { value, arms, .. } => {
+                visit_expr(value, pred) || arms.iter().any(|arm| visit_stmts(&arm.body, pred))
+            }
+            S::If {
+                condition, yes, no, ..
+            } => visit_expr(condition, pred) || visit_stmts(yes, pred) || visit_stmts(no, pred),
+            S::Refresh(_, _) | S::Cancel(_, _) | S::CancelAction(_, _) => false,
+        })
+    }
+    fn visit_event(event: &crate::ir::Event, pred: &impl Fn(&crate::ir::Expr) -> bool) -> bool {
+        event
+            .activation
+            .as_ref()
+            .is_some_and(|a| visit_expr(&a.argument, pred))
+            || event
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.iter().any(|e| visit_expr(e, pred)))
+            || event.arguments.iter().any(|e| visit_expr(e, pred))
+    }
+    fn visit_nodes(nodes: &[crate::ir::Node], pred: &impl Fn(&crate::ir::Expr) -> bool) -> bool {
+        use crate::ir::Node;
+        nodes.iter().any(|n| match n {
+            Node::Fragment { children, .. } => visit_nodes(children, pred),
+            Node::Host {
+                argument,
+                event,
+                reference,
+                ..
+            } => {
+                visit_expr(argument, pred)
+                    || visit_event(event, pred)
+                    || reference.as_ref().is_some_and(|r| visit_expr(r, pred))
+            }
+            Node::Slot {
+                arguments,
+                fallback,
+                ..
+            } => arguments.values().any(|e| visit_expr(e, pred)) || visit_nodes(fallback, pred),
+            Node::Scope {
+                props,
+                reference_aliases,
+                children,
+                ..
+            } => {
+                props.values().any(|e| visit_expr(e, pred))
+                    || reference_aliases
+                        .iter()
+                        .any(|a| visit_expr(&a.consumer, pred) || visit_expr(&a.exported, pred))
+                    || visit_nodes(children, pred)
+            }
+            Node::If {
+                condition, yes, no, ..
+            } => visit_expr(condition, pred) || visit_nodes(yes, pred) || visit_nodes(no, pred),
+            Node::Each {
+                items,
+                key,
+                children,
+                ..
+            } => visit_expr(items, pred) || visit_expr(key, pred) || visit_nodes(children, pred),
+            Node::Text { value } => visit_expr(value, pred),
+            Node::Element {
+                binding,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                binding.as_ref().is_some_and(|b| visit_expr(&b.value, pred))
+                    || events.values().any(|e| visit_event(e, pred))
+                    || dynamic.values().any(|e| visit_expr(e, pred))
+                    || visit_nodes(children, pred)
+            }
+        })
+    }
+    ir.functions.iter().any(|f| visit_expr(&f.body, pred))
+        || ir.components.iter().any(|c| {
+            c.actions.iter().any(|a| visit_stmts(&a.body, pred)) || visit_nodes(&c.view, pred)
+        })
+        || ir.actors.iter().any(|a| {
+            a.derived.iter().any(|d| visit_expr(&d.value, pred))
+                || a.interactions.iter().any(|i| {
+                    visit_expr(&i.accept, pred) || i.arguments.iter().any(|e| visit_expr(e, pred))
+                })
+                || a.resources.iter().any(|r| {
+                    visit_expr(&r.argument, pred)
+                        || r.when.as_ref().is_some_and(|e| visit_expr(e, pred))
+                        || r.watch.as_ref().is_some_and(|e| visit_expr(e, pred))
+                })
+                || a.actions.iter().any(|act| visit_stmts(&act.body, pred))
+                || visit_nodes(&a.view, pred)
+        })
+}
+
+fn ir_uses_conversion(ir: &crate::ir::Program) -> bool {
+    ir_any_expr(
+        ir,
+        &|e| matches!(&e.kind, crate::ir::ExprKind::Call(name, _) if is_conversion_call_name(name)),
+    )
+}
+
+fn type_mentions_name(ty: &Type, target: &str) -> bool {
+    match ty {
+        Type::Record(n) => n == target,
+        Type::List(inner)
+        | Type::Option(inner)
+        | Type::Patch(inner)
+        | Type::Outcome(inner)
+        | Type::Form(inner)
+        | Type::Submission(inner)
+        | Type::Issue(inner)
+        | Type::Flags(inner)
+        | Type::Snapshot(inner)
+        | Type::QueryEntry(inner) => type_mentions_name(inner, target),
+        Type::Application(app) => {
+            app.name == target || app.arguments.iter().any(|a| type_mentions_name(a, target))
+        }
+        _ => false,
+    }
+}
+
+fn program_or_ir_uses_type(program: &Program, ir: &crate::ir::Program, target: &str) -> bool {
+    let in_decls = program
+        .records
+        .iter()
+        .flat_map(|r| &r.fields)
+        .any(|f| type_mentions_name(&f.ty, target))
+        || program
+            .unions
+            .iter()
+            .flat_map(|u| &u.variants)
+            .any(|(_, t)| t.as_ref().is_some_and(|t| type_mentions_name(t, target)))
+        || program
+            .data
+            .iter()
+            .flat_map(|d| &d.fields)
+            .any(|f| type_mentions_name(&f.ty, target))
+        || program.operations.iter().any(|op| {
+            type_mentions_name(&op.input, target) || type_mentions_name(&op.output, target)
+        })
+        || program.functions.iter().any(|f| {
+            type_mentions_name(&f.result, target)
+                || f.parameters
+                    .iter()
+                    .any(|p| type_mentions_name(&p.ty, target))
+        })
+        || program.actors.iter().any(|a| {
+            a.state
+                .iter()
+                .any(|s| type_mentions_name(&s.field.ty, target))
+                || a.derived.iter().any(|d| type_mentions_name(&d.ty, target))
+                || a.resources
+                    .iter()
+                    .any(|r| type_mentions_name(&r.ty, target))
+                || a.actions
+                    .iter()
+                    .flat_map(|act| &act.parameters)
+                    .any(|p| type_mentions_name(&p.ty, target))
+        })
+        || program.components.iter().any(|c| {
+            c.props.iter().any(|p| type_mentions_name(&p.ty, target))
+                || c.events.iter().any(|p| type_mentions_name(&p.ty, target))
+                || c.state
+                    .iter()
+                    .any(|s| type_mentions_name(&s.field.ty, target))
+                || c.actions
+                    .iter()
+                    .flat_map(|act| &act.parameters)
+                    .any(|p| type_mentions_name(&p.ty, target))
+        });
+    in_decls || ir_any_expr(ir, &|e| type_mentions_name(&e.ty, target))
+}
+
 fn ast_calls_anchor_builtin(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Call(name, args) => {
@@ -2190,7 +2486,10 @@ fn ast_calls_anchor_builtin(e: &Expr) -> bool {
         ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
             fields.iter().any(|(_, v)| ast_calls_anchor_builtin(v))
         }
-        ExprKind::List(items) => items.iter().any(ast_calls_anchor_builtin),
+        ExprKind::List(items)
+        | ExprKind::AssociatedCall {
+            arguments: items, ..
+        } => items.iter().any(ast_calls_anchor_builtin),
         ExprKind::Literal(_) | ExprKind::Name(_) | ExprKind::Data(_, _) => false,
     }
 }
@@ -2340,7 +2639,10 @@ fn plan_shared_functions_core(
                     collect_ast_callees(v, fn_index, out);
                 }
             }
-            ExprKind::List(items) => {
+            ExprKind::List(items)
+            | ExprKind::AssociatedCall {
+                arguments: items, ..
+            } => {
                 for item in items {
                     collect_ast_callees(item, fn_index, out);
                 }
@@ -2606,6 +2908,7 @@ fn plan_shared_functions_core(
                         *entry = entry.saturating_add(1).min(MAX_CALL_COUNT);
                     }
                     let call_all_fmt = super::formatting::FUNCTIONS.contains(&name.as_str())
+                        || (name == "format_number" && callee_idx.is_none())
                         || super::formatting::type_name(name);
                     for (arg_idx, arg) in args.iter().enumerate() {
                         if self.skip_discarded
@@ -2659,6 +2962,14 @@ fn plan_shared_functions_core(
                             in_formatting || super::formatting::type_name(union),
                             non_fold_calls,
                         );
+                    }
+                }
+                ExprKind::AssociatedCall {
+                    target, arguments, ..
+                } => {
+                    let fmt = in_formatting || super::formatting::type_name(target);
+                    for arg in arguments {
+                        self.expr(arg, in_fold, fmt, non_fold_calls);
                     }
                 }
                 ExprKind::Match { value, arms } => {
@@ -3226,7 +3537,10 @@ fn plan_shared_functions_core(
                     collect_used_ast_names(v, fn_index, param_used, shadowed, out);
                 }
             }
-            ExprKind::List(items) => {
+            ExprKind::List(items)
+            | ExprKind::AssociatedCall {
+                arguments: items, ..
+            } => {
                 for item in items {
                     collect_used_ast_names(item, fn_index, param_used, shadowed, out);
                 }
@@ -3364,9 +3678,11 @@ fn plan_shared_functions_core(
             ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
                 fields.iter().map(|(_, v)| ast_expr_size(v)).sum()
             }
-            ExprKind::List(items) | ExprKind::Call(_, items) => {
-                items.iter().map(ast_expr_size).sum()
-            }
+            ExprKind::List(items)
+            | ExprKind::Call(_, items)
+            | ExprKind::AssociatedCall {
+                arguments: items, ..
+            } => items.iter().map(ast_expr_size).sum(),
             ExprKind::Match { value, arms } => {
                 ast_expr_size(value) + arms.iter().map(|a| ast_expr_size(&a.body)).sum::<usize>()
             }
@@ -3474,6 +3790,14 @@ fn plan_shared_functions_core(
                         .map_or((0, 0), |v| self.est(v, seen_params, visits)),
                     variant.len().saturating_add(26),
                 ),
+                ExprKind::AssociatedCall {
+                    method, arguments, ..
+                } => {
+                    let args_bytes = arguments.iter().fold((0_usize, 0_usize), |acc, a| {
+                        add_pair(add_both(acc, 1), self.est(a, seen_params, visits))
+                    });
+                    add_both(args_bytes, 20_usize.saturating_add(method.len()))
+                }
                 ExprKind::Match { value, arms } => {
                     let base = add_both(self.est(value, seen_params, visits), 32);
                     arms.iter().fold(base, |acc, arm| {

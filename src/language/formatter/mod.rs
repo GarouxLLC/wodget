@@ -313,4 +313,13 @@ mod tests {
             signature(parser::parse_unit(&format(source).unwrap()).unwrap())
         );
     }
+
+    #[test]
+    fn formats_associated_calls_and_decode_json_type_arguments() {
+        let source = r#"app "Conv" { layout workspace; type Money = decimal { precision: 10; scale: 2; }; type Payload = json; record Item { n: number; } actor main { state x: number = 1.25; state raw: Payload = "{}"; derive m: option<Money> = Money::from_number(x, Rounding::literal("half_even")); derive d: option<Item> = decode_json::<Item>(raw); view { <p>ok</p> } } }"#;
+        let formatted = format(source).unwrap();
+        assert!(formatted.contains("Money::from_number(x, Rounding::literal(\"half_even\"))"));
+        assert!(formatted.contains("decode_json::<Item>(raw)"));
+        assert_eq!(formatted, format(&formatted).unwrap());
+    }
 }

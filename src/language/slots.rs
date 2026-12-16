@@ -163,6 +163,14 @@ pub(super) fn charge(nodes: &[Node], work: &mut usize) -> Result<(), Diagnostic>
                         pending.push(Part::Expr(e));
                     }
                 }
+                ExprKind::AssociatedCall {
+                    target,
+                    method,
+                    arguments,
+                } => {
+                    cost(work, (target.len() + method.len()).div_ceil(64))?;
+                    pending.extend(arguments.iter().map(Part::Expr));
+                }
                 ExprKind::Match { value, arms } => {
                     pending.push(Part::Expr(value));
                     for arm in arms {

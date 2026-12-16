@@ -46,6 +46,10 @@ pub fn field(program: &Program, ty: &Type, name: &str) -> Result<Type, Diagnosti
                 .and_then(|r| r.get(name))
                 .cloned()
         })
+        .or_else(|| {
+            crate::language::builtins::fallback_record(program, record)
+                .and_then(|r| r.get(name).cloned())
+        })
         .ok_or_else(|| Diagnostic::new("UNKNOWN_FIELD", format!("{record}.{name}"), 1, 1))
 }
 pub use super::schemas::validate;
