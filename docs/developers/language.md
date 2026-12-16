@@ -146,7 +146,9 @@ Tier 1–3 conversions to bridge between native primitives (`number`, `text`,
       fractional decimals must be exact dyadic rationals (such as `0.25`)
       representable in binary64, and
     - `approx_number(x) -> number`, which converts using IEEE-754
-      round-to-nearest-even.
+      round-to-nearest-even. Decimals passed to `approx_number` must satisfy
+      `precision - scale <= 308` at compile time, guaranteeing a finite
+      binary64 result without overflow to `Infinity`.
 - **Constructing and widening numeric scalars:**
   - `Int32(n)` converts a finite integral `number` to `option<Int32>` (for
     64-bit integer targets, `|n| <= 2^53 - 1` is also required).

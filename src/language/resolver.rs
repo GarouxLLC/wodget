@@ -2730,6 +2730,16 @@ impl<'a> Resolver<'a> {
                                 )
                             ) =>
                         {
+                            if let Some(crate::values::Scalar::Decimal { precision, scale }) =
+                                crate::values::scalar(self.program, &a.ty)
+                                && precision.saturating_sub(*scale) > 308
+                            {
+                                return Err(error(
+                                    "TYPE",
+                                    "approx_number() requires decimal precision - scale <= 308 to guarantee a finite number",
+                                    span,
+                                ));
+                            }
                             ir_name = Some("$approx_number".into());
                             Type::Number
                         }

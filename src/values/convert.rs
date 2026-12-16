@@ -208,12 +208,18 @@ pub const fn int_max_digits(bits: u8, signed: bool) -> u16 {
     }
 }
 
-/// Inclusive `(min, max)` range of an integer scalar.
-pub const fn int_bounds(bits: u8, signed: bool) -> (i128, i128) {
-    if signed {
-        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
-    } else {
-        (0, (1i128 << bits) - 1)
+/// Inclusive `(min, max)` range of an integer scalar (`bits` in `{8, 16, 32, 64}`).
+pub(crate) const fn int_bounds(bits: u8, signed: bool) -> (i128, i128) {
+    match (bits, signed) {
+        (8, true) => (i8::MIN as i128, i8::MAX as i128),
+        (8, false) => (0, u8::MAX as i128),
+        (16, true) => (i16::MIN as i128, i16::MAX as i128),
+        (16, false) => (0, u16::MAX as i128),
+        (32, true) => (i32::MIN as i128, i32::MAX as i128),
+        (32, false) => (0, u32::MAX as i128),
+        (64, true) => (i64::MIN as i128, i64::MAX as i128),
+        (64, false) => (0, u64::MAX as i128),
+        _ => (0, 0),
     }
 }
 
@@ -534,16 +540,59 @@ pub fn parse_dec_rounded(
     if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let src_scale = u16::try_from(frac.len()).ok()?;
-    let digits = format!("{whole}{frac}");
-    let mag: BigUint = digits.parse().ok()?;
-    let res = rescale_biguint(
-        negative && mag != BigUint::ZERO,
-        &mag,
-        src_scale,
-        scale,
-        rounding,
-    )?;
+    let whole_stripped = whole.trim_start_matches('0');
+    let whole_clean = if whole_stripped.is_empty() {
+        "0"
+    } else {
+        whole_stripped
+    };
+    let target_scale = usize::from(scale);
+    if whole_clean != "0" && whole_clean.len() + target_scale > usize::from(precision) {
+        return None;
+    }
+    if frac.len() <= target_scale {
+        let all_zero = whole_clean == "0" && frac.bytes().all(|b| b == b'0');
+        let sign = if negative && !all_zero { "-" } else { "" };
+        let canonical = if scale == 0 {
+            format!("{sign}{whole_clean}")
+        } else {
+            let pad = target_scale - frac.len();
+            format!("{sign}{whole_clean}.{frac}{}", "0".repeat(pad))
+        };
+        return target.normalize(&canonical);
+    }
+    let kept = &frac[..target_scale];
+    let discarded = frac[target_scale..].as_bytes();
+    let first = discarded[0];
+    let rest_nonzero = discarded[1..].iter().any(|&b| b != b'0');
+    let inc = match rounding {
+        Rounding::Exact => {
+            if first != b'0' || rest_nonzero {
+                return None;
+            }
+            false
+        }
+        Rounding::Down => false,
+        Rounding::HalfUp => first >= b'5',
+        Rounding::HalfEven => {
+            let last_digit = kept
+                .as_bytes()
+                .last()
+                .copied()
+                .unwrap_or_else(|| whole_clean.as_bytes()[whole_clean.len() - 1]);
+            let is_odd = !(last_digit - b'0').is_multiple_of(2);
+            first > b'5' || (first == b'5' && (rest_nonzero || is_odd))
+        }
+    };
+    let mut mag: BigUint = format!("{whole_clean}{kept}").parse().ok()?;
+    if inc {
+        mag += BigUint::from(1u32);
+    }
+    let res = if mag == BigUint::ZERO {
+        BigInt::ZERO
+    } else {
+        BigInt::from_biguint(if negative { Sign::Minus } else { Sign::Plus }, mag)
+    };
     target.normalize(&format_decimal(res, scale))
 }
 

@@ -9,32 +9,33 @@ pub(crate) const SOURCE: &str = r#"
 // Importing or upgrading a provider contract cannot relax unrelated values.
 const completeValues=program.valueProfile==='complete';
 const own=(o,k)=>{const d=Object.getOwnPropertyDescriptor(o,k);if(!d||!Object.hasOwn(d,'value'))fail('VALUE_REJECTED');return d.value;};
-function typed(v,t,depth=0,budget={n:0}){
-  if(depth>(completeValues?__IFC_LIMIT_complete_value_depth__:__IFC_LIMIT_value_depth__)||(!completeValues&&++budget.n>__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');
+function typed(v,t,depth=0,budget={n:0},bounded=false){
+  const complete=completeValues&&!bounded&&!budget.bounded;
+  if(depth>(complete?__IFC_LIMIT_complete_value_depth__:__IFC_LIMIT_value_depth__)||(!complete&&++budget.n>__IFC_LIMIT_value_nodes__))fail('VALUE_REJECTED');
   if(t==='document'||t==='document_value'||t==='doc_text'){if(!budget.actor)fail('DOCUMENT_OWNER');return contentCheck(budget.actor,v,t);}
   if(!t.option&&contentBranded(v))fail('DOCUMENT_TYPE');
   if(t.elementref){if(!budget.actor)fail('REFERENCE_LOCAL_ONLY');const value=referenceType(v,t.elementref);referenceMeta(budget.actor,value,true);return value;}
   // A branded handle must not be accepted structurally as an empty record or
   // patch. Optional wrappers delegate to their concrete inner type below.
   if(!t.option&&referenceBrands.has(v))fail('REFERENCE_LOCAL_ONLY');
-  if(!t.option&&typeof v==='string'){if(!v.isWellFormed()||(!completeValues&&(budget.bytes=(budget.bytes||0)+new TextEncoder().encode(v).length)>__IFC_LIMIT_value_bytes__))fail('VALUE_REJECTED');}
+  if(!t.option&&typeof v==='string'){if(!v.isWellFormed()||(!complete&&(budget.bytes=(budget.bytes||0)+new TextEncoder().encode(v).length)>__IFC_LIMIT_value_bytes__))fail('VALUE_REJECTED');}
   if(t.record&&Object.hasOwn(program.scalars,t.record)){const out=scalarParse(t.record,v);if(out===null)fail('VALUE_REJECTED');return out;}
-  if(t==='text'){if(typeof v!=='string'||(!completeValues&&new TextEncoder().encode(v).length>__IFC_LIMIT_text_bytes__))fail('VALUE_REJECTED');return v;}
+  if(t==='text'){if(typeof v!=='string'||(!complete&&new TextEncoder().encode(v).length>__IFC_LIMIT_text_bytes__))fail('VALUE_REJECTED');return v;}
   if(t==='number'){if(typeof v!=='number'||!Number.isFinite(v))fail('VALUE_REJECTED');return v;}
   if(t==='bool'){if(typeof v!=='boolean')fail('VALUE_REJECTED');return v;}
   if(t==='null'){if(v!==null)fail('VALUE_REJECTED');return null;}
   if(t.form||t.submission||t.issue||t.flags)return formShape(v,t,depth,budget);
-  if(t.option)return v===null?null:typed(v,t.option,depth+1,budget);
-  if(t.patch){const fields=program.records[t.patch.record];if(!fields||!v||typeof v!=='object'||Array.isArray(v))fail('VALUE_REJECTED');const out={};for(const k of Object.keys(v)){if(!Object.hasOwn(fields,k))fail('VALUE_REJECTED');Object.defineProperty(out,k,{value:typed(own(v,k),fields[k],depth+1,budget),enumerable:true});}return harden(out);}
-  if(t.outcome||t.snapshot){if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==2)fail('VALUE_REJECTED');const tag=own(v,'tag'),variants=t.snapshot?{Pending:'null',Ready:t.snapshot,Failed:{record:'HostProblem'},Cancelled:'null'}:{Returned:t.outcome,Failed:{record:'HostProblem'},Unknown:{record:'RequestReceipt'},Cancelled:'null'};if(typeof tag!=='string'||!Object.hasOwn(variants,tag))fail('VALUE_REJECTED');return harden({tag,value:typed(own(v,'value'),variants[tag],depth+1,budget)});}
-  if(t.queryentry){if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==11)fail('VALUE_REJECTED');const fields={key:'text',data:{option:t.queryentry},settled:{snapshot:t.queryentry},status:'text',error:{option:'text'},pending:'bool',initial_loading:'bool',refreshing:'bool',appending:'bool',complete:'bool',capped:'bool'},out={};for(const [k,type]of Object.entries(fields))out[k]=typed(own(v,k),type,depth+1,budget);return harden(out);}
-  if(t.list){if(!Array.isArray(v)||(!completeValues&&v.length>__IFC_LIMIT_list_items__))fail('VALUE_REJECTED');const out=[];for(let i=0;i<v.length;i++)out.push(typed(own(v,String(i)),t.list,depth+1,budget));return harden(out);}
+  if(t.option)return v===null?null:typed(v,t.option,depth+1,budget,bounded);
+  if(t.patch){const fields=program.records[t.patch.record];if(!fields||!v||typeof v!=='object'||Array.isArray(v))fail('VALUE_REJECTED');const out={};for(const k of Object.keys(v)){if(!Object.hasOwn(fields,k))fail('VALUE_REJECTED');Object.defineProperty(out,k,{value:typed(own(v,k),fields[k],depth+1,budget,bounded),enumerable:true});}return harden(out);}
+  if(t.outcome||t.snapshot){if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==2)fail('VALUE_REJECTED');const tag=own(v,'tag'),variants=t.snapshot?{Pending:'null',Ready:t.snapshot,Failed:{record:'HostProblem'},Cancelled:'null'}:{Returned:t.outcome,Failed:{record:'HostProblem'},Unknown:{record:'RequestReceipt'},Cancelled:'null'};if(typeof tag!=='string'||!Object.hasOwn(variants,tag))fail('VALUE_REJECTED');return harden({tag,value:typed(own(v,'value'),variants[tag],depth+1,budget,bounded)});}
+  if(t.queryentry){if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==11)fail('VALUE_REJECTED');const fields={key:'text',data:{option:t.queryentry},settled:{snapshot:t.queryentry},status:'text',error:{option:'text'},pending:'bool',initial_loading:'bool',refreshing:'bool',appending:'bool',complete:'bool',capped:'bool'},out={};for(const [k,type]of Object.entries(fields))out[k]=typed(own(v,k),type,depth+1,budget,bounded);return harden(out);}
+  if(t.list){if(!Array.isArray(v)||(!complete&&v.length>__IFC_LIMIT_list_items__))fail('VALUE_REJECTED');const out=[];for(let i=0;i<v.length;i++)out.push(typed(own(v,String(i)),t.list,depth+1,budget,bounded));return harden(out);}
   if(t.record&&Object.hasOwn(program.unions,t.record)){
     if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).length!==2)fail('VALUE_REJECTED');
     const tag=own(v,'tag'),variants=program.unions[t.record];if(typeof tag!=='string'||!Object.hasOwn(variants,tag))fail('VALUE_REJECTED');
-    return harden({tag,value:typed(own(v,'value'),variants[tag],depth+1,budget)});
+    return harden({tag,value:typed(own(v,'value'),variants[tag],depth+1,budget,bounded)});
   }
-  if(t.record){const fields=program.records[t.record];if(!v||Array.isArray(v)||typeof v!=='object'||Object.keys(v).length!==Object.keys(fields).length)fail('VALUE_REJECTED');const out={};for(const [k,type]of Object.entries(fields))Object.defineProperty(out,k,{value:typed(own(v,k),type,depth+1,budget),enumerable:true});return harden(out);}
+  if(t.record){const fields=program.records[t.record];if(!v||Array.isArray(v)||typeof v!=='object'||Object.keys(v).length!==Object.keys(fields).length)fail('VALUE_REJECTED');const out={};for(const [k,type]of Object.entries(fields))Object.defineProperty(out,k,{value:typed(own(v,k),type,depth+1,budget,bounded),enumerable:true});return harden(out);}
   fail('TYPE_DENIED');
 }
 function typedLocal(a,v,t){return typed(v,t,0,{n:0,actor:a});}

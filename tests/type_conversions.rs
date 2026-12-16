@@ -960,11 +960,12 @@ fn json_codec_rejects_non_wire_types() {
         );
     }
 
-    // 3. Generic constraint checks on decode_json::<T>:
+    // 3. Generic constraint checks on decode_json::<T> and Payload::encode:
     //    - `T: Value` is too weak for `decode_json::<T>`
-    //    - `T: Wire` instantiated with `document` is rejected
-    //    - `T: Wire` instantiated with `option<number>` is rejected
-    let bad_generic_programs: &[(&str, &str, &[&str])] = &[
+    //    - `T: Wire` instantiated with `document` is rejected for both decode_json and Payload::encode
+    //    - `T: Wire` instantiated with `option<number>` is rejected for decode_json
+    //    - `T: Wire` instantiated with `outcome<number>` is rejected for Payload::encode
+    let bad_generic_programs: &[(&str, &str, &[&str], &str)] = &[
         (
             "GenericValueBound",
             r#"app "BadGenericValue" {
@@ -978,6 +979,7 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             &["TYPE"],
+            "decode_json target type must be a non-option Wire type",
         ),
         (
             "GenericWireInstantiatedWithDocument",
@@ -991,7 +993,8 @@ fn json_codec_rejects_non_wire_types() {
                     view { <p>{text(ok)}</p> }
                 }
             }"#,
-            &["GENERIC", "TYPE"],
+            &["TYPE"],
+            "decode_json target type must be a non-option Wire type",
         ),
         (
             "GenericWireInstantiatedWithOption",
@@ -1006,6 +1009,7 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             &["GENERIC", "TYPE", "OPTION_NESTING"],
+            "option",
         ),
         (
             "GenericWireHasValueInstantiatedWithOption",
@@ -1020,10 +1024,43 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             &["TYPE"],
+            "decode_json target type must be a non-option Wire type",
+        ),
+        (
+            "GenericWireEncodeInstantiatedWithDocument",
+            r#"app "BadGenericEncodeDoc" {
+                layout workspace;
+                type Payload = json;
+                fn g<T: Wire>(v: T) -> option<Payload> = Payload::encode(v);
+                actor main {
+                    state d: option<document> = null;
+                    derive ok: bool = match (d) {
+                        Some(doc) => has_value(g::<document>(doc));
+                        None => false;
+                    };
+                    view { <p>{text(ok)}</p> }
+                }
+            }"#,
+            &["TYPE"],
+            "Payload::encode requires a Wire value type",
+        ),
+        (
+            "GenericWireEncodeInstantiatedWithOutcome",
+            r#"app "BadGenericEncodeOutcome" {
+                layout workspace;
+                type Payload = json;
+                fn g<T: Wire>(v: T) -> option<Payload> = Payload::encode(v);
+                fn use_g(o: outcome<number>) -> option<Payload> = g::<outcome<number>>(o);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            &["TYPE"],
+            "Payload::encode requires a Wire value type",
         ),
     ];
 
-    for (label, src, allowed_codes) in bad_generic_programs {
+    for (label, src, allowed_codes, expected_msg) in bad_generic_programs {
         let program = parser::parse(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
         let policy = empty_policy(&program);
         let err = check_profile(&program, &policy, Profile::Uix1)
@@ -1032,6 +1069,11 @@ fn json_codec_rejects_non_wire_types() {
         assert!(
             allowed_codes.contains(&err.code.as_str()),
             "unexpected error code for {label}: {err} (expected one of {allowed_codes:?})"
+        );
+        assert!(
+            err.message.contains(expected_msg),
+            "{label} expected message containing `{expected_msg}`, got: {}",
+            err.message
         );
     }
 
@@ -2358,5 +2400,213 @@ fn zero_arg_scalar_associated_calls_emit_type_diagnostic() {
     assert_eq!(
         err2.code, "SCALAR_LITERAL",
         "0-arg Money::literal() must still emit SCALAR_LITERAL, got: {err2}"
+    );
+}
+
+#[test]
+fn approx_number_gates_wide_decimals_at_precision_minus_scale_308() {
+    for (precision, scale, label) in [
+        (400, 0, "precision=400 scale=0"),
+        (309, 0, "precision=309 scale=0"),
+        (311, 2, "precision=311 scale=2"),
+    ] {
+        let src = format!(
+            r#"app "WideApproxReject" {{
+                layout workspace;
+                type Wide = decimal {{ precision: {precision}; scale: {scale}; }};
+                actor main {{
+                    state x: Wide = "{init}";
+                    derive n: number = approx_number(x);
+                    view {{ <p>{{text(n)}}</p> }}
+                }}
+            }}"#,
+            init = if scale == 0 { "1" } else { "1.00" }
+        );
+        let program = parser::parse(&src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        let policy = empty_policy(&program);
+        for profile in [Profile::Legacy, Profile::Uix1] {
+            let err = check_profile(&program, &policy, profile)
+                .err()
+                .unwrap_or_else(|| panic!("approx_number({label}) must fail in {profile:?}"));
+            assert_eq!(err.code, "TYPE", "{label} in {profile:?}: {err}");
+            assert!(
+                err.message.contains("308"),
+                "{label} diagnostic should mention precision - scale <= 308, got: {}",
+                err.message
+            );
+        }
+    }
+
+    for (precision, scale, init, label) in [
+        (308, 0, "1", "precision=308 scale=0"),
+        (310, 2, "1.00", "precision=310 scale=2"),
+    ] {
+        let src = format!(
+            r#"app "WideApproxAccept" {{
+                layout workspace;
+                type Wide = decimal {{ precision: {precision}; scale: {scale}; }};
+                actor main {{
+                    state x: Wide = "{init}";
+                    derive n: number = approx_number(x);
+                    view {{ <p>{{text(n)}}</p> }}
+                }}
+            }}"#
+        );
+        let program = parser::parse(&src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        let policy = empty_policy(&program);
+        for profile in [Profile::Legacy, Profile::Uix1] {
+            let checked = check_profile(&program, &policy, profile).unwrap_or_else(|e| {
+                panic!("approx_number({label}) must succeed in {profile:?}: {e}")
+            });
+            let artifacts = web::emit(&checked);
+            parse_js_clean(artifacts.files.get("app.js").expect("app.js"));
+        }
+    }
+}
+
+#[test]
+fn parse_dec_rounded_handles_long_fractional_tails_in_linear_time() {
+    let zeros_4000 = format!("1.{}", "0".repeat(4000));
+    for rounding in [
+        Rounding::HalfEven,
+        Rounding::HalfUp,
+        Rounding::Down,
+        Rounding::Exact,
+    ] {
+        assert_eq!(
+            convert::parse_dec_rounded(&zeros_4000, 10, 2, rounding),
+            Some("1.00".into()),
+            "1.000... (4000 zeros) with {rounding:?}"
+        );
+    }
+
+    let tie_even = format!("1.005{}", "0".repeat(4000));
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_even, 10, 2, Rounding::HalfEven),
+        Some("1.00".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_even, 10, 2, Rounding::HalfUp),
+        Some("1.01".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_even, 10, 2, Rounding::Down),
+        Some("1.00".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_even, 10, 2, Rounding::Exact),
+        None
+    );
+
+    let tie_odd = format!("1.015{}", "0".repeat(4000));
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_odd, 10, 2, Rounding::HalfEven),
+        Some("1.02".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_odd, 10, 2, Rounding::HalfUp),
+        Some("1.02".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_odd, 10, 2, Rounding::Down),
+        Some("1.01".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&tie_odd, 10, 2, Rounding::Exact),
+        None
+    );
+
+    let above_tie = format!("1.005{}1", "0".repeat(3999));
+    assert_eq!(
+        convert::parse_dec_rounded(&above_tie, 10, 2, Rounding::HalfEven),
+        Some("1.01".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&above_tie, 10, 2, Rounding::HalfUp),
+        Some("1.01".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&above_tie, 10, 2, Rounding::Down),
+        Some("1.00".into())
+    );
+    assert_eq!(
+        convert::parse_dec_rounded(&above_tie, 10, 2, Rounding::Exact),
+        None
+    );
+
+    // > 65535 fractional digits: rejected under default 4096-byte text_bytes,
+    // and succeeds in O(n) without u16 overflow when text_bytes is raised.
+    let zeros_66000 = format!("1.{}", "0".repeat(66_000));
+    assert_eq!(
+        convert::parse_dec_rounded(&zeros_66000, 10, 2, Rounding::HalfEven),
+        None
+    );
+    let mut raised = wodget::limits::CompilerLimits::default();
+    raised
+        .set("text_bytes", 70_000u64)
+        .expect("raise text_bytes");
+    raised.run(|| {
+        assert_eq!(
+            convert::parse_dec_rounded(&zeros_66000, 10, 2, Rounding::HalfEven),
+            Some("1.00".into())
+        );
+        let tie_66000 = format!("1.005{}", "0".repeat(66_000));
+        assert_eq!(
+            convert::parse_dec_rounded(&tie_66000, 10, 2, Rounding::HalfEven),
+            Some("1.00".into())
+        );
+        assert_eq!(
+            convert::parse_dec_rounded(&tie_66000, 10, 2, Rounding::HalfUp),
+            Some("1.01".into())
+        );
+        assert_eq!(
+            convert::parse_dec_rounded(&tie_66000, 10, 2, Rounding::Down),
+            Some("1.00".into())
+        );
+        assert_eq!(
+            convert::parse_dec_rounded(&tie_66000, 10, 2, Rounding::Exact),
+            None
+        );
+    });
+}
+
+#[test]
+fn emitted_js_json_codecs_enforce_bounded_mode_independent_of_complete_values() {
+    let source = r#"app "BoundedJsonCodecs" {
+        layout workspace;
+        type Payload = json;
+        record Item { label: text; }
+        actor main {
+            state raw: Payload = "{}";
+            derive dec: option<Item> = decode_json::<Item>(raw);
+            derive enc: option<Payload> = Payload::encode(Item { label: "ok" });
+            view { <p>{text(has_value(dec))} {text(has_value(enc))}</p> }
+        }
+    }"#;
+    let program = parser::parse(source).expect("parse BoundedJsonCodecs");
+    let policy = empty_policy(&program);
+    let checked = check_profile(&program, &policy, Profile::Legacy).expect("check");
+    let artifacts = web::emit(&checked);
+    let app_js = artifacts.files.get("app.js").expect("app.js");
+    parse_js_clean(app_js);
+    assert!(
+        app_js.contains("function typed(v,t,depth=0,budget={n:0},bounded=false){\n  const complete=completeValues&&!bounded&&!budget.bounded;"),
+        "typed() must gate complete-value relaxations on !bounded"
+    );
+    assert!(
+        app_js.contains("function wireDecode(v,t,depth=0,budget={n:0},bounded=false){"),
+        "wireDecode() must accept bounded mode"
+    );
+    assert!(
+        app_js.contains("function wireEncode(v,t,bounded=false){\n v=typed(v,t,0,{n:0},bounded);"),
+        "wireEncode() must thread bounded mode into typed()"
+    );
+    assert!(
+        app_js.contains("function decodeJson(raw,t){try{return typed(wireDecode(wireParse(raw),t,0,{n:0},true),t,0,{n:0},true);}catch{return null;}}"),
+        "decodeJson() must enforce bounded wire budgets regardless of completeValues"
+    );
+    assert!(
+        app_js.contains("function encodeJson(v,t,alias){try{const raw=wireEncode(v,t,true);return scalarParse(alias,raw);}catch{return null;}}"),
+        "encodeJson() must enforce bounded wire budgets regardless of completeValues"
     );
 }

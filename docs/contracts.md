@@ -107,7 +107,9 @@ whole-compiler proof or noninterference claim.
     IEEE-754 binary64 safe-integer bound `|n| <= 2^53 - 1` for integers and
     integer-valued decimals, and exact dyadic rational representability for
     fractional decimals) or `approx_number(x) -> number`
-    (round-to-nearest-even). Integer/decimal narrowing, `number -> decimal`, and
+    (round-to-nearest-even, requiring decimal `precision - scale <= 308` at
+    compile time so every admitted value is strictly below `f64::MAX` and
+    guaranteed finite). Integer/decimal narrowing, `number -> decimal`, and
     decimal rescaling require explicit `Rounding` (`half_even`, `half_up`,
     `down`, `exact`) via associated calls (`Dec::from_number`, `Dec::rescale`,
     `Int::from_decimal`). Tier 2 adds lenient human-input parsing (`Int::parse`,
@@ -126,7 +128,8 @@ whole-compiler proof or noninterference claim.
     `Date::from_parts`. Tier 3 adds radix (`2`, `8`, `10`, `16`) integer
     parsing/formatting, Unicode scalar `code_point_at` / `from_code_point`
     (rejecting surrogates), and JSON-wire-subset `decode_json::<T>` /
-    `Json::encode`. Both JSON codecs admit only the **JSON-wire subset**
+    `Json::encode` (always enforcing bounded wire limits even under
+    `ValueProfile::Complete`). Both JSON codecs admit only the **JSON-wire subset**
     (closed wire primitives, non-table named scalars, lists, options, records,
     unions, and patches) and exclude `Zone`, `CurrencyCode`, `Document`,
     `DocText`, `DocumentValue`, `Anchor`, `ElementRef`, `Asset`,
