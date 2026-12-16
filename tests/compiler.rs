@@ -958,7 +958,7 @@ fn computed_chains_are_bounded_without_expanding_shared_subexpressions() {
         .map(|i| format!("derive n{i}: number = {i};"))
         .collect::<Vec<_>>()
         .join("\n");
-    rejects(&computed_app(&many, "<p>bounded</p>"), "IR_SIZE");
+    compile(&computed_app(&many, "<p>{n128}</p>"), &policy()).unwrap();
     // Bound the combined resolver stack, not just each expression or alias chain.
     let nested: Vec<_> = (0..20)
         .map(|i| {

@@ -793,6 +793,10 @@
                             "paths":  [
                                           "src/language/ast.rs",
                                           "src/language/check.rs",
+                                          "src/language/resolver.rs",
+                                          "src/limits.rs",
+                                          "tests/compiler_limits.rs",
+                                          "docs/compiler-limits.md",
                                           "tests/compiler.rs",
                                           "docs/contracts.md",
                                           "docs/compile-service-limits.md",

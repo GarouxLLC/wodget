@@ -11,7 +11,13 @@ whole-compiler proof or noninterference claim.
 
 - **Deterministic admission:** Parsing, module linking, type checking, policy
   admission, asset validation, and flow-contract analysis are pure Rust passes
-  with bounded budgets and no network or browser IO.
+  with no network or browser IO. The CLI and Rust compiler default to no
+  separate cap on computed fields per actor, computed dependency chains,
+  or per-owner and aggregate IR metadata. Positive `actor_derives`,
+  `derive_depth`, `metadata_work` and `metadata_total_work` settings enable
+  independent caps. Zero clears each one. Cycle checks, combined evaluation
+  depth, source and expansion budgets, flow analysis and runtime value limits
+  remain in force. See [compiler limits](compiler-limits.md).
 - **Local-only SVG presentation (`B11`/`B13`):** Template admission
   (`src/backends/web/admission.rs`, `src/backends/web/native.rs`) admits safe
   SVG presentation elements (`ellipse`, `tspan`, `defs`, `linearGradient`,

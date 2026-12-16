@@ -1,9 +1,9 @@
-//! Name/type resolution and bounded expression dependency construction.
+//! Name/type resolution and expression dependency construction.
 use super::ir::*;
 use crate::{Diagnostic, ast};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Independent owner allowances plus a whole checking-pass ceiling. Abstract
+/// Independent owner allowances and optional whole-pass metadata limit. Abstract
 /// body checks discard their ledger; concrete checking has a fresh ledger.
 #[derive(Default)]
 pub(crate) struct WorkBudget {
@@ -28,10 +28,13 @@ impl WorkBudget {
         self.check_limits()
     }
     fn check_limits(&self) -> Result<(), Diagnostic> {
-        if self.metadata > crate::limits::metadata_total_work() {
+        let limit = crate::limits::metadata_total_work();
+        if limit != 0 && self.metadata > limit {
             return Err(crate::check::err(
                 "IR_SIZE",
-                "resolution exceeds 32000000 aggregate expression/dependency entries",
+                format!(
+                    "resolution exceeds {limit} aggregate expression/dependency entries (metadata_total_work)"
+                ),
             ));
         }
         if self.composition > crate::limits::composition_total_work() {
@@ -51,6 +54,17 @@ impl WorkBudget {
 }
 fn error(code: &str, message: impl Into<String>, span: ast::Span) -> Diagnostic {
     Diagnostic::new(code, message, span.line, span.column).at_span(span)
+}
+
+fn resolution_depth_error(span: ast::Span) -> Diagnostic {
+    error(
+        "IR_SIZE",
+        format!(
+            "combined expression/computation depth exceeds {} (resolution_depth)",
+            crate::limits::resolution_depth()
+        ),
+        span,
+    )
 }
 
 fn validate_decode_json_target(
@@ -1650,8 +1664,21 @@ struct DerivedMeta {
     evaluation_depth: u32,
 }
 
-// Inlining a parameter can copy an already expanded tree. Charge that copy before
-// allocating it, including metadata, so nested doubling functions stay bounded.
+// Keep counting even without a per-owner cap, since the pass may have its own cap.
+fn charge_metadata(count: &mut usize, amount: usize, span: ast::Span) -> Result<(), Diagnostic> {
+    *count = count.saturating_add(amount);
+    let limit = crate::limits::metadata_work();
+    if limit != 0 && *count > limit {
+        return Err(error(
+            "IR_SIZE",
+            format!("owner exceeds {limit} expression/dependency entries (metadata_work)"),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+// Charge an already expanded argument before allocating its copy.
 fn charge_clone(
     value: &Expr,
     count: &mut usize,
@@ -1660,15 +1687,12 @@ fn charge_clone(
 ) -> Result<(), Diagnostic> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
-        *count += 1 + value.dependencies.len() + value.computed_fields.len();
         super::source::charge_origins(origins, value.origins.len(), span)?;
-        if *count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "expanded expressions exceed 2000000 expression/dependency entries per owner",
-                span,
-            ));
-        }
+        charge_metadata(
+            count,
+            1 + value.dependencies.len() + value.computed_fields.len(),
+            span,
+        )?;
         match &value.kind {
             ExprKind::Let { bindings, body } => {
                 pending.extend(bindings.iter().map(|(_, value)| value));
@@ -1714,7 +1738,7 @@ fn charge_clone(
     Ok(())
 }
 
-/// A per-actor resolver with memoized definitions and bounded dependency metadata.
+/// A per-actor resolver with memoized definitions and optional metadata budgets.
 pub(crate) struct Resolver<'a> {
     pub collection_feature: bool,
     pub warnings: Vec<Diagnostic>,
@@ -1779,10 +1803,11 @@ impl<'a> Resolver<'a> {
         policy: &'a super::authority::Authority<'a>,
         target: &'static super::target::Target,
     ) -> Result<Self, Diagnostic> {
-        if actor.derived.len() > crate::limits::actor_derives() {
+        let limit = crate::limits::actor_derives();
+        if limit != 0 && actor.derived.len() > limit {
             return Err(error(
                 "IR_SIZE",
-                "at most 128 computed fields per actor",
+                format!("at most {limit} computed fields per actor (actor_derives)"),
                 ast::Span::default(),
             ));
         }
@@ -1850,6 +1875,13 @@ impl<'a> Resolver<'a> {
     }
     pub fn definitions(&mut self) -> Result<Vec<Derived>, Diagnostic> {
         // Resolve in topological order without consuming the native stack for forward chains.
+        let indices: BTreeMap<_, _> = self
+            .actor
+            .derived
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.name.as_str(), i))
+            .collect();
         let edges: Vec<Vec<usize>> = self
             .actor
             .derived
@@ -1857,12 +1889,13 @@ impl<'a> Resolver<'a> {
             .map(|d| {
                 let mut names = BTreeSet::new();
                 super::components::names(&d.value, &mut names);
-                self.actor
-                    .derived
+                let mut deps: Vec<_> = names
                     .iter()
-                    .enumerate()
-                    .filter_map(|(i, d)| names.contains(&d.name).then_some(i))
-                    .collect()
+                    .filter_map(|name| indices.get(name.as_str()).copied())
+                    .collect();
+                // Preserve declaration order for deterministic traversal and diagnostics.
+                deps.sort_unstable();
+                deps
             })
             .collect();
         let mut marks = vec![0_u8; edges.len()];
@@ -1921,20 +1954,21 @@ impl<'a> Resolver<'a> {
                 span,
             ));
         }
-        if self.visiting.len() >= crate::limits::derive_depth() {
+        let limit = crate::limits::derive_depth();
+        if limit != 0 && self.visiting.len() >= limit {
             return Err(error(
                 "IR_SIZE",
-                "computed dependency chain exceeds 32 fields",
+                format!("computed dependency chain exceeds {limit} fields (derive_depth)"),
                 span,
             ));
         }
         self.visiting.push(index);
         let definition = &self.actor.derived[index];
         let mut value = self.expression_expected(&definition.value, &definition.ty)?;
-        if value.derived_depth as usize >= crate::limits::derive_depth() {
+        if limit != 0 && value.derived_depth as usize >= limit {
             return Err(error(
                 "IR_SIZE",
-                "computed dependency chain exceeds 32 fields",
+                format!("computed dependency chain exceeds {limit} fields (derive_depth)"),
                 value.span,
             ));
         }
@@ -2028,14 +2062,11 @@ impl<'a> Resolver<'a> {
         value: &mut Expr,
         reference: &Expr,
     ) -> Result<(), Diagnostic> {
-        self.metadata_count += reference.dependencies.len() + reference.computed_fields.len();
-        if self.metadata_count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "composition dependencies exceed 2000000 expression/dependency entries per owner",
-                value.span,
-            ));
-        }
+        charge_metadata(
+            &mut self.metadata_count,
+            reference.dependencies.len() + reference.computed_fields.len(),
+            value.span,
+        )?;
         merge(&mut value.dependencies, &reference.dependencies, false);
         value
             .computed_fields
@@ -2069,11 +2100,7 @@ impl<'a> Resolver<'a> {
             ));
         }
         if self.expression_depth >= crate::limits::resolution_depth() {
-            return Err(error(
-                "IR_SIZE",
-                "combined expression/computation depth exceeds 64",
-                source.span,
-            ));
+            return Err(resolution_depth_error(source.span));
         }
         self.expression_depth += 1;
         let result = self.resolve_expression(source, depth, context);
@@ -2140,7 +2167,7 @@ impl<'a> Resolver<'a> {
         }
         let span = source.span;
         if depth > crate::limits::resolution_depth() {
-            return Err(error("IR_SIZE", "expression depth exceeds 64", span));
+            return Err(resolution_depth_error(span));
         }
         let mut dependencies = DepMap::new();
         let mut derived_depth: u32 = 0;
@@ -2491,21 +2518,14 @@ impl<'a> Resolver<'a> {
                                 call_eval_depth = call_eval_depth.max(contrib);
                                 arguments.push(arg);
                             }
-                            self.metadata_count += 1 + call_deps.len() + call_computed.len();
                             if call_eval_depth as usize > crate::limits::resolution_depth() {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "combined expression/computation depth exceeds 64",
-                                    span,
-                                ));
+                                return Err(resolution_depth_error(span));
                             }
-                            if self.metadata_count > crate::limits::metadata_work() {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "owner exceeds 2000000 expression/dependency entries",
-                                    span,
-                                ));
-                            }
+                            charge_metadata(
+                                &mut self.metadata_count,
+                                1 + call_deps.len() + call_computed.len(),
+                                span,
+                            )?;
                             return Ok(Expr {
                                 origins: vec![super::source::Origin {
                                     kind: super::source::OriginKind::FunctionCall,
@@ -2612,23 +2632,15 @@ impl<'a> Resolver<'a> {
                             span,
                         });
                         if !retained.is_empty() {
-                            self.metadata_count +=
-                                1 + result.dependencies.len() + result.computed_fields.len();
                             if result.evaluation_depth as usize > crate::limits::resolution_depth()
                             {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "combined expression/computation depth exceeds 64",
-                                    span,
-                                ));
+                                return Err(resolution_depth_error(span));
                             }
-                            if self.metadata_count > crate::limits::metadata_work() {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "expanded expressions exceed 2000000 expression/dependency entries per owner",
-                                    span,
-                                ));
-                            }
+                            charge_metadata(
+                                &mut self.metadata_count,
+                                1 + result.dependencies.len() + result.computed_fields.len(),
+                                span,
+                            )?;
                             let origins = result.origins.clone();
                             let dependencies = result.dependencies.clone();
                             let computed_fields = result.computed_fields.clone();
@@ -3531,21 +3543,14 @@ impl<'a> Resolver<'a> {
                 )
             }
         };
-        self.metadata_count += 1 + dependencies.len() + computed_fields.len();
         if evaluation_depth as usize > crate::limits::resolution_depth() {
-            return Err(error(
-                "IR_SIZE",
-                "combined expression/computation depth exceeds 64",
-                span,
-            ));
+            return Err(resolution_depth_error(span));
         }
-        if self.metadata_count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "owner exceeds 2000000 expression/dependency entries",
-                span,
-            ));
-        }
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + dependencies.len() + computed_fields.len(),
+            span,
+        )?;
         Ok(Expr {
             origins: vec![],
             kind,
@@ -3611,18 +3616,16 @@ impl<'a> Resolver<'a> {
             }
         };
         let key_metadata = key.as_deref();
-        self.metadata_count += 1
-            + usize::from(scope.is_some())
-            + key_metadata.map_or(0, |k| k.dependencies.len() + k.computed_fields.len());
-        if self.metadata_count > crate::limits::metadata_work()
-            || key_metadata
-                .is_some_and(|k| k.evaluation_depth as usize >= crate::limits::resolution_depth())
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + usize::from(scope.is_some())
+                + key_metadata.map_or(0, |k| k.dependencies.len() + k.computed_fields.len()),
+            span,
+        )?;
+        if key_metadata
+            .is_some_and(|k| k.evaluation_depth as usize >= crate::limits::resolution_depth())
         {
-            return Err(error(
-                "IR_SIZE",
-                "reference lookup exceeds expression/dependency budget",
-                span,
-            ));
+            return Err(resolution_depth_error(span));
         }
         let mut result = Expr {
             origins: vec![],
@@ -4113,21 +4116,14 @@ impl<'a> Resolver<'a> {
             }
             _ => unreachable!(),
         };
-        self.metadata_count += 1 + dependencies.len() + computed_fields.len();
         if evaluation_depth as usize > crate::limits::resolution_depth() {
-            return Err(error(
-                "IR_SIZE",
-                "combined expression/computation depth exceeds 64",
-                span,
-            ));
+            return Err(resolution_depth_error(span));
         }
-        if self.metadata_count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "owner exceeds 2000000 expression/dependency entries",
-                span,
-            ));
-        }
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + dependencies.len() + computed_fields.len(),
+            span,
+        )?;
         Ok(Expr {
             origins: vec![],
             kind,
@@ -4351,21 +4347,14 @@ impl<'a> Resolver<'a> {
                 ));
             }
         };
-        self.metadata_count += 1 + dependencies.len() + computed_fields.len();
         if evaluation_depth as usize > crate::limits::resolution_depth() {
-            return Err(error(
-                "IR_SIZE",
-                "combined expression/computation depth exceeds 64",
-                span,
-            ));
+            return Err(resolution_depth_error(span));
         }
-        if self.metadata_count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "owner exceeds 2000000 expression/dependency entries",
-                span,
-            ));
-        }
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + dependencies.len() + computed_fields.len(),
+            span,
+        )?;
         Ok(Some(Expr {
             origins: vec![],
             kind: ExprKind::Call(ir_name, out),
@@ -4506,14 +4495,18 @@ mod budget_tests {
         resolver.definitions().unwrap();
         assert!(resolver.metadata_count > 0);
         let mut work = WorkBudget {
-            metadata: crate::limits::metadata_total_work() - resolver.metadata_count,
-            composition: 0,
-            origins: 0,
-            collection_feature: false,
+            metadata: 32_000_000 - resolver.metadata_count,
+            ..Default::default()
         };
+        let mut limits = crate::limits::CompilerLimits::default();
+        limits.set("metadata_total_work", 32_000_000).unwrap();
+        limits.run(|| {
+            work.retain(&resolver).unwrap();
+            assert_eq!(work.metadata, crate::limits::metadata_total_work());
+            assert_eq!(work.retain(&resolver).unwrap_err().code, "IR_SIZE");
+        });
+        // The same ledger can exceed the old ceiling under the default policy.
         work.retain(&resolver).unwrap();
-        assert_eq!(work.metadata, crate::limits::metadata_total_work());
-        assert_eq!(work.retain(&resolver).unwrap_err().code, "IR_SIZE");
         resolver.composition_work = crate::limits::composition_work();
         let mut work = WorkBudget {
             metadata: 0,
@@ -4623,17 +4616,23 @@ mod budget_tests {
                 128
             ],
         };
-        let mut syntax = crate::limits::metadata_work() - 1;
+        let mut syntax = 1_999_999;
         let mut origins = 0;
+        let mut limits = crate::limits::CompilerLimits::default();
+        limits.set("metadata_work", 2_000_000).unwrap();
+        limits.run(|| {
+            charge_clone(&value, &mut syntax, &mut origins, span).unwrap();
+            assert_eq!(syntax, crate::limits::metadata_work());
+            assert_eq!(origins, 128);
+            assert_eq!(
+                charge_clone(&value, &mut syntax, &mut origins, span)
+                    .unwrap_err()
+                    .code,
+                "IR_SIZE"
+            );
+        });
         charge_clone(&value, &mut syntax, &mut origins, span).unwrap();
-        assert_eq!(syntax, crate::limits::metadata_work());
-        assert_eq!(origins, 128);
-        assert_eq!(
-            charge_clone(&value, &mut syntax, &mut origins, span)
-                .unwrap_err()
-                .code,
-            "IR_SIZE"
-        );
+        assert!(syntax > 2_000_000);
         let mut syntax = 0;
         let mut origins = crate::limits::origin_work();
         assert_eq!(

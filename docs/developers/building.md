@@ -42,6 +42,8 @@ Compiler-work, language and emitted-runtime defaults are centralized in
 `cargo run --locked -- limits`. Pass repeatable `--limit=NAME=VALUE` arguments
 to compilation commands, for example `--limit=text_bytes=8192 --limit=fold_steps=200000`.
 Overrides are independent builder settings; source programs cannot change them.
+By default, the compiler puts no separate cap on derived field counts,
+derived chains or IR metadata volume. Combined evaluation depth still applies.
 Nondefault runtime settings select IR 52/53. See [compiler limits](../compiler-limits.md)
 for API scopes, compatibility, retained settings and the complete registry.
 

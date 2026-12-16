@@ -1,4 +1,4 @@
-//! Compiler resource policy. Defaults preserve existing admission and artifacts.
+//! Compiler resource policy. IR volume and derived-chain limits are opt-in.
 //! A scope applies to synchronous compilation on the calling thread only.
 use serde::Serialize;
 use std::cell::RefCell;
@@ -12,9 +12,9 @@ macro_rules! define_limits {
             fn default() -> Self { DEFAULT }
         }
         impl CompilerLimits {
-            /// Set a finite, positive resource allowance by its stable CLI name.
+            /// Set an allowance by its CLI name. Zero disables an optional IR limit.
             pub fn set(&mut self, name: &str, value: impl TryInto<u64>) -> Result<(), String> {
-                let value = value.try_into().map_err(|_| format!("limit {name} requires a positive integer"))?;
+                let value = value.try_into().map_err(|_| format!("limit {name} requires an unsigned integer"))?;
                 if value < minimum(name) || value > maximum(name) {
                     return Err(format!("limit {name} must be in {}..={}", minimum(name), maximum(name)));
                 }
@@ -29,7 +29,7 @@ macro_rules! define_limits {
                 let (name, value) = argument.split_once('=')
                     .ok_or("expected compiler limit NAME=VALUE")?;
                 if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(format!("limit {name} requires a positive decimal integer"));
+                    return Err(format!("limit {name} requires an unsigned decimal integer"));
                 }
                 self.set(name, value.parse::<u64>().map_err(|_| format!("limit {name} is too large"))?)
             }
@@ -55,7 +55,12 @@ pub struct LimitDescription {
     pub maximum: u64,
 }
 fn minimum(name: &str) -> u64 {
-    if name == "compiler_stack_bytes" {
+    if matches!(
+        name,
+        "actor_derives" | "derive_depth" | "metadata_work" | "metadata_total_work"
+    ) {
+        0
+    } else if name == "compiler_stack_bytes" {
         1048576
     } else if name == "editor_dedup_bytes" {
         2048
@@ -468,13 +473,13 @@ define_limits! {
     template_nodes = 10000 => "Nodes per parsed template.";
     element_attributes = 32 => "Attributes per element.";
     actors = 4096 => "Actor declarations.";
-    actor_derives = 128 => "Derived values per actor.";
-    derive_depth = 32 => "Derived-value dependency chain.";
+    actor_derives = 0 => "Derived values per actor (0 = unlimited).";
+    derive_depth = 0 => "Derived-value dependency chain (0 = no separate cap, resolution_depth still applies).";
     resolution_depth = 64 => "Resolved expression and evaluation depth.";
     function_depth = 16 => "Pure function expansion depth.";
     component_depth = 16 => "Component composition depth.";
-    metadata_work = 2000000 => "Expression/dependency metadata per resolver.";
-    metadata_total_work = 32000000 => "Aggregate resolution metadata.";
+    metadata_work = 0 => "Expression/dependency metadata per resolver (0 = unlimited).";
+    metadata_total_work = 0 => "Aggregate resolution metadata (0 = unlimited).";
     composition_work = 500000 => "Composition units per owner.";
     composition_total_work = 4000000 => "Aggregate composition units.";
     origin_chain = 128 => "Entries in an expansion origin chain.";
