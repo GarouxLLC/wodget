@@ -187,6 +187,59 @@ fn extract_program_config(app_js: &str) -> Json {
     serde_json::from_str(slice).expect("program config JSON")
 }
 
+fn read_wir_section1_scalars(wir: &[u8]) -> (u32, Vec<String>, Vec<String>) {
+    assert!(wir.len() >= 12, "WIR too small");
+    assert_eq!(&wir[..4], WIR_MAGIC, "bad WIR magic");
+    let version = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+    let mut pos = 8;
+    if version == WIR_PROFILE_VERSION || version == WIR_CONV_VERSION {
+        pos += 1;
+    }
+    let read_u32 = |p: &mut usize| -> u32 {
+        let v = u32::from_le_bytes(wir[*p..*p + 4].try_into().unwrap());
+        *p += 4;
+        v
+    };
+    let read_u8 = |p: &mut usize| -> u8 {
+        let v = wir[*p];
+        *p += 1;
+        v
+    };
+    let str_count = read_u32(&mut pos) as usize;
+    let mut strings = Vec::with_capacity(str_count);
+    for _ in 0..str_count {
+        let len = read_u32(&mut pos) as usize;
+        let s = std::str::from_utf8(&wir[pos..pos + len])
+            .expect("UTF-8 string table entry")
+            .to_owned();
+        pos += len;
+        strings.push(s);
+    }
+    let scalar_count = read_u32(&mut pos) as usize;
+    let mut scalars = Vec::with_capacity(scalar_count);
+    for _ in 0..scalar_count {
+        let name_idx = read_u32(&mut pos) as usize;
+        scalars.push(strings[name_idx].clone());
+        match read_u8(&mut pos) {
+            0 | 4 | 5 | 6 => {}
+            1 => {
+                let _ = read_u32(&mut pos);
+                if read_u8(&mut pos) != 0 {
+                    let _ = read_u32(&mut pos);
+                }
+            }
+            2 => pos += 2,
+            3 => pos += 4,
+            7 => {
+                let n = read_u32(&mut pos) as usize;
+                pos += n * 4;
+            }
+            other => panic!("unexpected WIR scalar tag {other}"),
+        }
+    }
+    (version, strings, scalars)
+}
+
 fn read_wir_header(wir: &[u8]) -> (u32, Option<u8>, Vec<String>) {
     assert!(wir.len() >= 12, "WIR too small");
     assert_eq!(&wir[..4], WIR_MAGIC, "bad WIR magic");
@@ -429,35 +482,108 @@ fn json_codec_rejects_non_wire_types() {
     let base_types = r#"
         type Payload = json;
         record Item { title: text; }
+        record InnerDoc { d: document; }
+        record OuterDoc { inner: InnerDoc; }
+        union OuterDocUnion { Wrapped(InnerDoc); Empty; }
+        record InnerRef { r: element_ref<focusable>; }
+        record OuterRef { inner: InnerRef; }
+        union OuterRefUnion { Wrapped(InnerRef); Empty; }
+        record InnerAsset { a: asset<image>; }
+        record OuterAsset { inner: InnerAsset; }
+        union OuterAssetUnion { Wrapped(InnerAsset); Empty; }
+        record WithZone { z: Zone; }
+        record WithCurrency { c: CurrencyCode; }
+    "#;
+    let legacy_base_types = r#"
+        type Payload = json;
+        record Item { title: text; }
     "#;
 
     // 1. decode_json::<T> rejects non-Wire and option types.
-    let bad_decode_cases: &[(&str, &str, Profile)] = &[
-        ("anchor", "Anchor", Profile::Uix1),
-        ("element_ref<focusable>", "ElementRef", Profile::Uix1),
-        ("asset<image>", "Asset", Profile::Uix1),
-        ("document", "Document", Profile::Uix1),
-        ("document_value", "DocumentValue", Profile::Uix1),
-        ("doc_text", "DocText", Profile::Uix1),
-        ("form<Item>", "Form", Profile::Legacy),
-        ("option<text>", "top-level option", Profile::Legacy),
-        ("option<option<text>>", "nested option", Profile::Legacy),
+    //    Bind to `bool = has_value(decode_json::<T>(raw))` so rejection happens inside
+    //    `decode_json::<T>` rather than on an outer `derive` type annotation.
+    let bad_decode_cases: &[(&str, &str, Profile, bool)] = &[
+        ("anchor", "Anchor", Profile::Uix1, false),
+        ("element_ref<focusable>", "ElementRef", Profile::Uix1, true),
+        ("asset<image>", "Asset", Profile::Uix1, true),
+        ("document", "Document", Profile::Uix1, true),
+        ("document_value", "DocumentValue", Profile::Uix1, true),
+        ("doc_text", "DocText", Profile::Uix1, true),
+        ("Zone", "Zone", Profile::Uix1, true),
+        ("CurrencyCode", "CurrencyCode", Profile::Uix1, true),
+        ("WithZone", "RecordWithZone", Profile::Uix1, true),
+        ("WithCurrency", "RecordWithCurrency", Profile::Uix1, true),
+        (
+            "OuterDoc",
+            "TransitiveRecordWithDocument",
+            Profile::Uix1,
+            true,
+        ),
+        (
+            "OuterDocUnion",
+            "TransitiveUnionWithDocument",
+            Profile::Uix1,
+            true,
+        ),
+        (
+            "OuterRef",
+            "TransitiveRecordWithElementRef",
+            Profile::Uix1,
+            true,
+        ),
+        (
+            "OuterRefUnion",
+            "TransitiveUnionWithElementRef",
+            Profile::Uix1,
+            true,
+        ),
+        (
+            "OuterAsset",
+            "TransitiveRecordWithAsset",
+            Profile::Uix1,
+            true,
+        ),
+        (
+            "OuterAssetUnion",
+            "TransitiveUnionWithAsset",
+            Profile::Uix1,
+            true,
+        ),
+        ("form<Item>", "Form", Profile::Legacy, true),
+        ("outcome<number>", "Outcome", Profile::Legacy, true),
+        ("snapshot<number>", "Snapshot", Profile::Legacy, true),
+        ("query_entry<number>", "QueryEntry", Profile::Legacy, true),
+        ("submission<Item>", "Submission", Profile::Legacy, true),
+        ("issue<Item>", "Issue", Profile::Legacy, true),
+        ("option<text>", "top-level option", Profile::Legacy, true),
+        (
+            "option<option<text>>",
+            "nested option",
+            Profile::Legacy,
+            false,
+        ),
         (
             "list<option<option<text>>>",
             "list of nested option",
             Profile::Legacy,
+            false,
         ),
     ];
 
-    for (ty_syntax, label, profile) in bad_decode_cases {
+    for (ty_syntax, label, profile, expect_wire_msg) in bad_decode_cases {
+        let decls = if *profile == Profile::Uix1 {
+            base_types
+        } else {
+            legacy_base_types
+        };
         let source = format!(
             r#"app "BadDecode" {{
                 layout workspace;
-                {base_types}
+                {decls}
                 actor main {{
                     state raw: Payload = "{{}}";
-                    derive bad: option<{ty_syntax}> = decode_json::<{ty_syntax}>(raw);
-                    view {{ <p>{{text(has_value(bad))}}</p> }}
+                    derive bad: bool = has_value(decode_json::<{ty_syntax}>(raw));
+                    view {{ <p>{{text(bad)}}</p> }}
                 }}
             }}"#
         );
@@ -466,14 +592,22 @@ fn json_codec_rejects_non_wire_types() {
         let err = check_profile(&program, &policy, *profile)
             .err()
             .unwrap_or_else(|| panic!("decode_json::<{ty_syntax}> ({label}) must fail"));
-        assert!(
-            matches!(err.code.as_str(), "TYPE" | "OPTION_NESTING"),
+        assert_eq!(
+            err.code, "TYPE",
             "unexpected error code for decode_json::<{ty_syntax}> ({label}): {err}"
         );
+        if *expect_wire_msg {
+            assert!(
+                err.message.contains("Wire"),
+                "decode_json::<{ty_syntax}> ({label}) should fail on Wire check, got: {}",
+                err.message
+            );
+        }
     }
 
-    // 2. Payload::encode rejects non-Wire values (element_ref, anchor, document, document_value, doc_text, form, asset).
-    let bad_encode_programs: &[(&str, &str, Profile)] = &[
+    // 2. Payload::encode rejects non-Wire values (direct, transitive records/unions,
+    //    UIX-13 table-validated scalars, and runtime wrapper types).
+    let bad_encode_programs: &[(&str, &str, Profile, &str)] = &[
         (
             "Form",
             r#"app "BadEncodeForm" {
@@ -487,6 +621,147 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             Profile::Legacy,
+            "encode requires a Wire value type",
+        ),
+        (
+            "Flags",
+            r#"app "BadEncodeFlags" {
+                layout workspace;
+                type Payload = json;
+                record Item { title: text; }
+                actor main {
+                    form f: Item = { title: "a" };
+                    derive bad: option<Payload> = Payload::encode(f.dirty_fields);
+                    view { <p>{text(has_value(bad))}</p> }
+                }
+            }"#,
+            Profile::Legacy,
+            "encode requires a Wire value type",
+        ),
+        (
+            "Submission",
+            r#"app "BadEncodeSubmission" {
+                layout workspace;
+                type Payload = json;
+                record Item { title: text; }
+                fn enc(s: submission<Item>) -> option<Payload> = Payload::encode(s);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Legacy,
+            "encode requires a Wire value type",
+        ),
+        (
+            "Issue",
+            r#"app "BadEncodeIssue" {
+                layout workspace;
+                type Payload = json;
+                record Item { title: text; }
+                fn enc(i: issue<Item>) -> option<Payload> = Payload::encode(i);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Legacy,
+            "encode requires a Wire value type",
+        ),
+        (
+            "Outcome",
+            r#"app "BadEncodeOutcome" {
+                layout workspace;
+                type Payload = json;
+                fn enc(o: outcome<number>) -> option<Payload> = Payload::encode(o);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Legacy,
+            "encode requires a Wire value type",
+        ),
+        (
+            "Snapshot",
+            r#"app "BadEncodeSnapshot" {
+                layout workspace;
+                type Payload = json;
+                fn enc(s: snapshot<number>) -> option<Payload> = Payload::encode(s);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Legacy,
+            "encode requires a Wire value type",
+        ),
+        (
+            "QueryEntry",
+            r#"app "BadEncodeQueryEntry" {
+                layout workspace;
+                type Payload = json;
+                fn enc(q: query_entry<number>) -> option<Payload> = Payload::encode(q);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Legacy,
+            "encode requires a Wire value type",
+        ),
+        (
+            "Zone",
+            r#"app "BadEncodeZone" {
+                layout workspace;
+                type Payload = json;
+                actor main {
+                    state z: Zone = "utc";
+                    derive bad: option<Payload> = Payload::encode(z);
+                    view { <p>{text(has_value(bad))}</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "RecordWithZone",
+            r#"app "BadEncodeRecordWithZone" {
+                layout workspace;
+                type Payload = json;
+                record WithZone { z: Zone; }
+                actor main {
+                    state w: WithZone = { z: "utc" };
+                    derive bad: option<Payload> = Payload::encode(w);
+                    view { <p>{text(has_value(bad))}</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "CurrencyCode",
+            r#"app "BadEncodeCurrency" {
+                layout workspace;
+                type Payload = json;
+                actor main {
+                    state c: CurrencyCode = "USD";
+                    derive bad: option<Payload> = Payload::encode(c);
+                    view { <p>{text(has_value(bad))}</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "RecordWithCurrency",
+            r#"app "BadEncodeRecordWithCurrency" {
+                layout workspace;
+                type Payload = json;
+                record WithCurrency { c: CurrencyCode; }
+                actor main {
+                    state w: WithCurrency = { c: "USD" };
+                    derive bad: option<Payload> = Payload::encode(w);
+                    view { <p>{text(has_value(bad))}</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
         ),
         (
             "ElementRef",
@@ -500,6 +775,39 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "TransitiveRecordWithElementRef",
+            r#"app "BadEncodeTransitiveRef" {
+                layout workspace;
+                type Payload = json;
+                record InnerRef { r: element_ref<focusable>; }
+                record OuterRef { inner: InnerRef; }
+                actor main {
+                    ref btn: element_ref<focusable>;
+                    derive bad: option<Payload> = Payload::encode(OuterRef { inner: InnerRef { r: btn } });
+                    view { <button ref={btn}>ok</button><p>{text(has_value(bad))}</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "TransitiveUnionWithElementRef",
+            r#"app "BadEncodeTransitiveRefUnion" {
+                layout workspace;
+                type Payload = json;
+                record InnerRef { r: element_ref<focusable>; }
+                union OuterRefUnion { Wrapped(InnerRef); Empty; }
+                actor main {
+                    ref btn: element_ref<focusable>;
+                    derive bad: option<Payload> = Payload::encode(OuterRefUnion::Wrapped(InnerRef { r: btn }));
+                    view { <button ref={btn}>ok</button><p>{text(has_value(bad))}</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
         ),
         (
             "Anchor",
@@ -513,6 +821,7 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             Profile::Uix1,
+            "anchor",
         ),
         (
             "Asset",
@@ -528,6 +837,37 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "TransitiveRecordWithAsset",
+            r#"app "BadEncodeTransitiveAsset" {
+                layout workspace;
+                type Payload = json;
+                record InnerAsset { a: asset<image>; }
+                record OuterAsset { inner: InnerAsset; }
+                fn enc(w: OuterAsset) -> option<Payload> = Payload::encode(w);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "TransitiveUnionWithAsset",
+            r#"app "BadEncodeTransitiveAssetUnion" {
+                layout workspace;
+                type Payload = json;
+                record InnerAsset { a: asset<image>; }
+                union OuterAssetUnion { Wrapped(InnerAsset); Empty; }
+                fn enc(w: OuterAssetUnion) -> option<Payload> = Payload::encode(w);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
         ),
         (
             "Document",
@@ -541,6 +881,37 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "TransitiveRecordWithDocument",
+            r#"app "BadEncodeTransitiveDoc" {
+                layout workspace;
+                type Payload = json;
+                record InnerDoc { d: document; }
+                record OuterDoc { inner: InnerDoc; }
+                fn enc(w: OuterDoc) -> option<Payload> = Payload::encode(w);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
+        ),
+        (
+            "TransitiveUnionWithDocument",
+            r#"app "BadEncodeTransitiveDocUnion" {
+                layout workspace;
+                type Payload = json;
+                record InnerDoc { d: document; }
+                union OuterDocUnion { Wrapped(InnerDoc); Empty; }
+                fn enc(w: OuterDocUnion) -> option<Payload> = Payload::encode(w);
+                actor main {
+                    view { <p>ok</p> }
+                }
+            }"#,
+            Profile::Uix1,
+            "encode requires a Wire value type",
         ),
         (
             "DocumentValue",
@@ -554,6 +925,7 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             Profile::Uix1,
+            "encode requires a Wire value type",
         ),
         (
             "DocText",
@@ -567,35 +939,103 @@ fn json_codec_rejects_non_wire_types() {
                 }
             }"#,
             Profile::Uix1,
-        ),
-        (
-            "NestedRecordWithForm",
-            r#"app "BadEncodeNestedOpt" {
-                layout workspace;
-                type Payload = json;
-                actor main {
-                    state x: option<option<text>> = null;
-                    derive bad: option<Payload> = Payload::encode(x);
-                    view { <p>{text(has_value(bad))}</p> }
-                }
-            }"#,
-            Profile::Legacy,
+            "encode requires a Wire value type",
         ),
     ];
 
-    for (label, src, profile) in bad_encode_programs {
+    for (label, src, profile, expected_msg) in bad_encode_programs {
         let program = parser::parse(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
         let policy = empty_policy(&program);
         let err = check_profile(&program, &policy, *profile)
             .err()
             .unwrap_or_else(|| panic!("Payload::encode({label}) must fail"));
-        assert!(
-            matches!(err.code.as_str(), "TYPE" | "OPTION_NESTING"),
+        assert_eq!(
+            err.code, "TYPE",
             "unexpected error code for Payload::encode({label}): {err}"
+        );
+        assert!(
+            err.message.contains(expected_msg),
+            "Payload::encode({label}) expected message containing `{expected_msg}`, got: {}",
+            err.message
         );
     }
 
-    // 3. Payload::encode DOES accept top-level option<text>, while decode_json rejects option<text>.
+    // 3. Generic constraint checks on decode_json::<T>:
+    //    - `T: Value` is too weak for `decode_json::<T>`
+    //    - `T: Wire` instantiated with `document` is rejected
+    //    - `T: Wire` instantiated with `option<number>` is rejected
+    let bad_generic_programs: &[(&str, &str, &[&str])] = &[
+        (
+            "GenericValueBound",
+            r#"app "BadGenericValue" {
+                layout workspace;
+                type Payload = json;
+                fn bad<T: Value>(j: Payload) -> option<T> = decode_json::<T>(j);
+                actor main {
+                    state raw: Payload = "{}";
+                    derive ok: bool = has_value(bad::<text>(raw));
+                    view { <p>{text(ok)}</p> }
+                }
+            }"#,
+            &["TYPE"],
+        ),
+        (
+            "GenericWireInstantiatedWithDocument",
+            r#"app "BadGenericWireDoc" {
+                layout workspace;
+                type Payload = json;
+                fn g<T: Wire>(j: Payload) -> option<T> = decode_json::<T>(j);
+                actor main {
+                    state raw: Payload = "{}";
+                    derive ok: bool = has_value(g::<document>(raw));
+                    view { <p>{text(ok)}</p> }
+                }
+            }"#,
+            &["GENERIC", "TYPE"],
+        ),
+        (
+            "GenericWireInstantiatedWithOption",
+            r#"app "BadGenericWireOption" {
+                layout workspace;
+                type Payload = json;
+                fn g<T: Wire>(j: Payload) -> option<T> = decode_json::<T>(j);
+                actor main {
+                    state raw: Payload = "null";
+                    derive ok: bool = has_value(g::<option<number>>(raw));
+                    view { <p>{text(ok)}</p> }
+                }
+            }"#,
+            &["GENERIC", "TYPE", "OPTION_NESTING"],
+        ),
+        (
+            "GenericWireHasValueInstantiatedWithOption",
+            r#"app "BadGenericWireOptionInner" {
+                layout workspace;
+                type Payload = json;
+                fn g<T: Wire>(j: Payload) -> bool = has_value(decode_json::<T>(j));
+                actor main {
+                    state raw: Payload = "null";
+                    derive ok: bool = g::<option<number>>(raw);
+                    view { <p>{text(ok)}</p> }
+                }
+            }"#,
+            &["TYPE"],
+        ),
+    ];
+
+    for (label, src, allowed_codes) in bad_generic_programs {
+        let program = parser::parse(src).unwrap_or_else(|e| panic!("parse {label}: {e}"));
+        let policy = empty_policy(&program);
+        let err = check_profile(&program, &policy, Profile::Uix1)
+            .err()
+            .unwrap_or_else(|| panic!("{label} must fail"));
+        assert!(
+            allowed_codes.contains(&err.code.as_str()),
+            "unexpected error code for {label}: {err} (expected one of {allowed_codes:?})"
+        );
+    }
+
+    // 4. Payload::encode DOES accept top-level option<text>, while decode_json rejects option<text>.
     let ok_opt_encode = r#"app "OkOptEncode" {
         layout workspace;
         type Payload = json;
@@ -618,8 +1058,8 @@ fn uix1_only_zone_and_format_number_gating() {
         type Moment = instant;
         actor main {
             state ts: Moment = "2024-07-01T03:30:00.000Z";
-            derive d: Day = Day::from_instant(ts, Zone::literal("America/New_York"));
-            view { <p>{text(d)}</p> }
+            derive d: option<Day> = Day::from_instant(ts, Zone::literal("America/New_York"));
+            view { <p>{text(has_value(d))}</p> }
         }
     }"#;
     let zone_instant = r#"app "ZoneInstant" {
@@ -687,6 +1127,24 @@ fn uix1_only_zone_and_format_number_gating() {
         .err()
         .expect("format_number must fail in web-legacy");
     assert_eq!(err_direct.code, "UIX_FORMAT");
+
+    // Date::from_instant returns option<Date>, so binding directly to non-option Day fails with TYPE.
+    let non_opt_zone_date = r#"app "ZoneDateNonOpt" {
+        layout workspace;
+        type Day = date;
+        type Moment = instant;
+        actor main {
+            state ts: Moment = "2024-07-01T03:30:00.000Z";
+            derive d: Day = Day::from_instant(ts, Zone::literal("America/New_York"));
+            view { <p>{text(d)}</p> }
+        }
+    }"#;
+    let p_non_opt = parser::parse(non_opt_zone_date).unwrap();
+    let pol_non_opt = uix_zone_policy(&p_non_opt, &["America/New_York"]);
+    let err_non_opt = check_profile(&p_non_opt, &pol_non_opt, Profile::Uix1)
+        .err()
+        .expect("Day::from_instant must return option<Day>, not Day");
+    assert_eq!(err_non_opt.code, "TYPE");
 }
 
 #[test]
@@ -928,8 +1386,8 @@ fn backwards_compat_ir_schema_and_wir_version_gating() {
         type Moment = instant;
         actor main {
             state ts: Moment = "2024-07-01T03:30:00.000Z";
-            derive d: Day = Day::from_instant(ts, Zone::literal("America/New_York"));
-            view { <p>{text(d)}</p> }
+            derive d: option<Day> = Day::from_instant(ts, Zone::literal("America/New_York"));
+            view { <p>{text(has_value(d))}</p> }
         }
     }"#;
     let p_tz = parser::parse(tz_v9).unwrap();
@@ -1067,17 +1525,20 @@ fn legacy_user_defined_rounding_and_date_parts_types_still_compile() {
 }
 
 // ============================================================================
-// 3. Flow-Contract Soundness Tests (ALL 10+ Cases!)
+// 3. Flow-Contract Soundness Tests (ALL 10+ Cases + Paired Non-Tautological Controls!)
 // ============================================================================
 
-fn flow_app(extra_decls: &str, secret_type: &str, expr_to_sink: &str, sink_type: &str) -> String {
+fn flow_app(secret_type: &str, expr_to_sink: &str, sink_type: &str) -> String {
     format!(
         r#"app "FlowConv" {{
             layout workspace;
             {CORE_SCALARS}
             record Empty {{}}
-            {extra_decls}
-            capability read_secret mutation(Empty) -> {secret_type};
+            record SecretBox {{
+                pub_val: text;
+                sec: {secret_type};
+            }}
+            capability read_secret mutation(Empty) -> SecretBox;
             capability send_sink mutation({sink_type}) -> text;
             actor main {{
                 uses read_secret, send_sink;
@@ -1099,21 +1560,42 @@ fn flow_app(extra_decls: &str, secret_type: &str, expr_to_sink: &str, sink_type:
 fn forbid_secret_to_sink() -> String {
     contract(
         vec![
-            result("src", "read_secret", json!([])),
+            result("src", "read_secret", json!(["sec"])),
             argument("sink", "send_sink", json!([])),
         ],
         &[("no_leak", "src", "sink")],
     )
 }
 
-fn assert_flow_violated(label: &str, source: &str, contract_json: &str) {
-    let program = parser::parse(source).unwrap_or_else(|e| panic!("parse {label}: {e}"));
-    let policy = empty_policy(&program);
-    let report = violated(&program, &policy, Profile::Legacy, contract_json);
+fn assert_flow_case_with_control(
+    label: &str,
+    profile: Profile,
+    secret_type: &str,
+    leak_expr: &str,
+    control_expr: &str,
+    sink_type: &str,
+    contract_json: &str,
+) {
+    let leak_src = flow_app(secret_type, leak_expr, sink_type);
+    let leak_program =
+        parser::parse(&leak_src).unwrap_or_else(|e| panic!("parse {label} (leak): {e}"));
+    let leak_policy = empty_policy(&leak_program);
+    let leak_report = violated(&leak_program, &leak_policy, profile, contract_json);
     assert_eq!(
-        status(&report, "no_leak"),
+        status(&leak_report, "no_leak"),
         RuleStatus::Violated,
         "{label} must detect FLOW_CONTRACT_VIOLATION"
+    );
+
+    let ctrl_src = flow_app(secret_type, control_expr, sink_type);
+    let ctrl_program =
+        parser::parse(&ctrl_src).unwrap_or_else(|e| panic!("parse {label} (control): {e}"));
+    let ctrl_policy = empty_policy(&ctrl_program);
+    let ctrl_report = passed(&ctrl_program, &ctrl_policy, profile, contract_json);
+    assert_eq!(
+        status(&ctrl_report, "no_leak"),
+        RuleStatus::Passed,
+        "{label} control (passing public/constant arg to send_sink) must report Passed (proving violation is NOT from await pc taint)"
     );
 }
 
@@ -1121,195 +1603,164 @@ fn assert_flow_violated(label: &str, source: &str, contract_json: &str) {
 fn flow_contract_soundness_all_conversion_channels_and_controls() {
     let rule = forbid_secret_to_sink();
 
-    // 1. secret: Int32 -> number(secret) -> sink: VIOLATION DETECTED
-    assert_flow_violated(
+    // 1. secret.sec: Int32 -> number(secret.sec) -> sink: VIOLATION DETECTED (control: Passed)
+    assert_flow_case_with_control(
         "int32 -> number",
-        &flow_app("", "Int32", "number(secret)", "number"),
+        Profile::Legacy,
+        "Int32",
+        "number(secret.sec)",
+        "value_or(number(secret.pub_val), 0)",
+        "number",
         &rule,
     );
 
-    // 2. secret: text -> has_value(number(secret)) -> sink: VIOLATION DETECTED (option presence channel!)
-    assert_flow_violated(
-        "text -> has_value(number(secret))",
-        &flow_app("", "text", "has_value(number(secret))", "bool"),
+    // 2. secret.sec: text -> has_value(number(secret.sec)) -> sink: VIOLATION DETECTED (option presence channel!)
+    assert_flow_case_with_control(
+        "text -> has_value(number(secret.sec))",
+        Profile::Legacy,
+        "text",
+        "has_value(number(secret.sec))",
+        "has_value(number(secret.pub_val))",
+        "bool",
         &rule,
     );
 
-    // 3. secret: text -> match (bool(secret)) { Some(_) => "a"; None => "b"; } -> sink: VIOLATION DETECTED
-    assert_flow_violated(
-        "text -> match bool(secret) validity control channel",
-        &flow_app(
-            "",
-            "text",
-            r#"match (bool(secret)) { Some(v) => "a"; None => "b"; }"#,
-            "text",
-        ),
+    // 3. secret.sec: text -> match (bool(secret.sec)) { Some(_) => "a"; None => "b"; } -> sink: VIOLATION DETECTED
+    assert_flow_case_with_control(
+        "text -> match bool(secret.sec) validity control channel",
+        Profile::Legacy,
+        "text",
+        r#"match (bool(secret.sec)) { Some(v) => "a"; None => "b"; }"#,
+        "secret.pub_val",
+        "text",
         &rule,
     );
 
-    // 4. secret: Money -> approx_number -> trunc -> to_fixed(..., 0) -> sink: VIOLATION DETECTED (lossy chain)
-    assert_flow_violated(
+    // 4. secret.sec: Money -> approx_number -> trunc -> to_fixed(..., 0) -> sink: VIOLATION DETECTED (lossy chain)
+    assert_flow_case_with_control(
         "Money -> approx_number -> trunc -> to_fixed",
-        &flow_app(
-            "",
-            "Money",
-            r#"value_or(to_fixed(trunc(approx_number(secret)), 0), "0")"#,
-            "text",
-        ),
+        Profile::Legacy,
+        "Money",
+        r#"value_or(to_fixed(trunc(approx_number(secret.sec)), 0), "0")"#,
+        "secret.pub_val",
+        "text",
         &rule,
     );
 
-    // 5. secret: Int64 -> Int32(secret) -> value_or(..., zero) -> sink: VIOLATION DETECTED (range-narrowing presence)
-    assert_flow_violated(
-        "Int64 -> Int32(secret) -> value_or",
-        &flow_app(
-            "",
-            "Int64",
-            r#"value_or(Int32(secret), Int32::literal("0"))"#,
-            "Int32",
-        ),
+    // 5. secret.sec: Int64 -> Int32(secret.sec) -> value_or(..., zero) -> sink: VIOLATION DETECTED (range-narrowing presence)
+    assert_flow_case_with_control(
+        "Int64 -> Int32(secret.sec) -> value_or",
+        Profile::Legacy,
+        "Int64",
+        r#"value_or(Int32(secret.sec), Int32::literal("0"))"#,
+        r#"value_or(Int32::parse(secret.pub_val), Int32::literal("0"))"#,
+        "Int32",
         &rule,
     );
 
-    // 6. Record { pub_name: text, sec: text } -> Payload::encode(rec) -> decode_json::<Record>(j) -> .pub_name -> sink:
-    //    VIOLATION DETECTED (cross-field conservative JSON roundtrip!)
-    let json_roundtrip_src = format!(
-        r#"app "FlowJsonRoundtrip" {{
-            layout workspace;
-            {CORE_SCALARS}
-            record Empty {{}}
-            record Rec {{ pub_name: text; sec: text; }}
-            capability read_rec mutation(Empty) -> Rec;
-            capability send_sink mutation(text) -> text;
-            actor main {{
-                uses read_rec, send_sink;
-                state out: text = "";
-                action go() {{
-                    let rec = await read_rec(Empty {{}});
-                    let reply = await send_sink(
-                        value_or(
-                            decode_json::<Rec>(value_or(Payload::encode(rec), Payload::literal("{{}}"))),
-                            Rec {{ pub_name: "", sec: "" }}
-                        ).pub_name
-                    );
-                    set out = reply;
-                }}
-                view {{ <button on:click={{go()}}>Go</button><p>{{out}}</p> }}
-            }}
-        }}"#
-    );
-    let rec_sec_contract = contract(
-        vec![
-            result("src", "read_rec", json!(["sec"])),
-            argument("sink", "send_sink", json!([])),
-        ],
-        &[("no_leak", "src", "sink")],
-    );
-    assert_flow_violated(
+    // 6. SecretBox { pub_val: text, sec: text } -> Payload::encode(secret) -> decode_json::<SecretBox>(j) -> .pub_val -> sink:
+    //    VIOLATION DETECTED (cross-field conservative JSON roundtrip!), while secret.pub_val directly is Passed!
+    assert_flow_case_with_control(
         "JSON encode/decode cross-field taint",
-        &json_roundtrip_src,
-        &rec_sec_contract,
+        Profile::Legacy,
+        "text",
+        r#"value_or(decode_json::<SecretBox>(value_or(Payload::encode(secret), Payload::literal("{}"))), SecretBox { pub_val: "", sec: "" }).pub_val"#,
+        "secret.pub_val",
+        "text",
+        &rule,
     );
 
-    // 7. secret: Moment -> epoch_ms -> Moment::from_epoch_ms -> Day::from_instant_utc -> date_parts(...).year -> sink:
+    // 7. secret.sec: Moment -> epoch_ms -> Moment::from_epoch_ms -> Day::from_instant_utc -> date_parts(...).year -> sink:
     //    VIOLATION DETECTED
-    assert_flow_violated(
+    assert_flow_case_with_control(
         "Moment -> epoch_ms -> from_epoch_ms -> from_instant_utc -> date_parts.year",
-        &flow_app(
-            "",
-            "Moment",
-            r#"date_parts(Day::from_instant_utc(value_or(Moment::from_epoch_ms(epoch_ms(secret)), Moment::literal("1970-01-01T00:00:00.000Z")))).year"#,
-            "number",
-        ),
+        Profile::Legacy,
+        "Moment",
+        r#"date_parts(Day::from_instant_utc(value_or(Moment::from_epoch_ms(epoch_ms(secret.sec)), Moment::literal("1970-01-01T00:00:00.000Z")))).year"#,
+        "value_or(number(secret.pub_val), 0)",
+        "number",
         &rule,
     );
 
-    // 8. secret: NoteBody -> has_value(try_text(secret)) -> sink: VIOLATION DETECTED (4096B narrowing presence)
-    assert_flow_violated(
-        "NoteBody -> has_value(try_text(secret))",
-        &flow_app("", "NoteBody", "has_value(try_text(secret))", "bool"),
+    // 8. secret.sec: NoteBody -> has_value(try_text(secret.sec)) -> sink: VIOLATION DETECTED (4096B narrowing presence)
+    assert_flow_case_with_control(
+        "NoteBody -> has_value(try_text(secret.sec))",
+        Profile::Legacy,
+        "NoteBody",
+        "has_value(try_text(secret.sec))",
+        "has_value(number(secret.pub_val))",
+        "bool",
         &rule,
     );
 
-    // 9a. Auxiliary argument taint: to_fixed(1.234, secret_digits) -> sink: VIOLATION DETECTED
-    assert_flow_violated(
+    // 9a. Auxiliary argument taint: to_fixed(1.234, secret.sec) -> sink: VIOLATION DETECTED
+    assert_flow_case_with_control(
         "aux arg: to_fixed(1.234, secret_digits)",
-        &flow_app(
-            "",
-            "number",
-            r#"value_or(to_fixed(1.234, secret), "")"#,
-            "text",
-        ),
+        Profile::Legacy,
+        "number",
+        r#"value_or(to_fixed(1.234, secret.sec), "")"#,
+        "secret.pub_val",
+        "text",
         &rule,
     );
 
-    // 9b. Auxiliary argument taint: format_radix(42, secret_radix) -> sink: VIOLATION DETECTED
-    assert_flow_violated(
+    // 9b. Auxiliary argument taint: format_radix(42, secret.sec) -> sink: VIOLATION DETECTED
+    assert_flow_case_with_control(
         "aux arg: format_radix(42, secret_radix)",
-        &flow_app(
-            "",
-            "number",
-            r#"value_or(format_radix(42, secret), "")"#,
-            "text",
-        ),
+        Profile::Legacy,
+        "number",
+        r#"value_or(format_radix(42, secret.sec), "")"#,
+        "secret.pub_val",
+        "text",
         &rule,
     );
 
-    // 9c. Auxiliary argument taint: code_point_at("abc", secret_idx) -> sink: VIOLATION DETECTED
-    assert_flow_violated(
+    // 9c. Auxiliary argument taint: code_point_at("abc", secret.sec) -> sink: VIOLATION DETECTED
+    assert_flow_case_with_control(
         "aux arg: code_point_at(\"abc\", secret_idx)",
-        &flow_app(
-            "",
-            "number",
-            r#"value_or(code_point_at("abc", secret), 0)"#,
-            "number",
-        ),
+        Profile::Legacy,
+        "number",
+        r#"value_or(code_point_at("abc", secret.sec), 0)"#,
+        "value_or(number(secret.pub_val), 0)",
+        "number",
         &rule,
     );
 
-    // 9d. Auxiliary argument taint: Money::from_number(1.234, secret_rounding) -> sink: VIOLATION DETECTED
-    assert_flow_violated(
+    // 9d. Auxiliary argument taint: Money::from_number(1.234, secret.sec) -> sink: VIOLATION DETECTED
+    assert_flow_case_with_control(
         "aux arg: Money::from_number(1.234, secret_rounding)",
-        &flow_app(
-            "",
-            "Rounding",
-            r#"value_or(Money::from_number(1.234, secret), Money::literal("0.00"))"#,
-            "Money",
-        ),
+        Profile::Legacy,
+        "Rounding",
+        r#"value_or(Money::from_number(1.234, secret.sec), Money::literal("0.00"))"#,
+        r#"value_or(Money::parse(secret.pub_val), Money::literal("0.00"))"#,
+        "Money",
         &rule,
     );
 
     // 10. Negative (no-false-positive) control test:
-    //     converting ONLY rec.pub_name when rec.sec is secret MUST stay ALLOWED!
-    let control_src = format!(
-        r#"app "FlowNoFalsePositive" {{
-            layout workspace;
-            {CORE_SCALARS}
-            record Empty {{}}
-            record Rec {{ pub_name: text; sec: text; }}
-            capability read_rec mutation(Empty) -> Rec;
-            capability send_sink mutation(number) -> text;
-            actor main {{
-                uses read_rec, send_sink;
-                state out: text = "";
-                action go() {{
-                    let rec = await read_rec(Empty {{}});
-                    let reply = await send_sink(trunc(value_or(number(rec.pub_name), 0)));
-                    set out = reply;
-                }}
-                view {{ <button on:click={{go()}}>Go</button><p>{{out}}</p> }}
-            }}
-        }}"#
-    );
-    let ctrl_program = parser::parse(&control_src).unwrap();
-    let ctrl_policy = empty_policy(&ctrl_program);
-    let ctrl_report = passed(
-        &ctrl_program,
-        &ctrl_policy,
+    //     converting ONLY secret.pub_val when secret.sec is secret MUST stay ALLOWED,
+    //     while converting secret.sec in the exact same flow_app reports Violated!
+    assert_flow_case_with_control(
+        "public sibling conversion vs secret conversion",
         Profile::Legacy,
-        &rec_sec_contract,
+        "text",
+        "trunc(value_or(number(secret.sec), 0))",
+        "trunc(value_or(number(secret.pub_val), 0))",
+        "number",
+        &rule,
     );
-    assert_eq!(status(&ctrl_report, "no_leak"), RuleStatus::Passed);
+
+    // 11. Zone-aware Date::from_instant presence channel (web-uix-1):
+    //     has_value(Day::from_instant(secret.sec, Zone::literal("utc"))) -> sink: VIOLATION DETECTED
+    assert_flow_case_with_control(
+        "Moment -> has_value(Day::from_instant(secret.sec, utc))",
+        Profile::Uix1,
+        "Moment",
+        r#"has_value(Day::from_instant(secret.sec, Zone::literal("utc")))"#,
+        r#"has_value(Day::from_instant(Moment::literal("2024-07-01T00:00:00.000Z"), Zone::literal("utc")))"#,
+        "bool",
+        &rule,
+    );
 }
 
 // ============================================================================
@@ -1368,10 +1819,10 @@ fn cross_runtime_comprehensive_app_js_and_wasm_parity() {
                 derive d_epoch: number = epoch_ms(moment_v);
                 derive d_from_epoch: option<Moment> = Moment::from_epoch_ms(d_epoch);
                 derive d_day_utc: Day = Day::from_instant_utc(moment_v);
-                derive d_day_ny: Day = Day::from_instant(moment_v, Zone::literal("America/New_York"));
+                derive d_day_ny: option<Day> = Day::from_instant(moment_v, Zone::literal("America/New_York"));
                 derive d_inst_utc: Moment = Moment::from_date_utc(day_v);
                 derive d_inst_ny: option<Moment> = Moment::from_date(day_v, Zone::literal("America/New_York"));
-                derive d_parts: DateParts = date_parts(d_day_ny);
+                derive d_parts: DateParts = date_parts(value_or(d_day_ny, day_v));
                 derive d_from_parts: option<Day> = Day::from_parts(d_parts.year, d_parts.month, d_parts.day);
                 derive d_radix_p: option<Int32> = Int32::parse_radix("-ff", 16);
                 derive d_radix_f: option<text> = format_radix(i64_v, 16);
@@ -1388,7 +1839,7 @@ fn cross_runtime_comprehensive_app_js_and_wasm_parity() {
                 derive dec_rounding: option<Rounding> = decode_json::<Rounding>(value_or(enc_rounding, raw_json));
 
                 view {{
-                    <p>{{d_fmt}} {{text(d_day_ny)}} {{text(d_parts.year)}}</p>
+                    <p>{{d_fmt}} {{text(has_value(d_day_ny))}} {{text(d_parts.year)}}</p>
                     <p>{{text(has_value(dec_order))}} {{text(has_value(dec_tag))}} {{text(has_value(dec_parts))}} {{text(has_value(dec_rounding))}}</p>
                 }}
             }}
@@ -1504,7 +1955,13 @@ fn pure_rust_conversion_engine_edge_case_parity() {
         convert::exact_number("9007199254740991"),
         Some(9_007_199_254_740_991.0)
     );
+    assert_eq!(
+        convert::exact_number("9007199254740991.0"),
+        Some(9_007_199_254_740_991.0)
+    );
     assert_eq!(convert::exact_number("9007199254740992"), None);
+    assert_eq!(convert::exact_number("9007199254740992.0"), None);
+    assert_eq!(convert::exact_number("-9007199254740992.00"), None);
     assert_eq!(convert::exact_number("0.50"), Some(0.5));
     assert_eq!(convert::exact_number("0.10"), None);
     assert_eq!(convert::approx_number("0.10"), Some(0.1));
@@ -1620,6 +2077,54 @@ fn pure_rust_conversion_engine_edge_case_parity() {
         "fall-back midnight overlap must choose earlier UTC instant"
     );
 
+    // Date::from_instant option/fixed-zone parity (P0 #1 & P2 #13):
+    // fixed_zone_offset accepts only "utc" and "[+-]HH:MM", rejecting "UTC" and "Etc/UTC",
+    // and returns None when shifting crosses 0001..=9999 year bounds.
+    assert_eq!(
+        convert::date_from_instant_zone("2024-03-10T01:00:00.000Z", "utc", &tables),
+        Some("2024-03-10".into())
+    );
+    assert_eq!(
+        convert::date_from_instant_zone("2024-03-10T01:00:00.000Z", "-02:00", &tables),
+        Some("2024-03-09".into())
+    );
+    assert_eq!(
+        convert::date_from_instant_zone("2024-03-10T23:00:00.000Z", "+02:00", &tables),
+        Some("2024-03-11".into())
+    );
+    assert_eq!(
+        convert::date_from_instant_zone("2024-03-10T01:00:00.000Z", "UTC", &tables),
+        None
+    );
+    assert_eq!(
+        convert::date_from_instant_zone("2024-03-10T01:00:00.000Z", "Etc/UTC", &tables),
+        None
+    );
+    assert_eq!(
+        convert::instant_from_date_zone("2024-03-10", "utc", &tables),
+        Some("2024-03-10T00:00:00.000Z".into())
+    );
+    assert_eq!(
+        convert::instant_from_date_zone("2024-03-10", "-02:00", &tables),
+        Some("2024-03-10T02:00:00.000Z".into())
+    );
+    assert_eq!(
+        convert::instant_from_date_zone("2024-03-10", "UTC", &tables),
+        None
+    );
+    assert_eq!(
+        convert::instant_from_date_zone("2024-03-10", "Etc/UTC", &tables),
+        None
+    );
+    assert_eq!(
+        convert::date_from_instant_zone("0001-01-01T00:00:00.000Z", "-01:00", &tables),
+        None
+    );
+    assert_eq!(
+        convert::date_from_instant_zone("9999-12-31T23:00:00.000Z", "+02:00", &tables),
+        None
+    );
+
     // Tier 3 radix, code points, and strict JSON integer token validation
     assert_eq!(
         convert::parse_radix("-8000000000000000", 16.0, 64, true),
@@ -1711,5 +2216,147 @@ fn wir_encodes_date_parts_canonical_field_order_and_builtin_rounding_scalar() {
         pos_day < pos_month && pos_month < pos_weekday && pos_weekday < pos_year,
         "DateParts WIR fields must be canonical alphabetical (day < month < weekday < year), got {:?}",
         (pos_day, pos_month, pos_weekday, pos_year)
+    );
+}
+
+// ============================================================================
+// 5. Review Remediation Regression Tests (P0 #2, P1 #7, P2 #15)
+// ============================================================================
+
+#[test]
+fn decode_json_retains_formatting_and_image_event_schemas_in_uix1() {
+    // P1 #7a: web-uix-1 app using ONLY decode_json::<DecimalFormat>(raw) (no other formatting calls)
+    let fmt_only_src = r#"app "DecodeDecimalFormatOnly" {
+        layout workspace;
+        type Payload = json;
+        actor main {
+            state raw: Payload = "{}";
+            derive parsed: option<DecimalFormat> = decode_json::<DecimalFormat>(raw);
+            view { <p>{text(has_value(parsed))}</p> }
+        }
+    }"#;
+    let fmt_program = parser::parse(fmt_only_src).expect("parse DecimalFormat-only app");
+    let fmt_policy = empty_policy(&fmt_program);
+    let fmt_checked = check_profile(&fmt_program, &fmt_policy, Profile::Uix1)
+        .expect("decode_json::<DecimalFormat> alone must compile cleanly in web-uix-1");
+    let fmt_artifacts = web::emit(&fmt_checked);
+    assert_eq!(ir_schema_version(&fmt_artifacts), CONVERSION_SCHEMA_VERSION);
+    let fmt_js = fmt_artifacts.files.get("app.js").expect("app.js");
+    parse_js_clean(fmt_js);
+    let fmt_cfg = extract_program_config(fmt_js);
+    assert!(
+        fmt_cfg["records"]
+            .as_object()
+            .expect("records map")
+            .contains_key("DecimalFormat"),
+        "emitted JS program metadata must retain DecimalFormat record schema"
+    );
+    let fmt_scalars = fmt_cfg["scalars"].as_object().expect("scalars map");
+    assert!(
+        fmt_scalars.contains_key("Rounding"),
+        "emitted JS program metadata must retain Rounding scalar schema"
+    );
+    assert!(
+        fmt_scalars.contains_key("Grouping"),
+        "emitted JS program metadata must retain Grouping scalar schema"
+    );
+    assert!(
+        fmt_cfg["unions"]
+            .as_object()
+            .expect("unions map")
+            .contains_key("FractionRule"),
+        "emitted JS program metadata must retain FractionRule union schema"
+    );
+
+    // P1 #7b: web-uix-1 app using ONLY decode_json::<ImageEvent>(raw) (no asset declarations)
+    let img_only_src = r#"app "DecodeImageEventOnly" {
+        layout workspace;
+        type Payload = json;
+        actor main {
+            state raw: Payload = "{}";
+            derive parsed: option<ImageEvent> = decode_json::<ImageEvent>(raw);
+            view { <p>{text(has_value(parsed))}</p> }
+        }
+    }"#;
+    let img_program = parser::parse(img_only_src).expect("parse ImageEvent-only app");
+    let img_policy = empty_policy(&img_program);
+    let img_checked = check_profile(&img_program, &img_policy, Profile::Uix1)
+        .expect("decode_json::<ImageEvent> alone must compile cleanly in web-uix-1");
+    let img_artifacts = web::emit(&img_checked);
+    assert_eq!(ir_schema_version(&img_artifacts), CONVERSION_SCHEMA_VERSION);
+    let img_js = img_artifacts.files.get("app.js").expect("app.js");
+    parse_js_clean(img_js);
+    let img_cfg = extract_program_config(img_js);
+    assert!(
+        img_cfg["records"]
+            .as_object()
+            .expect("records map")
+            .contains_key("ImageEvent"),
+        "emitted JS program metadata must retain ImageEvent record schema"
+    );
+}
+
+#[test]
+fn wir_section1_retains_fallback_rounding_scalar_on_parse_call() {
+    // P0 #2: App calling Rounding("bogus") (without decode_json) compiles through compile_wasm
+    // with Rounding present in WIR section 1 `scalars`.
+    let source = r#"app "ParseFallbackRounding" {
+        layout workspace;
+        actor main {
+            derive r: option<Rounding> = Rounding("bogus");
+            view { <p>{text(has_value(r))}</p> }
+        }
+    }"#;
+    let program = parser::parse(source).expect("parse Rounding(\"bogus\") app");
+    let policy = empty_policy(&program);
+    for profile in [Profile::Legacy, Profile::Uix1] {
+        let bundle = compile_wasm(source, &policy, profile, &WasmEmitOptions::default())
+            .unwrap_or_else(|e| panic!("compile_wasm Rounding(\"bogus\") in {profile:?}: {e}"));
+        let (_, _, section1_scalars) = read_wir_section1_scalars(&bundle.app_wir);
+        assert!(
+            section1_scalars.iter().any(|s| s == "Rounding"),
+            "WIR section 1 scalars must include Rounding for Rounding(\"bogus\") in {profile:?}; got {section1_scalars:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_arg_scalar_associated_calls_emit_type_diagnostic() {
+    // P2 #15: 0-arg Money::from_number() fails with diagnostic code "TYPE" (not "SCALAR_LITERAL"),
+    // whereas 0-arg Money::literal() still reports "SCALAR_LITERAL".
+    let zero_arg_from_num = r#"app "ZeroArgFromNum" {
+        layout workspace;
+        type Money = decimal { precision: 10; scale: 2; };
+        actor main {
+            derive m: option<Money> = Money::from_number();
+            view { <p>{text(has_value(m))}</p> }
+        }
+    }"#;
+    let p1 = parser::parse(zero_arg_from_num).expect("parse Money::from_number()");
+    let pol1 = empty_policy(&p1);
+    let err1 = check_profile(&p1, &pol1, Profile::Legacy)
+        .err()
+        .expect("0-arg Money::from_number() must fail");
+    assert_eq!(
+        err1.code, "TYPE",
+        "0-arg Money::from_number() must emit TYPE, got: {err1}"
+    );
+
+    let zero_arg_lit = r#"app "ZeroArgLit" {
+        layout workspace;
+        type Money = decimal { precision: 10; scale: 2; };
+        actor main {
+            derive m: Money = Money::literal();
+            view { <p>{text(m)}</p> }
+        }
+    }"#;
+    let p2 = parser::parse(zero_arg_lit).expect("parse Money::literal()");
+    let pol2 = empty_policy(&p2);
+    let err2 = check_profile(&p2, &pol2, Profile::Legacy)
+        .err()
+        .expect("0-arg Money::literal() must fail");
+    assert_eq!(
+        err2.code, "SCALAR_LITERAL",
+        "0-arg Money::literal() must still emit SCALAR_LITERAL, got: {err2}"
     );
 }
