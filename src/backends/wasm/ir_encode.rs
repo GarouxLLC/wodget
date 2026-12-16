@@ -832,6 +832,20 @@ fn encode_node(w: &mut BinWriter, ctx: &EncodeCtx<'_>, node: &ir::Node) -> Resul
     }
 }
 
+fn collect_named_builtin_scalar(
+    name: &str,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+) {
+    if ir_program.scalars.contains_key(name) || out.contains_key(name) {
+        return;
+    }
+    if let Some(scalar) = crate::values::scalar(program, &ast::Type::Record(name.to_owned())) {
+        out.insert(name.to_owned(), scalar.clone());
+    }
+}
+
 fn collect_type_builtin_scalars(
     ty: &ast::Type,
     program: &ast::Program,
@@ -840,7 +854,11 @@ fn collect_type_builtin_scalars(
     visiting: &mut BTreeSet<String>,
 ) {
     match ty {
-        ast::Type::List(inner) | ast::Type::Option(inner) | ast::Type::Patch(inner) => {
+        ast::Type::List(inner)
+        | ast::Type::Option(inner)
+        | ast::Type::Patch(inner)
+        | ast::Type::Outcome(inner)
+        | ast::Type::Snapshot(inner) => {
             collect_type_builtin_scalars(inner, program, ir_program, out, visiting);
         }
         ast::Type::Record(name) => {
@@ -882,6 +900,8 @@ fn collect_expr_conversion_scalars(
     ir_program: &ir::Program,
     out: &mut BTreeMap<String, Scalar>,
 ) {
+    let mut visiting = BTreeSet::new();
+    collect_type_builtin_scalars(&e.ty, program, ir_program, out, &mut visiting);
     match &e.kind {
         ir::ExprKind::Call(name, args) => {
             if name == "$decode_json" {
@@ -891,11 +911,16 @@ fn collect_expr_conversion_scalars(
                 };
                 let mut visiting = BTreeSet::new();
                 collect_type_builtin_scalars(inner, program, ir_program, out, &mut visiting);
-            } else if name.starts_with("$encode_json:")
-                && let Some(arg) = args.first()
+            } else if let Some(scalar_name) = name.strip_prefix("$encode_json:") {
+                collect_named_builtin_scalar(scalar_name, program, ir_program, out);
+                if let Some(arg) = args.first() {
+                    let mut visiting = BTreeSet::new();
+                    collect_type_builtin_scalars(&arg.ty, program, ir_program, out, &mut visiting);
+                }
+            } else if name.starts_with('$')
+                && let Some((_, scalar_name)) = name.split_once(':')
             {
-                let mut visiting = BTreeSet::new();
-                collect_type_builtin_scalars(&arg.ty, program, ir_program, out, &mut visiting);
+                collect_named_builtin_scalar(scalar_name, program, ir_program, out);
             }
             for a in args {
                 collect_expr_conversion_scalars(a, program, ir_program, out);
@@ -1132,11 +1157,16 @@ fn collect_node_conversion_scalars(
     }
 }
 
-fn collect_conversion_builtin_scalars(
+fn collect_conversion_builtin_scalars<'a>(
     ir_program: &ir::Program,
     program: &ast::Program,
+    operations: &[(&'a str, OperationKind, &'a [Invalidation], &'a ast::Type)],
 ) -> BTreeMap<String, Scalar> {
     let mut out = BTreeMap::new();
+    for (_, _, _, output_ty) in operations {
+        let mut visiting = BTreeSet::new();
+        collect_type_builtin_scalars(output_ty, program, ir_program, &mut out, &mut visiting);
+    }
     for f in &ir_program.functions {
         collect_expr_conversion_scalars(&f.body, program, ir_program, &mut out);
     }
@@ -1365,7 +1395,7 @@ fn encode_wir_inner<'a>(
     profile: super::ValueProfile,
     ir_program: &ir::Program,
     program: &ast::Program,
-    zones: Option<&BTreeMap<String, crate::values::formatting::ZoneTable>>,
+    tables: Option<&crate::values::formatting::Tables>,
     operations: impl ExactSizeIterator<
         Item = (&'a str, OperationKind, &'a [Invalidation], &'a ast::Type),
     >,
@@ -1375,9 +1405,10 @@ fn encode_wir_inner<'a>(
         program,
         ir: ir_program,
     };
+    let operations: Vec<_> = operations.collect();
 
     // 1. scalars: Vec<(str, ScalarSpec)>
-    let extra_scalars = collect_conversion_builtin_scalars(ir_program, program);
+    let extra_scalars = collect_conversion_builtin_scalars(ir_program, program, &operations);
     w.usize_u32(ir_program.scalars.len() + extra_scalars.len())?;
     for (name, spec) in &ir_program.scalars {
         w.str(name)?;
@@ -1549,7 +1580,7 @@ fn encode_wir_inner<'a>(
         w.f64(max)?;
     }
 
-    let include_zones = w.uses_zone_tables && zones.is_some_and(|z| !z.is_empty());
+    let include_zones = w.uses_zone_tables && tables.is_some_and(|t| !t.zones.is_empty());
     let needs_v9 = !w.type_table.is_empty() || include_zones;
     if needs_v9 {
         // 7. type_table: Vec<TypeSpec> (WIR v9 deduplicated conversion schemas)
@@ -1558,10 +1589,12 @@ fn encode_wir_inner<'a>(
         for encoded_ty in types {
             w.buf.extend_from_slice(&encoded_ty);
         }
-        // 8. zone_tables: Vec<ZoneTable> (WIR v9 pinned TZ transition tables)
-        if include_zones && let Some(zone_map) = zones {
-            w.usize_u32(zone_map.len())?;
-            for (name, zt) in zone_map {
+        // 8. zone_start_utc, zone_end_utc, zone_tables (WIR v9 pinned TZ transition tables)
+        if include_zones && let Some(tbl) = tables {
+            w.i64(tbl.start);
+            w.i64(tbl.end);
+            w.usize_u32(tbl.zones.len())?;
+            for (name, zt) in &tbl.zones {
                 w.str(name)?;
                 w.i32(zt.initial_offset);
                 w.slice(&zt.transitions, |w, t| {
@@ -1571,6 +1604,8 @@ fn encode_wir_inner<'a>(
                 })?;
             }
         } else {
+            w.i64(0);
+            w.i64(0);
             w.u32(0);
         }
     }
@@ -1589,10 +1624,7 @@ pub fn encode_wir(
         super::ValueProfile::Bounded,
         ir_program,
         program,
-        program
-            .formatting
-            .as_ref()
-            .map(|p| &p.artifact.tables.zones),
+        program.formatting.as_ref().map(|p| &p.artifact.tables),
         policy.operations.iter().map(|(name, op)| {
             (
                 name.as_str(),
@@ -1619,22 +1651,18 @@ pub(super) fn encode_with_profile(
     checked: &Checked<'_>,
     profile: super::ValueProfile,
 ) -> Result<Vec<u8>, Diagnostic> {
-    let zones = checked
-        .formatting
-        .as_ref()
-        .map(|a| &a.tables.zones)
-        .or_else(|| {
-            checked
-                .program
-                .formatting
-                .as_ref()
-                .map(|p| &p.artifact.tables.zones)
-        });
+    let tables = checked.formatting.as_ref().map(|a| &a.tables).or_else(|| {
+        checked
+            .program
+            .formatting
+            .as_ref()
+            .map(|p| &p.artifact.tables)
+    });
     encode_wir_inner(
         profile,
         &checked.ir,
         &checked.program,
-        zones,
+        tables,
         checked.authority.operations.iter().map(|(name, op)| {
             (
                 name.as_str(),

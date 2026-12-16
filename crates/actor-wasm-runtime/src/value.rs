@@ -419,6 +419,61 @@ pub const MAX_STR_BYTES: usize = 1_048_576;
 pub const MAX_LIST_ITEMS: usize = 8192;
 pub const MAX_RECORD_FIELDS: usize = 512;
 
+pub const MAX_WIRE_JSON_DEPTH: usize = 32;
+pub const MAX_WIRE_JSON_NODES: usize = 20_000;
+pub const MAX_WIRE_JSON_BYTES: usize = 2_000_000;
+pub const MAX_WIRE_LIST_ITEMS: usize = 1_000;
+pub const MAX_SCALAR_JSON_DEPTH: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct JsonBudget {
+    max_depth: usize,
+    max_nodes: usize,
+    max_bytes: usize,
+    max_text_bytes: usize,
+    max_list_items: usize,
+    max_record_fields: usize,
+    strict_wire_integers: bool,
+}
+
+impl JsonBudget {
+    fn for_profile(profile: ValueProfile) -> Self {
+        Self {
+            max_depth: MAX_JSON_DEPTH,
+            max_nodes: profile.limit(MAX_JSON_NODES),
+            max_bytes: profile.limit(MAX_STR_BYTES),
+            max_text_bytes: profile.limit(MAX_STR_BYTES),
+            max_list_items: profile.limit(MAX_LIST_ITEMS),
+            max_record_fields: profile.limit(MAX_RECORD_FIELDS),
+            strict_wire_integers: false,
+        }
+    }
+
+    const fn wire_conversion() -> Self {
+        Self {
+            max_depth: MAX_WIRE_JSON_DEPTH,
+            max_nodes: MAX_WIRE_JSON_NODES,
+            max_bytes: MAX_WIRE_JSON_BYTES,
+            max_text_bytes: MAX_TEXT_BYTES,
+            max_list_items: MAX_WIRE_LIST_ITEMS,
+            max_record_fields: MAX_WIRE_JSON_NODES,
+            strict_wire_integers: true,
+        }
+    }
+
+    const fn scalar_json() -> Self {
+        Self {
+            max_depth: MAX_SCALAR_JSON_DEPTH,
+            max_nodes: usize::MAX,
+            max_bytes: MAX_WIRE_JSON_BYTES,
+            max_text_bytes: MAX_WIRE_JSON_BYTES,
+            max_list_items: usize::MAX,
+            max_record_fields: usize::MAX,
+            strict_wire_integers: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,
@@ -761,9 +816,11 @@ impl ScalarSpec {
         self.normalize_for(s, ValueProfile::Bounded)
     }
 
-    pub(crate) fn normalize_for(&self, s: &str, profile: ValueProfile) -> Option<String> {
+    pub(crate) fn normalize_for(&self, s: &str, _profile: ValueProfile) -> Option<String> {
         match self {
-            Self::Json => parse_raw_json(s, true, profile).ok().map(|_| s.to_owned()),
+            Self::Json => parse_raw_json_budget(s, true, JsonBudget::scalar_json())
+                .ok()
+                .map(|_| s.to_owned()),
             Self::Text {
                 max_utf8_bytes,
                 max_utf16_units,
@@ -888,6 +945,9 @@ fn format_decimal_i128(n: i128, scale: u16) -> String {
 }
 
 fn normalize_decimal(s: &str, precision: u16, scale: u16) -> Option<String> {
+    if precision == 0 || scale > precision {
+        return None;
+    }
     if precision <= 38 {
         let val = parse_decimal_i128(s, precision, scale)?;
         return Some(format_decimal_i128(val, scale));
@@ -907,8 +967,12 @@ fn normalize_decimal(s: &str, precision: u16, scale: u16) -> Option<String> {
         return None;
     }
     let total_sig = format!("{digits}{frac}");
-    if total_sig.trim_start_matches('0').len() > usize::from(precision) {
+    let trimmed = total_sig.trim_start_matches('0');
+    if trimmed.len() > usize::from(precision) {
         return None;
+    }
+    if trimmed.is_empty() {
+        return Some(s.strip_prefix('-').unwrap_or(s).to_owned());
     }
     Some(s.to_owned())
 }
@@ -961,30 +1025,84 @@ pub(crate) fn normalize_instant(s: &str) -> Option<String> {
     if !(20..=35).contains(&s.len()) || !s.is_ascii() {
         return None;
     }
-    if !validate_date(&s[..10]) {
-        return None;
-    }
+    let (y, m, d) = date_to_ymd(&s[..10])?;
     let bytes = s.as_bytes();
     if bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
         return None;
     }
-    let h: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
+    let parse_digits = |seg: &str| {
+        if seg.bytes().all(|b| b.is_ascii_digit()) {
+            seg.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let h = parse_digits(&s[11..13])?;
+    let min = parse_digits(&s[14..16])?;
+    let sec = parse_digits(&s[17..19])?;
     if h > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let tail = &s[19..];
-    if let Some(frac) = tail.strip_suffix('Z')
-        && (frac.is_empty()
-            || (frac.starts_with('.')
-                && frac.len() > 1
-                && frac.len() <= 10
-                && frac[1..].bytes().all(|b| b.is_ascii_digit())))
-    {
-        return Some(s.to_owned());
+    let mut tail = &s[19..];
+    let mut ms = 0i64;
+    let mut extra = "";
+    if let Some(f) = tail.strip_prefix('.') {
+        let n = f.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&n) {
+            return None;
+        }
+        let digits = n.min(3);
+        ms = parse_digits(&f[..digits])? * 10i64.pow((3 - digits) as u32);
+        if n > 3 {
+            extra = f[3..n].trim_end_matches('0');
+        }
+        tail = &f[n..];
     }
-    None
+    let offset = if tail == "Z" {
+        0i64
+    } else {
+        let tb = tail.as_bytes();
+        if tb.len() != 6 || !matches!(tb[0], b'+' | b'-') || tb[3] != b':' {
+            return None;
+        }
+        let oh = parse_digits(&tail[1..3])?;
+        let om = parse_digits(&tail[4..])?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (oh * 60 + om) * if tb[0] == b'-' { -1 } else { 1 }
+    };
+    let days = ymd_to_ordinal(y, m, d);
+    let timestamp = ((days * 24 + h) * 60 + min - offset) * 60_000 + sec * 1000 + ms;
+    if timestamp < 0 || timestamp >= before_year(10_000) * 86_400_000 {
+        return None;
+    }
+    let mut days = timestamp / 86_400_000;
+    let mut low = 1i64;
+    let mut high = 10_000i64;
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if before_year(mid) <= days {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    days -= before_year(low);
+    let mut month = 1i64;
+    while days >= month_days(low, month) {
+        days -= month_days(low, month);
+        month += 1;
+    }
+    let time = timestamp % 86_400_000;
+    Some(format!(
+        "{low:04}-{month:02}-{:02}T{:02}:{:02}:{:02}.{:03}{extra}Z",
+        days + 1,
+        time / 3_600_000,
+        time / 60_000 % 60,
+        time / 1000 % 60,
+        time % 1000
+    ))
 }
 
 /// Lightweight parsed JSON AST retaining exact raw numeric lexemes (`&str`)
@@ -1014,8 +1132,8 @@ impl RawJson<'_> {
         }
     }
 
-    fn to_value(&self, depth: usize) -> Result<Value, &'static str> {
-        if depth > MAX_JSON_DEPTH {
+    fn to_value(&self, depth: usize, max_depth: usize) -> Result<Value, &'static str> {
+        if depth > max_depth {
             return Err("json depth exceeded");
         }
         match self {
@@ -1032,14 +1150,14 @@ impl RawJson<'_> {
             Self::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(item.to_value(depth + 1)?);
+                    out.push(item.to_value(depth + 1, max_depth)?);
                 }
                 Ok(Value::list(out))
             }
             Self::Object(fields) => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (k, v) in fields {
-                    out.push((k.clone(), v.to_value(depth + 1)?));
+                    out.push((k.clone(), v.to_value(depth + 1, max_depth)?));
                 }
                 Ok(Value::record(out))
             }
@@ -1056,8 +1174,9 @@ pub(crate) fn parse_json_with_profile(
     profile: ValueProfile,
     input: &str,
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(input, false, profile)?;
-    raw.to_value(0)
+    let budget = JsonBudget::for_profile(profile);
+    let raw = parse_raw_json_budget(input, false, budget)?;
+    raw.to_value(0, budget.max_depth)
 }
 
 /// Panic-free, bounded schema-directed RFC 8259 JSON decoder that preserves
@@ -1079,18 +1198,29 @@ pub(crate) fn parse_and_validate_json_with_profile(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(input, true, profile)?;
-    validate_raw_json_depth(profile, &raw, ty, scalars, 0, false)
+    let budget = JsonBudget::for_profile(profile);
+    let raw = parse_raw_json_budget(input, true, budget)?;
+    let mut nodes = 0usize;
+    validate_raw_json_depth(profile, budget, &raw, ty, scalars, 0, &mut nodes)
 }
 
-pub(crate) fn parse_and_validate_wire_json_with_profile(
-    profile: ValueProfile,
+pub(crate) fn parse_and_validate_wire_json(
     input: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(input, true, profile)?;
-    validate_raw_json_depth(profile, &raw, ty, scalars, 0, true)
+    let budget = JsonBudget::wire_conversion();
+    let raw = parse_raw_json_budget(input, true, budget)?;
+    let mut nodes = 0usize;
+    validate_raw_json_depth(
+        ValueProfile::Bounded,
+        budget,
+        &raw,
+        ty,
+        scalars,
+        0,
+        &mut nodes,
+    )
 }
 
 /// Panic-free, bounded schema-directed decoder for a host-tagged Wire v2
@@ -1125,30 +1255,33 @@ pub(crate) fn parse_and_validate_tagged_json_with_profile(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(raw_json, true, profile)?;
+    let budget = JsonBudget::for_profile(profile);
+    let raw = parse_raw_json_budget(raw_json, true, budget)?;
     let TypeSpec::Union(variants) = ty else {
         return Err("expected tagged union output schema");
     };
     let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == variant) else {
         return Err("unknown union variant");
     };
-    let validated_payload = validate_raw_json_depth(profile, &raw, payload_ty, scalars, 0, false)?;
+    let mut nodes = 0usize;
+    let validated_payload =
+        validate_raw_json_depth(profile, budget, &raw, payload_ty, scalars, 0, &mut nodes)?;
     Ok(Value::variant(variant.to_owned(), validated_payload))
 }
 
-fn parse_raw_json(
+fn parse_raw_json_budget(
     input: &str,
     reject_duplicate_keys: bool,
-    profile: ValueProfile,
+    budget: JsonBudget,
 ) -> Result<RawJson<'_>, &'static str> {
-    if input.len() > profile.limit(MAX_STR_BYTES) {
+    if input.len() > budget.max_bytes {
         return Err("json exceeds size limit");
     }
     let mut parser = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
         nodes: 0,
-        profile,
+        budget,
         reject_duplicate_keys,
     };
     parser.skip_ws();
@@ -1164,7 +1297,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
-    profile: ValueProfile,
+    budget: JsonBudget,
     reject_duplicate_keys: bool,
 }
 
@@ -1191,14 +1324,14 @@ impl<'a> JsonParser<'a> {
 
     fn bump_node(&mut self) -> Result<(), &'static str> {
         self.nodes += 1;
-        if self.nodes > self.profile.limit(MAX_JSON_NODES) {
+        if self.nodes > self.budget.max_nodes {
             return Err("json node limit exceeded");
         }
         Ok(())
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<RawJson<'a>, &'static str> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.budget.max_depth {
             return Err("json depth exceeded");
         }
         self.bump_node()?;
@@ -1338,7 +1471,7 @@ impl<'a> JsonParser<'a> {
                     .map_err(|_| "invalid utf8 in json string")?;
                 out.push_str(seg);
             }
-            if out.len() > self.profile.limit(MAX_STR_BYTES) {
+            if out.len() > self.budget.max_bytes {
                 return Err("json string too large");
             }
         }
@@ -1354,7 +1487,7 @@ impl<'a> JsonParser<'a> {
             return Ok(RawJson::List(items));
         }
         loop {
-            if items.len() >= self.profile.limit(MAX_LIST_ITEMS) {
+            if items.len() >= self.budget.max_list_items {
                 return Err("json array limit exceeded");
             }
             items.push(self.parse_value(depth)?);
@@ -1377,7 +1510,7 @@ impl<'a> JsonParser<'a> {
             return Ok(RawJson::Object(fields));
         }
         loop {
-            if fields.len() >= self.profile.limit(MAX_RECORD_FIELDS) {
+            if fields.len() >= self.budget.max_record_fields {
                 return Err("json object limit exceeded");
             }
             self.skip_ws();
@@ -1408,17 +1541,22 @@ impl<'a> JsonParser<'a> {
 
 fn validate_raw_json_depth(
     profile: ValueProfile,
+    budget: JsonBudget,
     raw: &RawJson<'_>,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
     depth: usize,
-    strict_wire_integers: bool,
+    nodes: &mut usize,
 ) -> Result<Value, &'static str> {
-    if depth > MAX_JSON_DEPTH {
+    if depth > budget.max_depth {
         return Err("schema validation depth exceeded");
     }
+    *nodes += 1;
+    if *nodes > budget.max_nodes {
+        return Err("json node limit exceeded");
+    }
     match ty {
-        TypeSpec::Any => raw.to_value(depth),
+        TypeSpec::Any => raw.to_value(depth, budget.max_depth),
         TypeSpec::Never => Err("value rejected by uninhabited type"),
         TypeSpec::Null => match raw {
             RawJson::Null => Ok(Value::Null),
@@ -1451,9 +1589,7 @@ fn validate_raw_json_depth(
             _ => Err("expected integer"),
         },
         TypeSpec::Text => match raw {
-            RawJson::Text(s) if s.len() <= profile.limit(MAX_STR_BYTES) => {
-                Ok(Value::Text(s.clone()))
-            }
+            RawJson::Text(s) if s.len() <= budget.max_text_bytes => Ok(Value::Text(s.clone())),
             _ => Err("expected text"),
         },
         TypeSpec::Scalar(name) => {
@@ -1465,10 +1601,11 @@ fn validate_raw_json_depth(
                     .normalize_for(tok, profile)
                     .map(Value::Text)
                     .ok_or("scalar validation failed"),
-                (ScalarSpec::Integer { .. }, RawJson::Text(s)) if !strict_wire_integers => spec
-                    .normalize_for(s, profile)
-                    .map(Value::Text)
-                    .ok_or("scalar validation failed"),
+                (ScalarSpec::Integer { .. }, RawJson::Text(s)) if !budget.strict_wire_integers => {
+                    spec.normalize_for(s, profile)
+                        .map(Value::Text)
+                        .ok_or("scalar validation failed")
+                }
                 (ScalarSpec::Integer { .. }, _) => Err("expected integer scalar"),
                 (_, RawJson::Text(s)) => spec
                     .normalize_for(s, profile)
@@ -1479,31 +1616,27 @@ fn validate_raw_json_depth(
         }
         TypeSpec::Option(inner) => match raw {
             RawJson::Null => Ok(Value::Null),
-            other => validate_raw_json_depth(
-                profile,
-                other,
-                inner,
-                scalars,
-                depth + 1,
-                strict_wire_integers,
-            ),
+            other => {
+                validate_raw_json_depth(profile, budget, other, inner, scalars, depth + 1, nodes)
+            }
         },
         TypeSpec::List(elem) => {
             let RawJson::List(items) = raw else {
                 return Err("expected list");
             };
-            if items.len() > profile.limit(MAX_LIST_ITEMS) {
+            if items.len() > budget.max_list_items {
                 return Err("list exceeds item limit");
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(validate_raw_json_depth(
                     profile,
+                    budget,
                     item,
                     elem,
                     scalars,
                     depth + 1,
-                    strict_wire_integers,
+                    nodes,
                 )?);
             }
             Ok(Value::list(out))
@@ -1522,14 +1655,7 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     fname.clone(),
-                    validate_raw_json_depth(
-                        profile,
-                        fval,
-                        fty,
-                        scalars,
-                        depth + 1,
-                        strict_wire_integers,
-                    )?,
+                    validate_raw_json_depth(profile, budget, fval, fty, scalars, depth + 1, nodes)?,
                 ));
             }
             Ok(Value::record(out))
@@ -1548,14 +1674,7 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     k.clone(),
-                    validate_raw_json_depth(
-                        profile,
-                        v,
-                        fty,
-                        scalars,
-                        depth + 1,
-                        strict_wire_integers,
-                    )?,
+                    validate_raw_json_depth(profile, budget, v, fty, scalars, depth + 1, nodes)?,
                 ));
             }
             Ok(Value::record(out))
@@ -1578,11 +1697,12 @@ fn validate_raw_json_depth(
             };
             let checked = validate_raw_json_depth(
                 profile,
+                budget,
                 payload,
                 payload_ty,
                 scalars,
                 depth + 1,
-                strict_wire_integers,
+                nodes,
             )?;
             Ok(Value::variant(tag.clone(), checked))
         }
@@ -1593,11 +1713,11 @@ fn validate_raw_json_depth(
                     if matches!(dk, Some("doc_text")) {
                         return Err("expected document handle, got doc_text");
                     }
-                    raw.to_value(depth)
+                    raw.to_value(depth, budget.max_depth)
                 } else if matches!(raw, RawJson::Object(_))
                     && (raw.get_field("blocks").is_some() || raw.get_field("version").is_some())
                 {
-                    raw.to_value(depth)
+                    raw.to_value(depth, budget.max_depth)
                 } else {
                     Err("expected document")
                 }
@@ -1606,12 +1726,12 @@ fn validate_raw_json_depth(
                 if raw.get_field("$doc_handle").is_some() {
                     let dk = raw.get_field("$doc_kind").and_then(RawJson::as_str);
                     if matches!(dk, None | Some("doc_text")) {
-                        raw.to_value(depth)
+                        raw.to_value(depth, budget.max_depth)
                     } else {
                         Err("expected doc_text handle")
                     }
                 } else if matches!(raw, RawJson::Text(_)) {
-                    raw.to_value(depth)
+                    raw.to_value(depth, budget.max_depth)
                 } else {
                     Err("expected doc_text")
                 }
@@ -2297,12 +2417,23 @@ pub fn exact_number_from_str(s: &str) -> Option<f64> {
         return None;
     }
     let (neg, whole, frac) = split_canonical_decimal(s)?;
+    let trimmed_frac = frac.trim_end_matches('0');
+    if trimmed_frac.is_empty() {
+        let whole_signed = if neg {
+            format!("-{whole}")
+        } else {
+            whole.to_owned()
+        };
+        let int_val = parse_exact_integer(&whole_signed)?;
+        return (-MAX_SAFE_INT_I128..=MAX_SAFE_INT_I128)
+            .contains(&int_val)
+            .then_some(if int_val == 0 { 0.0 } else { int_val as f64 });
+    }
     let n: f64 = s.parse().ok()?;
     if !n.is_finite() {
         return None;
     }
     let n = if n == 0.0 { 0.0 } else { n };
-    let trimmed_frac = frac.trim_end_matches('0');
     let mut combined = String::with_capacity(whole.len() + trimmed_frac.len());
     combined.push_str(whole);
     combined.push_str(trimmed_frac);
@@ -2670,9 +2801,9 @@ pub fn date_from_ymd_f64(y: f64, m: f64, d: f64) -> Option<String> {
     Some(format!("{yi:04}-{mi:02}-{:02}", d as i64))
 }
 
-/// Fixed offset lookup matching `src/values/formatting/calendar.rs` plus `UTC`/`Etc/UTC`.
+/// Fixed offset lookup matching `src/values/formatting/calendar.rs` (`"utc"` and `[+-]HH:MM` only).
 pub fn fixed_zone_offset(zone: &str) -> Option<i32> {
-    if matches!(zone, "utc" | "UTC" | "Etc/UTC") {
+    if zone == "utc" {
         return Some(0);
     }
     let bytes = zone.as_bytes();
@@ -2696,6 +2827,9 @@ pub fn zone_offset_at_utc(zone: &str, utc_sec: i64, tables: &[ZoneTable]) -> Opt
         return Some(off);
     }
     let zt = tables.iter().find(|t| t.name == zone)?;
+    if utc_sec < zt.start_utc || utc_sec >= zt.end_utc {
+        return None;
+    }
     let idx = zt.transitions.partition_point(|t| t.at <= utc_sec);
     Some(if idx == 0 {
         zt.initial_offset
@@ -2712,7 +2846,8 @@ pub fn date_in_zone(ts: &str, zone: &str, tables: &[ZoneTable]) -> Option<String
 }
 
 /// Resolves local midnight `YYYY-MM-DD 00:00:00` in `zone` to canonical UTC instant.
-/// Returns `None` on DST spring-forward gap; chooses earlier UTC instant on fall-back overlap.
+/// Returns `None` on DST spring-forward gap or out-of-range IANA table window;
+/// chooses earlier UTC instant on fall-back overlap.
 pub fn instant_in_zone(d: &str, zone: &str, tables: &[ZoneTable]) -> Option<String> {
     let (y, m, day) = date_to_ymd(d)?;
     let local_sec = (ymd_to_ordinal(y, m, day) - EPOCH_DAYS) * 86_400;
@@ -2723,18 +2858,32 @@ pub fn instant_in_zone(d: &str, zone: &str, tables: &[ZoneTable]) -> Option<Stri
         let u_min = local_sec.saturating_sub(86_400);
         let u_max = local_sec.saturating_add(86_400);
         let start_idx = zt.transitions.partition_point(|t| t.at <= u_min);
-        let end_idx = zt.transitions.partition_point(|t| t.at <= u_max);
         let mut found = None;
-        for j in start_idx..=end_idx {
+        for j in start_idx..=zt.transitions.len() {
+            let start = if j == 0 {
+                zt.start_utc
+            } else {
+                zt.transitions[j - 1].at
+            };
+            if start > u_max {
+                break;
+            }
+            let end = if j < zt.transitions.len() {
+                zt.transitions[j].at
+            } else {
+                zt.end_utc
+            };
             let off = if j == 0 {
                 zt.initial_offset
             } else {
                 zt.transitions[j - 1].offset
             };
             let candidate = local_sec.checked_sub(i64::from(off))?;
-            let lo_ok = j == 0 || candidate >= zt.transitions[j - 1].at;
-            let hi_ok = j >= zt.transitions.len() || candidate < zt.transitions[j].at;
-            if lo_ok && hi_ok {
+            if candidate >= start
+                && candidate < end
+                && candidate >= zt.start_utc
+                && candidate < zt.end_utc
+            {
                 found = Some(candidate);
                 break;
             }
@@ -2829,26 +2978,38 @@ pub fn format_radix_int(val: i128, radix_num: f64) -> Option<String> {
     (out.len() <= MAX_TEXT_BYTES).then_some(out)
 }
 
-/// Schema-directed JSON serialization matching `src/values/wire.rs` (including
-/// raw unquoted integer JSON tokens for `ScalarSpec::Integer`), enforcing
-/// `ValueProfile` depth, node, list, and byte limits without ever panicking.
-pub fn encode_typed_json_with_profile(
-    profile: ValueProfile,
+/// Schema-directed wire-JSON serialization matching `src/values/wire.rs`
+/// (including raw unquoted integer JSON tokens for `ScalarSpec::Integer`),
+/// always enforcing wire conversion depth (32), node (20,000), list (1,000),
+/// plain text (4,096B), and byte (2,000,000B) budgets without ever panicking.
+pub fn encode_typed_json_wire(
     val: &Value,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<String, &'static str> {
+    let budget = JsonBudget::wire_conversion();
     let mut out = String::new();
     let mut nodes = 0usize;
-    encode_typed_json_depth(profile, val, ty, scalars, 0, &mut nodes, &mut out)?;
-    if out.len() > profile.limit(MAX_STR_BYTES) {
+    encode_typed_json_depth(
+        ValueProfile::Bounded,
+        budget,
+        val,
+        ty,
+        scalars,
+        0,
+        &mut nodes,
+        &mut out,
+    )?;
+    if out.len() > budget.max_bytes {
         return Err("json exceeds size limit");
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_typed_json_depth(
     profile: ValueProfile,
+    budget: JsonBudget,
     val: &Value,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
@@ -2856,18 +3017,18 @@ fn encode_typed_json_depth(
     nodes: &mut usize,
     out: &mut String,
 ) -> Result<(), &'static str> {
-    if depth > MAX_JSON_DEPTH {
+    if depth > budget.max_depth {
         return Err("json depth exceeded");
     }
     *nodes += 1;
-    if *nodes > profile.limit(MAX_JSON_NODES) {
+    if *nodes > budget.max_nodes {
         return Err("json node limit exceeded");
     }
-    if out.len() > profile.limit(MAX_STR_BYTES) {
+    if out.len() > budget.max_bytes {
         return Err("json exceeds size limit");
     }
     match ty {
-        TypeSpec::Any => encode_any_json_depth(profile, val, depth, nodes, out),
+        TypeSpec::Any => encode_any_json_depth(budget, val, depth, nodes, out),
         TypeSpec::Never => Err("value rejected by uninhabited type"),
         TypeSpec::Null => {
             if val.is_null() {
@@ -2903,7 +3064,7 @@ fn encode_typed_json_depth(
             _ => Err("expected integer"),
         },
         TypeSpec::Text => match val {
-            Value::Text(s) if s.len() <= profile.limit(MAX_STR_BYTES) => {
+            Value::Text(s) if s.len() <= budget.max_text_bytes => {
                 write_json_str(out, s);
                 Ok(())
             }
@@ -2950,14 +3111,14 @@ fn encode_typed_json_depth(
                 out.push_str("null");
                 Ok(())
             } else {
-                encode_typed_json_depth(profile, val, inner, scalars, depth + 1, nodes, out)
+                encode_typed_json_depth(profile, budget, val, inner, scalars, depth + 1, nodes, out)
             }
         }
         TypeSpec::List(elem) => {
             let Value::List(items) = val else {
                 return Err("expected list");
             };
-            if items.len() > profile.limit(MAX_LIST_ITEMS) {
+            if items.len() > budget.max_list_items {
                 return Err("list exceeds item limit");
             }
             out.push('[');
@@ -2965,7 +3126,16 @@ fn encode_typed_json_depth(
                 if idx > 0 {
                     out.push(',');
                 }
-                encode_typed_json_depth(profile, item, elem, scalars, depth + 1, nodes, out)?;
+                encode_typed_json_depth(
+                    profile,
+                    budget,
+                    item,
+                    elem,
+                    scalars,
+                    depth + 1,
+                    nodes,
+                    out,
+                )?;
             }
             out.push(']');
             Ok(())
@@ -2987,7 +3157,16 @@ fn encode_typed_json_depth(
                 }
                 write_json_str(out, fname);
                 out.push(':');
-                encode_typed_json_depth(profile, fval, fty, scalars, depth + 1, nodes, out)?;
+                encode_typed_json_depth(
+                    profile,
+                    budget,
+                    fval,
+                    fty,
+                    scalars,
+                    depth + 1,
+                    nodes,
+                    out,
+                )?;
             }
             out.push('}');
             Ok(())
@@ -3009,7 +3188,7 @@ fn encode_typed_json_depth(
                 }
                 write_json_str(out, k);
                 out.push(':');
-                encode_typed_json_depth(profile, v, fty, scalars, depth + 1, nodes, out)?;
+                encode_typed_json_depth(profile, budget, v, fty, scalars, depth + 1, nodes, out)?;
             }
             out.push('}');
             Ok(())
@@ -3033,7 +3212,16 @@ fn encode_typed_json_depth(
             out.push_str("{\"tag\":");
             write_json_str(out, tag);
             out.push_str(",\"value\":");
-            encode_typed_json_depth(profile, payload, payload_ty, scalars, depth + 1, nodes, out)?;
+            encode_typed_json_depth(
+                profile,
+                budget,
+                payload,
+                payload_ty,
+                scalars,
+                depth + 1,
+                nodes,
+                out,
+            )?;
             out.push('}');
             Ok(())
         }
@@ -3042,16 +3230,16 @@ fn encode_typed_json_depth(
 }
 
 fn encode_any_json_depth(
-    profile: ValueProfile,
+    budget: JsonBudget,
     val: &Value,
     depth: usize,
     nodes: &mut usize,
     out: &mut String,
 ) -> Result<(), &'static str> {
-    if depth > MAX_JSON_DEPTH {
+    if depth > budget.max_depth {
         return Err("json depth exceeded");
     }
-    if out.len() > profile.limit(MAX_STR_BYTES) {
+    if out.len() > budget.max_bytes {
         return Err("json exceeds size limit");
     }
     match val {
@@ -3065,36 +3253,36 @@ fn encode_any_json_depth(
             out.push_str(&format_js_number(if *n == 0.0 { 0.0 } else { *n }));
         }
         Value::Text(s) => {
-            if s.len() > profile.limit(MAX_STR_BYTES) {
+            if s.len() > budget.max_text_bytes {
                 return Err("json string too large");
             }
             write_json_str(out, s);
         }
         Value::List(items) => {
-            if items.len() > profile.limit(MAX_LIST_ITEMS) {
+            if items.len() > budget.max_list_items {
                 return Err("list exceeds item limit");
             }
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
                 *nodes += 1;
-                if *nodes > profile.limit(MAX_JSON_NODES) {
+                if *nodes > budget.max_nodes {
                     return Err("json node limit exceeded");
                 }
                 if idx > 0 {
                     out.push(',');
                 }
-                encode_any_json_depth(profile, item, depth + 1, nodes, out)?;
+                encode_any_json_depth(budget, item, depth + 1, nodes, out)?;
             }
             out.push(']');
         }
         Value::Record(fields) => {
-            if fields.len() > profile.limit(MAX_RECORD_FIELDS) {
+            if fields.len() > budget.max_record_fields {
                 return Err("record exceeds field limit");
             }
             out.push('{');
             for (idx, (k, v)) in fields.iter().enumerate() {
                 *nodes += 1;
-                if *nodes > profile.limit(MAX_JSON_NODES) {
+                if *nodes > budget.max_nodes {
                     return Err("json node limit exceeded");
                 }
                 if idx > 0 {
@@ -3102,7 +3290,7 @@ fn encode_any_json_depth(
                 }
                 write_json_str(out, k);
                 out.push(':');
-                encode_any_json_depth(profile, v, depth + 1, nodes, out)?;
+                encode_any_json_depth(budget, v, depth + 1, nodes, out)?;
             }
             out.push('}');
         }

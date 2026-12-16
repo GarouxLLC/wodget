@@ -24,6 +24,7 @@ pub const MAX_VEC_LEN: usize = 32_768;
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 pub const MAX_STR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AST_DEPTH: usize = 128;
+pub const MAX_TOTAL_ZONE_TRANSITIONS: usize = 262_144;
 
 // Error status codes (< 0).
 pub const ERR_UNINITIALIZED: i32 = -1;
@@ -99,6 +100,8 @@ pub struct ZoneTransition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneTable {
     pub name: String,
+    pub start_utc: i64,
+    pub end_utc: i64,
     pub initial_offset: i32,
     pub transitions: Vec<ZoneTransition>,
 }
@@ -863,18 +866,36 @@ impl<'a> Decoder<'a> {
     pub fn read_scalar(&mut self) -> Result<ScalarSpec, i32> {
         match self.read_u8()? {
             0 => Ok(ScalarSpec::Json),
-            1 => Ok(ScalarSpec::Text {
-                max_utf8_bytes: self.read_u32()?,
-                max_utf16_units: self.read_opt(Self::read_u32)?,
-            }),
-            2 => Ok(ScalarSpec::Integer {
-                bits: self.read_u8()?,
-                signed: self.read_bool()?,
-            }),
-            3 => Ok(ScalarSpec::Decimal {
-                precision: self.read_u16()?,
-                scale: self.read_u16()?,
-            }),
+            1 => {
+                let max_utf8_bytes = self.read_u32()?;
+                let max_utf16_units = self.read_opt(Self::read_u32)?;
+                if max_utf8_bytes == 0
+                    || max_utf8_bytes > 10_000_000
+                    || max_utf16_units.is_some_and(|u| u == 0 || u > 10_000_000)
+                {
+                    return Err(ERR_INVALID_TAG);
+                }
+                Ok(ScalarSpec::Text {
+                    max_utf8_bytes,
+                    max_utf16_units,
+                })
+            }
+            2 => {
+                let bits = self.read_u8()?;
+                let signed = self.read_bool()?;
+                if !matches!(bits, 8 | 16 | 32 | 64) {
+                    return Err(ERR_INVALID_TAG);
+                }
+                Ok(ScalarSpec::Integer { bits, signed })
+            }
+            3 => {
+                let precision = self.read_u16()?;
+                let scale = self.read_u16()?;
+                if precision == 0 || precision > 1000 || scale > precision {
+                    return Err(ERR_INVALID_TAG);
+                }
+                Ok(ScalarSpec::Decimal { precision, scale })
+            }
             4 => Ok(ScalarSpec::Date),
             5 => Ok(ScalarSpec::Instant),
             6 => Ok(ScalarSpec::Uuid),
@@ -1478,20 +1499,31 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
 
     let (type_table, zone_tables) = if version >= WIR_CONV_VERSION {
         let type_table = d.read_vec(MAX_VEC_LEN, |d2| d2.read_type_spec(0))?;
+        let zone_start_utc = d.read_i64()?;
+        let zone_end_utc = d.read_i64()?;
+        let mut total_transitions: usize = 0;
         let zone_tables = d.read_vec(MAX_VEC_LEN, |d2| {
             let name = d2.read_str()?;
             let initial_offset = d2.read_i32()?;
             if !(-86_400..=86_400).contains(&initial_offset) {
                 return Err(ERR_INVALID_TAG);
             }
-            let transitions = d2.read_vec(MAX_VEC_LEN, |d3| {
-                let at = d3.read_i64()?;
-                let offset = d3.read_i32()?;
+            let t_len = d2.read_count(MAX_VEC_LEN)?;
+            total_transitions = total_transitions
+                .checked_add(t_len)
+                .ok_or(ERR_LIMIT_EXCEEDED)?;
+            if total_transitions > MAX_TOTAL_ZONE_TRANSITIONS {
+                return Err(ERR_LIMIT_EXCEEDED);
+            }
+            let mut transitions = Vec::with_capacity(t_len.min(d2.remaining() / 12));
+            for _ in 0..t_len {
+                let at = d2.read_i64()?;
+                let offset = d2.read_i32()?;
                 if !(-86_400..=86_400).contains(&offset) {
                     return Err(ERR_INVALID_TAG);
                 }
-                Ok(ZoneTransition { at, offset })
-            })?;
+                transitions.push(ZoneTransition { at, offset });
+            }
             for pair in transitions.windows(2) {
                 if pair[1].at <= pair[0].at {
                     return Err(ERR_INVALID_TAG);
@@ -1499,10 +1531,15 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             }
             Ok(ZoneTable {
                 name,
+                start_utc: zone_start_utc,
+                end_utc: zone_end_utc,
                 initial_offset,
                 transitions,
             })
         })?;
+        if !zone_tables.is_empty() && zone_start_utc >= zone_end_utc {
+            return Err(ERR_INVALID_TAG);
+        }
         (type_table, zone_tables)
     } else {
         (Vec::new(), Vec::new())
@@ -2524,6 +2561,13 @@ pub mod encode {
         });
         if include_v9_conv_tables {
             e.write_vec(&program.type_table, |e2, ty| e2.write_type_spec(ty));
+            let (zone_start_utc, zone_end_utc) = program
+                .zone_tables
+                .first()
+                .map(|z| (z.start_utc, z.end_utc))
+                .unwrap_or((0, 0));
+            e.write_i64(zone_start_utc);
+            e.write_i64(zone_end_utc);
             e.write_vec(&program.zone_tables, |e2, z| {
                 e2.write_str(&z.name);
                 e2.write_i32(z.initial_offset);

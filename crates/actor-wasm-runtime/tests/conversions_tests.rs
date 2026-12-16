@@ -1,12 +1,19 @@
 use actor_wasm_runtime::{
     ir_bin::{
-        Actor, ERR_INVALID_TAG, Expr, Program, TypeSpec, WIR_CONV_VERSION, WIR_MAGIC,
-        WIR_PROFILE_VERSION, WIR_VERSION, ZoneTable, ZoneTransition, decode_program,
+        Actor, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, Expr, MAX_TOTAL_ZONE_TRANSITIONS, Program,
+        TypeSpec, WIR_CONV_VERSION, WIR_MAGIC, WIR_PROFILE_VERSION, WIR_VERSION, ZoneTable,
+        ZoneTransition, decode_program,
         encode::{encode_program, encode_program_v3, encode_program_v4, encode_program_v5},
     },
-    value::{MAX_LIST_ITEMS, ScalarSpec, Value, ValueProfile},
+    value::{
+        MAX_SCALAR_JSON_DEPTH, MAX_TEXT_BYTES, MAX_WIRE_JSON_BYTES, MAX_WIRE_JSON_DEPTH,
+        MAX_WIRE_LIST_ITEMS, ScalarSpec, Value, ValueProfile,
+    },
     vm::Vm,
 };
+
+const TEST_ZONE_START_UTC: i64 = -2_208_988_800; // 1900-01-01T00:00:00Z
+const TEST_ZONE_END_UTC: i64 = 4_133_980_800; // 2101-01-01T00:00:00Z
 
 fn base_actor() -> Actor {
     Actor {
@@ -195,6 +202,8 @@ fn wir_backwards_compatibility_and_v9_roundtrip() {
     ];
     let zone_tables = vec![ZoneTable {
         name: "America/New_York".to_owned(),
+        start_utc: TEST_ZONE_START_UTC,
+        end_utc: TEST_ZONE_END_UTC,
         initial_offset: -18_000,
         transitions: vec![
             ZoneTransition {
@@ -230,10 +239,12 @@ fn wir_backwards_compatibility_and_v9_roundtrip() {
         assert_eq!(dec_v9, prog_v9);
     }
 
-    // 5. Invalid v9 zone tables (bad offset or non-monotonic timestamps) are rejected cleanly.
+    // 5. Invalid v9 zone tables (bad offset, bad range, or non-monotonic timestamps) are rejected cleanly.
     let bad_offset = Program {
         zone_tables: vec![ZoneTable {
             name: "Bad/Offset".to_owned(),
+            start_utc: TEST_ZONE_START_UTC,
+            end_utc: TEST_ZONE_END_UTC,
             initial_offset: 90_000,
             transitions: vec![],
         }],
@@ -244,9 +255,26 @@ fn wir_backwards_compatibility_and_v9_roundtrip() {
         Err(ERR_INVALID_TAG)
     );
 
+    let bad_range = Program {
+        zone_tables: vec![ZoneTable {
+            name: "Bad/Range".to_owned(),
+            start_utc: 100,
+            end_utc: 100,
+            initial_offset: 0,
+            transitions: vec![],
+        }],
+        ..prog_v7.clone()
+    };
+    assert_eq!(
+        decode_program(&encode_program(&bad_range)),
+        Err(ERR_INVALID_TAG)
+    );
+
     let bad_order = Program {
         zone_tables: vec![ZoneTable {
             name: "Bad/Order".to_owned(),
+            start_utc: TEST_ZONE_START_UTC,
+            end_utc: TEST_ZONE_END_UTC,
             initial_offset: 0,
             transitions: vec![
                 ZoneTransition {
@@ -995,6 +1023,8 @@ fn tier2_calendar_and_timezone_conversions() {
     let zones = vec![
         ZoneTable {
             name: "America/New_York".to_owned(),
+            start_utc: TEST_ZONE_START_UTC,
+            end_utc: TEST_ZONE_END_UTC,
             initial_offset: -18_000,
             transitions: vec![
                 ZoneTransition {
@@ -1009,6 +1039,8 @@ fn tier2_calendar_and_timezone_conversions() {
         },
         ZoneTable {
             name: "Test/MidnightDST".to_owned(),
+            start_utc: TEST_ZONE_START_UTC,
+            end_utc: TEST_ZONE_END_UTC,
             initial_offset: -10_800,
             transitions: vec![
                 ZoneTransition {
@@ -1184,11 +1216,25 @@ fn tier2_calendar_and_timezone_conversions() {
             "$date_zone:Date",
             vec![
                 Value::Text("2024-01-15T20:00:00.000Z".into()),
-                Value::Text("Etc/UTC".into())
+                Value::Text("utc".into())
             ]
         ),
         Ok(Value::Text("2024-01-15".into()))
     );
+    // "UTC" and "Etc/UTC" are not fixed-offset aliases (matching calendar.rs).
+    for non_alias in ["UTC", "Etc/UTC"] {
+        assert_eq!(
+            eval_call(
+                &mut vm,
+                "$date_zone:Date",
+                vec![
+                    Value::Text("2024-01-15T20:00:00.000Z".into()),
+                    Value::Text(non_alias.into())
+                ]
+            ),
+            Ok(Value::Null)
+        );
+    }
 
     // $instant_zone: normal, spring-forward gap -> Null, fall-back overlap -> earlier UTC!
     assert_eq!(
@@ -1566,21 +1612,496 @@ fn tier3_radix_code_points_and_typed_json() {
         );
     }
 
-    // $encode_json enforces ValueProfile::Bounded limits (returns Null, never traps!)
-    let oversized = Value::list(vec![Value::Num(1.0); MAX_LIST_ITEMS + 1]);
+    // $encode_json / $decode_json enforce wire-JSON budgets (1000 items, 4096B text,
+    // depth 32, 20k nodes) under BOTH ValueProfile::Bounded and ValueProfile::Complete.
+    let at_limit = Value::list(vec![Value::Num(1.0); MAX_WIRE_LIST_ITEMS]);
+    let over_limit = Value::list(vec![Value::Num(1.0); MAX_WIRE_LIST_ITEMS + 1]);
+    for profile in [ValueProfile::Bounded, ValueProfile::Complete] {
+        let mut pvm = make_vm(
+            profile,
+            vec![payload_schema.clone(), list_schema.clone()],
+            vec![],
+        );
+        let enc_ok = eval_call(&mut pvm, "$encode_json:1:Json", vec![at_limit.clone()]).unwrap();
+        assert!(enc_ok.as_str().is_some());
+        let dec_ok = eval_call(&mut pvm, "$decode_json:1", vec![enc_ok]).unwrap();
+        assert_eq!(dec_ok.as_list().unwrap().len(), MAX_WIRE_LIST_ITEMS);
+
+        assert_eq!(
+            eval_call(&mut pvm, "$encode_json:1:Json", vec![over_limit.clone()]),
+            Ok(Value::Null)
+        );
+        let raw_over = format!("[{}]", vec!["1"; MAX_WIRE_LIST_ITEMS + 1].join(","));
+        assert_eq!(
+            eval_call(&mut pvm, "$decode_json:1", vec![Value::Text(raw_over)]),
+            Ok(Value::Null)
+        );
+    }
+}
+
+#[test]
+fn review_remediation_regressions() {
+    // 1. P0 #2: $parse:<missing_scalar> fails closed (Value::Null), never Value::Text.
+    let mut vm = make_vm(ValueProfile::Bounded, vec![], vec![]);
     assert_eq!(
-        eval_call(&mut vm, "$encode_json:1:Json", vec![oversized.clone()]),
+        eval_call(
+            &mut vm,
+            "$parse:Rounding",
+            vec![Value::Text("half_even".into())]
+        ),
+        Ok(Value::Text("half_even".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$parse:Rounding",
+            vec![Value::Text("bogus".into())]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$parse:MissingScalar",
+            vec![Value::Text("anything".into())]
+        ),
         Ok(Value::Null)
     );
 
-    // Under ValueProfile::Complete, oversized list encodes & decodes cleanly
-    let mut vm_complete = make_vm(
+    // 2. P0 #3: WIR Decoder rejects invalid ScalarSpec bounds & excessive aggregate transitions.
+    let base_prog = Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![base_actor()],
+        style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
+    };
+    let bad_scalars = [
+        ScalarSpec::Decimal {
+            precision: 0,
+            scale: 65_535,
+        },
+        ScalarSpec::Decimal {
+            precision: 1001,
+            scale: 2,
+        },
+        ScalarSpec::Decimal {
+            precision: 5,
+            scale: 6,
+        },
+        ScalarSpec::Integer {
+            bits: 24,
+            signed: true,
+        },
+        ScalarSpec::Integer {
+            bits: 128,
+            signed: false,
+        },
+        ScalarSpec::Text {
+            max_utf8_bytes: 0,
+            max_utf16_units: None,
+        },
+        ScalarSpec::Text {
+            max_utf8_bytes: 10_000_001,
+            max_utf16_units: None,
+        },
+        ScalarSpec::Text {
+            max_utf8_bytes: 64,
+            max_utf16_units: Some(0),
+        },
+        ScalarSpec::Text {
+            max_utf8_bytes: 64,
+            max_utf16_units: Some(10_000_001),
+        },
+    ];
+    for spec in bad_scalars {
+        let prog = Program {
+            scalars: vec![("Bad".to_owned(), spec.clone())],
+            ..base_prog.clone()
+        };
+        assert_eq!(
+            decode_program(&encode_program(&prog)),
+            Err(ERR_INVALID_TAG),
+            "expected decode rejection for {spec:?}"
+        );
+    }
+
+    // Cross-zone aggregate transition cap (> 262_144 total transitions across zones -> ERR_LIMIT_EXCEEDED).
+    let per_zone = 30_000usize;
+    let zones_needed = (MAX_TOTAL_ZONE_TRANSITIONS / per_zone) + 1; // 9 * 30_000 = 270_000 > 262_144
+    let many_transitions: Vec<ZoneTransition> = (0..per_zone)
+        .map(|i| ZoneTransition {
+            at: (i as i64) * 10,
+            offset: 0,
+        })
+        .collect();
+    let oversized_zones: Vec<ZoneTable> = (0..zones_needed)
+        .map(|i| ZoneTable {
+            name: format!("Test/Z{i}"),
+            start_utc: TEST_ZONE_START_UTC,
+            end_utc: TEST_ZONE_END_UTC,
+            initial_offset: 0,
+            transitions: many_transitions.clone(),
+        })
+        .collect();
+    let prog_many_trans = Program {
+        zone_tables: oversized_zones,
+        ..base_prog
+    };
+    assert_eq!(
+        decode_program(&encode_program(&prog_many_trans)),
+        Err(ERR_LIMIT_EXCEEDED)
+    );
+
+    // 3. P0 #4: format_date & format_time never panic on multi-byte UTF-8 inputs.
+    for non_ascii in [
+        "éééééééééé",
+        "🚀2024-01-01T12:00:00Z",
+        "日本語のテスト文字列です1234567890",
+    ] {
+        let d = eval_call(
+            &mut vm,
+            "format_date",
+            vec![Value::Text(non_ascii.into()), Value::Text("iso".into())],
+        );
+        assert_eq!(d, Ok(Value::Text(non_ascii.into())));
+        let t = eval_call(
+            &mut vm,
+            "format_time",
+            vec![
+                Value::Text(non_ascii.into()),
+                Value::Text("utc".into()),
+                Value::Text("h24".into()),
+            ],
+        );
+        assert_eq!(t, Ok(Value::Text(non_ascii.into())));
+    }
+
+    // 4. P0 #1 & P1 #10: IANA zone_start_utc..zone_end_utc clamping vs fixed-offset 0001..9999.
+    let ny_zones = vec![ZoneTable {
+        name: "America/New_York".to_owned(),
+        start_utc: TEST_ZONE_START_UTC,
+        end_utc: TEST_ZONE_END_UTC,
+        initial_offset: -18_000,
+        transitions: vec![],
+    }];
+    let mut tz_vm = make_vm(ValueProfile::Bounded, vec![], ny_zones);
+    // Out-of-bounds IANA -> Null
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$date_zone:Date",
+            vec![
+                Value::Text("1899-12-31T23:59:59.000Z".into()),
+                Value::Text("America/New_York".into())
+            ]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$date_zone:Date",
+            vec![
+                Value::Text("2101-01-01T00:00:00.000Z".into()),
+                Value::Text("America/New_York".into())
+            ]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$instant_zone:Instant",
+            vec![
+                Value::Text("1899-12-31".into()),
+                Value::Text("America/New_York".into())
+            ]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$instant_zone:Instant",
+            vec![
+                Value::Text("2101-01-01".into()),
+                Value::Text("America/New_York".into())
+            ]
+        ),
+        Ok(Value::Null)
+    );
+    // Fixed offsets work across 0001..=9999 and return Null on year 0000 / 10000 overflow
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$date_zone:Date",
+            vec![
+                Value::Text("1850-06-15T00:30:00.000Z".into()),
+                Value::Text("-01:00".into())
+            ]
+        ),
+        Ok(Value::Text("1850-06-14".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$instant_zone:Instant",
+            vec![
+                Value::Text("2500-01-01".into()),
+                Value::Text("+05:30".into())
+            ]
+        ),
+        Ok(Value::Text("2499-12-31T18:30:00.000Z".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$date_zone:Date",
+            vec![
+                Value::Text("0001-01-01T00:30:00.000Z".into()),
+                Value::Text("-01:00".into())
+            ]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$date_zone:Date",
+            vec![
+                Value::Text("9999-12-31T23:30:00.000Z".into()),
+                Value::Text("+01:00".into())
+            ]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut tz_vm,
+            "$instant_zone:Instant",
+            vec![
+                Value::Text("0001-01-01".into()),
+                Value::Text("+01:00".into())
+            ]
+        ),
+        Ok(Value::Null)
+    );
+
+    // 5. P1 #8: Wire-JSON budgets for plain Text (4096B), depth (32), and ScalarSpec::Json (depth 256, 2MB).
+    let deep_type = |depth: usize| {
+        let mut ty = TypeSpec::Number;
+        for _ in 0..depth {
+            ty = TypeSpec::List(Box::new(ty));
+        }
+        ty
+    };
+    let mut json_vm = make_vm(
         ValueProfile::Complete,
-        vec![payload_schema, list_schema],
+        vec![
+            TypeSpec::Text,
+            deep_type(MAX_WIRE_JSON_DEPTH),
+            deep_type(MAX_WIRE_JSON_DEPTH + 1),
+            TypeSpec::Scalar("Json".to_owned()),
+        ],
         vec![],
     );
-    let enc_big = eval_call(&mut vm_complete, "$encode_json:1:Json", vec![oversized]).unwrap();
-    assert!(enc_big.as_str().is_some());
-    let dec_big = eval_call(&mut vm_complete, "$decode_json:1", vec![enc_big]).unwrap();
-    assert_eq!(dec_big.as_list().unwrap().len(), MAX_LIST_ITEMS + 1);
+    // Plain Text <= 4096 passes, 4097 fails (even under Complete)
+    let ok_text = "a".repeat(MAX_TEXT_BYTES);
+    let bad_text = "a".repeat(MAX_TEXT_BYTES + 1);
+    assert_eq!(
+        eval_call(
+            &mut json_vm,
+            "$decode_json:0",
+            vec![Value::Text(format!(r#""{ok_text}""#))]
+        ),
+        Ok(Value::Text(ok_text.clone()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut json_vm,
+            "$decode_json:0",
+            vec![Value::Text(format!(r#""{bad_text}""#))]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut json_vm,
+            "$encode_json:0:Json",
+            vec![Value::Text(bad_text)]
+        ),
+        Ok(Value::Null)
+    );
+    // Depth 32 passes, depth 33 fails
+    let d32 = format!(
+        "{}1{}",
+        "[".repeat(MAX_WIRE_JSON_DEPTH),
+        "]".repeat(MAX_WIRE_JSON_DEPTH)
+    );
+    let d33 = format!(
+        "{}1{}",
+        "[".repeat(MAX_WIRE_JSON_DEPTH + 1),
+        "]".repeat(MAX_WIRE_JSON_DEPTH + 1)
+    );
+    assert_ne!(
+        eval_call(&mut json_vm, "$decode_json:1", vec![Value::Text(d32)]),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(&mut json_vm, "$decode_json:2", vec![Value::Text(d33)]),
+        Ok(Value::Null)
+    );
+    // ScalarSpec::Json accepts depth 256 and rejects depth 257 and > 2_000_000 bytes
+    let j256 = format!(
+        "{}0{}",
+        "[".repeat(MAX_SCALAR_JSON_DEPTH),
+        "]".repeat(MAX_SCALAR_JSON_DEPTH)
+    );
+    let j257 = format!(
+        "{}0{}",
+        "[".repeat(MAX_SCALAR_JSON_DEPTH + 1),
+        "]".repeat(MAX_SCALAR_JSON_DEPTH + 1)
+    );
+    assert_eq!(
+        eval_call(&mut json_vm, "$parse:Json", vec![Value::Text(j256.clone())]),
+        Ok(Value::Text(j256))
+    );
+    assert_eq!(
+        eval_call(&mut json_vm, "$parse:Json", vec![Value::Text(j257)]),
+        Ok(Value::Null)
+    );
+    let j_too_big = format!(r#""{}""#, "x".repeat(MAX_WIRE_JSON_BYTES));
+    assert_eq!(
+        eval_call(&mut json_vm, "$parse:Json", vec![Value::Text(j_too_big)]),
+        Ok(Value::Null)
+    );
+
+    // 6. P1 #9: Instant +02:00 / Z canonicalization & wide Decimal (precision: 50) "-0.00" -> "0.00".
+    let mut wide_scalars = default_scalars();
+    wide_scalars.push((
+        "HugeDec".to_owned(),
+        ScalarSpec::Decimal {
+            precision: 50,
+            scale: 2,
+        },
+    ));
+    wide_scalars.push((
+        "HugeDec0".to_owned(),
+        ScalarSpec::Decimal {
+            precision: 50,
+            scale: 0,
+        },
+    ));
+    let mut norm_vm = Vm::new(Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: wide_scalars,
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![base_actor()],
+        style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
+    });
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:Instant",
+            vec![Value::Text("2024-07-01T05:30:00+02:00".into())]
+        ),
+        Ok(Value::Text("2024-07-01T03:30:00.000Z".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:Instant",
+            vec![Value::Text("2024-07-01T03:30:00Z".into())]
+        ),
+        Ok(Value::Text("2024-07-01T03:30:00.000Z".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:Instant",
+            vec![Value::Text("2024-07-01T03:30:00.5Z".into())]
+        ),
+        Ok(Value::Text("2024-07-01T03:30:00.500Z".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:Instant",
+            vec![Value::Text("2024-07-01T03:30:00.123400Z".into())]
+        ),
+        Ok(Value::Text("2024-07-01T03:30:00.1234Z".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:Instant",
+            vec![Value::Text("0001-01-01T00:00:00+02:00".into())]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:Instant",
+            vec![Value::Text("9999-12-31T23:59:59-01:00".into())]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:HugeDec",
+            vec![Value::Text("-0.00".into())]
+        ),
+        Ok(Value::Text("0.00".into()))
+    );
+    assert_eq!(
+        eval_call(
+            &mut norm_vm,
+            "$parse:HugeDec0",
+            vec![Value::Text("-0".into())]
+        ),
+        Ok(Value::Text("0".into()))
+    );
+
+    // 7. P2 #13 & #14: exact_number at 2^53 for integer-valued decimals & $try_text finiteness.
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$exact_number",
+            vec![Value::Text("9007199254740991.0".into())]
+        ),
+        Ok(Value::Num(9_007_199_254_740_991.0))
+    );
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$exact_number",
+            vec![Value::Text("9007199254740992.0".into())]
+        ),
+        Ok(Value::Null)
+    );
+    assert_eq!(
+        eval_call(
+            &mut vm,
+            "$exact_number",
+            vec![Value::Text("-9007199254740992.00".into())]
+        ),
+        Ok(Value::Null)
+    );
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            eval_call(&mut vm, "$try_text", vec![Value::Num(non_finite)]),
+            Ok(Value::Null)
+        );
+    }
 }

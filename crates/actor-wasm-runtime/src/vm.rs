@@ -17,11 +17,11 @@ use crate::{
     value::{
         FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, MAX_SAFE_INT_F64, MAX_TEXT_BYTES,
         RoundingMode, ScalarSpec, Value, ValueProfile, civil_from_unix_seconds, date_from_ymd_f64,
-        date_in_zone, date_parts_from_str, dec_from_number, dec_rescale,
-        encode_typed_json_with_profile, epoch_ms_to_instant, exact_number_from_str,
-        format_radix_int, instant_in_zone, instant_to_epoch_ms, int_from_dec, int_from_number,
-        int_to_decimal, normalize_instant, number_to_fixed, parse_and_validate_json_with_profile,
-        parse_and_validate_tagged_json_with_profile, parse_and_validate_wire_json_with_profile,
+        date_in_zone, date_parts_from_str, dec_from_number, dec_rescale, encode_typed_json_wire,
+        epoch_ms_to_instant, exact_number_from_str, format_radix_int, instant_in_zone,
+        instant_to_epoch_ms, int_from_dec, int_from_number, int_to_decimal, normalize_instant,
+        number_to_fixed, parse_and_validate_json_with_profile,
+        parse_and_validate_tagged_json_with_profile, parse_and_validate_wire_json,
         parse_dec_lenient, parse_dec_rounded, parse_exact_integer, parse_instant_parts,
         parse_int_lenient, parse_json_number, parse_json_with_profile, parse_radix_int, push_u64,
         round_f64_to_decimal_digits, validate_date, widen_decimal, zone_offset_at_utc,
@@ -1711,13 +1711,16 @@ impl Vm {
         }
 
         if let Some(scalar_name) = name.strip_prefix("$parse:") {
-            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
-            if let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name) {
-                return Ok(spec
-                    .normalize_for(raw, self.program.value_profile)
-                    .map_or(Value::Null, Value::Text));
-            }
-            return Ok(Value::Text(raw.to_owned()));
+            let Some(raw) = vals.first().and_then(Value::as_str) else {
+                return Ok(Value::Null);
+            };
+            let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name)
+            else {
+                return Ok(Value::Null);
+            };
+            return Ok(spec
+                .normalize_for(raw, self.program.value_profile)
+                .map_or(Value::Null, Value::Text));
         }
 
         if let Some(scalar_name) = name.strip_prefix("$join:") {
@@ -2292,12 +2295,11 @@ impl Vm {
         let Some(v) = value else {
             return Value::Null;
         };
-        if let Some(spec) = self.lookup_scalar(scalar_name) {
-            spec.normalize_for(&v, self.program.value_profile)
-                .map_or(Value::Null, Value::Text)
-        } else {
-            Value::Text(v)
-        }
+        let Some(spec) = self.lookup_scalar(scalar_name) else {
+            return Value::Null;
+        };
+        spec.normalize_for(&v, self.program.value_profile)
+            .map_or(Value::Null, Value::Text)
     }
 
     fn eval_conversion_builtin(&self, name: &str, vals: &[Value]) -> Option<Result<Value, String>> {
@@ -2533,12 +2535,7 @@ impl Vm {
             let Some(raw) = vals.first().and_then(Value::as_str) else {
                 return Some(Ok(Value::Null));
             };
-            let decoded = parse_and_validate_wire_json_with_profile(
-                self.program.value_profile,
-                raw,
-                ty,
-                &self.program.scalars,
-            );
+            let decoded = parse_and_validate_wire_json(raw, ty, &self.program.scalars);
             return Some(Ok(decoded.unwrap_or(Value::Null)));
         }
 
@@ -2555,13 +2552,7 @@ impl Vm {
             let Some(val) = vals.first() else {
                 return Some(Ok(Value::Null));
             };
-            let encoded = encode_typed_json_with_profile(
-                self.program.value_profile,
-                val,
-                ty,
-                &self.program.scalars,
-            )
-            .ok();
+            let encoded = encode_typed_json_wire(val, ty, &self.program.scalars).ok();
             return Some(Ok(self.normalize_scalar_opt(scalar_name, encoded)));
         }
 
@@ -2617,6 +2608,11 @@ impl Vm {
                 Some(Ok(out))
             }
             "$try_text" => {
+                if let Some(Value::Num(n)) = vals.first()
+                    && !n.is_finite()
+                {
+                    return Some(Ok(Value::Null));
+                }
                 let s = vals
                     .first()
                     .map_or_else(String::new, Value::to_display_string);
@@ -5509,7 +5505,7 @@ fn eval_format_builtin(
         "format_date" => {
             let raw = vals.first().and_then(Value::as_str).unwrap_or("");
             let style = vals.get(1).and_then(Value::as_str).unwrap_or("iso");
-            if raw.len() < 10 {
+            if !raw.is_ascii() || raw.len() < 10 {
                 return Ok(Value::Text(raw.to_owned()));
             }
             let year = &raw[..4];
@@ -5535,7 +5531,7 @@ fn eval_format_builtin(
             {
                 (dt.hour as usize, dt.minute as usize, dt.second as usize)
             } else {
-                if raw.len() < 19 {
+                if !raw.is_ascii() || raw.len() < 19 {
                     return Ok(Value::Text(raw.to_owned()));
                 }
                 (
