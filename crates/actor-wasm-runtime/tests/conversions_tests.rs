@@ -1975,9 +1975,24 @@ fn review_remediation_regressions() {
         eval_call(&mut json_vm, "$parse:Json", vec![Value::Text(j257)]),
         Ok(Value::Null)
     );
+    // Under ValueProfile::Complete, ScalarSpec::Json lifts the byte cap (matching Rust/JS)
+    // while Bounded keeps the 2_000_000-byte cap and decode_json/encode_json stay bounded.
     let j_too_big = format!(r#""{}""#, "x".repeat(MAX_WIRE_JSON_BYTES));
     assert_eq!(
-        eval_call(&mut json_vm, "$parse:Json", vec![Value::Text(j_too_big)]),
+        eval_call(
+            &mut json_vm,
+            "$parse:Json",
+            vec![Value::Text(j_too_big.clone())]
+        ),
+        Ok(Value::Text(j_too_big.clone()))
+    );
+    let mut bounded_json_vm = make_vm(ValueProfile::Bounded, vec![], vec![]);
+    assert_eq!(
+        eval_call(
+            &mut bounded_json_vm,
+            "$parse:Json",
+            vec![Value::Text(j_too_big)]
+        ),
         Ok(Value::Null)
     );
 

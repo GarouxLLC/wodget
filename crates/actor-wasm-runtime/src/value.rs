@@ -461,12 +461,13 @@ impl JsonBudget {
         }
     }
 
-    const fn scalar_json() -> Self {
+    fn scalar_json(profile: ValueProfile) -> Self {
+        let max_bytes = profile.limit(MAX_WIRE_JSON_BYTES);
         Self {
             max_depth: MAX_SCALAR_JSON_DEPTH,
             max_nodes: usize::MAX,
-            max_bytes: MAX_WIRE_JSON_BYTES,
-            max_text_bytes: MAX_WIRE_JSON_BYTES,
+            max_bytes,
+            max_text_bytes: max_bytes,
             max_list_items: usize::MAX,
             max_record_fields: usize::MAX,
             strict_wire_integers: false,
@@ -816,9 +817,9 @@ impl ScalarSpec {
         self.normalize_for(s, ValueProfile::Bounded)
     }
 
-    pub(crate) fn normalize_for(&self, s: &str, _profile: ValueProfile) -> Option<String> {
+    pub(crate) fn normalize_for(&self, s: &str, profile: ValueProfile) -> Option<String> {
         match self {
-            Self::Json => parse_raw_json_budget(s, true, JsonBudget::scalar_json())
+            Self::Json => parse_raw_json_budget(s, true, JsonBudget::scalar_json(profile))
                 .ok()
                 .map(|_| s.to_owned()),
             Self::Text {

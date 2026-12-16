@@ -2404,6 +2404,10 @@ fn program_or_ir_uses_type(program: &Program, ir: &crate::ir::Program, target: &
             .iter()
             .flat_map(|d| &d.fields)
             .any(|f| type_mentions_name(&f.ty, target))
+        || program
+            .queries
+            .iter()
+            .any(|q| type_mentions_name(&q.input, target) || type_mentions_name(&q.output, target))
         || program.operations.iter().any(|op| {
             type_mentions_name(&op.input, target) || type_mentions_name(&op.output, target)
         })
@@ -2425,10 +2429,17 @@ fn program_or_ir_uses_type(program: &Program, ir: &crate::ir::Program, target: &
                     .iter()
                     .flat_map(|act| &act.parameters)
                     .any(|p| type_mentions_name(&p.ty, target))
+                || a.interactions.iter().any(|i| {
+                    type_mentions_name(&i.source, target) || type_mentions_name(&i.target, target)
+                })
         })
         || program.components.iter().any(|c| {
             c.props.iter().any(|p| type_mentions_name(&p.ty, target))
                 || c.events.iter().any(|p| type_mentions_name(&p.ty, target))
+                || c.slots
+                    .iter()
+                    .flat_map(|s| &s.parameters)
+                    .any(|p| type_mentions_name(&p.ty, target))
                 || c.state
                     .iter()
                     .any(|s| type_mentions_name(&s.field.ty, target))

@@ -369,10 +369,10 @@ admission, including denying `print_page`):
   supports host-trusted injected JS capabilities (`kind: "js"`, deeply frozen
   args, one-shot brokered `ctx.transport.fetch`, and `broker_check_data` return
   checks).
-- **Closed applicability, expanded 325-pin source inventory, and claim hygiene:**
+- **Closed applicability, expanded 327-pin source inventory, and claim hygiene:**
   `build_manifest_checked` classifies every WASM bundle's `fetch_profile` via
   `fetch_profile::build_wasm_report` / `classify_wasm_checked` against the
-  325-pin `verification/actor-fetch/runtime-sources.json` inventory covering
+  327-pin `verification/actor-fetch/runtime-sources.json` inventory covering
   `src/**`, `crates/{flow-kernel-checked,fetch-boundary-checked}/{src/**,Cargo.toml,Cargo.lock}`,
   `crates/{actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/{src/**,Cargo.toml,Cargo.lock}`,
   root manifests/toolchain, and pinned `vendor/ses-2.3.0.umd.min.js` +
