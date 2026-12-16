@@ -124,5 +124,208 @@ function wireEncode(v,t){
  function write(v,t){if(t.patch)return '{'+Object.keys(v).map(k=>JSON.stringify(k)+':'+write(own(v,k),program.records[t.patch.record][k])).join(',')+'}';if(t.option)return v===null?'null':write(v,t.option);if(t.list)return '['+v.map(v=>write(v,t.list)).join(',')+']';if(t.record&&program.scalars[t.record]?.kind==='integer')return v;if(t.record&&program.unions[t.record])return '{"tag":'+JSON.stringify(v.tag)+',"value":'+write(v.value,program.unions[t.record][v.tag])+'}';if(t.record&&program.records[t.record])return '{'+Object.entries(program.records[t.record]).map(([k,t])=>JSON.stringify(k)+':'+write(v[k],t)).join(',')+'}';return JSON.stringify(v);}
  const raw=write(v,t);if(utf8(raw)>__IFC_LIMIT_value_bytes__)fail('VALUE_REJECTED');return raw;
 }
+function f64Parts(x){
+ const dv=new DataView(new ArrayBuffer(8));dv.setFloat64(0,x,false);
+ const hi=dv.getUint32(0,false),lo=dv.getUint32(4,false);
+ const sign=(hi>>>31)!==0,expBits=(hi>>>20)&0x7ff,frac=(BigInt(hi&0xfffff)<<32n)|BigInt(lo);
+ if(expBits===0){if(frac===0n)return {sign,m:0n,e:0};let m=frac,e=-1074;while((m&1n)===0n){m>>=1n;e++;}return {sign,m,e};}
+ let m=(1n<<52n)|frac,e=expBits-1075;while((m&1n)===0n){m>>=1n;e++;}return {sign,m,e};
+}
+function roundDiv(num,den,mode){
+ const q=num/den,r=num%den;
+ if(mode==='exact')return r===0n?q:null;
+ if(mode==='down')return q;
+ const twice=r*2n;
+ if(mode==='half_up')return twice>=den?q+1n:q;
+ if(mode==='half_even')return twice>den||(twice===den&&q%2n===1n)?q+1n:q;
+ return null;
+}
+function f64ToScaledInt(n,scale,mode){
+ if(typeof n!=='number'||!Number.isFinite(n))return null;
+ if(mode!=='half_even'&&mode!=='half_up'&&mode!=='down'&&mode!=='exact')return null;
+ const f=f64Parts(n);if(f.m===0n)return 0n;
+ const p=f.e+scale,num=f.m*(5n**BigInt(scale));
+ const q=p>=0?(num<<BigInt(p)):roundDiv(num,1n<<BigInt(-p),mode);
+ if(q===null)return null;
+ return q===0n?0n:(f.sign?-q:q);
+}
+function convBeforeYear(y){const n=y-1;return 365*n+Math.floor(n/4)-Math.floor(n/100)+Math.floor(n/400);}
+function convMonthDays(y,m){return m===2?(y%4===0&&(y%100!==0||y%400===0)?29:28):(m===4||m===6||m===9||m===11?30:31);}
+function parseDecRaw(d){
+ if(typeof d!=='string')return null;
+ const m=/^(-?)(0|[1-9][0-9]*)(?:\.([0-9]+))?$/.exec(d);if(!m)return null;
+ const frac=m[3]??'';return {neg:m[1]==='-',abs:BigInt(m[2]+frac),scale:frac.length};
+}
+function convertValue(op,args){
+ if(!Array.isArray(args))fail('TYPE_DENIED');
+ const [a,b,c,d]=args;
+ if(op==='parse_number'){
+   if(typeof a!=='string'||a.length>__IFC_LIMIT_text_bytes__||!/^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$/.test(a))return null;
+   const n=Number(a);return Number.isFinite(n)?(n===0?0:n):null;
+ }
+ if(op==='parse_bool')return a==='true'?true:a==='false'?false:null;
+ if(op==='to_number'){const n=typeof a==='number'?a:Number(a);if(!Number.isFinite(n))fail('VALUE_REJECTED');return n===0?0:n;}
+ if(op==='approx_number'){const n=Number(a);if(!Number.isFinite(n))fail('VALUE_REJECTED');return n===0?0:n;}
+ if(op==='exact_number'){
+   if(typeof a!=='string')return null;
+   if(!a.includes('.')){
+     if(!/^-?(?:0|[1-9][0-9]*)$/.test(a)||a.length>39)return null;
+     const bi=BigInt(a);if(bi<-9007199254740991n||bi>9007199254740991n)return null;
+     const n=Number(bi);return n===0?0:n;
+   }
+   const m=/^(-?)(0|[1-9][0-9]*)\.([0-9]+)$/.exec(a);if(!m)return null;
+   const n=Number(a);if(!Number.isFinite(n))return null;
+   const neg=m[1]==='-',scale=m[3].length,decAbs=BigInt(m[2]+m[3]);
+   if(decAbs===0n)return 0;
+   const f=f64Parts(n);if(f.sign!==neg)return null;
+   const p10=10n**BigInt(scale);
+   const eq=f.e>=0?decAbs===(f.m<<BigInt(f.e))*p10:(decAbs<<BigInt(-f.e))===f.m*p10;
+   return eq?(n===0?0:n):null;
+ }
+ if(op==='from_number'){
+   const t=program.scalars[a];if(!t||t.kind!=='integer')return null;
+   if(typeof b!=='number'||!Number.isFinite(b)||Math.trunc(b)!==b||!Number.isSafeInteger(b))return null;
+   return scalarParse(a,b===0?'0':BigInt(b).toString());
+ }
+ if(op==='int_to_dec'){
+   const t=program.scalars[a];if(!t||t.kind!=='decimal'||typeof b!=='string'||!/^-?(?:0|[1-9][0-9]*)$/.test(b)||b.length>39)return null;
+   return scalarParse(a,decimalFormat(BigInt(b)*(10n**BigInt(t.scale)),t.scale));
+ }
+ if(op==='widen_dec'){
+   const t=program.scalars[a];if(!t||t.kind!=='decimal'||typeof b!=='string')return null;
+   const parts=b.split('.'),frac=parts[1]??'';if(parts.length>2||frac.length>t.scale)return null;
+   const out=t.scale===0?parts[0]:parts[0]+'.'+frac.padEnd(t.scale,'0');
+   return scalarParse(a,out);
+ }
+ if(op==='dec_from_number'){
+   const t=program.scalars[a];if(!t||t.kind!=='decimal')return null;
+   const q=f64ToScaledInt(b,t.scale,c);
+   return q===null?null:scalarParse(a,decimalFormat(q,t.scale));
+ }
+ if(op==='dec_rescale'){
+   const t=program.scalars[a];if(!t||t.kind!=='decimal')return null;
+   if(c!=='half_even'&&c!=='half_up'&&c!=='down'&&c!=='exact')return null;
+   const p=parseDecRaw(b);if(!p)return null;
+   const q=p.scale<=t.scale?p.abs*(10n**BigInt(t.scale-p.scale)):roundDiv(p.abs,10n**BigInt(p.scale-t.scale),c);
+   if(q===null)return null;
+   return scalarParse(a,decimalFormat(q===0n?0n:(p.neg?-q:q),t.scale));
+ }
+ if(op==='int_from_dec'){
+   const t=program.scalars[a];if(!t||t.kind!=='integer')return null;
+   if(c!=='half_even'&&c!=='half_up'&&c!=='down'&&c!=='exact')return null;
+   const p=parseDecRaw(b);if(!p)return null;
+   const q=p.scale===0?p.abs:roundDiv(p.abs,10n**BigInt(p.scale),c);
+   if(q===null)return null;
+   return scalarParse(a,(q===0n?0n:(p.neg?-q:q)).toString());
+ }
+ if(op==='parse_int'){
+   const t=program.scalars[a];if(!t||t.kind!=='integer'||typeof b!=='string'||b.length>__IFC_LIMIT_text_bytes__)return null;
+   const m=/^([+-]?)([0-9]+)$/.exec(b.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,''));if(!m)return null;
+   const digits=m[2].replace(/^0+/,'')||'0';
+   return scalarParse(a,m[1]==='-'&&digits!=='0'?'-'+digits:digits);
+ }
+ if(op==='parse_dec'){
+   const t=program.scalars[a];if(!t||t.kind!=='decimal'||typeof b!=='string'||b.length>__IFC_LIMIT_text_bytes__)return null;
+   const m=/^([+-]?)([0-9]+)(?:\.([0-9]+))?$/.exec(b.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,''));if(!m)return null;
+   const fracRaw=m[3]??'';if(fracRaw.length>t.scale)return null;
+   const whole=m[2].replace(/^0+/,'')||'0',frac=fracRaw.padEnd(t.scale,'0');
+   const body=t.scale===0?whole:whole+'.'+frac,zero=whole==='0'&&/^0*$/.test(frac);
+   return scalarParse(a,m[1]==='-'&&!zero?'-'+body:body);
+ }
+ if(op==='parse_dec_rounded'){
+   const t=program.scalars[a];if(!t||t.kind!=='decimal'||typeof b!=='string'||b.length>__IFC_LIMIT_text_bytes__)return null;
+   if(c!=='half_even'&&c!=='half_up'&&c!=='down'&&c!=='exact')return null;
+   const m=/^([+-]?)([0-9]+)(?:\.([0-9]+))?$/.exec(b.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g,''));if(!m)return null;
+   const neg=m[1]==='-',whole=m[2].replace(/^0+/,'')||'0',fracRaw=m[3]??'';
+   if(fracRaw.length<=t.scale){
+     const frac=fracRaw.padEnd(t.scale,'0'),body=t.scale===0?whole:whole+'.'+frac,zero=whole==='0'&&/^0*$/.test(frac);
+     return scalarParse(a,neg&&!zero?'-'+body:body);
+   }
+   const kept=fracRaw.slice(0,t.scale),discarded=fracRaw.slice(t.scale),nonzero=/[1-9]/.test(discarded);
+   if(c==='exact'&&nonzero)return null;
+   let q=BigInt(whole+kept);
+   const inc=c==='half_up'?discarded[0]>='5':c==='half_even'?(discarded[0]>'5'||(discarded[0]==='5'&&(/[1-9]/.test(discarded.slice(1))||q%2n===1n))):false;
+   if(inc)q+=1n;
+   return scalarParse(a,decimalFormat(q===0n?0n:(neg?-q:q),t.scale));
+ }
+ if(op==='to_fixed'){
+   if(typeof a!=='number'||!Number.isFinite(a)||typeof b!=='number'||!Number.isSafeInteger(b)||b<0||b>20)return null;
+   const q=f64ToScaledInt(a,b,'half_even');if(q===null)return null;
+   const out=decimalFormat(q,b);return utf8(out)<=__IFC_LIMIT_text_bytes__?out:null;
+ }
+ if(op==='try_text'){
+   if(typeof a==='number'&&!Number.isFinite(a))return null;
+   const s=String(a);return s.isWellFormed()&&utf8(s)<=__IFC_LIMIT_text_bytes__?s:null;
+ }
+ if(op==='epoch_ms'){
+   if(typeof a!=='string')fail('VALUE_REJECTED');
+   const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/.exec(a);if(!m)fail('VALUE_REJECTED');
+   const y=Number(m[1]),mo=Number(m[2]),day=Number(m[3]),h=Number(m[4]),mi=Number(m[5]),s=Number(m[6]);
+   if(y<1||mo<1||mo>12||day<1||day>convMonthDays(y,mo)||h>23||mi>59||s>59)fail('VALUE_REJECTED');
+   let ordinal=convBeforeYear(y)+day-1;for(let k=1;k<mo;k++)ordinal+=convMonthDays(y,k);
+   const ms=Number((m[7]||'').slice(0,3).padEnd(3,'0'));
+   const out=((ordinal-719162)*86400+h*3600+mi*60+s)*1000+ms;
+   return out===0?0:out;
+ }
+ if(op==='from_epoch_ms'){
+   const t=program.scalars[a];if(!t||t.kind!=='instant')return null;
+   let ms;
+   if(typeof b==='number'){if(!Number.isSafeInteger(b))return null;ms=b;}
+   else if(typeof b==='string'){if(!/^-?(?:0|[1-9][0-9]*)$/.test(b)||b.length>39)return null;const bi=BigInt(b);if(bi<-62135596800000n||bi>253402300799999n)return null;ms=Number(bi);}
+   else return null;
+   if(ms<-62135596800000||ms>253402300799999)return null;
+   const total=ms+62135596800000;let days=Math.floor(total/86400000);const time=total-days*86400000;
+   let low=1,high=10000;while(low+1<high){const mid=(low+high)>>>1;if(convBeforeYear(mid)<=days)low=mid;else high=mid;}
+   days-=convBeforeYear(low);let month=1;while(days>=convMonthDays(low,month)){days-=convMonthDays(low,month);month++;}
+   return String(low).padStart(4,'0')+'-'+String(month).padStart(2,'0')+'-'+String(days+1).padStart(2,'0')+'T'+String(Math.floor(time/3600000)).padStart(2,'0')+':'+String(Math.floor(time/60000)%60).padStart(2,'0')+':'+String(Math.floor(time/1000)%60).padStart(2,'0')+'.'+String(time%1000).padStart(3,'0')+'Z';
+ }
+ if(op==='date_parts'){
+   if(typeof a!=='string'||a.length!==10||!/^\d{4}-\d{2}-\d{2}$/.test(a))fail('VALUE_REJECTED');
+   const year=Number(a.slice(0,4)),month=Number(a.slice(5,7)),day=Number(a.slice(8));
+   if(year<1||month<1||month>12||day<1||day>convMonthDays(year,month))fail('VALUE_REJECTED');
+   let ordinal=convBeforeYear(year)+day-1;for(let k=1;k<month;k++)ordinal+=convMonthDays(year,k);
+   return harden({year,month,day,weekday:(ordinal%7)+1});
+ }
+ if(op==='date_from_parts'){
+   const t=program.scalars[a];if(!t||t.kind!=='date')return null;
+   if(!Number.isSafeInteger(b)||!Number.isSafeInteger(c)||!Number.isSafeInteger(d))return null;
+   if(b<1||b>9999||c<1||c>12||d<1||d>convMonthDays(b,c))return null;
+   return String(b).padStart(4,'0')+'-'+String(c).padStart(2,'0')+'-'+String(d).padStart(2,'0');
+ }
+ if(op==='parse_radix'){
+   const t=program.scalars[a];if(!t||t.kind!=='integer')return null;
+   if(typeof b!=='string'||b.length===0||b.length>__IFC_LIMIT_text_bytes__)return null;
+   if(c!==2&&c!==8&&c!==10&&c!==16)return null;
+   const neg=b[0]==='-',digits=neg?b.slice(1):b;if(digits.length===0)return null;
+   const r=BigInt(c);let acc=0n;
+   for(let i=0;i<digits.length;i++){
+     const ch=digits.charCodeAt(i);let dg=-1;
+     if(ch>=48&&ch<=57)dg=ch-48;else if(ch>=97&&ch<=102)dg=ch-87;else if(ch>=65&&ch<=70)dg=ch-55;
+     if(dg<0||dg>=c)return null;
+     acc=acc*r+BigInt(dg);if(acc>=18446744073709551616n)return null;
+   }
+   return scalarParse(a,(acc===0n?0n:(neg?-acc:acc)).toString());
+ }
+ if(op==='format_radix'){
+   if(b!==2&&b!==8&&b!==10&&b!==16)return null;
+   let bi;
+   if(typeof a==='number'){if(!Number.isSafeInteger(a))return null;bi=a===0?0n:BigInt(a);}
+   else if(typeof a==='string'){if(!/^-?(?:0|[1-9][0-9]*)$/.test(a)||a.length>39)return null;bi=BigInt(a);}
+   else return null;
+   const out=bi.toString(b);return utf8(out)<=__IFC_LIMIT_text_bytes__?out:null;
+ }
+ if(op==='code_point_at'){
+   if(typeof a!=='string'||typeof b!=='number'||!Number.isSafeInteger(b)||b<0)return null;
+   let i=0;for(const ch of a){if(i===b)return ch.codePointAt(0);i++;}
+   return null;
+ }
+ if(op==='from_code_point'){
+   if(typeof a!=='number'||!Number.isSafeInteger(a)||a<0||a>0x10ffff||(a>=0xd800&&a<=0xdfff))return null;
+   return String.fromCodePoint(a);
+ }
+ fail('TYPE_DENIED');
+}
+function decodeJson(raw,t){try{return typed(wireDecode(wireParse(raw),t),t);}catch{return null;}}
+function encodeJson(v,t,alias){try{const raw=wireEncode(v,t);return scalarParse(alias,raw);}catch{return null;}}
 "#
 );
