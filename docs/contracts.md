@@ -94,6 +94,64 @@ whole-compiler proof or noninterference claim.
   evaluation starts with a fresh budget while unrelated expressions omit
   `$run`. Flow-contract lowering evaluates shared bodies with per-call-site
   symbolic arguments.
+- **Deterministic Tier 1–3 type conversions (Option C — Hybrid):** Pure,
+  deterministic conversions between native primitives (`number`, `text`, `bool`)
+  and external/wire named scalars (`integer`, `decimal`, `date`, `instant`,
+  bounded `text`, `enum`, `uuid`, `json`) share one reference specification in
+  `src/values/convert.rs` with zero IO, locale, or ambient clock access:
+  - *Lossless vs. explicit lossy/rounded semantics:* `number(x)` is infallible
+    only for `integer` scalars with `bits <= 32` or scale-0 `decimal` scalars
+    with `precision <= 15` (plus identity `number(n)` and strict JSON-number
+    parsing `number(text) -> option<number>`). Wide integers (such as 64-bit)
+    and scaled/wide decimals require `exact_number(x) -> option<number>` (exact
+    IEEE-754 binary64 representation, `|n| <= 2^53 - 1` for integers and exact
+    dyadic rationals for decimals) or `approx_number(x) -> number`
+    (round-to-nearest-even). Integer/decimal narrowing, `number -> decimal`, and
+    decimal rescaling require explicit `Rounding` (`half_even`, `half_up`,
+    `down`, `exact`) via associated calls (`Dec::from_number`, `Dec::rescale`,
+    `Int::from_decimal`). Tier 2 adds lenient human-input parsing (`Int::parse`,
+    `Dec::parse`, `Dec::parse_rounded`), `to_fixed`, `web-uix-1`
+    `format_number`, safe bounded text narrowing `try_text` (`option<text>`
+    against `text_bytes()`), `epoch_ms` / `Instant::from_epoch_ms`, UTC and
+    zone-aware date/instant conversions (`Date::from_instant_utc`,
+    `Instant::from_date_utc`, and `web-uix-1` `Date::from_instant` /
+    `Instant::from_date` over pinned zone tables with DST gap rejection and
+    earlier-instant overlap resolution), and `date_parts` / `Date::from_parts`.
+    Tier 3 adds radix (`2`, `8`, `10`, `16`) integer parsing/formatting,
+    Unicode scalar `code_point_at` / `from_code_point` (rejecting surrogates),
+    and `Wire`-constrained `decode_json::<T>` (rejecting non-`Wire` and
+    top-level `option<T>` targets) / `Json::encode`.
+  - *Non-reserving fallback built-in precedence:* New conversion free-function
+    names (`exact_number`, `approx_number`, `trunc`, `to_fixed`,
+    `format_number`, `try_text`, `epoch_ms`, `date_parts`, `format_radix`,
+    `code_point_at`, `from_code_point`, `decode_json`) are not reserved, so
+    author-declared `fn` definitions keep precedence. `DateParts`
+    (`{year, month, day, weekday: number}`) is a non-reserving fallback built-in
+    record (materialized in `Checked.schemas` only when referenced and not
+    shadowed by an author type), and `Rounding` is a non-reserving fallback
+    built-in scalar in `web-legacy` (complementing its UIX-13 definition in
+    `web-uix-1`).
+  - *Version gating and schema retention:* Emitted IR selects
+    `CONVERSION_SCHEMA_VERSION` (`58`) or `PN_CONVERSION_SCHEMA_VERSION` (`59`)
+    (`src/language/ir.rs`, `src/language/check.rs`) only when a Tier 1–3
+    conversion call is present, keeping prior schema versions unchanged
+    otherwise; reachable runtime schema selection
+    (`src/backends/web/runtime_schemas.rs`) retains imported target scalars and
+    legacy fallback `Rounding` referenced by conversion calls. On the WASM
+    target, `src/backends/wasm/ir_encode.rs` upgrades `app.wir` to `WIR1` v9
+    (`WIR_CONV_VERSION = 9`) with trailing `type_table` (deduplicated
+    `TypeSpec` schemas for `$decode_json:<idx>` / `$encode_json:<idx>:<scalar>`)
+    and `zone_tables` (pinned TZ transition tables for zoned conversions and
+    formatting) only when JSON or TZ tables are needed, while
+    `crates/actor-wasm-runtime/src/ir_bin.rs` retains full backwards
+    compatibility for `WIR1` v1..v8 binaries.
+  - *Dual WASM / Classic JS parity and C1 scope:* Both the WebAssembly actor VM
+    (`crates/actor-wasm-runtime/src/{value.rs,vm.rs}`) and the Classic JS + SES
+    runtime (`src/backends/web/javascript.rs`, `src/values/javascript.rs`,
+    `src/values/formatting/javascript.rs`, `src/runtime/authority.rs`) implement
+    identical deterministic semantics under `LAB-049`. All conversion contracts
+    are C1 test evidence only and carry no formal proof or noninterference
+    claim.
 
 ## Provider-neutral targets (`pn2`)
 

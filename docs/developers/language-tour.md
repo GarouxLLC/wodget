@@ -62,6 +62,51 @@ results in both match forms; expression arm result types must agree. See the
 Functions are pure and receive values
 explicitly; they do not acquire an actor's capabilities implicitly.
 
+### Converting between primitives and named scalars
+
+Provider contracts frequently use named scalars (`Int32`, `Int64`, `Money`,
+`NoteBody`, `Day`, `Moment`, `Payload`) alongside native `number`, `text`, and
+`bool`. Conversions are explicit, deterministic, and fail closed through
+`option<T>` when a value cannot be represented safely:
+
+```ifc
+type Int32 = integer { bits: 32; signed: true; };
+type Int64 = integer { bits: 64; signed: true; };
+type Money = decimal { precision: 18; scale: 2; };
+type NoteBody = text { max_utf8_bytes: 16384; };
+type Day = date;
+type Moment = instant;
+type Payload = json;
+record Entry { id: Int32; amount: Money; }
+
+// Inside an actor with state i32: Int32, i64: Int64, n: number,
+// raw: text, note: NoteBody, ts: Moment, payload: Payload, z: Zone:
+derive qty: number = number(i32);                         // infallible (<= 32-bit int)
+derive exact_id: option<number> = exact_number(i64);      // exact iff |n| <= 2^53 - 1
+derive approx_id: number = approx_number(i64);            // explicit IEEE-754 rounding
+derive price: option<Money> = Money::from_number(n, Rounding::literal("half_even"));
+derive parsed_qty: option<Int32> = Int32::parse(raw);     // lenient whitespace/sign/zeros
+derive parsed_amt: option<Money> = Money::parse(raw);     // rejects excess fraction digits
+derive preview: option<text> = try_text(note);            // null if > 4096 UTF-8 bytes
+derive ms: number = epoch_ms(ts);                         // Unix epoch milliseconds
+derive rebuilt: option<Moment> = Moment::from_epoch_ms(ms);
+derive utc_day: Day = Day::from_instant_utc(ts);
+derive local_day: Day = Day::from_instant(ts, z);         // web-uix-1 pinned Zone tables
+derive parts: DateParts = date_parts(utc_day);            // { year, month, day, weekday }
+derive hex: option<text> = format_radix(i32, 16);         // bases 2, 8, 10, 16
+derive cp: option<number> = code_point_at(raw, 0);        // Unicode scalar value
+derive decoded: option<Entry> = decode_json::<Entry>(payload);
+```
+
+Narrowing or rescaling a decimal (`Money::rescale`), rounding human input
+(`Money::parse_rounded`), and converting decimals to integers
+(`Int32::from_decimal`) all require an explicit `Rounding` mode (`half_even`,
+`half_up`, `down`, or `exact`). `decode_json::<T>` and `Payload::encode` accept
+only `Wire` types (rejecting handles such as `document` or `anchor`, and
+rejecting top-level `option<T>` on `decode_json`). See
+[Explicit type conversions](language.md#explicit-type-conversions-tiers-13) for
+every signature and fallback precedence rule.
+
 ## 2. Actors own authority; components reuse UI
 
 An **actor** owns state, resources, actions and a view. Its `reads` and `uses`

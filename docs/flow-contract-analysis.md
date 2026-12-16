@@ -255,7 +255,7 @@ In this table "every part of" is a `flatten` step and "as a whole" is a
 | `join` | Ordinary builtin-call lowering retains every part of the elements and separator |
 | `match` expression, option `Some` binding | Variant precise in each arm; the scrutinee as a whole is a control dependency of every arm |
 | Operators, unary operators, non-record field reads | Every part of each operand |
-| Builtin calls | Every part of every argument, except `value_or(option, fallback)` (keeps the fields of both; the option as a whole decides which) and `has_value(option)` (the option as a whole) |
+| Builtin calls | Every part of every argument (`Step::Flatten`), including all Tier 1–3 type conversion calls (preserving payload, lossy/projection, cross-field JSON encode/decode, secondary-argument, and `Step::Whole` option-presence/validity flows), except `value_or(option, fallback)` (keeps the fields of both; the option as a whole decides which) and `has_value(option)` (the option as a whole) |
 | `length` of a list | The list as a whole |
 | `if` expression, action `if`, view `{#if}` | The condition is a control dependency of everything written, invoked, called or bound inside |
 | Action `match`, action `for`, view `{#each}` | The scrutinee or collection as a whole is a control dependency of everything inside |
@@ -594,7 +594,7 @@ missing from the graph.
       comparison, `take_while` and `drop_while` over more than 1000 items,
       `flatten` of more than 1000 items; `fold` and `join` of more than 1000
       items; fold accumulator value limits at each step and its 100,000 nested
-      body-evaluation budget; join's result text limits (including explicit named outputs); item_at/drop index/count/result bounds; map_indexed/zip_with input/output bounds and unequal paired lengths; document_outline heading counts/label limits; and numeric style-parameter range admission. These refusals remain
+      body-evaluation budget; join's result text limits (including explicit named outputs); item_at/drop index/count/result bounds; map_indexed/zip_with input/output bounds and unequal paired lengths; document_outline heading counts/label limits; numeric style-parameter range admission; and `format_number` option/input validation (which shares the existing UIX-13 formatting refusal surface). By contrast, fallible Tier 1–3 type conversions return `option<T>` rather than throwing, so malformed or out-of-range inputs stay inside the modelled flow graph. Unmodelled runtime refusals remain
       outside the graph under limits 25/26 (owner decision retained);
     - transport refusals of a call a statement makes (`await`, `await
       settled`): the wire transport refuses a path parameter whose text is
@@ -2264,3 +2264,37 @@ reference boxes, static transforms and keyframes, these geometric effects remain
 excluded by limit 11, just like existing SVG paint attributes. Local gradients
 introduce no resource request. See CSS graphics for the bounded
 grammar and C1 evidence; no new transfer operation or proof claim is introduced.
+
+### Tier 1–3 type conversions (C1 extension, IR 58/59)
+
+All Tier 1–3 type conversions (`$parse_number`, `$parse_bool`, `$to_number`,
+`$exact_number`, `$approx_number`, `$from_number:*`, `$conv_int:*`,
+`$int_to_dec:*`, `$widen_dec:*`, `$dec_from_number:*`, `$dec_rescale:*`,
+`$int_from_dec:*`, `$parse_int:*`, `$parse_dec:*`, `$parse_dec_rounded:*`,
+`$to_fixed`, `format_number`, `$try_text`, `$epoch_ms`, `$from_epoch_ms:*`,
+`$date_utc:*`, `$date_zone:*`, `$instant_utc:*`, `$instant_zone:*`,
+`$date_parts`, `$date_from_parts:*`, `$parse_radix:*`, `$format_radix`,
+`$code_point_at`, `$from_code_point`, `$decode_json`, `$encode_json:*`, and
+`trunc`) lower through `ExprKind::Call` in `src/flow_contract/lower.rs` with
+`Step::Flatten` across every argument, and never `Step::Wrap(variant("some"))`.
+
+Because `Step::Flatten` clears the path (`path = []`) on the result place, every
+argument's data dependencies survive across:
+
+- direct and lossy/projection conversions (such as `approx_number`, `trunc`,
+  `to_fixed`, `epoch_ms`, `date_parts`, and `format_radix`),
+- cross-field JSON encoding and decoding (`Json::encode` / `decode_json::<T>`),
+  where any field of an encoded record or any byte of a decoded JSON scalar
+  reaches every field of the output,
+- secondary parameters (rounding mode, radix, time zone, fraction digits, code
+  point index), and
+- `Step::Whole` option-presence and validity checks (`has_value(...)` and
+  `match` on `option<T>`), preventing malformed-input presence/absence channels
+  from acting as declassification holes.
+
+Fallible Tier 1–3 conversions return `option<T>` so parse, range, precision,
+DST-gap, size-bound (`try_text`), and JSON-schema failures remain ordinary
+values inside the modelled flow graph rather than unmodelled action aborts.
+`format_number` option and input validation shares the existing UIX-13
+formatting refusal surface under limits 25 and 26. No new transfer operation or
+formal proof/noninterference claim is introduced (C1 test evidence only).
