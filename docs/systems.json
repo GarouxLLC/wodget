@@ -35,7 +35,8 @@
                                           "crates/actor-wasm-runtime/src/ir_bin.rs",
                                           "crates/actor-wasm-runtime/src/value.rs",
                                           "crates/actor-wasm-runtime/src/vm.rs",
-                                          "crates/actor-wasm-runtime/tests/conversions_tests.rs"
+                                          "crates/actor-wasm-runtime/tests/conversions_tests.rs",
+                                          "tests/type_conversions.rs"
                                       ]
                         },
                         {
