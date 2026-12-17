@@ -1548,17 +1548,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         (Vec::new(), Vec::new())
     };
 
-    for op in &operations {
-        if let Some(ty) = &op.output_type {
-            validate_type_refs(ty, &type_table, 0)?;
-        }
-        if let Some(ty) = &op.item_type {
-            validate_type_refs(ty, &type_table, 0)?;
-        }
-    }
-    for ty in &type_table {
-        validate_type_refs(ty, &type_table, 0)?;
-    }
+    validate_all_type_refs(&operations, &type_table)?;
 
     d.finish()?;
     Ok(Program {
@@ -1574,7 +1564,83 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
     })
 }
 
-fn validate_type_refs(ty: &TypeSpec, type_table: &[TypeSpec], depth: usize) -> Result<(), i32> {
+/// Validates every `TypeSpec::Ref` across `operations` and `type_table` in O(V + E):
+/// - Rejects out-of-bounds references (including any `Ref` when `type_table` is empty in WIR < 9).
+/// - Rejects all direct and indirect recursive cycles (through `Ref`, `List`, `Option`,
+///   `Record`, `Patch`, or `Union`).
+/// - Enforces the exact same `MAX_TYPE_REF_HOPS` (32) consecutive-reference bound as
+///   runtime `resolve_type_ref`.
+fn validate_all_type_refs(
+    operations: &[OperationSpec],
+    type_table: &[TypeSpec],
+) -> Result<(), i32> {
+    // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = verified acyclic.
+    let mut state = vec![0u8; type_table.len()];
+    // For verified entries: consecutive `TypeSpec::Ref` hops starting at this entry
+    // (0 if `type_table[i]` is non-Ref, `1 + ref_hops[target]` if `Ref(target)`).
+    let mut ref_hops = vec![0usize; type_table.len()];
+
+    for idx in 0..type_table.len() {
+        validate_table_entry(idx, type_table, &mut state, &mut ref_hops, 0)?;
+    }
+    for op in operations {
+        if let Some(ty) = &op.output_type {
+            validate_root_type_refs(ty, &ref_hops, 0)?;
+        }
+        if let Some(ty) = &op.item_type {
+            validate_root_type_refs(ty, &ref_hops, 0)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_table_entry(
+    idx: usize,
+    type_table: &[TypeSpec],
+    state: &mut [u8],
+    ref_hops: &mut [usize],
+    table_depth: usize,
+) -> Result<usize, i32> {
+    if table_depth > MAX_AST_DEPTH {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    match state.get(idx).copied() {
+        Some(2) => return Ok(ref_hops[idx]),
+        Some(1) => return Err(ERR_INVALID_TAG),
+        None => return Err(ERR_INVALID_TAG),
+        Some(0) => {}
+        Some(_) => return Err(ERR_INVALID_TAG),
+    }
+    state[idx] = 1;
+    let hops = match &type_table[idx] {
+        TypeSpec::Ref(target) => {
+            let target_idx = *target as usize;
+            let tail =
+                validate_table_entry(target_idx, type_table, state, ref_hops, table_depth + 1)?;
+            let total = tail.saturating_add(1);
+            if total > crate::value::MAX_TYPE_REF_HOPS {
+                return Err(ERR_INVALID_TAG);
+            }
+            total
+        }
+        other => {
+            validate_type_children(other, type_table, state, ref_hops, 0, table_depth)?;
+            0
+        }
+    };
+    state[idx] = 2;
+    ref_hops[idx] = hops;
+    Ok(hops)
+}
+
+fn validate_type_children(
+    ty: &TypeSpec,
+    type_table: &[TypeSpec],
+    state: &mut [u8],
+    ref_hops: &mut [usize],
+    depth: usize,
+    table_depth: usize,
+) -> Result<(), i32> {
     if depth > MAX_AST_DEPTH {
         return Err(ERR_LIMIT_EXCEEDED);
     }
@@ -1589,24 +1655,57 @@ fn validate_type_refs(ty: &TypeSpec, type_table: &[TypeSpec], depth: usize) -> R
         | TypeSpec::Document(_)
         | TypeSpec::Never => Ok(()),
         TypeSpec::List(inner) | TypeSpec::Option(inner) => {
-            validate_type_refs(inner, type_table, depth + 1)
+            validate_type_children(inner, type_table, state, ref_hops, depth + 1, table_depth)
         }
         TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
             for (_, fty) in fields {
-                validate_type_refs(fty, type_table, depth + 1)?;
+                validate_type_children(fty, type_table, state, ref_hops, depth + 1, table_depth)?;
             }
             Ok(())
         }
-        TypeSpec::Ref(idx) => {
-            let mut cur = *idx as usize;
-            for _ in 0..32 {
-                let target = type_table.get(cur).ok_or(ERR_INVALID_TAG)?;
-                match target {
-                    TypeSpec::Ref(next) => cur = *next as usize,
-                    _ => return Ok(()),
-                }
+        TypeSpec::Ref(target) => {
+            let target_idx = *target as usize;
+            let tail =
+                validate_table_entry(target_idx, type_table, state, ref_hops, table_depth + 1)?;
+            if tail.saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
+                return Err(ERR_INVALID_TAG);
             }
-            Err(ERR_INVALID_TAG)
+            Ok(())
+        }
+    }
+}
+
+fn validate_root_type_refs(ty: &TypeSpec, ref_hops: &[usize], depth: usize) -> Result<(), i32> {
+    if depth > MAX_AST_DEPTH {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    match ty {
+        TypeSpec::Any
+        | TypeSpec::Null
+        | TypeSpec::Bool
+        | TypeSpec::Number
+        | TypeSpec::Int
+        | TypeSpec::Text
+        | TypeSpec::Scalar(_)
+        | TypeSpec::Document(_)
+        | TypeSpec::Never => Ok(()),
+        TypeSpec::List(inner) | TypeSpec::Option(inner) => {
+            validate_root_type_refs(inner, ref_hops, depth + 1)
+        }
+        TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
+            for (_, fty) in fields {
+                validate_root_type_refs(fty, ref_hops, depth + 1)?;
+            }
+            Ok(())
+        }
+        TypeSpec::Ref(target) => {
+            let Some(&tail) = ref_hops.get(*target as usize) else {
+                return Err(ERR_INVALID_TAG);
+            };
+            if tail.saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
+                return Err(ERR_INVALID_TAG);
+            }
+            Ok(())
         }
     }
 }

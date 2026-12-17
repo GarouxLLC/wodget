@@ -2820,6 +2820,69 @@ fn legacy_query_unsorted_record_preserves_wir_v7_declaration_field_order() {
 }
 
 #[test]
+fn shared_unit_variant_unions_switch_to_type_refs_and_stay_compact() {
+    // Reproduce 1,100 unit-variant union referenced across a shared record hierarchy:
+    // unit variants MUST count toward the inline node budget so WIR switches to TypeSpec::Ref
+    // and stays tiny (well under the 16 MiB runtime input limit).
+    let variants_1100: String = (0..1100).map(|i| format!("V{i}; ")).collect();
+    let src_1100 = format!(
+        r#"app "SharedUnitUnion1100" {{
+            layout workspace;
+            union BigEnum {{ {variants_1100} }}
+            record R1 {{ a: BigEnum; b: BigEnum; c: BigEnum; d: BigEnum; e: BigEnum; }}
+            record R2 {{ a: R1; b: R1; c: R1; d: R1; e: R1; }}
+            record R3 {{ a: R2; b: R2; c: R2; d: R2; e: R2; }}
+            capability fetch_big query(text) -> R3;
+            actor main {{
+                uses fetch_big;
+                resource r: R3 = fetch_big("1");
+                view {{ <p>{{text(has_value(r.data))}}</p> }}
+            }}
+        }}"#
+    );
+    let prog_1100 = parser::parse(&src_1100).expect("parse SharedUnitUnion1100");
+    let pol_1100 = empty_policy(&prog_1100);
+    let bundle_1100 = compile_wasm(
+        &src_1100,
+        &pol_1100,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile_wasm SharedUnitUnion1100");
+    assert!(
+        bundle_1100.app_wir.len() < 65_536,
+        "shared 1100-variant union must encode via TypeSpec::Ref (< 64 KiB), got {} bytes",
+        bundle_1100.app_wir.len()
+    );
+
+    // Also verify smaller 8-variant union across a deeper shared DAG encodes compactly (< 4 KiB).
+    let src_8 = r#"app "SharedUnitUnion8" {
+        layout workspace;
+        union SmallEnum { A; B; C; D; E; F; G; H; }
+        record R1 { a: SmallEnum; b: SmallEnum; c: SmallEnum; d: SmallEnum; e: SmallEnum; }
+        record R2 { a: R1; b: R1; c: R1; d: R1; e: R1; }
+        record R3 { a: R2; b: R2; c: R2; d: R2; e: R2; }
+        record R4 { a: R3; b: R3; c: R3; d: R3; e: R3; }
+        record R5 { a: R4; b: R4; c: R4; d: R4; e: R4; }
+        capability fetch_small query(text) -> R5;
+        actor main {
+            uses fetch_small;
+            resource r: R5 = fetch_small("1");
+            view { <p>{text(has_value(r.data))}</p> }
+        }
+    }"#;
+    let prog_8 = parser::parse(src_8).expect("parse SharedUnitUnion8");
+    let pol_8 = empty_policy(&prog_8);
+    let bundle_8 = compile_wasm(src_8, &pol_8, Profile::Legacy, &WasmEmitOptions::default())
+        .expect("compile_wasm SharedUnitUnion8");
+    assert!(
+        bundle_8.app_wir.len() < 4096,
+        "shared 8-variant union must encode via TypeSpec::Ref (< 4 KiB), got {} bytes",
+        bundle_8.app_wir.len()
+    );
+}
+
+#[test]
 fn wir_record_fields_are_sorted_to_match_classic_js_json_order() {
     let source = r#"app "RecordFieldOrder" {
         layout workspace;

@@ -1307,21 +1307,23 @@ pub(crate) fn parse_json_with_profile(
 /// validates 64-bit integers verbatim without ever passing through `f64`.
 /// Rejects duplicate JSON object keys, fractional/exponent numbers for integer
 /// scalars, wrong shapes, and excessive depth/size without panicking.
+pub(crate) const MAX_TYPE_REF_HOPS: usize = 32;
+
 fn resolve_type_ref<'a>(
     mut ty: &'a TypeSpec,
     type_table: &'a [TypeSpec],
 ) -> Result<&'a TypeSpec, &'static str> {
-    for _ in 0..32 {
-        match ty {
-            TypeSpec::Ref(idx) => {
-                ty = type_table
-                    .get(*idx as usize)
-                    .ok_or("invalid type reference")?;
-            }
-            _ => return Ok(ty),
+    let mut hops = 0usize;
+    while let TypeSpec::Ref(idx) = ty {
+        hops += 1;
+        if hops > MAX_TYPE_REF_HOPS {
+            return Err("cyclic type reference");
         }
+        ty = type_table
+            .get(*idx as usize)
+            .ok_or("invalid type reference")?;
     }
-    Err("cyclic type reference")
+    Ok(ty)
 }
 
 pub fn parse_and_validate_json(
@@ -1329,7 +1331,18 @@ pub fn parse_and_validate_json(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    parse_and_validate_json_with_profile(ValueProfile::Bounded, input, ty, scalars, &[])
+    parse_and_validate_json_with_types(input, ty, scalars, &[])
+}
+
+/// Table-aware variant of [`parse_and_validate_json`] that resolves `WIR1` v9
+/// [`TypeSpec::Ref`] entries against `type_table`.
+pub fn parse_and_validate_json_with_types(
+    input: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<Value, &'static str> {
+    parse_and_validate_json_with_profile(ValueProfile::Bounded, input, ty, scalars, type_table)
 }
 
 pub(crate) fn parse_and_validate_json_with_profile(
@@ -1384,13 +1397,25 @@ pub fn parse_and_validate_tagged_json(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
+    parse_and_validate_tagged_json_with_types(variant, raw_json, ty, scalars, &[])
+}
+
+/// Table-aware variant of [`parse_and_validate_tagged_json`] that resolves `WIR1` v9
+/// [`TypeSpec::Ref`] entries against `type_table`.
+pub fn parse_and_validate_tagged_json_with_types(
+    variant: &str,
+    raw_json: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<Value, &'static str> {
     parse_and_validate_tagged_json_with_profile(
         ValueProfile::Bounded,
         variant,
         raw_json,
         ty,
         scalars,
-        &[],
+        type_table,
     )
 }
 
@@ -1929,7 +1954,18 @@ pub fn validate_value(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    validate_value_depth(val, ty, scalars, &[], 0)
+    validate_value_with_types(val, ty, scalars, &[])
+}
+
+/// Table-aware variant of [`validate_value`] that resolves `WIR1` v9
+/// [`TypeSpec::Ref`] entries against `type_table`.
+pub fn validate_value_with_types(
+    val: &Value,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<Value, &'static str> {
+    validate_value_depth(val, ty, scalars, type_table, 0)
 }
 
 fn validate_value_depth(

@@ -2444,4 +2444,126 @@ fn review_remediation_regressions() {
         ),
         Ok(Value::Text("items".into()))
     );
+
+    // 15. Round 6 P2 #2: Public table-aware JSON/value validation APIs resolve TypeSpec::Ref.
+    let standalone_table = vec![
+        TypeSpec::Record(vec![
+            ("a".to_owned(), TypeSpec::Ref(1)),
+            ("b".to_owned(), TypeSpec::Ref(1)),
+        ]),
+        TypeSpec::Record(vec![("leaf".to_owned(), TypeSpec::Text)]),
+        TypeSpec::Union(vec![("Wrap".to_owned(), TypeSpec::Ref(0))]),
+    ];
+    let parsed_standalone = actor_wasm_runtime::value::parse_and_validate_json_with_types(
+        dag_json,
+        &TypeSpec::Ref(0),
+        &[],
+        &standalone_table,
+    )
+    .expect("parse_and_validate_json_with_types resolves shared TypeSpec::Ref");
+    assert_eq!(
+        actor_wasm_runtime::value::validate_value_with_types(
+            &parsed_standalone,
+            &TypeSpec::Ref(0),
+            &[],
+            &standalone_table,
+        ),
+        Ok(parsed_standalone.clone())
+    );
+    let tagged_standalone = actor_wasm_runtime::value::parse_and_validate_tagged_json_with_types(
+        "Wrap",
+        dag_json,
+        &TypeSpec::Ref(2),
+        &[],
+        &standalone_table,
+    )
+    .expect("parse_and_validate_tagged_json_with_types resolves shared TypeSpec::Ref");
+    assert_eq!(
+        tagged_standalone,
+        Value::variant("Wrap".to_owned(), parsed_standalone)
+    );
+
+    // 16. Round 6 P3 #3: Indirect recursive schemas rejected at decode time, and 32 vs 33
+    //     consecutive TypeSpec::Ref hops agree identically between decoder and runtime.
+    let indirect_list_cycle = encode_program(&Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![],
+        style_params: vec![],
+        type_table: vec![TypeSpec::List(Box::new(TypeSpec::Ref(0)))],
+        zone_tables: vec![],
+    });
+    assert!(decode_program(&indirect_list_cycle).is_err());
+
+    let indirect_record_cycle = encode_program(&Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![],
+        style_params: vec![],
+        type_table: vec![
+            TypeSpec::Record(vec![(
+                "next".to_owned(),
+                TypeSpec::Option(Box::new(TypeSpec::Ref(1))),
+            )]),
+            TypeSpec::Record(vec![("back".to_owned(), TypeSpec::Ref(0))]),
+        ],
+        zone_tables: vec![],
+    });
+    assert!(decode_program(&indirect_record_cycle).is_err());
+
+    // Chain of exactly 32 consecutive Ref hops (0 -> 1 -> ... -> 31 -> 32(Text)): accepted by BOTH.
+    let mut chain_32: Vec<TypeSpec> = (1..=32).map(TypeSpec::Ref).collect();
+    chain_32.push(TypeSpec::Text);
+    let wir_32 = encode_program(&Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![],
+        style_params: vec![],
+        type_table: chain_32.clone(),
+        zone_tables: vec![],
+    });
+    assert!(decode_program(&wir_32).is_ok());
+    assert_eq!(
+        actor_wasm_runtime::value::parse_and_validate_json_with_types(
+            r#""ok""#,
+            &chain_32[0],
+            &[],
+            &chain_32,
+        ),
+        Ok(Value::Text("ok".to_owned()))
+    );
+
+    // Chain of 33 consecutive Ref hops (0 -> 1 -> ... -> 32 -> 33(Text)): rejected by BOTH.
+    let mut chain_33: Vec<TypeSpec> = (1..=33).map(TypeSpec::Ref).collect();
+    chain_33.push(TypeSpec::Text);
+    let wir_33 = encode_program(&Program {
+        value_profile: ValueProfile::Bounded,
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![],
+        style_params: vec![],
+        type_table: chain_33.clone(),
+        zone_tables: vec![],
+    });
+    assert!(decode_program(&wir_33).is_err());
+    assert!(
+        actor_wasm_runtime::value::parse_and_validate_json_with_types(
+            r#""ok""#,
+            &chain_33[0],
+            &[],
+            &chain_33,
+        )
+        .is_err()
+    );
 }

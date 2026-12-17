@@ -1343,7 +1343,14 @@ fn encode_type_spec_inline(
                 for (vname, payload) in &variants {
                     w.str(vname)?;
                     match payload {
-                        None => w.u8(1), // Null
+                        None => {
+                            *nodes += 1;
+                            if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                                visiting.remove(name);
+                                return Ok(false);
+                            }
+                            w.u8(1); // Null
+                        }
                         Some(payload_ty) => {
                             if !encode_type_spec_inline(
                                 w,
@@ -1395,10 +1402,18 @@ fn encode_type_spec_inline(
                 return Ok(true);
             }
             if name == "HostProblem" {
+                *nodes += 2;
+                if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                    return Ok(false);
+                }
                 encode_host_problem_type(w)?;
                 return Ok(true);
             }
             if name == "RequestReceipt" {
+                *nodes += 1;
+                if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                    return Ok(false);
+                }
                 encode_request_receipt_type(w)?;
                 return Ok(true);
             }
@@ -1406,6 +1421,10 @@ fn encode_type_spec_inline(
             Ok(true)
         }
         ast::Type::Outcome(inner) => {
+            *nodes += 6;
+            if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                return Ok(false);
+            }
             w.u8(11); // Union
             w.usize_u32(4)?;
             w.str("Returned")?;
@@ -1422,6 +1441,10 @@ fn encode_type_spec_inline(
             Ok(true)
         }
         ast::Type::Snapshot(inner) => {
+            *nodes += 5;
+            if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                return Ok(false);
+            }
             w.u8(11); // Union
             w.usize_u32(4)?;
             w.str("Pending")?;
