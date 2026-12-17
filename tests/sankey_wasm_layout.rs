@@ -42,7 +42,10 @@ use wodget::{
         plans as neutral_plans,
     },
     source_files,
-    wasm::{ValueProfile, WIR_MAGIC, WasmBundle, WasmEmitOptions, compile_wasm_neutral_linked},
+    wasm::{
+        ValueProfile, WIR_MAGIC, WasmBundle, WasmEmitOptions, compile_wasm_neutral_linked,
+        ir_encode::WIR_PROFILE_VERSION,
+    },
     web::profile::Profile,
 };
 
@@ -673,18 +676,18 @@ fn sankey_wasm_layout_compiles_confined_local_only_zero_app_js_and_zero_ses() {
 
     let bundle = compile_sankey_sample(&repo_root, origin, &sankey_digest, &gateway_digest);
 
-    // 1. ZERO app.js, ZERO ses.js, and Complete ValueProfile (WIR1 v6).
+    // 1. ZERO app.js, ZERO ses.js, and Complete ValueProfile (WIR1 v8 / WIR_PROFILE_VERSION).
     assert!(bundle.index_html.is_none());
     assert!(!bundle.manifest.artifacts.contains_key("app.js"));
     assert!(!bundle.manifest.artifacts.contains_key("ses.js"));
     assert_eq!(&bundle.app_wir[..4], WIR_MAGIC);
     assert_eq!(
         u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap()),
-        6
+        WIR_PROFILE_VERSION
     );
-    assert_eq!(bundle.app_wir[8], 1, "WIR1 v6 complete value profile byte");
+    assert_eq!(bundle.app_wir[8], 1, "WIR1 complete value profile byte");
     assert_eq!(bundle.manifest.value_profile, ValueProfile::Complete);
-    assert_eq!(bundle.manifest.wir_version, 6);
+    assert_eq!(bundle.manifest.wir_version, WIR_PROFILE_VERSION);
     assert!(!bundle.manifest.ses_required);
     assert!(!bundle.manifest.needs_doc_engine);
     assert_eq!(bundle.manifest.runtime_profile, "core");
