@@ -106,7 +106,12 @@ fn expected_profiles(entry: &str) -> [&'static str; 2] {
         "examples/uix-events.wodget" => ["UIX_EVENT_POLICY", "ok"],
         // Neutral bindings are admitted only with provider inputs and an
         // operator approval; an ordinary profile check refuses them.
-        PROVIDER_NEUTRAL => ["PN_INPUTS", "PN_INPUTS"],
+        PROVIDER_NEUTRAL | "examples/sankey-wasm-layout/app.wodget" => ["PN_INPUTS", "PN_INPUTS"],
+        // Visualization and WASM-actor examples that compile cleanly under both profiles.
+        "examples/viz-force-graph/app.wodget"
+        | "examples/viz-plotly/app.wodget"
+        | "examples/viz-sankey/app.wodget"
+        | "examples/wasm-actor-prototype/apps/interactive-map/app.wodget" => ["ok", "ok"],
         "examples/uix-formatting.wodget" => ["UIX_FORMAT", "ok"],
         "examples/uix-presentation/app.wodget" => ["UIX_PROFILE", "ok"],
         "examples/uix-native.wodget" => ["UNKNOWN_TYPE", "ok"],
@@ -133,10 +138,12 @@ fn needs_author_selector_migration(entry: &str) -> bool {
             | "examples/crm-board/app.wodget"
             | "examples/crm.wodget"
             | "examples/crm/app.wodget"
+            | "examples/ecommerce-store/app.wodget"
             | "examples/p4-company.wodget"
             | "examples/p5-company.wodget"
             | "examples/p6-workspace.wodget"
             | "examples/studio.wodget"
+            | "examples/viz-d3/app.wodget"
     )
 }
 
@@ -210,6 +217,7 @@ fn every_example_has_profile_and_stylesheet_migration_evidence() {
             "app \"Style audit\" {layout workspace;actor main {view {<p>Audit</p>}}}",
         )
         .unwrap();
+        program.layout = linked.program.layout.clone();
         program.styles = linked.program.styles.clone();
         for (profile, expected) in [web::profile::Profile::Legacy, web::profile::Profile::Uix1]
             .into_iter()
