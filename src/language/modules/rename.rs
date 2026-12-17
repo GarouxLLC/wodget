@@ -31,7 +31,8 @@ fn name(n: &mut String, kind: Kind, env: &Bindings) -> Result<(), Diagnostic> {
         || (kind == Kind::Type
             && (crate::language::builtins::reserved(n)
                 || crate::language::formatting::type_name(n)
-                || crate::language::events::native_schemas().contains_key(n)))
+                || crate::language::events::native_schemas().contains_key(n)
+                || n == "DateParts"))
     {
         Ok(())
     } else {
@@ -109,7 +110,9 @@ fn expression(e: &mut Expr, env: &Bindings) -> Result<(), Diagnostic> {
         ExprKind::Call(name, _) | ExprKind::Record(name, _) | ExprKind::Patch(name, _) => {
             Some(name)
         }
-        ExprKind::Variant { union, .. } => Some(union),
+        ExprKind::Variant { union, .. } | ExprKind::AssociatedCall { target: union, .. } => {
+            Some(union)
+        }
         _ => None,
     };
     if let Some(symbol) = global.and_then(|name| env.get(name)) {
@@ -124,6 +127,14 @@ fn expression_kind(kind: &mut ExprKind, env: &Bindings) -> Result<(), Diagnostic
             name(union, Kind::Type, env)?;
             if let Some(v) = value {
                 expression(v, env)?;
+            }
+        }
+        AssociatedCall {
+            target, arguments, ..
+        } => {
+            name(target, Kind::Type, env)?;
+            for arg in arguments {
+                expression(arg, env)?;
             }
         }
         Record(n, fields) | Patch(n, fields) => {

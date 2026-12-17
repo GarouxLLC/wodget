@@ -2219,9 +2219,11 @@ impl Parser {
                 ExprKind::Record(_, fields) | ExprKind::Patch(_, fields) => {
                     pending.extend(fields.iter().map(|(_, e)| (e, height + 1)))
                 }
-                ExprKind::List(items) | ExprKind::Call(_, items) => {
-                    pending.extend(items.iter().map(|e| (e, height + 1)))
-                }
+                ExprKind::List(items)
+                | ExprKind::Call(_, items)
+                | ExprKind::AssociatedCall {
+                    arguments: items, ..
+                } => pending.extend(items.iter().map(|e| (e, height + 1))),
                 _ => (),
             }
         }
@@ -2418,17 +2420,32 @@ impl Parser {
                     self.symbol(':')?;
                     let variant = self.ident()?;
                     self.symbol('(')?;
-                    let value = if self.eat(')') {
-                        None
-                    } else {
-                        let e = self.expr(depth + 1)?;
-                        self.symbol(')')?;
-                        Some(Box::new(e))
-                    };
-                    ExprKind::Variant {
-                        union: name,
-                        variant,
-                        value,
+                    let mut args = vec![];
+                    if !self.eat(')') {
+                        loop {
+                            args.push(self.expr(depth + 1)?);
+                            if self.eat(')') {
+                                break;
+                            }
+                            self.symbol(',')?;
+                        }
+                    }
+                    match args.len() {
+                        0 => ExprKind::Variant {
+                            union: name,
+                            variant,
+                            value: None,
+                        },
+                        1 => ExprKind::Variant {
+                            union: name,
+                            variant,
+                            value: Some(Box::new(args.remove(0))),
+                        },
+                        _ => ExprKind::AssociatedCall {
+                            target: name,
+                            method: variant,
+                            arguments: args,
+                        },
                     }
                 } else if self.eat('(') {
                     let mut args = vec![];

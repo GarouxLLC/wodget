@@ -172,6 +172,8 @@ fn wir_roundtrip_and_malformed_rejection() {
             min: 100.0,
             max: 800.0,
         }],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let encoded = encode_program(&program);
@@ -360,6 +362,8 @@ fn expressions_functions_transforms_fold_and_changes() {
         }],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (_rt, frame) = load_and_mount(&program);
@@ -515,6 +519,8 @@ fn resumable_await_continuation_and_concurrency_drop() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -799,6 +805,8 @@ fn resource_family_cursor_append_parent_when_and_invalidate() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1050,6 +1058,8 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1283,6 +1293,8 @@ fn for_loop_with_await_and_scoped_component_references() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1387,6 +1399,8 @@ fn c_abi_exports_smoke() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
     let bytes = encode_program(&program);
     let ptr = actor_wasm_runtime::actor_input_ptr(bytes.len() as u32);
@@ -1526,6 +1540,8 @@ fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
         functions: vec![],
         actors: vec![shell, company],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1673,6 +1689,8 @@ fn host_view_canvas_points_sync_diff_and_json_event_dispatch() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1918,6 +1936,8 @@ fn dynamic_textkeydown_policy_observe_loop_and_ref_alias_resolution() {
             min: 100.0,
             max: 800.0,
         }],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -2172,6 +2192,8 @@ fn form_transitions_substring_count_pair_transform_and_formatting() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -2499,6 +2521,8 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -2696,6 +2720,8 @@ fn visibility_host_view_and_sync_clipboard_activation() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -2886,6 +2912,8 @@ fn drag_drop_supports_dual_source_target_nodes_for_pointer_and_keyboard() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -3080,6 +3108,8 @@ fn keyed_each_1000_row_reorder_and_update_scales_linearly() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let t_mount = Instant::now();
@@ -3219,6 +3249,8 @@ fn wir_v4_string_table_roundtrip_shrinks_and_rejects_oob_index() {
             min: 0.0,
             max: 1_000_000.0,
         }],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let v3_bytes = encode_program_v3(&program);
@@ -3361,6 +3393,8 @@ fn cross_commit_derived_memoization_and_revision_invalidation() {
         functions: vec![],
         actors: vec![actor_a, actor_b],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let mut vm = Vm::new(program);
@@ -3454,6 +3488,8 @@ fn core_profile_doc_call_returns_clean_disabled_error() {
         functions: vec![],
         actors: vec![empty_actor("core_only")],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
     let (mut rt, _mount) = load_and_mount(&program);
     let req = br#"{"op":"document_parse","text":"hi","format":"plain"}"#;
@@ -3522,6 +3558,8 @@ fn wir_v5_typespec_roundtrip_and_v4_backwards_compatibility() {
         functions: vec![],
         actors: vec![empty_actor("typed")],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     // WIR1 v5 round-trip preserves both output_type and item_type identically.
@@ -3706,6 +3744,8 @@ fn malformed_json_and_schema_mismatch_settle_cleanly_without_stranding() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -3962,6 +4002,8 @@ fn dispatched_mutation_unknown_completion_settles_unknown_not_safe_retry() {
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4217,6 +4259,8 @@ fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses()
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4763,6 +4807,8 @@ fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settl
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -5150,6 +5196,8 @@ fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_g
         functions: vec![],
         actors: vec![actor],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -5280,6 +5328,8 @@ fn wir_profile_is_validated_and_scoped_to_each_loaded_program() {
         functions: vec![],
         actors: vec![],
         style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
     };
     let mut runtime = Runtime::new();
     let mut encoded = encode_program(&p);

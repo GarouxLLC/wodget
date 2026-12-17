@@ -787,6 +787,11 @@ pub enum ExprKind {
         variant: String,
         value: Option<Box<Expr>>,
     },
+    AssociatedCall {
+        target: String,
+        method: String,
+        arguments: Vec<Expr>,
+    },
     Match {
         value: Box<Expr>,
         arms: Vec<MatchArm>,

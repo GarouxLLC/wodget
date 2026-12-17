@@ -1,9 +1,9 @@
-//! Name/type resolution and bounded expression dependency construction.
+//! Name/type resolution and expression dependency construction.
 use super::ir::*;
 use crate::{Diagnostic, ast};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Independent owner allowances plus a whole checking-pass ceiling. Abstract
+/// Independent owner allowances and optional whole-pass metadata limit. Abstract
 /// body checks discard their ledger; concrete checking has a fresh ledger.
 #[derive(Default)]
 pub(crate) struct WorkBudget {
@@ -28,10 +28,13 @@ impl WorkBudget {
         self.check_limits()
     }
     fn check_limits(&self) -> Result<(), Diagnostic> {
-        if self.metadata > crate::limits::metadata_total_work() {
+        let limit = crate::limits::metadata_total_work();
+        if limit != 0 && self.metadata > limit {
             return Err(crate::check::err(
                 "IR_SIZE",
-                "resolution exceeds 32000000 aggregate expression/dependency entries",
+                format!(
+                    "resolution exceeds {limit} aggregate expression/dependency entries (metadata_total_work)"
+                ),
             ));
         }
         if self.composition > crate::limits::composition_total_work() {
@@ -51,6 +54,279 @@ impl WorkBudget {
 }
 fn error(code: &str, message: impl Into<String>, span: ast::Span) -> Diagnostic {
     Diagnostic::new(code, message, span.line, span.column).at_span(span)
+}
+
+fn resolution_depth_error(span: ast::Span) -> Diagnostic {
+    error(
+        "IR_SIZE",
+        format!(
+            "combined expression/computation depth exceeds {} (resolution_depth)",
+            crate::limits::resolution_depth()
+        ),
+        span,
+    )
+}
+
+fn validate_decode_json_target(
+    program: &ast::Program,
+    ty: &ast::Type,
+    span: ast::Span,
+) -> Result<(), Diagnostic> {
+    fn walk(
+        program: &ast::Program,
+        ty: &ast::Type,
+        named: usize,
+        depth: usize,
+        visiting: &mut BTreeSet<String>,
+        heights: &mut BTreeMap<String, (usize, usize)>,
+        span: ast::Span,
+    ) -> Result<(usize, usize), Diagnostic> {
+        use ast::Type as T;
+        if depth > crate::limits::schema_depth() || named > crate::limits::schema_named_depth() {
+            return Err(error(
+                "TYPE_CYCLE",
+                "recursive/deep schemas are not supported",
+                span,
+            ));
+        }
+        let (h_named, h_total) = match ty {
+            T::Text | T::Number | T::Bool | T::ElementRef(_) => (0, 0),
+            T::Anchor => {
+                return Err(error(
+                    "TYPE",
+                    "anchor is allowed only in view attributes, component props and scoped-slot parameters",
+                    span,
+                ));
+            }
+            T::Document | T::DocumentValue | T::DocText => {
+                if !program.native_profile {
+                    return Err(error(
+                        "UIX_PROFILE",
+                        "document values require web-uix-1",
+                        span,
+                    ));
+                }
+                (0, 0)
+            }
+            T::Asset(_) => {
+                if !program.native_profile {
+                    return Err(error("UIX_PROFILE", "asset types require web-uix-1", span));
+                }
+                (0, 0)
+            }
+            T::Application(..) => {
+                return Err(error(
+                    "GENERIC",
+                    "type application was not specialized",
+                    span,
+                ));
+            }
+            T::Abstract(..) if program.abstract_generics => (0, 0),
+            T::Abstract(..) => {
+                return Err(error(
+                    "GENERIC",
+                    "abstract type cannot cross the checked program boundary",
+                    span,
+                ));
+            }
+            T::Null | T::Never => {
+                return Err(error(
+                    "TYPE",
+                    "inferred null/empty types cannot be declared",
+                    span,
+                ));
+            }
+            T::Option(inner) if matches!(inner.as_ref(), T::Option(_)) => {
+                return Err(error(
+                    "TYPE",
+                    "nested options have no distinct representation; use a named record",
+                    span,
+                ));
+            }
+            T::List(inner)
+            | T::Option(inner)
+            | T::Outcome(inner)
+            | T::Snapshot(inner)
+            | T::QueryEntry(inner) => {
+                let (hn, ht) = walk(program, inner, named, depth + 1, visiting, heights, span)?;
+                (hn, ht + 1)
+            }
+            T::Patch(inner)
+            | T::Form(inner)
+            | T::Submission(inner)
+            | T::Issue(inner)
+            | T::Flags(inner) => {
+                if !matches!(inner.as_ref(), T::Record(n) if program.records.iter().any(|r| &r.name == n))
+                {
+                    return Err(error(
+                        "TYPE",
+                        "patch requires a declared closed editable record",
+                        span,
+                    ));
+                }
+                let (hn, ht) = walk(program, inner, named, depth + 1, visiting, heights, span)?;
+                (hn, ht + 1)
+            }
+            T::Record(name) => {
+                if crate::values::scalar(program, ty).is_some()
+                    || super::builtins::record_for(program, name).is_some()
+                    || super::formatting::variants(program, name).is_some()
+                {
+                    (0, 0)
+                } else if let Some(&cached) = heights.get(name.as_str()) {
+                    cached
+                } else if !visiting.insert(name.clone()) {
+                    return Err(error(
+                        "TYPE_CYCLE",
+                        "recursive schemas are not supported",
+                        span,
+                    ));
+                } else {
+                    let mut h = (0usize, 0usize);
+                    if let Some(u) = program.unions.iter().find(|u| u.name == *name) {
+                        for (_, payload) in &u.variants {
+                            if let Some(t) = payload {
+                                let (hn, ht) = walk(
+                                    program,
+                                    t,
+                                    named + 1,
+                                    depth + 1,
+                                    visiting,
+                                    heights,
+                                    span,
+                                )?;
+                                h.0 = h.0.max(hn);
+                                h.1 = h.1.max(ht);
+                            }
+                        }
+                    } else if let Some(r) = program.records.iter().find(|r| r.name == *name) {
+                        for f in &r.fields {
+                            let (hn, ht) = walk(
+                                program,
+                                &f.ty,
+                                named + 1,
+                                depth + 1,
+                                visiting,
+                                heights,
+                                span,
+                            )?;
+                            h.0 = h.0.max(hn);
+                            h.1 = h.1.max(ht);
+                        }
+                    } else {
+                        visiting.remove(name.as_str());
+                        return Err(error("UNKNOWN_TYPE", name, span));
+                    }
+                    visiting.remove(name.as_str());
+                    h.0 += 1;
+                    h.1 += 1;
+                    heights.insert(name.clone(), h);
+                    h
+                }
+            }
+        };
+        if named + h_named > crate::limits::schema_named_depth()
+            || depth + h_total > crate::limits::schema_depth()
+        {
+            return Err(error(
+                "TYPE_CYCLE",
+                "recursive/deep schemas are not supported",
+                span,
+            ));
+        }
+        Ok((h_named, h_total))
+    }
+    let mut visiting = BTreeSet::new();
+    let mut heights = BTreeMap::new();
+    walk(program, ty, 0, 0, &mut visiting, &mut heights, span).map(|_| ())
+}
+
+pub(crate) fn is_json_wire_type(
+    program: &ast::Program,
+    ty: &ast::Type,
+    allow_top_option: bool,
+) -> bool {
+    fn walk(
+        program: &ast::Program,
+        ty: &ast::Type,
+        allow_option: bool,
+        visiting: &mut BTreeSet<String>,
+        memo: &mut BTreeMap<String, bool>,
+    ) -> bool {
+        use ast::Type as T;
+        match ty {
+            T::Text | T::Number | T::Bool => true,
+            T::Abstract(_, constraint) if program.abstract_generics => matches!(
+                constraint,
+                ast::Constraint::Wire | ast::Constraint::Key | ast::Constraint::Ordered
+            ),
+            T::List(inner) => walk(program, inner, true, visiting, memo),
+            T::Option(inner) => {
+                allow_option
+                    && !matches!(inner.as_ref(), T::Option(_))
+                    && walk(program, inner, false, visiting, memo)
+            }
+            T::Patch(inner) => {
+                matches!(inner.as_ref(), T::Record(n) if program.records.iter().any(|r| &r.name == n))
+                    && walk(program, inner, true, visiting, memo)
+            }
+            T::Record(name) => {
+                if crate::values::scalar(program, ty).is_some() {
+                    return !(program.native_profile
+                        && !program.scalars.contains_key(name)
+                        && matches!(name.as_str(), "Zone" | "CurrencyCode"));
+                }
+                if let Some(&cached) = memo.get(name.as_str()) {
+                    return cached;
+                }
+                if !visiting.insert(name.clone()) {
+                    return false;
+                }
+                let valid = if let Some(variants) = super::builtins::variants(program, ty) {
+                    variants.iter().all(|(_, payload)| {
+                        payload
+                            .as_ref()
+                            .is_none_or(|p| walk(program, p, true, visiting, memo))
+                    })
+                } else if let Some(record) = program.records.iter().find(|r| r.name == *name) {
+                    record
+                        .fields
+                        .iter()
+                        .all(|f| walk(program, &f.ty, true, visiting, memo))
+                } else if let Some(record) = super::builtins::record_for(program, name) {
+                    record
+                        .fields
+                        .iter()
+                        .all(|f| walk(program, &f.ty, true, visiting, memo))
+                } else {
+                    false
+                };
+                visiting.remove(name.as_str());
+                memo.insert(name.clone(), valid);
+                valid
+            }
+            T::Anchor
+            | T::ElementRef(_)
+            | T::Asset(_)
+            | T::Document
+            | T::DocumentValue
+            | T::DocText
+            | T::Form(_)
+            | T::Submission(_)
+            | T::Issue(_)
+            | T::Flags(_)
+            | T::Outcome(_)
+            | T::Snapshot(_)
+            | T::QueryEntry(_)
+            | T::Null
+            | T::Never
+            | T::Application(_)
+            | T::Abstract(_, _) => false,
+        }
+    }
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    walk(program, ty, allow_top_option, &mut visiting, &mut memo)
 }
 
 pub(crate) fn type_contains_ref_or_anchor(program: &ast::Program, ty: &ast::Type) -> bool {
@@ -159,6 +435,7 @@ pub(crate) struct FunctionSummary {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProgramFunctionInfo {
     pub summaries: BTreeMap<String, FunctionSummary>,
+    pub format_number_shadowed: bool,
 }
 
 impl ProgramFunctionInfo {
@@ -380,9 +657,11 @@ pub(crate) fn count_parameter_uses(expr: &ast::Expr, param: &str) -> usize {
             .iter()
             .map(|(_, v)| count_parameter_uses(v, param))
             .sum(),
-        A::List(items) | A::Call(_, items) => {
-            items.iter().map(|v| count_parameter_uses(v, param)).sum()
-        }
+        A::List(items)
+        | A::Call(_, items)
+        | A::AssociatedCall {
+            arguments: items, ..
+        } => items.iter().map(|v| count_parameter_uses(v, param)).sum(),
         A::Transform {
             items,
             binding,
@@ -472,7 +751,10 @@ pub(super) fn ast_must_eval(program: &ast::Program, expr: &ast::Expr, param: &st
         A::Record(_, fields) | A::Patch(_, fields) => {
             fields.iter().any(|(_, v)| ast_must_eval(program, v, param))
         }
-        A::List(items) => items.iter().any(|v| ast_must_eval(program, v, param)),
+        A::List(items)
+        | A::AssociatedCall {
+            arguments: items, ..
+        } => items.iter().any(|v| ast_must_eval(program, v, param)),
         A::Call(callee, items) => {
             !program.functions.iter().any(|f| f.name == *callee)
                 && if callee == "value_or" {
@@ -536,11 +818,14 @@ pub(super) fn ast_calls_formatting(
         A::Record(_, fields) | A::Patch(_, fields) => fields
             .iter()
             .any(|(_, v)| ast_calls_formatting(program, v, visited)),
-        A::List(items) => items
+        A::List(items)
+        | A::AssociatedCall {
+            arguments: items, ..
+        } => items
             .iter()
             .any(|v| ast_calls_formatting(program, v, visited)),
         A::Call(callee, items) => {
-            super::formatting::FUNCTIONS.contains(&callee.as_str())
+            super::formatting::is_formatting_call(program, callee)
                 || items
                     .iter()
                     .any(|v| ast_calls_formatting(program, v, visited))
@@ -581,6 +866,14 @@ fn expr_param_feeds_formatting(
                 fn_info,
             )
         }),
+        A::AssociatedCall {
+            target, arguments, ..
+        } => {
+            let fmt = in_fmt || super::formatting::type_name(target);
+            arguments
+                .iter()
+                .any(|v| expr_param_feeds_formatting(v, fmt, param, fn_info))
+        }
         A::Record(name, fields) | A::Patch(name, fields) => {
             let fmt = in_fmt || super::formatting::type_name(name);
             fields
@@ -646,6 +939,11 @@ fn expr_param_feeds_formatting(
         }
         A::Call(callee, args) => {
             if super::formatting::FUNCTIONS.contains(&callee.as_str())
+                || (callee == "format_number"
+                    && !fn_info.is_some_and(|info| info.format_number_shadowed)
+                    && fn_info
+                        .and_then(|info| info.summary("format_number"))
+                        .is_none())
                 || super::formatting::type_name(callee)
             {
                 return args
@@ -752,7 +1050,11 @@ fn expr_mentions_ident(e: &ast::Expr, ident: &str) -> bool {
         A::Record(_, fields) | A::Patch(_, fields) => {
             fields.iter().any(|(_, v)| expr_mentions_ident(v, ident))
         }
-        A::List(items) | A::Call(_, items) => items.iter().any(|v| expr_mentions_ident(v, ident)),
+        A::List(items)
+        | A::Call(_, items)
+        | A::AssociatedCall {
+            arguments: items, ..
+        } => items.iter().any(|v| expr_mentions_ident(v, ident)),
         A::Transform {
             items,
             binding,
@@ -1169,6 +1471,7 @@ pub(super) fn ast_param_feeds_formatting_step(
     param_used: &[Vec<bool>],
 ) -> Vec<bool> {
     struct WalkCtx<'a> {
+        program: &'a ast::Program,
         param_names: &'a [&'a str],
         fn_index: &'a BTreeMap<&'a str, usize>,
         callee_masks: &'a [Vec<bool>],
@@ -1206,6 +1509,14 @@ pub(super) fn ast_param_feeds_formatting_step(
                         out,
                         shadowed,
                     );
+                }
+            }
+            A::AssociatedCall {
+                target, arguments, ..
+            } => {
+                let fmt = in_fmt || super::formatting::type_name(target);
+                for v in arguments {
+                    walk(ctx, v, fmt, out, shadowed);
                 }
             }
             A::Record(name, fields) | A::Patch(name, fields) => {
@@ -1293,7 +1604,7 @@ pub(super) fn ast_param_feeds_formatting_step(
                 }
             }
             A::Call(callee, args) => {
-                if super::formatting::FUNCTIONS.contains(&callee.as_str())
+                if super::formatting::is_formatting_call(ctx.program, callee)
                     || super::formatting::type_name(callee)
                 {
                     for a in args {
@@ -1322,6 +1633,7 @@ pub(super) fn ast_param_feeds_formatting_step(
     let mut shadowed = BTreeSet::new();
     let result_is_fmt = type_contains_formatting_option(program, &f.result);
     let ctx = WalkCtx {
+        program,
         param_names: &param_names,
         fn_index,
         callee_masks,
@@ -1355,8 +1667,21 @@ struct DerivedMeta {
     evaluation_depth: u32,
 }
 
-// Inlining a parameter can copy an already expanded tree. Charge that copy before
-// allocating it, including metadata, so nested doubling functions stay bounded.
+// Keep counting even without a per-owner cap, since the pass may have its own cap.
+fn charge_metadata(count: &mut usize, amount: usize, span: ast::Span) -> Result<(), Diagnostic> {
+    *count = count.saturating_add(amount);
+    let limit = crate::limits::metadata_work();
+    if limit != 0 && *count > limit {
+        return Err(error(
+            "IR_SIZE",
+            format!("owner exceeds {limit} expression/dependency entries (metadata_work)"),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+// Charge an already expanded argument before allocating its copy.
 fn charge_clone(
     value: &Expr,
     count: &mut usize,
@@ -1365,15 +1690,12 @@ fn charge_clone(
 ) -> Result<(), Diagnostic> {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
-        *count += 1 + value.dependencies.len() + value.computed_fields.len();
         super::source::charge_origins(origins, value.origins.len(), span)?;
-        if *count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "expanded expressions exceed 2000000 expression/dependency entries per owner",
-                span,
-            ));
-        }
+        charge_metadata(
+            count,
+            1 + value.dependencies.len() + value.computed_fields.len(),
+            span,
+        )?;
         match &value.kind {
             ExprKind::Let { bindings, body } => {
                 pending.extend(bindings.iter().map(|(_, value)| value));
@@ -1419,7 +1741,7 @@ fn charge_clone(
     Ok(())
 }
 
-/// A per-actor resolver with memoized definitions and bounded dependency metadata.
+/// A per-actor resolver with memoized definitions and optional metadata budgets.
 pub(crate) struct Resolver<'a> {
     pub collection_feature: bool,
     pub warnings: Vec<Diagnostic>,
@@ -1484,10 +1806,11 @@ impl<'a> Resolver<'a> {
         policy: &'a super::authority::Authority<'a>,
         target: &'static super::target::Target,
     ) -> Result<Self, Diagnostic> {
-        if actor.derived.len() > crate::limits::actor_derives() {
+        let limit = crate::limits::actor_derives();
+        if limit != 0 && actor.derived.len() > limit {
             return Err(error(
                 "IR_SIZE",
-                "at most 128 computed fields per actor",
+                format!("at most {limit} computed fields per actor (actor_derives)"),
                 ast::Span::default(),
             ));
         }
@@ -1555,6 +1878,13 @@ impl<'a> Resolver<'a> {
     }
     pub fn definitions(&mut self) -> Result<Vec<Derived>, Diagnostic> {
         // Resolve in topological order without consuming the native stack for forward chains.
+        let indices: BTreeMap<_, _> = self
+            .actor
+            .derived
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.name.as_str(), i))
+            .collect();
         let edges: Vec<Vec<usize>> = self
             .actor
             .derived
@@ -1562,12 +1892,13 @@ impl<'a> Resolver<'a> {
             .map(|d| {
                 let mut names = BTreeSet::new();
                 super::components::names(&d.value, &mut names);
-                self.actor
-                    .derived
+                let mut deps: Vec<_> = names
                     .iter()
-                    .enumerate()
-                    .filter_map(|(i, d)| names.contains(&d.name).then_some(i))
-                    .collect()
+                    .filter_map(|name| indices.get(name.as_str()).copied())
+                    .collect();
+                // Preserve declaration order for deterministic traversal and diagnostics.
+                deps.sort_unstable();
+                deps
             })
             .collect();
         let mut marks = vec![0_u8; edges.len()];
@@ -1626,20 +1957,21 @@ impl<'a> Resolver<'a> {
                 span,
             ));
         }
-        if self.visiting.len() >= crate::limits::derive_depth() {
+        let limit = crate::limits::derive_depth();
+        if limit != 0 && self.visiting.len() >= limit {
             return Err(error(
                 "IR_SIZE",
-                "computed dependency chain exceeds 32 fields",
+                format!("computed dependency chain exceeds {limit} fields (derive_depth)"),
                 span,
             ));
         }
         self.visiting.push(index);
         let definition = &self.actor.derived[index];
         let mut value = self.expression_expected(&definition.value, &definition.ty)?;
-        if value.derived_depth as usize >= crate::limits::derive_depth() {
+        if limit != 0 && value.derived_depth as usize >= limit {
             return Err(error(
                 "IR_SIZE",
-                "computed dependency chain exceeds 32 fields",
+                format!("computed dependency chain exceeds {limit} fields (derive_depth)"),
                 value.span,
             ));
         }
@@ -1733,14 +2065,11 @@ impl<'a> Resolver<'a> {
         value: &mut Expr,
         reference: &Expr,
     ) -> Result<(), Diagnostic> {
-        self.metadata_count += reference.dependencies.len() + reference.computed_fields.len();
-        if self.metadata_count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "composition dependencies exceed 2000000 expression/dependency entries per owner",
-                value.span,
-            ));
-        }
+        charge_metadata(
+            &mut self.metadata_count,
+            reference.dependencies.len() + reference.computed_fields.len(),
+            value.span,
+        )?;
         merge(&mut value.dependencies, &reference.dependencies, false);
         value
             .computed_fields
@@ -1765,7 +2094,7 @@ impl<'a> Resolver<'a> {
         context: Option<&ast::Type>,
     ) -> Result<Expr, Diagnostic> {
         if !source.type_arguments.is_empty()
-            && !matches!(&source.kind, ast::ExprKind::Call(n, _) if (n == "join" || n == "document_outline") && !self.program.functions.iter().any(|f| &f.name == n))
+            && !matches!(&source.kind, ast::ExprKind::Call(n, _) if (n == "join" || n == "document_outline" || n == "decode_json") && !self.program.functions.iter().any(|f| &f.name == n))
         {
             return Err(error(
                 "GENERIC",
@@ -1774,11 +2103,7 @@ impl<'a> Resolver<'a> {
             ));
         }
         if self.expression_depth >= crate::limits::resolution_depth() {
-            return Err(error(
-                "IR_SIZE",
-                "combined expression/computation depth exceeds 64",
-                source.span,
-            ));
+            return Err(resolution_depth_error(source.span));
         }
         self.expression_depth += 1;
         let result = self.resolve_expression(source, depth, context);
@@ -1838,13 +2163,14 @@ impl<'a> Resolver<'a> {
                 | A::PairTransform { .. }
                 | A::Transform { .. }
                 | A::Variant { .. }
+                | A::AssociatedCall { .. }
                 | A::Match { .. }
         ) {
             return self.composite(source, depth, context);
         }
         let span = source.span;
         if depth > crate::limits::resolution_depth() {
-            return Err(error("IR_SIZE", "expression depth exceeds 64", span));
+            return Err(resolution_depth_error(span));
         }
         let mut dependencies = DepMap::new();
         let mut derived_depth: u32 = 0;
@@ -1865,6 +2191,7 @@ impl<'a> Resolver<'a> {
             | A::PairTransform { .. }
             | A::Transform { .. }
             | A::Variant { .. }
+            | A::AssociatedCall { .. }
             | A::Match { .. } => {
                 unreachable!()
             }
@@ -2040,7 +2367,7 @@ impl<'a> Resolver<'a> {
                 let mut out = vec![];
                 let (call_all_fmt, callee_summary) = match &source.kind {
                     A::Call(name, _) => {
-                        if super::formatting::FUNCTIONS.contains(&name.as_str())
+                        if super::formatting::is_formatting_call(self.program, name)
                             || super::formatting::type_name(name)
                         {
                             (true, None)
@@ -2194,21 +2521,14 @@ impl<'a> Resolver<'a> {
                                 call_eval_depth = call_eval_depth.max(contrib);
                                 arguments.push(arg);
                             }
-                            self.metadata_count += 1 + call_deps.len() + call_computed.len();
                             if call_eval_depth as usize > crate::limits::resolution_depth() {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "combined expression/computation depth exceeds 64",
-                                    span,
-                                ));
+                                return Err(resolution_depth_error(span));
                             }
-                            if self.metadata_count > crate::limits::metadata_work() {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "owner exceeds 2000000 expression/dependency entries",
-                                    span,
-                                ));
-                            }
+                            charge_metadata(
+                                &mut self.metadata_count,
+                                1 + call_deps.len() + call_computed.len(),
+                                span,
+                            )?;
                             return Ok(Expr {
                                 origins: vec![super::source::Origin {
                                     kind: super::source::OriginKind::FunctionCall,
@@ -2315,23 +2635,15 @@ impl<'a> Resolver<'a> {
                             span,
                         });
                         if !retained.is_empty() {
-                            self.metadata_count +=
-                                1 + result.dependencies.len() + result.computed_fields.len();
                             if result.evaluation_depth as usize > crate::limits::resolution_depth()
                             {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "combined expression/computation depth exceeds 64",
-                                    span,
-                                ));
+                                return Err(resolution_depth_error(span));
                             }
-                            if self.metadata_count > crate::limits::metadata_work() {
-                                return Err(error(
-                                    "IR_SIZE",
-                                    "expanded expressions exceed 2000000 expression/dependency entries per owner",
-                                    span,
-                                ));
-                            }
+                            charge_metadata(
+                                &mut self.metadata_count,
+                                1 + result.dependencies.len() + result.computed_fields.len(),
+                                span,
+                            )?;
                             let origins = result.origins.clone();
                             let dependencies = result.dependencies.clone();
                             let computed_fields = result.computed_fields.clone();
@@ -2354,8 +2666,9 @@ impl<'a> Resolver<'a> {
                         }
                         return Ok(result);
                     }
+                    let mut ir_name: Option<String> = None;
                     let ty = match (name.as_str(), out.as_slice()) {
-                        (name, _) if super::formatting::FUNCTIONS.contains(&name) => {
+                        (name, _) if super::formatting::is_formatting_call(self.program, name) => {
                             super::formatting::infer(self.program, name, &out)
                                 .map_err(|error| error.at_span(span))?
                         }
@@ -2371,10 +2684,305 @@ impl<'a> Resolver<'a> {
                         ("patch_empty", [a]) if matches!(a.ty, Type::Patch(_)) => Type::Bool,
                         (n, [a])
                             if crate::values::scalar(self.program, &Type::Record(n.into()))
-                                .is_some()
-                                && crate::values::text_type(self.program, &a.ty) =>
+                                .is_some() =>
                         {
-                            Type::Option(Box::new(Type::Record(n.into())))
+                            let target_scalar =
+                                crate::values::scalar(self.program, &Type::Record(n.into()))
+                                    .unwrap();
+                            if crate::values::text_type(self.program, &a.ty) {
+                                Type::Option(Box::new(Type::Record(n.into())))
+                            } else {
+                                match (target_scalar, &a.ty) {
+                                    (crate::values::Scalar::Integer { .. }, Type::Number) => {
+                                        ir_name = Some(format!("$from_number:{n}"));
+                                        Type::Option(Box::new(Type::Record(n.into())))
+                                    }
+                                    (
+                                        crate::values::Scalar::Integer {
+                                            bits: dst_bits,
+                                            signed: dst_signed,
+                                        },
+                                        src_ty,
+                                    ) if matches!(
+                                        crate::values::scalar(self.program, src_ty),
+                                        Some(crate::values::Scalar::Integer { .. })
+                                    ) =>
+                                    {
+                                        let Some(crate::values::Scalar::Integer {
+                                            bits: src_bits,
+                                            signed: src_signed,
+                                        }) = crate::values::scalar(self.program, src_ty)
+                                        else {
+                                            unreachable!()
+                                        };
+                                        let (src_min, src_max) = crate::values::convert::int_bounds(
+                                            *src_bits,
+                                            *src_signed,
+                                        );
+                                        let (dst_min, dst_max) = crate::values::convert::int_bounds(
+                                            *dst_bits,
+                                            *dst_signed,
+                                        );
+                                        ir_name = Some(format!("$conv_int:{n}"));
+                                        if dst_min <= src_min && src_max <= dst_max {
+                                            Type::Record(n.into())
+                                        } else {
+                                            Type::Option(Box::new(Type::Record(n.into())))
+                                        }
+                                    }
+                                    (
+                                        crate::values::Scalar::Decimal {
+                                            precision: dst_p,
+                                            scale: dst_s,
+                                        },
+                                        src_ty,
+                                    ) if matches!(
+                                        crate::values::scalar(self.program, src_ty),
+                                        Some(crate::values::Scalar::Integer { .. })
+                                    ) =>
+                                    {
+                                        let Some(crate::values::Scalar::Integer {
+                                            bits: src_bits,
+                                            signed: src_signed,
+                                        }) = crate::values::scalar(self.program, src_ty)
+                                        else {
+                                            unreachable!()
+                                        };
+                                        let max_digits = crate::values::convert::int_max_digits(
+                                            *src_bits,
+                                            *src_signed,
+                                        );
+                                        ir_name = Some(format!("$int_to_dec:{n}"));
+                                        if dst_p - dst_s >= max_digits {
+                                            Type::Record(n.into())
+                                        } else {
+                                            Type::Option(Box::new(Type::Record(n.into())))
+                                        }
+                                    }
+                                    (
+                                        crate::values::Scalar::Decimal {
+                                            precision: dst_p,
+                                            scale: dst_s,
+                                        },
+                                        src_ty,
+                                    ) if matches!(
+                                        crate::values::scalar(self.program, src_ty),
+                                        Some(crate::values::Scalar::Decimal { .. })
+                                    ) =>
+                                    {
+                                        let Some(crate::values::Scalar::Decimal {
+                                            precision: src_p,
+                                            scale: src_s,
+                                        }) = crate::values::scalar(self.program, src_ty)
+                                        else {
+                                            unreachable!()
+                                        };
+                                        if dst_s >= src_s && (dst_p - dst_s) >= (src_p - src_s) {
+                                            ir_name = Some(format!("$widen_dec:{n}"));
+                                            Type::Record(n.into())
+                                        } else {
+                                            return Err(error(
+                                                "TYPE",
+                                                format!(
+                                                    "narrowing or rescaling decimal into {n} requires {n}::rescale(d, rounding)"
+                                                ),
+                                                span,
+                                            ));
+                                        }
+                                    }
+                                    _ => {
+                                        return Err(error(
+                                            "TYPE",
+                                            format!("unknown function or invalid arguments: {n}"),
+                                            span,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        ("number", [a]) => {
+                            if crate::values::text_type(self.program, &a.ty) {
+                                ir_name = Some("$parse_number".into());
+                                Type::Option(Box::new(Type::Number))
+                            } else if a.ty == Type::Number {
+                                return Ok(out.remove(0));
+                            } else if let Some(s) = crate::values::scalar(self.program, &a.ty) {
+                                match s {
+                                    crate::values::Scalar::Integer { bits, .. } if *bits <= 32 => {
+                                        ir_name = Some("$to_number".into());
+                                        Type::Number
+                                    }
+                                    crate::values::Scalar::Decimal { precision, scale }
+                                        if *scale == 0 && *precision <= 15 =>
+                                    {
+                                        ir_name = Some("$to_number".into());
+                                        Type::Number
+                                    }
+                                    crate::values::Scalar::Integer { .. }
+                                    | crate::values::Scalar::Decimal { .. } => {
+                                        return Err(error(
+                                            "TYPE",
+                                            "number() is lossless only for Int8/16/32 or scale-0 precision<=15 decimals; use exact_number(x) or approx_number(x)",
+                                            span,
+                                        ));
+                                    }
+                                    _ => {
+                                        return Err(error(
+                                            "TYPE",
+                                            "number() requires text, number, or a small integer/decimal scalar",
+                                            span,
+                                        ));
+                                    }
+                                }
+                            } else {
+                                return Err(error(
+                                    "TYPE",
+                                    "number() requires text, number, or a small integer/decimal scalar",
+                                    span,
+                                ));
+                            }
+                        }
+                        ("exact_number", [a])
+                            if !self.program.scalars.contains_key("exact_number")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(
+                                        crate::values::Scalar::Integer { .. }
+                                            | crate::values::Scalar::Decimal { .. }
+                                    )
+                                ) =>
+                        {
+                            ir_name = Some("$exact_number".into());
+                            Type::Option(Box::new(Type::Number))
+                        }
+                        ("approx_number", [a])
+                            if !self.program.scalars.contains_key("approx_number")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(
+                                        crate::values::Scalar::Integer { .. }
+                                            | crate::values::Scalar::Decimal { .. }
+                                    )
+                                ) =>
+                        {
+                            if let Some(crate::values::Scalar::Decimal { precision, scale }) =
+                                crate::values::scalar(self.program, &a.ty)
+                                && precision.saturating_sub(*scale) > 308
+                            {
+                                return Err(error(
+                                    "TYPE",
+                                    "approx_number() requires decimal precision - scale <= 308 to guarantee a finite number",
+                                    span,
+                                ));
+                            }
+                            ir_name = Some("$approx_number".into());
+                            Type::Number
+                        }
+                        ("bool", [a]) if crate::values::text_type(self.program, &a.ty) => {
+                            ir_name = Some("$parse_bool".into());
+                            Type::Option(Box::new(Type::Bool))
+                        }
+                        ("trunc", [a])
+                            if !self.program.scalars.contains_key("trunc")
+                                && a.ty == Type::Number =>
+                        {
+                            Type::Number
+                        }
+                        ("to_fixed", [a, b])
+                            if !self.program.scalars.contains_key("to_fixed")
+                                && a.ty == Type::Number
+                                && b.ty == Type::Number =>
+                        {
+                            ir_name = Some("$to_fixed".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("try_text", [a])
+                            if !self.program.scalars.contains_key("try_text")
+                                && (matches!(a.ty, Type::Text | Type::Number | Type::Bool)
+                                    || crate::values::scalar(self.program, &a.ty).is_some()) =>
+                        {
+                            ir_name = Some("$try_text".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("epoch_ms", [a])
+                            if !self.program.scalars.contains_key("epoch_ms")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Instant)
+                                ) =>
+                        {
+                            ir_name = Some("$epoch_ms".into());
+                            Type::Number
+                        }
+                        ("date_parts", [a])
+                            if !self.program.scalars.contains_key("date_parts")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Date)
+                                ) =>
+                        {
+                            if super::builtins::fallback_record(self.program, "DateParts").is_none()
+                            {
+                                return Err(error(
+                                    "TYPE",
+                                    "date_parts requires the built-in DateParts record, which is shadowed by a user type declaration",
+                                    span,
+                                ));
+                            }
+                            ir_name = Some("$date_parts".into());
+                            Type::Record("DateParts".into())
+                        }
+                        ("format_radix", [a, b])
+                            if !self.program.scalars.contains_key("format_radix")
+                                && (a.ty == Type::Number
+                                    || matches!(
+                                        crate::values::scalar(self.program, &a.ty),
+                                        Some(crate::values::Scalar::Integer { .. })
+                                    ))
+                                && b.ty == Type::Number =>
+                        {
+                            ir_name = Some("$format_radix".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("code_point_at", [a, b])
+                            if !self.program.scalars.contains_key("code_point_at")
+                                && crate::values::text_type(self.program, &a.ty)
+                                && b.ty == Type::Number =>
+                        {
+                            ir_name = Some("$code_point_at".into());
+                            Type::Option(Box::new(Type::Number))
+                        }
+                        ("from_code_point", [a])
+                            if !self.program.scalars.contains_key("from_code_point")
+                                && a.ty == Type::Number =>
+                        {
+                            ir_name = Some("$from_code_point".into());
+                            Type::Option(Box::new(Type::Text))
+                        }
+                        ("decode_json", [a])
+                            if !self.program.scalars.contains_key("decode_json")
+                                && matches!(
+                                    crate::values::scalar(self.program, &a.ty),
+                                    Some(crate::values::Scalar::Json)
+                                ) =>
+                        {
+                            let [target] = source.type_arguments.as_slice() else {
+                                return Err(error(
+                                    "TYPE",
+                                    "decode_json requires one explicit target type argument, e.g. decode_json::<T>(j)",
+                                    span,
+                                ));
+                            };
+                            validate_decode_json_target(self.program, target, span)?;
+                            if !is_json_wire_type(self.program, target, false) {
+                                return Err(error(
+                                    "TYPE",
+                                    "decode_json target type must be a non-option Wire type",
+                                    span,
+                                ));
+                            }
+                            ir_name = Some("$decode_json".into());
+                            Type::Option(Box::new(target.clone()))
                         }
                         ("checked_add", [a, b])
                             if a.ty == b.ty
@@ -2656,7 +3264,7 @@ impl<'a> Resolver<'a> {
                             ));
                         }
                     };
-                    let folded = if super::formatting::FUNCTIONS.contains(&name.as_str()) {
+                    let folded = if super::formatting::is_formatting_call(self.program, name) {
                         super::formatting::fold(self.program, name, &out)
                             .map_err(|error| error.at_span(span))?
                     } else {
@@ -2667,7 +3275,9 @@ impl<'a> Resolver<'a> {
                             ExprKind::Literal(value)
                         } else {
                             ExprKind::Call(
-                                if name == "join" && !source.type_arguments.is_empty() {
+                                if let Some(explicit) = ir_name {
+                                    explicit
+                                } else if name == "join" && !source.type_arguments.is_empty() {
                                     let Type::Record(target) = &ty else {
                                         unreachable!("checked named text")
                                     };
@@ -2956,21 +3566,14 @@ impl<'a> Resolver<'a> {
                 )
             }
         };
-        self.metadata_count += 1 + dependencies.len() + computed_fields.len();
         if evaluation_depth as usize > crate::limits::resolution_depth() {
-            return Err(error(
-                "IR_SIZE",
-                "combined expression/computation depth exceeds 64",
-                span,
-            ));
+            return Err(resolution_depth_error(span));
         }
-        if self.metadata_count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "owner exceeds 2000000 expression/dependency entries",
-                span,
-            ));
-        }
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + dependencies.len() + computed_fields.len(),
+            span,
+        )?;
         Ok(Expr {
             origins: vec![],
             kind,
@@ -3036,18 +3639,16 @@ impl<'a> Resolver<'a> {
             }
         };
         let key_metadata = key.as_deref();
-        self.metadata_count += 1
-            + usize::from(scope.is_some())
-            + key_metadata.map_or(0, |k| k.dependencies.len() + k.computed_fields.len());
-        if self.metadata_count > crate::limits::metadata_work()
-            || key_metadata
-                .is_some_and(|k| k.evaluation_depth as usize >= crate::limits::resolution_depth())
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + usize::from(scope.is_some())
+                + key_metadata.map_or(0, |k| k.dependencies.len() + k.computed_fields.len()),
+            span,
+        )?;
+        if key_metadata
+            .is_some_and(|k| k.evaluation_depth as usize >= crate::limits::resolution_depth())
         {
-            return Err(error(
-                "IR_SIZE",
-                "reference lookup exceeds expression/dependency budget",
-                span,
-            ));
+            return Err(resolution_depth_error(span));
         }
         let mut result = Expr {
             origins: vec![],
@@ -3324,6 +3925,21 @@ impl<'a> Resolver<'a> {
                 value,
             } => {
                 if crate::values::scalar(self.program, &Type::Record(union.clone())).is_some() {
+                    if variant != "literal" {
+                        let args = value.as_deref().map(std::slice::from_ref).unwrap_or(&[]);
+                        if let Some(expr) =
+                            self.resolve_scalar_associated_call(union, variant, args, span, depth)?
+                        {
+                            return Ok(expr);
+                        }
+                        if value.is_none() {
+                            return Err(error(
+                                "TYPE",
+                                format!("invalid arguments for {union}::{variant}"),
+                                span,
+                            ));
+                        }
+                    }
                     let Some(value) = value else {
                         return Err(error(
                             "SCALAR_LITERAL",
@@ -3413,6 +4029,29 @@ impl<'a> Resolver<'a> {
                     Type::Record(union.clone()),
                 )
             }
+            A::AssociatedCall {
+                target,
+                method,
+                arguments,
+            } => {
+                if crate::values::scalar(self.program, &Type::Record(target.clone())).is_some() {
+                    if let Some(expr) =
+                        self.resolve_scalar_associated_call(target, method, arguments, span, depth)?
+                    {
+                        return Ok(expr);
+                    }
+                    return Err(error(
+                        "TYPE",
+                        format!("unknown scalar method or invalid arguments: {target}::{method}"),
+                        span,
+                    ));
+                }
+                return Err(error(
+                    "TYPE",
+                    format!("associated call {target}::{method} requires a declared scalar type"),
+                    span,
+                ));
+            }
             A::Match { value, arms } => {
                 let value = self.expression_at(value, depth + 1)?;
                 let variants = crate::language::builtins::match_variants(self.program, &value.ty)
@@ -3500,21 +4139,14 @@ impl<'a> Resolver<'a> {
             }
             _ => unreachable!(),
         };
-        self.metadata_count += 1 + dependencies.len() + computed_fields.len();
         if evaluation_depth as usize > crate::limits::resolution_depth() {
-            return Err(error(
-                "IR_SIZE",
-                "combined expression/computation depth exceeds 64",
-                span,
-            ));
+            return Err(resolution_depth_error(span));
         }
-        if self.metadata_count > crate::limits::metadata_work() {
-            return Err(error(
-                "IR_SIZE",
-                "owner exceeds 2000000 expression/dependency entries",
-                span,
-            ));
-        }
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + dependencies.len() + computed_fields.len(),
+            span,
+        )?;
         Ok(Expr {
             origins: vec![],
             kind,
@@ -3525,6 +4157,237 @@ impl<'a> Resolver<'a> {
             evaluation_depth,
             computed_fields,
         })
+    }
+
+    fn resolve_scalar_associated_call(
+        &mut self,
+        target: &str,
+        method: &str,
+        arguments: &[ast::Expr],
+        span: ast::Span,
+        depth: usize,
+    ) -> Result<Option<Expr>, Diagnostic> {
+        use crate::values::Scalar;
+        use ast::Type;
+        let Some(target_scalar) = crate::values::scalar(self.program, &Type::Record(target.into()))
+        else {
+            return Ok(None);
+        };
+        let known_method = match target_scalar {
+            Scalar::Decimal { .. } => {
+                matches!(
+                    method,
+                    "from_number" | "rescale" | "parse" | "parse_rounded"
+                )
+            }
+            Scalar::Integer { .. } => {
+                matches!(method, "from_decimal" | "parse" | "parse_radix")
+            }
+            Scalar::Instant => {
+                matches!(method, "from_epoch_ms" | "from_date_utc" | "from_date")
+            }
+            Scalar::Date => {
+                matches!(method, "from_instant_utc" | "from_instant" | "from_parts")
+            }
+            Scalar::Json => method == "encode",
+            _ => false,
+        };
+        if !known_method {
+            return Ok(None);
+        }
+        if matches!(method, "from_instant" | "from_date") && !self.program.native_profile {
+            return Err(error(
+                "UIX_PROFILE",
+                format!("{target}::{method} requires the web-uix-1 target profile"),
+                span,
+            ));
+        }
+        let mut out = Vec::with_capacity(arguments.len());
+        let mut dependencies = DepMap::new();
+        let mut computed_fields = NameSet::new();
+        let mut derived_depth: u32 = 0;
+        let mut evaluation_depth: u32 = 1;
+        for arg in arguments {
+            let value = self.expression_at(arg, depth + 1)?;
+            if value.ty == Type::Anchor {
+                return Err(error(
+                    "TYPE",
+                    "anchor cannot enter a collection or function call",
+                    span,
+                ));
+            }
+            merge(&mut dependencies, &value.dependencies, false);
+            computed_fields.extend_from_set(&value.computed_fields);
+            derived_depth = derived_depth.max(value.derived_depth);
+            evaluation_depth = evaluation_depth.max(value.evaluation_depth + 1);
+            out.push(value);
+        }
+        let is_rounding = |ty: &Type| {
+            *ty == Type::Record("Rounding".into())
+                && crate::values::scalar(self.program, ty)
+                    == Some(super::builtins::fallback_rounding())
+        };
+        let target_ty = Type::Record(target.into());
+        let (ir_name, ty) = match (target_scalar, method, out.as_slice()) {
+            (Scalar::Decimal { .. }, "from_number", [n, r])
+                if n.ty == Type::Number && is_rounding(&r.ty) =>
+            {
+                (
+                    format!("$dec_from_number:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Decimal { .. }, "rescale", [d, r])
+                if matches!(
+                    crate::values::scalar(self.program, &d.ty),
+                    Some(Scalar::Decimal { .. })
+                ) && is_rounding(&r.ty) =>
+            {
+                (
+                    format!("$dec_rescale:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Decimal { .. }, "parse", [s])
+                if crate::values::text_type(self.program, &s.ty) =>
+            {
+                (
+                    format!("$parse_dec:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Decimal { .. }, "parse_rounded", [s, r])
+                if crate::values::text_type(self.program, &s.ty) && is_rounding(&r.ty) =>
+            {
+                (
+                    format!("$parse_dec_rounded:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Integer { .. }, "from_decimal", [d, r])
+                if matches!(
+                    crate::values::scalar(self.program, &d.ty),
+                    Some(Scalar::Decimal { .. })
+                ) && is_rounding(&r.ty) =>
+            {
+                (
+                    format!("$int_from_dec:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Integer { .. }, "parse", [s])
+                if crate::values::text_type(self.program, &s.ty) =>
+            {
+                (
+                    format!("$parse_int:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Integer { .. }, "parse_radix", [s, rad])
+                if crate::values::text_type(self.program, &s.ty) && rad.ty == Type::Number =>
+            {
+                (
+                    format!("$parse_radix:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Instant, "from_epoch_ms", [n])
+                if n.ty == Type::Number
+                    || matches!(
+                        crate::values::scalar(self.program, &n.ty),
+                        Some(Scalar::Integer { bits: 64, .. })
+                    ) =>
+            {
+                (
+                    format!("$from_epoch_ms:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Instant, "from_date_utc", [d])
+                if matches!(
+                    crate::values::scalar(self.program, &d.ty),
+                    Some(Scalar::Date)
+                ) =>
+            {
+                (format!("$instant_utc:{target}"), target_ty)
+            }
+            (Scalar::Instant, "from_date", [d, z])
+                if matches!(
+                    crate::values::scalar(self.program, &d.ty),
+                    Some(Scalar::Date)
+                ) && z.ty == Type::Record("Zone".into()) =>
+            {
+                (
+                    format!("$instant_zone:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Date, "from_instant_utc", [ts])
+                if matches!(
+                    crate::values::scalar(self.program, &ts.ty),
+                    Some(Scalar::Instant)
+                ) =>
+            {
+                (format!("$date_utc:{target}"), target_ty)
+            }
+            (Scalar::Date, "from_instant", [ts, z])
+                if matches!(
+                    crate::values::scalar(self.program, &ts.ty),
+                    Some(Scalar::Instant)
+                ) && z.ty == Type::Record("Zone".into()) =>
+            {
+                (
+                    format!("$date_zone:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Date, "from_parts", [y, m, d])
+                if y.ty == Type::Number && m.ty == Type::Number && d.ty == Type::Number =>
+            {
+                (
+                    format!("$date_from_parts:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            (Scalar::Json, "encode", [v]) => {
+                if !is_json_wire_type(self.program, &v.ty, true) {
+                    return Err(error(
+                        "TYPE",
+                        format!("{target}::encode requires a Wire value type"),
+                        span,
+                    ));
+                }
+                (
+                    format!("$encode_json:{target}"),
+                    Type::Option(Box::new(target_ty)),
+                )
+            }
+            _ => {
+                return Err(error(
+                    "TYPE",
+                    format!("invalid arguments for {target}::{method}"),
+                    span,
+                ));
+            }
+        };
+        if evaluation_depth as usize > crate::limits::resolution_depth() {
+            return Err(resolution_depth_error(span));
+        }
+        charge_metadata(
+            &mut self.metadata_count,
+            1 + dependencies.len() + computed_fields.len(),
+            span,
+        )?;
+        Ok(Some(Expr {
+            origins: vec![],
+            kind: ExprKind::Call(ir_name, out),
+            ty,
+            span,
+            dependencies,
+            derived_depth,
+            evaluation_depth,
+            computed_fields,
+        }))
     }
 }
 
@@ -3655,14 +4518,18 @@ mod budget_tests {
         resolver.definitions().unwrap();
         assert!(resolver.metadata_count > 0);
         let mut work = WorkBudget {
-            metadata: crate::limits::metadata_total_work() - resolver.metadata_count,
-            composition: 0,
-            origins: 0,
-            collection_feature: false,
+            metadata: 32_000_000 - resolver.metadata_count,
+            ..Default::default()
         };
+        let mut limits = crate::limits::CompilerLimits::default();
+        limits.set("metadata_total_work", 32_000_000).unwrap();
+        limits.run(|| {
+            work.retain(&resolver).unwrap();
+            assert_eq!(work.metadata, crate::limits::metadata_total_work());
+            assert_eq!(work.retain(&resolver).unwrap_err().code, "IR_SIZE");
+        });
+        // The same ledger can exceed the old ceiling under the default policy.
         work.retain(&resolver).unwrap();
-        assert_eq!(work.metadata, crate::limits::metadata_total_work());
-        assert_eq!(work.retain(&resolver).unwrap_err().code, "IR_SIZE");
         resolver.composition_work = crate::limits::composition_work();
         let mut work = WorkBudget {
             metadata: 0,
@@ -3772,17 +4639,23 @@ mod budget_tests {
                 128
             ],
         };
-        let mut syntax = crate::limits::metadata_work() - 1;
+        let mut syntax = 1_999_999;
         let mut origins = 0;
+        let mut limits = crate::limits::CompilerLimits::default();
+        limits.set("metadata_work", 2_000_000).unwrap();
+        limits.run(|| {
+            charge_clone(&value, &mut syntax, &mut origins, span).unwrap();
+            assert_eq!(syntax, crate::limits::metadata_work());
+            assert_eq!(origins, 128);
+            assert_eq!(
+                charge_clone(&value, &mut syntax, &mut origins, span)
+                    .unwrap_err()
+                    .code,
+                "IR_SIZE"
+            );
+        });
         charge_clone(&value, &mut syntax, &mut origins, span).unwrap();
-        assert_eq!(syntax, crate::limits::metadata_work());
-        assert_eq!(origins, 128);
-        assert_eq!(
-            charge_clone(&value, &mut syntax, &mut origins, span)
-                .unwrap_err()
-                .code,
-            "IR_SIZE"
-        );
+        assert!(syntax > 2_000_000);
         let mut syntax = 0;
         let mut origins = crate::limits::origin_work();
         assert_eq!(
@@ -3791,5 +4664,545 @@ mod budget_tests {
                 .code,
             "SOURCE_LIMIT"
         );
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+    use crate::backends::web::profile::Profile;
+
+    fn main_policy() -> crate::check::Policy {
+        crate::check::Policy {
+            formatting: None,
+            scalars: BTreeMap::new(),
+            unions: BTreeMap::new(),
+            schema_version: crate::check::POLICY_SCHEMA_VERSION,
+            data: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
+            actors: BTreeMap::from([(
+                "main".into(),
+                crate::check::ActorPolicy {
+                    reads: vec![],
+                    uses: vec![],
+                },
+            )]),
+            operations: BTreeMap::new(),
+            records: BTreeMap::new(),
+            providers: BTreeMap::new(),
+        }
+    }
+
+    fn derived_call_name(checked: &crate::check::Checked<'_>, name: &str) -> String {
+        let d = checked.ir.actors[0]
+            .derived
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("missing derive {name}"));
+        match &d.value.kind {
+            ExprKind::Call(call_name, _) => call_name.clone(),
+            other => panic!("expected Call for {name}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tier1_to_3_conversions_resolve_to_exact_ir_contract_and_schema_version() {
+        let source = r#"app "AllConv" {
+            layout workspace;
+            type Int8 = integer { bits: 8; signed: true; };
+            type Int32 = integer { bits: 32; signed: true; };
+            type Int64 = integer { bits: 64; signed: true; };
+            type Money = decimal { precision: 10; scale: 2; };
+            type BigMoney = decimal { precision: 14; scale: 4; };
+            type SmallWhole = decimal { precision: 12; scale: 0; };
+            type SmallDec = decimal { precision: 4; scale: 2; };
+            type Day = date;
+            type Stamp = instant;
+            type Payload = json;
+            type ShortText = text { max_utf8_bytes: 32; };
+            record Item { id: Int32; label: text; }
+            actor main {
+                state s: text = "42";
+                state st: ShortText = "42";
+                state n: number = 12.5;
+                state i8: Int8 = "7";
+                state i32: Int32 = "42";
+                state i64: Int64 = "9007199254740991";
+                state sw: SmallWhole = "100";
+                state m: Money = "12.50";
+                state bm: BigMoney = "12.5000";
+                state d: Day = "2024-03-10";
+                state ts: Stamp = "2024-03-10T12:00:00.000Z";
+                state raw: Payload = "{\"id\":1,\"label\":\"ok\"}";
+                state item: Item = { id: "1", label: "ok" };
+                state r: Rounding = "half_even";
+                state z: Zone = "utc";
+
+                // Tier 1
+                derive t1_parse_num: option<number> = number(s);
+                derive t1_parse_num_named: option<number> = number(st);
+                derive t1_id_num: number = number(n);
+                derive t1_to_num_i32: number = number(i32);
+                derive t1_to_num_sw: number = number(sw);
+                derive t1_exact_i64: option<number> = exact_number(i64);
+                derive t1_exact_dec: option<number> = exact_number(m);
+                derive t1_approx_i64: number = approx_number(i64);
+                derive t1_approx_dec: number = approx_number(m);
+                derive t1_bool: option<bool> = bool(s);
+                derive t1_trunc: number = trunc(n);
+                derive t1_int_parse_legacy: option<Int32> = Int32(s);
+                derive t1_int_from_num: option<Int32> = Int32(n);
+                derive t1_int_widen: Int32 = Int32(i8);
+                derive t1_int_narrow: option<Int8> = Int8(i32);
+                derive t1_dec_from_int_infallible: Money = Money(i8);
+                derive t1_dec_from_int_fallible: option<SmallDec> = SmallDec(i8);
+                derive t1_dec_widen: BigMoney = BigMoney(m);
+                derive t1_dec_from_num: option<Money> = Money::from_number(n, r);
+                derive t1_dec_rescale: option<Money> = Money::rescale(bm, r);
+                derive t1_int_from_dec: option<Int32> = Int32::from_decimal(m, r);
+
+                // Tier 2
+                derive t2_parse_int: option<Int32> = Int32::parse(s);
+                derive t2_parse_dec: option<Money> = Money::parse(s);
+                derive t2_parse_dec_rnd: option<Money> = Money::parse_rounded(s, r);
+                derive t2_to_fixed: option<text> = to_fixed(n, 2);
+                derive t2_fmt_num_dyn: text = format_number(n, DecimalFormat { min_fraction: 1, max_fraction: 2, rounding: Rounding::literal("half_even"), grouping: Grouping::literal("grouped") });
+                derive t2_fmt_num_const: text = format_number(1234.1, DecimalFormat { min_fraction: 1, max_fraction: 2, rounding: Rounding::literal("half_even"), grouping: Grouping::literal("grouped") });
+                derive t2_try_text: option<text> = try_text(i32);
+                derive t2_epoch_ms: number = epoch_ms(ts);
+                derive t2_from_epoch_f: option<Stamp> = Stamp::from_epoch_ms(n);
+                derive t2_from_epoch_i: option<Stamp> = Stamp::from_epoch_ms(i64);
+                derive t2_date_utc: Day = Day::from_instant_utc(ts);
+                derive t2_date_zone: option<Day> = Day::from_instant(ts, z);
+                derive t2_inst_utc: Stamp = Stamp::from_date_utc(d);
+                derive t2_inst_zone: option<Stamp> = Stamp::from_date(d, z);
+                derive t2_parts: DateParts = date_parts(d);
+                derive t2_from_parts: option<Day> = Day::from_parts(2024, 3, 10);
+
+                // Tier 3
+                derive t3_parse_rad: option<Int32> = Int32::parse_radix(s, 16);
+                derive t3_fmt_rad_i: option<text> = format_radix(i32, 16);
+                derive t3_fmt_rad_n: option<text> = format_radix(n, 2);
+                derive t3_cp_at: option<number> = code_point_at(s, 0);
+                derive t3_from_cp: option<text> = from_code_point(65);
+                derive t3_decode: option<Item> = decode_json::<Item>(raw);
+                derive t3_encode: option<Payload> = Payload::encode(item);
+
+                view { <p>{t2_fmt_num_const}</p> }
+            }
+        }"#;
+        let program = crate::parser::parse(source).unwrap();
+        let policy = main_policy();
+        let checked = crate::check::check_profile(&program, &policy, Profile::Uix1).unwrap();
+        assert_eq!(checked.ir.schema_version, CONVERSION_SCHEMA_VERSION);
+        assert!(checked.schemas.contains_key("DateParts"));
+        assert!(checked.formatting.is_some());
+
+        assert_eq!(derived_call_name(&checked, "t1_parse_num"), "$parse_number");
+        assert_eq!(
+            derived_call_name(&checked, "t1_parse_num_named"),
+            "$parse_number"
+        );
+        // number(number) lowers directly to `n`
+        let id_num = checked.ir.actors[0]
+            .derived
+            .iter()
+            .find(|d| d.name == "t1_id_num")
+            .unwrap();
+        assert!(matches!(id_num.value.kind, ExprKind::Source(_)));
+        assert!(id_num.value.dependencies.contains_key("state:n"));
+
+        assert_eq!(derived_call_name(&checked, "t1_to_num_i32"), "$to_number");
+        assert_eq!(derived_call_name(&checked, "t1_to_num_sw"), "$to_number");
+        assert_eq!(derived_call_name(&checked, "t1_exact_i64"), "$exact_number");
+        assert_eq!(derived_call_name(&checked, "t1_exact_dec"), "$exact_number");
+        assert_eq!(
+            derived_call_name(&checked, "t1_approx_i64"),
+            "$approx_number"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_approx_dec"),
+            "$approx_number"
+        );
+        assert_eq!(derived_call_name(&checked, "t1_bool"), "$parse_bool");
+        assert_eq!(derived_call_name(&checked, "t1_trunc"), "trunc");
+        assert_eq!(
+            derived_call_name(&checked, "t1_int_parse_legacy"),
+            "$parse:Int32"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_int_from_num"),
+            "$from_number:Int32"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_int_widen"),
+            "$conv_int:Int32"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_int_narrow"),
+            "$conv_int:Int8"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_dec_from_int_infallible"),
+            "$int_to_dec:Money"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_dec_from_int_fallible"),
+            "$int_to_dec:SmallDec"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_dec_widen"),
+            "$widen_dec:BigMoney"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_dec_from_num"),
+            "$dec_from_number:Money"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_dec_rescale"),
+            "$dec_rescale:Money"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t1_int_from_dec"),
+            "$int_from_dec:Int32"
+        );
+
+        // Verify dependency merging across BOTH arguments of AssociatedCall
+        let dec_from_num = checked.ir.actors[0]
+            .derived
+            .iter()
+            .find(|d| d.name == "t1_dec_from_num")
+            .unwrap();
+        assert!(dec_from_num.value.dependencies.contains_key("state:n"));
+        assert!(dec_from_num.value.dependencies.contains_key("state:r"));
+
+        assert_eq!(
+            derived_call_name(&checked, "t2_parse_int"),
+            "$parse_int:Int32"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t2_parse_dec"),
+            "$parse_dec:Money"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t2_parse_dec_rnd"),
+            "$parse_dec_rounded:Money"
+        );
+        assert_eq!(derived_call_name(&checked, "t2_to_fixed"), "$to_fixed");
+        assert_eq!(
+            derived_call_name(&checked, "t2_fmt_num_dyn"),
+            "format_number"
+        );
+        let fmt_const = checked.ir.actors[0]
+            .derived
+            .iter()
+            .find(|d| d.name == "t2_fmt_num_const")
+            .unwrap();
+        assert!(matches!(
+            &fmt_const.value.kind,
+            ExprKind::Literal(ast::Value::Text(s)) if s == "1,234.1"
+        ));
+        assert_eq!(derived_call_name(&checked, "t2_try_text"), "$try_text");
+        assert_eq!(derived_call_name(&checked, "t2_epoch_ms"), "$epoch_ms");
+        assert_eq!(
+            derived_call_name(&checked, "t2_from_epoch_f"),
+            "$from_epoch_ms:Stamp"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t2_from_epoch_i"),
+            "$from_epoch_ms:Stamp"
+        );
+        assert_eq!(derived_call_name(&checked, "t2_date_utc"), "$date_utc:Day");
+        assert_eq!(
+            derived_call_name(&checked, "t2_date_zone"),
+            "$date_zone:Day"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t2_inst_utc"),
+            "$instant_utc:Stamp"
+        );
+        assert_eq!(
+            derived_call_name(&checked, "t2_inst_zone"),
+            "$instant_zone:Stamp"
+        );
+        assert_eq!(derived_call_name(&checked, "t2_parts"), "$date_parts");
+        assert_eq!(
+            derived_call_name(&checked, "t2_from_parts"),
+            "$date_from_parts:Day"
+        );
+
+        assert_eq!(
+            derived_call_name(&checked, "t3_parse_rad"),
+            "$parse_radix:Int32"
+        );
+        assert_eq!(derived_call_name(&checked, "t3_fmt_rad_i"), "$format_radix");
+        assert_eq!(derived_call_name(&checked, "t3_fmt_rad_n"), "$format_radix");
+        assert_eq!(derived_call_name(&checked, "t3_cp_at"), "$code_point_at");
+        assert_eq!(
+            derived_call_name(&checked, "t3_from_cp"),
+            "$from_code_point"
+        );
+        assert_eq!(derived_call_name(&checked, "t3_decode"), "$decode_json");
+        assert_eq!(
+            derived_call_name(&checked, "t3_encode"),
+            "$encode_json:Payload"
+        );
+    }
+
+    #[test]
+    fn backwards_compatibility_preserves_schema_version_user_fns_and_user_types() {
+        let policy = main_policy();
+        // 1. Unchanged legacy program keeps SCHEMA_VERSION (38) and does not leak DateParts.
+        let unchanged = crate::parser::parse(
+            r#"app "Legacy" { layout workspace; actor main { state x: number = 1; view { <p>{text(x)}</p> } } }"#,
+        )
+        .unwrap();
+        let checked = crate::check::check(&unchanged, &policy).unwrap();
+        assert_eq!(checked.ir.schema_version, SCHEMA_VERSION);
+        assert!(!checked.schemas.contains_key("DateParts"));
+
+        // 2. User-declared Rounding, DateParts, and functions named like new builtins keep precedence.
+        let shadowed = crate::parser::parse(
+            r#"app "Shadow" {
+                layout workspace;
+                record Rounding { mode: text; }
+                record DateParts { label: text; }
+                fn trunc(x: number) -> number = x + 1;
+                fn to_fixed(x: number, y: number) -> number = x + y;
+                fn format_number(x: number) -> number = x;
+                fn decode_json(x: text) -> text = x;
+                actor main {
+                    state r: Rounding = { mode: "custom" };
+                    state dp: DateParts = { label: "custom" };
+                    derive a: number = trunc(2);
+                    derive b: number = to_fixed(1, 2);
+                    derive c: number = format_number(3);
+                    derive d: text = decode_json(r.mode);
+                    view { <p>{dp.label}</p> }
+                }
+            }"#,
+        )
+        .unwrap();
+        let checked = crate::check::check(&shadowed, &policy).unwrap();
+        assert_eq!(checked.ir.schema_version, SCHEMA_VERSION);
+
+        // 3. Fallback Rounding and DateParts work in web-legacy when not declared by user.
+        let legacy_conv = crate::parser::parse(
+            r#"app "LegacyConv" {
+                layout workspace;
+                type Money = decimal { precision: 10; scale: 2; };
+                type Day = date;
+                actor main {
+                    state n: number = 1.25;
+                    state d: Day = "2024-03-10";
+                    derive m: option<Money> = Money::from_number(n, Rounding::literal("half_even"));
+                    derive parts: DateParts = date_parts(d);
+                    derive yr: number = parts.year;
+                    view { <p>{text(yr)}</p> }
+                }
+            }"#,
+        )
+        .unwrap();
+        let checked = crate::check::check(&legacy_conv, &policy).unwrap();
+        assert_eq!(checked.ir.schema_version, CONVERSION_SCHEMA_VERSION);
+        assert!(checked.schemas.contains_key("DateParts"));
+    }
+
+    #[test]
+    fn type_errors_reject_lossy_number_narrowing_dec_non_wire_and_legacy_tz() {
+        let policy = main_policy();
+        let bad_cases = [
+            // number(Int64) rejected
+            (
+                r#"app "E1" { layout workspace; type I64 = integer { bits: 64; signed: true; }; actor main { state x: I64 = "1"; derive n: number = number(x); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            // number(Money) rejected
+            (
+                r#"app "E2" { layout workspace; type Money = decimal { precision: 10; scale: 2; }; actor main { state x: Money = "1.00"; derive n: number = number(x); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            // narrowing decimal without rescale rejected
+            (
+                r#"app "E3" { layout workspace; type D2 = decimal { precision: 10; scale: 2; }; type D4 = decimal { precision: 12; scale: 4; }; actor main { state x: D4 = "1.0000"; derive y: D2 = D2(x); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            // decode_json::<option<number>> rejected (nested option)
+            (
+                r#"app "E4" { layout workspace; type J = json; actor main { state j: J = "1"; derive y: option<number> = decode_json::<option<number>>(j); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            // decode_json::<document> rejected (non-Wire)
+            (
+                r#"app "E5" { layout workspace; type J = json; actor main { state j: J = "{}"; derive y: option<document> = decode_json::<document>(j); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "TYPE",
+            ),
+            // Date::from_instant in web-legacy rejected
+            (
+                r#"app "E6" { layout workspace; type Day = date; type Ts = instant; actor main { state ts: Ts = "2024-01-01T00:00:00.000Z"; derive d: option<Day> = Day::from_instant(ts, "utc"); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "UIX_PROFILE",
+            ),
+            // format_number in web-legacy rejected
+            (
+                r#"app "E7" { layout workspace; actor main { state n: number = 1; derive s: text = format_number(n, n); view { <p>{s}</p> } } }"#,
+                Profile::Legacy,
+                "UIX_FORMAT",
+            ),
+            // decode_json::<Zone> rejected in web-uix-1 (UIX-13 table-validated scalar)
+            (
+                r#"app "E8" { layout workspace; type J = json; actor main { state j: J = "\"utc\""; derive z: option<Zone> = decode_json::<Zone>(j); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "TYPE",
+            ),
+            // decode_json::<CurrencyCode> rejected in web-uix-1
+            (
+                r#"app "E9" { layout workspace; type J = json; actor main { state j: J = "\"USD\""; derive c: option<CurrencyCode> = decode_json::<CurrencyCode>(j); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "TYPE",
+            ),
+            // Json::encode(Zone) rejected in web-uix-1
+            (
+                r#"app "E10" { layout workspace; type J = json; actor main { state z: Zone = "utc"; derive j: option<J> = J::encode(z); view { <p>x</p> } } }"#,
+                Profile::Uix1,
+                "TYPE",
+            ),
+            // 0-arg scalar associated call emits TYPE (not SCALAR_LITERAL)
+            (
+                r#"app "E11" { layout workspace; type Money = decimal { precision: 10; scale: 2; }; actor main { derive m: option<Money> = Money::from_number(); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            (
+                r#"app "E12" { layout workspace; type I32 = integer { bits: 32; signed: true; }; actor main { derive x: option<I32> = I32::parse(); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "TYPE",
+            ),
+            // 0-arg literal still emits SCALAR_LITERAL
+            (
+                r#"app "E13" { layout workspace; type Money = decimal { precision: 10; scale: 2; }; actor main { derive m: Money = Money::literal(); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "SCALAR_LITERAL",
+            ),
+            // decode_json::<UnknownType> emits UNKNOWN_TYPE
+            (
+                r#"app "E14" { layout workspace; type J = json; actor main { state j: J = "{}"; derive ok: bool = has_value(decode_json::<NoSuchType>(j)); view { <p>x</p> } } }"#,
+                Profile::Legacy,
+                "UNKNOWN_TYPE",
+            ),
+        ];
+        for (src, profile, expected_code) in bad_cases {
+            let program = crate::parser::parse(src).unwrap();
+            let err = crate::check::check_profile(&program, &policy, profile)
+                .err()
+                .expect("expected check error");
+            assert_eq!(
+                err.code, expected_code,
+                "source: {src}, msg: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn decode_json_retains_formatting_and_image_event_schemas_in_uix1() {
+        let policy = main_policy();
+        let fmt_src = r#"app "FmtJson" {
+            layout workspace;
+            type J = json;
+            actor main {
+                state raw: J = "{}";
+                derive ok: bool = has_value(decode_json::<DecimalFormat>(raw));
+                view { <p>{text(ok)}</p> }
+            }
+        }"#;
+        let fmt_program = crate::parser::parse(fmt_src).unwrap();
+        let fmt_checked =
+            crate::check::check_profile(&fmt_program, &policy, Profile::Uix1).unwrap();
+        assert!(fmt_checked.formatting.is_some());
+        assert!(fmt_checked.schemas.contains_key("DecimalFormat"));
+        assert!(fmt_checked.unions.contains_key("FractionRule"));
+
+        let img_src = r#"app "ImgJson" {
+            layout workspace;
+            type J = json;
+            actor main {
+                state raw: J = "{}";
+                derive ok: bool = has_value(decode_json::<ImageEvent>(raw));
+                view { <p>{text(ok)}</p> }
+            }
+        }"#;
+        let img_program = crate::parser::parse(img_src).unwrap();
+        let img_checked =
+            crate::check::check_profile(&img_program, &policy, Profile::Uix1).unwrap();
+        assert!(img_checked.schemas.contains_key("ImageEvent"));
+    }
+
+    #[test]
+    fn flow_contract_preserves_taint_across_fallible_conversion_presence_check() {
+        let source = r#"app "FlowConv" {
+            layout workspace;
+            data sink { ok: bool = false; }
+            capability write_ok writes sink.ok;
+            actor main {
+                uses write_ok;
+                state secret: text = "42";
+                action check_it() {
+                    invoke write_ok(has_value(number(secret)));
+                }
+                view {
+                    <input input="secret_in" bind:value={secret}>
+                    <button on:click={check_it()}>Go</button>
+                }
+            }
+        }"#;
+        let program = crate::parser::parse(source).unwrap();
+        let mut policy = main_policy();
+        policy.data.insert(
+            "sink".into(),
+            crate::check::DataPolicy {
+                fields: BTreeMap::from([("ok".into(), ast::Type::Bool)]),
+            },
+        );
+        policy.capabilities.insert(
+            "write_ok".into(),
+            crate::check::CapPolicy {
+                store: "sink".into(),
+                field: "ok".into(),
+            },
+        );
+        policy
+            .actors
+            .get_mut("main")
+            .unwrap()
+            .uses
+            .push("write_ok".into());
+        let contract = crate::flow_contract::Contract::from_boundary(Some(
+            &serde_json::json!({
+                "schema_version": 1,
+                "nodes": [
+                    {"id": "src", "kind": "source", "endpoint": {"kind": "user_input", "input": "actor:main/secret_in", "field_path": []}},
+                    {"id": "dst", "kind": "sink", "endpoint": {"kind": "capability_argument", "capability": "write_ok", "field_path": []}}
+                ],
+                "edges": [{"id": "r1", "from": "src", "to": "dst", "label": "forbid"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        let result = crate::check::check_profile_with_contract(
+            &program,
+            &policy,
+            Profile::Legacy,
+            crate::check::ContractOptions::new(&contract),
+        );
+        let failure = result
+            .err()
+            .expect("fallible conversion presence check must preserve taint");
+        assert_eq!(failure.diagnostic.code, "FLOW_CONTRACT_VIOLATION");
     }
 }

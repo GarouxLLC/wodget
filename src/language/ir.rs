@@ -38,6 +38,9 @@ pub const PN_LET_SCHEMA_VERSION: u32 = 55;
 /// Programs emitting shared `ir.functions` definitions and `ExprKind::UserCall`.
 pub const FUNCTION_SCHEMA_VERSION: u32 = 56;
 pub const PN_FUNCTION_SCHEMA_VERSION: u32 = 57;
+/// Programs emitting Tier 1–3 type conversion calls.
+pub const CONVERSION_SCHEMA_VERSION: u32 = 58;
+pub const PN_CONVERSION_SCHEMA_VERSION: u32 = 59;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {

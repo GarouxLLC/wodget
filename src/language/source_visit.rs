@@ -295,7 +295,11 @@ pub(crate) fn expression(expr: &mut Expr, visit: &mut impl Visitor) {
                 expression(value, visit);
             }
         }
-        ExprKind::List(values) | ExprKind::Call(_, values) => {
+        ExprKind::List(values)
+        | ExprKind::Call(_, values)
+        | ExprKind::AssociatedCall {
+            arguments: values, ..
+        } => {
             for value in values {
                 expression(value, visit);
             }

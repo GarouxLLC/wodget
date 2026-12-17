@@ -16,6 +16,7 @@ pub const WIR_VERSION_V5: u32 = 5;
 pub const WIR_VERSION_V6: u32 = 6;
 pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
+pub const WIR_CONV_VERSION: u32 = 9;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -23,6 +24,7 @@ pub const MAX_VEC_LEN: usize = 32_768;
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 pub const MAX_STR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AST_DEPTH: usize = 128;
+pub const MAX_TOTAL_ZONE_TRANSITIONS: usize = 262_144;
 
 // Error status codes (< 0).
 pub const ERR_UNINITIALIZED: i32 = -1;
@@ -89,7 +91,22 @@ pub struct StyleParam {
     pub max: f64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneTransition {
+    pub at: i64,
+    pub offset: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneTable {
+    pub name: String,
+    pub start_utc: i64,
+    pub end_utc: i64,
+    pub initial_offset: i32,
+    pub transitions: Vec<ZoneTransition>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Program {
     pub value_profile: ValueProfile,
     pub scalars: Vec<(String, ScalarSpec)>,
@@ -98,6 +115,8 @@ pub struct Program {
     pub functions: Vec<Function>,
     pub actors: Vec<Actor>,
     pub style_params: Vec<StyleParam>,
+    pub type_table: Vec<TypeSpec>,
+    pub zone_tables: Vec<ZoneTable>,
 }
 
 /// Checked runtime value schema encoded on `OperationSpec` in `WIR1` v5.
@@ -131,6 +150,8 @@ pub enum TypeSpec {
     Document(u8),
     /// Tag 13: Uninhabited bottom type (`Never`) — rejects every value.
     Never,
+    /// Tag 14: Reference to an entry in `Program::type_table` (WIR v9 shared DAG schemas).
+    Ref(u32),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -764,6 +785,14 @@ impl<'a> Decoder<'a> {
         Ok(i32::from_le_bytes(arr))
     }
 
+    pub fn read_i64(&mut self) -> Result<i64, i32> {
+        let end = self.pos.checked_add(8).ok_or(ERR_TRUNCATED)?;
+        let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
+        let arr: [u8; 8] = slice.try_into().map_err(|_| ERR_TRUNCATED)?;
+        self.pos = end;
+        Ok(i64::from_le_bytes(arr))
+    }
+
     pub fn read_f64(&mut self) -> Result<f64, i32> {
         let end = self.pos.checked_add(8).ok_or(ERR_TRUNCATED)?;
         let slice = self.bytes.get(self.pos..end).ok_or(ERR_TRUNCATED)?;
@@ -839,18 +868,36 @@ impl<'a> Decoder<'a> {
     pub fn read_scalar(&mut self) -> Result<ScalarSpec, i32> {
         match self.read_u8()? {
             0 => Ok(ScalarSpec::Json),
-            1 => Ok(ScalarSpec::Text {
-                max_utf8_bytes: self.read_u32()?,
-                max_utf16_units: self.read_opt(Self::read_u32)?,
-            }),
-            2 => Ok(ScalarSpec::Integer {
-                bits: self.read_u8()?,
-                signed: self.read_bool()?,
-            }),
-            3 => Ok(ScalarSpec::Decimal {
-                precision: self.read_u16()?,
-                scale: self.read_u16()?,
-            }),
+            1 => {
+                let max_utf8_bytes = self.read_u32()?;
+                let max_utf16_units = self.read_opt(Self::read_u32)?;
+                if max_utf8_bytes == 0
+                    || max_utf8_bytes > 10_000_000
+                    || max_utf16_units.is_some_and(|u| u == 0 || u > 10_000_000)
+                {
+                    return Err(ERR_INVALID_TAG);
+                }
+                Ok(ScalarSpec::Text {
+                    max_utf8_bytes,
+                    max_utf16_units,
+                })
+            }
+            2 => {
+                let bits = self.read_u8()?;
+                let signed = self.read_bool()?;
+                if !matches!(bits, 8 | 16 | 32 | 64) {
+                    return Err(ERR_INVALID_TAG);
+                }
+                Ok(ScalarSpec::Integer { bits, signed })
+            }
+            3 => {
+                let precision = self.read_u16()?;
+                let scale = self.read_u16()?;
+                if precision == 0 || precision > 1000 || scale > precision {
+                    return Err(ERR_INVALID_TAG);
+                }
+                Ok(ScalarSpec::Decimal { precision, scale })
+            }
             4 => Ok(ScalarSpec::Date),
             5 => Ok(ScalarSpec::Instant),
             6 => Ok(ScalarSpec::Uuid),
@@ -899,6 +946,7 @@ impl<'a> Decoder<'a> {
                 Ok(TypeSpec::Document(doc_kind))
             }
             13 => Ok(TypeSpec::Never),
+            14 => Ok(TypeSpec::Ref(self.read_u32()?)),
             _ => Err(ERR_INVALID_TAG),
         }
     }
@@ -1272,10 +1320,13 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if !(WIR_VERSION_V1..=WIR_PROFILE_VERSION).contains(&version) {
+    if !(WIR_VERSION_V1..=WIR_CONV_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
-    let value_profile = if version == WIR_VERSION_V6 || version == WIR_PROFILE_VERSION {
+    let value_profile = if version == WIR_VERSION_V6
+        || version == WIR_PROFILE_VERSION
+        || version == WIR_CONV_VERSION
+    {
         match d.read_u8()? {
             0 => ValueProfile::Bounded,
             1 => ValueProfile::Complete,
@@ -1449,6 +1500,56 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         Vec::new()
     };
 
+    let (type_table, zone_tables) = if version >= WIR_CONV_VERSION {
+        let type_table = d.read_vec(MAX_VEC_LEN, |d2| d2.read_type_spec(0))?;
+        let zone_start_utc = d.read_i64()?;
+        let zone_end_utc = d.read_i64()?;
+        let mut total_transitions: usize = 0;
+        let zone_tables = d.read_vec(MAX_VEC_LEN, |d2| {
+            let name = d2.read_str()?;
+            let initial_offset = d2.read_i32()?;
+            if !(-86_400..=86_400).contains(&initial_offset) {
+                return Err(ERR_INVALID_TAG);
+            }
+            let t_len = d2.read_count(MAX_VEC_LEN)?;
+            total_transitions = total_transitions
+                .checked_add(t_len)
+                .ok_or(ERR_LIMIT_EXCEEDED)?;
+            if total_transitions > MAX_TOTAL_ZONE_TRANSITIONS {
+                return Err(ERR_LIMIT_EXCEEDED);
+            }
+            let mut transitions = Vec::with_capacity(t_len.min(d2.remaining() / 12));
+            for _ in 0..t_len {
+                let at = d2.read_i64()?;
+                let offset = d2.read_i32()?;
+                if !(-86_400..=86_400).contains(&offset) {
+                    return Err(ERR_INVALID_TAG);
+                }
+                transitions.push(ZoneTransition { at, offset });
+            }
+            for pair in transitions.windows(2) {
+                if pair[1].at <= pair[0].at {
+                    return Err(ERR_INVALID_TAG);
+                }
+            }
+            Ok(ZoneTable {
+                name,
+                start_utc: zone_start_utc,
+                end_utc: zone_end_utc,
+                initial_offset,
+                transitions,
+            })
+        })?;
+        if !zone_tables.is_empty() && zone_start_utc >= zone_end_utc {
+            return Err(ERR_INVALID_TAG);
+        }
+        (type_table, zone_tables)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    validate_all_type_refs(&operations, &type_table)?;
+
     d.finish()?;
     Ok(Program {
         value_profile,
@@ -1458,7 +1559,150 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         functions,
         actors,
         style_params,
+        type_table,
+        zone_tables,
     })
+}
+
+/// Collects every `TypeSpec::Ref(target)` reachable directly within `ty` without
+/// traversing through `type_table`. Iterative so it never overflows the call stack.
+fn collect_direct_type_refs(ty: &TypeSpec, out: &mut Vec<usize>) {
+    let mut stack = vec![ty];
+    while let Some(node) = stack.pop() {
+        match node {
+            TypeSpec::Any
+            | TypeSpec::Null
+            | TypeSpec::Bool
+            | TypeSpec::Number
+            | TypeSpec::Int
+            | TypeSpec::Text
+            | TypeSpec::Scalar(_)
+            | TypeSpec::Document(_)
+            | TypeSpec::Never => {}
+            TypeSpec::List(inner) | TypeSpec::Option(inner) => stack.push(inner),
+            TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
+                for (_, fty) in fields {
+                    stack.push(fty);
+                }
+            }
+            TypeSpec::Ref(target) => out.push(*target as usize),
+        }
+    }
+}
+
+/// Validates every `TypeSpec::Ref` across `operations` and `type_table` in O(V + E):
+/// - Rejects out-of-bounds references (including any `Ref` when `type_table` is empty in WIR < 9).
+/// - Rejects all direct and indirect recursive cycles (through `Ref`, `List`, `Option`,
+///   `Record`, `Patch`, or `Union`).
+/// - Enforces the exact same `MAX_TYPE_REF_HOPS` (32) consecutive-reference bound as
+///   runtime `resolve_type_ref`.
+/// - Iterative traversal guarantees validation is strictly independent of `type_table`
+///   entry ordering and never risks call-stack overflow.
+fn validate_all_type_refs(
+    operations: &[OperationSpec],
+    type_table: &[TypeSpec],
+) -> Result<(), i32> {
+    // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = verified acyclic.
+    let mut state = vec![0u8; type_table.len()];
+    // For verified entries: consecutive `TypeSpec::Ref` hops starting at this entry
+    // (0 if `type_table[i]` is non-Ref, `1 + ref_hops[target]` if `Ref(target)`).
+    let mut ref_hops = vec![0usize; type_table.len()];
+
+    // Flat pool for direct outgoing ref targets of active DFS frames.
+    let mut refs_pool: Vec<usize> = Vec::new();
+    // Explicit DFS stack frames: (entry_idx, pool_begin, pool_cursor, pool_end).
+    let mut stack: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    for start in 0..type_table.len() {
+        if state[start] == 2 {
+            continue;
+        }
+        state[start] = 1;
+        let begin = refs_pool.len();
+        collect_direct_type_refs(&type_table[start], &mut refs_pool);
+        let end = refs_pool.len();
+        stack.push((start, begin, begin, end));
+
+        while let Some(frame) = stack.last_mut() {
+            if frame.2 < frame.3 {
+                let target = refs_pool[frame.2];
+                frame.2 += 1;
+                match state.get(target).copied() {
+                    Some(2) => {}
+                    Some(1) => return Err(ERR_INVALID_TAG),
+                    None => return Err(ERR_INVALID_TAG),
+                    Some(0) => {
+                        state[target] = 1;
+                        let child_begin = refs_pool.len();
+                        collect_direct_type_refs(&type_table[target], &mut refs_pool);
+                        let child_end = refs_pool.len();
+                        stack.push((target, child_begin, child_begin, child_end));
+                    }
+                    Some(_) => return Err(ERR_INVALID_TAG),
+                }
+            } else {
+                let Some((idx, frame_begin, _, _)) = stack.pop() else {
+                    break;
+                };
+                refs_pool.truncate(frame_begin);
+                let hops = match &type_table[idx] {
+                    TypeSpec::Ref(target) => {
+                        let total = ref_hops[*target as usize].saturating_add(1);
+                        if total > crate::value::MAX_TYPE_REF_HOPS {
+                            return Err(ERR_INVALID_TAG);
+                        }
+                        total
+                    }
+                    _ => 0,
+                };
+                state[idx] = 2;
+                ref_hops[idx] = hops;
+            }
+        }
+    }
+
+    // Check every `Ref` embedded inside non-Ref `type_table` entries against
+    // `MAX_TYPE_REF_HOPS` (1 hop to reach target + target's trailing hops).
+    refs_pool.clear();
+    for entry in type_table {
+        if !matches!(entry, TypeSpec::Ref(_)) {
+            refs_pool.clear();
+            collect_direct_type_refs(entry, &mut refs_pool);
+            for &target in &refs_pool {
+                if ref_hops[target].saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
+                    return Err(ERR_INVALID_TAG);
+                }
+            }
+        }
+    }
+
+    for op in operations {
+        if let Some(ty) = &op.output_type {
+            validate_root_type_refs(ty, &ref_hops, &mut refs_pool)?;
+        }
+        if let Some(ty) = &op.item_type {
+            validate_root_type_refs(ty, &ref_hops, &mut refs_pool)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_root_type_refs(
+    ty: &TypeSpec,
+    ref_hops: &[usize],
+    refs_buf: &mut Vec<usize>,
+) -> Result<(), i32> {
+    refs_buf.clear();
+    collect_direct_type_refs(ty, refs_buf);
+    for &target in refs_buf.iter() {
+        let Some(&tail) = ref_hops.get(target) else {
+            return Err(ERR_INVALID_TAG);
+        };
+        if tail.saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
+            return Err(ERR_INVALID_TAG);
+        }
+    }
+    Ok(())
 }
 
 fn validate_style_param(name: &str, unit: &str, min: f64, max: f64) -> Result<(), i32> {
@@ -1770,6 +2014,10 @@ pub mod encode {
             self.buf.extend_from_slice(&v.to_le_bytes());
         }
 
+        pub fn write_i64(&mut self, v: i64) {
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+
         pub fn write_f64(&mut self, v: f64) {
             self.buf.extend_from_slice(&v.to_le_bytes());
         }
@@ -1892,6 +2140,10 @@ pub mod encode {
                     self.write_u8(*kind);
                 }
                 TypeSpec::Never => self.write_u8(13),
+                TypeSpec::Ref(idx) => {
+                    self.write_u8(14);
+                    self.write_u32(*idx);
+                }
             }
         }
 
@@ -2353,6 +2605,7 @@ pub mod encode {
         program: &Program,
         include_v5_types: bool,
         include_v7_style_bounds: bool,
+        include_v9_conv_tables: bool,
     ) {
         e.write_vec(&program.scalars, |e, (k, s)| {
             e.write_str(k);
@@ -2456,16 +2709,38 @@ pub mod encode {
                 e.write_f64(p.max);
             }
         });
+        if include_v9_conv_tables {
+            e.write_vec(&program.type_table, |e2, ty| e2.write_type_spec(ty));
+            let (zone_start_utc, zone_end_utc) = program
+                .zone_tables
+                .first()
+                .map(|z| (z.start_utc, z.end_utc))
+                .unwrap_or((0, 0));
+            e.write_i64(zone_start_utc);
+            e.write_i64(zone_end_utc);
+            e.write_vec(&program.zone_tables, |e2, z| {
+                e2.write_str(&z.name);
+                e2.write_i32(z.initial_offset);
+                e2.write_vec(&z.transitions, |e3, t| {
+                    e3.write_i64(t.at);
+                    e3.write_i32(t.offset);
+                });
+            });
+        }
     }
 
     pub fn encode_program(program: &Program) -> Vec<u8> {
+        let needs_v9 = !program.type_table.is_empty() || !program.zone_tables.is_empty();
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, true);
+        write_program_body(&mut body, program, true, true, needs_v9);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
         out.buf.extend_from_slice(&WIR_MAGIC);
-        if program.value_profile == ValueProfile::Complete {
+        if needs_v9 {
+            out.write_u32(WIR_CONV_VERSION);
+            out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
+        } else if program.value_profile == ValueProfile::Complete {
             out.write_u32(WIR_PROFILE_VERSION);
             out.write_u8(1);
         } else {
@@ -2478,7 +2753,7 @@ pub mod encode {
 
     pub fn encode_program_v5(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, false);
+        write_program_body(&mut body, program, true, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2491,7 +2766,7 @@ pub mod encode {
 
     pub fn encode_program_v4(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, false, false);
+        write_program_body(&mut body, program, false, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2506,7 +2781,7 @@ pub mod encode {
         let mut e = Encoder::new();
         e.buf.extend_from_slice(&WIR_MAGIC);
         e.write_u32(WIR_VERSION_V3);
-        write_program_body(&mut e, program, false, false);
+        write_program_body(&mut e, program, false, false, false);
         e.into_bytes()
     }
 

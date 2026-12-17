@@ -2003,6 +2003,14 @@ fn derive_checked_fetch_profile(
     fetch_profile
 }
 
+/// Extracts the little-endian WIR version header (`app.wir[4..8]`) when present.
+pub(crate) fn wir_version_from_bytes(app_wir: &[u8]) -> Option<u32> {
+    app_wir
+        .get(4..8)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .map(u32::from_le_bytes)
+}
+
 /// Builds a complete [`WasmManifest`] from a checked program, derived broker
 /// configuration, artifact digests, and target options.
 pub fn build_manifest(
@@ -2014,6 +2022,14 @@ pub fn build_manifest(
     base: &ApplicationBase,
     embed: bool,
 ) -> WasmManifest {
+    let value_profile = checked
+        .neutral
+        .as_ref()
+        .map(|n| n.value_profile)
+        .unwrap_or_default();
+    let wir_version = super::ir_encode::encode_with_profile(checked, value_profile)
+        .ok()
+        .and_then(|bytes| wir_version_from_bytes(&bytes));
     build_manifest_checked(
         None,
         checked,
@@ -2023,11 +2039,8 @@ pub fn build_manifest(
         runtime,
         base,
         embed,
-        checked
-            .neutral
-            .as_ref()
-            .map(|n| n.value_profile)
-            .unwrap_or_default(),
+        value_profile,
+        wir_version,
         None,
     )
 }
@@ -2045,6 +2058,7 @@ pub(crate) fn build_manifest_checked(
     base: &ApplicationBase,
     embed: bool,
     value_profile: super::ValueProfile,
+    wir_version: Option<u32>,
     source_pins: Option<&str>,
 ) -> WasmManifest {
     let report = checked.flow_contract();
@@ -2104,10 +2118,10 @@ pub(crate) fn build_manifest_checked(
         actor_names: derived.actor_names.clone(),
         actor_host_ops: derived.actor_host_ops.clone(),
         value_profile,
-        wir_version: match value_profile {
+        wir_version: wir_version.unwrap_or(match value_profile {
             super::ValueProfile::Bounded => WIR_VERSION,
             super::ValueProfile::Complete => super::ir_encode::WIR_PROFILE_VERSION,
-        },
+        }),
         runtime_profile: dom_shell_features.runtime_profile().to_owned(),
         needs_doc_engine: dom_shell_features.needs_doc_engine(),
         dom_shell_features,

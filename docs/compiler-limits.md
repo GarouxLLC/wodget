@@ -16,7 +16,7 @@ cargo run --locked --offline -- compile-web app.wodget policy.json output --limi
 ```
 
 Repeat `--limit=NAME=VALUE` for distinct names. Unknown names, duplicate options,
-noninteger values, zero and out-of-range values reject before compilation.
+noninteger values and out-of-range values reject before compilation.
 `limits` lists each option's default, effective value, minimum and maximum.
 Most accept 1 through 4,294,967,295 on 64-bit targets. On 32-bit targets,
 ordinary allowances stop at 4,294,967,294 to reserve an overflow/rejection sentinel. Decimal precision and formatting fraction
@@ -25,6 +25,28 @@ cannot exceed the signed 32-bit timer range. Editor deduplication storage
 must hold one 2,048-byte receipt. Aggregate evidence replay work uses u64, including on 32-bit targets. The CLI stack has a 1 MiB minimum;
 its default remains 64 MiB. Ordered-list starts retain the seven-digit Markdown
 grammar maximum.
+
+## Optional IR limits
+
+The CLI and Rust API default to `0` for the four settings below. Zero removes
+the corresponding cap. All other settings still require a positive value.
+
+| Setting | Counts | Previous default |
+| --- | --- | ---: |
+| `actor_derives` | Computed fields in one actor | 128 |
+| `derive_depth` | Computed fields along one dependency chain | 32 |
+| `metadata_work` | Expression and dependency entries in one resolver | 2,000,000 |
+| `metadata_total_work` | Expression and dependency entries across a checking pass | 32,000,000 |
+
+Large apps can use more build time and memory. Hosted builders can opt back
+into the previous budgets with
+`--limit=actor_derives=128 --limit=derive_depth=32 --limit=metadata_work=2000000 --limit=metadata_total_work=32000000`.
+Each cap works independently. These settings affect compilation only.
+
+The compiler still checks for cycles. Combined expression and evaluation
+depth (`resolution_depth`, default 64) applies across computed fields and
+function calls. Source, expansion, list and runtime limits also remain in
+effect. A deep expression or oversized list literal can still produce `IR_SIZE`.
 
 Overrides are builder/operator inputs, never Wodget declarations or browser input.
 They do not grant capabilities, weaken ownership checks, allow recursive

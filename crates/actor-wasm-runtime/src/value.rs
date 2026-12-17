@@ -1,7 +1,7 @@
 //! Bounded runtime value representation, scalar validation/normalization,
 //! structural comparison, and panic-free RFC 8259 JSON codec.
 
-use crate::ir_bin::TypeSpec;
+use crate::ir_bin::{TypeSpec, ZoneTable};
 use std::{borrow::Borrow, cmp::Ordering, collections::BTreeMap, sync::Arc};
 
 /// Compact sorted-vector map replacing `BTreeMap` to eliminate per-type B-tree
@@ -419,6 +419,62 @@ pub const MAX_STR_BYTES: usize = 1_048_576;
 pub const MAX_LIST_ITEMS: usize = 8192;
 pub const MAX_RECORD_FIELDS: usize = 512;
 
+pub const MAX_WIRE_JSON_DEPTH: usize = 32;
+pub const MAX_WIRE_JSON_NODES: usize = 20_000;
+pub const MAX_WIRE_JSON_BYTES: usize = 2_000_000;
+pub const MAX_WIRE_LIST_ITEMS: usize = 1_000;
+pub const MAX_SCALAR_JSON_DEPTH: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct JsonBudget {
+    max_depth: usize,
+    max_nodes: usize,
+    max_bytes: usize,
+    max_text_bytes: usize,
+    max_list_items: usize,
+    max_record_fields: usize,
+    strict_wire_integers: bool,
+}
+
+impl JsonBudget {
+    fn for_profile(profile: ValueProfile) -> Self {
+        Self {
+            max_depth: MAX_JSON_DEPTH,
+            max_nodes: profile.limit(MAX_JSON_NODES),
+            max_bytes: profile.limit(MAX_STR_BYTES),
+            max_text_bytes: profile.limit(MAX_STR_BYTES),
+            max_list_items: profile.limit(MAX_LIST_ITEMS),
+            max_record_fields: profile.limit(MAX_RECORD_FIELDS),
+            strict_wire_integers: false,
+        }
+    }
+
+    const fn wire_conversion() -> Self {
+        Self {
+            max_depth: MAX_WIRE_JSON_DEPTH,
+            max_nodes: MAX_WIRE_JSON_NODES,
+            max_bytes: MAX_WIRE_JSON_BYTES,
+            max_text_bytes: MAX_TEXT_BYTES,
+            max_list_items: MAX_WIRE_LIST_ITEMS,
+            max_record_fields: MAX_WIRE_JSON_NODES,
+            strict_wire_integers: true,
+        }
+    }
+
+    fn scalar_json(profile: ValueProfile) -> Self {
+        let max_bytes = profile.limit(MAX_WIRE_JSON_BYTES);
+        Self {
+            max_depth: MAX_SCALAR_JSON_DEPTH,
+            max_nodes: usize::MAX,
+            max_bytes,
+            max_text_bytes: max_bytes,
+            max_list_items: usize::MAX,
+            max_record_fields: usize::MAX,
+            strict_wire_integers: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,
@@ -686,6 +742,68 @@ impl Value {
     }
 }
 
+/// Applies ECMA-262 §6.1.6.1.20 round-half-to-even tie-breaking on the shortest
+/// decimal significand when `abs` lies at an exact decimal midpoint between two
+/// equally close shortest representations (e.g., `1000000000000000.25` -> `...0.2`).
+fn ecma_shortest_even_digits(abs: f64, digits: u64, pow10: i32) -> (u64, i32) {
+    if digits.is_multiple_of(2) {
+        return (digits, pow10);
+    }
+    let bits = abs.to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mut m, mut e) = if exp_bits == 0 {
+        (frac, -1074)
+    } else {
+        ((1u64 << 52) | frac, exp_bits - 1075)
+    };
+    let tz = m.trailing_zeros();
+    m >>= tz;
+    e += tz as i32;
+    if e != pow10 - 1 {
+        return (digits, pow10);
+    }
+    let d = u128::from(digits);
+    let m = u128::from(m);
+    let tie_cand = if pow10 >= 0 {
+        let p = pow10 as u32;
+        5u128.checked_pow(p).and_then(|p5| {
+            if (2 * d - 1).checked_mul(p5) == Some(m) {
+                Some(digits - 1)
+            } else if (2 * d + 1).checked_mul(p5) == Some(m) {
+                Some(digits + 1)
+            } else {
+                None
+            }
+        })
+    } else {
+        let q = (-pow10) as u32;
+        5u128
+            .checked_pow(q)
+            .and_then(|p5| m.checked_mul(p5))
+            .and_then(|lhs| {
+                if lhs == 2 * d - 1 {
+                    Some(digits - 1)
+                } else if lhs == 2 * d + 1 {
+                    Some(digits + 1)
+                } else {
+                    None
+                }
+            })
+    };
+    if let Some(mut cand) = tie_cand
+        && format!("{cand}e{pow10}").parse::<f64>() == Ok(abs)
+    {
+        let mut p = pow10;
+        while cand > 0 && cand.is_multiple_of(10) {
+            cand /= 10;
+            p += 1;
+        }
+        return (cand, p);
+    }
+    (digits, pow10)
+}
+
 pub fn format_js_number(n: f64) -> String {
     if n == 0.0 {
         return "0".to_owned();
@@ -705,7 +823,67 @@ pub fn format_js_number(n: f64) -> String {
         push_i64(&mut s, n as i64);
         return s;
     }
-    format!("{n}")
+    // ECMA-262 §6.1.6.1.20 Number::toString (base 10): shortest round-trip
+    // decimal significand with round-half-to-even tie-breaking.
+    let neg = n.is_sign_negative();
+    let abs = n.abs();
+    let sci = format!("{abs:e}");
+    let Some((mantissa, exp_str)) = sci.split_once('e') else {
+        return format!("{n}");
+    };
+    let Ok(raw_exp) = exp_str.parse::<i32>() else {
+        return format!("{n}");
+    };
+    let mut raw_digits = String::with_capacity(mantissa.len());
+    for ch in mantissa.chars() {
+        if ch != '.' {
+            raw_digits.push(ch);
+        }
+    }
+    let (digits, exp) = if let Ok(d_val) = raw_digits.parse::<u64>() {
+        let pow10 = raw_exp - (raw_digits.len() as i32 - 1);
+        let (even_d, even_p) = ecma_shortest_even_digits(abs, d_val, pow10);
+        let s = even_d.to_string();
+        let e = even_p + (s.len() as i32 - 1);
+        (s, e)
+    } else {
+        (raw_digits, raw_exp)
+    };
+    let k = digits.len() as i32;
+    let dec_pos = exp + 1;
+    let mut out = String::with_capacity(digits.len() + 8);
+    if neg {
+        out.push('-');
+    }
+    if k <= dec_pos && dec_pos <= 21 {
+        out.push_str(&digits);
+        for _ in 0..(dec_pos - k) {
+            out.push('0');
+        }
+    } else if 0 < dec_pos && dec_pos <= 21 {
+        let split = dec_pos as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if -6 < dec_pos && dec_pos <= 0 {
+        out.push_str("0.");
+        for _ in 0..(-dec_pos) {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else {
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push('e');
+        if exp > 0 {
+            out.push('+');
+        }
+        out.push_str(&exp.to_string());
+    }
+    out
 }
 
 fn write_json_str(out: &mut String, s: &str) {
@@ -763,7 +941,9 @@ impl ScalarSpec {
 
     pub(crate) fn normalize_for(&self, s: &str, profile: ValueProfile) -> Option<String> {
         match self {
-            Self::Json => parse_raw_json(s, true, profile).ok().map(|_| s.to_owned()),
+            Self::Json => parse_raw_json_budget(s, true, JsonBudget::scalar_json(profile))
+                .ok()
+                .map(|_| s.to_owned()),
             Self::Text {
                 max_utf8_bytes,
                 max_utf16_units,
@@ -826,7 +1006,7 @@ impl ScalarSpec {
     }
 }
 
-fn parse_exact_integer(s: &str) -> Option<i128> {
+pub(crate) fn parse_exact_integer(s: &str) -> Option<i128> {
     let digits = s.strip_prefix('-').unwrap_or(s);
     if digits.is_empty()
         || digits.len() > 38
@@ -888,6 +1068,9 @@ fn format_decimal_i128(n: i128, scale: u16) -> String {
 }
 
 fn normalize_decimal(s: &str, precision: u16, scale: u16) -> Option<String> {
+    if precision == 0 || scale > precision {
+        return None;
+    }
     if precision <= 38 {
         let val = parse_decimal_i128(s, precision, scale)?;
         return Some(format_decimal_i128(val, scale));
@@ -907,8 +1090,12 @@ fn normalize_decimal(s: &str, precision: u16, scale: u16) -> Option<String> {
         return None;
     }
     let total_sig = format!("{digits}{frac}");
-    if total_sig.trim_start_matches('0').len() > usize::from(precision) {
+    let trimmed = total_sig.trim_start_matches('0');
+    if trimmed.len() > usize::from(precision) {
         return None;
+    }
+    if trimmed.is_empty() {
+        return Some(s.strip_prefix('-').unwrap_or(s).to_owned());
     }
     Some(s.to_owned())
 }
@@ -932,7 +1119,7 @@ fn month_days(y: i64, m: i64) -> i64 {
     }
 }
 
-fn validate_date(s: &str) -> bool {
+pub(crate) fn validate_date(s: &str) -> bool {
     if s.len() != 10 {
         return false;
     }
@@ -957,34 +1144,88 @@ fn validate_date(s: &str) -> bool {
     y >= 1 && (1..=12).contains(&m) && d >= 1 && d <= month_days(y, m)
 }
 
-fn normalize_instant(s: &str) -> Option<String> {
+pub(crate) fn normalize_instant(s: &str) -> Option<String> {
     if !(20..=35).contains(&s.len()) || !s.is_ascii() {
         return None;
     }
-    if !validate_date(&s[..10]) {
-        return None;
-    }
+    let (y, m, d) = date_to_ymd(&s[..10])?;
     let bytes = s.as_bytes();
     if bytes[10] != b'T' || bytes[13] != b':' || bytes[16] != b':' {
         return None;
     }
-    let h: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
+    let parse_digits = |seg: &str| {
+        if seg.bytes().all(|b| b.is_ascii_digit()) {
+            seg.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let h = parse_digits(&s[11..13])?;
+    let min = parse_digits(&s[14..16])?;
+    let sec = parse_digits(&s[17..19])?;
     if h > 23 || min > 59 || sec > 59 {
         return None;
     }
-    let tail = &s[19..];
-    if let Some(frac) = tail.strip_suffix('Z')
-        && (frac.is_empty()
-            || (frac.starts_with('.')
-                && frac.len() > 1
-                && frac.len() <= 10
-                && frac[1..].bytes().all(|b| b.is_ascii_digit())))
-    {
-        return Some(s.to_owned());
+    let mut tail = &s[19..];
+    let mut ms = 0i64;
+    let mut extra = "";
+    if let Some(f) = tail.strip_prefix('.') {
+        let n = f.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&n) {
+            return None;
+        }
+        let digits = n.min(3);
+        ms = parse_digits(&f[..digits])? * 10i64.pow((3 - digits) as u32);
+        if n > 3 {
+            extra = f[3..n].trim_end_matches('0');
+        }
+        tail = &f[n..];
     }
-    None
+    let offset = if tail == "Z" {
+        0i64
+    } else {
+        let tb = tail.as_bytes();
+        if tb.len() != 6 || !matches!(tb[0], b'+' | b'-') || tb[3] != b':' {
+            return None;
+        }
+        let oh = parse_digits(&tail[1..3])?;
+        let om = parse_digits(&tail[4..])?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
+        (oh * 60 + om) * if tb[0] == b'-' { -1 } else { 1 }
+    };
+    let days = ymd_to_ordinal(y, m, d);
+    let timestamp = ((days * 24 + h) * 60 + min - offset) * 60_000 + sec * 1000 + ms;
+    if timestamp < 0 || timestamp >= before_year(10_000) * 86_400_000 {
+        return None;
+    }
+    let mut days = timestamp / 86_400_000;
+    let mut low = 1i64;
+    let mut high = 10_000i64;
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if before_year(mid) <= days {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    days -= before_year(low);
+    let mut month = 1i64;
+    while days >= month_days(low, month) {
+        days -= month_days(low, month);
+        month += 1;
+    }
+    let time = timestamp % 86_400_000;
+    Some(format!(
+        "{low:04}-{month:02}-{:02}T{:02}:{:02}:{:02}.{:03}{extra}Z",
+        days + 1,
+        time / 3_600_000,
+        time / 60_000 % 60,
+        time / 1000 % 60,
+        time % 1000
+    ))
 }
 
 /// Lightweight parsed JSON AST retaining exact raw numeric lexemes (`&str`)
@@ -1014,8 +1255,8 @@ impl RawJson<'_> {
         }
     }
 
-    fn to_value(&self, depth: usize) -> Result<Value, &'static str> {
-        if depth > MAX_JSON_DEPTH {
+    fn to_value(&self, depth: usize, max_depth: usize) -> Result<Value, &'static str> {
+        if depth > max_depth {
             return Err("json depth exceeded");
         }
         match self {
@@ -1032,14 +1273,14 @@ impl RawJson<'_> {
             Self::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(item.to_value(depth + 1)?);
+                    out.push(item.to_value(depth + 1, max_depth)?);
                 }
                 Ok(Value::list(out))
             }
             Self::Object(fields) => {
                 let mut out = Vec::with_capacity(fields.len());
                 for (k, v) in fields {
-                    out.push((k.clone(), v.to_value(depth + 1)?));
+                    out.push((k.clone(), v.to_value(depth + 1, max_depth)?));
                 }
                 Ok(Value::record(out))
             }
@@ -1056,8 +1297,9 @@ pub(crate) fn parse_json_with_profile(
     profile: ValueProfile,
     input: &str,
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(input, false, profile)?;
-    raw.to_value(0)
+    let budget = JsonBudget::for_profile(profile);
+    let raw = parse_raw_json_budget(input, false, budget)?;
+    raw.to_value(0, budget.max_depth)
 }
 
 /// Panic-free, bounded schema-directed RFC 8259 JSON decoder that preserves
@@ -1065,12 +1307,42 @@ pub(crate) fn parse_json_with_profile(
 /// validates 64-bit integers verbatim without ever passing through `f64`.
 /// Rejects duplicate JSON object keys, fractional/exponent numbers for integer
 /// scalars, wrong shapes, and excessive depth/size without panicking.
+pub(crate) const MAX_TYPE_REF_HOPS: usize = 32;
+
+fn resolve_type_ref<'a>(
+    mut ty: &'a TypeSpec,
+    type_table: &'a [TypeSpec],
+) -> Result<&'a TypeSpec, &'static str> {
+    let mut hops = 0usize;
+    while let TypeSpec::Ref(idx) = ty {
+        hops += 1;
+        if hops > MAX_TYPE_REF_HOPS {
+            return Err("cyclic type reference");
+        }
+        ty = type_table
+            .get(*idx as usize)
+            .ok_or("invalid type reference")?;
+    }
+    Ok(ty)
+}
+
 pub fn parse_and_validate_json(
     input: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    parse_and_validate_json_with_profile(ValueProfile::Bounded, input, ty, scalars)
+    parse_and_validate_json_with_types(input, ty, scalars, &[])
+}
+
+/// Table-aware variant of [`parse_and_validate_json`] that resolves `WIR1` v9
+/// [`TypeSpec::Ref`] entries against `type_table`.
+pub fn parse_and_validate_json_with_types(
+    input: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<Value, &'static str> {
+    parse_and_validate_json_with_profile(ValueProfile::Bounded, input, ty, scalars, type_table)
 }
 
 pub(crate) fn parse_and_validate_json_with_profile(
@@ -1078,9 +1350,35 @@ pub(crate) fn parse_and_validate_json_with_profile(
     input: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(input, true, profile)?;
-    validate_raw_json_depth(profile, &raw, ty, scalars, 0)
+    let budget = JsonBudget::for_profile(profile);
+    let raw = parse_raw_json_budget(input, true, budget)?;
+    let mut nodes = 0usize;
+    validate_raw_json_depth(
+        profile, budget, &raw, ty, scalars, type_table, 0, &mut nodes,
+    )
+}
+
+pub(crate) fn parse_and_validate_wire_json(
+    input: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<Value, &'static str> {
+    let budget = JsonBudget::wire_conversion();
+    let raw = parse_raw_json_budget(input, true, budget)?;
+    let mut nodes = 0usize;
+    validate_raw_json_depth(
+        ValueProfile::Bounded,
+        budget,
+        &raw,
+        ty,
+        scalars,
+        type_table,
+        0,
+        &mut nodes,
+    )
 }
 
 /// Panic-free, bounded schema-directed decoder for a host-tagged Wire v2
@@ -1099,12 +1397,25 @@ pub fn parse_and_validate_tagged_json(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
+    parse_and_validate_tagged_json_with_types(variant, raw_json, ty, scalars, &[])
+}
+
+/// Table-aware variant of [`parse_and_validate_tagged_json`] that resolves `WIR1` v9
+/// [`TypeSpec::Ref`] entries against `type_table`.
+pub fn parse_and_validate_tagged_json_with_types(
+    variant: &str,
+    raw_json: &str,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<Value, &'static str> {
     parse_and_validate_tagged_json_with_profile(
         ValueProfile::Bounded,
         variant,
         raw_json,
         ty,
         scalars,
+        type_table,
     )
 }
 
@@ -1114,31 +1425,37 @@ pub(crate) fn parse_and_validate_tagged_json_with_profile(
     raw_json: &str,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
 ) -> Result<Value, &'static str> {
-    let raw = parse_raw_json(raw_json, true, profile)?;
+    let budget = JsonBudget::for_profile(profile);
+    let raw = parse_raw_json_budget(raw_json, true, budget)?;
+    let ty = resolve_type_ref(ty, type_table)?;
     let TypeSpec::Union(variants) = ty else {
         return Err("expected tagged union output schema");
     };
     let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == variant) else {
         return Err("unknown union variant");
     };
-    let validated_payload = validate_raw_json_depth(profile, &raw, payload_ty, scalars, 0)?;
+    let mut nodes = 0usize;
+    let validated_payload = validate_raw_json_depth(
+        profile, budget, &raw, payload_ty, scalars, type_table, 0, &mut nodes,
+    )?;
     Ok(Value::variant(variant.to_owned(), validated_payload))
 }
 
-fn parse_raw_json(
+fn parse_raw_json_budget(
     input: &str,
     reject_duplicate_keys: bool,
-    profile: ValueProfile,
+    budget: JsonBudget,
 ) -> Result<RawJson<'_>, &'static str> {
-    if input.len() > profile.limit(MAX_STR_BYTES) {
+    if input.len() > budget.max_bytes {
         return Err("json exceeds size limit");
     }
     let mut parser = JsonParser {
         bytes: input.as_bytes(),
         pos: 0,
         nodes: 0,
-        profile,
+        budget,
         reject_duplicate_keys,
     };
     parser.skip_ws();
@@ -1154,7 +1471,7 @@ struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
-    profile: ValueProfile,
+    budget: JsonBudget,
     reject_duplicate_keys: bool,
 }
 
@@ -1181,14 +1498,14 @@ impl<'a> JsonParser<'a> {
 
     fn bump_node(&mut self) -> Result<(), &'static str> {
         self.nodes += 1;
-        if self.nodes > self.profile.limit(MAX_JSON_NODES) {
+        if self.nodes > self.budget.max_nodes {
             return Err("json node limit exceeded");
         }
         Ok(())
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<RawJson<'a>, &'static str> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.budget.max_depth {
             return Err("json depth exceeded");
         }
         self.bump_node()?;
@@ -1328,7 +1645,7 @@ impl<'a> JsonParser<'a> {
                     .map_err(|_| "invalid utf8 in json string")?;
                 out.push_str(seg);
             }
-            if out.len() > self.profile.limit(MAX_STR_BYTES) {
+            if out.len() > self.budget.max_bytes {
                 return Err("json string too large");
             }
         }
@@ -1344,7 +1661,7 @@ impl<'a> JsonParser<'a> {
             return Ok(RawJson::List(items));
         }
         loop {
-            if items.len() >= self.profile.limit(MAX_LIST_ITEMS) {
+            if items.len() >= self.budget.max_list_items {
                 return Err("json array limit exceeded");
             }
             items.push(self.parse_value(depth)?);
@@ -1367,7 +1684,7 @@ impl<'a> JsonParser<'a> {
             return Ok(RawJson::Object(fields));
         }
         loop {
-            if fields.len() >= self.profile.limit(MAX_RECORD_FIELDS) {
+            if fields.len() >= self.budget.max_record_fields {
                 return Err("json object limit exceeded");
             }
             self.skip_ws();
@@ -1396,18 +1713,28 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_raw_json_depth(
     profile: ValueProfile,
+    budget: JsonBudget,
     raw: &RawJson<'_>,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
     depth: usize,
+    nodes: &mut usize,
 ) -> Result<Value, &'static str> {
-    if depth > MAX_JSON_DEPTH {
+    if depth > budget.max_depth {
         return Err("schema validation depth exceeded");
     }
+    *nodes += 1;
+    if *nodes > budget.max_nodes {
+        return Err("json node limit exceeded");
+    }
+    let ty = resolve_type_ref(ty, type_table)?;
     match ty {
-        TypeSpec::Any => raw.to_value(depth),
+        TypeSpec::Ref(_) => unreachable!("resolve_type_ref resolves all Ref hops"),
+        TypeSpec::Any => raw.to_value(depth, budget.max_depth),
         TypeSpec::Never => Err("value rejected by uninhabited type"),
         TypeSpec::Null => match raw {
             RawJson::Null => Ok(Value::Null),
@@ -1440,9 +1767,7 @@ fn validate_raw_json_depth(
             _ => Err("expected integer"),
         },
         TypeSpec::Text => match raw {
-            RawJson::Text(s) if s.len() <= profile.limit(MAX_STR_BYTES) => {
-                Ok(Value::Text(s.clone()))
-            }
+            RawJson::Text(s) if s.len() <= budget.max_text_bytes => Ok(Value::Text(s.clone())),
             _ => Err("expected text"),
         },
         TypeSpec::Scalar(name) => {
@@ -1454,33 +1779,50 @@ fn validate_raw_json_depth(
                     .normalize_for(tok, profile)
                     .map(Value::Text)
                     .ok_or("scalar validation failed"),
+                (ScalarSpec::Integer { .. }, RawJson::Text(s)) if !budget.strict_wire_integers => {
+                    spec.normalize_for(s, profile)
+                        .map(Value::Text)
+                        .ok_or("scalar validation failed")
+                }
+                (ScalarSpec::Integer { .. }, _) => Err("expected integer scalar"),
                 (_, RawJson::Text(s)) => spec
                     .normalize_for(s, profile)
                     .map(Value::Text)
                     .ok_or("scalar validation failed"),
-                (ScalarSpec::Integer { .. }, _) => Err("expected integer scalar"),
                 _ => Err("expected scalar string"),
             }
         }
         TypeSpec::Option(inner) => match raw {
             RawJson::Null => Ok(Value::Null),
-            other => validate_raw_json_depth(profile, other, inner, scalars, depth + 1),
+            other => validate_raw_json_depth(
+                profile,
+                budget,
+                other,
+                inner,
+                scalars,
+                type_table,
+                depth + 1,
+                nodes,
+            ),
         },
         TypeSpec::List(elem) => {
             let RawJson::List(items) = raw else {
                 return Err("expected list");
             };
-            if items.len() > profile.limit(MAX_LIST_ITEMS) {
+            if items.len() > budget.max_list_items {
                 return Err("list exceeds item limit");
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items {
                 out.push(validate_raw_json_depth(
                     profile,
+                    budget,
                     item,
                     elem,
                     scalars,
+                    type_table,
                     depth + 1,
+                    nodes,
                 )?);
             }
             Ok(Value::list(out))
@@ -1499,7 +1841,16 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     fname.clone(),
-                    validate_raw_json_depth(profile, fval, fty, scalars, depth + 1)?,
+                    validate_raw_json_depth(
+                        profile,
+                        budget,
+                        fval,
+                        fty,
+                        scalars,
+                        type_table,
+                        depth + 1,
+                        nodes,
+                    )?,
                 ));
             }
             Ok(Value::record(out))
@@ -1518,7 +1869,16 @@ fn validate_raw_json_depth(
                 };
                 out.push((
                     k.clone(),
-                    validate_raw_json_depth(profile, v, fty, scalars, depth + 1)?,
+                    validate_raw_json_depth(
+                        profile,
+                        budget,
+                        v,
+                        fty,
+                        scalars,
+                        type_table,
+                        depth + 1,
+                        nodes,
+                    )?,
                 ));
             }
             Ok(Value::record(out))
@@ -1539,8 +1899,16 @@ fn validate_raw_json_depth(
             let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
                 return Err("unknown union variant");
             };
-            let checked =
-                validate_raw_json_depth(profile, payload, payload_ty, scalars, depth + 1)?;
+            let checked = validate_raw_json_depth(
+                profile,
+                budget,
+                payload,
+                payload_ty,
+                scalars,
+                type_table,
+                depth + 1,
+                nodes,
+            )?;
             Ok(Value::variant(tag.clone(), checked))
         }
         TypeSpec::Document(kind) => match kind {
@@ -1550,11 +1918,11 @@ fn validate_raw_json_depth(
                     if matches!(dk, Some("doc_text")) {
                         return Err("expected document handle, got doc_text");
                     }
-                    raw.to_value(depth)
+                    raw.to_value(depth, budget.max_depth)
                 } else if matches!(raw, RawJson::Object(_))
                     && (raw.get_field("blocks").is_some() || raw.get_field("version").is_some())
                 {
-                    raw.to_value(depth)
+                    raw.to_value(depth, budget.max_depth)
                 } else {
                     Err("expected document")
                 }
@@ -1563,12 +1931,12 @@ fn validate_raw_json_depth(
                 if raw.get_field("$doc_handle").is_some() {
                     let dk = raw.get_field("$doc_kind").and_then(RawJson::as_str);
                     if matches!(dk, None | Some("doc_text")) {
-                        raw.to_value(depth)
+                        raw.to_value(depth, budget.max_depth)
                     } else {
                         Err("expected doc_text handle")
                     }
                 } else if matches!(raw, RawJson::Text(_)) {
-                    raw.to_value(depth)
+                    raw.to_value(depth, budget.max_depth)
                 } else {
                     Err("expected doc_text")
                 }
@@ -1586,19 +1954,33 @@ pub fn validate_value(
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
 ) -> Result<Value, &'static str> {
-    validate_value_depth(val, ty, scalars, 0)
+    validate_value_with_types(val, ty, scalars, &[])
+}
+
+/// Table-aware variant of [`validate_value`] that resolves `WIR1` v9
+/// [`TypeSpec::Ref`] entries against `type_table`.
+pub fn validate_value_with_types(
+    val: &Value,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<Value, &'static str> {
+    validate_value_depth(val, ty, scalars, type_table, 0)
 }
 
 fn validate_value_depth(
     val: &Value,
     ty: &TypeSpec,
     scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
     depth: usize,
 ) -> Result<Value, &'static str> {
     if depth > MAX_JSON_DEPTH {
         return Err("schema validation depth exceeded");
     }
+    let ty = resolve_type_ref(ty, type_table)?;
     match ty {
+        TypeSpec::Ref(_) => unreachable!("resolve_type_ref resolves all Ref hops"),
         TypeSpec::Any => Ok(val.clone()),
         TypeSpec::Never => Err("value rejected by uninhabited type"),
         TypeSpec::Null => {
@@ -1652,7 +2034,7 @@ fn validate_value_depth(
             if val.is_null() {
                 Ok(Value::Null)
             } else {
-                validate_value_depth(val, inner, scalars, depth + 1)
+                validate_value_depth(val, inner, scalars, type_table, depth + 1)
             }
         }
         TypeSpec::List(elem) => {
@@ -1664,7 +2046,13 @@ fn validate_value_depth(
             }
             let mut out = Vec::with_capacity(items.len());
             for item in items.iter() {
-                out.push(validate_value_depth(item, elem, scalars, depth + 1)?);
+                out.push(validate_value_depth(
+                    item,
+                    elem,
+                    scalars,
+                    type_table,
+                    depth + 1,
+                )?);
             }
             Ok(Value::list(out))
         }
@@ -1682,7 +2070,7 @@ fn validate_value_depth(
                 };
                 out.push((
                     fname.clone(),
-                    validate_value_depth(fval, fty, scalars, depth + 1)?,
+                    validate_value_depth(fval, fty, scalars, type_table, depth + 1)?,
                 ));
             }
             Ok(Value::record(out))
@@ -1699,7 +2087,10 @@ fn validate_value_depth(
                 let Some((_, fty)) = schema_fields.iter().find(|(fname, _)| fname == k) else {
                     return Err("unknown patch field");
                 };
-                out.push((k.clone(), validate_value_depth(v, fty, scalars, depth + 1)?));
+                out.push((
+                    k.clone(),
+                    validate_value_depth(v, fty, scalars, type_table, depth + 1)?,
+                ));
             }
             Ok(Value::record(out))
         }
@@ -1719,7 +2110,8 @@ fn validate_value_depth(
             let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
                 return Err("unknown union variant");
             };
-            let checked = validate_value_depth(payload, payload_ty, scalars, depth + 1)?;
+            let checked =
+                validate_value_depth(payload, payload_ty, scalars, type_table, depth + 1)?;
             Ok(Value::variant(tag.clone(), checked))
         }
         TypeSpec::Document(kind) => match kind {
@@ -1757,6 +2149,1466 @@ fn validate_value_depth(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Type Conversions (Tiers 1-3): exact zero-dependency decimal, IEEE-754 f64,
+// calendar/timezone, radix, Unicode scalar, and schema-directed JSON helpers.
+// ---------------------------------------------------------------------------
+
+pub const MAX_TEXT_BYTES: usize = 4096;
+pub const MAX_SAFE_INT_I128: i128 = 9_007_199_254_740_991; // 2^53 - 1
+pub const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0;
+
+const EPOCH_DAYS: i64 = 719_162;
+const MIN_SECOND: i64 = -62_135_596_800; // 0001-01-01T00:00:00Z inclusive
+const END_SECOND: i64 = 253_402_300_800; // 10000-01-01T00:00:00Z exclusive
+const MIN_MS: i128 = -62_135_596_800_000;
+const MAX_MS: i128 = 253_402_300_799_999;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundingMode {
+    HalfEven,
+    HalfUp,
+    Down,
+    Exact,
+}
+
+impl RoundingMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "half_even" => Some(Self::HalfEven),
+            "half_up" => Some(Self::HalfUp),
+            "down" => Some(Self::Down),
+            "exact" => Some(Self::Exact),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemCmp {
+    Zero,
+    LessHalf,
+    ExactHalf,
+    GreaterHalf,
+}
+
+fn should_increment(q_is_odd: bool, rem: RemCmp, rounding: RoundingMode) -> Option<bool> {
+    match rounding {
+        RoundingMode::Exact => (rem == RemCmp::Zero).then_some(false),
+        RoundingMode::Down => Some(false),
+        RoundingMode::HalfUp => Some(matches!(rem, RemCmp::ExactHalf | RemCmp::GreaterHalf)),
+        RoundingMode::HalfEven => {
+            Some(rem == RemCmp::GreaterHalf || (rem == RemCmp::ExactHalf && q_is_odd))
+        }
+    }
+}
+
+/// Zero-dependency base-10^9 arbitrary-precision unsigned integer for exact
+/// IEEE-754 `f64` <-> decimal rational arithmetic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BigUint {
+    limbs: Vec<u32>, // little-endian base 1_000_000_000
+}
+
+impl BigUint {
+    const BASE: u64 = 1_000_000_000;
+
+    fn zero() -> Self {
+        Self { limbs: Vec::new() }
+    }
+
+    fn trim(&mut self) {
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn is_odd(&self) -> bool {
+        self.limbs.first().copied().unwrap_or(0) & 1 == 1
+    }
+
+    fn from_u64(mut v: u64) -> Self {
+        let mut limbs = Vec::new();
+        while v > 0 {
+            limbs.push((v % Self::BASE) as u32);
+            v /= Self::BASE;
+        }
+        Self { limbs }
+    }
+
+    fn from_dec_digits(s: &str) -> Option<Self> {
+        let trimmed = s.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(Self::zero());
+        }
+        let mut limbs = Vec::with_capacity(trimmed.len().div_ceil(9));
+        let bytes = trimmed.as_bytes();
+        let mut end = bytes.len();
+        while end > 0 {
+            let start = end.saturating_sub(9);
+            let mut val = 0u32;
+            for &b in &bytes[start..end] {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                val = val * 10 + u32::from(b - b'0');
+            }
+            limbs.push(val);
+            end = start;
+        }
+        let mut out = Self { limbs };
+        out.trim();
+        Some(out)
+    }
+
+    fn to_dec_string(&self) -> String {
+        if self.limbs.is_empty() {
+            return "0".to_owned();
+        }
+        let mut out = String::with_capacity(self.limbs.len() * 9);
+        let top = *self.limbs.last().unwrap();
+        push_u64(&mut out, u64::from(top));
+        for &limb in self.limbs[..self.limbs.len() - 1].iter().rev() {
+            let mut buf = [b'0'; 9];
+            let mut x = limb;
+            for i in (0..9).rev() {
+                buf[i] = b'0' + (x % 10) as u8;
+                x /= 10;
+            }
+            if let Ok(seg) = std::str::from_utf8(&buf) {
+                out.push_str(seg);
+            }
+        }
+        out
+    }
+
+    fn add_u32(&mut self, v: u32) {
+        if v == 0 {
+            return;
+        }
+        let mut carry = u64::from(v);
+        for limb in &mut self.limbs {
+            let sum = u64::from(*limb) + carry;
+            if sum >= Self::BASE {
+                *limb = (sum - Self::BASE) as u32;
+                carry = 1;
+            } else {
+                *limb = sum as u32;
+                carry = 0;
+                break;
+            }
+        }
+        if carry > 0 {
+            self.limbs.push(carry as u32);
+        }
+    }
+
+    fn mul_small(&mut self, m: u64) {
+        if self.is_zero() || m == 1 {
+            return;
+        }
+        if m == 0 {
+            self.limbs.clear();
+            return;
+        }
+        let mut carry = 0u64;
+        for limb in &mut self.limbs {
+            let prod = u64::from(*limb) * m + carry;
+            *limb = (prod % Self::BASE) as u32;
+            carry = prod / Self::BASE;
+        }
+        while carry > 0 {
+            self.limbs.push((carry % Self::BASE) as u32);
+            carry /= Self::BASE;
+        }
+    }
+
+    fn mul_pow2(&mut self, mut k: u32) {
+        if self.is_zero() || k == 0 {
+            return;
+        }
+        while k >= 30 {
+            self.mul_small(1u64 << 30);
+            k -= 30;
+        }
+        if k > 0 {
+            self.mul_small(1u64 << k);
+        }
+    }
+
+    fn mul_pow10(&mut self, k: u32) {
+        if self.is_zero() || k == 0 {
+            return;
+        }
+        let whole_limbs = (k / 9) as usize;
+        let rem = k % 9;
+        if rem > 0 {
+            self.mul_small(10u64.pow(rem));
+        }
+        if whole_limbs > 0 {
+            let mut shifted = vec![0u32; whole_limbs];
+            shifted.extend_from_slice(&self.limbs);
+            self.limbs = shifted;
+        }
+    }
+
+    /// Divides `self` in place by `d` (requiring `1 <= d <= 1 << 30`) and returns the remainder.
+    fn div_small(&mut self, d: u64) -> u64 {
+        let mut rem = 0u64;
+        for limb in self.limbs.iter_mut().rev() {
+            let cur = rem * Self::BASE + u64::from(*limb);
+            *limb = (cur / d) as u32;
+            rem = cur % d;
+        }
+        self.trim();
+        rem
+    }
+
+    /// Exact division by `2^k` returning `(floor(self / 2^k), remainder_vs_half)`.
+    fn div_rem_pow2(&self, k: u32) -> (Self, RemCmp) {
+        if k == 0 || self.is_zero() {
+            return (self.clone(), RemCmp::Zero);
+        }
+        let mut q = self.clone();
+        let mut lower_nonzero = false;
+        let mut rem_bits = k - 1;
+        while rem_bits >= 30 {
+            if q.div_small(1u64 << 30) != 0 {
+                lower_nonzero = true;
+            }
+            rem_bits -= 30;
+        }
+        if rem_bits > 0 && q.div_small(1u64 << rem_bits) != 0 {
+            lower_nonzero = true;
+        }
+        let half_bit = q.div_small(2) != 0;
+        let cmp = match (half_bit, lower_nonzero) {
+            (false, false) => RemCmp::Zero,
+            (false, true) => RemCmp::LessHalf,
+            (true, false) => RemCmp::ExactHalf,
+            (true, true) => RemCmp::GreaterHalf,
+        };
+        (q, cmp)
+    }
+}
+
+/// Decomposes a finite `f64` into `(negative, mantissa, exp2)` with
+/// `value = (-1)^negative * mantissa * 2^exp2`. Normalizes `±0.0` to `(false, 0, 0)`.
+fn decompose_f64(n: f64) -> Option<(bool, u64, i32)> {
+    if !n.is_finite() {
+        return None;
+    }
+    if n == 0.0 {
+        return Some((false, 0, 0));
+    }
+    let bits = n.to_bits();
+    let negative = (bits >> 63) != 0;
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (mantissa, exp2) = if raw_exp == 0 {
+        (frac, -1074)
+    } else {
+        ((1u64 << 52) | frac, raw_exp - 1075)
+    };
+    Some((negative, mantissa, exp2))
+}
+
+/// Rounds a finite `f64` to exact `scale` fractional decimal digits under `rounding`.
+/// Returns `(negative, unscaled_integer_digits)` with `negative == false` for zero.
+pub fn round_f64_to_decimal_digits(
+    n: f64,
+    scale: usize,
+    rounding: RoundingMode,
+) -> Option<(bool, String)> {
+    let (negative, mantissa, exp2) = decompose_f64(n)?;
+    if mantissa == 0 {
+        return Some((false, "0".to_owned()));
+    }
+    let scale_u32 = u32::try_from(scale).ok()?;
+    let mut num = BigUint::from_u64(mantissa);
+    let (mut q, rem) = if exp2 >= 0 {
+        num.mul_pow2(exp2 as u32);
+        num.mul_pow10(scale_u32);
+        (num, RemCmp::Zero)
+    } else {
+        num.mul_pow10(scale_u32);
+        num.div_rem_pow2((-exp2) as u32)
+    };
+    let inc = should_increment(q.is_odd(), rem, rounding)?;
+    if inc {
+        q.add_u32(1);
+    }
+    let is_zero = q.is_zero();
+    Some((negative && !is_zero, q.to_dec_string()))
+}
+
+pub fn format_scaled_digits(neg: bool, mag_digits: &str, scale: usize) -> String {
+    let trimmed = mag_digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return if scale == 0 {
+            "0".to_owned()
+        } else {
+            format!("0.{}", "0".repeat(scale))
+        };
+    }
+    let sign = if neg { "-" } else { "" };
+    if scale == 0 {
+        format!("{sign}{trimmed}")
+    } else if trimmed.len() <= scale {
+        format!("{sign}0.{}{trimmed}", "0".repeat(scale - trimmed.len()))
+    } else {
+        let split = trimmed.len() - scale;
+        format!("{sign}{}.{}", &trimmed[..split], &trimmed[split..])
+    }
+}
+
+fn classify_decimal_discarded(discarded: &str) -> RemCmp {
+    let bytes = discarded.as_bytes();
+    if bytes.is_empty() || bytes.iter().all(|&b| b == b'0') {
+        return RemCmp::Zero;
+    }
+    let first = bytes[0];
+    if first < b'5' {
+        RemCmp::LessHalf
+    } else if first > b'5' || bytes[1..].iter().any(|&b| b != b'0') {
+        RemCmp::GreaterHalf
+    } else {
+        RemCmp::ExactHalf
+    }
+}
+
+fn increment_decimal_digits(digits: &str) -> String {
+    let mut buf = digits.as_bytes().to_vec();
+    let mut carry = true;
+    for b in buf.iter_mut().rev() {
+        if *b == b'9' {
+            *b = b'0';
+        } else {
+            *b += 1;
+            carry = false;
+            break;
+        }
+    }
+    if carry {
+        buf.insert(0, b'1');
+    }
+    String::from_utf8(buf).unwrap_or_else(|_| "0".to_owned())
+}
+
+/// Rescales exact decimal `(neg, whole, frac)` to `target_scale` under `rounding`.
+/// Returns `(neg, unscaled_integer_digits)` with `neg == false` for zero.
+fn rescale_decimal_digits(
+    neg: bool,
+    whole: &str,
+    frac: &str,
+    target_scale: usize,
+    rounding: RoundingMode,
+) -> Option<(bool, String)> {
+    let src_scale = frac.len();
+    let mut combined = String::with_capacity(whole.len() + frac.len());
+    combined.push_str(whole);
+    combined.push_str(frac);
+    let trimmed = combined.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return Some((false, "0".to_owned()));
+    }
+    if target_scale >= src_scale {
+        let mut mag = String::with_capacity(trimmed.len() + (target_scale - src_scale));
+        mag.push_str(trimmed);
+        for _ in 0..(target_scale - src_scale) {
+            mag.push('0');
+        }
+        return Some((neg, mag));
+    }
+    let drop = src_scale - target_scale;
+    let (kept, rem) = if drop > trimmed.len() {
+        ("0", RemCmp::LessHalf)
+    } else if drop == trimmed.len() {
+        ("0", classify_decimal_discarded(trimmed))
+    } else {
+        let split = trimmed.len() - drop;
+        (
+            &trimmed[..split],
+            classify_decimal_discarded(&trimmed[split..]),
+        )
+    };
+    let q_is_odd = kept.as_bytes().last().copied().unwrap_or(b'0') & 1 == 1;
+    let inc = should_increment(q_is_odd, rem, rounding)?;
+    let out = if inc {
+        increment_decimal_digits(kept)
+    } else {
+        kept.to_owned()
+    };
+    let is_zero = out.bytes().all(|b| b == b'0');
+    Some((neg && !is_zero, if is_zero { "0".to_owned() } else { out }))
+}
+
+/// Parses a canonical decimal or integer string into `(neg, whole, frac)`.
+fn split_canonical_decimal(s: &str) -> Option<(bool, &str, &str)> {
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    let (whole, frac) = match rest.split_once('.') {
+        Some((w, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (w, f)
+        }
+        None => (rest, ""),
+    };
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || (whole.len() > 1 && whole.starts_with('0'))
+    {
+        return None;
+    }
+    Some((neg, whole, frac))
+}
+
+fn int_bounds(bits: u8, signed: bool) -> Option<(i128, i128)> {
+    match (bits, signed) {
+        (8, true) => Some((i128::from(i8::MIN), i128::from(i8::MAX))),
+        (8, false) => Some((0, i128::from(u8::MAX))),
+        (16, true) => Some((i128::from(i16::MIN), i128::from(i16::MAX))),
+        (16, false) => Some((0, i128::from(u16::MAX))),
+        (32, true) => Some((i128::from(i32::MIN), i128::from(i32::MAX))),
+        (32, false) => Some((0, i128::from(u32::MAX))),
+        (64, true) => Some((i128::from(i64::MIN), i128::from(i64::MAX))),
+        (64, false) => Some((0, i128::from(u64::MAX))),
+        _ => None,
+    }
+}
+
+/// Strict finite JSON number syntax: `-?(0|[1-9][0-9]*)(.[0-9]+)?([eE][+-]?[0-9]+)?`.
+pub fn parse_json_number(s: &str) -> Option<f64> {
+    if s.is_empty() || s.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    if bytes.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match bytes.get(i) {
+        Some(b'0') => i += 1,
+        Some(b'1'..=b'9') => {
+            i += 1;
+            while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+                i += 1;
+            }
+        }
+        _ => return None,
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+            i += 1;
+        }
+        if !matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            return None;
+        }
+        while matches!(bytes.get(i), Some(b'0'..=b'9')) {
+            i += 1;
+        }
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    let n: f64 = s.parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    Some(if n == 0.0 { 0.0 } else { n })
+}
+
+/// Exact integer/decimal string to `f64` check (`$exact_number`).
+pub fn exact_number_from_str(s: &str) -> Option<f64> {
+    if !s.contains('.') {
+        let n = parse_exact_integer(s)?;
+        if (-MAX_SAFE_INT_I128..=MAX_SAFE_INT_I128).contains(&n) {
+            return Some(if n == 0 { 0.0 } else { n as f64 });
+        }
+        return None;
+    }
+    let (neg, whole, frac) = split_canonical_decimal(s)?;
+    let trimmed_frac = frac.trim_end_matches('0');
+    if trimmed_frac.is_empty() {
+        let whole_signed = if neg {
+            format!("-{whole}")
+        } else {
+            whole.to_owned()
+        };
+        let int_val = parse_exact_integer(&whole_signed)?;
+        return (-MAX_SAFE_INT_I128..=MAX_SAFE_INT_I128)
+            .contains(&int_val)
+            .then_some(if int_val == 0 { 0.0 } else { int_val as f64 });
+    }
+    let n: f64 = s.parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let n = if n == 0.0 { 0.0 } else { n };
+    let mut combined = String::with_capacity(whole.len() + trimmed_frac.len());
+    combined.push_str(whole);
+    combined.push_str(trimmed_frac);
+    let dec_int = BigUint::from_dec_digits(&combined)?;
+    if dec_int.is_zero() {
+        return (n == 0.0).then_some(0.0);
+    }
+    // Smallest positive f64 is 2^-1074 which has 1074 fractional decimal digits.
+    if trimmed_frac.len() > 1074 {
+        return None;
+    }
+    let (f_neg, mantissa, exp2) = decompose_f64(n)?;
+    if mantissa == 0 || f_neg != neg {
+        return None;
+    }
+    let scale = trimmed_frac.len() as u32;
+    let mut lhs = BigUint::from_u64(mantissa);
+    let mut rhs = dec_int;
+    if exp2 >= 0 {
+        lhs.mul_pow2(exp2 as u32);
+        lhs.mul_pow10(scale);
+    } else {
+        lhs.mul_pow10(scale);
+        rhs.mul_pow2((-exp2) as u32);
+    }
+    (lhs == rhs).then_some(n)
+}
+
+pub fn int_from_number(n: f64, bits: u8, signed: bool) -> Option<String> {
+    if !n.is_finite() || n.fract() != 0.0 {
+        return None;
+    }
+    if n.abs() > MAX_SAFE_INT_F64 {
+        return None;
+    }
+    let (min, max) = int_bounds(bits, signed)?;
+    let i = if n == 0.0 { 0i128 } else { n as i128 };
+    (i >= min && i <= max).then(|| i.to_string())
+}
+
+pub fn int_to_decimal(s: &str, precision: u16, scale: u16) -> Option<String> {
+    let (neg, whole, frac) = split_canonical_decimal(s)?;
+    if !frac.is_empty() {
+        return None;
+    }
+    let is_zero = whole == "0";
+    let scale_usize = usize::from(scale);
+    if !is_zero && whole.len() + scale_usize > usize::from(precision) {
+        return None;
+    }
+    let sign = if neg && !is_zero { "-" } else { "" };
+    if scale_usize == 0 {
+        Some(format!("{sign}{whole}"))
+    } else {
+        Some(format!("{sign}{whole}.{}", "0".repeat(scale_usize)))
+    }
+}
+
+pub fn widen_decimal(s: &str, precision: u16, scale: u16) -> Option<String> {
+    let (neg, whole, frac) = split_canonical_decimal(s)?;
+    let target_scale = usize::from(scale);
+    if frac.len() > target_scale {
+        return None;
+    }
+    let mut padded_frac = String::with_capacity(target_scale);
+    padded_frac.push_str(frac);
+    for _ in 0..(target_scale - frac.len()) {
+        padded_frac.push('0');
+    }
+    let sig_digits = format!("{whole}{padded_frac}");
+    let trimmed = sig_digits.trim_start_matches('0');
+    if trimmed.len() > usize::from(precision) {
+        return None;
+    }
+    let is_zero = trimmed.is_empty();
+    let sign = if neg && !is_zero { "-" } else { "" };
+    if target_scale == 0 {
+        Some(format!("{sign}{whole}"))
+    } else {
+        Some(format!("{sign}{whole}.{padded_frac}"))
+    }
+}
+
+pub fn dec_from_number(
+    n: f64,
+    rounding: RoundingMode,
+    precision: u16,
+    scale: u16,
+) -> Option<String> {
+    let scale_usize = usize::from(scale);
+    let (neg, mag) = round_f64_to_decimal_digits(n, scale_usize, rounding)?;
+    if mag.trim_start_matches('0').len() > usize::from(precision) {
+        return None;
+    }
+    Some(format_scaled_digits(neg, &mag, scale_usize))
+}
+
+pub fn dec_rescale(d: &str, rounding: RoundingMode, precision: u16, scale: u16) -> Option<String> {
+    let (neg, whole, frac) = split_canonical_decimal(d)?;
+    let scale_usize = usize::from(scale);
+    let (out_neg, mag) = rescale_decimal_digits(neg, whole, frac, scale_usize, rounding)?;
+    if mag.trim_start_matches('0').len() > usize::from(precision) {
+        return None;
+    }
+    Some(format_scaled_digits(out_neg, &mag, scale_usize))
+}
+
+pub fn int_from_dec(d: &str, rounding: RoundingMode, bits: u8, signed: bool) -> Option<String> {
+    let (neg, whole, frac) = split_canonical_decimal(d)?;
+    let (out_neg, mag) = rescale_decimal_digits(neg, whole, frac, 0, rounding)?;
+    let s = if out_neg { format!("-{mag}") } else { mag };
+    let n = parse_exact_integer(&s)?;
+    let (min, max) = int_bounds(bits, signed)?;
+    (n >= min && n <= max).then(|| n.to_string())
+}
+
+fn trim_ascii_ws(s: &str) -> &str {
+    s.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+pub fn parse_int_lenient(s: &str, bits: u8, signed: bool) -> Option<String> {
+    if s.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let t = trim_ascii_ws(s);
+    let (neg, digits) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let canonical = if trimmed.is_empty() {
+        "0".to_owned()
+    } else if neg {
+        format!("-{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    let n = parse_exact_integer(&canonical)?;
+    let (min, max) = int_bounds(bits, signed)?;
+    (n >= min && n <= max).then(|| n.to_string())
+}
+
+fn split_lenient_decimal(s: &str) -> Option<(bool, &str, &str)> {
+    if s.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    let t = trim_ascii_ws(s);
+    let (neg, rest) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    let (whole, frac) = match rest.split_once('.') {
+        Some((w, f)) => {
+            if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (w, f)
+        }
+        None => (rest, ""),
+    };
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let whole_trimmed = whole.trim_start_matches('0');
+    let whole_norm = if whole_trimmed.is_empty() {
+        "0"
+    } else {
+        whole_trimmed
+    };
+    Some((neg, whole_norm, frac))
+}
+
+pub fn parse_dec_lenient(s: &str, precision: u16, scale: u16) -> Option<String> {
+    let (neg, whole, frac) = split_lenient_decimal(s)?;
+    let target_scale = usize::from(scale);
+    if frac.len() > target_scale {
+        return None;
+    }
+    let mut padded_frac = String::with_capacity(target_scale);
+    padded_frac.push_str(frac);
+    for _ in 0..(target_scale - frac.len()) {
+        padded_frac.push('0');
+    }
+    let sig = format!("{whole}{padded_frac}");
+    let trimmed = sig.trim_start_matches('0');
+    if trimmed.len() > usize::from(precision) {
+        return None;
+    }
+    let is_zero = trimmed.is_empty();
+    let sign = if neg && !is_zero { "-" } else { "" };
+    if target_scale == 0 {
+        Some(format!("{sign}{whole}"))
+    } else {
+        Some(format!("{sign}{whole}.{padded_frac}"))
+    }
+}
+
+pub fn parse_dec_rounded(
+    s: &str,
+    rounding: RoundingMode,
+    precision: u16,
+    scale: u16,
+) -> Option<String> {
+    let (neg, whole, frac) = split_lenient_decimal(s)?;
+    let target_scale = usize::from(scale);
+    let (out_neg, mag) = rescale_decimal_digits(neg, whole, frac, target_scale, rounding)?;
+    if mag.trim_start_matches('0').len() > usize::from(precision) {
+        return None;
+    }
+    Some(format_scaled_digits(out_neg, &mag, target_scale))
+}
+
+pub fn number_to_fixed(n: f64, digits: f64) -> Option<String> {
+    if !n.is_finite()
+        || !digits.is_finite()
+        || digits.fract() != 0.0
+        || !(0.0..=20.0).contains(&digits)
+    {
+        return None;
+    }
+    let scale = digits as usize;
+    let (neg, mag) = round_f64_to_decimal_digits(n, scale, RoundingMode::HalfEven)?;
+    let out = format_scaled_digits(neg, &mag, scale);
+    (out.len() <= MAX_TEXT_BYTES).then_some(out)
+}
+
+pub fn before_year(y: i64) -> i64 {
+    let n = y - 1;
+    365 * n + n / 4 - n / 100 + n / 400
+}
+
+pub fn date_to_ymd(s: &str) -> Option<(i64, i64, i64)> {
+    if !validate_date(s) {
+        return None;
+    }
+    let y = s[..4].parse::<i64>().ok()?;
+    let m = s[5..7].parse::<i64>().ok()?;
+    let d = s[8..10].parse::<i64>().ok()?;
+    Some((y, m, d))
+}
+
+pub fn ymd_to_ordinal(y: i64, m: i64, d: i64) -> i64 {
+    before_year(y) + (1..m).map(|mo| month_days(y, mo)).sum::<i64>() + d - 1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CivilDateTime {
+    pub ordinal: i64,
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+}
+
+pub fn civil_from_unix_seconds(seconds: i64) -> Option<CivilDateTime> {
+    if !(MIN_SECOND..END_SECOND).contains(&seconds) {
+        return None;
+    }
+    let ordinal = seconds.div_euclid(86_400) + EPOCH_DAYS;
+    let mut low = 1i64;
+    let mut high = 10_000i64;
+    while low + 1 < high {
+        let mid = (low + high) / 2;
+        if before_year(mid) <= ordinal {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let mut day = ordinal - before_year(low);
+    let mut month = 1i64;
+    while day >= month_days(low, month) {
+        day -= month_days(low, month);
+        month += 1;
+    }
+    let time = seconds.rem_euclid(86_400);
+    Some(CivilDateTime {
+        ordinal,
+        year: low,
+        month,
+        day: day + 1,
+        hour: time / 3600,
+        minute: (time / 60) % 60,
+        second: time % 60,
+    })
+}
+
+/// Parses a canonical UTC instant `YYYY-MM-DDTHH:MM:SS(.frac)?Z` into `(unix_seconds, millis_0_to_999)`.
+pub fn parse_instant_parts(s: &str) -> Option<(i64, i64)> {
+    let norm = normalize_instant(s)?;
+    let (y, m, d) = date_to_ymd(&norm[..10])?;
+    let h: i64 = norm[11..13].parse().ok()?;
+    let min: i64 = norm[14..16].parse().ok()?;
+    let sec: i64 = norm[17..19].parse().ok()?;
+    let ordinal = ymd_to_ordinal(y, m, d);
+    let seconds = (ordinal - EPOCH_DAYS) * 86_400 + h * 3600 + min * 60 + sec;
+    let tail = norm[19..].strip_suffix('Z')?;
+    let ms = if tail.is_empty() {
+        0
+    } else {
+        let frac = tail.strip_prefix('.')?;
+        let take = frac.len().min(3);
+        let raw: i64 = frac[..take].parse().ok()?;
+        raw * 10i64.pow((3 - take) as u32)
+    };
+    Some((seconds, ms))
+}
+
+pub fn instant_to_epoch_ms(s: &str) -> Option<f64> {
+    let (seconds, ms) = parse_instant_parts(s)?;
+    let total = i128::from(seconds) * 1000 + i128::from(ms);
+    Some(if total == 0 { 0.0 } else { total as f64 })
+}
+
+pub fn epoch_ms_to_instant(ms: i128) -> Option<String> {
+    if !(MIN_MS..=MAX_MS).contains(&ms) {
+        return None;
+    }
+    let seconds = ms.div_euclid(1000) as i64;
+    let millis = ms.rem_euclid(1000) as i64;
+    let dt = civil_from_unix_seconds(seconds)?;
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, millis
+    ))
+}
+
+pub fn date_parts_from_str(d: &str) -> Option<(i64, i64, i64, i64)> {
+    let (y, m, day) = date_to_ymd(d)?;
+    let ordinal = ymd_to_ordinal(y, m, day);
+    let weekday = ordinal.rem_euclid(7) + 1; // 1 = Monday .. 7 = Sunday
+    Some((y, m, day, weekday))
+}
+
+pub fn date_from_ymd_f64(y: f64, m: f64, d: f64) -> Option<String> {
+    if !y.is_finite()
+        || !m.is_finite()
+        || !d.is_finite()
+        || y.fract() != 0.0
+        || m.fract() != 0.0
+        || d.fract() != 0.0
+    {
+        return None;
+    }
+    if !(1.0..=9999.0).contains(&y) || !(1.0..=12.0).contains(&m) {
+        return None;
+    }
+    let yi = y as i64;
+    let mi = m as i64;
+    let max_d = month_days(yi, mi);
+    if d < 1.0 || d > max_d as f64 {
+        return None;
+    }
+    Some(format!("{yi:04}-{mi:02}-{:02}", d as i64))
+}
+
+/// Fixed offset lookup matching `src/values/formatting/calendar.rs` (`"utc"` and `[+-]HH:MM` only).
+pub fn fixed_zone_offset(zone: &str) -> Option<i32> {
+    if zone == "utc" {
+        return Some(0);
+    }
+    let bytes = zone.as_bytes();
+    if bytes.len() != 6
+        || !matches!(bytes[0], b'+' | b'-')
+        || bytes[3] != b':'
+        || ![bytes[1], bytes[2], bytes[4], bytes[5]]
+            .iter()
+            .all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let hour = i32::from(bytes[1] - b'0') * 10 + i32::from(bytes[2] - b'0');
+    let minute = i32::from(bytes[4] - b'0') * 10 + i32::from(bytes[5] - b'0');
+    (hour <= 23 && minute <= 59)
+        .then_some((hour * 3600 + minute * 60) * if bytes[0] == b'-' { -1 } else { 1 })
+}
+
+pub fn zone_offset_at_utc(zone: &str, utc_sec: i64, tables: &[ZoneTable]) -> Option<i32> {
+    if let Some(off) = fixed_zone_offset(zone) {
+        return Some(off);
+    }
+    let zt = tables.iter().find(|t| t.name == zone)?;
+    if utc_sec < zt.start_utc || utc_sec >= zt.end_utc {
+        return None;
+    }
+    let idx = zt.transitions.partition_point(|t| t.at <= utc_sec);
+    Some(if idx == 0 {
+        zt.initial_offset
+    } else {
+        zt.transitions[idx - 1].offset
+    })
+}
+
+pub fn date_in_zone(ts: &str, zone: &str, tables: &[ZoneTable]) -> Option<String> {
+    let (utc_sec, _) = parse_instant_parts(ts)?;
+    let offset = zone_offset_at_utc(zone, utc_sec, tables)?;
+    let dt = civil_from_unix_seconds(utc_sec.checked_add(i64::from(offset))?)?;
+    Some(format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day))
+}
+
+/// Resolves local midnight `YYYY-MM-DD 00:00:00` in `zone` to canonical UTC instant.
+/// Returns `None` on DST spring-forward gap or out-of-range IANA table window;
+/// chooses earlier UTC instant on fall-back overlap.
+pub fn instant_in_zone(d: &str, zone: &str, tables: &[ZoneTable]) -> Option<String> {
+    let (y, m, day) = date_to_ymd(d)?;
+    let local_sec = (ymd_to_ordinal(y, m, day) - EPOCH_DAYS) * 86_400;
+    let utc_sec = if let Some(off) = fixed_zone_offset(zone) {
+        local_sec.checked_sub(i64::from(off))?
+    } else {
+        let zt = tables.iter().find(|t| t.name == zone)?;
+        let u_min = local_sec.saturating_sub(86_400);
+        let u_max = local_sec.saturating_add(86_400);
+        let start_idx = zt.transitions.partition_point(|t| t.at <= u_min);
+        let mut found = None;
+        for j in start_idx..=zt.transitions.len() {
+            let start = if j == 0 {
+                zt.start_utc
+            } else {
+                zt.transitions[j - 1].at
+            };
+            if start > u_max {
+                break;
+            }
+            let end = if j < zt.transitions.len() {
+                zt.transitions[j].at
+            } else {
+                zt.end_utc
+            };
+            let off = if j == 0 {
+                zt.initial_offset
+            } else {
+                zt.transitions[j - 1].offset
+            };
+            let candidate = local_sec.checked_sub(i64::from(off))?;
+            if candidate >= start
+                && candidate < end
+                && candidate >= zt.start_utc
+                && candidate < zt.end_utc
+            {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found?
+    };
+    let dt = civil_from_unix_seconds(utc_sec)?;
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    ))
+}
+
+pub fn parse_radix_int(s: &str, radix_num: f64, bits: u8, signed: bool) -> Option<String> {
+    if s.is_empty() || s.len() > MAX_TEXT_BYTES {
+        return None;
+    }
+    if !radix_num.is_finite() || radix_num.fract() != 0.0 {
+        return None;
+    }
+    let radix = match radix_num as i64 {
+        2 => 2u128,
+        8 => 8u128,
+        10 => 10u128,
+        16 => 16u128,
+        _ => return None,
+    };
+    let (neg, digits) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut mag: u128 = 0;
+    for b in digits.bytes() {
+        let d: u128 = match b {
+            b'0'..=b'9' => u128::from(b - b'0'),
+            b'a'..=b'f' => u128::from(b - b'a' + 10),
+            b'A'..=b'F' => u128::from(b - b'A' + 10),
+            _ => return None,
+        };
+        if d >= radix {
+            return None;
+        }
+        mag = mag.checked_mul(radix)?.checked_add(d)?;
+    }
+    let val: i128 = if neg {
+        if mag == 0 {
+            0
+        } else if mag <= (i128::MAX as u128) + 1 {
+            (mag.wrapping_neg()) as i128
+        } else {
+            return None;
+        }
+    } else if mag <= i128::MAX as u128 {
+        mag as i128
+    } else {
+        return None;
+    };
+    let (min, max) = int_bounds(bits, signed)?;
+    (val >= min && val <= max).then(|| val.to_string())
+}
+
+pub fn format_radix_int(val: i128, radix_num: f64) -> Option<String> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    if !radix_num.is_finite() || radix_num.fract() != 0.0 {
+        return None;
+    }
+    let radix = match radix_num as i64 {
+        2 => 2u128,
+        8 => 8u128,
+        10 => 10u128,
+        16 => 16u128,
+        _ => return None,
+    };
+    if val == 0 {
+        return Some("0".to_owned());
+    }
+    let neg = val < 0;
+    let mut mag = val.unsigned_abs();
+    let mut rev = Vec::with_capacity(65);
+    while mag > 0 {
+        rev.push(DIGITS[(mag % radix) as usize]);
+        mag /= radix;
+    }
+    if neg {
+        rev.push(b'-');
+    }
+    rev.reverse();
+    let out = String::from_utf8(rev).ok()?;
+    (out.len() <= MAX_TEXT_BYTES).then_some(out)
+}
+
+/// Schema-directed wire-JSON serialization matching `src/values/wire.rs`
+/// (including raw unquoted integer JSON tokens for `ScalarSpec::Integer`),
+/// always enforcing wire conversion depth (32), node (20,000), list (1,000),
+/// plain text (4,096B), and byte (2,000,000B) budgets without ever panicking.
+pub fn encode_typed_json_wire(
+    val: &Value,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+) -> Result<String, &'static str> {
+    let budget = JsonBudget::wire_conversion();
+    let mut out = String::new();
+    let mut typed_nodes = 0usize;
+    let mut json_nodes = 0usize;
+    encode_typed_json_depth(
+        ValueProfile::Bounded,
+        budget,
+        val,
+        ty,
+        scalars,
+        type_table,
+        0,
+        0,
+        &mut typed_nodes,
+        &mut json_nodes,
+        &mut out,
+    )?;
+    if out.len() > budget.max_bytes {
+        return Err("json exceeds size limit");
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_typed_json_depth(
+    profile: ValueProfile,
+    budget: JsonBudget,
+    val: &Value,
+    ty: &TypeSpec,
+    scalars: &[(String, ScalarSpec)],
+    type_table: &[TypeSpec],
+    typed_depth: usize,
+    json_depth: usize,
+    typed_nodes: &mut usize,
+    json_nodes: &mut usize,
+    out: &mut String,
+) -> Result<(), &'static str> {
+    if typed_depth > budget.max_depth {
+        return Err("json depth exceeded");
+    }
+    *typed_nodes += 1;
+    if *typed_nodes > budget.max_nodes {
+        return Err("json node limit exceeded");
+    }
+    if out.len() > budget.max_bytes {
+        return Err("json exceeds size limit");
+    }
+    let ty = resolve_type_ref(ty, type_table)?;
+    // Option wrappers consume typed-value depth/nodes on Some(v), while serialized JSON
+    // only emits a node when null (matching parse_raw_json_budget + validate_raw_json_depth
+    // and Classic JS convTyped + convWireEncode).
+    if let TypeSpec::Option(inner) = ty {
+        if val.is_null() {
+            if json_depth > budget.max_depth {
+                return Err("json depth exceeded");
+            }
+            *json_nodes += 1;
+            if *json_nodes > budget.max_nodes {
+                return Err("json node limit exceeded");
+            }
+            out.push_str("null");
+            return Ok(());
+        }
+        return encode_typed_json_depth(
+            profile,
+            budget,
+            val,
+            inner,
+            scalars,
+            type_table,
+            typed_depth + 1,
+            json_depth,
+            typed_nodes,
+            json_nodes,
+            out,
+        );
+    }
+    if matches!(ty, TypeSpec::Any) {
+        return encode_any_json_depth(budget, val, json_depth, json_nodes, out);
+    }
+    if json_depth > budget.max_depth {
+        return Err("json depth exceeded");
+    }
+    *json_nodes += 1;
+    if *json_nodes > budget.max_nodes {
+        return Err("json node limit exceeded");
+    }
+    match ty {
+        TypeSpec::Ref(_) | TypeSpec::Option(_) | TypeSpec::Any => {
+            unreachable!("handled before serialized JSON node dispatch")
+        }
+        TypeSpec::Never => Err("value rejected by uninhabited type"),
+        TypeSpec::Null => {
+            if val.is_null() {
+                out.push_str("null");
+                Ok(())
+            } else {
+                Err("expected null")
+            }
+        }
+        TypeSpec::Bool => match val {
+            Value::Bool(true) => {
+                out.push_str("true");
+                Ok(())
+            }
+            Value::Bool(false) => {
+                out.push_str("false");
+                Ok(())
+            }
+            _ => Err("expected boolean"),
+        },
+        TypeSpec::Number => match val {
+            Value::Num(n) if n.is_finite() => {
+                out.push_str(&format_js_number(if *n == 0.0 { 0.0 } else { *n }));
+                Ok(())
+            }
+            _ => Err("expected finite number"),
+        },
+        TypeSpec::Int => match val {
+            Value::Num(n) if n.is_finite() && n.fract() == 0.0 => {
+                out.push_str(&format_js_number(if *n == 0.0 { 0.0 } else { *n }));
+                Ok(())
+            }
+            _ => Err("expected integer"),
+        },
+        TypeSpec::Text => match val {
+            Value::Text(s) if s.len() <= budget.max_text_bytes => {
+                write_json_str(out, s);
+                Ok(())
+            }
+            _ => Err("expected text"),
+        },
+        TypeSpec::Scalar(name) => {
+            let Some((_, spec)) = scalars.iter().find(|(k, _)| k == name) else {
+                return Err("unknown scalar schema");
+            };
+            match (spec, val) {
+                (ScalarSpec::Integer { .. }, Value::Text(s)) => {
+                    let norm = spec
+                        .normalize_for(s, profile)
+                        .ok_or("scalar validation failed")?;
+                    out.push_str(&norm);
+                    Ok(())
+                }
+                (ScalarSpec::Integer { .. }, Value::Num(n))
+                    if n.is_finite() && n.fract() == 0.0 && n.abs() <= MAX_SAFE_INT_F64 =>
+                {
+                    let formatted = if *n == 0.0 {
+                        "0".to_owned()
+                    } else {
+                        (*n as i128).to_string()
+                    };
+                    let norm = spec
+                        .normalize_for(&formatted, profile)
+                        .ok_or("scalar validation failed")?;
+                    out.push_str(&norm);
+                    Ok(())
+                }
+                (_, Value::Text(s)) => {
+                    let norm = spec
+                        .normalize_for(s, profile)
+                        .ok_or("scalar validation failed")?;
+                    write_json_str(out, &norm);
+                    Ok(())
+                }
+                _ => Err("scalar representation mismatch"),
+            }
+        }
+        TypeSpec::List(elem) => {
+            let Value::List(items) = val else {
+                return Err("expected list");
+            };
+            if items.len() > budget.max_list_items {
+                return Err("list exceeds item limit");
+            }
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                encode_typed_json_depth(
+                    profile,
+                    budget,
+                    item,
+                    elem,
+                    scalars,
+                    type_table,
+                    typed_depth + 1,
+                    json_depth + 1,
+                    typed_nodes,
+                    json_nodes,
+                    out,
+                )?;
+            }
+            out.push(']');
+            Ok(())
+        }
+        TypeSpec::Record(schema_fields) => {
+            let Value::Record(actual) = val else {
+                return Err("expected record");
+            };
+            if actual.len() != schema_fields.len() {
+                return Err("record field count mismatch");
+            }
+            out.push('{');
+            for (idx, (fname, fty)) in schema_fields.iter().enumerate() {
+                let Some((_, fval)) = actual.iter().find(|(k, _)| k == fname) else {
+                    return Err("missing required record field");
+                };
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(out, fname);
+                out.push(':');
+                encode_typed_json_depth(
+                    profile,
+                    budget,
+                    fval,
+                    fty,
+                    scalars,
+                    type_table,
+                    typed_depth + 1,
+                    json_depth + 1,
+                    typed_nodes,
+                    json_nodes,
+                    out,
+                )?;
+            }
+            out.push('}');
+            Ok(())
+        }
+        TypeSpec::Patch(schema_fields) => {
+            let Value::Record(actual) = val else {
+                return Err("expected patch record");
+            };
+            if actual.len() > schema_fields.len() {
+                return Err("patch contains unknown fields");
+            }
+            for (k, _) in actual.iter() {
+                if !schema_fields.iter().any(|(fname, _)| fname == k) {
+                    return Err("unknown patch field");
+                }
+            }
+            out.push('{');
+            let mut emitted = 0usize;
+            for (fname, fty) in schema_fields {
+                if let Some((_, v)) = actual.iter().find(|(k, _)| k == fname) {
+                    if emitted > 0 {
+                        out.push(',');
+                    }
+                    emitted += 1;
+                    write_json_str(out, fname);
+                    out.push(':');
+                    encode_typed_json_depth(
+                        profile,
+                        budget,
+                        v,
+                        fty,
+                        scalars,
+                        type_table,
+                        typed_depth + 1,
+                        json_depth + 1,
+                        typed_nodes,
+                        json_nodes,
+                        out,
+                    )?;
+                }
+            }
+            if emitted != actual.len() {
+                return Err("duplicate patch field");
+            }
+            out.push('}');
+            Ok(())
+        }
+        TypeSpec::Union(variants) => {
+            let Value::Record(actual) = val else {
+                return Err("expected tagged union");
+            };
+            if actual.len() != 2 {
+                return Err("union must have exactly tag and value fields");
+            }
+            let Some(Value::Text(tag)) = val.get_field("tag") else {
+                return Err("union missing string tag");
+            };
+            let Some(payload) = val.get_field("value") else {
+                return Err("union missing value field");
+            };
+            let Some((_, payload_ty)) = variants.iter().find(|(vname, _)| vname == tag) else {
+                return Err("unknown union variant");
+            };
+            // Charge the serialized JSON `"tag"` string node on the JSON budget only so
+            // typed-value wrappers (e.g. Option) and JSON tags are accounted separately,
+            // matching decode and Classic JS.
+            if json_depth + 1 > budget.max_depth {
+                return Err("json depth exceeded");
+            }
+            *json_nodes += 1;
+            if *json_nodes > budget.max_nodes {
+                return Err("json node limit exceeded");
+            }
+            out.push_str("{\"tag\":");
+            write_json_str(out, tag);
+            out.push_str(",\"value\":");
+            encode_typed_json_depth(
+                profile,
+                budget,
+                payload,
+                payload_ty,
+                scalars,
+                type_table,
+                typed_depth + 1,
+                json_depth + 1,
+                typed_nodes,
+                json_nodes,
+                out,
+            )?;
+            out.push('}');
+            Ok(())
+        }
+        TypeSpec::Document(_) => Err("document is not json-encodable"),
+    }
+}
+
+fn encode_any_json_depth(
+    budget: JsonBudget,
+    val: &Value,
+    depth: usize,
+    nodes: &mut usize,
+    out: &mut String,
+) -> Result<(), &'static str> {
+    if depth > budget.max_depth {
+        return Err("json depth exceeded");
+    }
+    if out.len() > budget.max_bytes {
+        return Err("json exceeds size limit");
+    }
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Num(n) => {
+            if !n.is_finite() {
+                return Err("non-finite number");
+            }
+            out.push_str(&format_js_number(if *n == 0.0 { 0.0 } else { *n }));
+        }
+        Value::Text(s) => {
+            if s.len() > budget.max_text_bytes {
+                return Err("json string too large");
+            }
+            write_json_str(out, s);
+        }
+        Value::List(items) => {
+            if items.len() > budget.max_list_items {
+                return Err("list exceeds item limit");
+            }
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                *nodes += 1;
+                if *nodes > budget.max_nodes {
+                    return Err("json node limit exceeded");
+                }
+                if idx > 0 {
+                    out.push(',');
+                }
+                encode_any_json_depth(budget, item, depth + 1, nodes, out)?;
+            }
+            out.push(']');
+        }
+        Value::Record(fields) => {
+            if fields.len() > budget.max_record_fields {
+                return Err("record exceeds field limit");
+            }
+            out.push('{');
+            for (idx, (k, v)) in fields.iter().enumerate() {
+                *nodes += 1;
+                if *nodes > budget.max_nodes {
+                    return Err("json node limit exceeded");
+                }
+                if idx > 0 {
+                    out.push(',');
+                }
+                write_json_str(out, k);
+                out.push(':');
+                encode_any_json_depth(budget, v, depth + 1, nodes, out)?;
+            }
+            out.push('}');
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod profile_tests {
     use super::*;
@@ -1770,17 +3622,24 @@ mod profile_tests {
         let ty = TypeSpec::List(Box::new(TypeSpec::Int));
         assert!(parse_and_validate_json(&json, &ty, &[]).is_err());
         let complete = ValueProfile::Complete;
-        let decoded = parse_and_validate_json_with_profile(complete, &json, &ty, &[]).unwrap();
+        let decoded = parse_and_validate_json_with_profile(complete, &json, &ty, &[], &[]).unwrap();
         assert_eq!(decoded.as_list().unwrap().len(), count);
         let tagged = TypeSpec::Union(vec![("Rows".into(), ty.clone())]);
         assert!(
-            parse_and_validate_tagged_json_with_profile(complete, "Rows", &json, &tagged, &[])
+            parse_and_validate_tagged_json_with_profile(complete, "Rows", &json, &tagged, &[], &[])
                 .is_ok()
         );
         let invalid = format!("[{values},false]");
         assert!(
-            parse_and_validate_tagged_json_with_profile(complete, "Rows", &invalid, &tagged, &[])
-                .is_err()
+            parse_and_validate_tagged_json_with_profile(
+                complete,
+                "Rows",
+                &invalid,
+                &tagged,
+                &[],
+                &[]
+            )
+            .is_err()
         );
     }
 
@@ -1790,8 +3649,8 @@ mod profile_tests {
         let json = format!(r#""{text}""#);
         assert!(parse_and_validate_json(&json, &TypeSpec::Text, &[]).is_err());
         let profile = ValueProfile::Complete;
-        let value =
-            parse_and_validate_json_with_profile(profile, &json, &TypeSpec::Text, &[]).unwrap();
+        let value = parse_and_validate_json_with_profile(profile, &json, &TypeSpec::Text, &[], &[])
+            .unwrap();
         assert_eq!(value.as_str(), Some(text.as_str()));
         let ty = TypeSpec::Scalar("Code".into());
         let scalars = [(
@@ -1801,10 +3660,16 @@ mod profile_tests {
                 max_utf16_units: None,
             },
         )];
-        assert!(parse_and_validate_json_with_profile(profile, &json, &ty, &scalars).is_err());
+        assert!(parse_and_validate_json_with_profile(profile, &json, &ty, &scalars, &[]).is_err());
         assert!(
-            parse_and_validate_json_with_profile(profile, r#"{"a":1,"a":2}"#, &TypeSpec::Any, &[])
-                .is_err()
+            parse_and_validate_json_with_profile(
+                profile,
+                r#"{"a":1,"a":2}"#,
+                &TypeSpec::Any,
+                &[],
+                &[]
+            )
+            .is_err()
         );
         let depth = MAX_JSON_DEPTH + 1;
         assert!(

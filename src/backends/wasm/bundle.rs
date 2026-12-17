@@ -12,7 +12,7 @@ use crate::{
             ir_encode,
             manifest::{
                 ArtifactDigest, RuntimeRefs, WasmManifest, build_manifest_checked,
-                derive_broker_with_neutral,
+                derive_broker_with_neutral, wir_version_from_bytes,
             },
         },
         web::{ApplicationBase, html, styles::animations},
@@ -465,6 +465,7 @@ fn emit_bundle_scoped(
         dom_shell: "./dom-shell.mjs".to_owned(),
     };
 
+    let wir_version = wir_version_from_bytes(&app_wir);
     let manifest = build_manifest_checked(
         provider_checked,
         checked,
@@ -475,6 +476,7 @@ fn emit_bundle_scoped(
         &options.base,
         options.embed,
         profile,
+        wir_version,
         options.source_pins.as_deref(),
     );
     let manifest_json = serde_json::to_string_pretty(&manifest)
@@ -509,4 +511,138 @@ fn emit_bundle_scoped(
     }
 
     Ok(bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        backends::{
+            wasm::{
+                ValueProfile,
+                ir_encode::{WIR_CONV_VERSION, WIR_MAGIC, WIR_PROFILE_VERSION, WIR_VERSION},
+                manifest::build_manifest,
+            },
+            web::profile::Profile,
+        },
+        check::{ActorPolicy, POLICY_SCHEMA_VERSION, check_profile},
+        parser,
+    };
+
+    fn minimal_policy(program: &crate::ast::Program) -> Policy {
+        let mut actors = BTreeMap::new();
+        for actor in &program.actors {
+            actors.insert(
+                actor.name.clone(),
+                ActorPolicy {
+                    reads: actor.reads.clone(),
+                    uses: actor.uses.clone(),
+                },
+            );
+        }
+        Policy {
+            formatting: None,
+            scalars: program.scalars.clone(),
+            unions: BTreeMap::new(),
+            schema_version: POLICY_SCHEMA_VERSION,
+            data: BTreeMap::new(),
+            capabilities: BTreeMap::new(),
+            actors,
+            operations: BTreeMap::new(),
+            records: BTreeMap::new(),
+            providers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn wir_v9_bundle_manifest_and_dom_shell_align_for_bounded_and_complete_profiles() {
+        let source = r#"
+app "WirV9Alignment" {
+  layout workspace;
+  type Payload = json;
+  actor main {
+    state raw: Payload = "\"ok\"";
+    derive decoded: option<text> = decode_json::<text>(raw);
+    view { <p>{value_or(decoded, "")}</p> }
+  }
+}
+"#;
+        let program = parser::parse(source).expect("parse WIR v9 program");
+        let policy = minimal_policy(&program);
+        let checked = check_profile(&program, &policy, Profile::Legacy).expect("check program");
+
+        for (profile, expected_tag) in [(ValueProfile::Bounded, 0u8), (ValueProfile::Complete, 1u8)]
+        {
+            let opts = WasmEmitOptions {
+                value_profile: Some(profile),
+                ..WasmEmitOptions::default()
+            };
+            let bundle = emit_bundle(&checked, Some(&policy), &opts).expect("emit WASM bundle");
+            assert!(
+                bundle.app_wir.len() >= 9,
+                "WIR v9 must include profile byte"
+            );
+            assert_eq!(&bundle.app_wir[0..4], WIR_MAGIC);
+            let header_version = u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap());
+            assert_eq!(header_version, WIR_CONV_VERSION);
+            assert_eq!(bundle.app_wir[8], expected_tag);
+            assert_eq!(bundle.manifest.wir_version, WIR_CONV_VERSION);
+            assert_eq!(bundle.manifest.value_profile, profile);
+            assert!(
+                bundle.dom_shell_mjs.contains("wirVersion === 9"),
+                "DOM shell must recognize WIR v9 profile byte"
+            );
+        }
+
+        // Standalone `build_manifest` also derives `wir_version == 9` for a WIR v9 program.
+        let derived = derive_broker_with_neutral(&checked, Some(&policy), None, &BTreeMap::new())
+            .expect("derive broker");
+        let features = DomShellFeatures::from_checked(&checked, &derived);
+        let standalone_manifest = build_manifest(
+            &checked,
+            &derived,
+            features,
+            BTreeMap::new(),
+            RuntimeRefs {
+                actor_wasm: "./actor_wasm_runtime.wasm".to_owned(),
+                broker_wasm: "./fetch_broker_wasm.wasm".to_owned(),
+                wir: "./app.wir".to_owned(),
+                css: "./app.css".to_owned(),
+                dom_shell: "./dom-shell.mjs".to_owned(),
+            },
+            &ApplicationBase::default(),
+            false,
+        );
+        assert_eq!(standalone_manifest.wir_version, WIR_CONV_VERSION);
+    }
+
+    #[test]
+    fn non_v9_bundle_manifest_preserves_wir_v7_and_v8_versions() {
+        let source = r#"
+app "WirLegacyVersions" {
+  layout workspace;
+  actor main {
+    state label: text = "hi";
+    view { <p>{label}</p> }
+  }
+}
+"#;
+        let program = parser::parse(source).expect("parse plain program");
+        let policy = minimal_policy(&program);
+        let checked = check_profile(&program, &policy, Profile::Legacy).expect("check program");
+
+        for (profile, expected_version) in [
+            (ValueProfile::Bounded, WIR_VERSION),
+            (ValueProfile::Complete, WIR_PROFILE_VERSION),
+        ] {
+            let opts = WasmEmitOptions {
+                value_profile: Some(profile),
+                ..WasmEmitOptions::default()
+            };
+            let bundle = emit_bundle(&checked, Some(&policy), &opts).expect("emit WASM bundle");
+            let header_version = u32::from_le_bytes(bundle.app_wir[4..8].try_into().unwrap());
+            assert_eq!(header_version, expected_version);
+            assert_eq!(bundle.manifest.wir_version, expected_version);
+        }
+    }
 }

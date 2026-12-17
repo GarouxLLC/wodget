@@ -12,12 +12,19 @@ use crate::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, EffectIntent,
         EventPayload, Expr, LIFE_SCOPE, MatchArm, MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM,
         POLICY_PREVENT_DEFAULT, POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StyleParam,
-        TypeSpec, UnaryOp,
+        TypeSpec, UnaryOp, ZoneTable,
     },
     value::{
-        FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, ScalarSpec, Value, ValueProfile,
-        parse_and_validate_json_with_profile, parse_and_validate_tagged_json_with_profile,
-        parse_json_with_profile, push_u64,
+        CivilDateTime, FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, MAX_SAFE_INT_F64,
+        MAX_TEXT_BYTES, RoundingMode, ScalarSpec, Value, ValueProfile, civil_from_unix_seconds,
+        date_from_ymd_f64, date_in_zone, date_parts_from_str, dec_from_number, dec_rescale,
+        encode_typed_json_wire, epoch_ms_to_instant, exact_number_from_str, format_radix_int,
+        instant_in_zone, instant_to_epoch_ms, int_from_dec, int_from_number, int_to_decimal,
+        normalize_instant, number_to_fixed, parse_and_validate_json_with_profile,
+        parse_and_validate_tagged_json_with_profile, parse_and_validate_wire_json,
+        parse_dec_lenient, parse_dec_rounded, parse_exact_integer, parse_instant_parts,
+        parse_int_lenient, parse_json_number, parse_json_with_profile, parse_radix_int, push_u64,
+        round_f64_to_decimal_digits, validate_date, widen_decimal, zone_offset_at_utc,
     },
 };
 use std::{
@@ -1704,13 +1711,16 @@ impl Vm {
         }
 
         if let Some(scalar_name) = name.strip_prefix("$parse:") {
-            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
-            if let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name) {
-                return Ok(spec
-                    .normalize_for(raw, self.program.value_profile)
-                    .map_or(Value::Null, Value::Text));
-            }
-            return Ok(Value::Text(raw.to_owned()));
+            let Some(raw) = vals.first().and_then(Value::as_str) else {
+                return Ok(Value::Null);
+            };
+            let Some((_, spec)) = self.program.scalars.iter().find(|(k, _)| k == scalar_name)
+            else {
+                return Ok(Value::Null);
+            };
+            return Ok(spec
+                .normalize_for(raw, self.program.value_profile)
+                .map_or(Value::Null, Value::Text));
         }
 
         if let Some(scalar_name) = name.strip_prefix("$join:") {
@@ -1728,6 +1738,12 @@ impl Vm {
                     .ok_or_else(|| "joined scalar rejected".to_owned());
             }
             return Ok(Value::Text(joined));
+        }
+
+        if name.starts_with('$')
+            && let Some(res) = self.eval_conversion_builtin(name, &vals)
+        {
+            return res;
         }
 
         match name {
@@ -1751,6 +1767,11 @@ impl Vm {
             "ceil" => {
                 let x = math_arg1(&vals)?;
                 math_result(x.ceil())
+            }
+            "trunc" => {
+                let x = math_arg1(&vals)?;
+                let t = x.trunc();
+                math_result(if t == 0.0 { 0.0 } else { t })
             }
             "min" => {
                 let (a, b) = math_arg2(&vals)?;
@@ -2248,6 +2269,7 @@ impl Vm {
             }
             "format_integer"
             | "format_decimal"
+            | "format_number"
             | "format_percent"
             | "format_currency"
             | "format_bytes"
@@ -2256,8 +2278,431 @@ impl Vm {
             | "format_instant"
             | "format_elapsed"
             | "format_relative_day"
-            | "plural" => eval_format_builtin(name, &vals),
+            | "plural" => eval_format_builtin(name, &vals, &self.program.zone_tables),
             _ => Ok(Value::Null),
+        }
+    }
+
+    fn lookup_scalar(&self, name: &str) -> Option<&ScalarSpec> {
+        self.program
+            .scalars
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, s)| s)
+    }
+
+    fn normalize_scalar_opt(&self, scalar_name: &str, value: Option<String>) -> Value {
+        let Some(v) = value else {
+            return Value::Null;
+        };
+        let Some(spec) = self.lookup_scalar(scalar_name) else {
+            return Value::Null;
+        };
+        spec.normalize_for(&v, self.program.value_profile)
+            .map_or(Value::Null, Value::Text)
+    }
+
+    fn eval_conversion_builtin(&self, name: &str, vals: &[Value]) -> Option<Result<Value, String>> {
+        if let Some(scalar_name) = name.strip_prefix("$from_number:") {
+            let out = match (
+                vals.first().and_then(Value::as_num),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(n), Some(ScalarSpec::Integer { bits, signed })) => {
+                    int_from_number(n, *bits, *signed).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$conv_int:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(s), Some(spec @ ScalarSpec::Integer { .. })) => spec
+                    .normalize_for(s, self.program.value_profile)
+                    .map_or(Value::Null, Value::Text),
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$int_to_dec:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(s), Some(ScalarSpec::Decimal { precision, scale })) => {
+                    int_to_decimal(s, *precision, *scale).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$widen_dec:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(s), Some(ScalarSpec::Decimal { precision, scale })) => {
+                    widen_decimal(s, *precision, *scale).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$dec_from_number:") {
+            let out = match (
+                vals.first().and_then(Value::as_num),
+                vals.get(1)
+                    .and_then(Value::as_str)
+                    .and_then(RoundingMode::parse),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(n), Some(r), Some(ScalarSpec::Decimal { precision, scale })) => {
+                    dec_from_number(n, r, *precision, *scale).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$dec_rescale:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                vals.get(1)
+                    .and_then(Value::as_str)
+                    .and_then(RoundingMode::parse),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(d), Some(r), Some(ScalarSpec::Decimal { precision, scale })) => {
+                    dec_rescale(d, r, *precision, *scale).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$int_from_dec:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                vals.get(1)
+                    .and_then(Value::as_str)
+                    .and_then(RoundingMode::parse),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(d), Some(r), Some(ScalarSpec::Integer { bits, signed })) => {
+                    int_from_dec(d, r, *bits, *signed).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$parse_int:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(s), Some(ScalarSpec::Integer { bits, signed })) => {
+                    parse_int_lenient(s, *bits, *signed).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$parse_dec:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(s), Some(ScalarSpec::Decimal { precision, scale })) => {
+                    parse_dec_lenient(s, *precision, *scale).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$parse_dec_rounded:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                vals.get(1)
+                    .and_then(Value::as_str)
+                    .and_then(RoundingMode::parse),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(s), Some(r), Some(ScalarSpec::Decimal { precision, scale })) => {
+                    parse_dec_rounded(s, r, *precision, *scale).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$from_epoch_ms:") {
+            let ms = match vals.first() {
+                Some(Value::Num(f))
+                    if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INT_F64 =>
+                {
+                    Some(if *f == 0.0 { 0i128 } else { *f as i128 })
+                }
+                Some(Value::Text(s)) => parse_exact_integer(s),
+                _ => None,
+            };
+            let inst = ms.and_then(epoch_ms_to_instant);
+            return Some(Ok(self.normalize_scalar_opt(scalar_name, inst)));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$date_utc:") {
+            let d = vals
+                .first()
+                .and_then(Value::as_str)
+                .and_then(normalize_instant)
+                .map(|norm| norm[..10].to_owned());
+            return Some(Ok(self.normalize_scalar_opt(scalar_name, d)));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$date_zone:") {
+            let d = match (
+                vals.first().and_then(Value::as_str),
+                vals.get(1).and_then(Value::as_str),
+            ) {
+                (Some(ts), Some(zone)) => date_in_zone(ts, zone, &self.program.zone_tables),
+                _ => None,
+            };
+            return Some(Ok(self.normalize_scalar_opt(scalar_name, d)));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$instant_utc:") {
+            let inst = vals
+                .first()
+                .and_then(Value::as_str)
+                .filter(|d| validate_date(d))
+                .map(|d| format!("{d}T00:00:00.000Z"));
+            return Some(Ok(self.normalize_scalar_opt(scalar_name, inst)));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$instant_zone:") {
+            let inst = match (
+                vals.first().and_then(Value::as_str),
+                vals.get(1).and_then(Value::as_str),
+            ) {
+                (Some(d), Some(zone)) => instant_in_zone(d, zone, &self.program.zone_tables),
+                _ => None,
+            };
+            return Some(Ok(self.normalize_scalar_opt(scalar_name, inst)));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$date_from_parts:") {
+            let d = match (
+                vals.first().and_then(Value::as_num),
+                vals.get(1).and_then(Value::as_num),
+                vals.get(2).and_then(Value::as_num),
+            ) {
+                (Some(y), Some(m), Some(day)) => date_from_ymd_f64(y, m, day),
+                _ => None,
+            };
+            return Some(Ok(self.normalize_scalar_opt(scalar_name, d)));
+        }
+
+        if let Some(scalar_name) = name.strip_prefix("$parse_radix:") {
+            let out = match (
+                vals.first().and_then(Value::as_str),
+                vals.get(1).and_then(Value::as_num),
+                self.lookup_scalar(scalar_name),
+            ) {
+                (Some(s), Some(radix), Some(ScalarSpec::Integer { bits, signed })) => {
+                    parse_radix_int(s, radix, *bits, *signed).map_or(Value::Null, Value::Text)
+                }
+                _ => Value::Null,
+            };
+            return Some(Ok(out));
+        }
+
+        if let Some(idx_str) = name.strip_prefix("$decode_json:") {
+            let Some(idx) = idx_str.parse::<usize>().ok() else {
+                return Some(Ok(Value::Null));
+            };
+            let Some(ty) = self.program.type_table.get(idx) else {
+                return Some(Ok(Value::Null));
+            };
+            let Some(raw) = vals.first().and_then(Value::as_str) else {
+                return Some(Ok(Value::Null));
+            };
+            let decoded = parse_and_validate_wire_json(
+                raw,
+                ty,
+                &self.program.scalars,
+                &self.program.type_table,
+            );
+            return Some(Ok(decoded.unwrap_or(Value::Null)));
+        }
+
+        if let Some(rest) = name.strip_prefix("$encode_json:") {
+            let Some((idx_str, scalar_name)) = rest.split_once(':') else {
+                return Some(Ok(Value::Null));
+            };
+            let Some(idx) = idx_str.parse::<usize>().ok() else {
+                return Some(Ok(Value::Null));
+            };
+            let Some(ty) = self.program.type_table.get(idx) else {
+                return Some(Ok(Value::Null));
+            };
+            let Some(val) = vals.first() else {
+                return Some(Ok(Value::Null));
+            };
+            let encoded =
+                encode_typed_json_wire(val, ty, &self.program.scalars, &self.program.type_table)
+                    .ok();
+            return Some(Ok(self.normalize_scalar_opt(scalar_name, encoded)));
+        }
+
+        match name {
+            "$parse_number" => {
+                let out = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(parse_json_number)
+                    .map_or(Value::Null, Value::Num);
+                Some(Ok(out))
+            }
+            "$parse_bool" => {
+                let out = match vals.first().and_then(Value::as_str) {
+                    Some("true") => Value::Bool(true),
+                    Some("false") => Value::Bool(false),
+                    _ => Value::Null,
+                };
+                Some(Ok(out))
+            }
+            "$to_number" | "$approx_number" => match vals.first() {
+                Some(Value::Num(n)) if n.is_finite() => {
+                    Some(Ok(Value::Num(if *n == 0.0 { 0.0 } else { *n })))
+                }
+                Some(Value::Text(s)) => match s.parse::<f64>() {
+                    Ok(n) if n.is_finite() => Some(Ok(Value::Num(if n == 0.0 { 0.0 } else { n }))),
+                    _ => Some(Err("MATH_DOMAIN".to_owned())),
+                },
+                _ => Some(Err("MATH_DOMAIN".to_owned())),
+            },
+            "$exact_number" => {
+                let out = match vals.first() {
+                    Some(Value::Text(s)) => {
+                        exact_number_from_str(s).map_or(Value::Null, Value::Num)
+                    }
+                    Some(Value::Num(n)) if n.is_finite() => {
+                        Value::Num(if *n == 0.0 { 0.0 } else { *n })
+                    }
+                    _ => Value::Null,
+                };
+                Some(Ok(out))
+            }
+            "$to_fixed" => {
+                let out = match (
+                    vals.first().and_then(Value::as_num),
+                    vals.get(1).and_then(Value::as_num),
+                ) {
+                    (Some(n), Some(digits)) => {
+                        number_to_fixed(n, digits).map_or(Value::Null, Value::Text)
+                    }
+                    _ => Value::Null,
+                };
+                Some(Ok(out))
+            }
+            "$try_text" => {
+                if let Some(Value::Num(n)) = vals.first()
+                    && !n.is_finite()
+                {
+                    return Some(Ok(Value::Null));
+                }
+                let s = vals
+                    .first()
+                    .map_or_else(String::new, Value::to_display_string);
+                if s.len() > MAX_TEXT_BYTES {
+                    Some(Ok(Value::Null))
+                } else {
+                    Some(Ok(Value::Text(s)))
+                }
+            }
+            "$epoch_ms" => {
+                let out = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(instant_to_epoch_ms)
+                    .map_or(Value::Null, Value::Num);
+                Some(Ok(out))
+            }
+            "$date_parts" => {
+                let out = vals
+                    .first()
+                    .and_then(Value::as_str)
+                    .and_then(date_parts_from_str)
+                    .map_or(Value::Null, |(y, m, d, wd)| {
+                        Value::record(vec![
+                            ("day".to_owned(), Value::Num(d as f64)),
+                            ("month".to_owned(), Value::Num(m as f64)),
+                            ("weekday".to_owned(), Value::Num(wd as f64)),
+                            ("year".to_owned(), Value::Num(y as f64)),
+                        ])
+                    });
+                Some(Ok(out))
+            }
+            "$format_radix" => {
+                let val = match vals.first() {
+                    Some(Value::Text(s)) => parse_exact_integer(s),
+                    Some(Value::Num(f))
+                        if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INT_F64 =>
+                    {
+                        Some(if *f == 0.0 { 0i128 } else { *f as i128 })
+                    }
+                    _ => None,
+                };
+                let out = match (val, vals.get(1).and_then(Value::as_num)) {
+                    (Some(v), Some(radix)) => {
+                        format_radix_int(v, radix).map_or(Value::Null, Value::Text)
+                    }
+                    _ => Value::Null,
+                };
+                Some(Ok(out))
+            }
+            "$code_point_at" => {
+                let out = match (
+                    vals.first().and_then(Value::as_str),
+                    vals.get(1).and_then(Value::as_num),
+                ) {
+                    (Some(s), Some(idx))
+                        if idx.is_finite()
+                            && idx.fract() == 0.0
+                            && (0.0..=MAX_SAFE_INT_F64).contains(&idx)
+                            && idx <= s.len() as f64 =>
+                    {
+                        s.chars()
+                            .nth(idx as usize)
+                            .map_or(Value::Null, |c| Value::Num(f64::from(c as u32)))
+                    }
+                    _ => Value::Null,
+                };
+                Some(Ok(out))
+            }
+            "$from_code_point" => {
+                let out = match vals.first().and_then(Value::as_num) {
+                    Some(n)
+                        if n.is_finite()
+                            && n.fract() == 0.0
+                            && (0.0..=f64::from(0x10_FFFFu32)).contains(&n) =>
+                    {
+                        char::from_u32(n as u32).map_or(Value::Null, |c| Value::Text(c.to_string()))
+                    }
+                    _ => Value::Null,
+                };
+                Some(Ok(out))
+            }
+            _ => None,
         }
     }
 
@@ -3535,10 +3980,10 @@ impl Vm {
 
     pub fn deliver_response(&mut self, effect_id: u32, json_str: &str) -> Result<(), &'static str> {
         let profile = self.program.value_profile;
-        self.deliver_response_with(effect_id, |schema, scalars| match schema {
-            Some(schema) => {
-                parse_and_validate_json_with_profile(profile, json_str, &schema, scalars)
-            }
+        self.deliver_response_with(effect_id, |schema, scalars, type_table| match schema {
+            Some(schema) => parse_and_validate_json_with_profile(
+                profile, json_str, &schema, scalars, type_table,
+            ),
             None => parse_json_with_profile(profile, json_str),
         })
     }
@@ -3550,9 +3995,9 @@ impl Vm {
         raw_json: &str,
     ) -> Result<(), &'static str> {
         let profile = self.program.value_profile;
-        self.deliver_response_with(effect_id, |schema, scalars| match schema {
+        self.deliver_response_with(effect_id, |schema, scalars, type_table| match schema {
             Some(schema) => parse_and_validate_tagged_json_with_profile(
-                profile, variant, raw_json, &schema, scalars,
+                profile, variant, raw_json, &schema, scalars, type_table,
             ),
             None => Err("missing tagged union output schema"),
         })
@@ -3561,7 +4006,11 @@ impl Vm {
     fn deliver_response_with(
         &mut self,
         effect_id: u32,
-        decode: impl FnOnce(Option<TypeSpec>, &[(String, ScalarSpec)]) -> Result<Value, &'static str>,
+        decode: impl FnOnce(
+            Option<TypeSpec>,
+            &[(String, ScalarSpec)],
+            &[TypeSpec],
+        ) -> Result<Value, &'static str>,
     ) -> Result<(), &'static str> {
         let is_stream = matches!(
             self.pending_effects.get(&effect_id),
@@ -3623,7 +4072,7 @@ impl Vm {
         };
 
         let schema = self.operation_schema(&op_name, is_stream);
-        let decode_result = decode(schema, &self.program.scalars);
+        let decode_result = decode(schema, &self.program.scalars, &self.program.type_table);
         let validated = match decode_result {
             Ok(v) => v,
             Err(err_msg) => {
@@ -4846,7 +5295,11 @@ fn format_decimal_str(
     Ok(out)
 }
 
-fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
+fn eval_format_builtin(
+    name: &str,
+    vals: &[Value],
+    zone_tables: &[ZoneTable],
+) -> Result<Value, String> {
     const MONTHS: [&str; 12] = [
         "January",
         "February",
@@ -4886,6 +5339,79 @@ fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
                 "{sign}{}",
                 group_digits(&mag, grouping)
             )))
+        }
+        "format_number" => {
+            let f = vals
+                .first()
+                .and_then(Value::as_num)
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let opts = vals.get(1).unwrap_or(&Value::Null);
+            let min_f_num = opts
+                .get_field("min_fraction")
+                .and_then(Value::as_num)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let max_f_num = opts
+                .get_field("max_fraction")
+                .and_then(Value::as_num)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            if !min_f_num.is_finite()
+                || !max_f_num.is_finite()
+                || min_f_num.fract() != 0.0
+                || max_f_num.fract() != 0.0
+                || min_f_num < 0.0
+                || min_f_num > max_f_num
+                || max_f_num > 20.0
+            {
+                return Err("invalid_input".to_owned());
+            }
+            let min_f = min_f_num as usize;
+            let max_f = max_f_num as usize;
+            let rounding = opts
+                .get_field("rounding")
+                .and_then(Value::as_str)
+                .and_then(RoundingMode::parse)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let grouping = opts
+                .get_field("grouping")
+                .and_then(Value::as_str)
+                .filter(|g| matches!(*g, "plain" | "grouped"))
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let (neg, mag) = round_f64_to_decimal_digits(f, max_f, rounding)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let trimmed = mag.trim_start_matches('0');
+            let (whole, mut frac) = if trimmed.is_empty() {
+                ("0".to_owned(), "0".repeat(max_f))
+            } else if max_f == 0 {
+                (trimmed.to_owned(), String::new())
+            } else if trimmed.len() <= max_f {
+                (
+                    "0".to_owned(),
+                    format!("{}{trimmed}", "0".repeat(max_f - trimmed.len())),
+                )
+            } else {
+                let split = trimmed.len() - max_f;
+                (trimmed[..split].to_owned(), trimmed[split..].to_owned())
+            };
+            while frac.len() > min_f && frac.ends_with('0') {
+                frac.pop();
+            }
+            while frac.len() < min_f {
+                frac.push('0');
+            }
+            let mut out = String::new();
+            if neg {
+                out.push('-');
+            }
+            out.push_str(&group_digits(&whole, grouping));
+            if !frac.is_empty() {
+                out.push('.');
+                out.push_str(&frac);
+            }
+            if out.len() > MAX_TEXT_BYTES {
+                return Err("too_large".to_owned());
+            }
+            Ok(Value::Text(out))
         }
         "format_decimal" | "format_percent" => {
             let raw = vals.first().and_then(Value::as_str).unwrap_or("0");
@@ -4990,7 +5516,7 @@ fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
         "format_date" => {
             let raw = vals.first().and_then(Value::as_str).unwrap_or("");
             let style = vals.get(1).and_then(Value::as_str).unwrap_or("iso");
-            if raw.len() < 10 {
+            if !raw.is_ascii() || raw.len() < 10 {
                 return Ok(Value::Text(raw.to_owned()));
             }
             let year = &raw[..4];
@@ -5005,63 +5531,252 @@ fn eval_format_builtin(name: &str, vals: &[Value]) -> Result<Value, String> {
             Ok(Value::Text(out))
         }
         "format_time" => {
-            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let zone = vals
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
             let style = vals.get(2).and_then(Value::as_str).unwrap_or("short");
-            if raw.len() < 19 {
-                return Ok(Value::Text(raw.to_owned()));
-            }
-            let hour: usize = raw[11..13].parse().unwrap_or(0);
-            let min = &raw[14..16];
-            let sec = &raw[17..19];
-            let out = match style {
-                "h24" => format!("{hour:02}:{min}"),
-                "seconds" => format!(
-                    "{}:{min}:{sec} {}",
-                    if hour.is_multiple_of(12) {
-                        12
-                    } else {
-                        hour % 12
-                    },
-                    if hour < 12 { "AM" } else { "PM" }
-                ),
-                _ => format!(
-                    "{}:{min} {}",
-                    if hour.is_multiple_of(12) {
-                        12
-                    } else {
-                        hour % 12
-                    },
-                    if hour < 12 { "AM" } else { "PM" }
-                ),
+            let dt = format_local_dt(raw, zone, zone_tables)?;
+            Ok(Value::Text(format_time_from_dt(&dt, style)?))
+        }
+        "format_instant" => {
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let zone = vals
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let dstyle = vals.get(2).and_then(Value::as_str).unwrap_or("medium");
+            let tstyle = vals.get(3).and_then(Value::as_str).unwrap_or("short");
+            let dt = format_local_dt(raw, zone, zone_tables)?;
+            let d = format_date_from_ymd(dt.year, dt.month as usize, dt.day as usize, dstyle)?;
+            let t = format_time_from_dt(&dt, tstyle)?;
+            Ok(Value::Text(format!("{d}, {t}")))
+        }
+        "format_relative_day" => {
+            const WEEKDAYS: [&str; 7] = [
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
+            ];
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let now = vals
+                .get(1)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let zone = vals
+                .get(2)
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let value_dt = format_local_dt(raw, zone, zone_tables)?;
+            let now_dt = format_local_dt(now, zone, zone_tables)?;
+            let out = match value_dt.ordinal - now_dt.ordinal {
+                0 => "today".to_owned(),
+                -1 => "yesterday".to_owned(),
+                1 => "tomorrow".to_owned(),
+                -6..=-2 | 2..=6 => WEEKDAYS[value_dt.ordinal.rem_euclid(7) as usize].to_owned(),
+                _ => format_date_from_ymd(
+                    value_dt.year,
+                    value_dt.month as usize,
+                    value_dt.day as usize,
+                    "medium",
+                )?,
             };
             Ok(Value::Text(out))
         }
-        "format_instant" => {
-            let raw = vals.first().and_then(Value::as_str).unwrap_or("");
-            let zone = vals
+        "format_elapsed" => {
+            let raw = vals
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let now = vals
                 .get(1)
-                .cloned()
-                .unwrap_or(Value::Text("utc".to_owned()));
-            let dstyle = vals
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            let style = vals
                 .get(2)
-                .cloned()
-                .unwrap_or(Value::Text("medium".to_owned()));
-            let tstyle = vals
-                .get(3)
-                .cloned()
-                .unwrap_or(Value::Text("short".to_owned()));
-            let d = eval_format_builtin("format_date", &[Value::Text(raw.to_owned()), dstyle])?;
-            let t =
-                eval_format_builtin("format_time", &[Value::Text(raw.to_owned()), zone, tstyle])?;
-            Ok(Value::Text(format!(
-                "{}, {}",
-                d.to_display_string(),
-                t.to_display_string()
-            )))
+                .and_then(Value::as_str)
+                .ok_or_else(|| "invalid_input".to_owned())?;
+            if !matches!(style, "long" | "short") {
+                return Err("invalid_input".to_owned());
+            }
+            let a = format_stamp_nanos(raw, zone_tables)?;
+            let b = format_stamp_nanos(now, zone_tables)?;
+            let delta = a - b;
+            let seconds = delta.unsigned_abs() / 1_000_000_000;
+            if seconds < 45 {
+                return Ok(Value::Text("just now".to_owned()));
+            }
+            let (unit, divisor) = if seconds < 2700 {
+                (0usize, 60u128)
+            } else if seconds < 79200 {
+                (1, 3600)
+            } else if seconds < 2_246_400 {
+                (2, 86400)
+            } else if seconds < 27_648_000 {
+                (3, 2_592_000)
+            } else {
+                (4, 31_536_000)
+            };
+            let n = (seconds + divisor / 2) / divisor;
+            let unit_name = if style == "long" {
+                let stem = ["minute", "hour", "day", "month", "year"][unit];
+                if n == 1 {
+                    stem.to_owned()
+                } else {
+                    format!("{stem}s")
+                }
+            } else if unit == 2 {
+                if n == 1 {
+                    "day".to_owned()
+                } else {
+                    "days".to_owned()
+                }
+            } else {
+                ["min", "hr", "day", "mo", "yr"][unit].to_owned()
+            };
+            let out = if delta < 0 {
+                format!("{n} {unit_name} ago")
+            } else {
+                format!("in {n} {unit_name}")
+            };
+            Ok(Value::Text(out))
         }
         _ => Ok(Value::Text(
             vals.first()
                 .map_or_else(String::new, Value::to_display_string),
         )),
+    }
+}
+
+/// Pinned UIX-13 formatting validity window `[1900-01-01T00:00:00Z, 2101-01-01T00:00:00Z)`,
+/// matching `src/values/formatting/pinned.rs`.
+const FORMAT_START_UTC: i64 = -2_208_988_800;
+const FORMAT_END_UTC: i64 = 4_133_980_800;
+
+fn format_window(zone_tables: &[ZoneTable]) -> (i64, i64) {
+    zone_tables
+        .first()
+        .map_or((FORMAT_START_UTC, FORMAT_END_UTC), |t| {
+            (t.start_utc, t.end_utc)
+        })
+}
+
+fn format_stamp_nanos(raw: &str, zone_tables: &[ZoneTable]) -> Result<i128, String> {
+    let norm = normalize_instant(raw).ok_or_else(|| "invalid_input".to_owned())?;
+    let (utc_sec, _) = parse_instant_parts(&norm).ok_or_else(|| "invalid_input".to_owned())?;
+    let (start, end) = format_window(zone_tables);
+    if utc_sec < start || utc_sec >= end {
+        return Err("invalid_input".to_owned());
+    }
+    let tail = norm[19..]
+        .strip_suffix('Z')
+        .ok_or_else(|| "invalid_input".to_owned())?;
+    let nanos: i128 = if tail.is_empty() {
+        0
+    } else {
+        let frac = tail
+            .strip_prefix('.')
+            .ok_or_else(|| "invalid_input".to_owned())?;
+        let mut padded = [b'0'; 9];
+        for (i, b) in frac.bytes().take(9).enumerate() {
+            padded[i] = b;
+        }
+        std::str::from_utf8(&padded)
+            .ok()
+            .and_then(|s| s.parse::<i128>().ok())
+            .ok_or_else(|| "invalid_input".to_owned())?
+    };
+    Ok(i128::from(utc_sec) * 1_000_000_000 + nanos)
+}
+
+fn format_local_dt(
+    raw: &str,
+    zone: &str,
+    zone_tables: &[ZoneTable],
+) -> Result<CivilDateTime, String> {
+    let (utc_sec, _) = parse_instant_parts(raw).ok_or_else(|| "invalid_input".to_owned())?;
+    let (start, end) = format_window(zone_tables);
+    if utc_sec < start || utc_sec >= end {
+        return Err("invalid_input".to_owned());
+    }
+    let off =
+        zone_offset_at_utc(zone, utc_sec, zone_tables).ok_or_else(|| "invalid_input".to_owned())?;
+    utc_sec
+        .checked_add(i64::from(off))
+        .and_then(civil_from_unix_seconds)
+        .ok_or_else(|| "invalid_input".to_owned())
+}
+
+fn format_date_from_ymd(
+    year: i64,
+    month: usize,
+    day: usize,
+    style: &str,
+) -> Result<String, String> {
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    if !(1..=12).contains(&month) {
+        return Err("invalid_input".to_owned());
+    }
+    match style {
+        "iso" => Ok(format!("{year:04}-{month:02}-{day:02}")),
+        "short" => Ok(format!("{month}/{day}/{year:04}")),
+        "medium" => Ok(format!("{} {day}, {year:04}", &MONTHS[month - 1][..3])),
+        "long" => Ok(format!("{} {day}, {year:04}", MONTHS[month - 1])),
+        _ => Err("invalid_input".to_owned()),
+    }
+}
+
+fn format_time_from_dt(dt: &CivilDateTime, style: &str) -> Result<String, String> {
+    let hour = dt.hour as usize;
+    let min = dt.minute as usize;
+    let sec = dt.second as usize;
+    match style {
+        "h24" => Ok(format!("{hour:02}:{min:02}")),
+        "seconds" => Ok(format!(
+            "{}:{min:02}:{sec:02} {}",
+            if hour.is_multiple_of(12) {
+                12
+            } else {
+                hour % 12
+            },
+            if hour < 12 { "AM" } else { "PM" }
+        )),
+        "short" => Ok(format!(
+            "{}:{min:02} {}",
+            if hour.is_multiple_of(12) {
+                12
+            } else {
+                hour % 12
+            },
+            if hour < 12 { "AM" } else { "PM" }
+        )),
+        _ => Err("invalid_input".to_owned()),
     }
 }

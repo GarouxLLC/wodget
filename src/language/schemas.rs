@@ -101,6 +101,14 @@ impl<'a> Validator<'a> {
                 return Err(error("DUPLICATE", "duplicate type").at_span(u.span));
             }
         }
+        // Non-breaking fallback built-in types are registered only after user
+        // declaration duplicate checks so author declarations keep precedence.
+        if super::builtins::fallback_scalar(p, "Rounding").is_some() {
+            this.scalars.insert("Rounding".into());
+        }
+        if super::builtins::fallback_record(p, "DateParts").is_some() {
+            this.builtins.insert("DateParts".into());
+        }
         Ok(this)
     }
     fn charge(&mut self) -> Result<(), Diagnostic> {

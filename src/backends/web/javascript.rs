@@ -16,6 +16,8 @@ struct TypeInterner {
     uses_cat: bool,
     uses_app: bool,
     uses_math: bool,
+    uses_trunc: bool,
+    uses_conversions: bool,
     used_fns: std::collections::BTreeSet<String>,
     fn_lazy_params: BTreeMap<String, Vec<bool>>,
     active_lazy_params: std::collections::BTreeSet<String>,
@@ -24,6 +26,8 @@ struct TypeInterner {
 }
 
 const MATH_HELPER: &str = "(op,...a)=>{const f=()=>{throw Object.assign(new Error('MATH_DOMAIN'),{code:'MATH_DOMAIN'});};if(!a.every(Number.isFinite))f();let r;switch(op){case'abs':r=Math.abs(a[0]);break;case'floor':r=Math.floor(a[0]);break;case'ceil':r=Math.ceil(a[0]);break;case'min':r=Math.min(a[0],a[1]);break;case'max':r=Math.max(a[0],a[1]);break;case'clamp':if(a[1]>a[2])f();r=Math.min(Math.max(a[0],a[1]),a[2]);break;case'sqrt':if(a[0]<0)f();r=Math.sqrt(a[0]);break;case'pow':r=Math.pow(a[0],a[1]);break;case'log':if(a[0]<=0)f();r=Math.log(a[0]);break;case'log10':if(a[0]<=0)f();r=Math.log10(a[0]);break;case'exp':r=Math.exp(a[0]);break;case'sin':r=Math.sin(a[0]);break;case'cos':r=Math.cos(a[0]);break;case'tan':r=Math.tan(a[0]);break;case'atan2':r=Math.atan2(a[0],a[1]);break;default:f();}if(!Number.isFinite(r))f();return r;}";
+
+const MATH_HELPER_TRUNC: &str = "(op,...a)=>{const f=()=>{throw Object.assign(new Error('MATH_DOMAIN'),{code:'MATH_DOMAIN'});};if(!a.every(Number.isFinite))f();let r;switch(op){case'abs':r=Math.abs(a[0]);break;case'floor':r=Math.floor(a[0]);break;case'ceil':r=Math.ceil(a[0]);break;case'trunc':r=Math.trunc(a[0]);if(r===0)r=0;break;case'min':r=Math.min(a[0],a[1]);break;case'max':r=Math.max(a[0],a[1]);break;case'clamp':if(a[1]>a[2])f();r=Math.min(Math.max(a[0],a[1]),a[2]);break;case'sqrt':if(a[0]<0)f();r=Math.sqrt(a[0]);break;case'pow':r=Math.pow(a[0],a[1]);break;case'log':if(a[0]<=0)f();r=Math.log(a[0]);break;case'log10':if(a[0]<=0)f();r=Math.log10(a[0]);break;case'exp':r=Math.exp(a[0]);break;case'sin':r=Math.sin(a[0]);break;case'cos':r=Math.cos(a[0]);break;case'tan':r=Math.tan(a[0]);break;case'atan2':r=Math.atan2(a[0],a[1]);break;default:f();}if(!Number.isFinite(r))f();return r;}";
 
 fn expr_reaches_user_call(e: &Expr, derived_has_call: &[bool]) -> bool {
     match &e.kind {
@@ -300,6 +304,25 @@ impl TypeInterner {
 
 thread_local! {
     static ACTOR_TYPES: RefCell<Option<TypeInterner>> = const { RefCell::new(None) };
+}
+
+fn mark_conversion_runtime() {
+    ACTOR_TYPES.with(|cell| {
+        if let Some(interner) = cell.borrow_mut().as_mut() {
+            interner.uses_conversions = true;
+        }
+    });
+}
+
+fn conversion_runtime(source: String) -> String {
+    let helpers = crate::values::javascript::CONVERSION_SOURCE;
+    source.replacen(
+        "const apiFor=a=>harden({",
+        &format!(
+            "{helpers}\nconst apiFor=a=>harden({{\n convert:(op,args)=>convertValue(op,args),\n decodeJson:(raw,type)=>decodeJson(raw,type),\n encodeJson:(value,type,alias)=>encodeJson(value,type,alias),"
+        ),
+        1,
+    )
 }
 
 fn type_json(ty: &crate::ast::Type) -> String {
@@ -640,7 +663,9 @@ fn expr(e: &Expr) -> String {
                     expr(&args[1])
                 );
             }
-            if crate::language::formatting::FUNCTIONS.contains(&name.as_str()) {
+            if name == "format_number"
+                || crate::language::formatting::FUNCTIONS.contains(&name.as_str())
+            {
                 return format!(
                     "api.format({},[{}])",
                     js(name),
@@ -682,6 +707,7 @@ fn expr(e: &Expr) -> String {
                 "abs"
                     | "floor"
                     | "ceil"
+                    | "trunc"
                     | "min"
                     | "max"
                     | "clamp"
@@ -700,6 +726,9 @@ fn expr(e: &Expr) -> String {
                     let mut slot = cell.borrow_mut();
                     if let Some(interner) = slot.as_mut() {
                         interner.uses_math = true;
+                        if name == "trunc" {
+                            interner.uses_trunc = true;
+                        }
                         true
                     } else {
                         false
@@ -708,7 +737,12 @@ fn expr(e: &Expr) -> String {
                 if used {
                     return format!("$math('{name}',{emitted_args})");
                 }
-                return format!("(({MATH_HELPER})('{name}',{emitted_args}))");
+                let helper = if name == "trunc" {
+                    MATH_HELPER_TRUNC
+                } else {
+                    MATH_HELPER
+                };
+                return format!("(({helper})('{name}',{emitted_args}))");
             }
             let a = expr(&args[0]);
             if name == "changes" {
@@ -723,6 +757,84 @@ fn expr(e: &Expr) -> String {
             }
             if let Some(alias) = name.strip_prefix("$parse:") {
                 return format!("api.parseScalar({},{a})", js(alias));
+            }
+            if let Some(alias) = name.strip_prefix("$conv_int:") {
+                return format!("api.parseScalar({},{a})", js(alias));
+            }
+            if name == "$decode_json" {
+                let crate::ast::Type::Option(inner) = &e.ty else {
+                    unreachable!("checked $decode_json returns option<T>")
+                };
+                mark_conversion_runtime();
+                return format!("api.decodeJson({a},{})", type_json(inner));
+            }
+            if let Some(alias) = name.strip_prefix("$encode_json:") {
+                mark_conversion_runtime();
+                return format!(
+                    "api.encodeJson({a},{},{})",
+                    type_json(&args[0].ty),
+                    js(alias)
+                );
+            }
+            if name.starts_with("$date_utc:") {
+                return format!("({a}).slice(0,10)");
+            }
+            if name.starts_with("$instant_utc:") {
+                return format!("(({a})+'T00:00:00.000Z')");
+            }
+            if name.starts_with("$date_zone:") {
+                return format!("api.format('date_zone',[{a},{}])", expr(&args[1]));
+            }
+            if name.starts_with("$instant_zone:") {
+                return format!("api.format('instant_zone',[{a},{}])", expr(&args[1]));
+            }
+            if let Some((op, alias)) = name.strip_prefix('$').and_then(|s| s.split_once(':'))
+                && matches!(
+                    op,
+                    "from_number"
+                        | "int_to_dec"
+                        | "widen_dec"
+                        | "dec_from_number"
+                        | "dec_rescale"
+                        | "int_from_dec"
+                        | "parse_int"
+                        | "parse_dec"
+                        | "parse_dec_rounded"
+                        | "from_epoch_ms"
+                        | "date_from_parts"
+                        | "parse_radix"
+                )
+            {
+                let rest = args[1..]
+                    .iter()
+                    .map(|arg| format!(",{}", expr(arg)))
+                    .collect::<String>();
+                mark_conversion_runtime();
+                return format!("api.convert({},[{},{a}{rest}])", js(op), js(alias));
+            }
+            if let Some(op) = name.strip_prefix('$')
+                && matches!(
+                    op,
+                    "parse_number"
+                        | "parse_bool"
+                        | "to_number"
+                        | "exact_number"
+                        | "approx_number"
+                        | "to_fixed"
+                        | "try_text"
+                        | "epoch_ms"
+                        | "date_parts"
+                        | "format_radix"
+                        | "code_point_at"
+                        | "from_code_point"
+                )
+            {
+                let rest = args[1..]
+                    .iter()
+                    .map(|arg| format!(",{}", expr(arg)))
+                    .collect::<String>();
+                mark_conversion_runtime();
+                return format!("api.convert({},[{a}{rest}])", js(op));
             }
             if name == "checked_add" || name == "compare" {
                 return format!(
@@ -1258,14 +1370,10 @@ fn actor_code(
     functions: &[crate::ir::Function],
     folds: bool,
     complete_values: bool,
-) -> String {
-    crate::limits::javascript(&actor_code_template(
-        a,
-        lowered,
-        functions,
-        folds,
-        complete_values,
-    ))
+) -> (String, bool) {
+    let (template, uses_conversions) =
+        actor_code_template(a, lowered, functions, folds, complete_values);
+    (crate::limits::javascript(&template), uses_conversions)
 }
 fn actor_code_template(
     a: &Actor,
@@ -1273,7 +1381,7 @@ fn actor_code_template(
     functions: &[crate::ir::Function],
     folds: bool,
     complete_values: bool,
-) -> String {
+) -> (String, bool) {
     struct Guard;
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -1472,14 +1580,22 @@ fn actor_code_template(
     }
     if interner.uses_math {
         expr_helpers.push_str("const $math=");
-        expr_helpers.push_str(MATH_HELPER);
+        expr_helpers.push_str(if interner.uses_trunc {
+            MATH_HELPER_TRUNC
+        } else {
+            MATH_HELPER
+        });
         expr_helpers.push(';');
     }
     let body = format!(
         "{expr_helpers}{fns_decl}const token=null;const computed=(token=null)=>{{const locals={{}};const cache=[];const f=[{definitions}];const d=i=>Object.hasOwn(cache,i)?cache[i]:(cache[i]=f[i]());return d;}};const $slots=$lazy=>{{const locals={{$path:''}};const d=computed(token);const $slot=(id,fn)=>$lazy?()=>api.viewBinding(id,fn):api.viewBinding(id,fn);return harden({slots});}};return harden({{view:()=>$slots(false),inspect:()=>$slots(true),interactions:{{{interactions}}},events:[{events}],resources:{{{resources}}},actions:{{{actions}}},probe:()=>({{fetch:typeof fetch,document:typeof document,WebSocket:typeof WebSocket,localStorage:typeof localStorage}})}});"
     );
+    let uses_conversions = interner.uses_conversions;
     let (types_decl, body) = interner.finish(body);
-    format!("(()=>{{{helpers}{types_decl}{body}}})()")
+    (
+        format!("(()=>{{{helpers}{types_decl}{body}}})()"),
+        uses_conversions,
+    )
 }
 pub(super) fn emit_mode_at(
     checked: &Checked<'_>,
@@ -1531,6 +1647,7 @@ fn emit_environment_scoped(
         .neutral
         .as_ref()
         .is_some_and(|n| json!(n.value_profile) == json!("complete"));
+    let mut has_conversions = false;
     let mut actors: Vec<_> = checked.ir
         .actors
         .iter()
@@ -1549,7 +1666,15 @@ fn emit_environment_scoped(
             let lowered = super::lowering::lower(&a.view);
             let mut view_bindings = std::collections::BTreeMap::from([("view".to_owned(), a.span)]);
             lowered.diagnostic_bindings("", &mut view_bindings);
-            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":actor_code(a, &lowered, &checked.ir.functions, checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION, complete_values),"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
+            let (code, actor_uses_conversions) = actor_code(
+                a,
+                &lowered,
+                &checked.ir.functions,
+                checked.ir.base_schema_version >= crate::ir::FOLD_SCHEMA_VERSION,
+                complete_values,
+            );
+            has_conversions |= actor_uses_conversions;
+            let mut config = json!({"outputs":a.actions.iter().map(|f|(&f.name,output_bindings(&f.body))).collect::<std::collections::BTreeMap<_,_>>(),"behaviorScopes":a.behavior_scopes,"interactions":a.interactions.iter().map(|i|(&i.name,json!({"name":i.name,"source":i.source,"target":i.target,"placement":i.placement,"keyboard":i.keyboard,"preview":i.preview,"action":i.action,"dependencies":i.accept.dependencies.keys().collect::<Vec<_>>()}))).collect::<std::collections::BTreeMap<_,_>>(),"scopeFields":a.scope_fields.iter().map(|(id,fields)|(id,fields.iter().map(|s|(&s.field.name,json!({"type":s.field.ty,"value":s.field.initial}))).collect::<std::collections::BTreeMap<_,_>>())).collect::<std::collections::BTreeMap<_,_>>(),"actionPolicies":a.actions.iter().map(|f|(&f.name,json!({"scope":f.scope,"concurrency":f.concurrency,"lifetime":f.lifetime}))).collect::<std::collections::BTreeMap<_,_>>(),"reactivity":a.reactivity,"name":a.name,"reads":a.reads,"uses":a.uses,"state":fields,"code":code,"template":lowered.tree,"slots":lowered.values.len(),"descriptors":lowered.descriptors(),"dependencies":a.actions.iter().map(|a|(&a.name,a.dependencies.clone())).collect::<std::collections::BTreeMap<_,_>>(),"actions":a.actions.iter().map(|f|(&f.name,&f.parameters)).collect::<std::collections::BTreeMap<_,_>>(),"resources":a.resources.iter().map(|r|(&r.name,json!({"query":r.query,"options":r.options,"kind":p.operations.iter().find(|o|o.name==r.operation).unwrap().kind,"operation":r.operation,"type":r.ty,"ready":r.ready,"watchType":r.watch.as_ref().map(|e|e.ty.clone()).unwrap_or(crate::ast::Type::Null)}))).collect::<std::collections::BTreeMap<_,_>>()});
             config["viewBindings"] = json!(view_bindings);
             if !a.references.is_empty() {
                 config["references"] = json!(a.references.iter().map(|r| json!({"kind":r.kind,"key":r.key})).collect::<Vec<_>>());
@@ -1831,6 +1956,11 @@ fn emit_environment_scoped(
     } else {
         runtime
     };
+    let runtime = if has_conversions {
+        conversion_runtime(runtime)
+    } else {
+        runtime
+    };
     let runtime = if static_execution {
         runtime.replace("const compartment=new Compartment({api});a.instance=compartment.evaluate(config.code);", "a.instance=staticActors[config.name](api);")
             .replace("SES active / ", "Static checked code / ")
@@ -1857,4 +1987,313 @@ fn emit_environment_scoped(
         "'use strict';\nlockdown();\nconst staticExecution={static_execution};\n{factories}const program = {config};\n{}\n{runtime}",
         crate::runtime::TYPE_TABLES
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::{Span, Type, Value};
+
+    fn mk_expr(kind: ExprKind, ty: Type) -> Expr {
+        Expr {
+            origins: vec![],
+            kind,
+            ty,
+            span: Span {
+                line: 1,
+                column: 1,
+                file: None,
+                range: None,
+                generated: true,
+            },
+            dependencies: crate::ir::DepMap::default(),
+            computed_fields: crate::ir::NameSet::default(),
+            derived_depth: 0,
+            evaluation_depth: 0,
+        }
+    }
+
+    fn local(name: &str, ty: Type) -> Expr {
+        mk_expr(
+            ExprKind::Source(SourceRef::Local {
+                name: name.to_owned(),
+            }),
+            ty,
+        )
+    }
+
+    fn parse_js_ok(code: &str) {
+        let alloc = oxc_allocator::Allocator::default();
+        let parsed = oxc_parser::Parser::new(&alloc, code, oxc_span::SourceType::cjs()).parse();
+        assert!(
+            parsed.errors.is_empty() && !parsed.panicked,
+            "JS parse errors in `{code}`: {:?}",
+            parsed.errors
+        );
+    }
+
+    #[test]
+    fn runtime_js_sources_expand_and_parse_cleanly() {
+        let values_js = crate::limits::javascript(crate::values::javascript::SOURCE);
+        parse_js_ok(&values_js);
+        assert!(!values_js.contains("function convertValue("));
+        let conv_js = crate::limits::javascript(crate::values::javascript::CONVERSION_SOURCE);
+        parse_js_ok(&conv_js);
+        let fmt_js = crate::values::formatting::javascript();
+        parse_js_ok(&fmt_js);
+        let runtime_js = crate::limits::javascript(&crate::runtime::emit(false));
+        parse_js_ok(&runtime_js);
+        assert!(!runtime_js.contains("convert:(op,args)=>convertValue(op,args),"));
+        let runtime_with_conv =
+            crate::limits::javascript(&conversion_runtime(crate::runtime::emit(false)));
+        parse_js_ok(&runtime_with_conv);
+        assert!(runtime_with_conv.contains("convert:(op,args)=>convertValue(op,args),"));
+        assert!(runtime_with_conv.contains("decodeJson:(raw,type)=>decodeJson(raw,type),"));
+        assert!(
+            runtime_with_conv
+                .contains("encodeJson:(value,type,alias)=>encodeJson(value,type,alias),")
+        );
+        let provider_js = crate::limits::javascript(&crate::runtime::emit_provider(false));
+        parse_js_ok(&provider_js);
+        let math_js = format!("const $math={MATH_HELPER};");
+        parse_js_ok(&math_js);
+        assert!(!math_js.contains("case'trunc':"));
+        let math_trunc_js = format!("const $math={MATH_HELPER_TRUNC};");
+        parse_js_ok(&math_trunc_js);
+        assert!(math_trunc_js.contains("case'trunc':r=Math.trunc(a[0]);if(r===0)r=0;break;"));
+    }
+
+    #[test]
+    fn all_tier1_to_tier3_conversion_calls_emit_valid_expected_js() {
+        let s = local("s", Type::Text);
+        let n = local("n", Type::Number);
+        let x = local("x", Type::Record("Int64".into()));
+        let d = local("d", Type::Record("Money".into()));
+        let r = local("r", Type::Record("Rounding".into()));
+        let ts = local("ts", Type::Record("Instant".into()));
+        let dt = local("dt", Type::Record("Date".into()));
+        let z = local("z", Type::Record("Zone".into()));
+        let j = local("j", Type::Record("Json".into()));
+        let fmt = local("fmt", Type::Record("DecimalFormat".into()));
+        let v = local("v", Type::Record("Payload".into()));
+        let lit_two = mk_expr(ExprKind::Literal(Value::Number(2.0)), Type::Number);
+
+        let cases: Vec<(&str, Vec<Expr>, Type, &str)> = vec![
+            (
+                "$parse_number",
+                vec![s.clone()],
+                Type::Option(Box::new(Type::Number)),
+                "api.convert(\"parse_number\",[locals[\"s\"]])",
+            ),
+            (
+                "$parse_bool",
+                vec![s.clone()],
+                Type::Option(Box::new(Type::Bool)),
+                "api.convert(\"parse_bool\",[locals[\"s\"]])",
+            ),
+            (
+                "$to_number",
+                vec![x.clone()],
+                Type::Number,
+                "api.convert(\"to_number\",[locals[\"x\"]])",
+            ),
+            (
+                "$exact_number",
+                vec![x.clone()],
+                Type::Option(Box::new(Type::Number)),
+                "api.convert(\"exact_number\",[locals[\"x\"]])",
+            ),
+            (
+                "$approx_number",
+                vec![x.clone()],
+                Type::Number,
+                "api.convert(\"approx_number\",[locals[\"x\"]])",
+            ),
+            (
+                "$from_number:Int32",
+                vec![n.clone()],
+                Type::Option(Box::new(Type::Record("Int32".into()))),
+                "api.convert(\"from_number\",[\"Int32\",locals[\"n\"]])",
+            ),
+            (
+                "$conv_int:Int32",
+                vec![x.clone()],
+                Type::Option(Box::new(Type::Record("Int32".into()))),
+                "api.parseScalar(\"Int32\",locals[\"x\"])",
+            ),
+            (
+                "$int_to_dec:Money",
+                vec![x.clone()],
+                Type::Option(Box::new(Type::Record("Money".into()))),
+                "api.convert(\"int_to_dec\",[\"Money\",locals[\"x\"]])",
+            ),
+            (
+                "$widen_dec:BigMoney",
+                vec![d.clone()],
+                Type::Record("BigMoney".into()),
+                "api.convert(\"widen_dec\",[\"BigMoney\",locals[\"d\"]])",
+            ),
+            (
+                "$dec_from_number:Money",
+                vec![n.clone(), r.clone()],
+                Type::Option(Box::new(Type::Record("Money".into()))),
+                "api.convert(\"dec_from_number\",[\"Money\",locals[\"n\"],locals[\"r\"]])",
+            ),
+            (
+                "$dec_rescale:Money",
+                vec![d.clone(), r.clone()],
+                Type::Option(Box::new(Type::Record("Money".into()))),
+                "api.convert(\"dec_rescale\",[\"Money\",locals[\"d\"],locals[\"r\"]])",
+            ),
+            (
+                "$int_from_dec:Int32",
+                vec![d.clone(), r.clone()],
+                Type::Option(Box::new(Type::Record("Int32".into()))),
+                "api.convert(\"int_from_dec\",[\"Int32\",locals[\"d\"],locals[\"r\"]])",
+            ),
+            (
+                "$parse_int:Int32",
+                vec![s.clone()],
+                Type::Option(Box::new(Type::Record("Int32".into()))),
+                "api.convert(\"parse_int\",[\"Int32\",locals[\"s\"]])",
+            ),
+            (
+                "$parse_dec:Money",
+                vec![s.clone()],
+                Type::Option(Box::new(Type::Record("Money".into()))),
+                "api.convert(\"parse_dec\",[\"Money\",locals[\"s\"]])",
+            ),
+            (
+                "$parse_dec_rounded:Money",
+                vec![s.clone(), r.clone()],
+                Type::Option(Box::new(Type::Record("Money".into()))),
+                "api.convert(\"parse_dec_rounded\",[\"Money\",locals[\"s\"],locals[\"r\"]])",
+            ),
+            (
+                "$to_fixed",
+                vec![n.clone(), lit_two.clone()],
+                Type::Option(Box::new(Type::Text)),
+                "api.convert(\"to_fixed\",[locals[\"n\"],2.0])",
+            ),
+            (
+                "format_number",
+                vec![n.clone(), fmt],
+                Type::Text,
+                "api.format(\"format_number\",[locals[\"n\"],locals[\"fmt\"]])",
+            ),
+            (
+                "$try_text",
+                vec![x.clone()],
+                Type::Option(Box::new(Type::Text)),
+                "api.convert(\"try_text\",[locals[\"x\"]])",
+            ),
+            (
+                "$epoch_ms",
+                vec![ts.clone()],
+                Type::Number,
+                "api.convert(\"epoch_ms\",[locals[\"ts\"]])",
+            ),
+            (
+                "$from_epoch_ms:Instant",
+                vec![n.clone()],
+                Type::Option(Box::new(Type::Record("Instant".into()))),
+                "api.convert(\"from_epoch_ms\",[\"Instant\",locals[\"n\"]])",
+            ),
+            (
+                "$date_utc:Date",
+                vec![ts.clone()],
+                Type::Record("Date".into()),
+                "(locals[\"ts\"]).slice(0,10)",
+            ),
+            (
+                "$date_zone:Date",
+                vec![ts, z.clone()],
+                Type::Option(Box::new(Type::Record("Date".into()))),
+                "api.format('date_zone',[locals[\"ts\"],locals[\"z\"]])",
+            ),
+            (
+                "$instant_utc:Instant",
+                vec![dt.clone()],
+                Type::Record("Instant".into()),
+                "((locals[\"dt\"])+'T00:00:00.000Z')",
+            ),
+            (
+                "$instant_zone:Instant",
+                vec![dt.clone(), z],
+                Type::Option(Box::new(Type::Record("Instant".into()))),
+                "api.format('instant_zone',[locals[\"dt\"],locals[\"z\"]])",
+            ),
+            (
+                "$date_parts",
+                vec![dt],
+                Type::Record("DateParts".into()),
+                "api.convert(\"date_parts\",[locals[\"dt\"]])",
+            ),
+            (
+                "$date_from_parts:Date",
+                vec![n.clone(), n.clone(), n.clone()],
+                Type::Option(Box::new(Type::Record("Date".into()))),
+                "api.convert(\"date_from_parts\",[\"Date\",locals[\"n\"],locals[\"n\"],locals[\"n\"]])",
+            ),
+            (
+                "$parse_radix:Int32",
+                vec![s.clone(), lit_two.clone()],
+                Type::Option(Box::new(Type::Record("Int32".into()))),
+                "api.convert(\"parse_radix\",[\"Int32\",locals[\"s\"],2.0])",
+            ),
+            (
+                "$format_radix",
+                vec![x, lit_two],
+                Type::Option(Box::new(Type::Text)),
+                "api.convert(\"format_radix\",[locals[\"x\"],2.0])",
+            ),
+            (
+                "$code_point_at",
+                vec![s, n.clone()],
+                Type::Option(Box::new(Type::Number)),
+                "api.convert(\"code_point_at\",[locals[\"s\"],locals[\"n\"]])",
+            ),
+            (
+                "$from_code_point",
+                vec![n.clone()],
+                Type::Option(Box::new(Type::Text)),
+                "api.convert(\"from_code_point\",[locals[\"n\"]])",
+            ),
+            (
+                "$decode_json",
+                vec![j],
+                Type::Option(Box::new(Type::Record("Payload".into()))),
+                "api.decodeJson(locals[\"j\"],{\"record\":\"Payload\"})",
+            ),
+            (
+                "$encode_json:Json",
+                vec![v],
+                Type::Option(Box::new(Type::Record("Json".into()))),
+                "api.encodeJson(locals[\"v\"],{\"record\":\"Payload\"},\"Json\")",
+            ),
+        ];
+
+        for (name, args, ty, expected) in cases {
+            let e = mk_expr(ExprKind::Call(name.to_owned(), args), ty);
+            let emitted = expr(&e);
+            assert_eq!(emitted, expected, "mismatch for {name}");
+            parse_js_ok(&format!("({emitted});"));
+        }
+
+        // Also check trunc emits guarded $math('trunc', ...) when inside an actor scope.
+        ACTOR_TYPES.with(|cell| {
+            *cell.borrow_mut() = Some(TypeInterner::default());
+        });
+        let trunc_emitted = expr(&mk_expr(
+            ExprKind::Call("trunc".into(), vec![n]),
+            Type::Number,
+        ));
+        let uses_math = ACTOR_TYPES.with(|cell| {
+            let interner = cell.borrow_mut().take().unwrap();
+            interner.uses_math
+        });
+        assert_eq!(trunc_emitted, "$math('trunc',locals[\"n\"])");
+        assert!(uses_math);
+        parse_js_ok(&format!("({trunc_emitted});"));
+    }
 }

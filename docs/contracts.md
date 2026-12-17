@@ -11,7 +11,13 @@ whole-compiler proof or noninterference claim.
 
 - **Deterministic admission:** Parsing, module linking, type checking, policy
   admission, asset validation, and flow-contract analysis are pure Rust passes
-  with bounded budgets and no network or browser IO.
+  with no network or browser IO. The CLI and Rust compiler default to no
+  separate cap on computed fields per actor, computed dependency chains,
+  or per-owner and aggregate IR metadata. Positive `actor_derives`,
+  `derive_depth`, `metadata_work` and `metadata_total_work` settings enable
+  independent caps. Zero clears each one. Cycle checks, combined evaluation
+  depth, source and expansion budgets, flow analysis and runtime value limits
+  remain in force. See [compiler limits](compiler-limits.md).
 - **Local-only SVG presentation (`B11`/`B13`):** Template admission
   (`src/backends/web/admission.rs`, `src/backends/web/native.rs`) admits safe
   SVG presentation elements (`ellipse`, `tspan`, `defs`, `linearGradient`,
@@ -94,6 +100,84 @@ whole-compiler proof or noninterference claim.
   evaluation starts with a fresh budget while unrelated expressions omit
   `$run`. Flow-contract lowering evaluates shared bodies with per-call-site
   symbolic arguments.
+- **Deterministic Tier 1–3 type conversions (Option C — Hybrid):** Pure,
+  deterministic conversions between native primitives (`number`, `text`, `bool`)
+  and external/wire named scalars (`integer`, `decimal`, `date`, `instant`,
+  bounded `text`, `enum`, `uuid`, `json`) share one reference specification in
+  `src/values/convert.rs` with zero IO, locale, or ambient clock access:
+  - *Lossless vs. explicit lossy/rounded semantics:* `number(x)` is infallible
+    only for `integer` scalars with `bits <= 32` or scale-0 `decimal` scalars
+    with `precision <= 15` (plus identity `number(n)` and strict JSON-number
+    parsing `number(text) -> option<number>`). Wide integers (such as 64-bit)
+    and scaled/wide decimals require `exact_number(x) -> option<number>` (exact
+    IEEE-754 binary64 safe-integer bound `|n| <= 2^53 - 1` for integers and
+    integer-valued decimals, and exact dyadic rational representability for
+    fractional decimals) or `approx_number(x) -> number`
+    (round-to-nearest-even, requiring decimal `precision - scale <= 308` at
+    compile time so every admitted value is strictly below `f64::MAX` and
+    guaranteed finite). Integer/decimal narrowing, `number -> decimal`, and
+    decimal rescaling require explicit `Rounding` (`half_even`, `half_up`,
+    `down`, `exact`) via associated calls (`Dec::from_number`, `Dec::rescale`,
+    `Int::from_decimal`). Tier 2 adds lenient human-input parsing (`Int::parse`,
+    `Dec::parse`, `Dec::parse_rounded`), `to_fixed`, `web-uix-1`
+    `format_number`, safe bounded text narrowing `try_text` (`option<text>`
+    against `text_bytes()`), `epoch_ms` / `Instant::from_epoch_ms`, UTC and
+    zone-aware date/instant conversions (`Date::from_instant_utc`,
+    `Instant::from_date_utc`, and `web-uix-1`
+    `Date::from_instant(ts, zone) -> option<Date>` /
+    `Instant::from_date(d, zone) -> option<Instant>`, where fixed offsets
+    `"utc"` and `[+-]HH:MM` operate across the full `0001..=9999` calendar
+    range and return `null` on year `0000`/`10000` overflow, while IANA policy
+    zones operate over the pinned `1900-01-01..2101-01-01` transition window,
+    returning `null` outside that window or on DST midnight gaps and resolving
+    DST fall-back overlaps to the earlier UTC instant), and `date_parts` /
+    `Date::from_parts`. Tier 3 adds radix (`2`, `8`, `10`, `16`) integer
+    parsing/formatting, Unicode scalar `code_point_at` / `from_code_point`
+    (rejecting surrogates), and JSON-wire-subset `decode_json::<T>` /
+    `Json::encode` (always enforcing bounded wire limits even under
+    `ValueProfile::Complete`). Both JSON codecs admit only the **JSON-wire subset**
+    (closed wire primitives, non-table named scalars, lists, options, records,
+    unions, and patches) and exclude `Zone`, `CurrencyCode`, `Document`,
+    `DocText`, `DocumentValue`, `Anchor`, `ElementRef`, `Asset`,
+    `Form`/`Submission`/`Issue`/`Flags`, `Outcome`/`Snapshot`/`QueryEntry`,
+    and top-level `option<T>` on `decode_json::<T>`. Abstract generic
+    `T: Wire` parameters are checked against the JSON-wire subset at
+    monomorphization, rejecting valid `Wire` types outside the JSON-wire
+    subset (such as `document` or `outcome<T>`) at instantiation.
+  - *Non-reserving fallback built-in precedence:* New conversion free-function
+    names (`exact_number`, `approx_number`, `trunc`, `to_fixed`,
+    `format_number`, `try_text`, `epoch_ms`, `date_parts`, `format_radix`,
+    `code_point_at`, `from_code_point`, `decode_json`) are not reserved, so
+    author-declared `fn` definitions keep precedence. `DateParts`
+    (`{year, month, day, weekday: number}`) is a non-reserving fallback built-in
+    record (materialized in `Checked.schemas` only when referenced and not
+    shadowed by an author type), and `Rounding` is a non-reserving fallback
+    built-in scalar in `web-legacy` (complementing its UIX-13 definition in
+    `web-uix-1`).
+  - *Version gating and schema retention:* Emitted IR selects
+    `CONVERSION_SCHEMA_VERSION` (`58`) or `PN_CONVERSION_SCHEMA_VERSION` (`59`)
+    (`src/language/ir.rs`, `src/language/check.rs`) only when a Tier 1–3
+    conversion call is present, keeping prior schema versions unchanged
+    otherwise; reachable runtime schema selection
+    (`src/backends/web/runtime_schemas.rs`) retains imported target scalars and
+    legacy fallback `Rounding` referenced by conversion calls. On the WASM
+    target, `src/backends/wasm/ir_encode.rs` upgrades `app.wir` to `WIR1` v9
+    (`WIR_CONV_VERSION = 9`) with trailing `type_table` (deduplicated
+    `TypeSpec` schemas with `TypeSpec::Ref` tag `14` for shared DAGs and
+    `$decode_json:<idx>` / `$encode_json:<idx>:<scalar>`) and pinned
+    `zone_tables` (including `[start, end)` UTC validity bounds for zoned
+    conversions and TZ formatting) whenever JSON codecs, named `policy.zones`
+    tables, or shared-DAG operation schemas needing reference encoding are
+    present; ordinary apps without JSON codecs or named zones remain
+    byte-identical `WIR1` v7/v8 binaries. `crates/actor-wasm-runtime/src/ir_bin.rs` retains full backwards
+    compatibility for `WIR1` v1..v8 binaries.
+  - *Dual WASM / Classic JS parity and C1 scope:* Both the WebAssembly actor VM
+    (`crates/actor-wasm-runtime/src/{value.rs,vm.rs}`) and the Classic JS + SES
+    runtime (`src/backends/web/javascript.rs`, `src/values/javascript.rs`,
+    `src/values/formatting/javascript.rs`, `src/runtime/authority.rs`) implement
+    identical deterministic semantics under `LAB-049`. All conversion contracts
+    are C1 test evidence only and carry no formal proof or noninterference
+    claim.
 
 ## Provider-neutral targets (`pn2`)
 
@@ -291,10 +375,10 @@ admission, including denying `print_page`):
   supports host-trusted injected JS capabilities (`kind: "js"`, deeply frozen
   args, one-shot brokered `ctx.transport.fetch`, and `broker_check_data` return
   checks).
-- **Closed applicability, expanded 325-pin source inventory, and claim hygiene:**
+- **Closed applicability, expanded 327-pin source inventory, and claim hygiene:**
   `build_manifest_checked` classifies every WASM bundle's `fetch_profile` via
   `fetch_profile::build_wasm_report` / `classify_wasm_checked` against the
-  325-pin `verification/actor-fetch/runtime-sources.json` inventory covering
+  327-pin `verification/actor-fetch/runtime-sources.json` inventory covering
   `src/**`, `crates/{flow-kernel-checked,fetch-boundary-checked}/{src/**,Cargo.toml,Cargo.lock}`,
   `crates/{actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/{src/**,Cargo.toml,Cargo.lock}`,
   root manifests/toolchain, and pinned `vendor/ses-2.3.0.umd.min.js` +

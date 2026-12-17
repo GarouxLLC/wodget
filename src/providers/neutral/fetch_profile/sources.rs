@@ -2302,6 +2302,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/values/convert.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/values/convert.rs"
+        )),
+    ),
+    (
         "src/values/documents/codec.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

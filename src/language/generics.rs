@@ -617,7 +617,7 @@ impl Mapper<'_, '_> {
         }
         // Typed builtins retain their explicit result type for ordinary resolution.
         if kind == Kind::Function
-            && matches!(name.as_str(), "join" | "document_outline")
+            && matches!(name.as_str(), "join" | "document_outline" | "decode_json")
             && !self.engine.definitions.contains_key(&(kind, name.clone()))
         {
             return Ok(());
@@ -655,9 +655,10 @@ impl Visitor for Mapper<'_, '_> {
         self.engine.site = e.span;
         let named = match &mut e.kind {
             ExprKind::Call(n, _) => Some((Kind::Function, n)),
-            ExprKind::Record(n, _) | ExprKind::Patch(n, _) | ExprKind::Variant { union: n, .. } => {
-                Some((Kind::Type, n))
-            }
+            ExprKind::Record(n, _)
+            | ExprKind::Patch(n, _)
+            | ExprKind::Variant { union: n, .. }
+            | ExprKind::AssociatedCall { target: n, .. } => Some((Kind::Type, n)),
             _ => None,
         };
         if let Some((kind, name)) = named {

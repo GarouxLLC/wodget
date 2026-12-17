@@ -22,11 +22,14 @@ pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 /// Current `WIR1` binary format version (matches `crates/actor-wasm-runtime`).
 pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
+pub const WIR_CONV_VERSION: u32 = 9;
 
 /// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 
 const MAX_TYPE_SPEC_DEPTH: usize = 120;
+const INLINE_OP_SPEC_SOFT_LIMIT: usize = 4096;
+const INLINE_OP_SPEC_AGGREGATE_LIMIT: usize = 16_384;
 
 fn wir_err(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("WASM_IR_ENCODE", message, 0, 0)
@@ -81,10 +84,19 @@ fn lifetime_code(mode: Lifetime) -> u8 {
     }
 }
 
+struct EncodeCtx<'a> {
+    program: &'a ast::Program,
+    ir: &'a ir::Program,
+}
+
 struct BinWriter {
     buf: Vec<u8>,
     strings: Vec<String>,
     string_index: HashMap<String, u32>,
+    type_table: Vec<Vec<u8>>,
+    type_table_index: HashMap<Vec<u8>, u32>,
+    named_type_index: HashMap<(u8, String), u32>,
+    uses_zone_tables: bool,
 }
 
 impl BinWriter {
@@ -93,6 +105,10 @@ impl BinWriter {
             buf: Vec::with_capacity(4096),
             strings: Vec::with_capacity(256),
             string_index: HashMap::with_capacity(256),
+            type_table: Vec::new(),
+            type_table_index: HashMap::new(),
+            named_type_index: HashMap::new(),
+            uses_zone_tables: false,
         }
     }
 
@@ -109,6 +125,14 @@ impl BinWriter {
     }
 
     fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i32(&mut self, v: i32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -178,11 +202,32 @@ impl BinWriter {
         Ok(())
     }
 
-    fn finish(self, profile: super::ValueProfile) -> Result<Vec<u8>, Diagnostic> {
+    fn intern_type_spec(&mut self, ty: &ast::Type, ctx: &EncodeCtx<'_>) -> Result<u32, Diagnostic> {
+        if let Some(idx) = try_intern_named_type(self, ty, ctx.program, ctx.ir)? {
+            return Ok(idx);
+        }
+        let saved = std::mem::take(&mut self.buf);
+        let res = encode_type_spec_interned(self, ty, ctx.program, ctx.ir, 0);
+        let encoded = std::mem::replace(&mut self.buf, saved);
+        res?;
+        if let Some(&idx) = self.type_table_index.get(&encoded) {
+            return Ok(idx);
+        }
+        let idx = u32::try_from(self.type_table.len())
+            .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+        self.type_table.push(encoded.clone());
+        self.type_table_index.insert(encoded, idx);
+        Ok(idx)
+    }
+
+    fn finish(self, profile: super::ValueProfile, needs_v9: bool) -> Result<Vec<u8>, Diagnostic> {
         let table_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
-        let mut out = Vec::with_capacity(12 + table_bytes + self.buf.len());
+        let mut out = Vec::with_capacity(13 + table_bytes + self.buf.len());
         out.extend_from_slice(WIR_MAGIC);
-        if profile == super::ValueProfile::Complete {
+        if needs_v9 {
+            out.extend_from_slice(&WIR_CONV_VERSION.to_le_bytes());
+            out.push(u8::from(profile == super::ValueProfile::Complete));
+        } else if profile == super::ValueProfile::Complete {
             out.extend_from_slice(&WIR_PROFILE_VERSION.to_le_bytes());
             out.push(1); // WIR6 complete application values.
         } else {
@@ -338,7 +383,7 @@ fn encode_arm<T>(
     encode_body(w, &arm.body)
 }
 
-fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
+fn encode_expr(w: &mut BinWriter, ctx: &EncodeCtx<'_>, expr: &ir::Expr) -> Result<(), Diagnostic> {
     match &expr.kind {
         ir::ExprKind::Literal(val) => {
             w.u8(0);
@@ -383,63 +428,87 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
         ir::ExprKind::Binary(op, l, r) => {
             w.u8(8);
             w.u8(binary_op_code(*op));
-            encode_expr(w, l)?;
-            encode_expr(w, r)
+            encode_expr(w, ctx, l)?;
+            encode_expr(w, ctx, r)
         }
         ir::ExprKind::Unary(op, inner) => {
             w.u8(9);
             w.u8(unary_op_code(*op));
-            encode_expr(w, inner)
+            encode_expr(w, ctx, inner)
         }
         ir::ExprKind::If(c, y, n) => {
             w.u8(10);
-            encode_expr(w, c)?;
-            encode_expr(w, y)?;
-            encode_expr(w, n)
+            encode_expr(w, ctx, c)?;
+            encode_expr(w, ctx, y)?;
+            encode_expr(w, ctx, n)
         }
         ir::ExprKind::Length(inner) => {
             w.u8(11);
-            encode_expr(w, inner)
+            encode_expr(w, ctx, inner)
         }
         ir::ExprKind::Record(fields) => {
             w.u8(12);
             w.slice(fields, |w, (k, v)| {
                 w.str(k)?;
-                encode_expr(w, v)
+                encode_expr(w, ctx, v)
             })
         }
         ir::ExprKind::List(items) => {
             w.u8(13);
-            w.slice(items, encode_expr)
+            w.slice(items, |w, item| encode_expr(w, ctx, item))
         }
         ir::ExprKind::Field(target, name) => {
             w.u8(14);
-            encode_expr(w, target)?;
+            encode_expr(w, ctx, target)?;
             w.str(name)
         }
         ir::ExprKind::Call(name, args) => {
             w.u8(15);
-            w.str(name)?;
-            w.slice(args, encode_expr)
+            if name == "$decode_json" {
+                let inner_ty = match &expr.ty {
+                    ast::Type::Option(inner) => inner.as_ref(),
+                    other => other,
+                };
+                let idx = w.intern_type_spec(inner_ty, ctx)?;
+                w.str(&format!("$decode_json:{idx}"))?;
+            } else if let Some(scalar_name) = name.strip_prefix("$encode_json:") {
+                let arg_ty = args.first().map(|a| &a.ty).unwrap_or(&ast::Type::Null);
+                let idx = w.intern_type_spec(arg_ty, ctx)?;
+                w.str(&format!("$encode_json:{idx}:{scalar_name}"))?;
+            } else {
+                if name.starts_with("$date_zone:")
+                    || name.starts_with("$instant_zone:")
+                    || matches!(
+                        name.as_str(),
+                        "format_time" | "format_instant" | "format_relative_day"
+                    )
+                {
+                    w.uses_zone_tables = true;
+                }
+                w.str(name)?;
+            }
+            w.slice(args, |w, arg| encode_expr(w, ctx, arg))
         }
         ir::ExprKind::UserCall { name, arguments } => {
             w.u8(16);
             w.str(name)?;
-            w.slice(arguments, encode_expr)
+            w.slice(arguments, |w, arg| encode_expr(w, ctx, arg))
         }
         ir::ExprKind::Let { bindings, body } => {
             w.u8(17);
             w.slice(bindings, |w, (k, v)| {
                 w.str(k)?;
-                encode_expr(w, v)
+                encode_expr(w, ctx, v)
             })?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::Match { value, arms } => {
             w.u8(18);
             w.bool(matches!(value.ty, ast::Type::Option(_)));
-            encode_expr(w, value)?;
-            w.slice(arms, |w, arm| encode_arm(w, arm, encode_expr))
+            encode_expr(w, ctx, value)?;
+            w.slice(arms, |w, arm| {
+                encode_arm(w, arm, |w, body| encode_expr(w, ctx, body))
+            })
         }
         ir::ExprKind::Transform {
             name,
@@ -449,9 +518,9 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
         } => {
             w.u8(19);
             w.str(name)?;
-            encode_expr(w, items)?;
+            encode_expr(w, ctx, items)?;
             w.str(binding)?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::PairTransform {
             name,
@@ -463,11 +532,11 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
         } => {
             w.u8(20);
             w.str(name)?;
-            encode_expr(w, items)?;
-            w.opt(other.as_deref(), encode_expr)?;
+            encode_expr(w, ctx, items)?;
+            w.opt(other.as_deref(), |w, o| encode_expr(w, ctx, o))?;
             w.str(first)?;
             w.str(second)?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::Fold {
             items,
@@ -477,11 +546,11 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
             body,
         } => {
             w.u8(21);
-            encode_expr(w, items)?;
-            encode_expr(w, initial)?;
+            encode_expr(w, ctx, items)?;
+            encode_expr(w, ctx, initial)?;
             w.str(accumulator)?;
             w.str(binding)?;
-            encode_expr(w, body)
+            encode_expr(w, ctx, body)
         }
         ir::ExprKind::Reference {
             owner,
@@ -489,14 +558,18 @@ fn encode_expr(w: &mut BinWriter, expr: &ir::Expr) -> Result<(), Diagnostic> {
             key,
         } => {
             w.u8(22);
-            w.opt(owner.as_deref(), encode_expr)?;
+            w.opt(owner.as_deref(), |w, o| encode_expr(w, ctx, o))?;
             w.usize_u32(*declaration)?;
-            w.opt(key.as_deref(), encode_expr)
+            w.opt(key.as_deref(), |w, k| encode_expr(w, ctx, k))
         }
     }
 }
 
-fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic> {
+fn encode_stmt(
+    w: &mut BinWriter,
+    ctx: &EncodeCtx<'_>,
+    stmt: &ir::Statement,
+) -> Result<(), Diagnostic> {
     match stmt {
         ir::Statement::Set {
             scope, path, value, ..
@@ -504,7 +577,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(0);
             w.opt(scope.as_ref(), |w, s| w.usize_u32(s.0))?;
             w.slice(path, |w, p| w.str(p))?;
-            encode_expr(w, value)
+            encode_expr(w, ctx, value)
         }
         ir::Statement::Update {
             scope,
@@ -518,23 +591,25 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.opt(scope.as_ref(), |w, s| w.usize_u32(s.0))?;
             w.slice(path, |w, p| w.str(p))?;
             w.str(binding)?;
-            encode_expr(w, current)?;
-            encode_expr(w, value)
+            encode_expr(w, ctx, current)?;
+            encode_expr(w, ctx, value)
         }
         ir::Statement::If {
             condition, yes, no, ..
         } => {
             w.u8(2);
-            encode_expr(w, condition)?;
-            w.slice(yes, encode_stmt)?;
-            w.slice(no, encode_stmt)
+            encode_expr(w, ctx, condition)?;
+            w.slice(yes, |w, s| encode_stmt(w, ctx, s))?;
+            w.slice(no, |w, s| encode_stmt(w, ctx, s))
         }
         ir::Statement::Match { value, arms, .. } => {
             w.u8(3);
             w.bool(matches!(value.ty, ast::Type::Option(_)));
-            encode_expr(w, value)?;
+            encode_expr(w, ctx, value)?;
             w.slice(arms, |w, arm| {
-                encode_arm(w, arm, |w, body| w.slice(body, encode_stmt))
+                encode_arm(w, arm, |w, body| {
+                    w.slice(body, |w, s| encode_stmt(w, ctx, s))
+                })
             })
         }
         ir::Statement::For {
@@ -546,9 +621,9 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
         } => {
             w.u8(4);
             w.str(binding)?;
-            encode_expr(w, items)?;
+            encode_expr(w, ctx, items)?;
             w.usize_u32(*limit)?;
-            w.slice(body, encode_stmt)
+            w.slice(body, |w, s| encode_stmt(w, ctx, s))
         }
         ir::Statement::Await {
             settled,
@@ -563,7 +638,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(op_kind_code(*effect));
             w.opt(name.as_ref(), |w, n| w.str(n))?;
             w.str(operation)?;
-            encode_expr(w, argument)
+            encode_expr(w, ctx, argument)
         }
         ir::Statement::Refresh(name, _) => {
             w.u8(6);
@@ -583,7 +658,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(9);
             w.str(command)?;
             w.str(name)?;
-            w.opt(key.as_ref(), encode_expr)
+            w.opt(key.as_ref(), |w, k| encode_expr(w, ctx, k))
         }
         ir::Statement::Invalidate {
             query,
@@ -597,7 +672,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.str(query)?;
             w.str(input)?;
             w.str(result)?;
-            encode_expr(w, predicate)?;
+            encode_expr(w, ctx, predicate)?;
             w.slice(targets, |w, t| w.str(t))
         }
         ir::Statement::Invoke {
@@ -609,7 +684,7 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.str(&capability.name)?;
             w.str(&capability.store)?;
             w.str(&capability.field)?;
-            encode_expr(w, argument)
+            encode_expr(w, ctx, argument)
         }
         ir::Statement::InvokeUpdate {
             capability,
@@ -623,8 +698,8 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.str(&capability.store)?;
             w.str(&capability.field)?;
             w.str(binding)?;
-            encode_expr(w, current)?;
-            encode_expr(w, value)
+            encode_expr(w, ctx, current)?;
+            encode_expr(w, ctx, value)
         }
         ir::Statement::Emit {
             binding,
@@ -636,30 +711,30 @@ fn encode_stmt(w: &mut BinWriter, stmt: &ir::Statement) -> Result<(), Diagnostic
             w.u8(13);
             w.str(binding)?;
             w.opt(target.as_ref(), |w, t| w.str(t))?;
-            encode_expr(w, argument)?;
-            w.slice(arguments, encode_expr)
+            encode_expr(w, ctx, argument)?;
+            w.slice(arguments, |w, a| encode_expr(w, ctx, a))
         }
     }
 }
 
-fn encode_event(w: &mut BinWriter, ev: &ir::Event) -> Result<(), Diagnostic> {
+fn encode_event(w: &mut BinWriter, ctx: &EncodeCtx<'_>, ev: &ir::Event) -> Result<(), Diagnostic> {
     w.str(&ev.action)?;
-    w.slice(&ev.arguments, encode_expr)?;
+    w.slice(&ev.arguments, |w, a| encode_expr(w, ctx, a))?;
     w.opt(ev.policy.as_deref(), |w, [prevent, stop]| {
-        encode_expr(w, prevent)?;
-        encode_expr(w, stop)
+        encode_expr(w, ctx, prevent)?;
+        encode_expr(w, ctx, stop)
     })?;
     w.opt(ev.activation.as_ref(), |w, act| {
         w.str(&act.operation)?;
-        encode_expr(w, &act.argument)
+        encode_expr(w, ctx, &act.argument)
     })
 }
 
-fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
+fn encode_node(w: &mut BinWriter, ctx: &EncodeCtx<'_>, node: &ir::Node) -> Result<(), Diagnostic> {
     match node {
         ir::Node::Text { value } => {
             w.u8(0);
-            encode_expr(w, value)
+            encode_expr(w, ctx, value)
         }
         ir::Node::Element {
             tag,
@@ -680,27 +755,27 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             w.opt(binding.as_ref(), |w, b| {
                 w.str(&b.property)?;
                 w.slice(&b.path, |w, p| w.str(p))?;
-                encode_expr(w, &b.value)
+                encode_expr(w, ctx, &b.value)
             })?;
             w.usize_u32(events.len())?;
             for (name, ev) in events {
                 w.str(name)?;
-                encode_event(w, ev)?;
+                encode_event(w, ctx, ev)?;
             }
             w.usize_u32(dynamic.len())?;
             for (name, expr) in dynamic {
                 w.str(name)?;
-                encode_expr(w, expr)?;
+                encode_expr(w, ctx, expr)?;
             }
-            w.slice(children, encode_node)
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::If {
             condition, yes, no, ..
         } => {
             w.u8(2);
-            encode_expr(w, condition)?;
-            w.slice(yes, encode_node)?;
-            w.slice(no, encode_node)
+            encode_expr(w, ctx, condition)?;
+            w.slice(yes, |w, n| encode_node(w, ctx, n))?;
+            w.slice(no, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Each {
             items,
@@ -710,14 +785,14 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             ..
         } => {
             w.u8(3);
-            encode_expr(w, items)?;
+            encode_expr(w, ctx, items)?;
             w.str(name)?;
-            encode_expr(w, key)?;
-            w.slice(children, encode_node)
+            encode_expr(w, ctx, key)?;
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Fragment { children, .. } => {
             w.u8(4);
-            w.slice(children, encode_node)
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Scope {
             name,
@@ -730,15 +805,15 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             w.str(name)?;
             w.usize_u32(instance.0)?;
             w.slice(reference_aliases, |w, alias| {
-                encode_expr(w, &alias.consumer)?;
-                encode_expr(w, &alias.exported)
+                encode_expr(w, ctx, &alias.consumer)?;
+                encode_expr(w, ctx, &alias.exported)
             })?;
-            w.slice(children, encode_node)
+            w.slice(children, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Slot { name, fallback, .. } => {
             w.u8(6);
             w.str(name)?;
-            w.slice(fallback, encode_node)
+            w.slice(fallback, |w, n| encode_node(w, ctx, n))
         }
         ir::Node::Host {
             operation,
@@ -750,9 +825,9 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
         } => {
             w.u8(7);
             w.str(operation)?;
-            encode_expr(w, argument)?;
-            encode_event(w, event)?;
-            w.opt(reference.as_ref(), encode_expr)?;
+            encode_expr(w, ctx, argument)?;
+            encode_event(w, ctx, event)?;
+            w.opt(reference.as_ref(), |w, r| encode_expr(w, ctx, r))?;
             w.usize_u32(attributes.len())?;
             for (k, v) in attributes {
                 w.str(k)?;
@@ -761,6 +836,381 @@ fn encode_node(w: &mut BinWriter, node: &ir::Node) -> Result<(), Diagnostic> {
             Ok(())
         }
     }
+}
+
+fn collect_named_builtin_scalar(
+    name: &str,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+) {
+    if ir_program.scalars.contains_key(name) || out.contains_key(name) {
+        return;
+    }
+    if let Some(scalar) = crate::values::scalar(program, &ast::Type::Record(name.to_owned())) {
+        out.insert(name.to_owned(), scalar.clone());
+    }
+}
+
+fn collect_type_builtin_scalars(
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
+) {
+    match ty {
+        ast::Type::List(inner)
+        | ast::Type::Option(inner)
+        | ast::Type::Patch(inner)
+        | ast::Type::Outcome(inner)
+        | ast::Type::Snapshot(inner) => {
+            collect_type_builtin_scalars(inner, program, ir_program, out, visited);
+        }
+        ast::Type::Record(name) => {
+            if let Some(scalar) = crate::values::scalar(program, ty) {
+                if !ir_program.scalars.contains_key(name) {
+                    out.insert(name.clone(), scalar.clone());
+                }
+                return;
+            }
+            if !visited.insert(name.clone()) {
+                return;
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                for (_, payload) in variants {
+                    if let Some(p) = payload {
+                        collect_type_builtin_scalars(&p, program, ir_program, out, visited);
+                    }
+                }
+            } else if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                for f in &rec.fields {
+                    collect_type_builtin_scalars(&f.ty, program, ir_program, out, visited);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_conversion_scalars(
+    e: &ir::Expr,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
+) {
+    collect_type_builtin_scalars(&e.ty, program, ir_program, out, visited);
+    match &e.kind {
+        ir::ExprKind::Call(name, args) => {
+            if name == "$decode_json" {
+                let inner = match &e.ty {
+                    ast::Type::Option(t) => t.as_ref(),
+                    other => other,
+                };
+                collect_type_builtin_scalars(inner, program, ir_program, out, visited);
+            } else if let Some(scalar_name) = name.strip_prefix("$encode_json:") {
+                collect_named_builtin_scalar(scalar_name, program, ir_program, out);
+                if let Some(arg) = args.first() {
+                    collect_type_builtin_scalars(&arg.ty, program, ir_program, out, visited);
+                }
+            } else if name.starts_with('$')
+                && let Some((_, scalar_name)) = name.split_once(':')
+            {
+                collect_named_builtin_scalar(scalar_name, program, ir_program, out);
+            }
+            for a in args {
+                collect_expr_conversion_scalars(a, program, ir_program, out, visited);
+            }
+        }
+        ir::ExprKind::UserCall { arguments, .. } | ir::ExprKind::List(arguments) => {
+            for a in arguments {
+                collect_expr_conversion_scalars(a, program, ir_program, out, visited);
+            }
+        }
+        ir::ExprKind::Record(fields) => {
+            for (_, v) in fields {
+                collect_expr_conversion_scalars(v, program, ir_program, out, visited);
+            }
+        }
+        ir::ExprKind::Let { bindings, body } => {
+            for (_, v) in bindings {
+                collect_expr_conversion_scalars(v, program, ir_program, out, visited);
+            }
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
+        }
+        ir::ExprKind::Binary(_, l, r) => {
+            collect_expr_conversion_scalars(l, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(r, program, ir_program, out, visited);
+        }
+        ir::ExprKind::Unary(_, a) | ir::ExprKind::Length(a) | ir::ExprKind::Field(a, _) => {
+            collect_expr_conversion_scalars(a, program, ir_program, out, visited);
+        }
+        ir::ExprKind::If(c, y, n) => {
+            collect_expr_conversion_scalars(c, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(y, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(n, program, ir_program, out, visited);
+        }
+        ir::ExprKind::Match { value, arms } => {
+            collect_expr_conversion_scalars(value, program, ir_program, out, visited);
+            for arm in arms {
+                collect_expr_conversion_scalars(&arm.body, program, ir_program, out, visited);
+            }
+        }
+        ir::ExprKind::Transform { items, body, .. } => {
+            collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
+        }
+        ir::ExprKind::PairTransform {
+            items, other, body, ..
+        } => {
+            collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+            if let Some(o) = other {
+                collect_expr_conversion_scalars(o, program, ir_program, out, visited);
+            }
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
+        }
+        ir::ExprKind::Fold {
+            items,
+            initial,
+            body,
+            ..
+        } => {
+            collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(initial, program, ir_program, out, visited);
+            collect_expr_conversion_scalars(body, program, ir_program, out, visited);
+        }
+        ir::ExprKind::Reference { owner, key, .. } => {
+            if let Some(o) = owner {
+                collect_expr_conversion_scalars(o, program, ir_program, out, visited);
+            }
+            if let Some(k) = key {
+                collect_expr_conversion_scalars(k, program, ir_program, out, visited);
+            }
+        }
+        ir::ExprKind::Literal(_) | ir::ExprKind::Source(_) | ir::ExprKind::Derived { .. } => {}
+    }
+}
+
+fn collect_stmt_conversion_scalars(
+    stmts: &[ir::Statement],
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
+) {
+    for s in stmts {
+        match s {
+            ir::Statement::Set { value, .. } => {
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
+            }
+            ir::Statement::Update { current, value, .. }
+            | ir::Statement::InvokeUpdate { current, value, .. } => {
+                collect_expr_conversion_scalars(current, program, ir_program, out, visited);
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
+            }
+            ir::Statement::If {
+                condition, yes, no, ..
+            } => {
+                collect_expr_conversion_scalars(condition, program, ir_program, out, visited);
+                collect_stmt_conversion_scalars(yes, program, ir_program, out, visited);
+                collect_stmt_conversion_scalars(no, program, ir_program, out, visited);
+            }
+            ir::Statement::Match { value, arms, .. } => {
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
+                for arm in arms {
+                    collect_stmt_conversion_scalars(&arm.body, program, ir_program, out, visited);
+                }
+            }
+            ir::Statement::For { items, body, .. } => {
+                collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+                collect_stmt_conversion_scalars(body, program, ir_program, out, visited);
+            }
+            ir::Statement::Await { argument, .. } | ir::Statement::Invoke { argument, .. } => {
+                collect_expr_conversion_scalars(argument, program, ir_program, out, visited);
+            }
+            ir::Statement::ResourceCommand { key: Some(k), .. } => {
+                collect_expr_conversion_scalars(k, program, ir_program, out, visited);
+            }
+            ir::Statement::Invalidate { predicate, .. } => {
+                collect_expr_conversion_scalars(predicate, program, ir_program, out, visited);
+            }
+            ir::Statement::Emit {
+                argument,
+                arguments,
+                ..
+            } => {
+                collect_expr_conversion_scalars(argument, program, ir_program, out, visited);
+                for a in arguments {
+                    collect_expr_conversion_scalars(a, program, ir_program, out, visited);
+                }
+            }
+            ir::Statement::ResourceCommand { key: None, .. }
+            | ir::Statement::Refresh(_, _)
+            | ir::Statement::Cancel(_, _)
+            | ir::Statement::CancelAction(_, _) => {}
+        }
+    }
+}
+
+fn collect_event_conversion_scalars(
+    ev: &ir::Event,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
+) {
+    for a in &ev.arguments {
+        collect_expr_conversion_scalars(a, program, ir_program, out, visited);
+    }
+    if let Some(p) = &ev.policy {
+        for e in p.iter() {
+            collect_expr_conversion_scalars(e, program, ir_program, out, visited);
+        }
+    }
+    if let Some(act) = &ev.activation {
+        collect_expr_conversion_scalars(&act.argument, program, ir_program, out, visited);
+    }
+}
+
+fn collect_node_conversion_scalars(
+    nodes: &[ir::Node],
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    out: &mut BTreeMap<String, Scalar>,
+    visited: &mut BTreeSet<String>,
+) {
+    for node in nodes {
+        match node {
+            ir::Node::Text { value } => {
+                collect_expr_conversion_scalars(value, program, ir_program, out, visited);
+            }
+            ir::Node::Element {
+                binding,
+                events,
+                dynamic,
+                children,
+                ..
+            } => {
+                if let Some(b) = binding {
+                    collect_expr_conversion_scalars(&b.value, program, ir_program, out, visited);
+                }
+                for ev in events.values() {
+                    collect_event_conversion_scalars(ev, program, ir_program, out, visited);
+                }
+                for e in dynamic.values() {
+                    collect_expr_conversion_scalars(e, program, ir_program, out, visited);
+                }
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
+            }
+            ir::Node::If {
+                condition, yes, no, ..
+            } => {
+                collect_expr_conversion_scalars(condition, program, ir_program, out, visited);
+                collect_node_conversion_scalars(yes, program, ir_program, out, visited);
+                collect_node_conversion_scalars(no, program, ir_program, out, visited);
+            }
+            ir::Node::Each {
+                items,
+                key,
+                children,
+                ..
+            } => {
+                collect_expr_conversion_scalars(items, program, ir_program, out, visited);
+                collect_expr_conversion_scalars(key, program, ir_program, out, visited);
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
+            }
+            ir::Node::Fragment { children, .. } => {
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
+            }
+            ir::Node::Scope {
+                props,
+                reference_aliases,
+                children,
+                ..
+            } => {
+                for e in props.values() {
+                    collect_expr_conversion_scalars(e, program, ir_program, out, visited);
+                }
+                for a in reference_aliases {
+                    collect_expr_conversion_scalars(&a.consumer, program, ir_program, out, visited);
+                    collect_expr_conversion_scalars(&a.exported, program, ir_program, out, visited);
+                }
+                collect_node_conversion_scalars(children, program, ir_program, out, visited);
+            }
+            ir::Node::Slot {
+                arguments,
+                fallback,
+                ..
+            } => {
+                for e in arguments.values() {
+                    collect_expr_conversion_scalars(e, program, ir_program, out, visited);
+                }
+                collect_node_conversion_scalars(fallback, program, ir_program, out, visited);
+            }
+            ir::Node::Host {
+                argument,
+                event,
+                reference,
+                ..
+            } => {
+                collect_expr_conversion_scalars(argument, program, ir_program, out, visited);
+                collect_event_conversion_scalars(event, program, ir_program, out, visited);
+                if let Some(r) = reference {
+                    collect_expr_conversion_scalars(r, program, ir_program, out, visited);
+                }
+            }
+        }
+    }
+}
+
+fn collect_conversion_builtin_scalars<'a>(
+    ir_program: &ir::Program,
+    program: &ast::Program,
+    operations: &[(&'a str, OperationKind, &'a [Invalidation], &'a ast::Type)],
+) -> BTreeMap<String, Scalar> {
+    let mut out = BTreeMap::new();
+    let mut visited = BTreeSet::new();
+    for (_, _, _, output_ty) in operations {
+        collect_type_builtin_scalars(output_ty, program, ir_program, &mut out, &mut visited);
+    }
+    for f in &ir_program.functions {
+        collect_expr_conversion_scalars(&f.body, program, ir_program, &mut out, &mut visited);
+    }
+    for actor in &ir_program.actors {
+        for d in &actor.derived {
+            collect_expr_conversion_scalars(&d.value, program, ir_program, &mut out, &mut visited);
+        }
+        for r in &actor.resources {
+            collect_expr_conversion_scalars(
+                &r.argument,
+                program,
+                ir_program,
+                &mut out,
+                &mut visited,
+            );
+            if let Some(w) = &r.when {
+                collect_expr_conversion_scalars(w, program, ir_program, &mut out, &mut visited);
+            }
+            if let Some(w) = &r.watch {
+                collect_expr_conversion_scalars(w, program, ir_program, &mut out, &mut visited);
+            }
+        }
+        for i in &actor.interactions {
+            collect_expr_conversion_scalars(&i.accept, program, ir_program, &mut out, &mut visited);
+        }
+        for act in &actor.actions {
+            collect_stmt_conversion_scalars(&act.body, program, ir_program, &mut out, &mut visited);
+        }
+        collect_node_conversion_scalars(&actor.view, program, ir_program, &mut out, &mut visited);
+    }
+    out
 }
 
 fn encode_host_problem_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
@@ -781,17 +1231,387 @@ fn encode_request_receipt_type(w: &mut BinWriter) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-/// Encodes a checked Wodget `ast::Type` into the `WIR1` v5 `TypeSpec` binary wire format.
-fn encode_type_spec(
+/// Encodes a checked Wodget `ast::Type` inline into the legacy `WIR1` v5–v8 `TypeSpec`
+/// format (declaration field order, no `TypeSpec::Ref` tags). Returns `Ok(false)` without
+/// error if expansion exceeds `INLINE_OP_SPEC_SOFT_LIMIT` so the caller can fall back to
+/// shared-reference encoding via `WIR1` v9 `type_table`.
+fn encode_type_spec_inline(
     w: &mut BinWriter,
     ty: &ast::Type,
     program: &ast::Program,
     ir_program: &ir::Program,
     depth: usize,
     visiting: &mut BTreeSet<String>,
+    nodes: &mut usize,
+) -> Result<bool, Diagnostic> {
+    *nodes += 1;
+    if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+        return Ok(false);
+    }
+    if depth >= MAX_TYPE_SPEC_DEPTH {
+        w.u8(0); // Any
+        return Ok(true);
+    }
+    match ty {
+        ast::Type::Null => {
+            w.u8(1);
+            Ok(true)
+        }
+        ast::Type::Bool => {
+            w.u8(2);
+            Ok(true)
+        }
+        ast::Type::Number => {
+            w.u8(3);
+            Ok(true)
+        }
+        ast::Type::Text | ast::Type::Asset(_) => {
+            w.u8(5);
+            Ok(true)
+        }
+        ast::Type::Document => {
+            w.u8(12);
+            w.u8(0);
+            Ok(true)
+        }
+        ast::Type::DocumentValue => {
+            w.u8(12);
+            w.u8(1);
+            Ok(true)
+        }
+        ast::Type::DocText => {
+            w.u8(12);
+            w.u8(2);
+            Ok(true)
+        }
+        ast::Type::Never => {
+            w.u8(13);
+            Ok(true)
+        }
+        ast::Type::List(elem) => {
+            w.u8(7);
+            encode_type_spec_inline(w, elem, program, ir_program, depth + 1, visiting, nodes)
+        }
+        ast::Type::Option(inner) => {
+            w.u8(8);
+            encode_type_spec_inline(w, inner, program, ir_program, depth + 1, visiting, nodes)
+        }
+        ast::Type::Patch(inner) => {
+            if let ast::Type::Record(name) = inner.as_ref()
+                && !visiting.contains(name)
+                && let Some(rec) = program.records.iter().find(|r| r.name == *name)
+            {
+                visiting.insert(name.clone());
+                w.u8(10); // Patch
+                w.usize_u32(rec.fields.len())?;
+                for field in &rec.fields {
+                    w.str(&field.name)?;
+                    if !encode_type_spec_inline(
+                        w,
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                    )? {
+                        visiting.remove(name);
+                        return Ok(false);
+                    }
+                }
+                visiting.remove(name);
+                return Ok(true);
+            }
+            w.u8(0); // Any
+            Ok(true)
+        }
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                w.u8(6); // Scalar
+                w.str(name)?;
+                return Ok(true);
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                if !visiting.insert(name.clone()) {
+                    w.u8(0);
+                    return Ok(true);
+                }
+                w.u8(11); // Union
+                w.usize_u32(variants.len())?;
+                for (vname, payload) in &variants {
+                    w.str(vname)?;
+                    match payload {
+                        None => {
+                            *nodes += 1;
+                            if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                                visiting.remove(name);
+                                return Ok(false);
+                            }
+                            w.u8(1); // Null
+                        }
+                        Some(payload_ty) => {
+                            if !encode_type_spec_inline(
+                                w,
+                                payload_ty,
+                                program,
+                                ir_program,
+                                depth + 1,
+                                visiting,
+                                nodes,
+                            )? {
+                                visiting.remove(name);
+                                return Ok(false);
+                            }
+                        }
+                    }
+                }
+                visiting.remove(name);
+                return Ok(true);
+            }
+            if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                if !visiting.insert(name.clone()) {
+                    w.u8(0);
+                    return Ok(true);
+                }
+                w.u8(9); // Record
+                w.usize_u32(rec.fields.len())?;
+                for field in &rec.fields {
+                    w.str(&field.name)?;
+                    if !encode_type_spec_inline(
+                        w,
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                    )? {
+                        visiting.remove(name);
+                        return Ok(false);
+                    }
+                }
+                visiting.remove(name);
+                return Ok(true);
+            }
+            if name == "HostProblem" {
+                *nodes += 2;
+                if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                    return Ok(false);
+                }
+                encode_host_problem_type(w)?;
+                return Ok(true);
+            }
+            if name == "RequestReceipt" {
+                *nodes += 1;
+                if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                    return Ok(false);
+                }
+                encode_request_receipt_type(w)?;
+                return Ok(true);
+            }
+            w.u8(0); // Any
+            Ok(true)
+        }
+        ast::Type::Outcome(inner) => {
+            *nodes += 6;
+            if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                return Ok(false);
+            }
+            w.u8(11); // Union
+            w.usize_u32(4)?;
+            w.str("Returned")?;
+            if !encode_type_spec_inline(w, inner, program, ir_program, depth + 1, visiting, nodes)?
+            {
+                return Ok(false);
+            }
+            w.str("Failed")?;
+            encode_host_problem_type(w)?;
+            w.str("Unknown")?;
+            encode_request_receipt_type(w)?;
+            w.str("Cancelled")?;
+            w.u8(1); // Null
+            Ok(true)
+        }
+        ast::Type::Snapshot(inner) => {
+            *nodes += 5;
+            if *nodes > INLINE_OP_SPEC_SOFT_LIMIT {
+                return Ok(false);
+            }
+            w.u8(11); // Union
+            w.usize_u32(4)?;
+            w.str("Pending")?;
+            w.u8(1); // Null
+            w.str("Ready")?;
+            if !encode_type_spec_inline(w, inner, program, ir_program, depth + 1, visiting, nodes)?
+            {
+                return Ok(false);
+            }
+            w.str("Failed")?;
+            encode_host_problem_type(w)?;
+            w.str("Cancelled")?;
+            w.u8(1); // Null
+            Ok(true)
+        }
+        ast::Type::ElementRef(_)
+        | ast::Type::Anchor
+        | ast::Type::Form(_)
+        | ast::Type::Submission(_)
+        | ast::Type::Issue(_)
+        | ast::Type::Flags(_)
+        | ast::Type::QueryEntry(_)
+        | ast::Type::Application(_)
+        | ast::Type::Abstract(_, _) => {
+            w.u8(0); // Any
+            Ok(true)
+        }
+    }
+}
+
+/// Interns a named `Record`, `Patch<Record>`, or `Union` into `w.type_table` once in O(V + E)
+/// time, using sorted `Record`/`Patch` fields for canonical JSON parity and `TypeSpec::Ref`
+/// for nested named types so shared DAGs never expand exponentially.
+fn try_intern_named_type(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+) -> Result<Option<u32>, Diagnostic> {
+    match ty {
+        ast::Type::Patch(inner) => {
+            let ast::Type::Record(name) = inner.as_ref() else {
+                return Ok(None);
+            };
+            let Some(rec) = program.records.iter().find(|r| r.name == *name) else {
+                return Ok(None);
+            };
+            let key = (1u8, name.clone());
+            if let Some(&idx) = w.named_type_index.get(&key) {
+                return Ok(Some(idx));
+            }
+            let idx = u32::try_from(w.type_table.len())
+                .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+            w.type_table.push(Vec::new());
+            w.named_type_index.insert(key, idx);
+
+            let saved = std::mem::take(&mut w.buf);
+            let mut fields: Vec<_> = rec.fields.iter().collect();
+            fields.sort_by(|a, b| a.name.cmp(&b.name));
+            w.u8(10); // Patch
+            let res = (|| -> Result<(), Diagnostic> {
+                w.usize_u32(fields.len())?;
+                for field in fields {
+                    w.str(&field.name)?;
+                    encode_type_spec_interned(w, &field.ty, program, ir_program, 1)?;
+                }
+                Ok(())
+            })();
+            let encoded = std::mem::replace(&mut w.buf, saved);
+            res?;
+            w.type_table[idx as usize] = encoded;
+            Ok(Some(idx))
+        }
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                return Ok(None);
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                let key = (2u8, name.clone());
+                if let Some(&idx) = w.named_type_index.get(&key) {
+                    return Ok(Some(idx));
+                }
+                let idx = u32::try_from(w.type_table.len())
+                    .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+                w.type_table.push(Vec::new());
+                w.named_type_index.insert(key, idx);
+
+                let saved = std::mem::take(&mut w.buf);
+                w.u8(11); // Union
+                let res = (|| -> Result<(), Diagnostic> {
+                    w.usize_u32(variants.len())?;
+                    for (vname, payload) in &variants {
+                        w.str(vname)?;
+                        match payload {
+                            None => w.u8(1), // Null
+                            Some(payload_ty) => {
+                                encode_type_spec_interned(w, payload_ty, program, ir_program, 1)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                let encoded = std::mem::replace(&mut w.buf, saved);
+                res?;
+                w.type_table[idx as usize] = encoded;
+                return Ok(Some(idx));
+            }
+            if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                let key = (0u8, name.clone());
+                if let Some(&idx) = w.named_type_index.get(&key) {
+                    return Ok(Some(idx));
+                }
+                let idx = u32::try_from(w.type_table.len())
+                    .map_err(|_| wir_err("u32 overflow encoding type table index"))?;
+                w.type_table.push(Vec::new());
+                w.named_type_index.insert(key, idx);
+
+                let saved = std::mem::take(&mut w.buf);
+                let mut fields: Vec<_> = rec.fields.iter().collect();
+                fields.sort_by(|a, b| a.name.cmp(&b.name));
+                w.u8(9); // Record
+                let res = (|| -> Result<(), Diagnostic> {
+                    w.usize_u32(fields.len())?;
+                    for field in fields {
+                        w.str(&field.name)?;
+                        encode_type_spec_interned(w, &field.ty, program, ir_program, 1)?;
+                    }
+                    Ok(())
+                })();
+                let encoded = std::mem::replace(&mut w.buf, saved);
+                res?;
+                w.type_table[idx as usize] = encoded;
+                return Ok(Some(idx));
+            }
+            Ok(None)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Encodes a checked Wodget `ast::Type` in WIR v9 shared-reference form: every named
+/// `Record`, `Patch<Record>`, or `Union` is interned once in `w.type_table` and referenced
+/// via `TypeSpec::Ref(idx)` (tag 14).
+fn encode_type_spec_interned(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    depth: usize,
 ) -> Result<(), Diagnostic> {
     if depth >= MAX_TYPE_SPEC_DEPTH {
         w.u8(0); // Any
+        return Ok(());
+    }
+    if let Some(idx) = try_intern_named_type(w, ty, program, ir_program)? {
+        w.u8(14); // Ref
+        w.u32(idx);
         return Ok(());
     }
     match ty {
@@ -832,74 +1652,23 @@ fn encode_type_spec(
         }
         ast::Type::List(elem) => {
             w.u8(7);
-            encode_type_spec(w, elem, program, ir_program, depth + 1, visiting)
+            encode_type_spec_interned(w, elem, program, ir_program, depth + 1)
         }
         ast::Type::Option(inner) => {
             w.u8(8);
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)
+            encode_type_spec_interned(w, inner, program, ir_program, depth + 1)
         }
-        ast::Type::Patch(inner) => {
-            if let ast::Type::Record(name) = inner.as_ref()
-                && !visiting.contains(name)
-                && let Some(rec) = program.records.iter().find(|r| r.name == *name)
-            {
-                visiting.insert(name.clone());
-                w.u8(10); // Patch
-                w.usize_u32(rec.fields.len())?;
-                for field in &rec.fields {
-                    w.str(&field.name)?;
-                    encode_type_spec(w, &field.ty, program, ir_program, depth + 1, visiting)?;
-                }
-                visiting.remove(name);
-                return Ok(());
-            }
+        ast::Type::Patch(_) => {
             w.u8(0); // Any
             Ok(())
         }
         ast::Type::Record(name) => {
-            if ir_program.scalars.contains_key(name) || program.scalars.contains_key(name) {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
                 w.u8(6); // Scalar
                 return w.str(name);
-            }
-            if let Some(u) = program.unions.iter().find(|u| u.name == *name) {
-                if !visiting.insert(name.clone()) {
-                    w.u8(0);
-                    return Ok(());
-                }
-                w.u8(11); // Union
-                w.usize_u32(u.variants.len())?;
-                for (vname, payload) in &u.variants {
-                    w.str(vname)?;
-                    match payload {
-                        None => w.u8(1), // Null
-                        Some(payload_ty) => {
-                            encode_type_spec(
-                                w,
-                                payload_ty,
-                                program,
-                                ir_program,
-                                depth + 1,
-                                visiting,
-                            )?;
-                        }
-                    }
-                }
-                visiting.remove(name);
-                return Ok(());
-            }
-            if let Some(rec) = program.records.iter().find(|r| r.name == *name) {
-                if !visiting.insert(name.clone()) {
-                    w.u8(0);
-                    return Ok(());
-                }
-                w.u8(9); // Record
-                w.usize_u32(rec.fields.len())?;
-                for field in &rec.fields {
-                    w.str(&field.name)?;
-                    encode_type_spec(w, &field.ty, program, ir_program, depth + 1, visiting)?;
-                }
-                visiting.remove(name);
-                return Ok(());
             }
             if name == "HostProblem" {
                 return encode_host_problem_type(w);
@@ -914,7 +1683,7 @@ fn encode_type_spec(
             w.u8(11); // Union
             w.usize_u32(4)?;
             w.str("Returned")?;
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)?;
+            encode_type_spec_interned(w, inner, program, ir_program, depth + 1)?;
             w.str("Failed")?;
             encode_host_problem_type(w)?;
             w.str("Unknown")?;
@@ -929,7 +1698,7 @@ fn encode_type_spec(
             w.str("Pending")?;
             w.u8(1); // Null
             w.str("Ready")?;
-            encode_type_spec(w, inner, program, ir_program, depth + 1, visiting)?;
+            encode_type_spec_interned(w, inner, program, ir_program, depth + 1)?;
             w.str("Failed")?;
             encode_host_problem_type(w)?;
             w.str("Cancelled")?;
@@ -951,24 +1720,330 @@ fn encode_type_spec(
     }
 }
 
+/// Counts the inline `TypeSpec` nodes that `encode_type_spec_inline` would emit for `ty`,
+/// short-circuiting and returning `false` as soon as `*nodes` exceeds `limit`.
+fn count_inline_type_spec_nodes(
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+    nodes: &mut usize,
+    limit: usize,
+) -> bool {
+    *nodes += 1;
+    if *nodes > limit {
+        return false;
+    }
+    if depth >= MAX_TYPE_SPEC_DEPTH {
+        return true;
+    }
+    match ty {
+        ast::Type::Null
+        | ast::Type::Bool
+        | ast::Type::Number
+        | ast::Type::Text
+        | ast::Type::Asset(_)
+        | ast::Type::Document
+        | ast::Type::DocumentValue
+        | ast::Type::DocText
+        | ast::Type::Never
+        | ast::Type::ElementRef(_)
+        | ast::Type::Anchor
+        | ast::Type::Form(_)
+        | ast::Type::Submission(_)
+        | ast::Type::Issue(_)
+        | ast::Type::Flags(_)
+        | ast::Type::QueryEntry(_)
+        | ast::Type::Application(_)
+        | ast::Type::Abstract(_, _) => true,
+        ast::Type::List(elem) => count_inline_type_spec_nodes(
+            elem,
+            program,
+            ir_program,
+            depth + 1,
+            visiting,
+            nodes,
+            limit,
+        ),
+        ast::Type::Option(inner) => count_inline_type_spec_nodes(
+            inner,
+            program,
+            ir_program,
+            depth + 1,
+            visiting,
+            nodes,
+            limit,
+        ),
+        ast::Type::Patch(inner) => {
+            if let ast::Type::Record(name) = inner.as_ref()
+                && !visiting.contains(name)
+                && let Some(rec) = program.records.iter().find(|r| r.name == *name)
+            {
+                visiting.insert(name.clone());
+                for field in &rec.fields {
+                    if !count_inline_type_spec_nodes(
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                        limit,
+                    ) {
+                        visiting.remove(name);
+                        return false;
+                    }
+                }
+                visiting.remove(name);
+            }
+            true
+        }
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                return true;
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                if !visiting.insert(name.clone()) {
+                    return true;
+                }
+                for (_, payload) in &variants {
+                    match payload {
+                        None => {
+                            *nodes += 1;
+                            if *nodes > limit {
+                                visiting.remove(name);
+                                return false;
+                            }
+                        }
+                        Some(payload_ty) => {
+                            if !count_inline_type_spec_nodes(
+                                payload_ty,
+                                program,
+                                ir_program,
+                                depth + 1,
+                                visiting,
+                                nodes,
+                                limit,
+                            ) {
+                                visiting.remove(name);
+                                return false;
+                            }
+                        }
+                    }
+                }
+                visiting.remove(name);
+                return true;
+            }
+            if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                if !visiting.insert(name.clone()) {
+                    return true;
+                }
+                for field in &rec.fields {
+                    if !count_inline_type_spec_nodes(
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                        limit,
+                    ) {
+                        visiting.remove(name);
+                        return false;
+                    }
+                }
+                visiting.remove(name);
+                return true;
+            }
+            if name == "HostProblem" {
+                *nodes += 2;
+                return *nodes <= limit;
+            }
+            if name == "RequestReceipt" {
+                *nodes += 1;
+                return *nodes <= limit;
+            }
+            true
+        }
+        ast::Type::Outcome(inner) => {
+            *nodes += 6;
+            if *nodes > limit {
+                return false;
+            }
+            count_inline_type_spec_nodes(
+                inner,
+                program,
+                ir_program,
+                depth + 1,
+                visiting,
+                nodes,
+                limit,
+            )
+        }
+        ast::Type::Snapshot(inner) => {
+            *nodes += 5;
+            if *nodes > limit {
+                return false;
+            }
+            count_inline_type_spec_nodes(
+                inner,
+                program,
+                ir_program,
+                depth + 1,
+                visiting,
+                nodes,
+                limit,
+            )
+        }
+    }
+}
+
+/// Returns `true` when every operation schema fits within `INLINE_OP_SPEC_SOFT_LIMIT`
+/// individually and the aggregate across all operations fits within
+/// `INLINE_OP_SPEC_AGGREGATE_LIMIT`, preserving byte-identical legacy WIR v5–v8 output.
+fn operations_fit_inline(
+    operations: &[(&str, OperationKind, &[Invalidation], &ast::Type)],
+    program: &ast::Program,
+    ir_program: &ir::Program,
+) -> bool {
+    let mut aggregate_nodes = 0usize;
+    let mut visiting = BTreeSet::new();
+    for (_, kind, _, output_ty) in operations {
+        let remaining = INLINE_OP_SPEC_AGGREGATE_LIMIT.saturating_sub(aggregate_nodes);
+        let limit = INLINE_OP_SPEC_SOFT_LIMIT.min(remaining);
+        let mut op_nodes = 0usize;
+        visiting.clear();
+        if !count_inline_type_spec_nodes(
+            output_ty,
+            program,
+            ir_program,
+            0,
+            &mut visiting,
+            &mut op_nodes,
+            limit,
+        ) {
+            return false;
+        }
+        aggregate_nodes += op_nodes;
+        if *kind == OperationKind::Stream {
+            aggregate_nodes += op_nodes;
+            if aggregate_nodes > INLINE_OP_SPEC_AGGREGATE_LIMIT {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_compound_operation_type(
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+) -> bool {
+    match ty {
+        ast::Type::List(_)
+        | ast::Type::Option(_)
+        | ast::Type::Patch(_)
+        | ast::Type::Outcome(_)
+        | ast::Type::Snapshot(_) => true,
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                return false;
+            }
+            crate::language::builtins::variants(program, ty).is_some()
+                || program.records.iter().any(|r| r.name == *name)
+                || crate::language::builtins::record_for(program, name).is_some()
+                || name == "HostProblem"
+                || name == "RequestReceipt"
+        }
+        _ => false,
+    }
+}
+
+fn encode_operation_type_spec_shared(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    ctx: &EncodeCtx<'_>,
+) -> Result<(), Diagnostic> {
+    if is_compound_operation_type(ty, ctx.program, ctx.ir) {
+        let idx = w.intern_type_spec(ty, ctx)?;
+        w.u8(14); // Ref
+        w.u32(idx);
+        Ok(())
+    } else {
+        encode_type_spec_interned(w, ty, ctx.program, ctx.ir, 0)
+    }
+}
+
+/// Encodes an operation `output_type`/`item_type`, keeping ordinary schemas byte-identical
+/// to legacy WIR v5–v8 inline encoding while transparently falling back to WIR v9 shared
+/// `TypeSpec::Ref` encoding when per-operation or aggregate schema expansion exceeds budget.
+fn encode_operation_type_spec(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    ctx: &EncodeCtx<'_>,
+    use_shared_refs: bool,
+) -> Result<(), Diagnostic> {
+    if use_shared_refs {
+        return encode_operation_type_spec_shared(w, ty, ctx);
+    }
+    let saved = std::mem::take(&mut w.buf);
+    let mut visiting = BTreeSet::new();
+    let mut nodes = 0usize;
+    let inline_ok =
+        encode_type_spec_inline(w, ty, ctx.program, ctx.ir, 0, &mut visiting, &mut nodes);
+    let inline_bytes = std::mem::replace(&mut w.buf, saved);
+    if inline_ok? {
+        w.buf.extend_from_slice(&inline_bytes);
+        Ok(())
+    } else {
+        encode_operation_type_spec_shared(w, ty, ctx)
+    }
+}
+
 fn encode_wir_inner<'a>(
     profile: super::ValueProfile,
     ir_program: &ir::Program,
     program: &ast::Program,
+    tables: Option<&crate::values::formatting::Tables>,
     operations: impl ExactSizeIterator<
         Item = (&'a str, OperationKind, &'a [Invalidation], &'a ast::Type),
     >,
 ) -> Result<Vec<u8>, Diagnostic> {
     let mut w = BinWriter::new();
+    let ctx = EncodeCtx {
+        program,
+        ir: ir_program,
+    };
+    let operations: Vec<_> = operations.collect();
 
     // 1. scalars: Vec<(str, ScalarSpec)>
-    w.usize_u32(ir_program.scalars.len())?;
+    let extra_scalars = collect_conversion_builtin_scalars(ir_program, program, &operations);
+    w.usize_u32(ir_program.scalars.len() + extra_scalars.len())?;
     for (name, spec) in &ir_program.scalars {
+        w.str(name)?;
+        encode_scalar(&mut w, spec)?;
+    }
+    for (name, spec) in &extra_scalars {
         w.str(name)?;
         encode_scalar(&mut w, spec)?;
     }
 
     // 2. operations: Vec<OpSpec> (WIR1 v5 includes checked output_type & item_type)
+    let use_shared_op_specs = !operations_fit_inline(&operations, program, ir_program);
     let mut op_kinds: BTreeMap<&str, u8> = BTreeMap::new();
     w.usize_u32(operations.len())?;
     for (name, kind, invalidates, output_ty) in operations {
@@ -982,20 +2057,11 @@ fn encode_wir_inner<'a>(
         })?;
         // output_type: Option<TypeSpec>
         w.u8(1);
-        let mut visiting = BTreeSet::new();
-        encode_type_spec(&mut w, output_ty, program, ir_program, 0, &mut visiting)?;
+        encode_operation_type_spec(&mut w, output_ty, &ctx, use_shared_op_specs)?;
         // item_type: Option<TypeSpec> (set for OP_STREAM, else None)
         if kind == OperationKind::Stream {
             w.u8(1);
-            let mut item_visiting = BTreeSet::new();
-            encode_type_spec(
-                &mut w,
-                output_ty,
-                program,
-                ir_program,
-                0,
-                &mut item_visiting,
-            )?;
+            encode_operation_type_spec(&mut w, output_ty, &ctx, use_shared_op_specs)?;
         } else {
             w.u8(0);
         }
@@ -1014,7 +2080,7 @@ fn encode_wir_inner<'a>(
     w.slice(&ir_program.functions, |w, func| {
         w.str(&func.name)?;
         w.slice(&func.parameters, |w, p| w.str(&p.name))?;
-        encode_expr(w, &func.body)
+        encode_expr(w, &ctx, &func.body)
     })?;
 
     // 5. actors: Vec<Actor>
@@ -1042,7 +2108,7 @@ fn encode_wir_inner<'a>(
         // derived: Vec<(str, Expr)>
         w.slice(&actor.derived, |w, d| {
             w.str(&d.name)?;
-            encode_expr(w, &d.value)
+            encode_expr(w, &ctx, &d.value)
         })?;
 
         // resources: Vec<Resource>
@@ -1052,9 +2118,9 @@ fn encode_wir_inner<'a>(
             let kind = op_kinds.get(res.operation.as_str()).copied().unwrap_or(0);
             w.u8(kind);
             w.opt(res.query.as_ref(), |w, q| w.str(q))?;
-            encode_expr(w, &res.argument)?;
-            w.opt(res.when.as_ref(), encode_expr)?;
-            w.opt(res.watch.as_ref(), encode_expr)?;
+            encode_expr(w, &ctx, &res.argument)?;
+            w.opt(res.when.as_ref(), |w, e| encode_expr(w, &ctx, e))?;
+            w.opt(res.watch.as_ref(), |w, e| encode_expr(w, &ctx, e))?;
             w.opt(res.ready.as_ref(), |w, r| w.str(r))?;
             w.opt(res.options.family.as_ref(), |w, fam| {
                 w.str(&fam.key)?;
@@ -1092,7 +2158,7 @@ fn encode_wir_inner<'a>(
         w.slice(&actor.interactions, |w, inter| {
             w.str(&inter.name)?;
             w.str(&inter.action)?;
-            encode_expr(w, &inter.accept)
+            encode_expr(w, &ctx, &inter.accept)
         })?;
 
         // actions
@@ -1102,11 +2168,11 @@ fn encode_wir_inner<'a>(
             w.u8(concurrency_code(act.concurrency));
             w.u8(lifetime_code(act.lifetime));
             w.slice(&act.parameters, |w, p| w.str(&p.name))?;
-            w.slice(&act.body, encode_stmt)
+            w.slice(&act.body, |w, s| encode_stmt(w, &ctx, s))
         })?;
 
         // view: Vec<Node>
-        w.slice(&actor.view, encode_node)
+        w.slice(&actor.view, |w, n| encode_node(w, &ctx, n))
     })?;
 
     // 6. style_params: Vec<(str, str, f64, f64)> (WIR v7 per-parameter [min, max] bounds)
@@ -1129,7 +2195,37 @@ fn encode_wir_inner<'a>(
         w.f64(max)?;
     }
 
-    w.finish(profile)
+    let include_zones = w.uses_zone_tables && tables.is_some_and(|t| !t.zones.is_empty());
+    let needs_v9 = !w.type_table.is_empty() || include_zones;
+    if needs_v9 {
+        // 7. type_table: Vec<TypeSpec> (WIR v9 deduplicated conversion schemas)
+        let types = std::mem::take(&mut w.type_table);
+        w.usize_u32(types.len())?;
+        for encoded_ty in types {
+            w.buf.extend_from_slice(&encoded_ty);
+        }
+        // 8. zone_start_utc, zone_end_utc, zone_tables (WIR v9 pinned TZ transition tables)
+        if include_zones && let Some(tbl) = tables {
+            w.i64(tbl.start);
+            w.i64(tbl.end);
+            w.usize_u32(tbl.zones.len())?;
+            for (name, zt) in &tbl.zones {
+                w.str(name)?;
+                w.i32(zt.initial_offset);
+                w.slice(&zt.transitions, |w, t| {
+                    w.i64(t.at);
+                    w.i32(t.offset);
+                    Ok(())
+                })?;
+            }
+        } else {
+            w.i64(0);
+            w.i64(0);
+            w.u32(0);
+        }
+    }
+
+    w.finish(profile, needs_v9)
 }
 
 /// Encodes directly from typed `crate::ir::Program`, `crate::ast::Program`, and
@@ -1143,6 +2239,7 @@ pub fn encode_wir(
         super::ValueProfile::Bounded,
         ir_program,
         program,
+        program.formatting.as_ref().map(|p| &p.artifact.tables),
         policy.operations.iter().map(|(name, op)| {
             (
                 name.as_str(),
@@ -1169,10 +2266,18 @@ pub(super) fn encode_with_profile(
     checked: &Checked<'_>,
     profile: super::ValueProfile,
 ) -> Result<Vec<u8>, Diagnostic> {
+    let tables = checked.formatting.as_ref().map(|a| &a.tables).or_else(|| {
+        checked
+            .program
+            .formatting
+            .as_ref()
+            .map(|p| &p.artifact.tables)
+    });
     encode_wir_inner(
         profile,
         &checked.ir,
         &checked.program,
+        tables,
         checked.authority.operations.iter().map(|(name, op)| {
             (
                 name.as_str(),
@@ -1190,4 +2295,127 @@ pub(super) fn encode_with_profile(
 /// backend and showcase/prototype tooling.
 pub fn encode_program(checked: &Checked<'_>) -> Result<Vec<u8>, Diagnostic> {
     encode_checked(checked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser;
+
+    fn dummy_expr(kind: ir::ExprKind, ty: ast::Type) -> ir::Expr {
+        ir::Expr {
+            origins: Vec::new(),
+            kind,
+            ty,
+            span: ast::Span::default(),
+            dependencies: ir::DepMap::default(),
+            computed_fields: ir::NameSet::default(),
+            derived_depth: 0,
+            evaluation_depth: 0,
+        }
+    }
+
+    #[test]
+    fn collect_node_conversion_scalars_walks_host_event_policy_and_activation() {
+        let program = parser::parse(
+            r#"
+app "HostEventScalars" {
+  layout workspace;
+  actor main {
+    view { <p>{"ok"}</p> }
+  }
+}
+"#,
+        )
+        .expect("parse stub program");
+        let ir_program = ir::Program {
+            runtime_limits: BTreeMap::new(),
+            provider_bindings: BTreeMap::new(),
+            functions: Vec::new(),
+            span: ast::Span::default(),
+            sources: BTreeMap::new(),
+            scalars: BTreeMap::new(),
+            schema_version: ir::SCHEMA_VERSION,
+            base_schema_version: ir::SCHEMA_VERSION,
+            components: Vec::new(),
+            actors: Vec::new(),
+        };
+
+        let policy_call = dummy_expr(
+            ir::ExprKind::Call("$parse:Rounding".to_owned(), Vec::new()),
+            ast::Type::Bool,
+        );
+        let stop_expr = dummy_expr(
+            ir::ExprKind::Literal(ast::Value::Bool(false)),
+            ast::Type::Bool,
+        );
+        let activation_arg = dummy_expr(
+            ir::ExprKind::Call("$parse:Rounding".to_owned(), Vec::new()),
+            ast::Type::Text,
+        );
+
+        let host_policy_only = ir::Node::Host {
+            span: ast::Span::default(),
+            origins: Vec::new(),
+            operation: "host_op".to_owned(),
+            argument: dummy_expr(ir::ExprKind::Literal(ast::Value::Null), ast::Type::Null),
+            event: Box::new(ir::Event {
+                span: ast::Span::default(),
+                activation: None,
+                policy: Some(Box::new([policy_call, stop_expr])),
+                payload: ast::Type::Null,
+                action: "on_host".to_owned(),
+                arguments: Vec::new(),
+            }),
+            reference: None,
+            attributes: BTreeMap::new(),
+        };
+        let mut policy_out = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        collect_node_conversion_scalars(
+            &[host_policy_only],
+            &program,
+            &ir_program,
+            &mut policy_out,
+            &mut visited,
+        );
+        assert!(
+            policy_out.contains_key("Rounding"),
+            "built-in scalar referenced only in Node::Host event.policy must be collected"
+        );
+
+        let host_activation_only = ir::Node::Host {
+            span: ast::Span::default(),
+            origins: Vec::new(),
+            operation: "host_op".to_owned(),
+            argument: dummy_expr(ir::ExprKind::Literal(ast::Value::Null), ast::Type::Null),
+            event: Box::new(ir::Event {
+                span: ast::Span::default(),
+                activation: Some(ir::Activation {
+                    operation: "act_op".to_owned(),
+                    argument: activation_arg,
+                    output: ast::Type::Null,
+                }),
+                policy: None,
+                payload: ast::Type::Null,
+                action: "on_host".to_owned(),
+                arguments: Vec::new(),
+            }),
+            reference: None,
+            attributes: BTreeMap::new(),
+        };
+        let mut activation_out = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        collect_node_conversion_scalars(
+            &[host_activation_only],
+            &program,
+            &ir_program,
+            &mut activation_out,
+            &mut visited,
+        );
+        assert!(
+            activation_out.contains_key("Rounding"),
+            "built-in scalar referenced only in Node::Host event.activation must be collected"
+        );
+    }
 }

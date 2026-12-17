@@ -117,6 +117,159 @@ Named scalars retain exact domains. `Money(raw_text)` returns `option<Money>`;
 through an optional result, and `compare(a, b)` compares exact values without
 converting them to floating point.
 
+### Explicit type conversions (Tiers 1–3)
+
+External providers and wire schemas often expose named scalars such as `Int32`,
+`Int64`, `Money`, `NoteBody`, `Day`, `Moment`, or `Payload` (`json`). Because
+Wodget never performs implicit coercion or unchecked casts, use the deterministic
+Tier 1–3 conversions to bridge between native primitives (`number`, `text`,
+`bool`) and named scalars across both the WebAssembly and Classic JS targets.
+
+#### Tier 1: Primitives and exact numeric scalars
+
+- **Strict primitive parsing and truncation:**
+  - `number(t)` parses `text` or a named text scalar using the strict finite JSON
+    number grammar (`-0` normalizes to `0`), returning `option<number>`.
+    `number(n)` on a `number` is the identity.
+  - `bool(t)` parses `"true"` or `"false"` (from `text` or named text) into
+    `option<bool>`.
+  - `trunc(n)` truncates a finite `number` toward zero (`-0` normalizes to `0`).
+- **Exact vs. approximate scalar-to-`number`:**
+  - `number(x)` is infallible only when the source is guaranteed lossless in
+    IEEE-754 binary64: `integer` scalars with `bits <= 32` (such as `Int32`) or
+    scale-0 `decimal` scalars with `precision <= 15`.
+  - Calling `number(x)` on a 64-bit integer (`Int64`) or scaled/wide decimal
+    (`Money`) is a compile-time `TYPE` error. Choose explicitly between:
+    - `exact_number(x) -> option<number>`, which succeeds only if the value is
+      representable without rounding: integers and integer-valued decimals must
+      satisfy the exact IEEE-754 safe-integer bound (`|n| <= 2^53 - 1`), and
+      fractional decimals must be exact dyadic rationals (such as `0.25`)
+      representable in binary64, and
+    - `approx_number(x) -> number`, which converts using IEEE-754
+      round-to-nearest-even. Decimals passed to `approx_number` must satisfy
+      `precision - scale <= 308` at compile time, guaranteeing a finite
+      binary64 result without overflow to `Infinity`.
+- **Constructing and widening numeric scalars:**
+  - `Int32(n)` converts a finite integral `number` to `option<Int32>` (for
+    64-bit integer targets, `|n| <= 2^53 - 1` is also required).
+  - Integer-to-integer `DstInt(src)` is infallible when the target range covers
+    the source (e.g., `Int32(i8) -> Int32`) and returns `option<DstInt>` when
+    narrowing or changing signedness (e.g., `Int8(i32) -> option<Int8>`).
+  - Integer-to-decimal `Dec(src)` is infallible when
+    `dst_precision - dst_scale >= int_max_digits(src)` and returns `option<Dec>`
+    otherwise.
+  - Decimal widening `BigMoney(m)` is infallible when `dst_scale >= src_scale`
+    and `dst_precision - dst_scale >= src_precision - src_scale`. Narrowing or
+    rescaling a decimal requires `rescale`.
+- **Explicit rounding (`Rounding`):** Conversions that can discard fractional
+  precision take an explicit `Rounding` value (`"half_even"`, `"half_up"`,
+  `"down"`, or `"exact"`):
+  - `Money::from_number(n, rounding) -> option<Money>` (exact binary64 expansion
+    rounded directly to target scale)
+  - `Money::rescale(other_dec, rounding) -> option<Money>`
+  - `Int32::from_decimal(money, rounding) -> option<Int32>`
+
+#### Tier 2: Lenient parsing, formatting, safe text narrowing, and dates/instants
+
+- **Lenient human-input parsing:** Unlike strict canonical `Int32(s)` /
+  `Money(s)`, associated `parse` methods trim ASCII whitespace, allow leading
+  `+`/`-` and leading zeros, and normalize `-0`:
+  - `Int32::parse(s) -> option<Int32>`
+  - `Money::parse(s) -> option<Money>` (pads shorter/omitted fractions; rejects
+    excess fractional digits)
+  - `Money::parse_rounded(s, rounding) -> option<Money>` (rounds excess
+    fractional digits under `rounding`)
+- **Fixed-point and UIX-13 number formatting:**
+  - `to_fixed(n, digits) -> option<text>` renders a finite `number` with
+    `0..=20` fractional digits using `half_even` rounding.
+  - `format_number(n, DecimalFormat { ... }) -> text` (`web-uix-1` only) formats
+    a native `number` directly using UIX-13 `DecimalFormat` options (avoiding
+    double rounding and folding constant calls at compile time).
+- **Safe text narrowing:** `text(x)` converts `text`, `number`, `bool`, or any
+  named scalar to ordinary `text` (`4096` UTF-8 bytes) and rejects at runtime
+  if a large scalar (such as `NoteBody`) exceeds that bound. Use
+  `try_text(x) -> option<text>` to return `null` instead when the UTF-8 length
+  exceeds `4096` bytes.
+- **Dates and instants:**
+  - `epoch_ms(moment) -> number` returns Unix epoch milliseconds (flooring
+    sub-millisecond digits); `Moment::from_epoch_ms(ms) -> option<Moment>`
+    accepts `number` or a 64-bit integer scalar within years `0001..=9999`.
+  - UTC conversions: `Day::from_instant_utc(moment) -> Day` and
+    `Moment::from_date_utc(day) -> Moment`.
+  - Zone-aware conversions (`web-uix-1`, over pinned `Zone` transition tables):
+    `Day::from_instant(moment, zone) -> option<Day>` and
+    `Moment::from_date(day, zone) -> option<Moment>` (matching `Date::from_instant(ts, zone) -> option<Date>`
+    and `Instant::from_date(d, zone) -> option<Instant>`). Fixed offsets
+    (`"utc"` and `[+-]HH:MM`) operate across the full `0001..=9999` calendar
+    range and return `null` on year `0000`/`10000` overflow. IANA policy zones
+    operate over the pinned transition window (`1900-01-01..2101-01-01`),
+    returning `null` outside that window or when local midnight falls in a DST
+    spring-forward gap, and selecting the earlier UTC instant on a DST
+    fall-back overlap.
+  - Calendar parts: `date_parts(day) -> DateParts` returns
+    `{ year: number, month: number, day: number, weekday: number }` with ISO
+    weekday `1` (Monday) through `7` (Sunday); `Day::from_parts(y, m, d)`
+    returns `option<Day>`.
+
+#### Tier 3: Radix, Unicode code points, and typed JSON
+
+- **Radix integers (`2`, `8`, `10`, `16`):**
+  - `Int32::parse_radix(s, radix) -> option<Int32>` parses strict digits with an
+    optional leading `-` (no `0x`/`0b` prefix or whitespace).
+  - `format_radix(x, radix) -> option<text>` formats a finite safe-integer
+    `number` or any integer scalar in base `2`, `8`, `10`, or `16` (lowercase
+    hex).
+- **Unicode scalar values:** `code_point_at(s, idx) -> option<number>` returns
+  the Unicode scalar value at 0-based scalar index `idx`;
+  `from_code_point(cp) -> option<text>` converts `0..=0x10FFFF` (rejecting
+  surrogates `0xD800..=0xDFFF`) to 1-character `text`.
+- **Typed JSON (JSON-wire subset):**
+  - `decode_json::<T>(payload) -> option<T>` parses a `json` scalar against an
+    explicit target type `T` in the **JSON-wire subset** (closed wire
+    primitives, non-table named scalars, lists, options, records, unions, and
+    patches), rejecting top-level `option<T>`.
+  - `Payload::encode(value) -> option<Payload>` (i.e., `Json::encode`) encodes
+    any value in the **JSON-wire subset** (including top-level `option<T>`)
+    into a validated `json` scalar.
+  - Both operations exclude `Zone`, `CurrencyCode`, `Document`, `DocText`,
+    `DocumentValue`, `Anchor`, `ElementRef`, `Asset`,
+    `Form`/`Submission`/`Issue`/`Flags`, and
+    `Outcome`/`Snapshot`/`QueryEntry` at compile time. Abstract generic
+    `T: Wire` parameters are checked against the JSON-wire subset at
+    monomorphization, so valid `Wire` types outside the JSON-wire subset (such
+    as `document` or `outcome<T>`) are rejected at instantiation.
+
+```wodget
+type Int32 = integer { bits: 32; signed: true; };
+type Int64 = integer { bits: 64; signed: true; };
+type Money = decimal { precision: 18; scale: 2; };
+type NoteBody = text { max_utf8_bytes: 16384; };
+type Day = date;
+type Moment = instant;
+type Payload = json;
+record LineItem { count: Int32; total: Money; }
+
+// Exact vs. approximate, explicit rounding, lenient parsing, and safe narrowing:
+fn example_amount(count: Int32, wide: Int64, rate: number, raw: text, body: NoteBody) -> option<Money> =
+  Money::from_number(number(count) * rate, Rounding::literal("half_even"));
+
+// In an actor or pure helper:
+// exact_number(wide) -> option<number>; approx_number(wide) -> number
+// Int32::parse(" +0042 ") -> option<Int32>; Money::parse(" 12.5 ") -> option<Money>
+// try_text(body) -> option<text>
+// Day::from_instant_utc(moment) -> Day; Day::from_instant(moment, zone) -> option<Day>; date_parts(day).weekday -> number
+// decode_json::<LineItem>(payload) -> option<LineItem>; Payload::encode(item) -> option<Payload>
+```
+
+**Fallback precedence:** All new conversion function names (`exact_number`,
+`approx_number`, `trunc`, `to_fixed`, `format_number`, `try_text`, `epoch_ms`,
+`date_parts`, `format_radix`, `code_point_at`, `from_code_point`,
+`decode_json`) are non-reserving, so existing author-declared `fn` definitions
+with those names keep precedence. Likewise, `DateParts` (across profiles) and
+`Rounding` (in `web-legacy`, where UIX-13 formatting types are not otherwise
+registered) are non-reserving fallback built-in types: if an app declares its
+own `DateParts` or `Rounding` type, the author's declaration wins.
+
 `length(text)` and `substring` use Unicode scalar values, not grapheme clusters.
 An empty separator in `split("😀", "")` produces one emoji value. Combining marks
 and joined emoji can still contain several scalars. No locale collation or

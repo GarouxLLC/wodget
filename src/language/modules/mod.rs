@@ -788,6 +788,18 @@ pub(crate) const COLLECTION_BUILTINS: &[&str] = &[
     "range_anchor",
     "key_anchor",
     "selection_anchor",
+    "trunc",
+    "exact_number",
+    "approx_number",
+    "try_text",
+    "to_fixed",
+    "epoch_ms",
+    "date_parts",
+    "format_radix",
+    "code_point_at",
+    "from_code_point",
+    "decode_json",
+    "format_number",
 ];
 fn valid_name(name: &str, kind: Kind) -> Result<(), Diagnostic> {
     if BUILTINS.contains(&name)

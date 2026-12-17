@@ -136,15 +136,58 @@ fn template_and_css_work_limits_are_used() {
 
 #[test]
 fn derives_above_previous_limit_can_compile() {
-    let declarations: String = (0..129)
+    let declarations: String = (0..512)
         .map(|n| format!("derive d{n}:number={n};"))
         .collect();
-    let source = SOURCE.replace("view {", &format!("{declarations}view {{"));
-    assert!(compile(&source).is_err());
+    let source = SOURCE
+        .replace("view {", &format!("{declarations}view {{"))
+        .replace("Hello", "{d511}");
+    let default = compile(&source).unwrap();
+    let err = setting("actor_derives", 511)
+        .run(|| compile(&source))
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "IR_SIZE");
+    assert!(err.message.contains("511") && err.message.contains("actor_derives"));
+    let capped = setting("actor_derives", 512)
+        .run(|| compile(&source))
+        .unwrap();
+    assert_eq!(default.files, capped.files);
+}
+
+#[test]
+fn forward_derived_chains_have_no_separate_default_cap() {
+    let mut declarations: String = (1..48)
+        .rev()
+        .map(|n| format!("derive d{n}:number=d{};", n - 1))
+        .collect();
+    declarations.push_str("derive d0:number=1;");
+    let source = SOURCE
+        .replace("view {", &format!("{declarations}view {{"))
+        .replace("Hello", "{d47}");
+    compile(&source).unwrap();
+    for (key, limit) in [("derive_depth", 32), ("resolution_depth", 40)] {
+        let err = setting(key, limit).run(|| compile(&source)).err().unwrap();
+        assert_eq!(err.code, "IR_SIZE");
+        assert!(err.message.contains(key) && err.message.contains(&limit.to_string()));
+    }
+}
+
+#[test]
+fn metadata_caps_are_independent_and_can_be_cleared() {
+    let source = SOURCE.replace("Hello", "{1 + 2}");
+    for key in ["metadata_work", "metadata_total_work"] {
+        let mut limits = setting(key, 1);
+        let err = limits.run(|| compile(&source)).err().unwrap();
+        assert_eq!(err.code, "IR_SIZE");
+        assert!(err.message.contains(key) && err.message.contains("1"));
+        limits.set(key, 0).unwrap();
+        limits.run(|| compile(&source)).unwrap();
+    }
     assert!(
-        setting("actor_derives", 129)
-            .run(|| compile(&source))
-            .is_ok()
+        CompilerLimits::default()
+            .set("resolution_depth", 0)
+            .is_err()
     );
 }
 
@@ -152,7 +195,7 @@ fn derives_above_previous_limit_can_compile() {
 fn cli_lists_effective_limits_and_rejects_bad_or_duplicate_options() {
     let bin = env!("CARGO_BIN_EXE_wodget");
     let output = Command::new(bin)
-        .args(["limits", "--limit=actors=7"])
+        .args(["limits", "--limit=actors=7", "--limit=metadata_work=0"])
         .output()
         .unwrap();
     assert!(
@@ -169,6 +212,22 @@ fn cli_lists_effective_limits_and_rejects_bad_or_duplicate_options() {
         .unwrap();
     assert_eq!(actors["value"], 7);
     assert_eq!(actors["default"], 4096);
+    for name in [
+        "actor_derives",
+        "derive_depth",
+        "metadata_work",
+        "metadata_total_work",
+    ] {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap();
+        assert_eq!(row["default"], 0);
+        assert_eq!(row["minimum"], 0);
+        assert_eq!(row["value"], 0);
+    }
     for args in [
         vec!["limits", "--limit=actors=1", "--limit=actors=2"],
         vec!["limits", "--limit=unknown=2"],
