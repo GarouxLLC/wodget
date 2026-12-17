@@ -59,7 +59,7 @@ fn hello_world_published_files_compile_and_reject_bad_assignment() {
 fn language_tour_value_component_and_template_fragments_compose() {
     let guide = include_str!("../docs/developers/language-tour.md").replace("\r\n", "\n");
     let blocks: Vec<_> = guide
-        .split("```ifc\n")
+        .split("```wodget\n")
         .skip(1)
         .map(|rest| rest.split("```").next().unwrap())
         .collect();

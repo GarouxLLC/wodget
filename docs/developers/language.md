@@ -55,7 +55,7 @@ Records with identical fields but different declarations are different types.
 
 Within an app or library:
 
-```ifc
+```wodget
 type Id = uuid;
 type Money = decimal { precision: 18; scale: 2; };
 record Company { id: Id; name: text; revenue: option<Money>; }
@@ -65,7 +65,7 @@ fn company_title(company: Company) -> text = company.name;
 
 In an actor, literal initializers are contextual:
 
-```ifc
+```wodget
 state selected: option<Company> = null;
 state choice: Selection = {tag: "Empty", value: null};
 state amount: Money = "12.50";
@@ -78,7 +78,7 @@ variant. `match (choice)` handles each variant with a named arm or a default arm
 Payload bindings exist only within their arm. Record fields cannot be omitted or
 spread from arbitrary objects.
 
-```ifc
+```wodget
 fn display(selection: Selection) -> text = match (selection) {
   CompanySelected(company) => company.name;
   _ => "Nothing selected";
@@ -130,7 +130,7 @@ application identities; they are not user authentication claims.
 
 Inside an actor:
 
-```ifc
+```wodget
 state query: text = "";
 derive normalized: text = lower_ascii(trim(query));
 derive can_search: bool = length(normalized) >= 2;
@@ -144,7 +144,7 @@ Evaluation is pure; a derive cannot fetch data or mutate state.
 `set path = expression;` replaces admitted local state. A fresh update explicitly
 reads the value at the time that statement executes:
 
-```ifc
+```wodget
 update messages using current => append(current, accepted_message);
 ```
 
@@ -157,7 +157,7 @@ See [the tutorial](tutorial.md) for shared stores and updates.
 
 Functions have explicit typed parameters, a result type and an expression body:
 
-```ifc
+```wodget
 fn display_name(first: text, last: text) -> text = first + " " + last;
 fn twice(value: number) -> number = value * 2;
 ```
@@ -171,7 +171,7 @@ Collections compose with pure operations such as `map`, `filter`, `find`, `any`,
 `all`, `append`, `reverse`, `take`, `drop`, `item_at`, `map_indexed`, `zip_with`,
 `take_while`, `drop_while`, `chunk`, `flatten`, `sort_by`, `distinct_by`, `fold` and `join`:
 
-```ifc
+```wodget
 derive visible: list<Company> = filter(companies, company => contains(company.name, query));
 derive titles: list<text> = map(visible, company => company_title(company));
 derive summary: text = join(titles, "\n");
@@ -202,7 +202,7 @@ over a captured list; it is not an unrestricted loop construct (see
 
 Use familiar native elements with typed dynamic expressions:
 
-```ifc
+```wodget
 view {
   <section class="results">
     <label for="query">Search</label>
@@ -252,7 +252,7 @@ for domain identity. Duplicate keys reject instead of defining ambiguous reuse.
 A component can have typed read-only props, instance-local state, local actions,
 typed output events and slots. It does not create an actor or obtain capabilities.
 
-```ifc
+```wodget
 component Counter {
   prop title: text;
   event choose: number;
@@ -282,7 +282,7 @@ Ordinary slot content uses the caller's lexical scope. Named fills select outlet
 The experimental `web-uix-1` profile additionally supports reactive prop defaults,
 optional prop omission, typed slot parameters, required fills and fallback content:
 
-```ifc
+```wodget
 slot item(row: Row) required;
 ```
 
@@ -303,7 +303,7 @@ Explicit generic records, unions, functions, components and behaviors are implem
 Shared local-host writes use `invoke capability(value);`. Query/mutation calls can
 be awaited in actions:
 
-```ifc
+```wodget
 action save(request: Edit) concurrency drop lifetime actor {
   await settled outcome = update_record(request);
   match (outcome) {
@@ -348,7 +348,7 @@ Statements are sequential, not atomic as a group. Use `await settled` outcomes w
 Actions (in actors, components, or behaviors) support bounded sequential
 iteration over a captured `list<T>` with `for ... in ... limit ...`:
 
-```ifc
+```wodget
 action publish_batch(items: list<text>) {
   if (length(items) <= 20) {
     for item in items limit 20 {
@@ -378,7 +378,7 @@ action publish_batch(items: list<text>) {
 
 Inside an actor with an approved `list_companies` query:
 
-```ifc
+```wodget
 resource results: Page = list_companies(Search { query: query })
   when length(query) >= 2;
 derive rows: list<Company> = value_or(results.data, Page { items: [] }).items;
@@ -444,7 +444,7 @@ approved capability; behaviors cannot capture arbitrary caller/shared state.
 
 Use named exports/imports, aliases and explicit re-exports:
 
-```ifc
+```wodget
 // In a library:
 export record Item { id: text; title: text; }
 export fn item_title(item: Item) -> text = item.title;

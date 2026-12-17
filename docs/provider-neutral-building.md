@@ -31,7 +31,7 @@ non-bundle file is never replaced by this command.
 are relative to `MATERIAL_ROOT` and use the existing contained snapshot loader;
 imports, network downloads and compilation-time provider execution are absent.
 Neutral builds select an optional `application_base` in `BUILD`, not through the
-standalone `--application-base` CLI flag. It defaults to `/` and uses IFC's existing
+standalone `--application-base` CLI flag. It defaults to `/` and uses Wodget's existing
 `ApplicationBase` grammar for every neutral target. The compiler retains the
 location in `application.json` and applies it to navigation. Preserve the module's
 relative asset/material layout.

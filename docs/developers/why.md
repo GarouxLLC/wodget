@@ -91,7 +91,7 @@ has to catch it.
 
 In Wodget the same actor requests two capabilities by name:
 
-```ifc example=benefits-intake
+```wodget example=benefits-intake
 actor intake {
   uses store_ssn,
   post_status;

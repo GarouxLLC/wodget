@@ -26,7 +26,7 @@ must hold one 2,048-byte receipt. Aggregate evidence replay work uses u64, inclu
 its default remains 64 MiB. Ordered-list starts retain the seven-digit Markdown
 grammar maximum.
 
-Overrides are builder/operator inputs, never IFC declarations or browser input.
+Overrides are builder/operator inputs, never Wodget declarations or browser input.
 They do not grant capabilities, weaken ownership checks, allow recursive
 schemas/functions, alter transfer operations, or turn exhausted work into a
 successful analysis. Provider contract limits and approvals remain independently

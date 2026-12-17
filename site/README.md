@@ -65,7 +65,7 @@ flow contract that keeps the typed name off its board), Benefits
 intake (`examples/pii-flow`, with its flow contract) and the tutorial's
 Notebook and noticeboard (`examples/developer-guide`, which also compiles
 `ui/panel.wodget`). `EXAMPLES` in `src/playground.rs` lists them; the build reads
-their files from the repository. A guide snippet fenced as `ifc example=KEY`
+their files from the repository. A guide snippet fenced as `wodget example=KEY`
 must be an excerpt of that example's `app.wodget`, and the page links it to the
 playground.
 
@@ -159,7 +159,7 @@ same component, compiled on its own into `play/flow/`.
 ### Live demos in the guide
 
 A fenced block whose info string includes `demo=NAME`, for example
-`` ```ifc demo=tabs ``, renders as usual and is followed by the compiled demo
+`` ```wodget demo=tabs ``, renders as usual and is followed by the compiled demo
 `examples/components/NAME.wodget`, running in a frame. Repository hosts ignore
 the extra word and just highlight the code. The snippet must be an excerpt of
 that demo file: consecutive lines, allowing one consistent extra indentation.
@@ -300,7 +300,7 @@ GitHub works on the site.
 drawn as static SVG from top to bottom, with a text list of the edges. Edge
 labels, subgraphs, styles and other shapes are rejected.
 
-Code is highlighted for Wodget (`ifc` or `wodget` fences), JSON, Rust and
+Code is highlighted for Wodget (`wodget` or legacy `ifc` fences), JSON, Rust and
 JavaScript. The highlighter only colours tokens; it does not parse programs.
 
 ## What is published
