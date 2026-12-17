@@ -2929,3 +2929,103 @@ fn wir_record_fields_are_sorted_to_match_classic_js_json_order() {
         "WIR TypeSpec for ZFirst must emit fields in sorted order (a before z)"
     );
 }
+
+#[test]
+fn repeated_operation_schemas_deduplicate_across_program() {
+    // Reproduce 600 queries across 10 actors sharing an 11-level binary record DAG:
+    // each single operation is ~2,047 inline nodes (< 4,096), so a per-operation counter
+    // alone would emit > 16 MiB and fail to load in the WASM runtime. With aggregate
+    // operation schema budgeting, all 600 queries share TypeSpec::Ref entries and stay tiny.
+    let build_source = |levels: usize, actors: usize, queries_per_actor: usize| -> String {
+        let mut src = String::from("app \"ManyOpsSharedSchema\" {\n  layout workspace;\n");
+        src.push_str("  record L0 { leaf: text; }\n");
+        for lvl in 1..levels {
+            let prev = lvl - 1;
+            src.push_str(&format!("  record L{lvl} {{ a: L{prev}; b: L{prev}; }}\n"));
+        }
+        let top = format!("L{}", levels - 1);
+        let total = actors * queries_per_actor;
+        for q in 0..total {
+            src.push_str(&format!("  capability q{q} query(text) -> {top};\n"));
+        }
+        for a in 0..actors {
+            let actor_name = if a == 0 {
+                "main".to_owned()
+            } else {
+                format!("worker{a}")
+            };
+            src.push_str(&format!("  actor {actor_name} {{\n"));
+            let start = a * queries_per_actor;
+            let end = start + queries_per_actor;
+            for q in start..end {
+                src.push_str(&format!("    uses q{q};\n"));
+            }
+            for q in start..end {
+                src.push_str(&format!("    resource r{q}: {top} = q{q}(\"1\");\n"));
+            }
+            src.push_str("    view { <p>");
+            for q in start..end {
+                src.push_str(&format!("{{text(has_value(r{q}.data))}}"));
+            }
+            src.push_str("</p> }\n  }\n");
+        }
+        src.push_str("}\n");
+        src
+    };
+
+    // 11 levels × 600 queries (10 actors × 60 queries): triggers aggregate deduplication.
+    let src_11 = build_source(11, 10, 60);
+    let prog_11 = parser::parse(&src_11).expect("parse 11-level 600-query app");
+    let pol_11 = empty_policy(&prog_11);
+    let bundle_11 = compile_wasm(
+        &src_11,
+        &pol_11,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile_wasm 11-level 600-query app");
+    let (ver_11, _, _) = read_wir_header(&bundle_11.app_wir);
+    assert_eq!(
+        ver_11, WIR_CONV_VERSION,
+        "aggregate-deduplicated operations must emit WIR v9"
+    );
+    assert!(
+        bundle_11.app_wir.len() < 262_144,
+        "600 queries sharing 11-level schema must stay compact (< 256 KiB), got {} bytes",
+        bundle_11.app_wir.len()
+    );
+
+    // 12 levels × 600 queries: comparable compact size (no size cliff between 11 and 12).
+    let src_12 = build_source(12, 10, 60);
+    let prog_12 = parser::parse(&src_12).expect("parse 12-level 600-query app");
+    let pol_12 = empty_policy(&prog_12);
+    let bundle_12 = compile_wasm(
+        &src_12,
+        &pol_12,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile_wasm 12-level 600-query app");
+    assert!(
+        bundle_12.app_wir.len() < 262_144,
+        "600 queries sharing 12-level schema must stay compact (< 256 KiB), got {} bytes",
+        bundle_12.app_wir.len()
+    );
+
+    // Small app with 4 queries sharing a 3-level schema fits inline -> stays legacy WIR v7.
+    let src_small = build_source(3, 1, 4);
+    let prog_small = parser::parse(&src_small).expect("parse small shared-schema app");
+    let pol_small = empty_policy(&prog_small);
+    let bundle_small = compile_wasm(
+        &src_small,
+        &pol_small,
+        Profile::Legacy,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile_wasm small shared-schema app");
+    let (ver_small, _, _) = read_wir_header(&bundle_small.app_wir);
+    assert_eq!(
+        ver_small, WIR_VERSION,
+        "small app fitting within aggregate inline budget must preserve legacy WIR v7"
+    );
+}

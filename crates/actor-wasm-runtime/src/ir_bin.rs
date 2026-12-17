@@ -1564,12 +1564,40 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
     })
 }
 
+/// Collects every `TypeSpec::Ref(target)` reachable directly within `ty` without
+/// traversing through `type_table`. Iterative so it never overflows the call stack.
+fn collect_direct_type_refs(ty: &TypeSpec, out: &mut Vec<usize>) {
+    let mut stack = vec![ty];
+    while let Some(node) = stack.pop() {
+        match node {
+            TypeSpec::Any
+            | TypeSpec::Null
+            | TypeSpec::Bool
+            | TypeSpec::Number
+            | TypeSpec::Int
+            | TypeSpec::Text
+            | TypeSpec::Scalar(_)
+            | TypeSpec::Document(_)
+            | TypeSpec::Never => {}
+            TypeSpec::List(inner) | TypeSpec::Option(inner) => stack.push(inner),
+            TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
+                for (_, fty) in fields {
+                    stack.push(fty);
+                }
+            }
+            TypeSpec::Ref(target) => out.push(*target as usize),
+        }
+    }
+}
+
 /// Validates every `TypeSpec::Ref` across `operations` and `type_table` in O(V + E):
 /// - Rejects out-of-bounds references (including any `Ref` when `type_table` is empty in WIR < 9).
 /// - Rejects all direct and indirect recursive cycles (through `Ref`, `List`, `Option`,
 ///   `Record`, `Patch`, or `Union`).
 /// - Enforces the exact same `MAX_TYPE_REF_HOPS` (32) consecutive-reference bound as
 ///   runtime `resolve_type_ref`.
+/// - Iterative traversal guarantees validation is strictly independent of `type_table`
+///   entry ordering and never risks call-stack overflow.
 fn validate_all_type_refs(
     operations: &[OperationSpec],
     type_table: &[TypeSpec],
@@ -1580,134 +1608,101 @@ fn validate_all_type_refs(
     // (0 if `type_table[i]` is non-Ref, `1 + ref_hops[target]` if `Ref(target)`).
     let mut ref_hops = vec![0usize; type_table.len()];
 
-    for idx in 0..type_table.len() {
-        validate_table_entry(idx, type_table, &mut state, &mut ref_hops, 0)?;
+    // Flat pool for direct outgoing ref targets of active DFS frames.
+    let mut refs_pool: Vec<usize> = Vec::new();
+    // Explicit DFS stack frames: (entry_idx, pool_begin, pool_cursor, pool_end).
+    let mut stack: Vec<(usize, usize, usize, usize)> = Vec::new();
+
+    for start in 0..type_table.len() {
+        if state[start] == 2 {
+            continue;
+        }
+        state[start] = 1;
+        let begin = refs_pool.len();
+        collect_direct_type_refs(&type_table[start], &mut refs_pool);
+        let end = refs_pool.len();
+        stack.push((start, begin, begin, end));
+
+        while let Some(frame) = stack.last_mut() {
+            if frame.2 < frame.3 {
+                let target = refs_pool[frame.2];
+                frame.2 += 1;
+                match state.get(target).copied() {
+                    Some(2) => {}
+                    Some(1) => return Err(ERR_INVALID_TAG),
+                    None => return Err(ERR_INVALID_TAG),
+                    Some(0) => {
+                        state[target] = 1;
+                        let child_begin = refs_pool.len();
+                        collect_direct_type_refs(&type_table[target], &mut refs_pool);
+                        let child_end = refs_pool.len();
+                        stack.push((target, child_begin, child_begin, child_end));
+                    }
+                    Some(_) => return Err(ERR_INVALID_TAG),
+                }
+            } else {
+                let Some((idx, frame_begin, _, _)) = stack.pop() else {
+                    break;
+                };
+                refs_pool.truncate(frame_begin);
+                let hops = match &type_table[idx] {
+                    TypeSpec::Ref(target) => {
+                        let total = ref_hops[*target as usize].saturating_add(1);
+                        if total > crate::value::MAX_TYPE_REF_HOPS {
+                            return Err(ERR_INVALID_TAG);
+                        }
+                        total
+                    }
+                    _ => 0,
+                };
+                state[idx] = 2;
+                ref_hops[idx] = hops;
+            }
+        }
     }
+
+    // Check every `Ref` embedded inside non-Ref `type_table` entries against
+    // `MAX_TYPE_REF_HOPS` (1 hop to reach target + target's trailing hops).
+    refs_pool.clear();
+    for entry in type_table {
+        if !matches!(entry, TypeSpec::Ref(_)) {
+            refs_pool.clear();
+            collect_direct_type_refs(entry, &mut refs_pool);
+            for &target in &refs_pool {
+                if ref_hops[target].saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
+                    return Err(ERR_INVALID_TAG);
+                }
+            }
+        }
+    }
+
     for op in operations {
         if let Some(ty) = &op.output_type {
-            validate_root_type_refs(ty, &ref_hops, 0)?;
+            validate_root_type_refs(ty, &ref_hops, &mut refs_pool)?;
         }
         if let Some(ty) = &op.item_type {
-            validate_root_type_refs(ty, &ref_hops, 0)?;
+            validate_root_type_refs(ty, &ref_hops, &mut refs_pool)?;
         }
     }
     Ok(())
 }
 
-fn validate_table_entry(
-    idx: usize,
-    type_table: &[TypeSpec],
-    state: &mut [u8],
-    ref_hops: &mut [usize],
-    table_depth: usize,
-) -> Result<usize, i32> {
-    if table_depth > MAX_AST_DEPTH {
-        return Err(ERR_LIMIT_EXCEEDED);
-    }
-    match state.get(idx).copied() {
-        Some(2) => return Ok(ref_hops[idx]),
-        Some(1) => return Err(ERR_INVALID_TAG),
-        None => return Err(ERR_INVALID_TAG),
-        Some(0) => {}
-        Some(_) => return Err(ERR_INVALID_TAG),
-    }
-    state[idx] = 1;
-    let hops = match &type_table[idx] {
-        TypeSpec::Ref(target) => {
-            let target_idx = *target as usize;
-            let tail =
-                validate_table_entry(target_idx, type_table, state, ref_hops, table_depth + 1)?;
-            let total = tail.saturating_add(1);
-            if total > crate::value::MAX_TYPE_REF_HOPS {
-                return Err(ERR_INVALID_TAG);
-            }
-            total
-        }
-        other => {
-            validate_type_children(other, type_table, state, ref_hops, 0, table_depth)?;
-            0
-        }
-    };
-    state[idx] = 2;
-    ref_hops[idx] = hops;
-    Ok(hops)
-}
-
-fn validate_type_children(
+fn validate_root_type_refs(
     ty: &TypeSpec,
-    type_table: &[TypeSpec],
-    state: &mut [u8],
-    ref_hops: &mut [usize],
-    depth: usize,
-    table_depth: usize,
+    ref_hops: &[usize],
+    refs_buf: &mut Vec<usize>,
 ) -> Result<(), i32> {
-    if depth > MAX_AST_DEPTH {
-        return Err(ERR_LIMIT_EXCEEDED);
-    }
-    match ty {
-        TypeSpec::Any
-        | TypeSpec::Null
-        | TypeSpec::Bool
-        | TypeSpec::Number
-        | TypeSpec::Int
-        | TypeSpec::Text
-        | TypeSpec::Scalar(_)
-        | TypeSpec::Document(_)
-        | TypeSpec::Never => Ok(()),
-        TypeSpec::List(inner) | TypeSpec::Option(inner) => {
-            validate_type_children(inner, type_table, state, ref_hops, depth + 1, table_depth)
-        }
-        TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
-            for (_, fty) in fields {
-                validate_type_children(fty, type_table, state, ref_hops, depth + 1, table_depth)?;
-            }
-            Ok(())
-        }
-        TypeSpec::Ref(target) => {
-            let target_idx = *target as usize;
-            let tail =
-                validate_table_entry(target_idx, type_table, state, ref_hops, table_depth + 1)?;
-            if tail.saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
-                return Err(ERR_INVALID_TAG);
-            }
-            Ok(())
+    refs_buf.clear();
+    collect_direct_type_refs(ty, refs_buf);
+    for &target in refs_buf.iter() {
+        let Some(&tail) = ref_hops.get(target) else {
+            return Err(ERR_INVALID_TAG);
+        };
+        if tail.saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
+            return Err(ERR_INVALID_TAG);
         }
     }
-}
-
-fn validate_root_type_refs(ty: &TypeSpec, ref_hops: &[usize], depth: usize) -> Result<(), i32> {
-    if depth > MAX_AST_DEPTH {
-        return Err(ERR_LIMIT_EXCEEDED);
-    }
-    match ty {
-        TypeSpec::Any
-        | TypeSpec::Null
-        | TypeSpec::Bool
-        | TypeSpec::Number
-        | TypeSpec::Int
-        | TypeSpec::Text
-        | TypeSpec::Scalar(_)
-        | TypeSpec::Document(_)
-        | TypeSpec::Never => Ok(()),
-        TypeSpec::List(inner) | TypeSpec::Option(inner) => {
-            validate_root_type_refs(inner, ref_hops, depth + 1)
-        }
-        TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
-            for (_, fty) in fields {
-                validate_root_type_refs(fty, ref_hops, depth + 1)?;
-            }
-            Ok(())
-        }
-        TypeSpec::Ref(target) => {
-            let Some(&tail) = ref_hops.get(*target as usize) else {
-                return Err(ERR_INVALID_TAG);
-            };
-            if tail.saturating_add(1) > crate::value::MAX_TYPE_REF_HOPS {
-                return Err(ERR_INVALID_TAG);
-            }
-            Ok(())
-        }
-    }
+    Ok(())
 }
 
 fn validate_style_param(name: &str, unit: &str, min: f64, max: f64) -> Result<(), i32> {

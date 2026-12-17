@@ -2566,4 +2566,85 @@ fn review_remediation_regressions() {
         )
         .is_err()
     );
+
+    // 17. Round 7 P3 #2: TypeSpec::Ref validation must be strictly independent of
+    //     `type_table` entry ordering, even for deep acyclic chains (> MAX_AST_DEPTH = 128).
+    let depth = 160u32;
+    let mut forward_chain: Vec<TypeSpec> = (1..=depth)
+        .map(|next| TypeSpec::List(Box::new(TypeSpec::Ref(next))))
+        .collect();
+    forward_chain.push(TypeSpec::Text);
+
+    let mut reverse_chain: Vec<TypeSpec> = Vec::with_capacity((depth + 1) as usize);
+    reverse_chain.push(TypeSpec::Text);
+    for prev in 0..depth {
+        reverse_chain.push(TypeSpec::List(Box::new(TypeSpec::Ref(prev))));
+    }
+
+    for (label, table, root_idx) in [
+        ("forward", &forward_chain, 0u32),
+        ("reverse", &reverse_chain, depth),
+    ] {
+        let wir = encode_program(&Program {
+            value_profile: ValueProfile::Bounded,
+            scalars: vec![],
+            operations: vec![actor_wasm_runtime::ir_bin::OperationSpec {
+                name: "q".to_owned(),
+                kind: 0,
+                invalidates: vec![],
+                output_type: Some(TypeSpec::Ref(root_idx)),
+                item_type: None,
+            }],
+            data_stores: vec![],
+            functions: vec![],
+            actors: vec![],
+            style_params: vec![],
+            type_table: table.clone(),
+            zone_tables: vec![],
+        });
+        assert!(
+            decode_program(&wir).is_ok(),
+            "deep acyclic type_table must decode in {label} order"
+        );
+        let parsed = actor_wasm_runtime::value::parse_and_validate_json_with_types(
+            "[]",
+            &TypeSpec::Ref(root_idx),
+            &[],
+            table,
+        )
+        .unwrap_or_else(|e| panic!("public JSON validator failed in {label} order: {e}"));
+        assert_eq!(parsed, Value::List(vec![].into()));
+        assert_eq!(
+            actor_wasm_runtime::value::validate_value_with_types(
+                &parsed,
+                &TypeSpec::Ref(root_idx),
+                &[],
+                table,
+            ),
+            Ok(Value::List(vec![].into()))
+        );
+    }
+
+    // A cycle of length > MAX_AST_DEPTH must still be rejected in both table orders.
+    let mut forward_cycle = forward_chain;
+    forward_cycle[depth as usize] = TypeSpec::List(Box::new(TypeSpec::Ref(0)));
+    let mut reverse_cycle = reverse_chain;
+    reverse_cycle[0] = TypeSpec::List(Box::new(TypeSpec::Ref(depth)));
+    for (label, table) in [("forward", forward_cycle), ("reverse", reverse_cycle)] {
+        let wir = encode_program(&Program {
+            value_profile: ValueProfile::Bounded,
+            scalars: vec![],
+            operations: vec![],
+            data_stores: vec![],
+            functions: vec![],
+            actors: vec![],
+            style_params: vec![],
+            type_table: table,
+            zone_tables: vec![],
+        });
+        assert!(
+            decode_program(&wir).is_err(),
+            "deep cyclic type_table must be rejected in {label} order"
+        );
+    }
 }

@@ -29,6 +29,7 @@ pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 
 const MAX_TYPE_SPEC_DEPTH: usize = 120;
 const INLINE_OP_SPEC_SOFT_LIMIT: usize = 4096;
+const INLINE_OP_SPEC_AGGREGATE_LIMIT: usize = 16_384;
 
 fn wir_err(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new("WASM_IR_ENCODE", message, 0, 0)
@@ -1719,26 +1720,297 @@ fn encode_type_spec_interned(
     }
 }
 
-/// Encodes an operation `output_type`/`item_type`, keeping ordinary schemas byte-identical
-/// to legacy WIR v5–v8 inline encoding while transparently falling back to WIR v9 shared
-/// `TypeSpec::Ref` encoding when shared records would otherwise expand exponentially.
-fn encode_operation_type_spec(
-    w: &mut BinWriter,
+/// Counts the inline `TypeSpec` nodes that `encode_type_spec_inline` would emit for `ty`,
+/// short-circuiting and returning `false` as soon as `*nodes` exceeds `limit`.
+fn count_inline_type_spec_nodes(
     ty: &ast::Type,
     program: &ast::Program,
     ir_program: &ir::Program,
+    depth: usize,
+    visiting: &mut BTreeSet<String>,
+    nodes: &mut usize,
+    limit: usize,
+) -> bool {
+    *nodes += 1;
+    if *nodes > limit {
+        return false;
+    }
+    if depth >= MAX_TYPE_SPEC_DEPTH {
+        return true;
+    }
+    match ty {
+        ast::Type::Null
+        | ast::Type::Bool
+        | ast::Type::Number
+        | ast::Type::Text
+        | ast::Type::Asset(_)
+        | ast::Type::Document
+        | ast::Type::DocumentValue
+        | ast::Type::DocText
+        | ast::Type::Never
+        | ast::Type::ElementRef(_)
+        | ast::Type::Anchor
+        | ast::Type::Form(_)
+        | ast::Type::Submission(_)
+        | ast::Type::Issue(_)
+        | ast::Type::Flags(_)
+        | ast::Type::QueryEntry(_)
+        | ast::Type::Application(_)
+        | ast::Type::Abstract(_, _) => true,
+        ast::Type::List(elem) => count_inline_type_spec_nodes(
+            elem,
+            program,
+            ir_program,
+            depth + 1,
+            visiting,
+            nodes,
+            limit,
+        ),
+        ast::Type::Option(inner) => count_inline_type_spec_nodes(
+            inner,
+            program,
+            ir_program,
+            depth + 1,
+            visiting,
+            nodes,
+            limit,
+        ),
+        ast::Type::Patch(inner) => {
+            if let ast::Type::Record(name) = inner.as_ref()
+                && !visiting.contains(name)
+                && let Some(rec) = program.records.iter().find(|r| r.name == *name)
+            {
+                visiting.insert(name.clone());
+                for field in &rec.fields {
+                    if !count_inline_type_spec_nodes(
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                        limit,
+                    ) {
+                        visiting.remove(name);
+                        return false;
+                    }
+                }
+                visiting.remove(name);
+            }
+            true
+        }
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                return true;
+            }
+            if let Some(variants) = crate::language::builtins::variants(program, ty) {
+                if !visiting.insert(name.clone()) {
+                    return true;
+                }
+                for (_, payload) in &variants {
+                    match payload {
+                        None => {
+                            *nodes += 1;
+                            if *nodes > limit {
+                                visiting.remove(name);
+                                return false;
+                            }
+                        }
+                        Some(payload_ty) => {
+                            if !count_inline_type_spec_nodes(
+                                payload_ty,
+                                program,
+                                ir_program,
+                                depth + 1,
+                                visiting,
+                                nodes,
+                                limit,
+                            ) {
+                                visiting.remove(name);
+                                return false;
+                            }
+                        }
+                    }
+                }
+                visiting.remove(name);
+                return true;
+            }
+            if let Some(rec) = program
+                .records
+                .iter()
+                .find(|r| r.name == *name)
+                .cloned()
+                .or_else(|| crate::language::builtins::record_for(program, name))
+            {
+                if !visiting.insert(name.clone()) {
+                    return true;
+                }
+                for field in &rec.fields {
+                    if !count_inline_type_spec_nodes(
+                        &field.ty,
+                        program,
+                        ir_program,
+                        depth + 1,
+                        visiting,
+                        nodes,
+                        limit,
+                    ) {
+                        visiting.remove(name);
+                        return false;
+                    }
+                }
+                visiting.remove(name);
+                return true;
+            }
+            if name == "HostProblem" {
+                *nodes += 2;
+                return *nodes <= limit;
+            }
+            if name == "RequestReceipt" {
+                *nodes += 1;
+                return *nodes <= limit;
+            }
+            true
+        }
+        ast::Type::Outcome(inner) => {
+            *nodes += 6;
+            if *nodes > limit {
+                return false;
+            }
+            count_inline_type_spec_nodes(
+                inner,
+                program,
+                ir_program,
+                depth + 1,
+                visiting,
+                nodes,
+                limit,
+            )
+        }
+        ast::Type::Snapshot(inner) => {
+            *nodes += 5;
+            if *nodes > limit {
+                return false;
+            }
+            count_inline_type_spec_nodes(
+                inner,
+                program,
+                ir_program,
+                depth + 1,
+                visiting,
+                nodes,
+                limit,
+            )
+        }
+    }
+}
+
+/// Returns `true` when every operation schema fits within `INLINE_OP_SPEC_SOFT_LIMIT`
+/// individually and the aggregate across all operations fits within
+/// `INLINE_OP_SPEC_AGGREGATE_LIMIT`, preserving byte-identical legacy WIR v5–v8 output.
+fn operations_fit_inline(
+    operations: &[(&str, OperationKind, &[Invalidation], &ast::Type)],
+    program: &ast::Program,
+    ir_program: &ir::Program,
+) -> bool {
+    let mut aggregate_nodes = 0usize;
+    let mut visiting = BTreeSet::new();
+    for (_, kind, _, output_ty) in operations {
+        let remaining = INLINE_OP_SPEC_AGGREGATE_LIMIT.saturating_sub(aggregate_nodes);
+        let limit = INLINE_OP_SPEC_SOFT_LIMIT.min(remaining);
+        let mut op_nodes = 0usize;
+        visiting.clear();
+        if !count_inline_type_spec_nodes(
+            output_ty,
+            program,
+            ir_program,
+            0,
+            &mut visiting,
+            &mut op_nodes,
+            limit,
+        ) {
+            return false;
+        }
+        aggregate_nodes += op_nodes;
+        if *kind == OperationKind::Stream {
+            aggregate_nodes += op_nodes;
+            if aggregate_nodes > INLINE_OP_SPEC_AGGREGATE_LIMIT {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_compound_operation_type(
+    ty: &ast::Type,
+    program: &ast::Program,
+    ir_program: &ir::Program,
+) -> bool {
+    match ty {
+        ast::Type::List(_)
+        | ast::Type::Option(_)
+        | ast::Type::Patch(_)
+        | ast::Type::Outcome(_)
+        | ast::Type::Snapshot(_) => true,
+        ast::Type::Record(name) => {
+            if ir_program.scalars.contains_key(name)
+                || program.scalars.contains_key(name)
+                || crate::values::scalar(program, ty).is_some()
+            {
+                return false;
+            }
+            crate::language::builtins::variants(program, ty).is_some()
+                || program.records.iter().any(|r| r.name == *name)
+                || crate::language::builtins::record_for(program, name).is_some()
+                || name == "HostProblem"
+                || name == "RequestReceipt"
+        }
+        _ => false,
+    }
+}
+
+fn encode_operation_type_spec_shared(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    ctx: &EncodeCtx<'_>,
 ) -> Result<(), Diagnostic> {
+    if is_compound_operation_type(ty, ctx.program, ctx.ir) {
+        let idx = w.intern_type_spec(ty, ctx)?;
+        w.u8(14); // Ref
+        w.u32(idx);
+        Ok(())
+    } else {
+        encode_type_spec_interned(w, ty, ctx.program, ctx.ir, 0)
+    }
+}
+
+/// Encodes an operation `output_type`/`item_type`, keeping ordinary schemas byte-identical
+/// to legacy WIR v5–v8 inline encoding while transparently falling back to WIR v9 shared
+/// `TypeSpec::Ref` encoding when per-operation or aggregate schema expansion exceeds budget.
+fn encode_operation_type_spec(
+    w: &mut BinWriter,
+    ty: &ast::Type,
+    ctx: &EncodeCtx<'_>,
+    use_shared_refs: bool,
+) -> Result<(), Diagnostic> {
+    if use_shared_refs {
+        return encode_operation_type_spec_shared(w, ty, ctx);
+    }
     let saved = std::mem::take(&mut w.buf);
     let mut visiting = BTreeSet::new();
     let mut nodes = 0usize;
     let inline_ok =
-        encode_type_spec_inline(w, ty, program, ir_program, 0, &mut visiting, &mut nodes);
+        encode_type_spec_inline(w, ty, ctx.program, ctx.ir, 0, &mut visiting, &mut nodes);
     let inline_bytes = std::mem::replace(&mut w.buf, saved);
     if inline_ok? {
         w.buf.extend_from_slice(&inline_bytes);
         Ok(())
     } else {
-        encode_type_spec_interned(w, ty, program, ir_program, 0)
+        encode_operation_type_spec_shared(w, ty, ctx)
     }
 }
 
@@ -1771,6 +2043,7 @@ fn encode_wir_inner<'a>(
     }
 
     // 2. operations: Vec<OpSpec> (WIR1 v5 includes checked output_type & item_type)
+    let use_shared_op_specs = !operations_fit_inline(&operations, program, ir_program);
     let mut op_kinds: BTreeMap<&str, u8> = BTreeMap::new();
     w.usize_u32(operations.len())?;
     for (name, kind, invalidates, output_ty) in operations {
@@ -1784,11 +2057,11 @@ fn encode_wir_inner<'a>(
         })?;
         // output_type: Option<TypeSpec>
         w.u8(1);
-        encode_operation_type_spec(&mut w, output_ty, program, ir_program)?;
+        encode_operation_type_spec(&mut w, output_ty, &ctx, use_shared_op_specs)?;
         // item_type: Option<TypeSpec> (set for OP_STREAM, else None)
         if kind == OperationKind::Stream {
             w.u8(1);
-            encode_operation_type_spec(&mut w, output_ty, program, ir_program)?;
+            encode_operation_type_spec(&mut w, output_ty, &ctx, use_shared_op_specs)?;
         } else {
             w.u8(0);
         }
