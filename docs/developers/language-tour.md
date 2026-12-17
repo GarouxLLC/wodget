@@ -69,7 +69,7 @@ Provider contracts frequently use named scalars (`Int32`, `Int64`, `Money`,
 `bool`. Conversions are explicit, deterministic, and fail closed through
 `option<T>` when a value cannot be represented safely:
 
-```ifc
+```wodget
 type Int32 = integer { bits: 32; signed: true; };
 type Int64 = integer { bits: 64; signed: true; };
 type Money = decimal { precision: 18; scale: 2; };

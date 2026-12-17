@@ -239,7 +239,7 @@ Tier 1–3 conversions to bridge between native primitives (`number`, `text`,
     monomorphization, so valid `Wire` types outside the JSON-wire subset (such
     as `document` or `outcome<T>`) are rejected at instantiation.
 
-```ifc
+```wodget
 type Int32 = integer { bits: 32; signed: true; };
 type Int64 = integer { bits: 64; signed: true; };
 type Money = decimal { precision: 18; scale: 2; };
