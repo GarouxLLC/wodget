@@ -13,7 +13,7 @@ Nothing is saved across a page reload.
 
 [app.wodget](../../examples/hello-world/app.wodget):
 
-```ifc example=hello-world
+```wodget example=hello-world
 app "Hello, Wodget" {
   layout workspace;
   style {
@@ -248,7 +248,7 @@ style but cannot infer a different expression from valid identifier syntax.
 
 Now make the change the contract forbids. In `share()`, post the name:
 
-```ifc
+```wodget
 invoke post("Hello from " + name + "!");
 ```
 

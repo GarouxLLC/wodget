@@ -41,7 +41,7 @@ admission does not execute actions or contact a provider.
 
 [app.wodget](../../examples/developer-guide/app.wodget):
 
-```ifc example=notebook
+```wodget example=notebook
 app "Explicit effects" {
   import {
     Panel
@@ -122,7 +122,7 @@ site, because it is the one the contract of section 7 selects.
 
 [ui/panel.wodget](../../examples/developer-guide/ui/panel.wodget):
 
-```ifc
+```wodget
 module {
   export component Panel {
     prop title: text;
@@ -293,7 +293,7 @@ source and policy, and the analysis found no forbidden flow.
 
 In a copy of `app.wodget`, replace the body of `publish` with:
 
-```ifc
+```wodget
 invoke post_message(draft);
 ```
 
@@ -305,7 +305,7 @@ type checks require.
 
 Now try leaking through a decision instead of a value:
 
-```ifc
+```wodget
 if (draft == "release") {
   invoke post_message("A fixed sentence.");
 }

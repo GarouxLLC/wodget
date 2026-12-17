@@ -142,7 +142,7 @@ other character below U+0020 as `\u00XX` with lowercase hexadecimal digits;
 and every other character, `/` and non-ASCII included, as its UTF-8 bytes.
 Strings are not Unicode-normalized, so two spellings of one accented letter
 are two strings. Field-path order is significant and is preserved. The contract identity is the
-lowercase hexadecimal SHA-256 of the canonical bytes. IFC computes it; a
+lowercase hexadecimal SHA-256 of the canonical bytes. Wodget computes it; a
 caller-claimed digest is never trusted. Authored IDs and labels are preserved
 exactly. The canonical empty contract has the identity pinned in
 `fixtures/flow-contract/positive/empty.digest`.

@@ -23,14 +23,14 @@ author-visible `any` or unchecked text-to-number cast.
 
 For example, these app/module declarations describe a row and a pure helper:
 
-```ifc
+```wodget
 record Person { id: text; name: text; }
 fn title(person: Person) -> text = "Person: " + person.name;
 ```
 
 An actor can own a list and an optional selection:
 
-```ifc
+```wodget
 state people: list<Person> = [];
 state selected: option<Person> = null;
 derive names: list<text> = map(people, person => title(person));
@@ -72,7 +72,7 @@ A **component** belongs to its enclosing actor. It can have typed props, local
 state, output events and slots, but it does not create a new authority principal.
 For example, an app or library can declare:
 
-```ifc
+```wodget
 component CountButton {
   prop label: text;
   event add: number;
@@ -84,7 +84,7 @@ component CountButton {
 
 An actor with `count` state connects the output to an owned action:
 
-```ifc
+```wodget
 action increase(amount: number) { set count = count + amount; }
 view {
   <CountButton label="Add one" on:add={increase(event)}></CountButton>
@@ -104,7 +104,7 @@ owns the value. The component receives it as a prop, reports what the user did a
 a typed event, and changes nothing by itself. This is the
 [tabs demo](../../examples/components/tabs.wodget):
 
-```ifc demo=tabs
+```wodget demo=tabs
 <Tabs
   types={text}
   items={items}
@@ -144,7 +144,7 @@ type-compatible; a derived value cannot be a binding target.
 Conditional and keyed templates compose. In an actor with `people`, `query` and a
 compatible `choose` action:
 
-```ifc
+```wodget
 view {
   {#if length(query) >= 2}
     {#each people as person key person.id}
@@ -170,7 +170,7 @@ templates update only the rows that changed. The
 [notices demo](../../examples/components/notices.wodget) builds each notice with a
 pure function, `entry`, and appends it:
 
-```ifc demo=notices
+```wodget demo=notices
 action add_archived() {
   set sequence = sequence + 1;
   set items = append(items, entry(NoticeKind::literal("info"), "n" + text(sequence), "Record archived", NoticeAction<text> {
@@ -191,7 +191,7 @@ them silently, and keeps error notices waiting. Add a few to see it.
 Local `set` updates need no external capability. A write to a shared store names
 an approved capability. At app scope, for example:
 
-```ifc
+```wodget
 data board { message: text = "Ready"; }
 capability publish writes board.message;
 ```
@@ -215,7 +215,7 @@ demonstrates a contract the program passes and edits that violate it.
 Queries, mutations and streams have typed contracts. These are app declarations
 from the [portable notes example](../../examples/provider-neutral/app.wodget):
 
-```ifc
+```wodget
 capability list_notes query(text) -> list<Note>;
 capability save_note mutation(SaveInput) -> Note;
 capability events stream(text) -> text;
@@ -223,7 +223,7 @@ capability events stream(text) -> text;
 
 Within its authorized actor, a query resource follows its input:
 
-```ifc
+```wodget
 resource rows: list<Note> = list_notes(filter);
 derive items: list<Note> = value_or(rows.data, []);
 action reload() { refresh rows; }
@@ -246,7 +246,7 @@ A library file starts with `module { ... }` and exports reusable declarations.
 The [tutorial's panel module](../../examples/developer-guide/ui/panel.wodget) exports
 a component. Its app imports it using:
 
-```ifc
+```wodget
 import { Panel } from "./ui/panel.wodget";
 ```
 
@@ -292,7 +292,7 @@ is a pure library function, so filtering needs no effect. `loading` and `error`
 are plain props, so the caller can show progress or failure from any state it
 owns:
 
-```ifc demo=combobox
+```wodget demo=combobox
 <Combobox
   types={text}
   items={prefix_options::<text>(items, query)}
@@ -317,7 +317,7 @@ passes. The [form demo](../../examples/components/form-field.wodget) computes th
 error from its own state with a module function and passes
 `error={name_error(touched, name)}`:
 
-```ifc demo=form-field
+```wodget demo=form-field
 fn name_error(touched: bool, name: text) -> option<text> = if touched && length(trim(name)) == 0 then "Enter a name" else null;
 ```
 
@@ -331,7 +331,7 @@ Shift with the arrow keys asks the listbox to extend the range. It sends a
 revision is current. A request issued before the list changed cannot alter the
 new list:
 
-```ifc demo=listbox
+```wodget demo=listbox
 action extend(request: RangeRequest<text>) {
   if (request.revision == revision) {
     set selected = selection_range::<text>(enabled_keys::<text>(rows), request.anchor, request.key);
@@ -345,7 +345,7 @@ action extend(request: RangeRequest<text>) {
 submitted comment as a record with a stable `id`, then clears the draft by
 bumping the composer's `reset` generation:
 
-```ifc demo=comment-composer
+```wodget demo=comment-composer
 action submit(value: text) {
   set posted = append(posted, Posted {
     id: length(posted),

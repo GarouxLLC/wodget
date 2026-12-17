@@ -399,7 +399,7 @@ runtime test evidence; they do not expand any checked-kernel proof claim.
 B22 gains a runtime-internal semantic target bridge under UIX-02.refs.anchors
 (IR 50/51). An actor-owned reference plus ordinary range/key selects an accepted
 host target. Only lifecycle occurrence (`anchorlost` with a constant reason) enters
-IFC; rectangles, DOM nodes, scalar/UTF-16 indexes and native Selection stay in the
+Wodget; rectangles, DOM nodes, scalar/UTF-16 indexes and native Selection stay in the
 host. Placement/focus/ARIA writes are renderer effects with generation/lifetime
 checks. Host document inputs still require the declared reader capability.
 Graph lowering covers semantic availability and keyboard/focus effects; geometry
