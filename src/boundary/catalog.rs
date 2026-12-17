@@ -217,10 +217,10 @@ const fn assessment_for(id: &str) -> Assessment {
         ),
         b"B19" => assessment!(
             Surface,
-            "Fixed canvas_points and force_graph schemas and owned events",
+            "Fixed canvas_points, force_graph, and policy-owned tile_map schemas (tile_origin, tile_path_template, img-src scoping) and owned events",
             NotImplemented("custom map/chart renderer admission"),
             "canvas adapter",
-            ["tests/composition.rs"]
+            ["tests/composition.rs", "tests/tile_map.rs"]
         ),
         b"B20" => assessment!(
             Surface,

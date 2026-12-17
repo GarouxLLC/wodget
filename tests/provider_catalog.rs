@@ -51,7 +51,7 @@ fn closed_transports_and_real_host_dispatch_have_catalog_entries() {
         assert_eq!(HostAdapter::parse(adapter.name()), Some(*adapter));
         catalog::check_coverage(catalog::ALL, adapter.boundaries()).unwrap();
     }
-    assert_eq!(HostAdapter::ALL.len(), 27);
+    assert_eq!(HostAdapter::ALL.len(), 28);
     assert_eq!(HostAdapter::parse("custom_unapproved"), None);
     assert!(serde_json::from_str::<Transport>("\"unclassified\"").is_err());
 }

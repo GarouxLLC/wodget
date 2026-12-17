@@ -93,6 +93,7 @@ adapters! {
     HistoryReplace => "history_replace", ["B25","B26"];
     CanvasPoints => "canvas_points", ["B19"];
     ForceGraph => "force_graph", ["B19"];
+    TileMap => "tile_map", ["B19"];
 }
 
 /// Internal semantic targets; neither DOM nodes nor geometry are provider values.

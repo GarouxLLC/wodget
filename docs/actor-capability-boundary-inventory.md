@@ -201,7 +201,7 @@ aggregation that exists solely to support the rejected redirect path.
 | B16 — [scroll services](../src/backends/web/interaction_services.rs), [view services](../src/backends/web/view_services.rs) | Owned reference/scroll-root checks, geometric validation, reduced-motion preference, scrollTo/end/timeout; keyed retained scroll state and popover placement. | A scroll.request/position/completion and viewport/preference observations; C permitted placement/arbitration. Reading ancestor geometry does not grant reading ancestor app data or scrolling those ancestors. Dispose listeners/observers and stop only the owned motion; specify restoration effects separately. BC07/10. |
 | B17 — [dialogs](../src/backends/web/dialogs.rs), [view services](../src/backends/web/view_services.rs) | Global modal stack, showModal/close, popovers, dismissal and focus coordination. Open visibility participates in current flow checks (label-based today; disposition at IFC-FLOW4: strict-only gates removed, see flow-contract-dispositions.md). | A modal present/dismiss/input, C top-layer coordination. Global modality affects other actors' event availability; use explicit coordination edges with their control dependencies recorded conservatively, not a free system effect. Exact registered targets only; nested ownership and teardown transitions required. BC10. |
 | B18 — [drag engine](../src/backends/web/drag/mod.rs), input/geometry/scroll/presentation/delivery modules in that directory | Owned drag sessions and revisions, hit testing, scroll invalidation, pointer capture, keyboard placement, preview/marker, animations, announcements and focus restore. | A drag input/presentation/drop plus geometry/scroll ports. C owns only registered overlay placement and cross-root coordination. A-to-A drop needs both grants; internal component drop remains same actor. Frame flush/revision, release/cancel and reduced-motion preference are explicit; remove preview/capture/announcement on cleanup. BC07/08/10. |
-| B19 — [host adapters](../src/backends/web/host_adapters.rs), [services](../src/backends/web/services.rs) | canvas_points and force_graph draw owned canvases and emit checked pointer/keyboard events; resize observation drives redraw. | A canvas.present/selection/size ports. No network, tile fetch or arbitrary canvas plugin implied. Resize is environment ingress; typed nodes/points and their text labels remain application data with their own origins, not environment ingress. Dispose handlers/observer/animation on view replacement. BC07. |
+| B19 — [host adapters](../src/backends/web/host_adapters.rs), [services](../src/backends/web/services.rs) | canvas_points, force_graph, and tile_map draw owned canvases and emit checked pointer/keyboard events; resize observation drives redraw. tile_map is a bounded C1 view adapter whose slippy-tile image URLs are constructed exclusively from policy-owned `tile_origin` (`'self'` or canonical HTTPS/loopback origin) and `tile_path_template` (`/{z}/{x}/{y}...` with strictly clamped integer tile coordinates, never actor text) under tight CSP `img-src` scoping and `no-referrer`. | A canvas.present/selection/size ports. No arbitrary canvas plugin or actor-controlled tile URL is implied (`canvas_points` and `force_graph` perform zero network IO; `tile_map` issues image loads only to its policy-admitted `tile_origin` + `tile_path_template`, scoped by `img-src`). Resize is environment ingress; typed nodes/points/markers/arcs and their text labels remain application data with their own origins, not environment ingress, and `<host>` inputs remain selectable `capability_argument` flow-contract sinks. Dispose handlers/observer/cache/animation on view replacement. BC07. |
 | B20 — [services](../src/backends/web/services.rs) | shortcut listens at document level with scope/modal/editor checks; visibility uses owned IntersectionObserver. | A shortcut/key and visibility ports; C dispatches only admitted scope facts. Document listener does not authorize observing another actor's typed content. Visibility may depend on external geometry and must carry declared control dependencies. Unsubscribe on owner retirement. BC07/10. |
 
 ## Documents, navigation and host operations
@@ -304,7 +304,7 @@ recipient and control edge. It is not covered by a generic host read privilege.
 ## Closed implementation coverage index
 
 The current host dispatcher is
-[host_adapters::validate](../src/backends/web/host_adapters.rs). Its 26 names map
+[host_adapters::validate](../src/backends/web/host_adapters.rs). Its 28 names map
 as follows; related automatic effects remain in the other rows above.
 
 | Admitted adapter names | Rows |
@@ -321,7 +321,7 @@ as follows; related automatic effects remain in the other rows above.
 | preference_read, preference_write | B08 |
 | timer_once, timer_countdown | B27 |
 | history_watch, history_push, history_replace | B25, B26 |
-| canvas_points, force_graph | B19 |
+| canvas_points, force_graph, tile_map | B19 |
 
 All five Transport variants map to B03–B05. Native templates, emitted CSS/HTML,
 bootstrap and system callbacks bypass this dispatcher and are explicitly covered
@@ -329,8 +329,11 @@ by B01–B02, B06–B18 and B25–B33. Reviewing just the adapter list is insuff
 
 No current admitted general API grants arbitrary fetch, raw DOM/HTML/script,
 WebSocket/EventSource, worker/service-worker registration, telemetry, clipboard
-read, file picker/upload/download, arbitrary media playback, iframe, map tile
-provider or arbitrary chart plugin. This is not a ban on future language features:
+read, file picker/upload/download, arbitrary media playback, iframe, arbitrary
+map tile provider or arbitrary chart plugin (the bounded `tile_map` B19 view
+adapter permits only policy-owned `tile_origin` + `tile_path_template` slippy
+tile images under tight `img-src` scoping, with zero actor text in tile URLs).
+This is not a ban on future language features:
 each needs a new bounded entry and profile version before admission. Native editor
 paste and static asset images/fonts are already present and must not be confused
 with those absent services. Deployment-installed workers/extensions, resource

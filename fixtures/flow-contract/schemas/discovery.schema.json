@@ -207,7 +207,8 @@
                 "history_push",
                 "history_replace",
                 "canvas_points",
-                "force_graph"
+                "force_graph",
+                "tile_map"
               ]
             },
             "binding_digest": {

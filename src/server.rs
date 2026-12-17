@@ -1,4 +1,5 @@
 //! Loopback-only static development server, not a production HTTP stack.
+use crate::backends::web::host_adapters::is_valid_csp_origin;
 use std::{
     fs,
     io::{Read, Write},
@@ -8,74 +9,12 @@ use std::{
     time::Duration,
 };
 
-/// Strictly validates a canonical origin allowed in WASM `connect-src` CSP:
-/// `https://` with canonical ASCII DNS/IPv4 host + optional non-default port,
-/// or `http://` restricted to `localhost` / `127.0.0.1` + optional non-default port.
-/// Rejects whitespace, `;`, `,`, `'`, `"`, paths, queries, fragments, userinfo,
-/// uppercase, default/zero ports, and control characters (matching `plans.rs` and `manifest.rs`).
-fn is_valid_csp_origin(s: &str) -> bool {
-    let (https, authority) = if let Some(a) = s.strip_prefix("https://") {
-        (true, a)
-    } else if let Some(a) = s.strip_prefix("http://") {
-        (false, a)
-    } else {
-        return false;
-    };
-    if authority.is_empty()
-        || authority.len() > crate::limits::provider_origin_bytes()
-        || authority.contains(['/', '\\', '?', '#', '@', ';', ',', '\'', '"'])
-        || authority.bytes().any(|b| b <= 32 || b >= 127)
-    {
-        return false;
-    }
-    let (host, port) = match authority.split_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (authority, None),
-    };
-    if !https && !matches!(host, "localhost" | "127.0.0.1") {
-        return false;
-    }
-    if host.is_empty()
-        || host.ends_with('.')
-        || host.split('.').any(|p| {
-            p.is_empty()
-                || p.len() > 63
-                || p.starts_with('-')
-                || p.ends_with('-')
-                || !p
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-    {
-        return false;
-    }
-    let last = host.rsplit('.').next().unwrap_or("");
-    if (last.bytes().all(|b| b.is_ascii_digit())
-        || last
-            .strip_prefix("0x")
-            .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit())))
-        && !host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.to_string() == host)
-    {
-        return false;
-    }
-    if let Some(p) = port {
-        let Ok(n) = p.parse::<u16>() else {
-            return false;
-        };
-        if n == 0 || n.to_string() != p || n == if https { 443 } else { 80 } {
-            return false;
-        }
-    }
-    true
-}
-
 /// Builds the HTTP `Content-Security-Policy` header for a WASM bundle,
 /// matching `crate::backends::wasm::bundle`'s `<meta>` CSP byte-for-byte.
 fn build_wasm_csp(
     has_fonts: bool,
     origins: &std::collections::BTreeMap<String, usize>,
+    img_origins: &[String],
 ) -> std::io::Result<String> {
     let mut connect_src = String::from("'self'");
     for origin in origins.keys() {
@@ -87,9 +26,23 @@ fn build_wasm_csp(
         connect_src.push(' ');
         connect_src.push_str(origin);
     }
+    let mut sorted_img_origins = std::collections::BTreeSet::new();
+    for origin in img_origins {
+        if !is_valid_csp_origin(origin) {
+            return Err(std::io::Error::other(format!(
+                "invalid img origin in wasm manifest: {origin:?}"
+            )));
+        }
+        sorted_img_origins.insert(origin.as_str());
+    }
+    let mut img_src = String::from("'self'");
+    for origin in sorted_img_origins {
+        img_src.push(' ');
+        img_src.push_str(origin);
+    }
     let font_policy = if has_fonts { "'self'" } else { "'none'" };
     Ok(format!(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src 'self'; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'"
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'"
     ))
 }
 
@@ -174,6 +127,8 @@ fn serve_mode(
         navigation_routes: Vec<crate::web::navigation::Plan>,
         #[serde(default)]
         origins: std::collections::BTreeMap<String, usize>,
+        #[serde(default)]
+        img_origins: Vec<String>,
     }
     let wasm_manifest = if wasm_bundle && is_regular_non_symlink(&wasm_manifest_file) {
         let mut bytes = Vec::new();
@@ -194,7 +149,11 @@ fn serve_mode(
             .as_ref()
             .map(|manifest| &manifest.origins)
             .unwrap_or(&empty_origins);
-        Some(build_wasm_csp(has_fonts, origins)?)
+        let img_origins = wasm_manifest
+            .as_ref()
+            .map(|manifest| manifest.img_origins.as_slice())
+            .unwrap_or(&[]);
+        Some(build_wasm_csp(has_fonts, origins, img_origins)?)
     } else {
         None
     };
@@ -742,11 +701,11 @@ mod tests {
     fn build_wasm_csp_emits_sorted_validated_origins_and_fails_closed() {
         let empty = BTreeMap::new();
         assert_eq!(
-            build_wasm_csp(false, &empty).unwrap(),
+            build_wasm_csp(false, &empty, &[]).unwrap(),
             "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
         );
         assert_eq!(
-            build_wasm_csp(true, &empty).unwrap(),
+            build_wasm_csp(true, &empty, &[]).unwrap(),
             "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'"
         );
 
@@ -755,11 +714,24 @@ mod tests {
             ("http://127.0.0.1:43211".to_owned(), 2),
         ]);
         assert_eq!(
-            build_wasm_csp(false, &origins).unwrap(),
+            build_wasm_csp(false, &origins, &[]).unwrap(),
             "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self' http://127.0.0.1:43211 https://z-api.example.com; img-src 'self'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
         );
 
+        let img_origins = vec![
+            "https://tile.openstreetmap.org".to_owned(),
+            "http://127.0.0.1:8080".to_owned(),
+            "https://tile.openstreetmap.org".to_owned(),
+        ];
+        assert_eq!(
+            build_wasm_csp(false, &empty, &img_origins).unwrap(),
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; img-src 'self' http://127.0.0.1:8080 https://tile.openstreetmap.org; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'"
+        );
+
         let bad = BTreeMap::from([("https://evil.com; script-src 'unsafe-inline'".to_owned(), 2)]);
-        assert!(build_wasm_csp(false, &bad).is_err());
+        assert!(build_wasm_csp(false, &bad, &[]).is_err());
+
+        let bad_img = vec!["https://tile.openstreetmap.org; script-src 'unsafe-inline'".to_owned()];
+        assert!(build_wasm_csp(false, &empty, &bad_img).is_err());
     }
 }

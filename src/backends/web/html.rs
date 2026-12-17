@@ -15,10 +15,21 @@ pub(super) fn emit_at(
     chrome: &Chrome,
     base: &super::ApplicationBase,
 ) -> String {
+    let img_origins = super::host_adapters::tile_map_img_origins(checked);
+    let img_src = if img_origins.is_empty() {
+        "'self'".to_owned()
+    } else {
+        let mut s = String::from("'self'");
+        for origin in &img_origins {
+            s.push(' ');
+            s.push_str(origin);
+        }
+        s
+    };
     format!(
         r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; connect-src {connect}; img-src 'self'; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-eval'; style-src 'self'; connect-src {connect}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>{title}</title>{fonts}<link rel="stylesheet" href="{base}app.css"></head>
 <body>{before}
 <main id="app" class="{layout}"></main><p data-session-status hidden role="status"></p>{after}
@@ -34,6 +45,7 @@ pub(super) fn emit_at(
         } else {
             "'self'"
         },
+        img_src = img_src,
         title = escape(&checked.program.title),
         font_policy = if checked
             .assets
