@@ -213,6 +213,17 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     preHydrateJournal.cleanupIfDone();
   }
 
+  function clearReplayScripts(domPrefix) {
+    if (typeof document === 'undefined') return;
+    for (const scriptEl of document.querySelectorAll('script[type="application/json"][data-wodget-replay], script[type="application/wodget-replay+json"]')) {
+      const tag = scriptEl.getAttribute('data-wodget-replay') || '';
+      const matches = domPrefix
+        ? (tag === domPrefix)
+        : (!tag || tag === 'true');
+      if (matches) scriptEl.remove();
+    }
+  }
+
   function collectReplayEntries(domPrefix) {
     const entries = [];
     if (typeof document === 'undefined') return entries;
@@ -220,7 +231,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       if (!entry || typeof entry !== 'object') return;
       entries.push(entry);
     };
-    for (const scriptEl of document.querySelectorAll('script[type="application/json"][data-wodget-replay]')) {
+    for (const scriptEl of document.querySelectorAll('script[type="application/json"][data-wodget-replay], script[type="application/wodget-replay+json"]')) {
       const tag = scriptEl.getAttribute('data-wodget-replay') || '';
       const matches = domPrefix
         ? (tag === domPrefix)
@@ -451,16 +462,61 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
     }
   }
 
-  if (rootEl.dataset.wodgetSsr === 'true') {
-    if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {
-      await hydrateSsr();
-    } else {
-      flushSwaps();
-      const savedFocus = preHydrateJournal.captureFocus(rootEl);
-      const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
+  async function runPreHydrationContextCheck(domPrefix) {
+    if (typeof hostEnv.validateContext !== 'function') return true;
+    const htmlDataset = (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset)
+      ? Object.assign(Object.create(null), document.documentElement.dataset)
+      : Object.create(null);
+    const contextInfo = Object.freeze({
+      root: rootEl,
+      manifest: config,
+      applicationBase,
+      assetBase: assetBase.href,
+      htmlDataset: Object.freeze(htmlDataset),
+    });
+    let valid = false;
+    let reason = 'pre-hydration context validation rejected stale SSR context';
+    try {
+      const verdict = await hostEnv.validateContext(contextInfo);
+      valid = verdict !== false;
+    } catch (err) {
+      valid = false;
+      reason = String(err && err.message || err);
+    }
+    if (valid) return true;
+    stats.staleContext = true;
+    recordError('stale_context', reason);
+    clearReplayScripts(domPrefix);
+    if (rootEl.dataset) rootEl.dataset.wodgetHydrated = 'true';
+    if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_STOP_STREAM_SWAP__ === 'function') {
+      globalThis.__WODGET_STOP_STREAM_SWAP__(rootEl);
+    }
+    preHydrateJournal.clearRoot(rootEl);
+    if (hostEnv.onStaleContext === 'csr_fallback') {
       rootEl.replaceChildren();
       stats.hydrationFallback = true;
-      mountCsrFallback(domPrefix, savedFocus);
+      mountCsrFresh();
+      return false;
+    }
+    const staleErr = new Error(`STALE_CONTEXT: ${reason}`);
+    staleErr.code = 'STALE_CONTEXT';
+    throw staleErr;
+  }
+
+  if (rootEl.dataset.wodgetSsr === 'true') {
+    const ssrDomPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
+    const contextOk = await runPreHydrationContextCheck(ssrDomPrefix);
+    if (contextOk) {
+      if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {
+        await hydrateSsr();
+      } else {
+        flushSwaps();
+        const savedFocus = preHydrateJournal.captureFocus(rootEl);
+        const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
+        rootEl.replaceChildren();
+        stats.hydrationFallback = true;
+        mountCsrFallback(domPrefix, savedFocus);
+      }
     }
   } else {
     mountCsrFresh();

@@ -524,24 +524,48 @@ streaming host library and `wodget-ssr` loopback CLI server:
 - **Program-agnostic C-ABI engines (`ActorEngine`, `BrokerEngine`)**: Fresh
   isolated per-request actor and `fetch_broker_wasm.wasm` instances with no
   shared cross-request heap state.
-- **Strict read-only SSR effect classification**: Immediately fulfills
-  actor-authorized `history_watch`, `session_info`, and authorized read-only
-  operations listed in `SsrHostContext::viewer_operations`; mediates only read-only direct-broker `OP_QUERY`
-  routes through `fetch_broker_wasm.wasm` up to `ssr_deadline_ms` (cancelling
-  timed-out queries in the broker and omitting them from replay); strictly
-  defers `local_only` routes, provider-neutral (`confined_wasm` /
-  `trusted_host` / `neutral`) and streaming routes, `OP_MUTATION`, `OP_STREAM`,
-  timers, and browser-only host ops to client hydration (denying
-  `confined_adapter`) rather than executing them via direct SSR HTTP transport.
+- **Strict read-only SSR effect classification & provider-neutral capabilities**:
+  Immediately fulfills actor-authorized `history_watch`, `session_info`, and
+  authorized read-only operations listed in `SsrHostContext::viewer_operations`;
+  mediates read-only `OP_QUERY` routes through `fetch_broker_wasm.wasm` up to
+  `ssr_deadline_ms` (cancelling timed-out or deferred queries in the broker and
+  omitting them from replay) across three execution modes:
+  - *Direct-broker legacy & `Transport::Neutral` queries*: Mediates through
+    `BrokerEngine`, executes raw HTTP via `SsrTransport::execute_http` for
+    neutral routes, enforces `measure_response_headers` (excluding `set-cookie`,
+    default `max_response_headers = 1024`), Complete-profile neutral unbounded
+    bodies (`response_bytes == 0`), and `evaluate_neutral_response` /
+    `matches_neutral_completion`.
+  - *Registered `trusted_host` capabilities (`SsrTrustedCapability`)*: Runs via
+    `SsrCapabilityRegistry` with a single-use broker-mediated
+    `SsrMediatedFetcher` enforcing `route.local_only` refusal, canonical
+    request validation, request/response budgets, neutral response evaluation,
+    and sticky budget/evaluator failures. Unregistered `trusted_host` routes
+    defer cleanly to client hydration.
+  - *Registered `confined_wasm` capabilities (`WasmCapabilityFactory`, built-in
+    `InProcessGatewayCapability`)*: Validates authoritative manifest
+    `source_digest` and `allowed_imports` pins fail-closed before instantiation,
+    executes WASM Capability ABI v1 (`cap_init_plan`, `cap_start`,
+    `cap_on_response`, unconditional `cap_dispose()` via RAII drop guard) with
+    `BrokerEngine` mediation and neutral evaluator verification. Unregistered
+    third-party `.wasm` capabilities defer cleanly to client hydration.
+  - *Strict exclusions*: `direct_broker` `local_only` routes, streaming /
+    `ndjson` / `stream_limits` routes, `OP_MUTATION`, `OP_STREAM`, timers, and
+    browser-only host ops are strictly deferred to client hydration;
+    `confined_adapter` and `OP_VIEW` are denied.
 - **Chunked HTTP framing & headers**: Validates routes before flushing headers
   (`404` on unknown routes), streams Chunk 1 (`<head>` + preloads +
   `stream-swap.mjs` + inline manifest + initial actor shells), flushes Chunk
   2..N (`<template data-wodget-swap>` + `<script type="application/json" data-wodget-replay>`),
   and sends `Transfer-Encoding: chunked`, `Cache-Control: private, no-store`,
   and strict validated `Content-Security-Policy` matching `index.html`.
-- **Host-neutral integration hooks (`SsrHostContext`, `SsrTransport`)**:
+- **Host-neutral integration hooks (`SsrHostContext`, `SsrTransport`, `SsrCapabilityRegistry`)**:
   - `SsrTransport` plugs into any host's viewer-authenticated backend/gateway
-    client (preserving server-side authorization and structured refusals).
+    client (`execute_query` and raw-HTTP `execute_http`, preserving server-side
+    authorization and structured refusals).
+  - `SsrCapabilityRegistry` registers `trusted_host` and `confined_wasm`
+    (including `InProcessGatewayCapability`) handlers on `SsrRequest` and
+    `SsrServerOptions`, while leaving unregistered capabilities to defer cleanly.
   - `SsrHostContext` propagates `viewer_json`, explicit `viewer_operations`,
     same-origin `forward_headers`, and validated `<html data-*>` attributes
     (`html_data_attrs`, e.g., host session-binding tokens, while rejecting
@@ -559,7 +583,7 @@ explicit, unproved server-host premises:
 | Premise | Statement | Evidence / Limitation |
 |---|---|---|
 | **S-A1** | The SSR host instantiates fresh, isolated actor and broker instances per HTTP request (zero cross-request linear memory or state sharing) and enforces CPU, memory, and `ssr_deadline_ms` bounds. | Per-request `InProcessActorEngine`/`InProcessBrokerEngine` construction and deadline tests; host runtime/Wasmtime isolation is not proved. |
-| **S-A2** | The SSR host enforces strict read-only effect classification, mediates every upstream `OP_QUERY` through `fetch_broker_wasm.wasm`, cancels timed-out queries in the broker, and never dispatches `OP_MUTATION`, `OP_STREAM`, or browser-only host ops during SSR `GET`. | Deterministic negative controls (zero SSR mutations, broker SSRF denial, timeout cancellation); host classifier refinement is not proved. |
+| **S-A2** | The SSR host enforces strict read-only effect classification, validates authoritative manifest `source_digest`/`allowed_imports` pins before instantiating registered `confined_wasm` capabilities (calling `cap_dispose()` on every exit path), mediates every upstream `OP_QUERY` (direct-broker, `trusted_host`, and `confined_wasm`) through `fetch_broker_wasm.wasm` with neutral response evaluation and byte/header budgets, cancels timed-out or deferred queries in the broker, and never dispatches `OP_MUTATION`, `OP_STREAM`, `confined_adapter`, or browser-only host ops during SSR `GET`. | Deterministic negative controls (zero SSR mutations/streams, broker SSRF & single-use denial, digest/import pin rejection, sticky budget/evaluator overrides, timeout cancellation, `cap_dispose()` spy); host classifier refinement is not proved. |
 | **S-A3** | The SSR host authenticates the admitted bundle, escapes all embedded JSON (`data-wodget-manifest`, `data-wodget-replay`) against `</script>` breakout, emits zero inline `<script>` and zero HTML `style="..."`, enforces strict HTTP CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`), and sends `Cache-Control: private, no-store` on personalized HTML streams. | Unit and headless Chromium CSP/XSS/header tests; HTTP stack and browser HTML parser are not proved. |
 | **S-A4** | `SsrTransport` and `SsrHostContext` propagate only authenticated viewer identity/session context for the active request, stamp accurate host-owned `<html data-*>` binding attributes, and upstream gateways/backends retain authoritative server-side authorization. | Host integration contract tests; external gateways, auth servers, and network layers remain outside Wodget's proof boundary. |
 

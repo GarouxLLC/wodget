@@ -17,6 +17,7 @@ pub mod json;
 pub mod plan;
 
 pub use engine::GatewayEngine;
+pub use plan::GatewayPlan;
 
 static GLOBAL_ENGINE: Mutex<GatewayEngine> = Mutex::new(GatewayEngine::new());
 

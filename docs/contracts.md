@@ -473,28 +473,49 @@ admission, including denying `print_page`):
     and falls back cleanly to fresh CSR `actor_mount()` on any
     `HydrationMismatchError` (`stats.hydrated` / `stats.hydrationFallback`).
   - *Streaming host (`crates/wodget-ssr/`), read-only SSR effect classification,
-    and host-neutral context hooks:* `crates/wodget-ssr/` (`#![forbid(unsafe_code)]`)
-    defines byte-oriented C-ABI traits `ActorEngine` and `BrokerEngine`
-    (instantiating fresh isolated per-request state), a pluggable `SsrTransport`
-    trait, and `SsrHostContext` (`viewer_json`, explicit `viewer_operations`,
-    validated `<html data-*>` `html_data_attrs` excluding reserved
-    `data-wodget-*` / `data-app-base` / `data-ready` attributes, and
-    `forward_headers` copied only to same-origin queries). SSR effect
-    classification is strictly read-only: actor-authorized `history_watch`,
-    `session_info`, and authorized read-only host-configured `viewer_operations`
-    fulfill immediately; read-only
-    direct-broker `OP_QUERY` routes execute only through
-    `fetch_broker_wasm.wasm` up to `ssr_deadline_ms` (cancelling timed-out
-    queries in the broker and omitting them from replay); `local_only` routes,
-    provider-neutral (`confined_wasm` / `trusted_host` / `neutral`) and
-    streaming routes, `OP_MUTATION`, `OP_STREAM`, timers, and browser-only host
-    ops are strictly deferred to client hydration (`confined_adapter` is denied)
-    and never executed via direct SSR HTTP transport on SSR `GET`. Streamed HTTP
-    responses validate
-    routes before headers (`404` on unknown routes) and emit
-    `Transfer-Encoding: chunked`, `Cache-Control: private, no-store`, strict
-    `Content-Security-Policy` (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`),
-    zero inline `<script>`, and zero HTML `style="..."`.
+    provider-neutral SSR capabilities, and host-neutral context hooks:*
+    `crates/wodget-ssr/` (`#![forbid(unsafe_code)]`) defines byte-oriented C-ABI
+    traits `ActorEngine` and `BrokerEngine` (instantiating fresh isolated
+    per-request state), pluggable `SsrTransport` (supporting both high-level
+    `execute_query` and raw-HTTP `execute_http`), `SsrCapabilityRegistry`
+    (`SsrTrustedCapability`, `WasmCapabilityFactory`, and built-in
+    `InProcessGatewayCapability` backed by `gateway-capability-wasm`), and
+    `SsrHostContext` (`viewer_json`, explicit `viewer_operations`, validated
+    `<html data-*>` `html_data_attrs` excluding reserved `data-wodget-*` /
+    `data-app-base` / `data-ready` attributes, and `forward_headers` copied only
+    to same-origin queries). SSR effect classification is strictly read-only:
+    actor-authorized `history_watch`, `session_info`, and authorized read-only
+    host-configured `viewer_operations` fulfill immediately; read-only `OP_QUERY`
+    routes execute only through `fetch_broker_wasm.wasm` up to `ssr_deadline_ms`
+    (cancelling timed-out or deferred queries in the broker and omitting them
+    from replay):
+    - Legacy JSON/Wire and `direct_broker` `Transport::Neutral` queries mediate
+      through `BrokerEngine`, enforcing request/response header and body budgets
+      (including Complete-profile neutral `response_bytes == 0` unbounded bodies
+      with `max_response_headers` still enforced) and neutral response evaluator
+      rules (`evaluate_neutral_response` / `matches_neutral_completion`).
+    - Registered `trusted_host` capabilities run via `SsrTrustedCapability` with
+      a single-use broker-mediated `SsrMediatedFetcher` (refusing `local_only`
+      network fetch, enforcing request/response budgets, neutral evaluator rules,
+      and sticky budget/evaluator failures); unregistered `trusted_host` routes
+      defer cleanly.
+    - Registered `confined_wasm` capabilities validate authoritative manifest
+      `source_digest` and `allowed_imports` pins fail-closed before instantiation,
+      run WASM Capability ABI v1 (`InProcessGatewayCapability` or custom
+      `WasmCapabilityFactory`) with unconditional `cap_dispose()` on every exit
+      path, mediate `STATUS_NEED_TRANSPORT` through `BrokerEngine` +
+      `execute_http`, and verify `cap_on_response` completions against
+      `route.neutral_responses`; unregistered third-party `.wasm` capabilities
+      defer cleanly to client hydration.
+    - `direct_broker` `local_only` routes, streaming/`ndjson`/`stream_limits`
+      routes, `OP_MUTATION`, `OP_STREAM`, timers, and browser-only host ops are
+      strictly deferred to client hydration (`confined_adapter` and `OP_VIEW` are
+      denied) and never executed via SSR HTTP transport on SSR `GET`. Streamed
+      HTTP responses validate routes before headers (`404` on unknown routes)
+      and emit `Transfer-Encoding: chunked`, `Cache-Control: private, no-store`,
+      strict `Content-Security-Policy`
+      (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`), zero inline
+      `<script>`, and zero HTML `style="..."`.
   - *Option B AOT forward-compatibility precautions (`P1`–`P6`):*
     - **P1 (Program-agnostic WASM Actor ABI):** `actor_capabilities_flags()`
       (`CAP_NEEDS_WIR`, `CAP_SSR_HTML`, `CAP_HYDRATE`) and optional

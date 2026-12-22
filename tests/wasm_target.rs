@@ -6084,29 +6084,151 @@ app "Pass7 Credential Headers Reject" {
         }
     }))
     .unwrap();
-    let err = compile_wasm_neutral(
+    let bundle = compile_wasm_neutral(
         src,
         &pol,
         Profile::Legacy,
         &inputs,
         &approval,
         &WasmEmitOptions {
-            neutral_plans: BTreeMap::from([(plan_digest, checked_plan)]),
+            neutral_plans: BTreeMap::from([(plan_digest.clone(), checked_plan)]),
             ..unminified_options()
         },
     )
-    .err()
-    .expect("neutral plan with credential_headers MUST be rejected at compile time");
+    .expect("valid neutral plan with credential_headers must now be admitted into WASM bundle");
+
+    // 1. Manifest admits normalized lowercase credential_headers (names + max_bytes only, NEVER values)
+    //    and keeps broker Plan.fields free of credential headers.
+    let slot = bundle.manifest.op_to_slot["fetch_secret"];
+    let route = &bundle.manifest.routes[slot];
+    assert_eq!(route.plan_digest.as_deref(), Some(plan_digest.as_str()));
     assert_eq!(
-        err.code, "WASM_UNSUPPORTED_CREDENTIAL_HEADERS",
-        "expected WASM_UNSUPPORTED_CREDENTIAL_HEADERS, got: {err:?}"
+        route.credential_headers,
+        BTreeMap::from([
+            ("authorization".to_owned(), 128),
+            ("x-api-key".to_owned(), 64)
+        ])
     );
     assert!(
-        err.message.contains("fetch_secret")
-            && err.message.contains("authorization")
-            && err.message.contains("x-api-key"),
-        "expected error message listing op and credential header names, got: {err:?}"
+        !route
+            .plan
+            .fields
+            .iter()
+            .any(|f| f.channel == 2
+                && matches!(f.fixed.as_deref(), Some("authorization" | "x-api-key"))),
+        "credential headers must never be emitted into broker Plan.fields"
     );
+
+    // 2. Forbidden or conflicting credential headers are still rejected fail-closed at neutral plan validation.
+    for bad_plan in [
+        json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "secret-api",
+            "destination": origin,
+            "transport": {
+                "origin": origin,
+                "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"secret"}],
+                "query": {},
+                "method": "GET",
+                "headers": {},
+                "credential_headers": { "cookie": 64 },
+                "credentials": "omit",
+                "request_bytes": 512,
+                "response_bytes": 512,
+                "deadline_ms": 5000,
+                "evaluator": { "schema_version": 1, "rules": [{"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}] }
+            }
+        }),
+        json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "secret-api",
+            "destination": origin,
+            "transport": {
+                "origin": origin,
+                "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"secret"}],
+                "query": {},
+                "method": "GET",
+                "headers": { "x-api-key": { "kind": "fixed", "value": "public" } },
+                "credential_headers": { "x-api-key": 64 },
+                "credentials": "omit",
+                "request_bytes": 512,
+                "response_bytes": 512,
+                "deadline_ms": 5000,
+                "evaluator": { "schema_version": 1, "rules": [{"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}] }
+            }
+        }),
+    ] {
+        assert!(
+            neutral_plans::parse(&bad_plan.to_string()).is_err(),
+            "forbidden or conflicting credential header plan must fail validation"
+        );
+    }
+
+    // 3. Emitted dom-shell.mjs enforces host credential acquisition, override/missing/undeclared/
+    //    duplicate/oversized/origin validation, and injects ONLY after brokerIssue and before baseFetch.
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
+    for needle in [
+        "function checkProviderCredentialHeaderOverride(canonical, route)",
+        "async function resolveAndInjectCredentialHeaders(ef, route, canonical, signal, isLive)",
+        "CREDENTIAL_HEADER_OVERRIDE",
+        "CREDENTIAL_ORIGIN_MISMATCH",
+        "CREDENTIAL_MISSING",
+        "CREDENTIAL_UNDECLARED_HEADER",
+        "CREDENTIAL_DUPLICATE_HEADER",
+        "CREDENTIAL_HEADER_CONFLICT",
+        "CREDENTIAL_INVALID_VALUE",
+        "CREDENTIAL_HEADER_TOO_LARGE",
+        "REQUEST_BUDGET_EXCEEDED: request including host credential headers exceeds route request_bytes",
+        "hostGetCredentials",
+        "hostCredentialsInput",
+    ] {
+        assert!(
+            shell.contains(needle),
+            "dom-shell.mjs missing Sec. 3 credential enforcement `{needle}`"
+        );
+    }
+    // Verify ordering in all three paths: override check < brokerIssue < resolveAndInjectCredentialHeaders < baseFetch.
+    for (label, start_marker, end_marker) in [
+        (
+            "runWasmCapability",
+            "async function runWasmCapability(",
+            "function brokerCheckData(",
+        ),
+        (
+            "runJsCapability",
+            "async function runJsCapability(",
+            "function encodeOptionalQueryValue(",
+        ),
+        (
+            "runDirectBrokerFetch",
+            "async function runDirectBrokerFetch(",
+            "async function runHostOp(",
+        ),
+    ] {
+        let start = shell.find(start_marker).expect(label);
+        let end = shell[start..]
+            .find(end_marker)
+            .unwrap_or(shell.len() - start);
+        let body = &shell[start..start + end];
+        let ov_pos = body
+            .find("checkProviderCredentialHeaderOverride(")
+            .expect(label);
+        let issue_pos = body
+            .find("brokerIssue(opened, canonical.wireReq)")
+            .expect(label);
+        let inject_pos = body
+            .find("await resolveAndInjectCredentialHeaders(")
+            .expect(label);
+        let fetch_pos = body
+            .find("await baseFetch(canonical.url, outboundInit)")
+            .expect(label);
+        assert!(
+            ov_pos < issue_pos && issue_pos < inject_pos && inject_pos < fetch_pos,
+            "{label}: expected override({ov_pos}) < brokerIssue({issue_pos}) < resolveAndInjectCredentialHeaders({inject_pos}) < baseFetch({fetch_pos})"
+        );
+    }
 }
 
 #[test]
@@ -6144,7 +6266,7 @@ fn pass7_finding_2_stream_cap_on_chunk_before_dispatch_and_js_stream_bounds() {
         .find("brokerIssue(opened, canonical.wireReq)")
         .expect("brokerIssue call");
     let base_fetch_pos = wasm_cap
-        .find("await baseFetch(canonical.url, canonical.init)")
+        .find("await baseFetch(canonical.url, outboundInit)")
         .expect("baseFetch call");
     assert!(
         is_actor_stream_pos < uses_stream_pos
@@ -16437,4 +16559,228 @@ app "WIR v7 Style Params & Shell Guards" {
         bundle.dom_shell_mjs.contains("res.rc !== ERR_RUNTIME"),
         "dom-shell.mjs must not emit spurious protocol deliverError after ERR_RUNTIME"
     );
+}
+
+#[test]
+fn sec5_neutral_route_grouping_keeps_distinct_plan_digests_on_shared_invoke_path() {
+    let source = r#"
+app "Shared Invoke Path" {
+  layout main;
+  capability op_alpha query(text) -> text;
+  capability op_beta query(text) -> text;
+  actor main {
+    uses op_alpha, op_beta;
+    resource a: text = op_alpha("a");
+    resource b: text = op_beta("b");
+    view { <p>{value_or(a.data, "")}{value_or(b.data, "")}</p> }
+  }
+}
+"#;
+    let origin = "http://127.0.0.1:43711";
+    let plan_alpha = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "invoke-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"invoke"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": { "kind": "fixed", "value": "application/json" } },
+            "credential_headers": { "authorization": 128 },
+            "credentials": "omit",
+            "request_bytes": 1024,
+            "response_bytes": 2048,
+            "deadline_ms": 3000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}}
+                ]
+            }
+        }
+    });
+    let plan_beta = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "invoke-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"invoke"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": { "kind": "fixed", "value": "application/json" } },
+            "credential_headers": { "x-session-proof": 96 },
+            "credentials": "omit",
+            "request_bytes": 4096,
+            "response_bytes": 8192,
+            "deadline_ms": 7500,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {"status":200,"body_sha256":null,"headers":{},"verdict":"applied","completion":{"tag":"ok","variant":null}},
+                    {"status":404,"body_sha256":null,"headers":{},"verdict":"indeterminate","completion":{"tag":"failed","code":"not_found"}}
+                ]
+            }
+        }
+    });
+    let (inputs, _pkg_json, approval, policy, plans, _) = build_neutral_test_fixture(
+        &[
+            ("op_alpha", "query", Some(origin), Some(plan_alpha)),
+            ("op_beta", "query", Some(origin), Some(plan_beta)),
+        ],
+        Trust::ConfinedWasm,
+    );
+    let bundle = compile_wasm_neutral(
+        source,
+        &policy,
+        Profile::Legacy,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            neutral_plans: plans,
+            ..unminified_options()
+        },
+    )
+    .expect("compile shared POST /api/invoke neutral app");
+
+    let slot_a = bundle.manifest.op_to_slot["op_alpha"];
+    let slot_b = bundle.manifest.op_to_slot["op_beta"];
+    assert_ne!(
+        slot_a, slot_b,
+        "distinct neutral operations sharing POST /api/invoke must NOT merge into the same RouteRule slot"
+    );
+    let route_a = &bundle.manifest.routes[slot_a];
+    let route_b = &bundle.manifest.routes[slot_b];
+    assert_eq!(route_a.path, "/api/invoke");
+    assert_eq!(route_b.path, "/api/invoke");
+    assert_ne!(route_a.plan_digest, route_b.plan_digest);
+    assert_eq!(
+        route_a.credential_headers,
+        BTreeMap::from([("authorization".to_owned(), 128)])
+    );
+    assert_eq!(
+        route_b.credential_headers,
+        BTreeMap::from([("x-session-proof".to_owned(), 96)])
+    );
+    assert_eq!(route_a.request_bytes, 1024);
+    assert_eq!(route_b.request_bytes, 4096);
+    assert_eq!(route_a.response_bytes, 2048);
+    assert_eq!(route_b.response_bytes, 8192);
+    assert_eq!(route_a.deadline_ms, Some(3000));
+    assert_eq!(route_b.deadline_ms, Some(7500));
+    assert_eq!(route_a.neutral_responses.len(), 1);
+    assert_eq!(route_b.neutral_responses.len(), 2);
+}
+
+#[test]
+fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutation_safety() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
+
+    // 1. Direct broker fetch: indeterminate only aborts mutations as unknown_completion;
+    //    queries with indeterminate + completion.tag === 'ok' fall through to typed JSON delivery,
+    //    and queries with indeterminate + completion.tag === 'failed' deliver rule.completion.code.
+    let direct_start = shell
+        .find("async function runDirectBrokerFetch(")
+        .expect("runDirectBrokerFetch");
+    let direct = &shell[direct_start..];
+    assert!(
+        direct.contains("if (isMutation && rule.verdict === 'indeterminate')"),
+        "direct fetch must restrict unconditional indeterminate abort to mutations"
+    );
+    assert!(
+        direct.contains("if (rule.verdict === 'applied')"),
+        "direct fetch must still reject applied + failed as protocol"
+    );
+    assert!(
+        !direct.contains("if (rule.verdict === 'indeterminate') {"),
+        "direct fetch must not unconditionally reject query indeterminate verdicts"
+    );
+
+    // 2. Confined WASM capability: indeterminate on ok completion rejects only mutations,
+    //    and indeterminate on failed completion delivers rule.completion.code for queries.
+    let wasm_start = shell
+        .find("async function runWasmCapability(")
+        .expect("runWasmCapability");
+    let wasm_end = shell[wasm_start..]
+        .find("function brokerCheckData(")
+        .expect("end of runWasmCapability");
+    let wasm_body = &shell[wasm_start..wasm_start + wasm_end];
+    assert!(
+        wasm_body.contains("if (isMutation && evalRes.rule.verdict === 'indeterminate')"),
+        "WASM capability must preserve query indeterminate ok completions while keeping mutation unknown_completion"
+    );
+    assert!(
+        wasm_body.contains("matchedNeutralRule.completion.code || capCode"),
+        "WASM capability must deliver rule.completion.code for query indeterminate failures"
+    );
+
+    // 3. Trusted-host JS capability: supports ctx.fetch, { tag: 'ok', value } / { tag: 'failed', code }
+    //    envelopes and raw values, preserving query indeterminate & not_applied typed ok variants.
+    let js_start = shell
+        .find("async function runJsCapability(")
+        .expect("runJsCapability");
+    let js_end = shell[js_start..]
+        .find("function encodeOptionalQueryValue(")
+        .unwrap_or(shell.len() - js_start);
+    let js_body = &shell[js_start..js_start + js_end];
+    assert!(
+        js_body.contains("fetch: mediatedFetch"),
+        "trusted-host JS ctx must expose fetch alias alongside transport.fetch"
+    );
+    assert!(
+        js_body.contains("function unwrapJsProviderCompletion("),
+        "trusted-host JS must unwrap provider-neutral ok/failed completion envelopes"
+    );
+    assert!(
+        js_body.contains("if (isMutation && lastNeutralEval.rule.verdict === 'indeterminate')"),
+        "trusted-host JS must allow query indeterminate ok variants while rejecting mutations as unknown_completion"
+    );
+}
+
+#[test]
+fn sec7_sec8_custom_bootstrap_single_mount_validate_context_and_dual_bases() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
+    let swap =
+        strip_js_comments(&wodget::backends::wasm::dom_shell::emit_stream_swap_mjs_unminified());
+
+    // 1. Single-mount guard per rootEl cleared on unmount and mount error.
+    assert!(shell.contains("const mountedRoots = new WeakSet();"));
+    assert!(shell.contains("WODGET_ALREADY_MOUNTED"));
+    assert!(shell.contains("mountedRoots.delete(rootEl);"));
+
+    // 2. Independent applicationBase vs assetBase with strict validation.
+    assert!(shell.contains("function validateApplicationBase(raw)"));
+    assert!(shell.contains("function validateAssetBase(raw, allowedOrigins)"));
+    assert!(shell.contains("INVALID_APPLICATION_BASE"));
+    assert!(shell.contains("INVALID_ASSET_BASE"));
+    assert!(shell.contains("docDataset.wodgetAssetBase"));
+    assert!(shell.contains("docDataset.appBase"));
+    assert!(shell.contains("const base = applicationBase;"));
+    assert!(
+        !shell.contains("const base = config.base_path || '/';"),
+        "history route parsing/formatting must use validated applicationBase, not raw config.base_path"
+    );
+
+    // 3. autostart: false gate (only auto-boots when data-wodget-autostart === 'true').
+    assert!(shell.contains("dataset.wodgetAutostart === 'true'"));
+
+    // 4. Pre-hydration validateContext runs before hydration/replay adoption, clears replay scripts,
+    //    defaults to STALE_CONTEXT abort, and supports clean CSR fallback on onStaleContext === 'csr_fallback'.
+    let check_pos = shell
+        .find("const contextOk = await runPreHydrationContextCheck(ssrDomPrefix);")
+        .expect("pre-hydration context check call");
+    let hydrate_call_pos = shell[check_pos..]
+        .find("await hydrateSsr();")
+        .expect("hydrateSsr call after context check");
+    assert!(hydrate_call_pos > 0);
+    assert!(shell.contains("clearReplayScripts(domPrefix);"));
+    assert!(shell.contains("staleErr.code = 'STALE_CONTEXT';"));
+    assert!(shell.contains("hostEnv.onStaleContext === 'csr_fallback'"));
+    assert!(shell.contains("script[type=\"application/wodget-replay+json\"]"));
+
+    // 5. stream-swap.mjs supports custom SSR root ids (not only #app) while keeping pre-hydration journal intact.
+    assert!(swap.contains("[data-wodget-ssr=\"true\"]:not([data-wodget-dom-prefix])"));
 }

@@ -1,18 +1,28 @@
-//! Host-neutral SSR request context hooks.
+//! Host-neutral SSR request context, credential injection, page shell options,
+//! and resource admission hooks.
 //!
 //! Carries optional per-request authenticated viewer metadata, host-configured
 //! read-only viewer operation names, validated `<html data-*>` attributes (such
 //! as a host session-binding token for post-hydration session-change detection),
-//! and vetted forwarding headers propagated to [`crate::transport::SsrTransport`]
-//! on same-origin routes.
+//! vetted forwarding headers propagated to [`crate::transport::SsrTransport`] on
+//! same-origin routes, server-side host credential injection, custom page shell
+//! options (`SsrPageOptions`), and host resource admission budgets.
 //!
 //! Any real backend or provider retains full server-side authorization; this
-//! context never bypasses broker mediation or server-side access control.
+//! context never bypasses broker mediation or server-side access control, and
+//! credential values are never serialized into HTML, DOM attributes, manifests,
+//! hydration replay, actor state, diagnostic messages, or `Debug` formatting.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
+    future::Future,
     io,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
 };
+use wodget::{wasm::RouteRule, web::ApplicationBase};
 
 const MAX_HTML_DATA_ATTR_NAME_BYTES: usize = 64;
 
@@ -46,6 +56,26 @@ pub(crate) fn is_valid_http_header_value(value: &str) -> bool {
     !value.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+/// Validates an injected credential header value (strict printable ASCII `0x20..=0x7e`,
+/// rejecting CR, LF, NUL, control characters, and non-ASCII bytes).
+pub(crate) fn is_valid_credential_header_value(value: &str) -> bool {
+    value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Returns `true` when `name` is a standard sensitive HTTP header whose value
+/// must be redacted in `Debug` output.
+pub(crate) fn is_sensitive_header_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-auth-token"
+    )
+}
+
 /// Validates a host `<html data-*>` attribute name (lowercase ASCII `data-<suffix>`,
 /// excluding reserved `data-wodget-*`, `data-app-base`, and `data-ready` attributes).
 pub(crate) fn is_valid_html_data_attr_name(name: &str) -> bool {
@@ -74,7 +104,7 @@ pub(crate) fn is_valid_html_data_attr_value(value: &str) -> bool {
 }
 
 /// Per-request host metadata passed into SSR streaming.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SsrHostContext {
     /// Serialized JSON payload for `session_info` host adapters and any
     /// explicitly listed [`Self::viewer_operations`] fulfilled during SSR.
@@ -90,6 +120,29 @@ pub struct SsrHostContext {
     /// Explicit headers forwarded to [`crate::transport::SsrTransport`] same-origin
     /// query requests (keys normalized to lowercase ASCII).
     pub forward_headers: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for SsrHostContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .forward_headers
+            .iter()
+            .map(|(k, v)| {
+                let shown = if is_sensitive_header_name(k) {
+                    "[REDACTED]"
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), shown)
+            })
+            .collect();
+        f.debug_struct("SsrHostContext")
+            .field("viewer_json", &self.viewer_json)
+            .field("viewer_operations", &self.viewer_operations)
+            .field("html_data_attrs", &self.html_data_attrs)
+            .field("forward_headers", &redacted_headers)
+            .finish()
+    }
 }
 
 impl SsrHostContext {
@@ -212,5 +265,849 @@ impl SsrHostContext {
         self.forward_headers
             .insert(name.to_ascii_lowercase(), value);
         Ok(self)
+    }
+}
+
+// ============================================================================
+// Server-Side Host Credential Injection & In-Process Authorized Mode (Sec. 3)
+// ============================================================================
+
+/// Non-sensitive metadata passed to [`SsrCredentialProvider`] and
+/// [`AsyncSsrCredentialProvider`] to acquire per-request host credentials for
+/// an approved transport route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SsrCredentialRequest {
+    /// Authoritative transport plan digest from `manifest.json`, if present.
+    pub plan_digest: Option<String>,
+    /// Wodget operation name being executed.
+    pub operation: String,
+    /// Approved capability binding name from `manifest.json`.
+    pub binding: String,
+    /// Approved capability export identifier, if declared.
+    pub export_id: Option<String>,
+    /// Approved third-party origin (`None` for same-origin routes).
+    pub origin: Option<String>,
+    /// Approved destination identifier, if declared.
+    pub destination: Option<String>,
+    /// Required credential header names mapped to their declared `max_bytes`.
+    pub required_headers: BTreeMap<String, usize>,
+    /// Remaining wall-clock SSR deadline budget for acquiring credentials.
+    pub remaining_deadline: Duration,
+}
+
+/// Redacted container for host-injected HTTP credential headers.
+///
+/// [`fmt::Debug`] unconditionally renders `"[REDACTED]"` so credential values
+/// never leak into logs, diagnostics, panics, or error strings.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SsrCredentialMap {
+    entries: Vec<(String, String)>,
+}
+
+impl fmt::Debug for SsrCredentialMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl SsrCredentialMap {
+    /// Creates an empty credential header map.
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Creates a credential map from a `BTreeMap` of `(header_name, value)`.
+    pub fn from_map(headers: BTreeMap<String, String>) -> Self {
+        Self {
+            entries: headers.into_iter().collect(),
+        }
+    }
+
+    /// Creates a credential map from an arbitrary iterator of `(header_name, value)`.
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        Self {
+            entries: pairs
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    /// Appends one `(header_name, value)` credential entry.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.entries.push((name.into(), value.into()));
+        self
+    }
+
+    /// Inserts one `(header_name, value)` credential entry in place.
+    pub fn insert(&mut self, name: impl Into<String>, value: impl Into<String>) {
+        self.entries.push((name.into(), value.into()));
+    }
+
+    /// Returns `true` when no credential headers are stored.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the number of stored credential header entries.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns the raw `(name, value)` entries for internal post-broker injection.
+    pub fn entries(&self) -> &[(String, String)] {
+        &self.entries
+    }
+
+    /// Returns non-sensitive header names only.
+    pub fn header_names(&self) -> Vec<&str> {
+        self.entries.iter().map(|(k, _)| k.as_str()).collect()
+    }
+}
+
+/// Typed error returned by [`SsrCredentialProvider`] / [`AsyncSsrCredentialProvider`].
+///
+/// Error messages must never contain secret credential values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SsrCredentialError {
+    /// Caller lacks required credentials or session authentication.
+    AuthRequired(String),
+    /// Credential acquisition or policy check was denied.
+    Denied(String),
+    /// Credential source is temporarily unavailable.
+    Unavailable(String),
+    /// Acquisition cancelled due to SSR deadline or host cancellation.
+    Cancelled,
+}
+
+impl SsrCredentialError {
+    /// Returns the Wodget closed failure code for this credential error.
+    pub const fn code(&self) -> &'static str {
+        match self {
+            Self::AuthRequired(_) => "auth_required",
+            Self::Denied(_) => "denied",
+            Self::Unavailable(_) => "unavailable",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl fmt::Display for SsrCredentialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AuthRequired(msg) => write!(f, "auth_required: {msg}"),
+            Self::Denied(msg) => write!(f, "denied: {msg}"),
+            Self::Unavailable(msg) => write!(f, "unavailable: {msg}"),
+            Self::Cancelled => write!(f, "cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for SsrCredentialError {}
+
+/// Synchronous host credential provider invoked *after* broker `Issue`
+/// authorization to inject declared `route.credential_headers` into outbound
+/// SSR HTTP requests.
+pub trait SsrCredentialProvider: Send + Sync {
+    /// Acquires the declared credential headers for `req`.
+    fn acquire(&self, req: &SsrCredentialRequest) -> Result<SsrCredentialMap, SsrCredentialError>;
+}
+
+type SyncCredentialClosure =
+    Box<dyn Fn(&SsrCredentialRequest) -> Result<SsrCredentialMap, SsrCredentialError> + Send + Sync>;
+
+/// Closure adapter implementing [`SsrCredentialProvider`].
+pub struct ClosureCredentialProvider {
+    handler: SyncCredentialClosure,
+}
+
+impl ClosureCredentialProvider {
+    /// Wraps a `Send + Sync` closure as an [`SsrCredentialProvider`].
+    pub fn new<F>(handler: F) -> Self
+    where
+        F: Fn(&SsrCredentialRequest) -> Result<SsrCredentialMap, SsrCredentialError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            handler: Box::new(handler),
+        }
+    }
+}
+
+impl SsrCredentialProvider for ClosureCredentialProvider {
+    fn acquire(&self, req: &SsrCredentialRequest) -> Result<SsrCredentialMap, SsrCredentialError> {
+        (self.handler)(req)
+    }
+}
+
+/// Executor-agnostic asynchronous host credential provider invoked *after*
+/// broker `Issue` authorization in [`crate::async_stream::stream_page_async`].
+pub trait AsyncSsrCredentialProvider: Send + Sync {
+    /// Acquires the declared credential headers for `req` asynchronously.
+    fn acquire_async<'a>(
+        &'a self,
+        req: &'a SsrCredentialRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SsrCredentialMap, SsrCredentialError>> + Send + 'a>>;
+}
+
+/// Adapts any synchronous [`SsrCredentialProvider`] to [`AsyncSsrCredentialProvider`].
+#[derive(Clone)]
+pub struct SyncCredentialProviderAdapter {
+    inner: Arc<dyn SsrCredentialProvider>,
+}
+
+impl SyncCredentialProviderAdapter {
+    /// Wraps a synchronous credential provider for async SSR use.
+    pub fn new(inner: Arc<dyn SsrCredentialProvider>) -> Self {
+        Self { inner }
+    }
+}
+
+impl AsyncSsrCredentialProvider for SyncCredentialProviderAdapter {
+    fn acquire_async<'a>(
+        &'a self,
+        req: &'a SsrCredentialRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<SsrCredentialMap, SsrCredentialError>> + Send + 'a>>
+    {
+        let res = self.inner.acquire(req);
+        Box::pin(async move { res })
+    }
+}
+
+/// Credential authorization mode for synchronous SSR streaming.
+#[derive(Clone, Default)]
+pub enum SsrCredentialMode {
+    /// Default fail-closed mode: any route declaring non-empty
+    /// `route.credential_headers` is rejected with `auth_required`.
+    #[default]
+    None,
+    /// Host injects declared credential HTTP headers *after* broker `Issue`
+    /// authorization, enforcing exact header names, printable ASCII values,
+    /// declared `max_bytes`, approved origin/destination, and request byte budget.
+    HttpHeaders(Arc<dyn SsrCredentialProvider>),
+    /// Explicit opt-in trusted-host mode for embedded hosts executing approved
+    /// native Rust `trusted_host` capabilities in-process with host-owned
+    /// authorization. Still enforces admitted grants, `kind == query`, broker
+    /// mediation, deadlines, and cancellation; never permits uncredentialed
+    /// `direct_broker` or `confined_wasm` routes with required credential headers.
+    InProcessAuthorized,
+}
+
+impl fmt::Debug for SsrCredentialMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("SsrCredentialMode::None"),
+            Self::HttpHeaders(_) => f.write_str("SsrCredentialMode::HttpHeaders([REDACTED])"),
+            Self::InProcessAuthorized => f.write_str("SsrCredentialMode::InProcessAuthorized"),
+        }
+    }
+}
+
+/// Credential authorization mode for asynchronous SSR streaming.
+#[derive(Clone, Default)]
+pub enum AsyncSsrCredentialMode {
+    /// Default fail-closed mode.
+    #[default]
+    None,
+    /// Host acquires and injects declared credential HTTP headers asynchronously
+    /// *after* broker `Issue` authorization.
+    HttpHeaders(Arc<dyn AsyncSsrCredentialProvider>),
+    /// Explicit opt-in trusted-host mode for embedded hosts executing approved
+    /// native Rust `trusted_host` capabilities in-process.
+    InProcessAuthorized,
+}
+
+impl fmt::Debug for AsyncSsrCredentialMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("AsyncSsrCredentialMode::None"),
+            Self::HttpHeaders(_) => f.write_str("AsyncSsrCredentialMode::HttpHeaders([REDACTED])"),
+            Self::InProcessAuthorized => f.write_str("AsyncSsrCredentialMode::InProcessAuthorized"),
+        }
+    }
+}
+
+impl From<SsrCredentialMode> for AsyncSsrCredentialMode {
+    fn from(mode: SsrCredentialMode) -> Self {
+        match mode {
+            SsrCredentialMode::None => Self::None,
+            SsrCredentialMode::HttpHeaders(p) => {
+                Self::HttpHeaders(Arc::new(SyncCredentialProviderAdapter::new(p)))
+            }
+            SsrCredentialMode::InProcessAuthorized => Self::InProcessAuthorized,
+        }
+    }
+}
+
+/// Validates host-supplied credential headers against `route.credential_headers`,
+/// approved `origin` / `destination`, existing headers, printable-ASCII value
+/// rules, declared `max_bytes`, and bounded `route.request_bytes`.
+///
+/// Returns lowercase `(header_name, header_value)` pairs ready to inject into
+/// outbound `SsrHttpRequest.headers` ONLY *after* broker `Issue` authorization.
+/// Error strings NEVER contain any credential value.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_and_prepare_credential_headers(
+    route: &RouteRule,
+    creds: &SsrCredentialMap,
+    existing_headers: &BTreeMap<String, String>,
+    request_url: &str,
+    request_body_len: usize,
+    expected_origin: Option<&str>,
+    expected_destination: Option<&str>,
+) -> Result<Vec<(String, String)>, (&'static str, String)> {
+    if route.origin.as_deref() != expected_origin {
+        return Err((
+            "denied",
+            "credential injection rejected: approved origin mismatch".to_owned(),
+        ));
+    }
+    if route.destination.as_deref() != expected_destination {
+        return Err((
+            "denied",
+            "credential injection rejected: approved destination mismatch".to_owned(),
+        ));
+    }
+
+    // Build canonical lowercase declared credential header map.
+    let mut declared: BTreeMap<String, usize> = BTreeMap::new();
+    for (raw_name, &max_bytes) in &route.credential_headers {
+        let lower = raw_name.to_ascii_lowercase();
+        if !is_valid_http_header_name(&lower) {
+            return Err((
+                "denied",
+                format!("credential injection rejected: invalid declared header name {raw_name:?}"),
+            ));
+        }
+        if declared.insert(lower.clone(), max_bytes).is_some() {
+            return Err((
+                "denied",
+                format!(
+                    "credential injection rejected: duplicate case-conflicting declared header {lower:?}"
+                ),
+            ));
+        }
+    }
+
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut validated: Vec<(String, String)> = Vec::with_capacity(declared.len());
+    let mut injected_bytes: usize = 0;
+
+    for (raw_name, value) in creds.entries() {
+        let lower = raw_name.to_ascii_lowercase();
+        if !is_valid_http_header_name(&lower) {
+            return Err((
+                "denied",
+                "credential injection rejected: invalid credential header name".to_owned(),
+            ));
+        }
+        if !seen.insert(lower.clone()) {
+            return Err((
+                "denied",
+                format!(
+                    "credential injection rejected: duplicate or case-conflicting header {lower:?}"
+                ),
+            ));
+        }
+        let Some(&max_bytes) = declared.get(&lower) else {
+            return Err((
+                "denied",
+                format!("credential injection rejected: undeclared credential header {lower:?}"),
+            ));
+        };
+        if existing_headers
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(&lower))
+        {
+            return Err((
+                "denied",
+                format!(
+                    "credential injection rejected: header {lower:?} conflicts with fixed/provider header"
+                ),
+            ));
+        }
+        if !is_valid_credential_header_value(value) {
+            return Err((
+                "denied",
+                format!(
+                    "credential injection rejected: non-printable-ASCII value for header {lower:?}"
+                ),
+            ));
+        }
+        if value.len() > max_bytes {
+            return Err((
+                "denied",
+                format!(
+                    "credential injection rejected: header {lower:?} exceeded declared {max_bytes} byte limit"
+                ),
+            ));
+        }
+        injected_bytes = injected_bytes
+            .saturating_add(lower.len())
+            .saturating_add(value.len());
+        validated.push((lower, value.clone()));
+    }
+
+    for required_name in declared.keys() {
+        if !seen.contains(required_name) {
+            return Err((
+                "auth_required",
+                format!("missing required credential header {required_name:?}"),
+            ));
+        }
+    }
+
+    // Charge injected credential header bytes against `route.request_bytes` when bounded,
+    // preserving Complete-profile `request_bytes == 0`.
+    let is_unbounded_complete_neutral = route.transport.as_deref() == Some("neutral")
+        && !route.local_only
+        && route.stream_limits.is_none()
+        && route.request_bytes == 0;
+    if !is_unbounded_complete_neutral && route.request_bytes > 0 {
+        let existing_hdr_bytes: usize = existing_headers.iter().fold(0usize, |acc, (k, v)| {
+            acc.saturating_add(k.len()).saturating_add(v.len())
+        });
+        let total = request_url
+            .len()
+            .saturating_add(existing_hdr_bytes)
+            .saturating_add(injected_bytes)
+            .saturating_add(request_body_len);
+        if total > route.request_bytes {
+            return Err((
+                "budget",
+                format!(
+                    "REQUEST_BUDGET_EXCEEDED: credential-injected request ({total} bytes) exceeded {} bytes",
+                    route.request_bytes
+                ),
+            ));
+        }
+    }
+
+    Ok(validated)
+}
+
+// ============================================================================
+// Page Shell Options: Custom Bootstrap, autostart, Independent Bases (Sec. 7/8)
+// ============================================================================
+
+/// Host-configurable HTML shell options for embedded streaming SSR.
+///
+/// [`Default`] preserves standalone SSR behavior (`autostart: true`, manifest
+/// `base_path` for both navigation and assets, no custom bootstrap module or
+/// extra stylesheets).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SsrPageOptions {
+    /// Emits `data-wodget-autostart="true"` or `"false"` on `<html>`.
+    /// When `false` and [`Self::bootstrap_module`] is set, the page emits
+    /// `<script type="module" src="...">` for the custom bootstrap module while
+    /// still preloading `dom-shell.mjs`, WASM runtimes, and WIR.
+    pub autostart: bool,
+    /// Optional external ES module path or authorized URL emitted instead of
+    /// standalone `dom-shell.mjs` auto-execution (zero inline executable JS).
+    pub bootstrap_module: Option<String>,
+    /// Optional host-supplied external stylesheets emitted in `<head>`.
+    pub stylesheets: Vec<String>,
+    /// Optional runtime override for the application navigation base path
+    /// (`data-app-base`, `history_watch` route parsing, and `<a href>` links)
+    /// without recompiling the bundle.
+    pub application_base: Option<String>,
+    /// Optional independent immutable asset base path or authorized origin for
+    /// CSS, JS, bootstrap, WASM, WIR, `manifest.json`, `stream-swap.mjs`,
+    /// fonts, and images (`data-wodget-asset-base`).
+    pub asset_base: Option<String>,
+}
+
+impl Default for SsrPageOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SsrPageOptions {
+    /// Creates default standalone page options (`autostart: true`).
+    pub const fn new() -> Self {
+        Self {
+            autostart: true,
+            bootstrap_module: None,
+            stylesheets: Vec::new(),
+            application_base: None,
+            asset_base: None,
+        }
+    }
+
+    /// Sets `data-wodget-autostart`.
+    pub const fn with_autostart(mut self, autostart: bool) -> Self {
+        self.autostart = autostart;
+        self
+    }
+
+    /// Sets an external ES bootstrap module path/URL.
+    pub fn with_bootstrap_module(mut self, module: impl Into<String>) -> Self {
+        self.bootstrap_module = Some(module.into());
+        self
+    }
+
+    /// Appends a host-supplied stylesheet path/URL.
+    pub fn with_stylesheet(mut self, stylesheet: impl Into<String>) -> Self {
+        self.stylesheets.push(stylesheet.into());
+        self
+    }
+
+    /// Appends multiple host-supplied stylesheet paths/URLs.
+    pub fn with_stylesheets<I, S>(mut self, stylesheets: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.stylesheets
+            .extend(stylesheets.into_iter().map(Into::into));
+        self
+    }
+
+    /// Overrides the application navigation base path (`data-app-base`).
+    pub fn with_application_base(mut self, base: impl Into<String>) -> Self {
+        self.application_base = Some(base.into());
+        self
+    }
+
+    /// Sets an independent immutable asset base path/origin (`data-wodget-asset-base`).
+    pub fn with_asset_base(mut self, base: impl Into<String>) -> Self {
+        self.asset_base = Some(base.into());
+        self
+    }
+}
+
+/// Validated, normalized page shell parameters resolved from [`SsrPageOptions`]
+/// and `manifest.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedPageOptions {
+    pub autostart: bool,
+    pub application_base: String,
+    pub asset_base: String,
+    pub bootstrap_module: Option<String>,
+    pub stylesheets: Vec<String>,
+}
+
+fn has_forbidden_url_chars(s: &str) -> bool {
+    s.is_empty()
+        || s.bytes().any(|b| {
+            b <= 0x20 || b >= 0x7f || matches!(b, b'\\' | b'<' | b'>' | b'"' | b'\'' | b'`')
+        })
+}
+
+fn validate_path_segments_safe(path: &str) -> bool {
+    if !path.starts_with('/') || path.starts_with("//") || path.contains('?') || path.contains('#') {
+        return false;
+    }
+    if path == "/" {
+        return true;
+    }
+    let trimmed = path.trim_start_matches('/').trim_end_matches('/');
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed
+        .split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// Normalizes and validates an `application_base` path using [`ApplicationBase`].
+pub(crate) fn normalize_application_base(raw: &str) -> io::Result<String> {
+    if has_forbidden_url_chars(raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid application_base {raw:?}"),
+        ));
+    }
+    let parsed = ApplicationBase::parse(raw).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid application_base {raw:?}: {e}"),
+        )
+    })?;
+    Ok(parsed.as_str().to_owned())
+}
+
+/// Normalizes and validates an `asset_base` path or authorized origin + path.
+pub(crate) fn normalize_asset_base(
+    raw: &str,
+    allowed_origins: &BTreeMap<String, usize>,
+) -> io::Result<String> {
+    if has_forbidden_url_chars(raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid asset_base {raw:?}"),
+        ));
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let after_scheme = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or("");
+        let (origin, path_part) = match after_scheme.find('/') {
+            Some(idx) => {
+                let scheme_len = raw.len() - after_scheme.len();
+                (&raw[..scheme_len + idx], &after_scheme[idx..])
+            }
+            None => (raw, "/"),
+        };
+        if !crate::stream::is_valid_csp_origin(origin) || !allowed_origins.contains_key(origin) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unauthorized or invalid asset_base origin {origin:?}"),
+            ));
+        }
+        if !validate_path_segments_safe(path_part) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid asset_base path {path_part:?}"),
+            ));
+        }
+        let norm_path = if path_part.ends_with('/') {
+            path_part.to_owned()
+        } else {
+            format!("{path_part}/")
+        };
+        return Ok(format!("{origin}{norm_path}"));
+    }
+    if !validate_path_segments_safe(raw) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid relative asset_base {raw:?}"),
+        ));
+    }
+    let norm = if raw.ends_with('/') {
+        raw.to_owned()
+    } else {
+        format!("{raw}/")
+    };
+    Ok(norm)
+}
+
+/// Validates and resolves an external script or stylesheet reference against `asset_base`.
+pub(crate) fn resolve_page_asset_ref(
+    raw: &str,
+    asset_base: &str,
+    allowed_origins: &BTreeMap<String, usize>,
+) -> io::Result<String> {
+    if has_forbidden_url_chars(raw) || raw.starts_with("//") || raw.contains('?') || raw.contains('#')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid page asset reference {raw:?}"),
+        ));
+    }
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        let after_scheme = raw
+            .strip_prefix("https://")
+            .or_else(|| raw.strip_prefix("http://"))
+            .unwrap_or("");
+        let Some(slash_idx) = after_scheme.find('/') else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("page asset URL missing path {raw:?}"),
+            ));
+        };
+        let scheme_len = raw.len() - after_scheme.len();
+        let origin = &raw[..scheme_len + slash_idx];
+        let path_part = &after_scheme[slash_idx..];
+        if !crate::stream::is_valid_csp_origin(origin) || !allowed_origins.contains_key(origin) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unauthorized page asset origin {origin:?}"),
+            ));
+        }
+        if path_part == "/" || path_part.ends_with('/') || !validate_path_segments_safe(path_part) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid page asset URL path {path_part:?}"),
+            ));
+        }
+        return Ok(raw.to_owned());
+    }
+    // Reject any non-http(s) scheme such as `javascript:`, `data:`, `blob:`, `file:`.
+    if raw.contains(':') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("disallowed scheme in page asset reference {raw:?}"),
+        ));
+    }
+    if raw.starts_with('/') {
+        if raw == "/" || raw.ends_with('/') || !validate_path_segments_safe(raw) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid root-relative page asset reference {raw:?}"),
+            ));
+        }
+        return Ok(raw.to_owned());
+    }
+    // Bundle-relative reference (e.g. "bootstrap.mjs" or "./styles/host.css"):
+    let clean = raw.trim_start_matches("./");
+    if clean.is_empty()
+        || clean.ends_with('/')
+        || !clean
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid relative page asset reference {raw:?}"),
+        ));
+    }
+    Ok(format!("{asset_base}{clean}"))
+}
+
+impl SsrPageOptions {
+    /// Resolves and strictly validates page options against the bundle's default
+    /// `manifest.base_path` and authorized `manifest.origins`.
+    pub(crate) fn resolve(
+        &self,
+        manifest_base_path: &str,
+        allowed_origins: &BTreeMap<String, usize>,
+    ) -> io::Result<ResolvedPageOptions> {
+        let default_base = if manifest_base_path.is_empty() {
+            "/"
+        } else {
+            manifest_base_path
+        };
+        let application_base = match self.application_base.as_deref() {
+            Some(raw) => normalize_application_base(raw)?,
+            None => normalize_application_base(default_base)?,
+        };
+        let asset_base = match self.asset_base.as_deref() {
+            Some(raw) => normalize_asset_base(raw, allowed_origins)?,
+            None => application_base.clone(),
+        };
+        let bootstrap_module = match self.bootstrap_module.as_deref() {
+            Some(raw) => Some(resolve_page_asset_ref(raw, &asset_base, allowed_origins)?),
+            None => None,
+        };
+        let mut stylesheets = Vec::with_capacity(self.stylesheets.len());
+        for raw in &self.stylesheets {
+            stylesheets.push(resolve_page_asset_ref(raw, &asset_base, allowed_origins)?);
+        }
+        Ok(ResolvedPageOptions {
+            autostart: self.autostart,
+            application_base,
+            asset_base,
+            bootstrap_module,
+            stylesheets,
+        })
+    }
+}
+
+// ============================================================================
+// Host Resource Admission Hook (Sec. 10)
+// ============================================================================
+
+/// Non-sensitive admission context handed to [`SsrResourceAdmission::allow_operation`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SsrResourceAdmissionRequest {
+    /// Wodget operation name requesting SSR execution.
+    pub operation: String,
+    /// Approved capability binding name.
+    pub binding: String,
+    /// Declared route response byte limit (`None` for Complete-profile unbounded routes).
+    pub route_response_bytes: Option<usize>,
+    /// Cumulative replay bytes emitted so far for this page render.
+    pub current_replay_bytes: usize,
+    /// Number of currently active queries for this page render.
+    pub active_queries: usize,
+}
+
+/// Optional host callback deciding whether an operation may run during SSR
+/// (`true`) or should be deferred cleanly to browser hydration (`false`).
+pub type ResourceAdmissionHook = Arc<dyn Fn(&SsrResourceAdmissionRequest) -> bool + Send + Sync>;
+
+/// Host-controlled SSR resource admission budgets (Sec. 10).
+///
+/// Enables hosts to preserve v2 Complete-profile `request_bytes == 0` /
+/// `response_bytes == 0` semantics while cleanly deferring oversized SSR
+/// responses or excess replay payloads to browser hydration without
+/// synthesizing invalid protocol or budget errors.
+#[derive(Clone, Default)]
+pub struct SsrResourceAdmission {
+    /// Optional host ceiling on individual SSR response sizes; responses
+    /// exceeding this ceiling defer cleanly to browser hydration.
+    pub max_ssr_response_bytes: Option<usize>,
+    /// Optional host ceiling on cumulative hydration replay JSON bytes per
+    /// page render; queries that would exceed it defer cleanly to hydration.
+    pub max_ssr_replay_bytes: Option<usize>,
+    /// Optional host admission predicate called before dispatching a query.
+    pub allow_operation: Option<ResourceAdmissionHook>,
+}
+
+impl fmt::Debug for SsrResourceAdmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsrResourceAdmission")
+            .field("max_ssr_response_bytes", &self.max_ssr_response_bytes)
+            .field("max_ssr_replay_bytes", &self.max_ssr_replay_bytes)
+            .field("has_allow_operation", &self.allow_operation.is_some())
+            .finish()
+    }
+}
+
+impl SsrResourceAdmission {
+    /// Creates an unrestricted resource admission policy.
+    pub const fn new() -> Self {
+        Self {
+            max_ssr_response_bytes: None,
+            max_ssr_replay_bytes: None,
+            allow_operation: None,
+        }
+    }
+
+    /// Sets the host ceiling on individual SSR response sizes before deferral.
+    pub const fn with_max_ssr_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_ssr_response_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Sets the host ceiling on cumulative hydration replay bytes per render.
+    pub const fn with_max_ssr_replay_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_ssr_replay_bytes = Some(max_bytes);
+        self
+    }
+
+    /// Attaches an admission hook invoked before dispatching each SSR query.
+    pub fn with_admission_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&SsrResourceAdmissionRequest) -> bool + Send + Sync + 'static,
+    {
+        self.allow_operation = Some(Arc::new(hook));
+        self
+    }
+
+    /// Evaluates the admission hook if installed.
+    pub(crate) fn admits_operation(&self, req: &SsrResourceAdmissionRequest) -> bool {
+        self.allow_operation
+            .as_ref()
+            .is_none_or(|hook| hook(req))
+    }
+
+    /// Returns `true` when `response_bytes` exceeds the host SSR deferral ceiling.
+    pub(crate) fn response_exceeds_ssr_limit(&self, response_bytes: usize) -> bool {
+        self.max_ssr_response_bytes
+            .is_some_and(|limit| response_bytes > limit)
+    }
+
+    /// Returns `true` when adding `additional_bytes` to `current_replay_bytes`
+    /// would exceed the host replay ceiling.
+    pub(crate) fn replay_would_exceed_limit(
+        &self,
+        current_replay_bytes: usize,
+        additional_bytes: usize,
+    ) -> bool {
+        self.max_ssr_replay_bytes
+            .is_some_and(|limit| current_replay_bytes.saturating_add(additional_bytes) > limit)
     }
 }

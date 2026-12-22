@@ -8,6 +8,7 @@
 
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -21,14 +22,25 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use wodget::{
+    boundary::admission as boundary,
     check::Policy as WodgetPolicy,
-    wasm::{WasmEmitOptions, compile_wasm},
+    providers::neutral::{
+        abi::{Delivery, Trust},
+        admission::{Inputs as NeutralInputs, Package as NeutralPackage},
+        binding as neutral_binding,
+        binding::Manifest as NeutralManifest,
+        contract as neutral_contract,
+        contract::{Contract as NeutralContract, Limits as NeutralLimits},
+        plans as neutral_plans,
+    },
+    wasm::{WasmEmitOptions, compile_wasm, compile_wasm_neutral},
     web::profile::Profile,
 };
 use wodget_ssr::{
-    ApiResponse, HttpApiHandler, InProcessActorEngine, InProcessBrokerEngine, SsrBundle,
-    SsrQueryOutcome, SsrQueryRequest, SsrRequest, SsrServerOptions, SsrTransport, spawn_ssr_server,
-    stream_page,
+    ApiResponse, ChunkedWriter, ClosureHttpSsrTransport, HttpApiHandler, InProcessActorEngine,
+    InProcessBrokerEngine, InProcessGatewayCapability, SsrBundle, SsrCapabilityRegistry,
+    SsrHttpOutcome, SsrHttpResponse, SsrMediatedFetchRequest, SsrQueryOutcome, SsrQueryRequest,
+    SsrRequest, SsrServerOptions, SsrTransport, sha256_hex, spawn_ssr_server, stream_page,
 };
 
 const E2E_APP_SOURCE: &str = r#"
@@ -739,6 +751,7 @@ fn real_chromium_ssr_streaming_hydration_zero_double_fetch_and_fallback() {
             transport: Arc::new(BackendTransport(Arc::clone(&backend))),
             api_handler: Some(Arc::new(BackendApi(Arc::clone(&backend)))),
             host_context_factory: None,
+            capabilities: None,
         },
     )
     .expect("spawn SSR server");
@@ -1376,6 +1389,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             transport: Arc::new(BackendTransport(Arc::clone(&ssr_backend))),
             api_handler: Some(Arc::new(BackendApi(Arc::clone(&ssr_backend)))),
             host_context_factory: None,
+            capabilities: None,
         },
     )
     .unwrap();
@@ -1392,6 +1406,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             transport: Arc::new(BackendTransport(Arc::new(SharedStationBackend::new(0)))),
             api_handler: None,
             host_context_factory: None,
+            capabilities: None,
         },
     )
     .unwrap();
@@ -1680,6 +1695,7 @@ fn real_chromium_ssr_preserves_input_across_swap_skips_untouched_select_and_repl
             transport: Arc::new(BackendTransport(Arc::clone(&backend1))),
             api_handler: Some(Arc::new(BackendApi(Arc::clone(&backend1)))),
             host_context_factory: None,
+            capabilities: None,
         },
     )
     .unwrap();
@@ -1876,6 +1892,7 @@ app "Concurrent Out-Of-Order Replay" {
             transport: Arc::new(DualTransport(Arc::clone(&dual_backend))),
             api_handler: Some(Arc::new(DualApi(Arc::clone(&dual_backend)))),
             host_context_factory: None,
+            capabilities: None,
         },
     )
     .unwrap();
@@ -2168,6 +2185,7 @@ app "Hardening Swap Controls" {
             transport: Arc::new(DelayedPingTransport(450)),
             api_handler: None,
             host_context_factory: None,
+            capabilities: None,
         },
     )
     .unwrap();
@@ -2489,6 +2507,7 @@ fn spawn_delayed_swap_script_server(
                                 transport: Arc::new(BackendTransport(Arc::clone(&backend_c))),
                                 api_handler: Some(Arc::new(BackendApi(backend_c))),
                                 host_context_factory: None,
+                                capabilities: None,
                             },
                             &mut cursor,
                             &mut stream,
@@ -2648,6 +2667,7 @@ app "Keyed Each Radio Exclusion" {
             transport: Arc::new(DelayedRadioTransport),
             api_handler: None,
             host_context_factory: None,
+            capabilities: None,
         },
     )
     .unwrap();
@@ -3292,5 +3312,1251 @@ app "Fallback Per-Control Recovery" {
 
     if let Err(err) = res {
         panic!("Chromium per-control fallback recovery test failed: {err}");
+    }
+}
+
+/// Real headless Chromium CDP end-to-end test for Option 1 provider-neutral SSR:
+/// - `confined_wasm` (`notes.gateway` via `InProcessGatewayCapability` on SSR and
+///   real `gateway_capability_wasm.wasm` in browser) with network-backed query +
+///   deferred mutation (`add_note`).
+/// - `trusted_host` (`profile.trusted` via `SsrTrustedCapability` on SSR and JS
+///   capability in browser).
+/// - `direct_broker` `Transport::Neutral` (`status.direct` POST query with empty header
+///   plan and `neutral_responses` evaluator) replayed from SSR and refreshed post-hydration
+///   in real Chromium to verify both `content-type` parity and `evaluateNeutralResponse`
+///   enforcement.
+/// - Unregistered third-party `confined_wasm` (`thirdparty.layout`) deferred cleanly
+///   on SSR and executed in Chromium after hydration via real `gateway_capability_wasm.wasm`.
+///
+/// Proves live `Transfer-Encoding: chunked` streaming, in-place hydration
+/// (`stats.hydrated === true`), ZERO CSP/JS console errors, ZERO double-execution for
+/// SSR-replayed `confined_wasm`, `trusted_host`, and `direct_broker` neutral queries,
+/// clean post-hydration execution of the deferred third-party WASM capability,
+/// post-hydration interactive `confined_wasm` mutation + refresh, and post-hydration
+/// `direct_broker` neutral refresh + evaluator rejection.
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime + fetch_broker_wasm + gateway_capability_wasm"]
+fn real_chromium_ssr_provider_neutral_gateway_trusted_host_and_unregistered_defer() {
+    let app_source = r#"
+app "Neutral SSR E2E" {
+  layout shell;
+
+  record NoteQuery { prefix: text; }
+  record NoteItem { id: text; title: text; }
+  record NoteList { items: list<NoteItem>; }
+  record AddNoteReq { title: text; }
+  record AddNoteRes { ok: bool; added: text; }
+  record ProfileRes { display: text; }
+  record LayoutRes { badge: text; }
+  record StatusRes { state: text; }
+
+  capability load_notes query(NoteQuery) -> NoteList;
+  capability add_note mutation(AddNoteReq) -> AddNoteRes;
+  capability load_profile query(text) -> ProfileRes;
+  capability compute_layout query(text) -> LayoutRes;
+  capability load_status query(text) -> StatusRes;
+
+  actor board {
+    uses load_notes, add_note, load_profile, compute_layout, load_status;
+    state status: text = "idle";
+    resource notes: NoteList = load_notes(NoteQuery { prefix: "ops" });
+    resource profile: ProfileRes = load_profile("viewer");
+    resource layout: LayoutRes = compute_layout("main");
+    resource direct_status: StatusRes = load_status("check");
+
+    action create_alert() {
+      let res = await add_note(AddNoteReq { title: "Summit Alert" });
+      set status = "Created: " + res.added;
+      refresh notes;
+    }
+
+    action refresh_direct_status() {
+      refresh direct_status;
+    }
+
+    view {
+      <section class="neutral-panel">
+        <h1>Neutral SSR Board</h1>
+        <p class="status-msg">{status}</p>
+        <button class="add-note-btn" on:click={create_alert()}>Add Note</button>
+        <button class="refresh-status-btn" on:click={refresh_direct_status()}>Refresh Status</button>
+        {#if has_value(profile.data)}
+          <p class="profile-ok">{value_or(profile.data, ProfileRes { display: "" }).display}</p>
+        {:else}
+          <p class="profile-loading">Profile loading...</p>
+        {/if}
+        {#if has_value(layout.data)}
+          <p class="layout-ok">{value_or(layout.data, LayoutRes { badge: "" }).badge}</p>
+        {:else}
+          <p class="layout-loading">Layout pending...</p>
+        {/if}
+        {#if has_value(direct_status.error)}
+          <p class="direct-status-err">DIRECT_STATUS_ERR</p>
+        {:else}
+          {#if has_value(direct_status.data)}
+            <p class="direct-status-ok">{value_or(direct_status.data, StatusRes { state: "" }).state}</p>
+          {:else}
+            <p class="direct-status-loading">Status loading...</p>
+          {/if}
+        {/if}
+        {#if has_value(notes.data)}
+          <ul class="note-list">
+            {#each value_or(notes.data, NoteList { items: [] }).items as item key item.id}
+              <li class="note-item">{item.title}</li>
+            {/each}
+          </ul>
+        {:else}
+          <p class="notes-loading">Notes loading...</p>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+
+    let actor_wasm = build_wasm_artifact(
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+        &["--no-default-features"],
+    );
+    let broker_wasm =
+        build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
+    let gateway_wasm = build_wasm_artifact(
+        "crates/gateway-capability-wasm",
+        "gateway_capability_wasm.wasm",
+        &[],
+    );
+    let gateway_digest = sha256_hex(&gateway_wasm);
+
+    // 1. Bind a real loopback API server first so `http://127.0.0.1:{api_port}` is known
+    //    at compile time for approved neutral plans and strict CSP `connect-src`.
+    let api_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind neutral API server");
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_origin = format!("http://127.0.0.1:{api_port}");
+
+    struct NeutralApiBackend {
+        notes: Mutex<Vec<Value>>,
+        notes_list_hits: AtomicUsize,
+        notes_add_hits: AtomicUsize,
+        profile_hits: AtomicUsize,
+        status_hits: AtomicUsize,
+        status_fail_eval: AtomicBool,
+    }
+    impl NeutralApiBackend {
+        fn new() -> Self {
+            Self {
+                notes: Mutex::new(vec![json!({ "id": "n-1", "title": "Glacier Ops Note" })]),
+                notes_list_hits: AtomicUsize::new(0),
+                notes_add_hits: AtomicUsize::new(0),
+                profile_hits: AtomicUsize::new(0),
+                status_hits: AtomicUsize::new(0),
+                status_fail_eval: AtomicBool::new(false),
+            }
+        }
+        fn list_notes_envelope(&self) -> Vec<u8> {
+            self.notes_list_hits.fetch_add(1, Ordering::SeqCst);
+            let items = self.notes.lock().unwrap().clone();
+            json!({ "data": { "items": items } })
+                .to_string()
+                .into_bytes()
+        }
+        fn add_note_envelope(&self, body: &[u8]) -> Vec<u8> {
+            self.notes_add_hits.fetch_add(1, Ordering::SeqCst);
+            let req: Value = serde_json::from_slice(body).unwrap_or_else(|_| json!({}));
+            let title = req["title"].as_str().unwrap_or("Untitled").to_owned();
+            let mut notes = self.notes.lock().unwrap();
+            let id = format!("n-{}", notes.len() + 1);
+            notes.push(json!({ "id": id, "title": title }));
+            json!({ "ok": true, "added": title })
+                .to_string()
+                .into_bytes()
+        }
+        fn profile_body(&self) -> Vec<u8> {
+            self.profile_hits.fetch_add(1, Ordering::SeqCst);
+            json!({ "display": "Ada Lovelace" })
+                .to_string()
+                .into_bytes()
+        }
+        fn status_response(&self, label: &str) -> (bool, Vec<u8>) {
+            self.status_hits.fetch_add(1, Ordering::SeqCst);
+            let fail = self.status_fail_eval.load(Ordering::SeqCst);
+            let state = if fail { "Unverified-Bad" } else { label };
+            (!fail, json!({ "state": state }).to_string().into_bytes())
+        }
+    }
+
+    let backend = Arc::new(NeutralApiBackend::new());
+    let api_stop = Arc::new(AtomicBool::new(false));
+    let api_stop_c = Arc::clone(&api_stop);
+    let backend_srv = Arc::clone(&backend);
+    thread::spawn(move || {
+        for stream in api_listener.incoming() {
+            if api_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let backend = Arc::clone(&backend_srv);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let req_str = String::from_utf8_lossy(&head[..head_end]);
+                let mut parts = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace();
+                let method = parts.next().unwrap_or_default().to_owned();
+                let target = parts.next().unwrap_or_default().to_owned();
+                let (path, _query) = target.split_once('?').unwrap_or((&target, ""));
+                let content_len: usize = req_str
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut req_body = head[head_end..].to_vec();
+                while req_body.len() < content_len {
+                    let Ok(n) = stream.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_body.extend_from_slice(&buf[..n]);
+                }
+                req_body.truncate(content_len);
+
+                if method == "OPTIONS" {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type\r\nAccess-Control-Expose-Headers: x-profile, x-status-ok, content-type\r\nConnection: close\r\n\r\n"
+                    );
+                    return;
+                }
+
+                let (status, extra_hdr, body) = if method == "GET" && path == "/api/notes" {
+                    ("200 OK", "", backend.list_notes_envelope())
+                } else if method == "POST" && path == "/api/notes" {
+                    ("200 OK", "", backend.add_note_envelope(&req_body))
+                } else if method == "GET" && path == "/api/profile" {
+                    ("200 OK", "X-Profile: ok\r\n", backend.profile_body())
+                } else if method == "POST" && path == "/api/status" {
+                    let (include_ok_hdr, body) = backend.status_response("Live-Refreshed");
+                    let hdr = if include_ok_hdr {
+                        "X-Status-Ok: yes\r\n"
+                    } else {
+                        ""
+                    };
+                    ("200 OK", hdr, body)
+                } else {
+                    ("404 Not Found", "", b"{}".to_vec())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Access-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-profile, x-status-ok, content-type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    // 2. Compile the multi-binding provider-neutral SSR bundle.
+    let inv_plan = json!({
+        "schema_version": 1,
+        "family": "invocation",
+        "audience": "current_invocation",
+        "destination": "host:invocation"
+    });
+    let inv_digest = sha256_hex(&serde_json::to_vec(&inv_plan).unwrap());
+    let mut checked_plans = BTreeMap::new();
+
+    let mut register_plan = |plan_json: Value| -> String {
+        let checked = neutral_plans::parse(&plan_json.to_string()).expect("parse neutral plan");
+        let digest = checked.digest().to_owned();
+        checked_plans.insert(digest.clone(), checked);
+        digest
+    };
+    let notes_get_digest = register_plan(json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "neutral-e2e-api",
+        "destination": &api_origin,
+        "transport": {
+            "origin": &api_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"notes"}],
+            "query": { "prefix": 64 },
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 4096,
+            "response_bytes": 4096,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{
+                    "status": 200,
+                    "body_sha256": null,
+                    "headers": { "content-type": "application/json" },
+                    "verdict": "applied",
+                    "completion": { "tag": "ok", "variant": null }
+                }]
+            }
+        }
+    }));
+    let notes_post_digest = register_plan(json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "neutral-e2e-api",
+        "destination": &api_origin,
+        "transport": {
+            "origin": &api_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"notes"}],
+            "query": {},
+            "method": "POST",
+            "headers": { "content-type": { "kind": "fixed", "value": "application/json" } },
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 4096,
+            "response_bytes": 4096,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{
+                    "status": 200,
+                    "body_sha256": null,
+                    "headers": { "content-type": "application/json" },
+                    "verdict": "applied",
+                    "completion": { "tag": "ok", "variant": null }
+                }]
+            }
+        }
+    }));
+    let profile_get_digest = register_plan(json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "neutral-e2e-api",
+        "destination": &api_origin,
+        "transport": {
+            "origin": &api_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"profile"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 4096,
+            "response_bytes": 4096,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{
+                    "status": 200,
+                    "body_sha256": null,
+                    "headers": { "x-profile": "ok" },
+                    "verdict": "applied",
+                    "completion": { "tag": "ok", "variant": null }
+                }]
+            }
+        }
+    }));
+    // `direct_broker` neutral POST query with EMPTY header plan (`headers: {}`) and
+    // strict `x-status-ok: yes` evaluator header check!
+    let status_post_digest = register_plan(json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "neutral-e2e-api",
+        "destination": &api_origin,
+        "transport": {
+            "origin": &api_origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"status"}],
+            "query": {},
+            "method": "POST",
+            "headers": {},
+            "credential_headers": {},
+            "credentials": "omit",
+            "request_bytes": 4096,
+            "response_bytes": 4096,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{
+                    "status": 200,
+                    "body_sha256": null,
+                    "headers": { "x-status-ok": "yes" },
+                    "verdict": "applied",
+                    "completion": { "tag": "ok", "variant": null }
+                }]
+            }
+        }
+    }));
+
+    let transport_ports = vec![
+        json!({"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}}),
+        json!({"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}}),
+        json!({"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}}),
+        json!({"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}),
+    ];
+    let local_ports = vec![
+        json!({"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}}),
+        json!({"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}}),
+    ];
+    let make_t_grants = |digest: &str| {
+        json!({
+            "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "request": {"direction":"egress","family":"transport","audience":"neutral-e2e-api","destination":&api_origin,"plan_digest":digest},
+            "response": {"direction":"ingress","family":"transport","audience":"neutral-e2e-api","destination":&api_origin,"plan_digest":digest}
+        })
+    };
+    let local_grants = json!({
+        "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+        "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest}
+    });
+
+    let raw_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 1,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {
+            "NoteQuery": { "kind": "record", "fields": { "prefix": { "kind": "text" } } },
+            "NoteItem": { "kind": "record", "fields": { "id": { "kind": "text" }, "title": { "kind": "text" } } },
+            "NoteList": { "kind": "record", "fields": { "items": { "kind": "list", "item": { "kind": "named", "name": "NoteItem" } } } },
+            "AddNoteReq": { "kind": "record", "fields": { "title": { "kind": "text" } } },
+            "AddNoteRes": { "kind": "record", "fields": { "ok": { "kind": "bool" }, "added": { "kind": "text" } } },
+            "ProfileRes": { "kind": "record", "fields": { "display": { "kind": "text" } } },
+            "LayoutRes": { "kind": "record", "fields": { "badge": { "kind": "text" } } },
+            "StatusRes": { "kind": "record", "fields": { "state": { "kind": "text" } } }
+        },
+        "operations": {
+            "load_notes": {
+                "kind": "query",
+                "input": { "kind": "named", "name": "NoteQuery" },
+                "output": { "kind": "named", "name": "NoteList" },
+                "ports": &transport_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            },
+            "add_note": {
+                "kind": "mutation",
+                "input": { "kind": "named", "name": "AddNoteReq" },
+                "output": { "kind": "named", "name": "AddNoteRes" },
+                "ports": &transport_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            },
+            "load_profile": {
+                "kind": "query",
+                "input": { "kind": "text" },
+                "output": { "kind": "named", "name": "ProfileRes" },
+                "ports": &transport_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            },
+            "compute_layout": {
+                "kind": "query",
+                "input": { "kind": "text" },
+                "output": { "kind": "named", "name": "LayoutRes" },
+                "ports": &local_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            },
+            "load_status": {
+                "kind": "query",
+                "input": { "kind": "text" },
+                "output": { "kind": "named", "name": "StatusRes" },
+                "ports": &transport_ports,
+                "limits": NeutralLimits::default(),
+                "errors": "host_failure1",
+                "retry": "no_automatic_retry"
+            }
+        }
+    }))
+    .unwrap();
+    let checked_contract = neutral_contract::validate(raw_contract.clone()).unwrap();
+    let contract_digest = checked_contract.digest();
+    let contracts_map = BTreeMap::from([(contract_digest.clone(), checked_contract)]);
+
+    let notes_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "notes.gateway",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &gateway_digest,
+        "source_digest": &gateway_digest,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": { "kind": "bool" },
+            "custody": "browser",
+            "value": { "tag": "bool", "value": false }
+        },
+        "exports": {
+            "load_notes": { "contract_digest": &contract_digest, "operation": "load_notes", "ports": make_t_grants(&notes_get_digest) },
+            "add_note": { "contract_digest": &contract_digest, "operation": "add_note", "ports": make_t_grants(&notes_post_digest) }
+        }
+    }))
+    .unwrap();
+    let profile_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "profile.trusted",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::TrustedHost,
+        "instance_scope": "invocation",
+        "implementation_digest": &gateway_digest,
+        "source_digest": null,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": { "kind": "bool" },
+            "custody": "browser",
+            "value": { "tag": "bool", "value": false }
+        },
+        "exports": {
+            "load_profile": { "contract_digest": &contract_digest, "operation": "load_profile", "ports": make_t_grants(&profile_get_digest) }
+        }
+    }))
+    .unwrap();
+    let layout_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "thirdparty.layout",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::ConfinedWasm,
+        "instance_scope": "invocation",
+        "implementation_digest": &gateway_digest,
+        "source_digest": &gateway_digest,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": { "kind": "bool" },
+            "custody": "browser",
+            "value": { "tag": "bool", "value": false }
+        },
+        "exports": {
+            "compute_layout": { "contract_digest": &contract_digest, "operation": "compute_layout", "ports": &local_grants }
+        }
+    }))
+    .unwrap();
+    let status_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "status.direct",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::TrustedHost,
+        "instance_scope": "invocation",
+        "implementation_digest": &gateway_digest,
+        "source_digest": null,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": { "kind": "bool" },
+            "custody": "browser",
+            "value": { "tag": "bool", "value": false }
+        },
+        "exports": {
+            "load_status": { "contract_digest": &contract_digest, "operation": "load_status", "ports": make_t_grants(&status_post_digest) }
+        }
+    }))
+    .unwrap();
+
+    let notes_checked = neutral_binding::validate(notes_manifest.clone(), &contracts_map).unwrap();
+    let profile_checked =
+        neutral_binding::validate(profile_manifest.clone(), &contracts_map).unwrap();
+    let layout_checked =
+        neutral_binding::validate(layout_manifest.clone(), &contracts_map).unwrap();
+    let status_checked =
+        neutral_binding::validate(status_manifest.clone(), &contracts_map).unwrap();
+
+    let package = NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(contract_digest.clone(), raw_contract)]),
+        bindings: BTreeMap::from([
+            ("notes.gateway".into(), notes_manifest),
+            ("profile.trusted".into(), profile_manifest),
+            ("thirdparty.layout".into(), layout_manifest),
+            ("status.direct".into(), status_manifest),
+        ]),
+    };
+    let inputs = NeutralInputs::validate(package).expect("validate multi-binding neutral package");
+    let approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "notes.gateway": {
+                "digest": notes_checked.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "load_notes": { "contract_digest": &contract_digest, "operation": "load_notes", "kind": "query", "limits": NeutralLimits::default(), "ports": make_t_grants(&notes_get_digest) },
+                    "add_note": { "contract_digest": &contract_digest, "operation": "add_note", "kind": "mutation", "limits": NeutralLimits::default(), "ports": make_t_grants(&notes_post_digest) }
+                }
+            },
+            "profile.trusted": {
+                "digest": profile_checked.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::TrustedHost,
+                "exports": {
+                    "load_profile": { "contract_digest": &contract_digest, "operation": "load_profile", "kind": "query", "limits": NeutralLimits::default(), "ports": make_t_grants(&profile_get_digest) }
+                }
+            },
+            "thirdparty.layout": {
+                "digest": layout_checked.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::ConfinedWasm,
+                "exports": {
+                    "compute_layout": { "contract_digest": &contract_digest, "operation": "compute_layout", "kind": "query", "limits": NeutralLimits::default(), "ports": &local_grants }
+                }
+            },
+            "status.direct": {
+                "digest": status_checked.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::TrustedHost,
+                "exports": {
+                    "load_status": { "contract_digest": &contract_digest, "operation": "load_status", "kind": "query", "limits": NeutralLimits::default(), "ports": make_t_grants(&status_post_digest) }
+                }
+            }
+        },
+        "actors": {
+            "board": {
+                "load_notes": { "binding": "notes.gateway", "export": "load_notes" },
+                "add_note": { "binding": "notes.gateway", "export": "add_note" },
+                "load_profile": { "binding": "profile.trusted", "export": "load_profile" },
+                "compute_layout": { "binding": "thirdparty.layout", "export": "compute_layout" },
+                "load_status": { "binding": "status.direct", "export": "load_status" }
+            }
+        }
+    }))
+    .unwrap();
+    let policy = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "NoteQuery": { "prefix": "text" },
+            "NoteItem": { "id": "text", "title": "text" },
+            "NoteList": { "items": { "list": { "record": "NoteItem" } } },
+            "AddNoteReq": { "title": "text" },
+            "AddNoteRes": { "ok": "bool", "added": "text" },
+            "ProfileRes": { "display": "text" },
+            "LayoutRes": { "badge": "text" },
+            "StatusRes": { "state": "text" }
+        },
+        "actors": {
+            "board": {
+                "reads": [],
+                "uses": ["load_notes", "add_note", "load_profile", "compute_layout", "load_status"]
+            }
+        },
+        "operations": {
+            "load_notes": { "kind": "query", "input": { "record": "NoteQuery" }, "output": { "record": "NoteList" }, "binding": "load_notes" },
+            "add_note": { "kind": "mutation", "input": { "record": "AddNoteReq" }, "output": { "record": "AddNoteRes" }, "binding": "add_note" },
+            "load_profile": { "kind": "query", "input": "text", "output": { "record": "ProfileRes" }, "binding": "load_profile" },
+            "compute_layout": { "kind": "query", "input": "text", "output": { "record": "LayoutRes" }, "binding": "compute_layout" },
+            "load_status": { "kind": "query", "input": "text", "output": { "record": "StatusRes" }, "binding": "load_status" }
+        },
+        "providers": {
+            "load_notes": { "transport": "neutral", "configuration": { "binding": "notes.gateway", "export": "load_notes" } },
+            "add_note": { "transport": "neutral", "configuration": { "binding": "notes.gateway", "export": "add_note" } },
+            "load_profile": { "transport": "neutral", "configuration": { "binding": "profile.trusted", "export": "load_profile" } },
+            "compute_layout": { "transport": "neutral", "configuration": { "binding": "thirdparty.layout", "export": "compute_layout" } },
+            "load_status": { "transport": "neutral", "configuration": { "binding": "status.direct", "export": "load_status" } }
+        }
+    }))
+    .unwrap();
+
+    let mut wasm_bundle = compile_wasm_neutral(
+        app_source,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            neutral_plans: checked_plans,
+            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile multi-binding neutral SSR bundle");
+    wasm_bundle
+        .binary_files
+        .insert("actor_wasm_runtime_core.wasm".to_owned(), actor_wasm);
+    wasm_bundle
+        .binary_files
+        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm);
+    wasm_bundle.binary_files.insert(
+        "gateway_capability_wasm.wasm".to_owned(),
+        gateway_wasm.clone(),
+    );
+
+    let mut ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle");
+    // Switch `status.direct` to `direct_broker` in BOTH `manifest` and `manifest_json` so
+    // both SSR (`stream_page`) and Chromium (`runDirectBrokerFetch`) execute it as a
+    // `direct_broker` `Transport::Neutral` binding!
+    let status_cap = ssr_bundle
+        .manifest
+        .capabilities
+        .approved
+        .iter_mut()
+        .find(|c| c.binding == "status.direct")
+        .expect("status.direct capability entry");
+    status_cap.trust = "direct_broker".to_owned();
+    ssr_bundle.manifest_json = serde_json::to_string_pretty(&ssr_bundle.manifest).unwrap();
+
+    let bundle = Arc::new(ssr_bundle);
+    let api_origin_id = bundle.manifest.origins[&api_origin];
+
+    // 3. Configure SSR capability registry:
+    //    - Register `notes.gateway` (`InProcessGatewayCapability` pinned to `gateway_wasm` digest)
+    //    - Register `profile.trusted` (`SsrTrustedCapability` using `ctx.fetcher.fetch`)
+    //    - `status.direct` runs via `direct_broker` `Transport::Neutral` (no registry entry needed)
+    //    - Deliberately DO NOT register `thirdparty.layout` so SSR defers it cleanly!
+    let notes_gw_plan = json!({
+        "version": 1,
+        "ops": [
+            {
+                "op_id": 1,
+                "operation": "load_notes",
+                "kind": "http",
+                "origin_id": api_origin_id,
+                "origin": &api_origin,
+                "method": "GET",
+                "credentials": 0,
+                "path_template": "/api/notes",
+                "query_params": [
+                    { "name": "prefix", "arg_field": "prefix", "required": true, "max_bytes": 64 }
+                ],
+                "body_mode": "none",
+                "response_unwrap": "data"
+            },
+            {
+                "op_id": 2,
+                "operation": "add_note",
+                "kind": "http",
+                "origin_id": api_origin_id,
+                "origin": &api_origin,
+                "method": "POST",
+                "credentials": 0,
+                "path_template": "/api/notes",
+                "fixed_headers": [["content-type", "application/json"]],
+                "body_mode": "json_arg"
+            }
+        ]
+    });
+    let layout_gw_plan = json!({
+        "version": 1,
+        "ops": [
+            {
+                "op_id": 1,
+                "operation": "compute_layout",
+                "kind": "local",
+                "local_mode": "static",
+                "local_result": { "badge": "Layout-WASM-Ready" }
+            }
+        ]
+    });
+
+    let ssr_gw = InProcessGatewayCapability::from_plan_json(notes_gw_plan.to_string())
+        .expect("notes gateway plan")
+        .with_wasm_bytes_digest(&gateway_wasm);
+    let ssr_caps = Arc::new(
+        SsrCapabilityRegistry::new()
+            .register_wasm("notes.gateway", ssr_gw)
+            .register_trusted_fn("profile.trusted", |ctx| {
+                let resp = match ctx
+                    .fetcher
+                    .fetch(SsrMediatedFetchRequest::get("/api/profile"))
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return SsrQueryOutcome::Error {
+                            code: e.code().to_owned(),
+                            message: e.to_string(),
+                        };
+                    }
+                };
+                SsrQueryOutcome::OkJson(String::from_utf8(resp.body).unwrap())
+            }),
+    );
+
+    let backend_ssr = Arc::clone(&backend);
+    let ssr_transport = Arc::new(ClosureHttpSsrTransport::new(move |req| {
+        if req.method == "GET" && req.path == "/api/notes" {
+            SsrHttpOutcome::Response(SsrHttpResponse {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: backend_ssr.list_notes_envelope(),
+            })
+        } else if req.method == "GET" && req.path == "/api/profile" {
+            SsrHttpOutcome::Response(SsrHttpResponse {
+                status: 200,
+                headers: vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("x-profile".to_owned(), "ok".to_owned()),
+                ],
+                body: backend_ssr.profile_body(),
+            })
+        } else if req.method == "POST" && req.path == "/api/status" {
+            assert!(
+                !req.headers.contains_key("content-type"),
+                "direct_broker neutral POST with empty header plan must omit content-type, got: {:?}",
+                req.headers
+            );
+            let (_, body) = backend_ssr.status_response("SSR-Nominal");
+            SsrHttpOutcome::Response(SsrHttpResponse {
+                status: 200,
+                headers: vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("x-status-ok".to_owned(), "yes".to_owned()),
+                ],
+                body,
+            })
+        } else {
+            SsrHttpOutcome::Error {
+                code: "not_found".to_owned(),
+                message: format!("unexpected SSR HTTP {} {}", req.method, req.url),
+            }
+        }
+    }));
+
+    // External strict-CSP ES module that mounts `dom-shell.mjs` with browser capabilities
+    // matching the manifest pins + invocation counters to prove zero double-execution!
+    let boot_neutral_mjs = format!(
+        r#"import {{ mount }} from '/dom-shell.mjs';
+
+globalThis.__TRUSTED_JS_INVOKES__ = 0;
+
+const capResp = await fetch('/gateway_capability_wasm.wasm', {{ cache: 'no-store' }});
+const capBytes = new Uint8Array(await capResp.arrayBuffer());
+const root = document.getElementById('app');
+
+const handle = await mount(root, {{
+  config: '/manifest.json',
+  disableAmbientFetch: true,
+  capabilities: {{
+    'notes.gateway': {{
+      kind: 'wasm',
+      bytes: capBytes,
+      expectedDigest: {digest_json},
+      allowedImports: [],
+      plan: {notes_plan_json},
+      opIds: {{ load_notes: 1, add_note: 2 }},
+    }},
+    'profile.trusted': {{
+      kind: 'js',
+      create(ctx) {{
+        return {{
+          async invoke() {{
+            globalThis.__TRUSTED_JS_INVOKES__ += 1;
+            const resp = await ctx.transport.fetch('/api/profile', {{ method: 'GET' }});
+            return await resp.json();
+          }},
+        }};
+      }},
+    }},
+    'thirdparty.layout': {{
+      kind: 'wasm',
+      bytes: capBytes,
+      expectedDigest: {digest_json},
+      allowedImports: [],
+      plan: {layout_plan_json},
+      opIds: {{ compute_layout: 1 }},
+    }},
+  }},
+}});
+document.documentElement.dataset.ready = 'true';
+globalThis.__WODGET_WASM__ = handle;
+"#,
+        digest_json = serde_json::to_string(&gateway_digest).unwrap(),
+        notes_plan_json = notes_gw_plan,
+        layout_plan_json = layout_gw_plan,
+    );
+
+    // Streaming per-chunk writer that rewrites only the autostart flag and boot module URL
+    // on each flushed SSR chunk before forwarding live into HTTP `Transfer-Encoding: chunked`.
+    struct ChunkRewriteWriter<W: Write> {
+        inner: ChunkedWriter<W>,
+        buf: Vec<u8>,
+        chunks_written: usize,
+    }
+    impl<W: Write> ChunkRewriteWriter<W> {
+        fn new(w: W) -> Self {
+            Self {
+                inner: ChunkedWriter::new(w),
+                buf: Vec::new(),
+                chunks_written: 0,
+            }
+        }
+        fn finish(mut self) -> std::io::Result<usize> {
+            self.flush()?;
+            self.inner.finish()?;
+            Ok(self.chunks_written)
+        }
+    }
+    impl<W: Write> Write for ChunkRewriteWriter<W> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if !self.buf.is_empty() {
+                let raw = String::from_utf8(std::mem::take(&mut self.buf)).map_err(|e| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
+                })?;
+                let wired = raw
+                    .replace(
+                        "data-wodget-autostart=\"true\"",
+                        "data-wodget-autostart=\"false\"",
+                    )
+                    .replace(
+                        "<script type=\"module\" src=\"/dom-shell.mjs\"></script>",
+                        "<script type=\"module\" src=\"/boot-neutral.mjs\"></script>",
+                    );
+                self.inner.write_all(wired.as_bytes())?;
+                self.inner.flush()?;
+                self.chunks_written += 1;
+            }
+            Ok(())
+        }
+    }
+
+    // 4. Spawn a loopback SSR server that streams live `Transfer-Encoding: chunked` HTML
+    //    from `stream_page` with `ssr_caps` + `ssr_transport` and loads `/boot-neutral.mjs`
+    //    (strict CSP `script-src 'self'`, zero inline scripts!).
+    let ssr_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind neutral SSR server");
+    let ssr_port = ssr_listener.local_addr().unwrap().port();
+    let ssr_stop = Arc::new(AtomicBool::new(false));
+    let ssr_stop_c = Arc::clone(&ssr_stop);
+    let streamed_chunks = Arc::new(AtomicUsize::new(0));
+    let streamed_chunks_srv = Arc::clone(&streamed_chunks);
+    let bundle_srv = Arc::clone(&bundle);
+    let boot_srv = Arc::new(boot_neutral_mjs);
+    let caps_srv = Arc::clone(&ssr_caps);
+    let transport_srv = Arc::clone(&ssr_transport);
+    thread::spawn(move || {
+        for stream in ssr_listener.incoming() {
+            if ssr_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let bundle = Arc::clone(&bundle_srv);
+            let boot_mjs = Arc::clone(&boot_srv);
+            let caps = Arc::clone(&caps_srv);
+            let transport = Arc::clone(&transport_srv);
+            let streamed_chunks = Arc::clone(&streamed_chunks_srv);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let req_str = String::from_utf8_lossy(&head[..head_end]);
+                let target = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+                if path == "/" {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: private, no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                        bundle.csp
+                    );
+                    let _ = stream.flush();
+                    let mut chunk_writer = ChunkRewriteWriter::new(&mut stream);
+                    let mut actor = InProcessActorEngine::new();
+                    let mut broker = InProcessBrokerEngine::new();
+                    let req = SsrRequest::new("/", query)
+                        .with_deadline_ms(1_500)
+                        .with_capabilities(Arc::clone(&caps));
+                    let rep = stream_page(
+                        &bundle,
+                        &req,
+                        &mut actor,
+                        &mut broker,
+                        Arc::clone(&transport),
+                        &mut chunk_writer,
+                    )
+                    .expect("stream neutral SSR HTML");
+                    let flushed = chunk_writer.finish().expect("finish chunked SSR stream");
+                    streamed_chunks.store(flushed, Ordering::SeqCst);
+                    assert_eq!(
+                        rep.queries_completed, 3,
+                        "notes + profile + direct_status on SSR: {rep:?}"
+                    );
+                    assert_eq!(
+                        rep.queries_deferred, 1,
+                        "unregistered thirdparty.layout deferred: {rep:?}"
+                    );
+                    assert_eq!(rep.mutations_deferred, 0);
+                    return;
+                }
+
+                let (status, mime, body): (&str, &str, Vec<u8>) = if path == "/boot-neutral.mjs" {
+                    (
+                        "200 OK",
+                        "text/javascript; charset=utf-8",
+                        boot_mjs.as_bytes().to_vec(),
+                    )
+                } else if path == "/dom-shell.mjs" {
+                    (
+                        "200 OK",
+                        "text/javascript; charset=utf-8",
+                        bundle.dom_shell_mjs.as_bytes().to_vec(),
+                    )
+                } else if path == "/stream-swap.mjs" {
+                    (
+                        "200 OK",
+                        "text/javascript; charset=utf-8",
+                        bundle
+                            .stream_swap_mjs
+                            .as_deref()
+                            .unwrap_or("")
+                            .as_bytes()
+                            .to_vec(),
+                    )
+                } else if path == "/app.css" {
+                    (
+                        "200 OK",
+                        "text/css; charset=utf-8",
+                        bundle.app_css.as_bytes().to_vec(),
+                    )
+                } else if path == "/app.wir" {
+                    (
+                        "200 OK",
+                        "application/octet-stream",
+                        bundle.wir_bytes.clone().unwrap_or_default(),
+                    )
+                } else if path == "/manifest.json" {
+                    (
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        bundle.manifest_json.as_bytes().to_vec(),
+                    )
+                } else if let Some(name) = path.strip_prefix('/')
+                    && let Some(bytes) = bundle.wasm_files.get(name)
+                {
+                    ("200 OK", "application/wasm", bytes.clone())
+                } else {
+                    ("404 Not Found", "text/plain", b"Not found".to_vec())
+                };
+
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: private, no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    bundle.csp
+                );
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+
+    // 5. Launch real headless Chromium and verify live chunked hydration, zero double-execution,
+    //    deferred third-party WASM execution, post-hydration interactive `confined_wasm` mutation,
+    //    and `direct_broker` neutral refresh + `neutral_responses` evaluator enforcement!
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir("neutral-ssr");
+    let user_data_dir = work_dir.join("profile");
+    fs::create_dir_all(&user_data_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,900",
+        ])
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn headless Chromium");
+
+    let active_port_file = user_data_dir.join("DevToolsActivePort");
+    let res: Result<(), Box<dyn std::error::Error>> = (|| {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Page.enable", json!({}))?;
+        cdp.call("Runtime.enable", json!({}))?;
+        cdp.call("Log.enable", json!({}))?;
+
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{ssr_port}/") }),
+        )?;
+
+        // Wait for hydration AND deferred third-party WASM capability (`compute_layout`) to finish.
+        wait_until(
+            &mut cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.layout-ok')?.textContent === 'Layout-WASM-Ready'",
+            "provider-neutral SSR page did not hydrate and resolve deferred thirdparty.layout capability",
+        )?;
+
+        // Pause briefly to guarantee no delayed redundant fetch fires after hydration.
+        thread::sleep(Duration::from_millis(200));
+
+        assert!(
+            streamed_chunks.load(Ordering::SeqCst) >= 3,
+            "expected multi-chunk HTTP streaming (>=3 chunks), got {}",
+            streamed_chunks.load(Ordering::SeqCst)
+        );
+
+        let hydrated_state = cdp.eval_json(
+            "({ \
+                profile: document.querySelector('.profile-ok')?.textContent, \
+                layout: document.querySelector('.layout-ok')?.textContent, \
+                directStatus: document.querySelector('.direct-status-ok')?.textContent, \
+                notes: Array.from(document.querySelectorAll('.note-item')).map((el) => el.textContent), \
+                trustedJsInvokes: globalThis.__TRUSTED_JS_INVOKES__, \
+                stats: globalThis.__WODGET_WASM__.getStats() \
+            })",
+        )?;
+        assert_eq!(
+            hydrated_state["stats"]["hydrated"],
+            Value::Bool(true),
+            "{hydrated_state}"
+        );
+        assert_eq!(
+            hydrated_state["stats"]["hydrationFallback"],
+            Value::Bool(false),
+            "{hydrated_state}"
+        );
+        assert_eq!(hydrated_state["profile"], json!("Ada Lovelace"));
+        assert_eq!(hydrated_state["layout"], json!("Layout-WASM-Ready"));
+        assert_eq!(hydrated_state["directStatus"], json!("SSR-Nominal"));
+        assert_eq!(hydrated_state["notes"], json!(["Glacier Ops Note"]));
+        assert_eq!(
+            hydrated_state["trustedJsInvokes"],
+            json!(0),
+            "SSR-replayed trusted_host query must NOT double-execute in browser JS capability: {hydrated_state}"
+        );
+        assert_eq!(
+            hydrated_state["stats"]["wasmCapCalls"],
+            json!(1),
+            "only deferred thirdparty.layout (not SSR-replayed load_notes) may execute in browser: {hydrated_state}"
+        );
+        assert_eq!(
+            hydrated_state["stats"]["directBrokerCalls"],
+            json!(0),
+            "SSR-replayed direct_broker neutral query must NOT double-execute in browser: {hydrated_state}"
+        );
+        assert_eq!(
+            backend.notes_list_hits.load(Ordering::SeqCst),
+            1,
+            "SSR-replayed confined_wasm query must have exactly 1 backend hit (zero double-fetch)"
+        );
+        assert_eq!(
+            backend.profile_hits.load(Ordering::SeqCst),
+            1,
+            "SSR-replayed trusted_host query must have exactly 1 backend hit (zero double-fetch)"
+        );
+        assert_eq!(
+            backend.status_hits.load(Ordering::SeqCst),
+            1,
+            "SSR-replayed direct_broker neutral query must have exactly 1 backend hit (zero double-fetch)"
+        );
+        assert_eq!(
+            backend.notes_add_hits.load(Ordering::SeqCst),
+            0,
+            "OP_MUTATION must never fire during SSR GET"
+        );
+
+        // Post-hydration interactive `direct_broker` neutral POST refresh (empty header plan!):
+        // First refresh succeeds with `X-Status-Ok: yes` -> proves `content-type` suppression
+        // and evaluator match in real Chromium `runDirectBrokerFetch`!
+        cdp.eval_json("document.querySelector('.refresh-status-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.direct-status-ok')?.textContent === 'Live-Refreshed'",
+            "post-hydration direct_broker neutral POST refresh did not complete in Chromium",
+        )?;
+        assert_eq!(backend.status_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            cdp.eval_json("globalThis.__WODGET_WASM__.getStats().directBrokerCalls")?,
+            json!(1)
+        );
+
+        // Second `direct_broker` neutral refresh omits required `X-Status-Ok: yes` header:
+        // real Chromium `runDirectBrokerFetch` MUST enforce `evaluateNeutralResponse` and
+        // deliver an error instead of rendering `"Unverified-Bad"`!
+        backend.status_fail_eval.store(true, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('.refresh-status-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.direct-status-err')?.textContent === 'DIRECT_STATUS_ERR'",
+            "post-hydration direct_broker neutral evaluator violation was not rejected in Chromium",
+        )?;
+        assert_eq!(backend.status_hits.load(Ordering::SeqCst), 3);
+        let body_text = cdp.eval_json("document.body.textContent")?;
+        assert!(
+            !body_text.as_str().unwrap_or("").contains("Unverified-Bad"),
+            "evaluator-rejected payload must never render in Chromium: {body_text}"
+        );
+
+        // Post-hydration interactive mutation through real `gateway_capability_wasm.wasm`
+        // + `fetch_broker_wasm.wasm` -> POST /api/notes + refresh load_notes!
+        cdp.eval_json("document.querySelector('.add-note-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.status-msg')?.textContent === 'Created: Summit Alert' && document.querySelectorAll('.note-item').length === 2",
+            "post-hydration confined_wasm mutation + refresh did not complete in Chromium",
+        )?;
+        assert_eq!(backend.notes_add_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.notes_list_hits.load(Ordering::SeqCst), 2);
+        assert!(
+            cdp.console_errors.is_empty(),
+            "expected 0 CSP/JS console errors, got: {:?}",
+            cdp.console_errors
+        );
+        Ok(())
+    })();
+
+    ssr_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", ssr_port));
+    api_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", api_port));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    if let Err(err) = res {
+        panic!("Chromium provider-neutral SSR test failed: {err}");
     }
 }

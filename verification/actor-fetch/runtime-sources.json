@@ -59,7 +59,7 @@
     "src/backends/wasm/bundle.rs": "80cacec2a92c9f1c1ac37bcdb78a90f33a294a9aba9de5e72dc96f96b149507d",
     "src/backends/wasm/dom_shell.rs": "626a7c740d0c8a6c4511f09c72469e7114e3591a6cad9df20a787ff53b61aa14",
     "src/backends/wasm/dom_shell/canvas.rs": "a71df9e2da0e15a2b011acdd3e5462bce25e2b502b18af37f7af1c9064c4104e",
-    "src/backends/wasm/dom_shell/caps.rs": "2edbea13f43fe02ad0e37dd34e737b5ac62d3573ded8382a9d064b6d0c04f229",
+    "src/backends/wasm/dom_shell/caps.rs": "ebc482b9c6f9cc3c9bd3cfa96e2680a86c9a182dc2cb70f475361fc3c4540bd1",
     "src/backends/wasm/dom_shell/core.rs": "54f689c81927537e069c2a227143de322c7abdac9a6d763b743da521a63a89e3",
     "src/backends/wasm/dom_shell/documents.rs": "e84f6e500b49d6c6e559a2c562ed0465e4ed1043a272757dea14b32f46d451df",
     "src/backends/wasm/dom_shell/drag.rs": "579a324a60c8c806b71a9c2733a6a1c1fd939e9db019c7da33a55441ac2d1bed",

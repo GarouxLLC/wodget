@@ -7,6 +7,7 @@ pub(super) const TOP_LEVEL_CORE: &str = r#"// Wodget First-Class WebAssembly Tar
 const snapshottedFetch = globalThis.fetch.bind(globalThis);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const mountedRoots = new WeakSet();
 
 const WFRM = 0x5746524d;
 const ERR_RUNTIME = -10;
@@ -196,6 +197,110 @@ function resolveResourceUrl(src, base) {
   return new URL(src, base).href;
 }
 
+function hasUnsafeBasePath(raw) {
+  if (typeof raw !== 'string' || !raw) return true;
+  if (/[\u0000-\u001f\u007f\\?#]/.test(raw) || raw.startsWith('//')) return true;
+  let pathPart = raw;
+  const schemeMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(raw);
+  if (schemeMatch) {
+    const scheme = schemeMatch[0].toLowerCase();
+    if (scheme !== 'http://' && scheme !== 'https://') return true;
+    const slashIdx = raw.indexOf('/', schemeMatch[0].length);
+    pathPart = slashIdx === -1 ? '/' : raw.slice(slashIdx);
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+    return true;
+  }
+  for (const seg of pathPart.split('/')) {
+    if (seg === '.' || seg === '..') return true;
+  }
+  return false;
+}
+
+function collectAllowedAssetOrigins(hostEnv, config) {
+  const allowed = new Set();
+  if (typeof location !== 'undefined' && location.origin && location.origin !== 'null') {
+    allowed.add(location.origin);
+  }
+  const addOrigin = (raw) => {
+    if (typeof raw !== 'string' || !raw) return;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        allowed.add(parsed.origin);
+      }
+    } catch {}
+  };
+  if (hostEnv && Array.isArray(hostEnv.allowedAssetOrigins)) {
+    for (const o of hostEnv.allowedAssetOrigins) addOrigin(o);
+  }
+  if (config && typeof config === 'object') {
+    if (config.origins && typeof config.origins === 'object') {
+      for (const o of Object.keys(config.origins)) addOrigin(o);
+    }
+    if (Array.isArray(config.img_origins)) {
+      for (const o of config.img_origins) addOrigin(o);
+    }
+  }
+  return allowed;
+}
+
+function validateApplicationBase(raw) {
+  if (raw === null || raw === undefined || raw === '') return '/';
+  if (hasUnsafeBasePath(raw)) {
+    throw new Error('INVALID_APPLICATION_BASE: unsafe or malformed applicationBase');
+  }
+  const isAbsUrl = /^https?:\/\//i.test(raw);
+  if (!isAbsUrl && !raw.startsWith('/')) {
+    throw new Error('INVALID_APPLICATION_BASE: applicationBase must be an absolute path or same-origin URL');
+  }
+  const baseHref = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+  let parsed;
+  try {
+    parsed = new URL(raw, baseHref);
+  } catch {
+    throw new Error('INVALID_APPLICATION_BASE: malformed applicationBase URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('INVALID_APPLICATION_BASE: disallowed applicationBase scheme');
+  }
+  if (typeof location !== 'undefined' && location.origin && location.origin !== 'null' && parsed.origin !== location.origin) {
+    throw new Error(`INVALID_APPLICATION_BASE: cross-origin applicationBase ${parsed.origin} rejected`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('INVALID_APPLICATION_BASE: query or hash not permitted in applicationBase');
+  }
+  let p = parsed.pathname || '/';
+  if (!p.startsWith('/')) p = '/' + p;
+  if (!p.endsWith('/')) p += '/';
+  return p;
+}
+
+function validateAssetBase(raw, allowedOrigins) {
+  if (hasUnsafeBasePath(raw)) {
+    throw new Error('INVALID_ASSET_BASE: unsafe or malformed assetBase');
+  }
+  const baseHref = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+  let parsed;
+  try {
+    parsed = new URL(raw, baseHref);
+  } catch {
+    throw new Error('INVALID_ASSET_BASE: malformed assetBase URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('INVALID_ASSET_BASE: disallowed assetBase scheme');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('INVALID_ASSET_BASE: query or hash not permitted in assetBase');
+  }
+  if (allowedOrigins && allowedOrigins.size > 0 && !allowedOrigins.has(parsed.origin)) {
+    throw new Error(`INVALID_ASSET_BASE: unauthorized asset origin ${parsed.origin}`);
+  }
+  if (!parsed.pathname.endsWith('/')) {
+    parsed.pathname += '/';
+  }
+  return parsed;
+}
+
 async function loadBinaryResource(src, fetcher, cacheMode = 'no-store') {
   if (src instanceof Uint8Array) return src;
   if (src instanceof ArrayBuffer) return new Uint8Array(src);
@@ -243,13 +348,14 @@ async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
   return { mod, bytesLen: bytes.length };
 }
 
-async function loadConfig(src, fetcher) {
+async function loadConfig(src, fetcher, baseHref = undefined) {
   if (src && typeof src === 'object') return src;
   if (typeof src === 'string') {
     if (fetcher === snapshottedFetch && typeof document !== 'undefined' && typeof location !== 'undefined') {
+      const resolveBase = baseHref || location.href;
       let resolvedSrc = null;
       try {
-        resolvedSrc = new URL(src, location.href).href;
+        resolvedSrc = new URL(src, resolveBase).href;
       } catch {}
       if (resolvedSrc) {
         const docManifest = document.documentElement && document.documentElement.dataset
@@ -258,7 +364,7 @@ async function loadConfig(src, fetcher) {
         let resolvedDocManifest = null;
         if (docManifest) {
           try {
-            resolvedDocManifest = new URL(docManifest, location.href).href;
+            resolvedDocManifest = new URL(docManifest, resolveBase).href;
           } catch {}
         }
         for (const inlineEl of document.querySelectorAll('script[type="application/json"][data-wodget-manifest]')) {
@@ -267,7 +373,7 @@ async function loadConfig(src, fetcher) {
           let matches = false;
           if (tag && tag !== 'true') {
             try {
-              matches = new URL(tag, location.href).href === resolvedSrc;
+              matches = new URL(tag, resolveBase).href === resolvedSrc;
             } catch {}
           } else if (resolvedDocManifest && resolvedDocManifest === resolvedSrc) {
             matches = true;
@@ -293,23 +399,51 @@ pub(super) const MOUNT_OPEN: &str = r#"
  */
 export async function mount(rootEl, hostEnv = {}) {
   if (!rootEl) throw new Error('mount() requires a target DOM root element');
+  if (mountedRoots.has(rootEl)) {
+    throw new Error('WODGET_ALREADY_MOUNTED: target root element already has an active mount');
+  }
+  mountedRoots.add(rootEl);
+  let mountCommitted = false;
+  let disposeOnMountError = null;
+  try {
 
   const baseFetch = (hostEnv.transport && typeof hostEnv.transport.fetch === 'function')
     ? hostEnv.transport.fetch.bind(hostEnv.transport)
     : snapshottedFetch;
+  const hostCredentialsInput = Object.prototype.hasOwnProperty.call(hostEnv, 'credentials')
+    ? hostEnv.credentials
+    : null;
+  const hostGetCredentials = typeof hostEnv.getCredentials === 'function'
+    ? hostEnv.getCredentials.bind(hostEnv)
+    : null;
 
+  const docDataset = (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset)
+    ? document.documentElement.dataset
+    : null;
   const rawConfigSrc = hostEnv.config || hostEnv.manifest;
-  const initialAssetBase = hostEnv.assetBase
-    ? new URL(hostEnv.assetBase, location.href)
+  const preConfigObj = (rawConfigSrc && typeof rawConfigSrc === 'object') ? rawConfigSrc : null;
+  const preAllowedAssetOrigins = collectAllowedAssetOrigins(hostEnv, preConfigObj);
+  const rawExplicitAssetBase = hostEnv.assetBase
+    ?? (docDataset && docDataset.wodgetAssetBase ? docDataset.wodgetAssetBase : null);
+  const initialAssetBase = rawExplicitAssetBase
+    ? validateAssetBase(rawExplicitAssetBase, preAllowedAssetOrigins)
     : null;
   const configSrc = (typeof rawConfigSrc === 'string' && initialAssetBase)
     ? resolveResourceUrl(rawConfigSrc, initialAssetBase)
     : rawConfigSrc;
-  const config = await loadConfig(configSrc, baseFetch);
-  const assetBase = initialAssetBase
-    || (typeof rawConfigSrc === 'string'
-      ? new URL('.', new URL(rawConfigSrc, location.href))
-      : new URL('.', import.meta.url));
+  const config = await loadConfig(configSrc, baseFetch, initialAssetBase ? initialAssetBase.href : undefined);
+  const allowedAssetOrigins = collectAllowedAssetOrigins(hostEnv, config);
+  const rawAppBase = hostEnv.applicationBase
+    ?? (docDataset && docDataset.appBase ? docDataset.appBase : null)
+    ?? (config && config.base_path)
+    ?? '/';
+  const applicationBase = validateApplicationBase(rawAppBase);
+  const assetBase = rawExplicitAssetBase
+    ? validateAssetBase(rawExplicitAssetBase, allowedAssetOrigins)
+    : (typeof rawConfigSrc === 'string'
+      ? validateAssetBase(new URL('.', new URL(configSrc, location.href)).href, allowedAssetOrigins)
+      : validateAssetBase(applicationBase, allowedAssetOrigins));
+  const valueProfile = config.value_profile ?? 'bounded';
   const runtimeRefs = config.runtime || {};
   const hasWirRef = hostEnv.wir !== undefined
     ? hostEnv.wir != null
@@ -348,8 +482,8 @@ export async function mount(rootEl, hostEnv = {}) {
       throw new Error(`WIR v${wirVersion} profile header truncated`);
     }
     const profileTag = hasProfileByte ? wirHeader.getUint8(8) : 0;
-    const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
-    if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
+    const wirValueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
+    if (!wirValueProfile || wirValueProfile !== valueProfile) {
       throw new Error('WIR value profile differs from manifest');
     }
   }
@@ -381,6 +515,7 @@ export async function mount(rootEl, hostEnv = {}) {
     disposed: false,
     hydrated: false,
     hydrationFallback: false,
+    staleContext: false,
     error: null,
     actorWasmBytes: actorLoaded.bytesLen,
     brokerWasmBytes: brokerLoaded.bytesLen,
@@ -644,6 +779,10 @@ export async function mount(rootEl, hostEnv = {}) {
     for (let aid = 1; aid <= actorCount; aid++) {
       ensureActorEntered(aid);
     }
+    disposeOnMountError = () => {
+      stats.disposed = true;
+      brokerDispose();
+    };
   }
 
   function deliverJson(id, val) {
@@ -744,8 +883,15 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     const entry = config.assets && Object.prototype.hasOwnProperty.call(config.assets, symbol)
       ? config.assets[symbol]
       : null;
-    if (!entry || !entry.path) return null;
-    return new URL(entry.path, assetBase).href;
+    if (!entry || !entry.path || hasUnsafeBasePath(entry.path)) return null;
+    try {
+      const resolved = new URL(entry.path, assetBase);
+      if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return null;
+      if (allowedAssetOrigins.size > 0 && !allowedAssetOrigins.has(resolved.origin)) return null;
+      return resolved.href;
+    } catch {
+      return null;
+    }
   }
 
   function applyInlineStyle(el, cssText) {
@@ -1507,8 +1653,10 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
     rootEl.replaceChildren();
     nodes.clear();
     listeners.clear();
+    mountedRoots.delete(rootEl);
   }
 
+  mountCommitted = true;
   return Object.freeze({
     unmount,
     getStats: () => ({
@@ -1527,6 +1675,15 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
     testReplayAttack,
     testAmbientAttack: runAmbient,
   });
+  } catch (mountErr) {
+    if (!mountCommitted) {
+      if (disposeOnMountError) {
+        try { disposeOnMountError(); } catch {}
+      }
+      mountedRoots.delete(rootEl);
+    }
+    throw mountErr;
+  }
 }
 
 // Standalone auto-boot when loaded by index.html with data-wodget-autostart="true".

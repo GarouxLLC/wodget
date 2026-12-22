@@ -27,9 +27,12 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   }
 
   function parseRouteUrl(cfg, pathname, search) {
-    const base = config.base_path || '/';
+    const base = applicationBase;
     const trimBase = base.endsWith('/') ? base.slice(0, -1) : base;
-    let rel = pathname.startsWith(trimBase) ? pathname.slice(trimBase.length) : pathname;
+    let rel = pathname;
+    if (trimBase && (pathname === trimBase || pathname.startsWith(trimBase + '/'))) {
+      rel = pathname.slice(trimBase.length) || '/';
+    }
     if (!rel || rel === '/index.html') rel = '/';
     if (!rel.startsWith('/')) rel = '/' + rel;
     if (rel.length > 1 && rel.endsWith('/')) rel = rel.slice(0, -1);
@@ -73,7 +76,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   }
 
   function formatRouteUrl(cfg, route) {
-    const base = config.base_path || '/';
+    const base = applicationBase;
     const trimBase = base.endsWith('/') ? base.slice(0, -1) : base;
     if (!cfg || !cfg.routes || !route) return base;
     const spec = routeSpecs(cfg).find((entry) => entry.tag === route.tag);

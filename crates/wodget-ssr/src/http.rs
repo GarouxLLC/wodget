@@ -13,8 +13,9 @@
 //!   atomic request counter for zero-double-fetch verification.
 
 use crate::{
+    capabilities::SsrCapabilityRegistry,
     engine::{InProcessActorEngine, InProcessBrokerEngine},
-    host::SsrHostContext,
+    host::{SsrCredentialMode, SsrHostContext, SsrPageOptions, SsrResourceAdmission},
     stream::{
         MAX_SSR_DEADLINE_MS, SsrBundle, SsrRequest, clean_rel_ref, safe_root_wasm_filename,
         stream_page,
@@ -304,6 +305,15 @@ pub struct SsrServerOptions {
     pub api_handler: Option<Arc<dyn HttpApiHandler>>,
     /// Optional host context factory `(path, query) -> Option<SsrHostContext>`.
     pub host_context_factory: Option<HostContextFactory>,
+    /// Optional registry of host-supplied `trusted_host` and `confined_wasm`
+    /// SSR capabilities attached to every streamed document request.
+    pub capabilities: Option<Arc<SsrCapabilityRegistry>>,
+}
+
+impl Default for SsrServerOptions {
+    fn default() -> Self {
+        Self::static_only(250)
+    }
 }
 
 impl SsrServerOptions {
@@ -315,6 +325,7 @@ impl SsrServerOptions {
             transport: Arc::new(DeferringSsrTransport),
             api_handler: None,
             host_context_factory: None,
+            capabilities: None,
         }
     }
 
@@ -329,19 +340,138 @@ impl SsrServerOptions {
             transport: fixture_transport,
             api_handler: Some(api_handler),
             host_context_factory: None,
+            capabilities: None,
         };
         (opts, counter)
+    }
+
+    /// Sets the read-only SSR query transport used during HTML streaming.
+    pub fn with_transport(mut self, transport: Arc<dyn SsrTransport>) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Attaches an HTTP API handler served alongside the SSR bundle.
+    pub fn with_api_handler(mut self, api_handler: Arc<dyn HttpApiHandler>) -> Self {
+        self.api_handler = Some(api_handler);
+        self
+    }
+
+    /// Attaches a per-request host context factory invoked on document requests.
+    pub fn with_host_context_factory(mut self, factory: HostContextFactory) -> Self {
+        self.host_context_factory = Some(factory);
+        self
+    }
+
+    /// Attaches a registry of host-supplied `trusted_host` and `confined_wasm`
+    /// SSR capabilities for all streamed document routes.
+    pub fn with_capabilities(
+        mut self,
+        capabilities: impl Into<Arc<SsrCapabilityRegistry>>,
+    ) -> Self {
+        self.capabilities = Some(capabilities.into());
+        self
+    }
+
+    /// Converts these options into an [`SsrHttpServerConfig`] with custom
+    /// [`SsrPageOptions`] (independent `application_base` / `asset_base`,
+    /// `autostart`, `bootstrap_module`, host stylesheets).
+    pub fn with_page_options(self, page_options: SsrPageOptions) -> SsrHttpServerConfig {
+        SsrHttpServerConfig::from(self).with_page_options(page_options)
+    }
+
+    /// Converts these options into an [`SsrHttpServerConfig`] with a custom
+    /// [`SsrCredentialMode`].
+    pub fn with_credential_mode(self, mode: SsrCredentialMode) -> SsrHttpServerConfig {
+        SsrHttpServerConfig::from(self).with_credential_mode(mode)
+    }
+
+    /// Converts these options into an [`SsrHttpServerConfig`] with custom
+    /// [`SsrResourceAdmission`] limits.
+    pub fn with_resource_admission(self, admission: SsrResourceAdmission) -> SsrHttpServerConfig {
+        SsrHttpServerConfig::from(self).with_resource_admission(admission)
+    }
+}
+
+/// Extended HTTP server configuration wrapping [`SsrServerOptions`] with
+/// embedded host page options, credential mode, and resource admission.
+pub struct SsrHttpServerConfig {
+    pub server: SsrServerOptions,
+    pub page_options: SsrPageOptions,
+    pub credential_mode: SsrCredentialMode,
+    pub resource_admission: SsrResourceAdmission,
+}
+
+impl Default for SsrHttpServerConfig {
+    fn default() -> Self {
+        Self::from(SsrServerOptions::default())
+    }
+}
+
+impl From<SsrServerOptions> for SsrHttpServerConfig {
+    fn from(server: SsrServerOptions) -> Self {
+        Self {
+            server,
+            page_options: SsrPageOptions::default(),
+            credential_mode: SsrCredentialMode::None,
+            resource_admission: SsrResourceAdmission::default(),
+        }
+    }
+}
+
+impl SsrHttpServerConfig {
+    pub fn with_transport(mut self, transport: Arc<dyn SsrTransport>) -> Self {
+        self.server = self.server.with_transport(transport);
+        self
+    }
+
+    pub fn with_api_handler(mut self, api_handler: Arc<dyn HttpApiHandler>) -> Self {
+        self.server = self.server.with_api_handler(api_handler);
+        self
+    }
+
+    pub fn with_host_context_factory(mut self, factory: HostContextFactory) -> Self {
+        self.server = self.server.with_host_context_factory(factory);
+        self
+    }
+
+    pub fn with_capabilities(
+        mut self,
+        capabilities: impl Into<Arc<SsrCapabilityRegistry>>,
+    ) -> Self {
+        self.server = self.server.with_capabilities(capabilities);
+        self
+    }
+
+    pub fn with_page_options(mut self, page_options: SsrPageOptions) -> Self {
+        self.page_options = page_options;
+        self
+    }
+
+    pub fn with_credential_mode(mut self, credential_mode: SsrCredentialMode) -> Self {
+        self.credential_mode = credential_mode;
+        self
+    }
+
+    pub fn with_resource_admission(mut self, resource_admission: SsrResourceAdmission) -> Self {
+        self.resource_admission = resource_admission;
+        self
     }
 }
 
 struct ServerState {
     bundle: Arc<SsrBundle>,
     base: ApplicationBase,
+    asset_base: Option<ApplicationBase>,
     port: u16,
     deadline_ms: u64,
     transport: Arc<dyn SsrTransport>,
     api_handler: Option<Arc<dyn HttpApiHandler>>,
     host_context_factory: Option<HostContextFactory>,
+    capabilities: Option<Arc<SsrCapabilityRegistry>>,
+    page_options: SsrPageOptions,
+    credential_mode: SsrCredentialMode,
+    resource_admission: SsrResourceAdmission,
 }
 
 /// Handle to a background loopback SSR server started via [`spawn_ssr_server`].
@@ -381,23 +511,33 @@ impl Drop for RunningSsrServer {
 fn build_server_state(
     bundle: Arc<SsrBundle>,
     port: u16,
-    options: SsrServerOptions,
+    config: SsrHttpServerConfig,
 ) -> io::Result<Arc<ServerState>> {
     bundle.validate_http_runnable()?;
-    let base_raw = if bundle.manifest.base_path.is_empty() {
-        "/"
+    let resolved_page = config
+        .page_options
+        .resolve(&bundle.manifest.base_path, &bundle.manifest.origins)?;
+    let base = ApplicationBase::parse(&resolved_page.application_base).map_err(io::Error::other)?;
+    let asset_base = if resolved_page.asset_base != resolved_page.application_base
+        && resolved_page.asset_base.starts_with('/')
+    {
+        Some(ApplicationBase::parse(&resolved_page.asset_base).map_err(io::Error::other)?)
     } else {
-        bundle.manifest.base_path.as_str()
+        None
     };
-    let base = ApplicationBase::parse(base_raw).map_err(io::Error::other)?;
     Ok(Arc::new(ServerState {
         bundle,
         base,
+        asset_base,
         port,
-        deadline_ms: options.deadline_ms,
-        transport: options.transport,
-        api_handler: options.api_handler,
-        host_context_factory: options.host_context_factory,
+        deadline_ms: config.server.deadline_ms,
+        transport: config.server.transport,
+        api_handler: config.server.api_handler,
+        host_context_factory: config.server.host_context_factory,
+        capabilities: config.server.capabilities,
+        page_options: config.page_options,
+        credential_mode: config.credential_mode,
+        resource_admission: config.resource_admission,
     }))
 }
 
@@ -406,10 +546,10 @@ fn build_server_state(
 pub fn serve_blocking(
     bundle: Arc<SsrBundle>,
     listener: TcpListener,
-    options: SsrServerOptions,
+    options: impl Into<SsrHttpServerConfig>,
 ) -> io::Result<()> {
     let port = listener.local_addr()?.port();
-    let state = build_server_state(bundle, port, options)?;
+    let state = build_server_state(bundle, port, options.into())?;
     let (tx, rx) = mpsc::sync_channel::<TcpStream>(32);
     let rx = Arc::new(Mutex::new(rx));
     for _ in 0..8 {
@@ -451,11 +591,11 @@ pub fn serve_blocking(
 pub fn spawn_ssr_server(
     bundle: Arc<SsrBundle>,
     listener: TcpListener,
-    options: SsrServerOptions,
+    options: impl Into<SsrHttpServerConfig>,
 ) -> io::Result<RunningSsrServer> {
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
-    let state = build_server_state(bundle, port, options)?;
+    let state = build_server_state(bundle, port, options.into())?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_accept = Arc::clone(&stop);
 
@@ -517,11 +657,11 @@ pub fn spawn_ssr_server(
 pub fn handle_http_bytes<R: Read, W: Write>(
     bundle: Arc<SsrBundle>,
     port: u16,
-    options: SsrServerOptions,
+    options: impl Into<SsrHttpServerConfig>,
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<()> {
-    let state = build_server_state(bundle, port, options)?;
+    let state = build_server_state(bundle, port, options.into())?;
     handle_http_io(reader, writer, &state)
 }
 
@@ -726,6 +866,186 @@ fn handle_http_io<R: Read, W: Write>(
         );
     }
 
+    let csp = Some(state.bundle.csp.as_str());
+
+    // Helper to serve static bundle assets under a stripped relative path.
+    let try_serve_static = |rel_path: &str, writer: &mut W| -> io::Result<bool> {
+        // Static manifest-declared assets
+        if let Some(asset) = rel_path
+            .strip_prefix('/')
+            .and_then(|p| state.bundle.assets.get(p))
+        {
+            send_response(
+                writer,
+                "200 OK",
+                &asset.mime,
+                &asset.bytes,
+                is_head,
+                csp,
+                "no-store",
+            )?;
+            return Ok(true);
+        }
+
+        // Safe root `/*.wasm` files as `application/wasm`
+        if let Some(wasm_name) = safe_root_wasm_filename(rel_path) {
+            if let Some(bytes) = state.bundle.wasm_files.get(wasm_name) {
+                send_response(
+                    writer,
+                    "200 OK",
+                    "application/wasm",
+                    bytes,
+                    is_head,
+                    csp,
+                    "no-store",
+                )?;
+            } else {
+                send_response(
+                    writer,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Not found",
+                    is_head,
+                    None,
+                    "no-store",
+                )?;
+            }
+            return Ok(true);
+        }
+
+        // Static bundle core files (supporting custom `manifest.runtime.*` relative paths)
+        let rel_no_slash = rel_path.strip_prefix('/').unwrap_or("");
+        let runtime = &state.bundle.manifest.runtime;
+        let dom_shell_rel = clean_rel_ref(if runtime.dom_shell.is_empty() {
+            "dom-shell.mjs"
+        } else {
+            runtime.dom_shell.as_str()
+        });
+        let stream_swap_rel = runtime
+            .stream_swap
+            .as_deref()
+            .map(clean_rel_ref)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("stream-swap.mjs");
+        let wir_rel = runtime
+            .wir
+            .as_deref()
+            .map(clean_rel_ref)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("app.wir");
+        let css_rel = clean_rel_ref(if runtime.css.is_empty() {
+            "app.css"
+        } else {
+            runtime.css.as_str()
+        });
+
+        if rel_no_slash == dom_shell_rel {
+            send_response(
+                writer,
+                "200 OK",
+                "text/javascript; charset=utf-8",
+                state.bundle.dom_shell_mjs.as_bytes(),
+                is_head,
+                csp,
+                "no-store",
+            )?;
+            return Ok(true);
+        }
+        if rel_no_slash == stream_swap_rel {
+            if let Some(swap) = &state.bundle.stream_swap_mjs {
+                send_response(
+                    writer,
+                    "200 OK",
+                    "text/javascript; charset=utf-8",
+                    swap.as_bytes(),
+                    is_head,
+                    csp,
+                    "no-store",
+                )?;
+            } else {
+                send_response(
+                    writer,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Not found",
+                    is_head,
+                    None,
+                    "no-store",
+                )?;
+            }
+            return Ok(true);
+        }
+        if rel_no_slash == wir_rel {
+            if let Some(wir) = &state.bundle.wir_bytes {
+                send_response(
+                    writer,
+                    "200 OK",
+                    "application/octet-stream",
+                    wir,
+                    is_head,
+                    csp,
+                    "no-store",
+                )?;
+            } else {
+                send_response(
+                    writer,
+                    "404 Not Found",
+                    "text/plain",
+                    b"Not found",
+                    is_head,
+                    None,
+                    "no-store",
+                )?;
+            }
+            return Ok(true);
+        }
+        if rel_no_slash == css_rel {
+            send_response(
+                writer,
+                "200 OK",
+                "text/css; charset=utf-8",
+                state.bundle.app_css.as_bytes(),
+                is_head,
+                csp,
+                "no-store",
+            )?;
+            return Ok(true);
+        }
+        if rel_no_slash == "manifest.json" {
+            send_response(
+                writer,
+                "200 OK",
+                "application/json; charset=utf-8",
+                state.bundle.manifest_json.as_bytes(),
+                is_head,
+                csp,
+                "no-store",
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    };
+
+    // Independent `asset_base` routing (Sec. 8): any request under `asset_base`
+    // serves ONLY static bundle assets and returns 404 on unknown paths
+    // (NEVER falling back to document HTML!).
+    if let Some(asset_base) = &state.asset_base
+        && let Some(asset_rel_path) = strip_base_path(asset_base, raw_path)
+    {
+        if try_serve_static(asset_rel_path, writer)? {
+            return Ok(());
+        }
+        return send_response(
+            writer,
+            "404 Not Found",
+            "text/plain",
+            b"Not found",
+            is_head,
+            None,
+            "no-store",
+        );
+    }
+
     let Some(rel_path) = strip_base_path(&state.base, raw_path) else {
         return send_response(
             writer,
@@ -738,150 +1058,9 @@ fn handle_http_io<R: Read, W: Write>(
         );
     };
 
-    let csp = Some(state.bundle.csp.as_str());
-
-    // Static manifest-declared assets
-    if let Some(asset) = rel_path
-        .strip_prefix('/')
-        .and_then(|p| state.bundle.assets.get(p))
-    {
-        return send_response(
-            writer,
-            "200 OK",
-            &asset.mime,
-            &asset.bytes,
-            is_head,
-            csp,
-            "no-store",
-        );
-    }
-
-    // Safe root `/*.wasm` files as `application/wasm`
-    if let Some(wasm_name) = safe_root_wasm_filename(rel_path) {
-        if let Some(bytes) = state.bundle.wasm_files.get(wasm_name) {
-            return send_response(
-                writer,
-                "200 OK",
-                "application/wasm",
-                bytes,
-                is_head,
-                csp,
-                "no-store",
-            );
-        }
-        return send_response(
-            writer,
-            "404 Not Found",
-            "text/plain",
-            b"Not found",
-            is_head,
-            None,
-            "no-store",
-        );
-    }
-
-    // Static bundle core files (supporting custom `manifest.runtime.*` relative paths)
-    let rel_no_slash = rel_path.strip_prefix('/').unwrap_or("");
-    let runtime = &state.bundle.manifest.runtime;
-    let dom_shell_rel = clean_rel_ref(if runtime.dom_shell.is_empty() {
-        "dom-shell.mjs"
-    } else {
-        runtime.dom_shell.as_str()
-    });
-    let stream_swap_rel = runtime
-        .stream_swap
-        .as_deref()
-        .map(clean_rel_ref)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("stream-swap.mjs");
-    let wir_rel = runtime
-        .wir
-        .as_deref()
-        .map(clean_rel_ref)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("app.wir");
-    let css_rel = clean_rel_ref(if runtime.css.is_empty() {
-        "app.css"
-    } else {
-        runtime.css.as_str()
-    });
-
-    if rel_no_slash == dom_shell_rel {
-        return send_response(
-            writer,
-            "200 OK",
-            "text/javascript; charset=utf-8",
-            state.bundle.dom_shell_mjs.as_bytes(),
-            is_head,
-            csp,
-            "no-store",
-        );
-    }
-    if rel_no_slash == stream_swap_rel {
-        if let Some(swap) = &state.bundle.stream_swap_mjs {
-            return send_response(
-                writer,
-                "200 OK",
-                "text/javascript; charset=utf-8",
-                swap.as_bytes(),
-                is_head,
-                csp,
-                "no-store",
-            );
-        }
-        return send_response(
-            writer,
-            "404 Not Found",
-            "text/plain",
-            b"Not found",
-            is_head,
-            None,
-            "no-store",
-        );
-    }
-    if rel_no_slash == wir_rel {
-        if let Some(wir) = &state.bundle.wir_bytes {
-            return send_response(
-                writer,
-                "200 OK",
-                "application/octet-stream",
-                wir,
-                is_head,
-                csp,
-                "no-store",
-            );
-        }
-        return send_response(
-            writer,
-            "404 Not Found",
-            "text/plain",
-            b"Not found",
-            is_head,
-            None,
-            "no-store",
-        );
-    }
-    if rel_no_slash == css_rel {
-        return send_response(
-            writer,
-            "200 OK",
-            "text/css; charset=utf-8",
-            state.bundle.app_css.as_bytes(),
-            is_head,
-            csp,
-            "no-store",
-        );
-    }
-    if rel_no_slash == "manifest.json" {
-        return send_response(
-            writer,
-            "200 OK",
-            "application/json; charset=utf-8",
-            state.bundle.manifest_json.as_bytes(),
-            is_head,
-            csp,
-            "no-store",
-        );
+    // When `asset_base` is NOT separated from `application_base`, serve static assets under `base`.
+    if state.asset_base.is_none() && try_serve_static(rel_path, writer)? {
+        return Ok(());
     }
 
     // Document routes: `/` and matched `manifest.navigation_routes` -> stream HTML!
@@ -896,11 +1075,18 @@ fn handle_http_io<R: Read, W: Write>(
             );
         }
 
-        let mut req = SsrRequest::new(raw_path, raw_query).with_deadline_ms(state.deadline_ms);
+        let mut req = SsrRequest::new(raw_path, raw_query)
+            .with_deadline_ms(state.deadline_ms)
+            .with_page_options(state.page_options.clone())
+            .with_credential_mode(state.credential_mode.clone())
+            .with_resource_admission(state.resource_admission.clone());
         if let Some(factory) = &state.host_context_factory
             && let Some(ctx) = factory(raw_path, raw_query)
         {
             req = req.with_host(ctx);
+        }
+        if let Some(caps) = &state.capabilities {
+            req = req.with_capabilities(Arc::clone(caps));
         }
 
         let mut actor = InProcessActorEngine::new();

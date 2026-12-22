@@ -664,6 +664,14 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         deliverError(ef.id, errCode, canonical.invalidReason);
         return;
       }
+      const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
+      if (credOverride) {
+        deadline.clear();
+        cancelBrokerEffect(ef.id);
+        if (credOverride.blocked) stats.blockedAttacks += 1;
+        deliverError(ef.id, credOverride.code, credOverride.message);
+        return;
+      }
       if (!checkRequestByteBudget(canonical, route)) {
         deadline.clear();
         cancelBrokerEffect(ef.id);
@@ -685,6 +693,27 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
         return;
       }
 
+      const credInjected = await resolveAndInjectCredentialHeaders(
+        ef,
+        route,
+        canonical,
+        deadline.signal,
+        () => isEffectLive(ef.id, ctrl),
+      );
+      if (credInjected.cancelled) {
+        deadline.clear();
+        cancelBrokerEffect(ef.id);
+        return;
+      }
+      if (!credInjected.ok) {
+        deadline.clear();
+        cancelBrokerEffect(ef.id);
+        if (credInjected.blocked) stats.blockedAttacks += 1;
+        deliverError(ef.id, credInjected.code, credInjected.message);
+        return;
+      }
+      const outboundInit = credInjected.init;
+
       lastDisp = {
         adapter: opened.adapter,
         handle: opened.handle,
@@ -701,7 +730,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
       const neutralEval = hasNeutralEvaluator(route);
       try {
         dispatched = true;
-        const resp = await baseFetch(canonical.url, canonical.init);
+        const resp = await baseFetch(canonical.url, outboundInit);
         if (!isEffectLive(ef.id, ctrl)) {
           cancelBrokerEffect(ef.id);
           return;
@@ -790,12 +819,24 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                 return;
               }
               const rule = evalRes.rule;
-              if (rule.verdict === 'not_applied' && rule.completion && rule.completion.tag === 'failed') {
-                refused = true;
-                deliverError(ef.id, compPayload, errMessage);
+              if (rule.completion && rule.completion.tag === 'failed') {
+                if (rule.verdict === 'applied') {
+                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
+                  return;
+                }
+                if (rule.verdict === 'not_applied') {
+                  refused = true;
+                  deliverError(ef.id, compPayload, errMessage);
+                  return;
+                }
+                if (!isMutation && rule.verdict === 'indeterminate') {
+                  deliverError(ef.id, rule.completion.code || compPayload || 'unavailable', errMessage);
+                  return;
+                }
+                deliverError(ef.id, 'unknown_completion', errMessage);
                 return;
               }
-              deliverError(ef.id, isMutation ? 'unknown_completion' : 'unavailable', errMessage);
+              deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', errMessage);
               return;
             }
             cancelBrokerEffect(ef.id);
@@ -1058,7 +1099,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               cancelBrokerEffect(ef.id);
               return;
             }
-            if (!eofEval.matched || eofEval.rule.verdict === 'indeterminate') {
+            if (!eofEval.matched || (isMutation && eofEval.rule.verdict === 'indeterminate')) {
               cancelBrokerEffect(ef.id);
               deliverError(
                 ef.id,
@@ -1221,6 +1262,12 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                   return;
                 }
                 const matchedNeutralRule = evalRes.rule;
+                if (matchedNeutralRule.verdict === 'applied'
+                  && matchedNeutralRule.completion
+                  && matchedNeutralRule.completion.tag === 'failed') {
+                  deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
+                  return;
+                }
                 if (matchedNeutralRule.verdict === 'not_applied'
                   && matchedNeutralRule.completion
                   && matchedNeutralRule.completion.tag === 'failed') {
@@ -1228,7 +1275,14 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                   deliverError(ef.id, capCode, capMessage);
                   return;
                 }
-                deliverError(ef.id, isMutation ? 'unknown_completion' : capCode, capMessage);
+                if (!isMutation
+                  && matchedNeutralRule.verdict === 'indeterminate'
+                  && matchedNeutralRule.completion
+                  && matchedNeutralRule.completion.tag === 'failed') {
+                  deliverError(ef.id, matchedNeutralRule.completion.code || capCode, capMessage);
+                  return;
+                }
+                deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', capMessage);
                 return;
               }
               cancelBrokerEffect(ef.id);
@@ -1265,9 +1319,17 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                 deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
                 return;
               }
-              if (evalRes.rule.verdict === 'indeterminate') {
+              if (evalRes.rule.verdict === 'not_applied') {
+                refused = true;
+              }
+              if (isMutation && evalRes.rule.verdict === 'indeterminate') {
                 cancelBrokerEffect(ef.id);
-                deliverError(ef.id, isMutation ? 'unknown_completion' : 'unavailable', 'neutral evaluator verdict indeterminate');
+                deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
+                return;
+              }
+              if (!isValidJsonText(singlePayload)) {
+                cancelBrokerEffect(ef.id);
+                deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'neutral response completion is not valid JSON');
                 return;
               }
             }
@@ -1319,9 +1381,17 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
               return;
             }
-            if (evalRes.rule.verdict === 'indeterminate') {
+            if (evalRes.rule.verdict === 'not_applied') {
+              refused = true;
+            }
+            if (isMutation && evalRes.rule.verdict === 'indeterminate') {
               cancelBrokerEffect(ef.id);
-              deliverError(ef.id, isMutation ? 'unknown_completion' : 'unavailable', 'neutral evaluator verdict indeterminate');
+              deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
+              return;
+            }
+            if (!isValidJsonText(outText)) {
+              cancelBrokerEffect(ef.id);
+              deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'neutral response completion is not valid JSON');
               return;
             }
           }
@@ -1359,6 +1429,12 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               return;
             }
             const matchedNeutralRule = evalRes.rule;
+            if (matchedNeutralRule.verdict === 'applied'
+              && matchedNeutralRule.completion
+              && matchedNeutralRule.completion.tag === 'failed') {
+              deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
+              return;
+            }
             if (matchedNeutralRule.verdict === 'not_applied'
               && matchedNeutralRule.completion
               && matchedNeutralRule.completion.tag === 'failed') {
@@ -1366,7 +1442,14 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               deliverError(ef.id, capCode, capMessage);
               return;
             }
-            const code = isMutation ? 'unknown_completion' : capCode;
+            if (!isMutation
+              && matchedNeutralRule.verdict === 'indeterminate'
+              && matchedNeutralRule.completion
+              && matchedNeutralRule.completion.tag === 'failed') {
+              deliverError(ef.id, matchedNeutralRule.completion.code || capCode, capMessage);
+              return;
+            }
+            const code = isMutation ? 'unknown_completion' : 'protocol';
             deliverError(ef.id, code, capMessage);
           } else {
             cancelBrokerEffect(ef.id);
@@ -1446,6 +1529,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     let lastNeutralEval = null;
     let evalFailure = null;
     let budgetFailure = null;
+    let credFailure = null;
     const mediatedFetch = async (reqOrUrl, maybeInit) => {
       if (!opened || (route && route.local_only)) {
         stats.blockedAttacks += 1;
@@ -1477,6 +1561,13 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         stats.blockedAttacks += 1;
         throw new Error(`WASM_BROKER_DENIED: ${canonical.invalidReason}`);
       }
+      const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
+      if (credOverride) {
+        deadline.clear();
+        if (credOverride.blocked) stats.blockedAttacks += 1;
+        credFailure = { code: credOverride.code, message: credOverride.message };
+        throw new Error(credOverride.message);
+      }
       if (!checkRequestByteBudget(canonical, route)) {
         deadline.clear();
         stats.blockedAttacks += 1;
@@ -1493,6 +1584,25 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         stats.blockedAttacks += 1;
         throw new Error(`WASM_BROKER_DENIED: unauthorized or replayed fetch (${canonical.init.method} ${canonical.url})`);
       }
+      const credInjected = await resolveAndInjectCredentialHeaders(
+        ef,
+        route,
+        canonical,
+        deadline.signal,
+        () => isEffectLive(ef.id, ctrl),
+      );
+      if (credInjected.cancelled) {
+        deadline.clear();
+        cancelBrokerEffect(ef.id);
+        throw new Error('EFFECT_CANCELLED');
+      }
+      if (!credInjected.ok) {
+        deadline.clear();
+        if (credInjected.blocked) stats.blockedAttacks += 1;
+        credFailure = { code: credInjected.code, message: credInjected.message };
+        throw new Error(credInjected.message);
+      }
+      const outboundInit = credInjected.init;
       lastDisp = {
         adapter: opened.adapter,
         handle: opened.handle,
@@ -1508,7 +1618,7 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       stats.inFlight += 1;
       try {
         dispatched = true;
-        const resp = await baseFetch(canonical.url, canonical.init);
+        const resp = await baseFetch(canonical.url, outboundInit);
         if (!isEffectLive(ef.id, ctrl)) {
           cancelBrokerEffect(ef.id);
           throw new Error('EFFECT_CANCELLED');
@@ -1570,8 +1680,8 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           }
           if (!lastNeutralEval.matched) {
             evalFailure = { code: isMutation ? 'unknown_completion' : 'protocol', message: lastNeutralEval.reason };
-          } else if (lastNeutralEval.rule.verdict === 'indeterminate') {
-            evalFailure = { code: isMutation ? 'unknown_completion' : 'unavailable', message: 'neutral evaluator verdict indeterminate' };
+          } else if (isMutation && lastNeutralEval.rule.verdict === 'indeterminate') {
+            evalFailure = { code: 'unknown_completion', message: 'neutral evaluator verdict indeterminate' };
           }
         } else if (!resp.ok && httpRefusalCode(resp.status)) {
           refused = true;
@@ -1592,9 +1702,41 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
     const ctx = Object.freeze({
       operation: ef.op,
       binding: bindingName || ef.op,
+      exportId: route && route.export ? route.export : null,
+      planDigest: route && route.plan_digest ? route.plan_digest : null,
       signal: ctrl.signal,
+      fetch: mediatedFetch,
       transport: Object.freeze({ fetch: mediatedFetch }),
     });
+
+    function unwrapJsProviderCompletion(snapshot, neutralRule) {
+      if (snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)) {
+        const keys = Object.keys(snapshot);
+        const expectedVariant = neutralRule && neutralRule.completion && neutralRule.completion.variant;
+        if (
+          snapshot.tag === 'ok'
+          && expectedVariant !== 'ok'
+          && keys.length === 2
+          && Object.prototype.hasOwnProperty.call(snapshot, 'value')
+        ) {
+          return { kind: 'ok', value: snapshot.value };
+        }
+        if (
+          snapshot.tag === 'failed'
+          && expectedVariant !== 'failed'
+          && typeof snapshot.code === 'string'
+          && snapshot.code.length > 0
+          && keys.every((k) => k === 'tag' || k === 'code' || k === 'message')
+        ) {
+          return {
+            kind: 'failed',
+            code: snapshot.code,
+            message: typeof snapshot.message === 'string' && snapshot.message.length > 0 ? snapshot.message : snapshot.code,
+          };
+        }
+      }
+      return { kind: 'ok', value: snapshot };
+    }
 
     let inst = null;
     try {
@@ -1607,6 +1749,11 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
       const rawResult = await inst.invoke(frozenArg);
       if (!effectStillLive()) {
         cancelBrokerEffect(ef.id);
+        return;
+      }
+      if (credFailure) {
+        cancelBrokerEffect(ef.id);
+        deliverError(ef.id, credFailure.code, credFailure.message);
         return;
       }
       if (budgetFailure) {
@@ -1629,14 +1776,53 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'protocol', 'DATA_ONLY_VIOLATION: JS capability returned non-data value');
         return;
       }
+      const completion = unwrapJsProviderCompletion(
+        result,
+        lastNeutralEval && lastNeutralEval.matched ? lastNeutralEval.rule : null,
+      );
+      if (completion.kind === 'failed') {
+        cancelBrokerEffect(ef.id);
+        if (neutralEval && dispatched) {
+          if (!lastNeutralEval || !lastNeutralEval.matched || !matchesNeutralCompletion(lastNeutralEval.rule, 'failed', completion.code)) {
+            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'JS capability failure violates approved neutral evaluator rule');
+            return;
+          }
+          const rule = lastNeutralEval.rule;
+          if (rule.verdict === 'applied') {
+            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
+            return;
+          }
+          if (rule.verdict === 'not_applied') {
+            refused = true;
+            deliverError(ef.id, rule.completion.code || completion.code, completion.message);
+            return;
+          }
+          if (!isMutation && rule.verdict === 'indeterminate') {
+            deliverError(ef.id, rule.completion.code || completion.code, completion.message);
+            return;
+          }
+          deliverError(ef.id, 'unknown_completion', completion.message);
+          return;
+        }
+        deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : completion.code, completion.message);
+        return;
+      }
       if (neutralEval && dispatched) {
-        if (!lastNeutralEval || !lastNeutralEval.matched || !matchesNeutralCompletion(lastNeutralEval.rule, 'ok', result)) {
+        if (!lastNeutralEval || !lastNeutralEval.matched || !matchesNeutralCompletion(lastNeutralEval.rule, 'ok', completion.value)) {
           cancelBrokerEffect(ef.id);
           deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'JS capability completion violates approved neutral evaluator rule');
           return;
         }
+        if (lastNeutralEval.rule.verdict === 'not_applied') {
+          refused = true;
+        }
+        if (isMutation && lastNeutralEval.rule.verdict === 'indeterminate') {
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
+          return;
+        }
       }
-      const encoded = JSON.stringify(result);
+      const encoded = JSON.stringify(completion.value);
       if (!effectStillLive()) {
         cancelBrokerEffect(ef.id);
         return;
@@ -1661,6 +1847,10 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
         || msg.includes('REQUEST_BUDGET_EXCEEDED')
         || msg.includes('STREAM_STAGING_EXCEEDED')
         || msg.includes('STREAM_CHUNKS_EXCEEDED');
+      if (credFailure) {
+        deliverError(ef.id, credFailure.code, credFailure.message);
+        return;
+      }
       if (budgetFailure) {
         deliverError(ef.id, budgetFailure.code, budgetFailure.message);
         return;
@@ -1671,11 +1861,22 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           return;
         }
         const errCode = (err && typeof err.code === 'string' && err.code) ? err.code : null;
+        if (lastNeutralEval && lastNeutralEval.matched && lastNeutralEval.rule.verdict === 'applied'
+          && lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'failed') {
+          deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', 'neutral failed completion cannot carry applied verdict');
+          return;
+        }
         if (lastNeutralEval && lastNeutralEval.matched && lastNeutralEval.rule.verdict === 'not_applied'
           && lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'failed'
           && errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)) {
           refused = true;
           deliverError(ef.id, lastNeutralEval.rule.completion.code || 'denied', msg);
+          return;
+        }
+        if (!isMutation && lastNeutralEval && lastNeutralEval.matched && lastNeutralEval.rule.verdict === 'indeterminate'
+          && lastNeutralEval.rule.completion && lastNeutralEval.rule.completion.tag === 'failed'
+          && errCode !== null && matchesNeutralCompletion(lastNeutralEval.rule, 'failed', errCode)) {
+          deliverError(ef.id, lastNeutralEval.rule.completion.code || errCode, msg);
           return;
         }
       }
@@ -1820,6 +2021,15 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       return Boolean(val && typeof val === 'object' && val.tag === c.variant);
     }
     return false;
+  }
+
+  function isValidJsonText(text) {
+    try {
+      JSON.parse(text);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function httpRefusalCode(status) {
@@ -2024,6 +2234,330 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       fieldTotal += f.value ? f.value.byteLength : 0;
     }
     return fieldTotal <= route.request_bytes;
+  }
+
+  function isValidCredentialHeaderValue(val) {
+    if (typeof val !== 'string') return false;
+    for (let i = 0; i < val.length; i++) {
+      const c = val.charCodeAt(i);
+      if (c < 0x20 || c > 0x7e) return false;
+    }
+    return true;
+  }
+
+  function getDeclaredCredentialHeaders(route) {
+    if (!route || !route.credential_headers || typeof route.credential_headers !== 'object') {
+      return null;
+    }
+    const keys = Object.keys(route.credential_headers);
+    if (keys.length === 0) return null;
+    const declared = Object.create(null);
+    for (const rawKey of keys) {
+      const lk = String(rawKey).toLowerCase();
+      const maxBytes = Number(route.credential_headers[rawKey]);
+      if (!lk || Object.prototype.hasOwnProperty.call(declared, lk) || !Number.isInteger(maxBytes) || maxBytes <= 0) {
+        return { invalid: true, declared: null };
+      }
+      declared[lk] = maxBytes;
+    }
+    return { invalid: false, declared };
+  }
+
+  function getFixedRouteHeaderNames(route) {
+    const names = new Set();
+    const fields = route && route.plan && Array.isArray(route.plan.fields) ? route.plan.fields : [];
+    let expectName = true;
+    for (const f of fields) {
+      if (f && Number(f.channel) === 2) {
+        if (expectName && typeof f.fixed === 'string' && f.fixed.length > 0) {
+          names.add(f.fixed.toLowerCase());
+        }
+        expectName = !expectName;
+      } else {
+        expectName = true;
+      }
+    }
+    return names;
+  }
+
+  function checkProviderCredentialHeaderOverride(canonical, route) {
+    const spec = getDeclaredCredentialHeaders(route);
+    if (!spec) return null;
+    if (spec.invalid) {
+      return {
+        code: 'denied',
+        message: 'CREDENTIAL_HEADERS_INVALID: malformed route credential_headers declaration',
+        blocked: true,
+      };
+    }
+    const declared = spec.declared;
+    const hdrs = canonical && canonical.init ? canonical.init.headers : null;
+    if (hdrs) {
+      const entries = hdrs instanceof Headers
+        ? Array.from(hdrs.entries())
+        : (Array.isArray(hdrs) ? hdrs : Object.entries(hdrs));
+      for (const [k] of entries) {
+        const lk = String(k).toLowerCase();
+        if (Object.prototype.hasOwnProperty.call(declared, lk)) {
+          return {
+            code: 'denied',
+            message: `CREDENTIAL_HEADER_OVERRIDE: provider or actor attempted to supply host-owned credential header ${lk}`,
+            blocked: true,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  // Host-owned credential acquisition and injection (Sec. 3).
+  // Executes ONLY AFTER provider headers are validated and broker Issue succeeds.
+  // Credential values are NEVER placed into broker frames, provider objects,
+  // replay payloads, DOM attributes, actor state, or error messages.
+  async function resolveAndInjectCredentialHeaders(ef, route, canonical, signal, isLive) {
+    const spec = getDeclaredCredentialHeaders(route);
+    if (!spec) {
+      return { ok: true, init: canonical.init };
+    }
+    if (spec.invalid) {
+      return {
+        ok: false,
+        code: 'denied',
+        message: 'CREDENTIAL_HEADERS_INVALID: malformed route credential_headers declaration',
+        blocked: true,
+      };
+    }
+    const declared = spec.declared;
+    const declaredKeys = Object.keys(declared);
+
+    const overrideErr = checkProviderCredentialHeaderOverride(canonical, route);
+    if (overrideErr) {
+      return { ok: false, ...overrideErr };
+    }
+
+    if (
+      typeof route.origin !== 'string' || !route.origin
+      || typeof route.destination !== 'string' || !route.destination
+      || route.origin !== route.destination
+      || typeof route.plan_digest !== 'string' || !route.plan_digest
+    ) {
+      return {
+        ok: false,
+        code: 'denied',
+        message: 'CREDENTIAL_ORIGIN_INVALID: route missing matching approved origin, destination, or plan_digest',
+        blocked: true,
+      };
+    }
+    let parsedUrl = null;
+    try {
+      parsedUrl = new URL(canonical.url);
+    } catch {}
+    if (
+      !parsedUrl
+      || (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:')
+      || parsedUrl.origin !== route.origin
+      || parsedUrl.origin !== route.destination
+    ) {
+      return {
+        ok: false,
+        code: 'denied',
+        message: 'CREDENTIAL_ORIGIN_MISMATCH: resolved request origin does not match approved credential origin/destination',
+        blocked: true,
+      };
+    }
+
+    const credReq = Object.freeze({
+      planDigest: route.plan_digest,
+      operation: ef.op,
+      binding: route.binding || '',
+      exportId: route.export || null,
+      origin: route.origin,
+      destination: route.destination,
+      headers: Object.freeze(Object.assign(Object.create(null), declared)),
+      signal,
+    });
+
+    let supplied = null;
+    if (hostGetCredentials) {
+      try {
+        supplied = await hostGetCredentials(credReq);
+      } catch {
+        if (!isLive()) return { cancelled: true };
+        return {
+          ok: false,
+          code: 'auth_required',
+          message: 'CREDENTIAL_PROVIDER_ERROR: host credential provider rejected credential acquisition',
+          blocked: false,
+        };
+      }
+      if (!isLive()) return { cancelled: true };
+    }
+    if ((supplied === null || supplied === undefined) && hostCredentialsInput !== null) {
+      if (typeof hostCredentialsInput !== 'object' || Array.isArray(hostCredentialsInput)) {
+        return {
+          ok: false,
+          code: 'auth_required',
+          message: 'CREDENTIAL_MISSING: host credentials map is invalid',
+          blocked: true,
+        };
+      }
+      const cProto = Object.getPrototypeOf(hostCredentialsInput);
+      if (cProto !== Object.prototype && cProto !== null) {
+        return {
+          ok: false,
+          code: 'auth_required',
+          message: 'CREDENTIAL_MISSING: host credentials map must be a plain object',
+          blocked: true,
+        };
+      }
+      if (Object.prototype.hasOwnProperty.call(hostCredentialsInput, route.plan_digest)) {
+        supplied = hostCredentialsInput[route.plan_digest];
+      }
+    }
+    if (supplied === null || supplied === undefined || typeof supplied !== 'object' || Array.isArray(supplied)) {
+      return {
+        ok: false,
+        code: 'auth_required',
+        message: 'CREDENTIAL_MISSING: required host credential headers were not supplied',
+        blocked: true,
+      };
+    }
+    const sProto = Object.getPrototypeOf(supplied);
+    if (sProto !== Object.prototype && sProto !== null) {
+      return {
+        ok: false,
+        code: 'denied',
+        message: 'CREDENTIAL_INVALID: supplied credentials must be a plain object',
+        blocked: true,
+      };
+    }
+
+    const fixedRouteHeaders = getFixedRouteHeaderNames(route);
+    const existingHeaders = Object.create(null);
+    const baseHdrs = canonical && canonical.init ? canonical.init.headers : null;
+    if (baseHdrs) {
+      const entries = baseHdrs instanceof Headers
+        ? Array.from(baseHdrs.entries())
+        : (Array.isArray(baseHdrs) ? baseHdrs : Object.entries(baseHdrs));
+      for (const [hk, hv] of entries) {
+        existingHeaders[String(hk).toLowerCase()] = String(hv);
+      }
+    }
+
+    const injected = Object.create(null);
+    let credHeaderBytes = 0;
+    for (const rawKey of Reflect.ownKeys(supplied)) {
+      if (typeof rawKey !== 'string') {
+        return {
+          ok: false,
+          code: 'denied',
+          message: 'CREDENTIAL_INVALID: non-string credential header key rejected',
+          blocked: true,
+        };
+      }
+      const desc = Object.getOwnPropertyDescriptor(supplied, rawKey);
+      if (!desc || !desc.enumerable || !Object.prototype.hasOwnProperty.call(desc, 'value')) {
+        return {
+          ok: false,
+          code: 'denied',
+          message: 'CREDENTIAL_INVALID: non-data or non-enumerable credential header property rejected',
+          blocked: true,
+        };
+      }
+      const lk = rawKey.toLowerCase();
+      if (Object.prototype.hasOwnProperty.call(injected, lk)) {
+        return {
+          ok: false,
+          code: 'denied',
+          message: `CREDENTIAL_DUPLICATE_HEADER: duplicate or case-conflicting credential header ${lk}`,
+          blocked: true,
+        };
+      }
+      if (!Object.prototype.hasOwnProperty.call(declared, lk)) {
+        return {
+          ok: false,
+          code: 'denied',
+          message: `CREDENTIAL_UNDECLARED_HEADER: undeclared host credential header ${lk} rejected`,
+          blocked: true,
+        };
+      }
+      if (fixedRouteHeaders.has(lk) || Object.prototype.hasOwnProperty.call(existingHeaders, lk)) {
+        return {
+          ok: false,
+          code: 'denied',
+          message: `CREDENTIAL_HEADER_CONFLICT: credential header ${lk} conflicts with fixed or provider header`,
+          blocked: true,
+        };
+      }
+      const val = desc.value;
+      if (!isValidCredentialHeaderValue(val)) {
+        return {
+          ok: false,
+          code: 'denied',
+          message: `CREDENTIAL_INVALID_VALUE: malformed credential header value for ${lk}`,
+          blocked: true,
+        };
+      }
+      const valByteLen = enc.encode(val).byteLength;
+      if (valByteLen > declared[lk]) {
+        return {
+          ok: false,
+          code: 'budget',
+          message: `CREDENTIAL_HEADER_TOO_LARGE: credential header ${lk} exceeds max_bytes`,
+          blocked: true,
+        };
+      }
+      credHeaderBytes += enc.encode(lk).byteLength + valByteLen;
+      injected[lk] = val;
+    }
+
+    for (const reqKey of declaredKeys) {
+      if (!Object.prototype.hasOwnProperty.call(injected, reqKey)) {
+        return {
+          ok: false,
+          code: 'auth_required',
+          message: `CREDENTIAL_MISSING: missing required host credential header ${reqKey}`,
+          blocked: true,
+        };
+      }
+    }
+
+    const outboundHeaders = Object.create(null);
+    for (const [hk, hv] of Object.entries(existingHeaders)) {
+      outboundHeaders[hk] = hv;
+    }
+    for (const [ck, cv] of Object.entries(injected)) {
+      outboundHeaders[ck] = cv;
+    }
+    const outboundInit = {
+      ...canonical.init,
+      headers: outboundHeaders,
+    };
+    const outboundCanonical = {
+      wireReq: canonical.wireReq,
+      url: canonical.url,
+      init: outboundInit,
+    };
+    const boundedNeutral = route && typeof route.request_bytes === 'number'
+      && Number.isFinite(route.request_bytes)
+      && route.request_bytes > 0;
+    let totalFieldAndCred = (canonical.wireReq && canonical.wireReq.body ? canonical.wireReq.body.byteLength : 0) + credHeaderBytes;
+    for (const f of (canonical.wireReq && canonical.wireReq.fields) || []) {
+      totalFieldAndCred += f.value ? f.value.byteLength : 0;
+    }
+    if (!checkRequestByteBudget(outboundCanonical, route) || (boundedNeutral && totalFieldAndCred > route.request_bytes)) {
+      return {
+        ok: false,
+        code: 'budget',
+        message: 'REQUEST_BUDGET_EXCEEDED: request including host credential headers exceeds route request_bytes',
+        blocked: true,
+      };
+    }
+
+    return {
+      ok: true,
+      init: outboundInit,
+    };
   }
 
   async function readBoundedStreamBytes(resp, remainingBodyBytes, streamLimits, isLive = () => true, maxRespBytes = remainingBodyBytes) {
@@ -2281,7 +2815,15 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
 
     const hasBody = methodCode !== 0;
     const bodyBytes = hasBody ? enc.encode(ef.body || '{}') : new Uint8Array(0);
-    const headers = hasBody ? { 'content-type': 'application/json' } : {};
+    const emitContentType = hasBody && (
+      route.transport !== 'neutral'
+      || Boolean(
+        route.plan
+        && Array.isArray(route.plan.fields)
+        && route.plan.fields.some((f) => f && Number(f.channel) === 2)
+      )
+    );
+    const headers = emitContentType ? { 'content-type': 'application/json' } : {};
     const canonical = buildCanonicalFetchRequest(
       route.path,
       methodCode,
@@ -2331,6 +2873,15 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     }
     const canonical = built.canonical;
 
+    const credOverride = checkProviderCredentialHeaderOverride(canonical, route);
+    if (credOverride) {
+      deadline.clear();
+      cancelBrokerEffect(ef.id);
+      if (credOverride.blocked) stats.blockedAttacks += 1;
+      deliverError(ef.id, credOverride.code, credOverride.message);
+      return;
+    }
+
     if (!checkRequestByteBudget(canonical, route)) {
       deadline.clear();
       cancelBrokerEffect(ef.id);
@@ -2352,6 +2903,26 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       deliverError(ef.id, 'denied', 'broker Issue denied');
       return;
     }
+    const credInjected = await resolveAndInjectCredentialHeaders(
+      ef,
+      route,
+      canonical,
+      deadline.signal,
+      () => isEffectLive(ef.id, ctrl),
+    );
+    if (credInjected.cancelled) {
+      deadline.clear();
+      cancelBrokerEffect(ef.id);
+      return;
+    }
+    if (!credInjected.ok) {
+      deadline.clear();
+      cancelBrokerEffect(ef.id);
+      if (credInjected.blocked) stats.blockedAttacks += 1;
+      deliverError(ef.id, credInjected.code, credInjected.message);
+      return;
+    }
+    const outboundInit = credInjected.init;
     lastDisp = {
       adapter: opened.adapter,
       handle: opened.handle,
@@ -2386,7 +2957,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       : routeRespLimit;
     try {
       dispatched = true;
-      const resp = await baseFetch(canonical.url, canonical.init);
+      const resp = await baseFetch(canonical.url, outboundInit);
       if (!isEffectLive(ef.id, ctrl)) {
         cancelBrokerEffect(ef.id);
         return;
@@ -2444,25 +3015,212 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         return;
       }
 
-      if (!resp.ok) {
+      const neutralEval = hasNeutralEvaluator(route);
+      if (neutralEval && !isActorStream) {
+        const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+        if (!hdrBudget.ok) {
+          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+          return;
+        }
+        let rawU8;
+        if (usesStreamTransport) {
+          const streamRead = await readBoundedStreamBytes(
+            resp,
+            hdrBudget.remainingBodyBytes,
+            streamLimits,
+            () => isEffectLive(ef.id, ctrl),
+            maxRespBytes,
+          );
+          if (streamRead.cancelled || !isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
+          rawU8 = streamRead.bytes;
+        } else {
+          rawU8 = await readBoundedResponseBytes(resp, hdrBudget.remainingBodyBytes);
+          if (!isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
+        }
+        const evalRes = await evaluateNeutralResponse(route, resp, rawU8);
+        if (!isEffectLive(ef.id, ctrl)) {
+          cancelBrokerEffect(ef.id);
+          return;
+        }
+        if (!evalRes.matched) {
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
+          return;
+        }
+        const rule = evalRes.rule;
+        if (isMutation && rule.verdict === 'indeterminate') {
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
+          return;
+        }
+        refused = rule.verdict === 'not_applied';
+        if (rule.completion && rule.completion.tag === 'failed') {
+          cancelBrokerEffect(ef.id);
+          if (rule.verdict === 'applied') {
+            deliverError(
+              ef.id,
+              isMutation ? 'unknown_completion' : 'protocol',
+              `neutral failed completion cannot carry applied verdict`,
+            );
+            return;
+          }
+          if (isMutation && rule.verdict !== 'not_applied') {
+            deliverError(
+              ef.id,
+              'unknown_completion',
+              `neutral failed completion requires not_applied verdict (got ${rule.verdict})`,
+            );
+            return;
+          }
+          deliverError(ef.id, rule.completion.code || httpRefusalCode(resp.status) || 'unavailable', `HTTP ${resp.status}`);
+          return;
+        }
+        if (rule.completion && rule.completion.tag === 'ok') {
+          let text;
+          try {
+            text = new TextDecoder('utf-8', { fatal: true }).decode(rawU8);
+          } catch {
+            cancelBrokerEffect(ef.id);
+            deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'protocol', 'neutral response body is not valid UTF-8');
+            return;
+          }
+          if (!matchesNeutralCompletion(rule, 'ok', text) || !isValidJsonText(text)) {
+            cancelBrokerEffect(ef.id);
+            deliverError(
+              ef.id,
+              isMutation && !refused ? 'unknown_completion' : 'protocol',
+              'neutral response completion violates approved evaluator rule',
+            );
+            return;
+          }
+          if (!isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
+          const retObs = brokerReturn(opened, [{ tag: 0 }]);
+          liveBrokerCalls.delete(ef.id);
+          if (retObs.obs.t !== 5) {
+            stats.blockedAttacks += 1;
+            deliverError(ef.id, isMutation && !refused ? 'unknown_completion' : 'denied', 'broker Return denied');
+            return;
+          }
+          stats.directBrokerCalls += 1;
+          deliverJson(ef.id, text);
+          return;
+        }
         cancelBrokerEffect(ef.id);
-        const refusalCode = httpRefusalCode(resp.status);
-        refused = Boolean(refusalCode);
-        const code = (isMutation && !refused) ? 'unknown_completion' : (refusalCode || 'unavailable');
-        deliverError(ef.id, code, `HTTP ${resp.status}`);
+        deliverError(
+          ef.id,
+          isMutation && !refused ? 'unknown_completion' : 'protocol',
+          `unsupported neutral completion tag ${rule.completion ? rule.completion.tag : 'none'}`,
+        );
         return;
       }
-      const hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
-      if (!hdrBudget.ok) {
-        try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
-        cancelBrokerEffect(ef.id);
-        deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
-        return;
+
+      let hdrBudget;
+      if (neutralEval && isActorStream) {
+        hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+        if (!hdrBudget.ok) {
+          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+          return;
+        }
+        if (!resp.ok) {
+          const errRead = await readBoundedStreamBytes(
+            resp,
+            hdrBudget.remainingBodyBytes,
+            streamLimits,
+            () => isEffectLive(ef.id, ctrl),
+            maxRespBytes,
+          );
+          if (errRead.cancelled || !isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
+          const evalRes = await evaluateNeutralResponse(route, resp, errRead.bytes);
+          if (!isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
+          cancelBrokerEffect(ef.id);
+          if (!evalRes.matched) {
+            deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', evalRes.reason);
+            return;
+          }
+          const rule = evalRes.rule;
+          if (isMutation && rule.verdict === 'indeterminate') {
+            deliverError(ef.id, 'unknown_completion', 'neutral evaluator verdict indeterminate');
+            return;
+          }
+          if (rule.completion && rule.completion.tag === 'failed') {
+            if (rule.verdict === 'applied') {
+              deliverError(
+                ef.id,
+                isMutation ? 'unknown_completion' : 'protocol',
+                `neutral failed completion cannot carry applied verdict`,
+              );
+              return;
+            }
+            if (isMutation && rule.verdict !== 'not_applied') {
+              deliverError(
+                ef.id,
+                'unknown_completion',
+                `neutral failed completion requires not_applied verdict (got ${rule.verdict})`,
+              );
+              return;
+            }
+            if (rule.verdict === 'not_applied') refused = true;
+            deliverError(ef.id, rule.completion.code || httpRefusalCode(resp.status) || 'unavailable', `HTTP ${resp.status}`);
+            return;
+          }
+          deliverError(
+            ef.id,
+            isMutation ? 'unknown_completion' : 'protocol',
+            `unsupported neutral stream error completion tag ${rule.completion ? rule.completion.tag : 'none'}`,
+          );
+          return;
+        }
+        const streamStart = evaluateNeutralStreamStart(route, resp);
+        if (!streamStart.matched) {
+          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation ? 'unknown_completion' : 'protocol', streamStart.reason);
+          return;
+        }
+      } else {
+        if (!resp.ok) {
+          cancelBrokerEffect(ef.id);
+          const refusalCode = httpRefusalCode(resp.status);
+          refused = Boolean(refusalCode);
+          const code = (isMutation && !refused) ? 'unknown_completion' : (refusalCode || 'unavailable');
+          deliverError(ef.id, code, `HTTP ${resp.status}`);
+          return;
+        }
+        hdrBudget = measureResponseHeaders(resp, route, maxRespBytes);
+        if (!hdrBudget.ok) {
+          try { if (resp.body && typeof resp.body.cancel === 'function') await resp.body.cancel(); } catch {}
+          cancelBrokerEffect(ef.id);
+          deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', hdrBudget.reason);
+          return;
+        }
       }
       const remainingBodyBytes = hdrBudget.remainingBodyBytes;
       if (isActorStream) {
+        const needsRawStreamBytes = neutralEval
+          && route.neutral_responses.some((r) => Boolean(r && r.body_sha256));
+        const rawStreamChunks = needsRawStreamBytes ? [] : null;
         let emittedItems = 0;
         let receivedChunks = 0;
+        let streamBytes = 0;
         const deliverLine = (line) => {
           const trimmed = line.trim();
           if (!trimmed) return true;
@@ -2492,7 +3250,6 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           const streamDec = new TextDecoder();
           let buf = '';
           let failed = false;
-          let streamBytes = 0;
           try {
             while (true) {
               const { done, value } = await reader.read();
@@ -2535,6 +3292,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
                   failed = true;
                   break;
                 }
+                if (rawStreamChunks) rawStreamChunks.push(u8.slice());
                 const sliceSize = maxChunkBytes !== null ? maxChunkBytes : u8.byteLength;
                 for (let off = 0; off < u8.byteLength; off += sliceSize) {
                   receivedChunks += 1;
@@ -2580,6 +3338,8 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
             deliverError(ef.id, isMutation && dispatched && !refused ? 'unknown_completion' : 'budget', `STREAM_STAGING_EXCEEDED: native chunk ${rawBytes.byteLength} exceeded ${stagingBytes} staging_bytes`);
             return;
           }
+          streamBytes = rawBytes.byteLength;
+          if (rawStreamChunks && rawBytes.byteLength > 0) rawStreamChunks.push(rawBytes);
           if (rawBytes.byteLength > 0) {
             const sliceSize = maxChunkBytes !== null ? maxChunkBytes : rawBytes.byteLength;
             const totalSlices = Math.ceil(rawBytes.byteLength / sliceSize);
@@ -2593,6 +3353,25 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
           const text = dec.decode(rawBytes);
           for (const line of text.split('\n')) {
             if (!deliverLine(line)) return;
+          }
+        }
+        if (neutralEval) {
+          const allStreamBytes = rawStreamChunks
+            ? concatByteChunks(rawStreamChunks, streamBytes)
+            : new Uint8Array(0);
+          const eofEval = await evaluateNeutralResponse(route, resp, allStreamBytes, 'end');
+          if (!isEffectLive(ef.id, ctrl)) {
+            cancelBrokerEffect(ef.id);
+            return;
+          }
+          if (!eofEval.matched || (isMutation && eofEval.rule.verdict === 'indeterminate')) {
+            cancelBrokerEffect(ef.id);
+            deliverError(
+              ef.id,
+              isMutation ? 'unknown_completion' : 'protocol',
+              eofEval.matched ? 'neutral stream evaluator verdict indeterminate' : eofEval.reason,
+            );
+            return;
           }
         }
         if (!isEffectLive(ef.id, ctrl)) {

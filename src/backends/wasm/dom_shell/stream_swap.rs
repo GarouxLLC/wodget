@@ -410,7 +410,9 @@ function resolveTargetRoot(prefix, rootEl) {
     }
     return rootEl;
   }
-  return typeof document !== 'undefined' ? document.getElementById('app') : null;
+  return typeof document !== 'undefined'
+    ? (document.getElementById('app') || document.querySelector('[data-wodget-ssr="true"]:not([data-wodget-dom-prefix])'))
+    : null;
 }
 
 function findMatchingSentinel(slotId, prefix) {

@@ -3,6 +3,7 @@
 
 pub const MAX_JSON_DEPTH: usize = 32;
 pub const MAX_JSON_NODES: usize = 32_768;
+pub const COMPLETE_MAX_JSON_NODES: usize = 1_048_576;
 pub const MAX_JSON_STR_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +66,27 @@ impl JsonValue {
             .iter()
             .find(|(k, _)| k == key)
             .map(|(_, v)| v)
+    }
+
+    pub fn get_path(&self, path: &[String]) -> Option<&JsonValue> {
+        let mut current = self;
+        for seg in path {
+            current = current.get(seg)?;
+        }
+        Some(current)
+    }
+
+    pub fn take_path(self, path: &[String]) -> Option<JsonValue> {
+        let mut current = self;
+        for seg in path {
+            current = match current {
+                JsonValue::Object(fields) => {
+                    fields.into_iter().find(|(k, _)| k == seg).map(|(_, v)| v)?
+                }
+                _ => return None,
+            };
+        }
+        Some(current)
     }
 
     pub fn is_null(&self) -> bool {
@@ -257,20 +279,26 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    max_str_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn new(input: &'a str) -> Self {
+    fn new(input: &'a str, max_depth: usize, max_nodes: usize, max_str_bytes: usize) -> Self {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
             nodes: 0,
+            max_depth,
+            max_nodes,
+            max_str_bytes,
         }
     }
 
     fn bump_node(&mut self) -> Result<(), JsonError> {
         self.nodes += 1;
-        if self.nodes > MAX_JSON_NODES {
+        if self.nodes > self.max_nodes {
             return Err(JsonError::Limit);
         }
         Ok(())
@@ -310,7 +338,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.max_depth {
             return Err(JsonError::Limit);
         }
         self.bump_node()?;
@@ -399,7 +427,7 @@ impl<'a> Parser<'a> {
                     out.push_str(slice);
                 }
             }
-            if out.len() > MAX_JSON_STR_BYTES {
+            if out.len() > self.max_str_bytes {
                 return Err(JsonError::Limit);
             }
         }
@@ -461,7 +489,10 @@ impl<'a> Parser<'a> {
             }
         }
         let raw_bytes = self.bytes.get(start..self.pos).ok_or(JsonError::Syntax)?;
-        if !is_float && let Some(i) = parse_i64_ascii(raw_bytes) {
+        if !is_float
+            && raw_bytes != b"-0"
+            && let Some(i) = parse_i64_ascii(raw_bytes)
+        {
             return Ok(JsonValue::Int(i));
         }
         let raw = std::str::from_utf8(raw_bytes).map_err(|_| JsonError::Syntax)?;
@@ -523,7 +554,16 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
-    let mut p = Parser::new(input);
+    parse_json_with_limits(input, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_JSON_STR_BYTES)
+}
+
+pub fn parse_json_with_limits(
+    input: &str,
+    max_depth: usize,
+    max_nodes: usize,
+    max_str_bytes: usize,
+) -> Result<JsonValue, JsonError> {
+    let mut p = Parser::new(input, max_depth, max_nodes, max_str_bytes);
     let val = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
