@@ -349,6 +349,8 @@ pub struct WasmManifest {
     pub op_to_binding: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub origins: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub img_origins: Vec<String>,
     pub routes: Vec<RouteRule>,
     #[serde(default)]
     pub broker_declared: Vec<WireGrant>,
@@ -368,6 +370,7 @@ pub struct DerivedBroker {
     pub op_to_slot: BTreeMap<String, usize>,
     pub op_to_binding: BTreeMap<String, String>,
     pub origins: BTreeMap<String, usize>,
+    pub img_origins: BTreeSet<String>,
     pub routes: Vec<RouteRule>,
     pub actor_grants: Vec<ActorGrantEntry>,
     pub actor_names: Vec<String>,
@@ -1857,12 +1860,15 @@ pub fn derive_broker_with_neutral(
         actor_host_ops.push(scoped_ops.into_iter().collect());
     }
 
+    let img_origins = crate::backends::web::host_adapters::tile_map_img_origins(checked);
+
     Ok(DerivedBroker {
         policy: broker_policy,
         plans,
         op_to_slot,
         op_to_binding,
         origins,
+        img_origins,
         routes,
         actor_grants,
         actor_names,
@@ -2139,6 +2145,7 @@ pub(crate) fn build_manifest_checked(
         op_to_slot: derived.op_to_slot.clone(),
         op_to_binding: derived.op_to_binding.clone(),
         origins: derived.origins.clone(),
+        img_origins: derived.img_origins.iter().cloned().collect(),
         routes: derived.routes.clone(),
         broker_declared,
         broker_approved,

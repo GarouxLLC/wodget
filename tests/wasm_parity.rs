@@ -459,11 +459,11 @@ const SERVICES_CONTROLS_STREAM_POLICY: &str = r#"{
 // ============================================================================
 
 #[test]
-fn all_27_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
+fn all_28_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_ses_js() {
     assert_eq!(
         HostAdapter::ALL.len(),
-        27,
-        "expected exactly 27 closed HostAdapter variants"
+        28,
+        "expected exactly 28 closed HostAdapter variants"
     );
 
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -591,7 +591,138 @@ fn all_27_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
         "expected ndjson stream route in manifest"
     );
 
-    // 3. Exhaustively verify ALL 27 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
+    // 2b. Minimal tile_map app covering the `tile_map` HostAdapter via `compile_wasm`.
+    let tile_map_source = r#"
+app "Tile Map Parity" {
+  layout stack;
+  record TileMapMarker {
+    id: text;
+    label: text;
+    lat: number;
+    lon: number;
+    color: text;
+    radius: number;
+    dimmed: bool;
+    tier: text;
+  }
+  record TileMapArc {
+    id: text;
+    from_lat: number;
+    from_lon: number;
+    to_lat: number;
+    to_lon: number;
+    color: text;
+    dashed: bool;
+  }
+  record TileMapScene {
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+    markers: list<TileMapMarker>;
+    arcs: list<TileMapArc>;
+    selected_id: text;
+    show_labels: bool;
+    command: text;
+    command_seq: number;
+  }
+  record TileMapEvent {
+    kind: text;
+    marker_id: text;
+    center_lat: number;
+    center_lon: number;
+    zoom: number;
+  }
+  capability world_map view(TileMapScene) -> TileMapEvent;
+  actor main {
+    uses world_map;
+    state selected: text = "";
+    action on_map(ev: TileMapEvent) {
+      set selected = ev.marker_id;
+    }
+    view {
+      <host capability="world_map" value={TileMapScene {
+        center_lat: 29.76,
+        center_lon: -95.36,
+        zoom: 4,
+        markers: [],
+        arcs: [],
+        selected_id: selected,
+        show_labels: true,
+        command: "",
+        command_seq: 0
+      }} on:event={on_map(event)}></host>
+    }
+  }
+}
+"#;
+    let tile_map_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "TileMapMarker": {
+      "id": "text", "label": "text", "lat": "number", "lon": "number",
+      "color": "text", "radius": "number", "dimmed": "bool", "tier": "text"
+    },
+    "TileMapArc": {
+      "id": "text", "from_lat": "number", "from_lon": "number",
+      "to_lat": "number", "to_lon": "number", "color": "text", "dashed": "bool"
+    },
+    "TileMapScene": {
+      "center_lat": "number", "center_lon": "number", "zoom": "number",
+      "markers": { "list": { "record": "TileMapMarker" } },
+      "arcs": { "list": { "record": "TileMapArc" } },
+      "selected_id": "text", "show_labels": "bool", "command": "text", "command_seq": "number"
+    },
+    "TileMapEvent": {
+      "kind": "text", "marker_id": "text", "center_lat": "number", "center_lon": "number", "zoom": "number"
+    }
+  },
+  "providers": {
+    "world_map": {
+      "transport": "host",
+      "adapter": "tile_map",
+      "configuration": {
+        "tile_origin": "'self'",
+        "tile_path_template": "/tiles/{z}/{x}/{y}.png",
+        "min_zoom": 1,
+        "max_zoom": 16,
+        "attribution": "Synthetic Tiles"
+      }
+    }
+  },
+  "operations": {
+    "world_map": {
+      "kind": "view",
+      "binding": "world_map",
+      "input": { "record": "TileMapScene" },
+      "output": { "record": "TileMapEvent" }
+    }
+  },
+  "actors": {
+    "main": { "reads": [], "uses": ["world_map"] }
+  }
+}"#,
+    )
+    .expect("parse tile_map policy");
+    let tile_bundle = compile_wasm(
+        tile_map_source,
+        &tile_map_policy,
+        Profile::Uix1,
+        &WasmEmitOptions::default(),
+    )
+    .expect("compile tile_map app via compile_wasm");
+    let tile_dir = out_base.join("tile-map");
+    tile_bundle.write_to(&tile_dir).unwrap();
+    let tile_manifest = assert_clean_wasm_bundle_dir("tile-map", &tile_dir);
+    assert!(tile_manifest.dom_shell_features.has_tile_map);
+    assert!(tile_bundle.dom_shell_mjs.contains("'tile_map'"));
+    for host_op in tile_manifest.host_ops.values() {
+        covered.insert(host_op.adapter.clone());
+    }
+
+    // 3. Exhaustively verify ALL 28 HostAdapter variants are covered in `compile-wasm` AND handled in `dom-shell.mjs`!
     let expected: BTreeSet<String> = HostAdapter::ALL
         .iter()
         .map(|a| a.name().to_owned())
@@ -601,7 +732,7 @@ fn all_27_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
         missing.is_empty(),
         "missing HostAdapter variants in compile-wasm parity check: {missing:?}"
     );
-    assert_eq!(covered.len(), 27);
+    assert_eq!(covered.len(), 28);
 
     // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
     let svc_shell = &svc_bundle.dom_shell_mjs;
@@ -616,8 +747,9 @@ fn all_27_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
     assert!(!svc_shell.contains("'document_editor'"));
     assert!(!svc_shell.contains("'canvas_points'"));
     assert!(!svc_shell.contains("'force_graph'"));
+    assert!(!svc_shell.contains("'tile_map'"));
 
-    // Verify full `dom_shell::emit_all()` contains all 27 HostAdapter handlers.
+    // Verify full `dom_shell::emit_all()` contains all 28 HostAdapter handlers.
     let full_shell = wodget::wasm::dom_shell::emit_all();
     for adapter in HostAdapter::ALL {
         let needle = format!("'{}'", adapter.name());

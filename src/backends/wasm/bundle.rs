@@ -275,13 +275,20 @@ pub fn escape_json_for_html_script(json: &str) -> String {
 /// Emits the standalone HTML shell with strict CSP (`script-src 'self' 'wasm-unsafe-eval'`),
 /// zero inline scripts, zero `app.js`, and zero `ses.js`.
 pub fn emit_index_html(checked: &Checked<'_>, base: &ApplicationBase) -> String {
-    emit_index_html_with_origins(checked, base, &BTreeMap::new(), Some("app.wir"))
+    emit_index_html_with_origins(
+        checked,
+        base,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        Some("app.wir"),
+    )
 }
 
 fn emit_index_html_with_origins(
     checked: &Checked<'_>,
     base: &ApplicationBase,
     origins: &BTreeMap<String, usize>,
+    img_origins: &BTreeSet<String>,
     wir_rel: Option<&str>,
 ) -> String {
     let base_str = base.as_str();
@@ -290,6 +297,16 @@ fn emit_index_html_with_origins(
     } else {
         let mut s = String::from("'self'");
         for orig in origins.keys() {
+            s.push(' ');
+            s.push_str(orig);
+        }
+        s
+    };
+    let img_src = if img_origins.is_empty() {
+        "'self'".to_owned()
+    } else {
+        let mut s = String::from("'self'");
+        for orig in img_origins {
             s.push(' ');
             s.push_str(orig);
         }
@@ -335,7 +352,7 @@ fn emit_index_html_with_origins(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src 'self'; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
 <title>{title}</title>{fonts}<link rel="modulepreload" href="{base}dom-shell.mjs">{wir_preload}<link rel="stylesheet" href="{base}app.css">
 </head>
 <body>
@@ -346,6 +363,7 @@ fn emit_index_html_with_origins(
 "#,
         base = base_str,
         connect_src = connect_src,
+        img_src = img_src,
         font_policy = font_policy,
         title = html::escape(&checked.program.title),
         fonts = fonts,
@@ -409,7 +427,13 @@ fn emit_bundle_scoped(
     let app_css = emit_css(checked);
     let dom_shell_mjs = dom_shell::emit_for(dom_shell_features);
     let index_html = (!options.embed).then(|| {
-        emit_index_html_with_origins(checked, &options.base, &derived.origins, Some("app.wir"))
+        emit_index_html_with_origins(
+            checked,
+            &options.base,
+            &derived.origins,
+            &derived.img_origins,
+            Some("app.wir"),
+        )
     });
 
     let mut artifacts_map = BTreeMap::new();
