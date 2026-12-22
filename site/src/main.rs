@@ -12,7 +12,7 @@ use wodget::wasm::WasmManifest;
 use wodget_site::flow;
 use wodget_site::playground;
 use wodget_site::repo::Repo;
-use wodget_site::site::{self, AppBundle, DEMOS, Demo, Options, WasmRuntimes};
+use wodget_site::site::{self, AppBundle, DEMOS, Demo, Options, PrerenderedRoute, WasmRuntimes};
 
 const USAGE: &str = "Usage:
   wodget-site build REPOSITORY_ROOT OUTPUT_DIRECTORY --compiler=PATH --wasm=PATH [--runtime-dir=PATH] [--repository=https://HOST/OWNER/REPO] [--revision=main] [--base=/]
@@ -112,13 +112,16 @@ fn arguments() -> Result<Arguments, String> {
 /// is published alongside them; inspection artifacts such as `modules.json`
 /// are omitted.
 fn published(path: &str) -> bool {
-    matches!(path, "app.wir" | "app.css" | "dom-shell.mjs")
-        || path.starts_with("licenses/")
+    matches!(
+        path,
+        "app.wir" | "app.css" | "dom-shell.mjs" | "stream-swap.mjs"
+    ) || path.starts_with("licenses/")
         || path.starts_with("assets/")
 }
 
-/// Read back the digest-checked runtime entries of the WASM bundle just produced.
-fn read_bundle(directory: &Path) -> Result<AppBundle, String> {
+/// Read back the digest-checked runtime entries of the WASM bundle just produced
+/// and prerender every static app route for instant FCP + in-place hydration.
+fn read_bundle(directory: &Path, base: &str) -> Result<AppBundle, String> {
     let manifest_bytes = fs::read(directory.join("manifest.json"))
         .map_err(|e| format!("compiled app has no manifest.json: {e}"))?;
     let manifest: WasmManifest = serde_json::from_slice(&manifest_bytes)
@@ -161,10 +164,47 @@ fn read_bundle(directory: &Path) -> Result<AppBundle, String> {
         files.insert(rel_path.clone(), bytes);
     }
     files.insert("manifest.json".to_owned(), manifest_bytes);
+    let prerendered = prerender_app_routes(directory, base)?;
     Ok(AppBundle {
         files,
         runtime_profile: manifest.runtime_profile,
+        prerendered,
     })
+}
+
+/// Build-time SSR prerendering for every static app host route of wodget.dev
+/// (`index.html`, `playground.html`, `components.html`, `component/<key>.html`).
+fn prerender_app_routes(
+    directory: &Path,
+    base: &str,
+) -> Result<BTreeMap<String, PrerenderedRoute>, String> {
+    let ssr_bundle = wodget_ssr::SsrBundle::load_from_dir(directory)
+        .map_err(|e| format!("failed to load compiled site app for SSR prerendering: {e}"))?;
+    let mut routes: Vec<(String, String)> = vec![
+        ("index.html".to_owned(), base.to_owned()),
+        ("playground.html".to_owned(), format!("{base}playground")),
+        ("components.html".to_owned(), format!("{base}components")),
+    ];
+    for entry in wodget_site::components::ENTRIES {
+        let output = format!("component/{}.html", entry.key);
+        let url_path = format!("{base}component/{}", entry.key);
+        routes.push((output, url_path));
+    }
+    let mut out = BTreeMap::new();
+    for (output, url_path) in routes {
+        let req = wodget_ssr::SsrRequest::new(&url_path, "").with_dom_prefix("wm-site");
+        let page = wodget_ssr::prerender_route(&ssr_bundle, &req)
+            .map_err(|e| format!("failed to prerender {output} ({url_path}): {e}"))?;
+        out.insert(
+            output,
+            PrerenderedRoute {
+                dom_prefix: page.dom_prefix,
+                root_html: page.root_html,
+                replay_json: page.replay_json,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn read_wasm_module(path: &Path, label: &str, hint: &str) -> Result<Vec<u8>, String> {
@@ -517,6 +557,7 @@ fn compile_app(
                 &base_flag,
                 "--target=wasm",
                 "--embed",
+                "--enable-ssr",
                 "providers-compile",
                 &file("app.wodget"),
                 &file("policy.json"),
@@ -528,7 +569,7 @@ fn compile_app(
         for line in report.lines().filter(|l| l.starts_with("warning:")) {
             println!("site app {line}");
         }
-        read_bundle(&output_dir)
+        read_bundle(&output_dir, &arguments.options.base)
     })();
     let _ = fs::remove_dir_all(&work);
     result

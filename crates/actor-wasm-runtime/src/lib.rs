@@ -20,6 +20,8 @@ pub mod ir_bin;
 #[forbid(unsafe_code)]
 pub mod runtime;
 #[forbid(unsafe_code)]
+pub mod ssr;
+#[forbid(unsafe_code)]
 pub mod value;
 #[forbid(unsafe_code)]
 pub mod vdom;
@@ -40,6 +42,11 @@ fn with_runtime<R>(fallback: R, f: impl FnOnce(&mut Runtime) -> R) -> R {
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_abi_version() -> u32 {
     ir_bin::ABI_VERSION
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_capabilities_flags() -> u32 {
+    ir_bin::CAP_NEEDS_WIR | ir_bin::CAP_SSR_HTML | ir_bin::CAP_HYDRATE
 }
 
 /// Ensures the runtime's linear-memory input buffer holds at least `len` bytes
@@ -89,6 +96,31 @@ pub extern "C" fn actor_set_dom_prefix(len: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn actor_mount() -> i32 {
     with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.mount())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_set_ssr_context(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.set_ssr_context_from_input(len)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_mount_ssr() -> i32 {
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.mount_ssr())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_hydrate_prepare() -> i32 {
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.hydrate_prepare())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_hydrate() -> i32 {
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.hydrate())
 }
 
 #[unsafe(no_mangle)]

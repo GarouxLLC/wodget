@@ -37,7 +37,7 @@ jobs:
       - name: Format and lint public compiler/tooling
         run: |
           $ErrorActionPreference = 'Stop'
-          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
+          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
           foreach ($manifest in $manifests) {
             cargo fmt --check --manifest-path $manifest
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -53,7 +53,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo test --locked --lib --tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
+          foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
             cargo test --locked --manifest-path $manifest
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
@@ -148,10 +148,15 @@ jobs:
           browser: 'true'
       - name: Explicit browser suites (zero or missing cases fail)
         run: |
+          $ErrorActionPreference = 'Stop'
           foreach ($suite in @('release-browser', 'browser', 'fetch-browser')) {
             cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- $suite . "target/ci-$suite"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+          rustup target add wasm32-unknown-unknown --toolchain 1.99.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path crates/wodget-ssr/Cargo.toml --test ssr_browser real_chromium_ssr_ -- --ignored --test-threads=1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:

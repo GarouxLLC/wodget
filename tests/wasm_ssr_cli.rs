@@ -1,0 +1,412 @@
+//! CLI and manifest integration tests for Wodget Option A HTML streaming
+//! (`--enable-ssr`) and Option B AOT forward-compatibility (Precaution P1).
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use wodget::wasm::{RuntimeRefs, WasmManifest};
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn strip_js_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '/' && chars.peek() == Some(&'/') {
+            for next in chars.by_ref() {
+                if next == '\n' {
+                    out.push('\n');
+                    break;
+                }
+            }
+        } else if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            while let Some(next) = chars.next() {
+                if next == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = env::temp_dir().join(format!(
+        "wodget-wasm-ssr-cli-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn enable_ssr_cli_compile_wasm_emits_stream_swap_manifest_preloads_and_strict_csp() {
+    let out = unique_temp_dir("compile-wasm");
+    let output = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--enable-ssr",
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "wodget --enable-ssr compile-wasm failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Zero app.js / zero ses.js
+    assert!(!out.join("app.js").exists(), "app.js must never be emitted");
+    assert!(!out.join("ses.js").exists(), "ses.js must never be emitted");
+
+    // stream-swap.mjs is emitted and matches manifest SHA-256 & runtime ref
+    let swap_path = out.join("stream-swap.mjs");
+    assert!(swap_path.is_file(), "stream-swap.mjs must be emitted");
+    let swap_bytes = fs::read(&swap_path).unwrap();
+    let swap_src = String::from_utf8(swap_bytes.clone()).unwrap();
+    let swap_code = strip_js_comments(&swap_src);
+    assert!(swap_code.contains("flushPendingSwaps"));
+    assert!(
+        !swap_code.contains("innerHTML")
+            && !swap_code.contains("eval(")
+            && !swap_code.contains("Function("),
+        "stream-swap.mjs must not use innerHTML, eval, or Function"
+    );
+
+    let manifest_raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+    let manifest: WasmManifest = serde_json::from_str(&manifest_raw).unwrap();
+    let swap_digest = manifest
+        .artifacts
+        .get("stream-swap.mjs")
+        .expect("stream-swap.mjs digest recorded in manifest.artifacts");
+    assert_eq!(swap_digest.bytes, swap_bytes.len());
+    assert_eq!(swap_digest.sha256, sha256_hex(&swap_bytes));
+    assert_eq!(
+        manifest.runtime.stream_swap.as_deref(),
+        Some("./stream-swap.mjs")
+    );
+    assert_eq!(manifest.runtime.wir.as_deref(), Some("./app.wir"));
+    assert!(
+        manifest.dom_shell_features.has_hydration,
+        "dom_shell_features.has_hydration must be enabled"
+    );
+
+    // dom-shell.mjs carries hydration runtime hooks
+    let dom_shell = fs::read_to_string(out.join("dom-shell.mjs")).unwrap();
+    assert!(dom_shell.contains("HydrationMismatchError"));
+
+    // index.html has modulepreload/preload tags and strict CSP with zero inline scripts
+    let index_html = fs::read_to_string(out.join("index.html")).unwrap();
+    assert!(
+        index_html.contains("<link rel=\"modulepreload\" href=\"/dom-shell.mjs\">"),
+        "index.html missing dom-shell.mjs modulepreload"
+    );
+    assert!(
+        index_html.contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">"),
+        "index.html missing app.wir fetch preload"
+    );
+    assert!(
+        index_html.contains("script-src 'self' 'wasm-unsafe-eval'; style-src 'self'"),
+        "index.html missing strict CSP"
+    );
+    assert!(
+        !index_html.contains("'unsafe-inline'") && !index_html.contains("'unsafe-eval'"),
+        "index.html must not allow unsafe-inline or unsafe-eval"
+    );
+    assert_eq!(
+        index_html.matches("<script").count(),
+        1,
+        "index.html should contain only the single external dom-shell.mjs script tag"
+    );
+    assert!(index_html.contains("<script type=\"module\" src=\"/dom-shell.mjs\"></script>"));
+
+    // Verify --enable-ssr works with compile-wasm-embed and --target=wasm compile too
+    let embed_out = unique_temp_dir("compile-wasm-embed");
+    let embed_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--enable-ssr",
+            "compile-wasm-embed",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&embed_out)
+        .output()
+        .unwrap();
+    assert!(
+        embed_res.status.success(),
+        "wodget --enable-ssr compile-wasm-embed failed: {}",
+        String::from_utf8_lossy(&embed_res.stderr)
+    );
+    assert!(!embed_out.join("index.html").exists());
+    assert!(embed_out.join("stream-swap.mjs").is_file());
+    let embed_manifest: WasmManifest =
+        serde_json::from_str(&fs::read_to_string(embed_out.join("manifest.json")).unwrap())
+            .unwrap();
+    assert!(embed_manifest.dom_shell_features.has_hydration);
+    assert_eq!(
+        embed_manifest.runtime.stream_swap.as_deref(),
+        Some("./stream-swap.mjs")
+    );
+
+    let target_flag_out = unique_temp_dir("target-wasm-compile");
+    let target_flag_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--target=wasm",
+            "--enable-ssr",
+            "compile",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&target_flag_out)
+        .output()
+        .unwrap();
+    assert!(
+        target_flag_res.status.success(),
+        "wodget --target=wasm --enable-ssr compile failed: {}",
+        String::from_utf8_lossy(&target_flag_res.stderr)
+    );
+    assert!(target_flag_out.join("stream-swap.mjs").is_file());
+
+    // Default CSR compile-wasm omits stream-swap.mjs and keeps has_hydration false
+    let csr_out = unique_temp_dir("csr-default");
+    let csr_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&csr_out)
+        .output()
+        .unwrap();
+    assert!(csr_res.status.success());
+    assert!(!csr_out.join("stream-swap.mjs").exists());
+    let csr_manifest: WasmManifest =
+        serde_json::from_str(&fs::read_to_string(csr_out.join("manifest.json")).unwrap()).unwrap();
+    assert!(!csr_manifest.dom_shell_features.has_hydration);
+    assert_eq!(csr_manifest.runtime.stream_swap, None);
+
+    fs::remove_dir_all(out).unwrap();
+    fs::remove_dir_all(embed_out).unwrap();
+    fs::remove_dir_all(target_flag_out).unwrap();
+    fs::remove_dir_all(csr_out).unwrap();
+}
+
+#[test]
+fn enable_ssr_cli_fails_closed_for_non_wasm_targets_and_duplicates() {
+    let out = unique_temp_dir("reject-web");
+
+    for args in [
+        vec![
+            "--enable-ssr",
+            "compile-web",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ],
+        vec![
+            "--enable-ssr",
+            "compile",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ],
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "expected failure for args {:?}",
+            args
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("--enable-ssr requires a WASM compile target"),
+            "unexpected stderr for {:?}: {stderr}",
+            args
+        );
+    }
+
+    let check_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--enable-ssr",
+            "check",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!check_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&check_res.stderr)
+            .contains("--enable-ssr requires a WASM compile target")
+    );
+
+    let dup_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--enable-ssr",
+            "--enable-ssr",
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!dup_res.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_res.stderr)
+            .contains("--enable-ssr must be supplied at most once")
+    );
+
+    // Passing --target=wasm and/or --enable-ssr with `providers-compile --experimental`
+    // must fail closed instead of silently falling through to Classic PN2 JS/SES emission.
+    for (args, expected_err) in [
+        (
+            vec![
+                "--target=wasm",
+                "--enable-ssr",
+                "providers-compile",
+                "--experimental",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                "missing-pkg.json",
+                "missing-approval.json",
+                "missing-build.json",
+                ".",
+            ],
+            "--target=wasm is not supported with `providers-compile --experimental`",
+        ),
+        (
+            vec![
+                "--target=wasm",
+                "providers-compile",
+                "--experimental",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                "missing-pkg.json",
+                "missing-approval.json",
+                "missing-build.json",
+                ".",
+            ],
+            "--target=wasm is not supported with `providers-compile --experimental`",
+        ),
+        (
+            vec![
+                "--enable-ssr",
+                "providers-compile",
+                "--experimental",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                "missing-pkg.json",
+                "missing-approval.json",
+                "missing-build.json",
+                ".",
+            ],
+            "--enable-ssr requires a WASM compile target",
+        ),
+    ] {
+        let exp_out = unique_temp_dir("reject-exp");
+        let exp_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .arg(&exp_out)
+            .output()
+            .unwrap();
+        assert!(
+            !exp_res.status.success(),
+            "expected failure for args {:?}",
+            args
+        );
+        let stderr = String::from_utf8_lossy(&exp_res.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "unexpected stderr for {:?}: {stderr}",
+            args
+        );
+        assert!(
+            !exp_out.join("app.mjs").exists() && !exp_out.join("ses.js").exists(),
+            "rejected experimental command must not emit Classic JS/SES files"
+        );
+        fs::remove_dir_all(exp_out).unwrap();
+    }
+
+    fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn wasm_manifest_option_b_deserializes_cleanly_when_runtime_wir_is_omitted() {
+    let out = unique_temp_dir("option-b-p1");
+    let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--enable-ssr",
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "compile-wasm failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+    let mut json_val: Value = serde_json::from_str(&raw).unwrap();
+    let runtime_obj = json_val["runtime"]
+        .as_object_mut()
+        .expect("manifest.runtime object");
+    assert_eq!(
+        runtime_obj.remove("wir").as_ref().and_then(Value::as_str),
+        Some("./app.wir")
+    );
+    runtime_obj.insert(
+        "actor_wasm".to_owned(),
+        Value::String("./app.wasm".to_owned()),
+    );
+
+    let option_b_json = serde_json::to_string(&json_val).unwrap();
+    let parsed: WasmManifest =
+        serde_json::from_str(&option_b_json).expect("WasmManifest must deserialize without wir");
+    assert_eq!(parsed.runtime.wir, None);
+    assert_eq!(parsed.runtime.actor_wasm, "./app.wasm");
+    assert_eq!(
+        parsed.runtime.stream_swap.as_deref(),
+        Some("./stream-swap.mjs")
+    );
+    assert!(parsed.dom_shell_features.has_hydration);
+
+    let reserialized_runtime: Value = serde_json::to_value(&parsed.runtime).unwrap();
+    assert!(
+        reserialized_runtime.get("wir").is_none(),
+        "omitted runtime.wir must not be re-serialized"
+    );
+
+    let minimal_refs: RuntimeRefs = serde_json::from_str(
+        r#"{"actor_wasm":"./app.wasm","broker_wasm":"./fetch_broker_wasm.wasm","css":"./app.css","dom_shell":"./dom-shell.mjs"}"#,
+    )
+    .expect("minimal Option B RuntimeRefs");
+    assert_eq!(minimal_refs.wir, None);
+    assert_eq!(minimal_refs.stream_swap, None);
+
+    fs::remove_dir_all(out).unwrap();
+}

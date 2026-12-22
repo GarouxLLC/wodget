@@ -1,0 +1,37 @@
+[package]
+name = "wodget-ssr"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+rust-version = "1.99.1"
+description = "Program-agnostic chunked HTML streaming SSR host for Wodget WebAssembly bundles"
+
+[lib]
+name = "wodget_ssr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wodget-ssr"
+path = "src/main.rs"
+
+[dependencies]
+wodget = { path = "../.." }
+actor-wasm-runtime = { path = "../actor-wasm-runtime" }
+fetch-broker-wasm = { path = "../fetch-broker-wasm" }
+fetch-boundary-checked = { path = "../fetch-boundary-checked" }
+gateway-capability-wasm = { path = "../gateway-capability-wasm" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
+sha2 = "=0.10.9"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false

@@ -9,6 +9,7 @@
    or while the WebAssembly app mounts into #app. */
 html {
   scrollbar-gutter: stable;
+  scroll-padding-top: calc(var(--header-height) + 16px);
 }
 
 .visually-hidden {
@@ -164,41 +165,6 @@ html {
   color: var(--ink);
 }
 
-/* The brand and five links do not fit a phone's width: the links scroll
-   sideways inside the rail instead of the page, the version moves out of
-   the way and the search button keeps only its icon. */
-@media (max-width: 760px) {
-  .version,
-  .search-button kbd,
-  .search-label {
-    display: none;
-  }
-}
-
-@media (max-width: 560px) {
-  .header-inner {
-    gap: 12px;
-    padding: 0 16px;
-  }
-
-  .site-nav {
-    gap: 2px;
-    min-width: 0;
-    overflow-x: auto;
-    scrollbar-width: none;
-  }
-
-  .site-nav a {
-    flex: none;
-    padding: 6px 8px;
-  }
-
-  .footer-inner {
-    padding-left: 16px;
-    padding-right: 16px;
-  }
-}
-
 /* The compiler version beside the brand: quiet, on the rail. */
 .version {
   margin-left: -14px;
@@ -253,9 +219,55 @@ html {
   line-height: 1.4;
 }
 
+/* Mobile navigation toggle: hidden on desktop and without JavaScript.
+   chrome.js reveals it and toggles .nav-open on .site-header. */
+.menu-button {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  color: var(--rail-fg);
+  background: var(--rail-2);
+  border: 1px solid var(--rail-line);
+  border-radius: var(--r);
+  cursor: pointer;
+}
+
+.menu-button[hidden] {
+  display: none;
+}
+
+.menu-button:hover,
+.menu-button[aria-expanded="true"] {
+  color: #ffffff;
+  border-color: var(--teal);
+}
+
+.menu-button svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+
+.menu-button .menu-icon-close {
+  display: none;
+}
+
+.menu-button[aria-expanded="true"] .menu-icon-open {
+  display: none;
+}
+
+.menu-button[aria-expanded="true"] .menu-icon-close {
+  display: block;
+}
+
 .search-dialog {
   width: min(640px, calc(100vw - 32px));
   max-height: min(640px, calc(100vh - 96px));
+  max-height: min(640px, calc(100dvh - 96px));
   margin: 72px auto auto;
   padding: 0;
   overflow: hidden;
@@ -358,4 +370,135 @@ html {
   color: inherit;
   background: rgba(102, 222, 204, 0.35);
   border-radius: 2px;
+}
+
+/* Responsive header, mobile navigation dropdown, and touch targets. */
+@media (max-width: 860px) {
+  .version,
+  .search-button kbd {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .header-inner {
+    gap: 8px;
+    padding: 0 max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
+  }
+
+  .brand {
+    margin-right: auto;
+    min-height: 44px;
+  }
+
+  .search-label {
+    display: none;
+  }
+
+  .search-button {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .search-button svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .site-header.nav-ready .menu-button:not([hidden]) {
+    display: inline-flex;
+  }
+
+  .site-header.nav-ready .site-nav {
+    display: none;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    flex-direction: column;
+    gap: 4px;
+    margin-right: 0;
+    padding: 8px max(16px, env(safe-area-inset-right)) 14px max(16px, env(safe-area-inset-left));
+    background: var(--rail);
+    border-bottom: 1px solid var(--rail-line);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+    max-height: calc(100vh - var(--header-height));
+    max-height: calc(100dvh - var(--header-height));
+    overflow-y: auto;
+  }
+
+  .site-header.nav-ready.nav-open .site-nav {
+    display: flex;
+  }
+
+  .site-header.nav-ready .site-nav a {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 10px 14px;
+    font-size: 1rem;
+  }
+
+  .site-header.nav-ready .site-nav a.current {
+    box-shadow: inset 3px 0 0 var(--teal);
+  }
+
+  /* No-JS fallback: wrap links into a visible second row instead of swiping. */
+  .site-header:not(.nav-ready) .header-inner {
+    flex-wrap: wrap;
+    height: auto;
+    padding-top: 6px;
+    padding-bottom: 8px;
+  }
+
+  .site-header:not(.nav-ready) .site-nav {
+    order: 3;
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-right: 0;
+    padding-top: 6px;
+    border-top: 1px solid var(--rail-line);
+  }
+
+  .site-header:not(.nav-ready) .site-nav a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 6px 10px;
+  }
+
+  .footer-inner {
+    padding-left: max(16px, env(safe-area-inset-left));
+    padding-right: max(16px, env(safe-area-inset-right));
+  }
+
+  .footer-links {
+    gap: 4px 16px;
+  }
+
+  .footer-links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .search-dialog {
+    width: calc(100vw - 24px);
+    max-height: calc(100vh - 32px);
+    max-height: calc(100dvh - 32px);
+    margin: 16px auto auto;
+  }
+
+  .search-close {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .search-result {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
 }

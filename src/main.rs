@@ -118,6 +118,14 @@ fn run_with_args(
         args.remove(index);
         wasm_embed = true;
     }
+    let mut enable_ssr = false;
+    while let Some(index) = args.iter().position(|a| a == "--enable-ssr") {
+        if enable_ssr {
+            return Err("--enable-ssr must be supplied at most once".into());
+        }
+        args.remove(index);
+        enable_ssr = true;
+    }
     let runtime_dir = if let Some(index) = args.iter().position(|a| a.starts_with("--runtime-dir="))
     {
         let option = args.remove(index);
@@ -169,16 +177,30 @@ fn run_with_args(
     } else {
         None
     };
-    let is_wasm_command = args.first().is_some_and(|command| {
-        command == "compile-wasm"
-            || command == "compile-wasm-embed"
-            || (target_wasm
-                && (command == "compile"
-                    || command == "compile-web"
-                    || command == "providers-compile"))
-    });
+    let is_experimental_providers_compile = args
+        .first()
+        .is_some_and(|command| command == "providers-compile")
+        && args.get(1).map(String::as_str) == Some("--experimental");
+    let is_wasm_command = !is_experimental_providers_compile
+        && args.first().is_some_and(|command| {
+            command == "compile-wasm"
+                || command == "compile-wasm-embed"
+                || (target_wasm
+                    && (command == "compile"
+                        || command == "compile-web"
+                        || command == "providers-compile"))
+        });
+    if target_wasm && is_experimental_providers_compile {
+        return Err(
+            "--target=wasm is not supported with `providers-compile --experimental`; use `--target=wasm providers-compile SOURCE POLICY PACKAGE APPROVAL OUT`"
+                .into(),
+        );
+    }
     if value_profile.is_some() && !is_wasm_command {
         return Err("--value-profile requires a WASM compile target".into());
+    }
+    if enable_ssr && !is_wasm_command {
+        return Err("--enable-ssr requires a WASM compile target".into());
     }
     if (wasm_embed
         || runtime_dir.is_some()
@@ -286,6 +308,7 @@ fn run_with_args(
                 embed: wasm_embed,
                 runtime_dir,
                 neutral_plans,
+                enable_ssr,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = wodget::wasm::compile_wasm_neutral_linked(
@@ -305,7 +328,7 @@ fn run_with_args(
                 fc.rule_count
             );
         }
-        [command, experimental, source, policy, package, approval, build, material_root, out] if command == "providers-compile" && experimental == "--experimental" => {
+        [command, experimental, source, policy, package, approval, build, material_root, out] if command == "providers-compile" && experimental == "--experimental" && !target_wasm => {
             if requested_application_base {
                 return Err("--application-base is not supported by provider-neutral module builds".into());
             }
@@ -434,6 +457,7 @@ fn run_with_args(
                 base: application_base,
                 embed,
                 runtime_dir,
+                enable_ssr,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
             let bundle = if let (Some(pkg_path), Some(app_path)) =
@@ -552,7 +576,7 @@ fn run_with_args(
             }
             println!("{} C1 obligations: contracts and source paths valid; no proofs executed.", rows.len());
         }
-        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
+        _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
 }

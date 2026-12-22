@@ -169,7 +169,10 @@ impl Default for Fixture {
     }
 }
 impl Fixture {
-    pub fn call(&mut self, path: &str, body: &[u8]) -> Result<Value, u16> {
+    /// Executes strictly read-only `/demo-api/*` fixture operations through an
+    /// immutable borrow so SSR cannot mutate shared fixture state even if a
+    /// query declaration binds to a mutating endpoint path.
+    pub fn query_readonly(&self, path: &str, body: &[u8]) -> Result<Value, u16> {
         if path == "/demo-api/document_load" {
             return super::document_fixture::call(body);
         }
@@ -179,7 +182,7 @@ impl Fixture {
         if path.starts_with("/demo-api/p8_") {
             return self
                 .p8
-                .call(path, serde_json::from_slice(body).map_err(|_| 400u16)?);
+                .query_readonly(path, serde_json::from_slice(body).map_err(|_| 400u16)?);
         }
         if path.starts_with("/demo-api/p7_")
             || path.starts_with("/demo-api/p9_delete_")
@@ -187,7 +190,7 @@ impl Fixture {
         {
             return self
                 .p7
-                .call(path, serde_json::from_slice(body).map_err(|_| 400u16)?);
+                .query_readonly(path, serde_json::from_slice(body).map_err(|_| 400u16)?);
         }
         if path.starts_with("/demo-api/p5_") {
             return super::query_fixture::call(path, body);
@@ -201,10 +204,7 @@ impl Fixture {
             | "/demo-api/update_opportunity"
             | "/demo-api/move_opportunity"
             | "/demo-api/delete_opportunity"
-            | "/demo-api/restore_opportunity" => {
-                self.opportunities
-                    .call(path, body, &self.companies, &self.people)
-            }
+            | "/demo-api/restore_opportunity" => self.opportunities.query_readonly(path, body),
             "/demo-api/person_choices" | "/demo-api/person_labels" => {
                 super::references::query(body, self.people.choices(), path.ends_with("labels"))
             }
@@ -219,7 +219,7 @@ impl Fixture {
             | "/demo-api/get_person"
             | "/demo-api/create_person"
             | "/demo-api/update_person"
-            | "/demo-api/person_timeline" => self.people.call(path, body, &self.companies),
+            | "/demo-api/person_timeline" => self.people.query_readonly(path, body),
             "/demo-api/company_choices" | "/demo-api/company_labels" => super::references::query(
                 body,
                 self.companies
@@ -232,51 +232,6 @@ impl Fixture {
                     .collect(),
                 path.ends_with("labels"),
             ),
-            "/demo-api/delete_company" | "/demo-api/restore_company" => {
-                let q: Id = serde_json::from_slice(body).map_err(|_| 400u16)?;
-                let Some(row) = self.companies.iter_mut().find(|c| c.id == q.id) else {
-                    return Ok(json!({"tag":"Missing","value":null}));
-                };
-                let deleting = path == "/demo-api/delete_company";
-                if deleting == self.deleted.contains(&q.id) {
-                    return Ok(json!({"tag":"Conflict","value":null}));
-                }
-                let version = row.version.checked_add(1).ok_or(409u16)?;
-                if deleting {
-                    self.deleted.insert(q.id.clone());
-                } else {
-                    self.deleted.remove(&q.id);
-                }
-                row.version = version;
-                Ok(json!({"tag":"Applied","value":{"id": q.id}}))
-            }
-            "/demo-api/create_company" => {
-                let input: NewCompany = serde_json::from_slice(body).map_err(|_| 400u16)?;
-                if input.name.trim().is_empty()
-                    || input.name.len() > 120
-                    || input.domain.len() > 200
-                    || input.city.len() > 120
-                    || input.employees > 1_000_000
-                {
-                    return Err(422);
-                }
-                let company = Company {
-                    id: format!("company-{:02}", self.next_company),
-                    name: input.name,
-                    domain: input.domain,
-                    employees: input.employees,
-                    city: input.city,
-                    owner: None,
-                    icp: input.icp,
-                    version: 1,
-                };
-                self.next_company = self.next_company.checked_add(1).ok_or(409u16)?;
-                self.timelines.insert(company.id.clone(), json!({"partial": false, "events": [
-                    {"id":format!("{}-created",company.id),"at":"2026-10-28 09:00","event":{"tag":"Created","value":null}}
-                ]}));
-                self.companies.push(company.clone());
-                Ok(json!(company))
-            }
             "/demo-api/list_companies" => {
                 let q: Query = serde_json::from_slice(body).map_err(|_| 400u16)?;
                 if q.search == "__error__" {
@@ -326,6 +281,110 @@ impl Fixture {
                     return Err(404);
                 }
                 self.timelines.get(&q.id).cloned().ok_or(404)
+            }
+            "/demo-api/delete_company"
+            | "/demo-api/restore_company"
+            | "/demo-api/create_company"
+            | "/demo-api/update_company" => Err(405),
+            _ => Err(404),
+        }
+    }
+
+    pub fn call(&mut self, path: &str, body: &[u8]) -> Result<Value, u16> {
+        if matches!(
+            path,
+            "/demo-api/document_load"
+                | "/demo-api/review_version"
+                | "/demo-api/person_choices"
+                | "/demo-api/person_labels"
+                | "/demo-api/member_choices"
+                | "/demo-api/member_labels"
+                | "/demo-api/company_choices"
+                | "/demo-api/company_labels"
+                | "/demo-api/list_companies"
+                | "/demo-api/get_company"
+                | "/demo-api/company_timeline"
+        ) || path.starts_with("/demo-api/p5_")
+        {
+            return self.query_readonly(path, body);
+        }
+        if path.starts_with("/demo-api/p8_") {
+            return self
+                .p8
+                .call(path, serde_json::from_slice(body).map_err(|_| 400u16)?);
+        }
+        if path.starts_with("/demo-api/p7_")
+            || path.starts_with("/demo-api/p9_delete_")
+            || path == "/demo-api/p9_update_member"
+        {
+            return self
+                .p7
+                .call(path, serde_json::from_slice(body).map_err(|_| 400u16)?);
+        }
+        match path {
+            "/demo-api/list_opportunities"
+            | "/demo-api/opportunity_board"
+            | "/demo-api/get_opportunity"
+            | "/demo-api/opportunity_timeline"
+            | "/demo-api/create_opportunity"
+            | "/demo-api/update_opportunity"
+            | "/demo-api/move_opportunity"
+            | "/demo-api/delete_opportunity"
+            | "/demo-api/restore_opportunity" => {
+                self.opportunities
+                    .call(path, body, &self.companies, &self.people)
+            }
+            "/demo-api/list_people"
+            | "/demo-api/delete_person"
+            | "/demo-api/restore_person"
+            | "/demo-api/get_person"
+            | "/demo-api/create_person"
+            | "/demo-api/update_person"
+            | "/demo-api/person_timeline" => self.people.call(path, body, &self.companies),
+            "/demo-api/delete_company" | "/demo-api/restore_company" => {
+                let q: Id = serde_json::from_slice(body).map_err(|_| 400u16)?;
+                let Some(row) = self.companies.iter_mut().find(|c| c.id == q.id) else {
+                    return Ok(json!({"tag":"Missing","value":null}));
+                };
+                let deleting = path == "/demo-api/delete_company";
+                if deleting == self.deleted.contains(&q.id) {
+                    return Ok(json!({"tag":"Conflict","value":null}));
+                }
+                let version = row.version.checked_add(1).ok_or(409u16)?;
+                if deleting {
+                    self.deleted.insert(q.id.clone());
+                } else {
+                    self.deleted.remove(&q.id);
+                }
+                row.version = version;
+                Ok(json!({"tag":"Applied","value":{"id": q.id}}))
+            }
+            "/demo-api/create_company" => {
+                let input: NewCompany = serde_json::from_slice(body).map_err(|_| 400u16)?;
+                if input.name.trim().is_empty()
+                    || input.name.len() > 120
+                    || input.domain.len() > 200
+                    || input.city.len() > 120
+                    || input.employees > 1_000_000
+                {
+                    return Err(422);
+                }
+                let company = Company {
+                    id: format!("company-{:02}", self.next_company),
+                    name: input.name,
+                    domain: input.domain,
+                    employees: input.employees,
+                    city: input.city,
+                    owner: None,
+                    icp: input.icp,
+                    version: 1,
+                };
+                self.next_company = self.next_company.checked_add(1).ok_or(409u16)?;
+                self.timelines.insert(company.id.clone(), json!({"partial": false, "events": [
+                    {"id":format!("{}-created",company.id),"at":"2026-10-28 09:00","event":{"tag":"Created","value":null}}
+                ]}));
+                self.companies.push(company.clone());
+                Ok(json!(company))
             }
             "/demo-api/update_company" => {
                 let mut value: Company = serde_json::from_slice(body).map_err(|_| 400u16)?;

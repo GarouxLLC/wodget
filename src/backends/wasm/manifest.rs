@@ -73,9 +73,12 @@ pub struct ArtifactDigest {
 pub struct RuntimeRefs {
     pub actor_wasm: String,
     pub broker_wasm: String,
-    pub wir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wir: Option<String>,
     pub css: String,
     pub dom_shell: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_swap: Option<String>,
 }
 
 /// Flow-contract check status and canonical identity recorded in `manifest.json`.

@@ -292,13 +292,7 @@ impl Opportunities {
             })
             .collect())
     }
-    pub(super) fn call(
-        &mut self,
-        path: &str,
-        body: &[u8],
-        companies: &[super::fixture::Company],
-        people: &super::people_fixture::People,
-    ) -> Result<Value, u16> {
+    pub(super) fn query_readonly(&self, path: &str, body: &[u8]) -> Result<Value, u16> {
         match path {
             "/demo-api/list_opportunities" => {
                 let q: Query = serde_json::from_slice(body).map_err(|_| 400u16)?;
@@ -355,6 +349,26 @@ impl Opportunities {
                     Ok(json!(row))
                 }
             }
+            "/demo-api/create_opportunity"
+            | "/demo-api/update_opportunity"
+            | "/demo-api/move_opportunity"
+            | "/demo-api/delete_opportunity"
+            | "/demo-api/restore_opportunity" => Err(405),
+            _ => Err(404),
+        }
+    }
+    pub(super) fn call(
+        &mut self,
+        path: &str,
+        body: &[u8],
+        companies: &[super::fixture::Company],
+        people: &super::people_fixture::People,
+    ) -> Result<Value, u16> {
+        match path {
+            "/demo-api/list_opportunities"
+            | "/demo-api/opportunity_board"
+            | "/demo-api/get_opportunity"
+            | "/demo-api/opportunity_timeline" => self.query_readonly(path, body),
             "/demo-api/create_opportunity" => {
                 let fields: Input = serde_json::from_slice(body).map_err(|_| 400u16)?;
                 validate(&fields, companies, people)?;

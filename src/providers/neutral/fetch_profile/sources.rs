@@ -58,6 +58,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/actor-wasm-runtime/src/ssr.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/actor-wasm-runtime/src/ssr.rs"
+        )),
+    ),
+    (
         "crates/actor-wasm-runtime/src/value.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -486,11 +494,27 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/wasm/dom_shell/hydrate.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/hydrate.rs"
+        )),
+    ),
+    (
         "src/backends/wasm/dom_shell/services.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/wasm/dom_shell/services.rs"
+        )),
+    ),
+    (
+        "src/backends/wasm/dom_shell/stream_swap.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/wasm/dom_shell/stream_swap.rs"
         )),
     ),
     (

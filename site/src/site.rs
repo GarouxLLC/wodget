@@ -102,13 +102,28 @@ fn package_version(manifest: &str) -> Option<&str> {
     None
 }
 
+/// Build-time SSR prerendered HTML and hydration replay payload for a single
+/// static app route (`index.html`, `playground.html`, `components.html`,
+/// `component/<key>.html`).
+#[derive(Clone, Debug, Default)]
+pub struct PrerenderedRoute {
+    /// Deterministic DOM prefix shared between prerendered IDs and hydration replay.
+    pub dom_prefix: String,
+    /// Final route-resolved actor slot HTML rendered inside `<main id="app">`.
+    pub root_html: String,
+    /// HTML-escaped JSON array for `<script type="application/json" data-wodget-replay="...">`.
+    pub replay_json: Option<String>,
+}
+
 /// A compiled provider-neutral WebAssembly bundle (`manifest.json`, `app.wir`,
-/// `app.css`, `dom-shell.mjs`, and declared assets/licenses).
+/// `app.css`, `dom-shell.mjs`, `stream-swap.mjs`, and declared assets/licenses).
 pub struct AppBundle {
     /// Digest-checked bundle entries by relative path (`manifest.json`, `app.wir`, `app.css`, `dom-shell.mjs`, ...).
     pub files: BTreeMap<String, Vec<u8>>,
     /// Runtime profile required by the compiled app (`"core"` or `"full"`).
     pub runtime_profile: String,
+    /// Optional build-time prerendered HTML keyed by site output path (`"index.html"`, `"playground.html"`, etc.).
+    pub prerendered: BTreeMap<String, PrerenderedRoute>,
 }
 
 /// Paths of the site app. Both serve the same host page; the app reads the
@@ -239,6 +254,7 @@ const SEARCH_SCRIPT: &str = include_str!("../assets/search.js");
 
 const STYLE: &str = include_str!("../assets/site.css");
 const CHROME_STYLE: &str = include_str!("../assets/chrome.css");
+const CHROME_SCRIPT: &str = include_str!("../assets/chrome.js");
 const SCRIPT: &str = include_str!("../assets/site.js");
 const ICON: &str = include_str!("../assets/mark.svg");
 
@@ -383,12 +399,13 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
             "components.html" => Section::Components,
             _ => Section::Home,
         };
-        files.html(page, builder.app_host_page(section))?;
+        files.html(page, builder.app_host_page(section, page, &demo.app)?)?;
     }
     for entry in crate::components::ENTRIES {
+        let page = format!("component/{}.html", entry.key);
         files.html(
-            &format!("component/{}.html", entry.key),
-            builder.app_host_page(Section::Components),
+            &page,
+            builder.app_host_page(Section::Components, &page, &demo.app)?,
         )?;
     }
     files.add(
@@ -420,6 +437,7 @@ pub fn build(repo: &Repo, options: &Options, demo: &Demo) -> Result<Site, String
     files.add("assets/host.css", HOST_STYLE.into())?;
     files.add("assets/site.css", STYLE.into())?;
     files.add("assets/chrome.css", CHROME_STYLE.into())?;
+    files.add("assets/chrome.js", CHROME_SCRIPT.into())?;
     files.add("assets/site.js", SCRIPT.into())?;
     files.add("assets/search.js", SEARCH_SCRIPT.into())?;
     files.add("assets/mark.svg", ICON.into())?;
@@ -894,9 +912,10 @@ impl Builder<'_> {
         if let Some(url) = &self.options.repository {
             nav.push(format!("<a href=\"{}\">Source</a>", escape_attr(url)));
         }
-        // search.js reveals the search button and loads the index on first use.
+        // search.js reveals the search button and loads the index on first use;
+        // chrome.js reveals the mobile menu button and toggles the dropdown.
         format!(
-            "<a class=\"skip-link\" href=\"#{main}\">Skip to content</a>\n<header class=\"site-header\">\n<div class=\"header-inner\">\n<a class=\"brand\" href=\"{root}index.html\">{MARK}<span>Wodget</span></a>\n<span class=\"version\" title=\"Wodget compiler version\">v{version}</span>\n<nav class=\"site-nav\" aria-label=\"Site\">{}</nav>\n<button class=\"search-button\" type=\"button\" hidden data-root=\"{root}\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M10.5 4a6.5 6.5 0 1 0 4 11.6l4.4 4.4 1.4-1.4-4.4-4.4A6.5 6.5 0 0 0 10.5 4zm0 2a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z\"/></svg><span class=\"search-label\">Search</span><kbd>/</kbd></button>\n</div>\n</header>",
+            "<a class=\"skip-link\" href=\"#{main}\">Skip to content</a>\n<header class=\"site-header\">\n<div class=\"header-inner\">\n<a class=\"brand\" href=\"{root}index.html\">{MARK}<span>Wodget</span></a>\n<span class=\"version\" title=\"Wodget compiler version\">v{version}</span>\n<nav id=\"site-nav\" class=\"site-nav\" aria-label=\"Site\">{}</nav>\n<button class=\"search-button\" type=\"button\" hidden data-root=\"{root}\" aria-label=\"Search\"><svg viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M10.5 4a6.5 6.5 0 1 0 4 11.6l4.4 4.4 1.4-1.4-4.4-4.4A6.5 6.5 0 0 0 10.5 4zm0 2a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9z\"/></svg><span class=\"search-label\">Search</span><kbd>/</kbd></button>\n<button class=\"menu-button\" type=\"button\" hidden aria-expanded=\"false\" aria-controls=\"site-nav\" aria-label=\"Navigation menu\"><svg class=\"menu-icon-open\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z\"/></svg><svg class=\"menu-icon-close\" viewBox=\"0 0 24 24\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12 19 6.4 17.6 5 12 10.6z\"/></svg></button>\n</div>\n</header>",
             nav.join(""),
             version = escape_text(&self.catalog.version),
         )
@@ -933,7 +952,7 @@ impl Builder<'_> {
             format!("{} – Wodget", page.title)
         };
         format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{PAGE_CSP}\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<link rel=\"icon\" href=\"{root}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"stylesheet\" href=\"{root}assets/site.css\">\n<link rel=\"stylesheet\" href=\"{root}assets/chrome.css\">\n<script src=\"{root}assets/site.js\"></script>\n<script src=\"{root}assets/search.js\" defer></script>\n</head>\n<body class=\"{}\">\n{}\n{}\n{}\n</body>\n</html>\n",
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{PAGE_CSP}\">\n<title>{}</title>\n<meta name=\"description\" content=\"{}\">\n<link rel=\"icon\" href=\"{root}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"stylesheet\" href=\"{root}assets/site.css\">\n<link rel=\"stylesheet\" href=\"{root}assets/chrome.css\">\n<script src=\"{root}assets/site.js\"></script>\n<script src=\"{root}assets/chrome.js\" defer></script>\n<script src=\"{root}assets/search.js\" defer></script>\n</head>\n<body class=\"{}\">\n{}\n{}\n{}\n</body>\n</html>\n",
             escape_text(&title),
             escape_attr(page.description),
             page.class,
@@ -1732,13 +1751,53 @@ impl Builder<'_> {
     /// owns the sandboxed preview panel beside the app. Its header and footer
     /// are the static pages' own; `current` marks the route the page is first
     /// served for, and the host script follows later routes.
-    fn app_host_page(&self, current: Section) -> String {
+    fn app_host_page(
+        &self,
+        current: Section,
+        page_output: &str,
+        app: &AppBundle,
+    ) -> Result<String, String> {
         let base = &self.options.base;
-        format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n<main id=\"app\" class=\"workspace\"></main>\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
+        let actor_wasm_file = match app.runtime_profile.as_str() {
+            "core" | "" => "actor_wasm_runtime_core.wasm",
+            "full" => "actor_wasm_runtime.wasm",
+            other => {
+                return Err(format!(
+                    "unsupported app runtime_profile `{other}`; expected `core` or `full`"
+                ));
+            }
+        };
+        let prerendered = app.prerendered.get(page_output);
+        let swap_script = if prerendered.is_some() && app.files.contains_key("stream-swap.mjs") {
+            format!("\n<script src=\"{base}app/stream-swap.mjs\"></script>")
+        } else {
+            String::new()
+        };
+        let (main_html, replay_script) = match prerendered {
+            Some(pre) => {
+                let prefix = escape_attr(&pre.dom_prefix);
+                let main = format!(
+                    "<main id=\"app\" class=\"workspace\" data-wodget-ssr=\"true\" data-wodget-dom-prefix=\"{prefix}\">{}</main>",
+                    pre.root_html
+                );
+                let replay = match &pre.replay_json {
+                    Some(json) => format!(
+                        "\n<script type=\"application/json\" data-wodget-replay=\"{prefix}\">{json}</script>"
+                    ),
+                    None => String::new(),
+                };
+                (main, replay)
+            }
+            None => (
+                "<main id=\"app\" class=\"workspace\"></main>".to_owned(),
+                String::new(),
+            ),
+        };
+        Ok(format!(
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"preload\" href=\"{base}app/app.wir\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/{actor_wasm_file}\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/fetch_broker_wasm.wasm\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">{swap_script}\n<script src=\"{base}assets/chrome.js\" defer></script>\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n{main_html}\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>{replay_script}\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
             self.header(base, current, "app"),
             self.footer(base),
-        )
+        ))
     }
 
     /// Mount the WebAssembly-compiled site app with the shared WASM runtimes
@@ -1881,6 +1940,13 @@ impl Builder<'_> {
     }})
     .then(function (handle) {{
       mounted = handle;
+      globalThis.__WODGET_SITE__ = handle;
+      // If a static prerendered page was opened with a live query string
+      // (for example `/playground?example=hello-world`), synchronize the
+      // hydrated history_watch listener once hydration completes.
+      if (root.dataset && root.dataset.wodgetSsr === 'true' && location.search) {{
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      }}
     }})
     .catch(function (error) {{
       root.textContent = 'This page could not start: ' + error.message;
@@ -2166,7 +2232,11 @@ fn check_links(files: &BTreeMap<String, Vec<u8>>, base: &str) -> Result<(), Stri
             let target = if path.is_empty() {
                 page.clone()
             } else if let Some(absolute) = path.strip_prefix(base) {
-                decode_path(absolute)
+                if absolute.is_empty() {
+                    "index.html".to_owned()
+                } else {
+                    decode_path(absolute)
+                }
             } else if path.starts_with('/') {
                 problems.push(format!("{page}: `{url}` is outside the site base {base}"));
                 continue;
@@ -2182,13 +2252,19 @@ fn check_links(files: &BTreeMap<String, Vec<u8>>, base: &str) -> Result<(), Stri
             if demo_prefixes.iter().any(|p| target.starts_with(p.as_str())) {
                 continue;
             }
-            // App routes are extensionless (`/playground`); hosts serve them
-            // from the matching `.html` file, as the preview server does.
+            // App routes are extensionless (`/playground`) and directory routes
+            // omit their index (`/docs`); hosts serve them from the matching
+            // `.html` or `/index.html` file, as the preview server does.
             let target = if !files.contains_key(&target)
                 && !repo::file_name(&target).contains('.')
                 && files.contains_key(&format!("{target}.html"))
             {
                 format!("{target}.html")
+            } else if !files.contains_key(&target)
+                && !repo::file_name(&target).contains('.')
+                && files.contains_key(&format!("{target}/index.html"))
+            {
+                format!("{target}/index.html")
             } else {
                 target
             };

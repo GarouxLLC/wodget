@@ -148,31 +148,8 @@ impl People {
             })
             .collect()
     }
-    pub(super) fn call(
-        &mut self,
-        path: &str,
-        body: &[u8],
-        companies: &[Company],
-    ) -> Result<Value, u16> {
+    pub(super) fn query_readonly(&self, path: &str, body: &[u8]) -> Result<Value, u16> {
         match path {
-            "/demo-api/delete_person" | "/demo-api/restore_person" => {
-                let input: Id = serde_json::from_slice(body).map_err(|_| 400u16)?;
-                let Some(row) = self.rows.iter_mut().find(|p| p.id == input.id) else {
-                    return Ok(json!({"tag":"Missing","value":null}));
-                };
-                let deleting = path == "/demo-api/delete_person";
-                if deleting == self.deleted.contains(&input.id) {
-                    return Ok(json!({"tag":"Conflict","value":null}));
-                }
-                let version = row.version.checked_add(1).ok_or(409u16)?;
-                if deleting {
-                    self.deleted.insert(input.id.clone());
-                } else {
-                    self.deleted.remove(&input.id);
-                }
-                row.version = version;
-                Ok(json!({"tag":"Applied","value":{"id":input.id}}))
-            }
             "/demo-api/list_people" => {
                 let q: Query = serde_json::from_slice(body).map_err(|_| 400u16)?;
                 if q.search.len() > 4096 || q.city.len() > 4096 {
@@ -229,6 +206,41 @@ impl People {
                         .map(|p| json!(p))
                         .ok_or(404)
                 }
+            }
+            "/demo-api/delete_person"
+            | "/demo-api/restore_person"
+            | "/demo-api/create_person"
+            | "/demo-api/update_person" => Err(405),
+            _ => Err(404),
+        }
+    }
+    pub(super) fn call(
+        &mut self,
+        path: &str,
+        body: &[u8],
+        companies: &[Company],
+    ) -> Result<Value, u16> {
+        match path {
+            "/demo-api/list_people" | "/demo-api/get_person" | "/demo-api/person_timeline" => {
+                self.query_readonly(path, body)
+            }
+            "/demo-api/delete_person" | "/demo-api/restore_person" => {
+                let input: Id = serde_json::from_slice(body).map_err(|_| 400u16)?;
+                let Some(row) = self.rows.iter_mut().find(|p| p.id == input.id) else {
+                    return Ok(json!({"tag":"Missing","value":null}));
+                };
+                let deleting = path == "/demo-api/delete_person";
+                if deleting == self.deleted.contains(&input.id) {
+                    return Ok(json!({"tag":"Conflict","value":null}));
+                }
+                let version = row.version.checked_add(1).ok_or(409u16)?;
+                if deleting {
+                    self.deleted.insert(input.id.clone());
+                } else {
+                    self.deleted.remove(&input.id);
+                }
+                row.version = version;
+                Ok(json!({"tag":"Applied","value":{"id":input.id}}))
             }
             "/demo-api/create_person" => {
                 let fields: PersonInput = serde_json::from_slice(body).map_err(|_| 400u16)?;

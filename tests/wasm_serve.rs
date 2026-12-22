@@ -832,3 +832,89 @@ app "Neutral CSP Serve Test" {
     let _ = fs::remove_dir_all(&bundle_dir);
     let _ = fs::remove_dir_all(&tampered_dir);
 }
+
+#[test]
+fn ssr_enabled_wasm_bundle_serves_stream_swap_with_strict_csp_and_rejects_symlink() {
+    let bundle_dir = unique_temp_dir("ssr-stream-swap");
+    let outside_dir = unique_temp_dir("ssr-stream-swap-outside");
+    let options = WasmEmitOptions {
+        enable_ssr: true,
+        ..WasmEmitOptions::default()
+    };
+    let bundle = compile_wasm(
+        navigation_fixture::SOURCE,
+        &navigation_fixture::policy(),
+        Profile::Legacy,
+        &options,
+    )
+    .expect("compile_wasm with enable_ssr should succeed");
+    bundle.write_to(&bundle_dir).unwrap();
+
+    let expected_swap = bundle
+        .extra_text_files
+        .get("stream-swap.mjs")
+        .expect("stream-swap.mjs emitted when enable_ssr=true");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let served_dir = bundle_dir.clone();
+    thread::spawn(move || server::serve_listener(served_dir, listener).unwrap());
+
+    // 1. Regular /stream-swap.mjs serves with text/javascript; charset=utf-8 and strict WASM CSP.
+    let (headers, body) = http_request(port, "GET", "/stream-swap.mjs");
+    assert!(headers.starts_with("HTTP/1.1 200 OK\r\n"), "{headers}");
+    assert!(
+        headers.contains("Content-Type: text/javascript; charset=utf-8\r\n"),
+        "{headers}"
+    );
+    assert!(headers.contains("X-Content-Type-Options: nosniff\r\n"));
+    let http_csp = extract_http_csp(&headers).expect("strict CSP header on /stream-swap.mjs");
+    assert!(http_csp.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(!http_csp.contains("'unsafe-eval'"));
+    assert!(!http_csp.contains("'unsafe-inline'"));
+    assert_eq!(body, expected_swap.as_bytes());
+
+    let (head_headers, head_body) = http_request(port, "HEAD", "/stream-swap.mjs");
+    assert!(head_headers.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(head_headers.contains(&format!("Content-Length: {}\r\n", expected_swap.len())));
+    assert!(head_body.is_empty());
+
+    // 2. Replacing stream-swap.mjs with a symlink (or non-regular file) must fail closed with 404.
+    let swap_path = bundle_dir.join("stream-swap.mjs");
+    let secret_target = outside_dir.join("secret-swap.mjs");
+    fs::write(&secret_target, "export const leaked = true;\n").unwrap();
+    fs::remove_file(&swap_path).unwrap();
+
+    #[cfg(unix)]
+    let symlink_created = std::os::unix::fs::symlink(&secret_target, &swap_path).is_ok();
+    #[cfg(windows)]
+    let symlink_created = match std::os::windows::fs::symlink_file(&secret_target, &swap_path) {
+        Ok(()) => true,
+        Err(err) if err.raw_os_error() == Some(1314) => false,
+        Err(err) => panic!("unexpected symlink_file error: {err}"),
+    };
+
+    if symlink_created {
+        let (sym_headers, sym_body) = http_request(port, "GET", "/stream-swap.mjs");
+        assert!(
+            sym_headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "symlinked /stream-swap.mjs must return 404, got: {sym_headers}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&sym_body).contains("leaked"),
+            "symlink target must never leak"
+        );
+        let _ = fs::remove_file(&swap_path);
+    }
+
+    // Non-regular directory at stream-swap.mjs also fails closed with 404 on every OS.
+    fs::create_dir(&swap_path).unwrap();
+    let (dir_headers, _) = http_request(port, "GET", "/stream-swap.mjs");
+    assert!(
+        dir_headers.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "non-regular /stream-swap.mjs must return 404, got: {dir_headers}"
+    );
+
+    let _ = fs::remove_dir_all(&bundle_dir);
+    let _ = fs::remove_dir_all(&outside_dir);
+}

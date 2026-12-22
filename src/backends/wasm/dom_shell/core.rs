@@ -196,19 +196,48 @@ function resolveResourceUrl(src, base) {
   return new URL(src, base).href;
 }
 
-async function loadBinaryResource(src, fetcher) {
+async function loadBinaryResource(src, fetcher, cacheMode = 'no-store') {
   if (src instanceof Uint8Array) return src;
   if (src instanceof ArrayBuffer) return new Uint8Array(src);
   if (typeof src === 'string') {
-    const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
+    const resp = await fetcher(src, { cache: cacheMode, redirect: 'error' });
     if (!resp.ok) throw new Error(`failed to fetch ${src}: HTTP ${resp.status}`);
     return new Uint8Array(await resp.arrayBuffer());
   }
   throw new Error('invalid binary resource input');
 }
 
-async function loadWasmModule(src, fetcher) {
-  if (src instanceof WebAssembly.Module) return { mod: src, bytesLen: 0 };
+async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
+  const hint = Number(artifactBytesHint);
+  const fallbackBytes = Number.isFinite(hint) && hint > 0 ? hint : 0;
+  if (src instanceof WebAssembly.Module) return { mod: src, bytesLen: fallbackBytes };
+  if (typeof src === 'string') {
+    const cacheMode = fetcher === snapshottedFetch ? 'default' : 'no-store';
+    const resp = await fetcher(src, { cache: cacheMode, redirect: 'error' });
+    if (!resp.ok) throw new Error(`failed to fetch ${src}: HTTP ${resp.status}`);
+    if (typeof WebAssembly.compileStreaming === 'function' && fetcher === snapshottedFetch) {
+      const streamResp = typeof resp.clone === 'function' ? resp.clone() : resp;
+      try {
+        const mod = await WebAssembly.compileStreaming(Promise.resolve(streamResp));
+        if (streamResp !== resp && resp.body && typeof resp.body.cancel === 'function') {
+          resp.body.cancel().catch(() => {});
+        }
+        const cl = resp.headers ? Number(resp.headers.get('content-length')) : 0;
+        const encHeader = resp.headers ? resp.headers.get('content-encoding') : null;
+        const bytesLen = (!encHeader && Number.isFinite(cl) && cl > 0) ? cl : fallbackBytes;
+        return { mod, bytesLen };
+      } catch {
+        if (streamResp === resp) throw new Error(`failed to compile wasm module ${src}`);
+        // Fall back to arrayBuffer() + WebAssembly.compile() without a second network request.
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const mod = await WebAssembly.compile(bytes);
+        return { mod, bytesLen: bytes.length };
+      }
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const mod = await WebAssembly.compile(bytes);
+    return { mod, bytesLen: bytes.length };
+  }
   const bytes = await loadBinaryResource(src, fetcher);
   const mod = await WebAssembly.compile(bytes);
   return { mod, bytesLen: bytes.length };
@@ -217,6 +246,38 @@ async function loadWasmModule(src, fetcher) {
 async function loadConfig(src, fetcher) {
   if (src && typeof src === 'object') return src;
   if (typeof src === 'string') {
+    if (fetcher === snapshottedFetch && typeof document !== 'undefined' && typeof location !== 'undefined') {
+      let resolvedSrc = null;
+      try {
+        resolvedSrc = new URL(src, location.href).href;
+      } catch {}
+      if (resolvedSrc) {
+        const docManifest = document.documentElement && document.documentElement.dataset
+          ? document.documentElement.dataset.wodgetManifest
+          : null;
+        let resolvedDocManifest = null;
+        if (docManifest) {
+          try {
+            resolvedDocManifest = new URL(docManifest, location.href).href;
+          } catch {}
+        }
+        for (const inlineEl of document.querySelectorAll('script[type="application/json"][data-wodget-manifest]')) {
+          if (!inlineEl.textContent) continue;
+          const tag = inlineEl.getAttribute('data-wodget-manifest');
+          let matches = false;
+          if (tag && tag !== 'true') {
+            try {
+              matches = new URL(tag, location.href).href === resolvedSrc;
+            } catch {}
+          } else if (resolvedDocManifest && resolvedDocManifest === resolvedSrc) {
+            matches = true;
+          }
+          if (matches) {
+            return JSON.parse(inlineEl.textContent);
+          }
+        }
+      }
+    }
     const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
     if (!resp.ok) throw new Error(`failed to fetch config ${src}: HTTP ${resp.status}`);
     return resp.json();
@@ -250,30 +311,47 @@ export async function mount(rootEl, hostEnv = {}) {
       ? new URL('.', new URL(rawConfigSrc, location.href))
       : new URL('.', import.meta.url));
   const runtimeRefs = config.runtime || {};
-  const wirSrc = resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase);
+  const hasWirRef = hostEnv.wir !== undefined
+    ? hostEnv.wir != null
+    : runtimeRefs.wir != null;
+  const wirSrc = hasWirRef
+    ? resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase)
+    : null;
   const actorSrc = resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase);
   const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase);
+  const artifactBytesHint = (ref) => {
+    if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return 0;
+    const cleaned = ref.replace(/^\.\//, '');
+    const direct = Object.prototype.hasOwnProperty.call(config.artifacts, cleaned) ? config.artifacts[cleaned] : null;
+    if (direct && Number.isFinite(Number(direct.bytes))) return Number(direct.bytes);
+    const baseName = cleaned.split('/').pop();
+    const byName = baseName && Object.prototype.hasOwnProperty.call(config.artifacts, baseName) ? config.artifacts[baseName] : null;
+    return byName && Number.isFinite(Number(byName.bytes)) ? Number(byName.bytes) : 0;
+  };
+  const wirCacheMode = baseFetch === snapshottedFetch ? 'default' : 'no-store';
 
   const [wirBytes, actorLoaded, brokerLoaded] = await Promise.all([
-    loadBinaryResource(wirSrc, baseFetch),
-    loadWasmModule(actorSrc, baseFetch),
-    loadWasmModule(brokerSrc, baseFetch),
+    wirSrc != null ? loadBinaryResource(wirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
+    loadWasmModule(actorSrc, baseFetch, artifactBytesHint(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm')),
+    loadWasmModule(brokerSrc, baseFetch, artifactBytesHint(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm')),
   ]);
 
-  // The operator manifest and actor program must select the same value policy.
-  if (wirBytes.byteLength < 8) {
-    throw new Error('WIR header truncated');
-  }
-  const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
-  const wirVersion = wirHeader.getUint32(4, true);
-  const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9;
-  if (hasProfileByte && wirBytes.byteLength < 9) {
-    throw new Error(`WIR v${wirVersion} profile header truncated`);
-  }
-  const profileTag = hasProfileByte ? wirHeader.getUint8(8) : 0;
-  const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
-  if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
-    throw new Error('WIR value profile differs from manifest');
+  if (wirBytes) {
+    // The operator manifest and actor program must select the same value policy.
+    if (wirBytes.byteLength < 8) {
+      throw new Error('WIR header truncated');
+    }
+    const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
+    const wirVersion = wirHeader.getUint32(4, true);
+    const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9;
+    if (hasProfileByte && wirBytes.byteLength < 9) {
+      throw new Error(`WIR v${wirVersion} profile header truncated`);
+    }
+    const profileTag = hasProfileByte ? wirHeader.getUint8(8) : 0;
+    const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
+    if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
+      throw new Error('WIR value profile differs from manifest');
+    }
   }
 
   if (hostEnv.disableAmbientFetch) {
@@ -286,7 +364,7 @@ export async function mount(rootEl, hostEnv = {}) {
     WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null)),
     WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
   ]);
-  const actorEx = aInst.exports;
+  let actorEx = aInst.exports;
   aMem = actorEx.memory;
   const brokerEx = bInst.exports;
   bMem = brokerEx.memory;
@@ -294,14 +372,19 @@ export async function mount(rootEl, hostEnv = {}) {
   if ((actorEx.actor_abi_version() >>> 0) !== 1 || (brokerEx.broker_abi_version() >>> 0) !== 1) {
     throw new Error('WASM actor/broker ABI version mismatch');
   }
+  const capFlags = typeof actorEx.actor_capabilities_flags === 'function'
+    ? (actorEx.actor_capabilities_flags() >>> 0)
+    : 1;
 
   const stats = {
     ready: false,
     disposed: false,
+    hydrated: false,
+    hydrationFallback: false,
     error: null,
     actorWasmBytes: actorLoaded.bytesLen,
     brokerWasmBytes: brokerLoaded.bytesLen,
-    wirBytes: wirBytes.length,
+    wirBytes: wirBytes ? wirBytes.length : 0,
     eventCount: 0,
     syncPreventCount: 0,
     controlledInputWrites: 0,
@@ -703,7 +786,9 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     if (el._imgApplied === raw) return;
     const rev = (el._imgRev = (el._imgRev || 0) + 1);
     el._imgApplied = raw;
-    el.src = url;
+    if (el.getAttribute('src') !== url && el.src !== url) {
+      el.src = url;
+    }
     const notify = (loaded) => {
       if (stats.disposed || el._imgRev !== rev || !el.isConnected) return;
       const evName = loaded ? 'load' : 'error';
@@ -712,6 +797,8 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     };
     if (typeof el.decode === 'function') {
       el.decode().then(() => notify(true), () => notify(false));
+    } else if (el.complete) {
+      Promise.resolve().then(() => notify(el.naturalWidth > 0));
     } else {
       el.addEventListener('load', () => notify(true), { once: true });
       el.addEventListener('error', () => notify(false), { once: true });
@@ -893,7 +980,19 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
     el.style.top = `${Math.max(8, Math.min(window.innerHeight - 80, Math.round(rect.bottom + 4)))}px`;
   }
 
-  function applyFrame(bytes, triggerEvent = null) {
+  function dispatchEffects(effects, triggerEvent = null) {
+    for (const ef of effects) {
+      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
+        const msg = String(err && err.message || err);
+        recordError('unhandled_effect', msg);
+        if (ef.k === 1) {
+          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
+        }
+      });
+    }
+  }
+
+  function applyFrame(bytes, triggerEvent = null, deferEffects = false) {
     const r = new BR(bytes);
     if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
     const pCount = r.u32();
@@ -967,7 +1066,7 @@ pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }
           else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
 "#;
 
-pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.removeAttribute(k);
+pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.removeAttribute(k);
         }
       } else if (op === 6) {
         const el = nodes.get(r.u32()), pk = r.u8v();
@@ -1104,7 +1203,9 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
         if (el && el.focus) el.focus({ preventScroll: ps });
       } else if (op === 13) {
         pendingHostViews.push([r.u32(), r.str(), r.u32(), r.str()]);
-      }
+"#;
+
+pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
     }
     } finally {
       activePendingDomSync = prevPendingDomSync;
@@ -1124,15 +1225,12 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
       else if (ek === 3) effects.push({ k: 3, id: r.u32(), ms: r.u32() });
     }
     for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
-    for (const ef of effects) {
-      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
-        const msg = String(err && err.message || err);
-        recordError('unhandled_effect', msg);
-        if (ef.k === 1) {
-          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
-        }
-      });
+    if (!deferEffects) {
+      dispatchEffects(effects, triggerEvent);
     }
+"#;
+
+pub(super) const MOUNT_APPLY_RETURN_AND_WIRE: &str = r#"    return effects;
   }
 
   function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined, route = null) {
@@ -1353,24 +1451,41 @@ pub(super) const MOUNT_PROBES: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_BOOT_AND_UNMOUNT_OPEN: &str = r#"
-  if (callWasm(actorEx, 'actor', 'actor_load_program', wirBytes).rc < 0) {
-    throw new Error('actor_load_program failed');
-  }
-  if (typeof actorEx.actor_set_dom_prefix === 'function') {
-    const domPrefix = (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
-      ? hostEnv.domPrefix
-      : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? `wm-${crypto.randomUUID()}`
-        : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
-    if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', enc.encode(domPrefix)).rc < 0) {
-      throw new Error('actor_set_dom_prefix failed');
+pub(super) const MOUNT_BOOT_HELPERS: &str = r#"
+  function loadActorProgramIfNeeded() {
+    if ((capFlags & 1) !== 0) {
+      if (!wirBytes) throw new Error('actor runtime requires app.wir (CAP_NEEDS_WIR) but wir was omitted');
+      if (callWasm(actorEx, 'actor', 'actor_load_program', wirBytes).rc < 0) {
+        throw new Error('actor_load_program failed');
+      }
     }
   }
-  const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
-  if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
-  applyFrame(mountRes.out);
-  stats.ready = true;
+
+  function setActorDomPrefix(preferredPrefix) {
+    if (typeof actorEx.actor_set_dom_prefix === 'function') {
+      const domPrefix = (typeof preferredPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(preferredPrefix))
+        ? preferredPrefix
+        : (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
+          ? hostEnv.domPrefix
+          : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? `wm-${crypto.randomUUID()}`
+            : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
+      if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', enc.encode(domPrefix)).rc < 0) {
+        throw new Error('actor_set_dom_prefix failed');
+      }
+    }
+  }
+
+  function mountCsrFresh() {
+    loadActorProgramIfNeeded();
+    setActorDomPrefix(null);
+    const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
+    if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
+    applyFrame(mountRes.out);
+  }
+"#;
+
+pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
 
   function unmount() {
     if (stats.disposed) return;

@@ -3,9 +3,10 @@
 
 use crate::{
     ir_bin::{
-        ERR_RUNTIME, EventBinding, EventInput, EventPayload, Expr, FieldBinding, Node,
-        POLICY_ACTIVATION, POLICY_INPUT_BINDING, POLICY_PREVENT_DEFAULT, POLICY_SUBMIT,
-        POLICY_TEXTKEYDOWN, PatchOp, PropValue,
+        BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, ERR_RUNTIME, EventBinding, EventInput,
+        EventPayload, Expr, FieldBinding, Node, POLICY_ACTIVATION, POLICY_INPUT_BINDING,
+        POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, PropValue, SsrChunk,
+        SsrContext,
     },
     value::{FlatMap, FlatSet, IndexedMap, IndexedSet, Value, format_js_number, push_u64},
     vm::{EvalBudget, Vm, event_value},
@@ -87,6 +88,7 @@ struct PendingHost {
 struct DesiredElement {
     tag: String,
     is_svg: bool,
+    control_id: Option<Box<str>>,
     attrs: FlatMap<String, String>,
     props: FlatMap<PropKey, PropValue>,
     listeners: Vec<PendingListener>,
@@ -120,7 +122,7 @@ enum DesiredNode {
 
 /// Mounted VDOM tree with allocated DOM `node_id`s and `listener_id`s.
 #[derive(Clone, Debug)]
-enum LiveNode {
+pub(crate) enum LiveNode {
     Text {
         node_id: u32,
         text: String,
@@ -129,6 +131,7 @@ enum LiveNode {
         node_id: u32,
         tag: String,
         is_svg: bool,
+        control_id: Option<Box<str>>,
         attrs: FlatMap<String, String>,
         props: FlatMap<PropKey, PropValue>,
         listeners: FlatMap<String, (u32, u8)>,
@@ -193,6 +196,8 @@ pub struct VdomEngine {
     pub drag_sources: IndexedMap<u32, DragEndpoint>,
     pub drag_targets: IndexedMap<u32, DragEndpoint>,
     pending_observations: Vec<(usize, String, Vec<Value>)>,
+    hydrate_prepared: bool,
+    emit_control_ids_remaining: u8,
     dom_prefix: String,
     last_error: Option<String>,
 }
@@ -217,6 +222,8 @@ impl VdomEngine {
             drag_sources: IndexedMap::new(),
             drag_targets: IndexedMap::new(),
             pending_observations: Vec::new(),
+            hydrate_prepared: false,
+            emit_control_ids_remaining: 0,
             dom_prefix: String::new(),
             last_error: None,
         }
@@ -224,6 +231,10 @@ impl VdomEngine {
 
     pub fn set_dom_prefix(&mut self, prefix: String) {
         self.dom_prefix = prefix;
+    }
+
+    pub fn set_emit_control_ids_budget(&mut self, budget: u8) {
+        self.emit_control_ids_remaining = budget;
     }
 
     pub fn dom_prefix(&self) -> &str {
@@ -261,6 +272,7 @@ impl VdomEngine {
 
     pub fn try_mount_all(&mut self, vm: &mut Vm) -> Result<Vec<PatchOp>, String> {
         self.last_error = None;
+        self.hydrate_prepared = false;
         let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
         let staged = match self.stage_actors_batch(vm, &all_actors) {
             Ok(s) => s,
@@ -289,7 +301,294 @@ impl VdomEngine {
             self.last_error = Some(err.clone());
             return Err(err);
         }
+        self.emit_control_ids_remaining = self.emit_control_ids_remaining.saturating_sub(1);
         Ok(patches)
+    }
+
+    pub fn try_mount_ssr(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &SsrContext,
+    ) -> Result<Vec<SsrChunk>, String> {
+        self.last_error = None;
+        self.hydrate_prepared = false;
+        let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
+        let staged = match self.stage_actors_batch(vm, &all_actors) {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        let mut discard_patches = Vec::new();
+        for item in staged {
+            self.commit_staged_actor(vm, item, &mut discard_patches);
+            discard_patches.clear();
+            if let Some(err) = vm.take_last_error() {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        let mut updated = vec![true; vm.actors.len()];
+        if let Err(err) = self.drain_observations_ssr(vm, &mut updated) {
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+        let mut chunks = Vec::with_capacity(vm.actors.len());
+        for actor_idx in 0..vm.actors.len() {
+            let html =
+                match crate::ssr::render_live_nodes(&self.actor_trees[actor_idx], actor_idx, ctx) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+            chunks.push(SsrChunk {
+                actor_idx: actor_idx as u32,
+                slot_id: format!("a{actor_idx}"),
+                actor_name: vm.program.actors[actor_idx].name.clone(),
+                html,
+            });
+        }
+        Ok(chunks)
+    }
+
+    pub fn try_render_ssr_dirty(
+        &mut self,
+        vm: &mut Vm,
+        ctx: &SsrContext,
+    ) -> Result<Vec<SsrChunk>, String> {
+        self.last_error = None;
+        let mut updated = vec![false; vm.actors.len()];
+        let mut discard_patches = Vec::new();
+        for _ in 0..4 {
+            let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                .collect();
+            if dirty_actors.is_empty() {
+                break;
+            }
+            let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            };
+            for item in staged {
+                let actor_idx = item.actor_idx;
+                updated[actor_idx] = true;
+                self.commit_staged_actor(vm, item, &mut discard_patches);
+                discard_patches.clear();
+                if let Some(err) = vm.take_last_error() {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            }
+        }
+        if let Err(err) = self.drain_observations_ssr(vm, &mut updated) {
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+        let mut chunks = Vec::new();
+        for (actor_idx, was_updated) in updated.into_iter().enumerate() {
+            if !was_updated {
+                continue;
+            }
+            let html =
+                match crate::ssr::render_live_nodes(&self.actor_trees[actor_idx], actor_idx, ctx) {
+                    Ok(h) => h,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+            chunks.push(SsrChunk {
+                actor_idx: actor_idx as u32,
+                slot_id: format!("a{actor_idx}"),
+                actor_name: vm.program.actors[actor_idx].name.clone(),
+                html,
+            });
+        }
+        Ok(chunks)
+    }
+
+    pub fn try_hydrate_prepare(&mut self, vm: &mut Vm) -> Result<(), String> {
+        self.last_error = None;
+        let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
+        let staged = match self.stage_actors_batch(vm, &all_actors) {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        let mut discard_patches = Vec::new();
+        for item in staged {
+            self.commit_staged_actor(vm, item, &mut discard_patches);
+            discard_patches.clear();
+            if let Some(err) = vm.take_last_error() {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        if let Err(err) = self.drain_observations_ssr(vm, &mut []) {
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+        self.hydrate_prepared = true;
+        Ok(())
+    }
+
+    pub fn try_hydrate_prepare_dirty(&mut self, vm: &mut Vm) -> Result<(), String> {
+        if !self.hydrate_prepared {
+            return self.try_hydrate_prepare(vm);
+        }
+        self.last_error = None;
+        let mut discard_patches = Vec::new();
+        for _ in 0..4 {
+            let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                .collect();
+            if dirty_actors.is_empty() {
+                break;
+            }
+            let staged = match self.stage_actors_batch(vm, &dirty_actors) {
+                Ok(s) => s,
+                Err(err) => {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            };
+            for item in staged {
+                self.commit_staged_actor(vm, item, &mut discard_patches);
+                discard_patches.clear();
+                if let Some(err) = vm.take_last_error() {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            }
+        }
+        if let Err(err) = self.drain_observations_ssr(vm, &mut []) {
+            self.last_error = Some(err.clone());
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn try_hydrate_all(&mut self, vm: &mut Vm) -> Result<Vec<PatchOp>, String> {
+        self.last_error = None;
+        if self.hydrate_prepared {
+            self.try_hydrate_prepare_dirty(vm)?;
+        } else {
+            self.try_hydrate_prepare(vm)?;
+        }
+        let all_actors: Vec<usize> = (0..vm.actors.len()).collect();
+        let staged = match self.stage_actors_batch(vm, &all_actors) {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        };
+        for actor_idx in 0..self.actor_trees.len() {
+            let old_tree = std::mem::take(&mut self.actor_trees[actor_idx]);
+            if !old_tree.is_empty() {
+                self.cleanup_subtree_metadata(&old_tree);
+            }
+        }
+        self.next_node_id = FIRST_VDOM_NODE_ID;
+        self.next_listener_id = 1;
+        self.pending_observations.clear();
+        self.hydrate_prepared = false;
+
+        let mut patches = Vec::new();
+        for item in staged {
+            let actor_idx = item.actor_idx;
+            let root_id = (actor_idx as u32) + 1;
+            let actor_name = vm.program.actors[actor_idx].name.clone();
+            let bind_root_pos = patches.len();
+            patches.push(PatchOp::BindRoot {
+                root_id,
+                actor_idx: actor_idx as u32,
+                actor_name,
+                expected_child_count: 0,
+            });
+            self.renders_total = self.renders_total.saturating_add(1);
+            vm.actors[actor_idx].dirty = false;
+            vm.actors[actor_idx].derived_evals_total = vm.actors[actor_idx]
+                .derived_evals_total
+                .saturating_add(item.derived_evals);
+            vm.prune_dead_scopes(actor_idx, &item.live_scopes);
+            vm.actors[actor_idx].ref_aliases = item.ref_aliases;
+
+            let mut child_index: u32 = 0;
+            let mut prev_was_nonempty_text = false;
+            let live_tree = self.hydrate_children(
+                root_id,
+                item.desired,
+                &mut child_index,
+                &mut prev_was_nonempty_text,
+                &mut patches,
+            );
+            if let PatchOp::BindRoot {
+                expected_child_count,
+                ..
+            } = &mut patches[bind_root_pos]
+            {
+                *expected_child_count = child_index;
+            }
+            self.actor_trees[actor_idx] = live_tree;
+            if let Some(err) = vm.take_last_error() {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
+        }
+        Ok(patches)
+    }
+
+    fn drain_observations_ssr(&mut self, vm: &mut Vm, updated: &mut [bool]) -> Result<(), String> {
+        let mut discard_patches = Vec::new();
+        for _ in 0..MAX_OBSERVE_PASSES {
+            if self.pending_observations.is_empty() {
+                break;
+            }
+            let queued = std::mem::take(&mut self.pending_observations);
+            for (actor_idx, action, args) in queued {
+                vm.dispatch_action(actor_idx, &action, args);
+                if let Some(err) = vm.take_last_error() {
+                    self.pending_observations.clear();
+                    return Err(err);
+                }
+            }
+            vm.flush_all_resources();
+            if let Some(err) = vm.take_last_error() {
+                self.pending_observations.clear();
+                return Err(err);
+            }
+            let dirty_actors: Vec<usize> = (0..vm.actors.len())
+                .filter(|&actor_idx| vm.actors[actor_idx].dirty)
+                .collect();
+            if dirty_actors.is_empty() {
+                break;
+            }
+            let staged = self.stage_actors_batch(vm, &dirty_actors)?;
+            for item in staged {
+                let actor_idx = item.actor_idx;
+                if let Some(flag) = updated.get_mut(actor_idx) {
+                    *flag = true;
+                }
+                self.commit_staged_actor(vm, item, &mut discard_patches);
+                discard_patches.clear();
+                if let Some(err) = vm.take_last_error() {
+                    self.pending_observations.clear();
+                    return Err(err);
+                }
+            }
+        }
+        self.pending_observations.clear();
+        Ok(())
     }
 
     pub fn render_dirty(&mut self, vm: &mut Vm) -> Vec<PatchOp> {
@@ -325,6 +624,7 @@ impl VdomEngine {
             self.last_error = Some(err.clone());
             return Err(err);
         }
+        self.emit_control_ids_remaining = self.emit_control_ids_remaining.saturating_sub(1);
         Ok(patches)
     }
 
@@ -415,6 +715,7 @@ impl VdomEngine {
             view_nodes,
             &mut locals,
             &mut locals_snap,
+            "",
             "",
             "",
             "",
@@ -639,6 +940,7 @@ impl VdomEngine {
                 let DesiredElement {
                     tag,
                     is_svg,
+                    control_id,
                     attrs,
                     props,
                     listeners,
@@ -661,6 +963,15 @@ impl VdomEngine {
                         node_id,
                         name: name.clone(),
                         value: value.clone(),
+                    });
+                }
+                if self.emit_control_ids_remaining > 0
+                    && let Some(ref cid) = control_id
+                {
+                    patches.push(PatchOp::SetAttr {
+                        node_id,
+                        name: "data-wodget-cid".to_owned(),
+                        value: cid.to_string(),
                     });
                 }
                 for prop in props.values() {
@@ -735,6 +1046,7 @@ impl VdomEngine {
                     node_id,
                     tag,
                     is_svg,
+                    control_id,
                     attrs,
                     props,
                     listeners: live_listeners,
@@ -782,6 +1094,282 @@ impl VdomEngine {
             live_nodes.push(live);
         }
         live_nodes
+    }
+
+    fn hydrate_children(
+        &mut self,
+        parent_id: u32,
+        desired: Vec<DesiredNode>,
+        child_index: &mut u32,
+        prev_was_nonempty_text: &mut bool,
+        patches: &mut Vec<PatchOp>,
+    ) -> Vec<LiveNode> {
+        let mut live_nodes = Vec::with_capacity(desired.len());
+        for node in desired {
+            let live = self.hydrate_node(
+                parent_id,
+                node,
+                child_index,
+                prev_was_nonempty_text,
+                patches,
+            );
+            live_nodes.push(live);
+        }
+        live_nodes
+    }
+
+    fn hydrate_node(
+        &mut self,
+        parent_id: u32,
+        desired: DesiredNode,
+        child_index: &mut u32,
+        prev_was_nonempty_text: &mut bool,
+        patches: &mut Vec<PatchOp>,
+    ) -> LiveNode {
+        match desired {
+            DesiredNode::Text { text } => {
+                let node_id = self.alloc_node_id();
+                if text.is_empty() {
+                    patches.push(PatchOp::BindNode {
+                        node_id,
+                        parent_id,
+                        child_index: *child_index,
+                        kind: BIND_EMPTY_TEXT,
+                        tag: String::new(),
+                        expected_child_count: 0,
+                    });
+                    *child_index = child_index.saturating_add(1);
+                    *prev_was_nonempty_text = false;
+                } else {
+                    if *prev_was_nonempty_text {
+                        // Skip the `<!--wt-->` comment separator emitted by `ssr.rs`.
+                        *child_index = child_index.saturating_add(1);
+                    }
+                    let expected_text = if text.contains('\0') {
+                        text.replace('\0', "\u{FFFD}")
+                    } else {
+                        text.clone()
+                    };
+                    patches.push(PatchOp::BindNode {
+                        node_id,
+                        parent_id,
+                        child_index: *child_index,
+                        kind: BIND_TEXT,
+                        tag: expected_text,
+                        expected_child_count: 0,
+                    });
+                    *child_index = child_index.saturating_add(1);
+                    *prev_was_nonempty_text = true;
+                }
+                LiveNode::Text { node_id, text }
+            }
+            DesiredNode::Element(el) => {
+                let DesiredElement {
+                    tag,
+                    is_svg,
+                    control_id,
+                    attrs,
+                    props,
+                    listeners,
+                    dialog_open,
+                    popover_open,
+                    focus_on_mount,
+                    observe,
+                    host,
+                    drag,
+                    children,
+                } = *el;
+                let node_id = self.alloc_node_id();
+                let is_textarea = !is_svg && tag.eq_ignore_ascii_case("textarea");
+                let is_void = !is_svg && crate::ssr::is_void_element(&tag);
+                let bind_node_pos = patches.len();
+                patches.push(PatchOp::BindNode {
+                    node_id,
+                    parent_id,
+                    child_index: *child_index,
+                    kind: if is_svg { BIND_SVG } else { BIND_ELEMENT },
+                    tag: tag.clone(),
+                    expected_child_count: if is_textarea { u32::MAX } else { 0 },
+                });
+                *child_index = child_index.saturating_add(1);
+                *prev_was_nonempty_text = false;
+
+                let has_external_op = attrs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("data-external-op"));
+                for (name, value) in &attrs {
+                    let needs_hydrate_attr = matches!(
+                        name.as_str(),
+                        "style"
+                            | "native:range"
+                            | "indeterminate"
+                            | "data-drag-source"
+                            | "data-drag-target"
+                            | "data-route-op"
+                            | "data-route-arg"
+                            | "data-external-op"
+                    ) || (has_external_op
+                        && name.eq_ignore_ascii_case("href"));
+                    if needs_hydrate_attr {
+                        patches.push(PatchOp::SetAttr {
+                            node_id,
+                            name: name.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                }
+
+                let mut live_listeners = FlatMap::new();
+                for pl in listeners {
+                    let lid = self.alloc_listener_id();
+                    self.listeners.insert(lid, pl.kind);
+                    patches.push(PatchOp::SetEventListener {
+                        node_id,
+                        event_name: pl.event_name.clone(),
+                        listener_id: lid,
+                        policy_flags: pl.policy_flags,
+                    });
+                    live_listeners.insert(pl.event_name, (lid, pl.policy_flags));
+                }
+                if !is_svg
+                    && tag.eq_ignore_ascii_case("img")
+                    && let Some((_, src_val)) =
+                        attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("src"))
+                {
+                    patches.push(PatchOp::SetAttr {
+                        node_id,
+                        name: "src".to_owned(),
+                        value: src_val.clone(),
+                    });
+                }
+                if let Some(d) = drag {
+                    if let Some(src) = d.source {
+                        self.drag_sources.insert(node_id, src);
+                    }
+                    if let Some(tgt) = d.target {
+                        self.drag_targets.insert(node_id, tgt);
+                    }
+                }
+
+                let skip_children = is_void || is_textarea;
+                let live_children = if skip_children {
+                    Vec::new()
+                } else {
+                    let mut inner_idx: u32 = 0;
+                    let mut inner_prev_text = false;
+                    let bound = self.hydrate_children(
+                        node_id,
+                        children,
+                        &mut inner_idx,
+                        &mut inner_prev_text,
+                        patches,
+                    );
+                    if let PatchOp::BindNode {
+                        expected_child_count,
+                        ..
+                    } = &mut patches[bind_node_pos]
+                    {
+                        *expected_child_count = inner_idx;
+                    }
+                    bound
+                };
+
+                if !is_svg
+                    && (tag.eq_ignore_ascii_case("select") || is_textarea)
+                    && let Some(val_prop) = props.get(&PropKey::Value)
+                {
+                    patches.push(PatchOp::SetProp {
+                        node_id,
+                        prop: val_prop.clone(),
+                    });
+                }
+
+                if let Some(open) = dialog_open {
+                    patches.push(PatchOp::SyncDialog {
+                        node_id,
+                        open,
+                        modal: true,
+                    });
+                }
+                if let Some(open) = popover_open {
+                    patches.push(PatchOp::SyncPopover { node_id, open });
+                }
+                if focus_on_mount {
+                    patches.push(PatchOp::FocusNode {
+                        node_id,
+                        prevent_scroll: true,
+                    });
+                }
+                let live_host = if let Some(h) = host {
+                    let lid = self.alloc_listener_id();
+                    self.listeners.insert(lid, h.event);
+                    patches.push(PatchOp::SyncHost {
+                        node_id,
+                        operation: h.operation.clone(),
+                        listener_id: lid,
+                        arg_json: h.arg_json.clone(),
+                    });
+                    Some((h.operation, lid, h.arg_json))
+                } else {
+                    None
+                };
+                let observe_snapshot = observe.map(|obs| obs.snapshot);
+
+                LiveNode::Element {
+                    node_id,
+                    tag,
+                    is_svg,
+                    control_id,
+                    attrs,
+                    props,
+                    listeners: live_listeners,
+                    dialog_open,
+                    popover_open,
+                    observe_snapshot,
+                    host: live_host,
+                    children: live_children,
+                }
+            }
+            DesiredNode::If { taken, children } => {
+                let live_children = self.hydrate_children(
+                    parent_id,
+                    children,
+                    child_index,
+                    prev_was_nonempty_text,
+                    patches,
+                );
+                LiveNode::If {
+                    taken,
+                    children: live_children,
+                }
+            }
+            DesiredNode::Group { children } => {
+                let live_children = self.hydrate_children(
+                    parent_id,
+                    children,
+                    child_index,
+                    prev_was_nonempty_text,
+                    patches,
+                );
+                LiveNode::Group {
+                    children: live_children,
+                }
+            }
+            DesiredNode::Each { rows } => {
+                let mut live_rows = Vec::with_capacity(rows.len());
+                for (key, nodes) in rows {
+                    let live = self.hydrate_children(
+                        parent_id,
+                        nodes,
+                        child_index,
+                        prev_was_nonempty_text,
+                        patches,
+                    );
+                    live_rows.push((key, live));
+                }
+                LiveNode::Each { rows: live_rows }
+            }
+        }
     }
 
     fn remove_node(&mut self, node: LiveNode, patches: &mut Vec<PatchOp>) {
@@ -932,6 +1520,7 @@ impl VdomEngine {
                     node_id,
                     tag: old_tag,
                     is_svg: old_svg,
+                    control_id: _,
                     attrs: old_attrs,
                     props: old_props,
                     listeners: mut old_listeners,
@@ -946,6 +1535,7 @@ impl VdomEngine {
                 let DesiredElement {
                     tag: new_tag,
                     is_svg: new_svg,
+                    control_id: new_control_id,
                     attrs: new_attrs,
                     props: new_props,
                     listeners: new_listeners,
@@ -1117,6 +1707,7 @@ impl VdomEngine {
                     node_id,
                     tag: new_tag,
                     is_svg: new_svg,
+                    control_id: new_control_id,
                     attrs: new_attrs,
                     props: new_props,
                     listeners: live_listeners,
@@ -1248,6 +1839,7 @@ fn eval_nodes(
     locals_snap: &mut Option<Arc<[(String, Value)]>>,
     scope_tag: &str,
     id_scope: &str,
+    radio_scope: &str,
     tree_path: &str,
     in_svg: bool,
     drag_disabled: bool,
@@ -1269,6 +1861,7 @@ fn eval_nodes(
             locals_snap,
             scope_tag,
             id_scope,
+            radio_scope,
             tree_path,
             in_svg,
             drag_disabled,
@@ -1293,6 +1886,7 @@ fn eval_node(
     locals_snap: &mut Option<Arc<[(String, Value)]>>,
     scope_tag: &str,
     id_scope: &str,
+    radio_scope: &str,
     tree_path: &str,
     in_svg: bool,
     drag_disabled: bool,
@@ -1547,7 +2141,12 @@ fn eval_node(
                     "popover" => {
                         popover_open = Some(val.as_bool().unwrap_or(false));
                     }
-                    "value" if matches!(tag.as_str(), "input" | "textarea" | "select") => {
+                    "value"
+                        if !is_svg
+                            && (tag.eq_ignore_ascii_case("input")
+                                || tag.eq_ignore_ascii_case("textarea")
+                                || tag.eq_ignore_ascii_case("select")) =>
+                    {
                         let s = if val.is_null() {
                             String::new()
                         } else {
@@ -1621,7 +2220,11 @@ fn eval_node(
                         decl.push_str(&param.unit);
                         style_vars.push(decl);
                     }
-                    other if other.eq_ignore_ascii_case("style") || other.starts_with("style:") => {
+                    other
+                        if other.eq_ignore_ascii_case("style")
+                            || (other.len() >= 6
+                                && other.as_bytes()[..6].eq_ignore_ascii_case(b"style:")) =>
+                    {
                         return Err("VALUE_REJECTED".to_owned());
                     }
                     _ => {
@@ -1797,6 +2400,47 @@ fn eval_node(
                             },
                         });
                     }
+                } else if property == "selected"
+                    && !is_svg
+                    && tag.eq_ignore_ascii_case("input")
+                    && attrs.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("type") && v.eq_ignore_ascii_case("radio")
+                    })
+                {
+                    let group_val = attrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("group"))
+                        .map(|(_, v)| v.clone());
+                    let has_name = attrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("name"));
+                    if let Some(group_val) = group_val
+                        && !has_name
+                    {
+                        attrs.insert(
+                            "name".to_owned(),
+                            scope_local_id(dom_prefix, actor_idx, radio_scope, &group_val),
+                        );
+                    }
+                    let opt_val = attrs
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("option"))
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    attrs.insert("value".to_owned(), opt_val.clone());
+                    let is_checked = !cur_val.is_null() && cur_val.to_display_string() == opt_val;
+                    props.insert(PropKey::Checked, PropValue::Checked(is_checked));
+                    if !explicit_events.contains("input") {
+                        pending_listeners.push(PendingListener {
+                            event_name: "input".to_owned(),
+                            policy_flags: POLICY_INPUT_BINDING,
+                            kind: ListenerKind::FieldBind {
+                                actor_idx,
+                                scope: target_scope,
+                                property: property.clone(),
+                                path: path.clone(),
+                                locals: snapshot_locals(locals, locals_snap),
+                            },
+                        });
+                    }
                 } else {
                     let s = if cur_val.is_null() {
                         String::new()
@@ -1804,7 +2448,11 @@ fn eval_node(
                         cur_val.to_display_string()
                     };
                     props.insert(PropKey::Value, PropValue::Value(s));
-                    let bind_ev = if tag == "select" { "change" } else { "input" };
+                    let bind_ev = if !is_svg && tag.eq_ignore_ascii_case("select") {
+                        "change"
+                    } else {
+                        "input"
+                    };
                     if !explicit_events.contains(bind_ev) {
                         pending_listeners.push(PendingListener {
                             event_name: bind_ev.to_owned(),
@@ -1858,6 +2506,12 @@ fn eval_node(
             };
 
             let elem_tree_path = push_tree_segment(tree_path, 'n', sibling_idx as u64);
+            let control_id = build_control_id(actor_idx, &elem_tree_path, tag, is_svg, &attrs);
+            let child_radio_scope = if !is_svg && tag.eq_ignore_ascii_case("form") {
+                elem_tree_path.as_str()
+            } else {
+                radio_scope
+            };
             let child_desired = eval_nodes(
                 vm,
                 dom_prefix,
@@ -1867,6 +2521,7 @@ fn eval_node(
                 locals_snap,
                 scope_tag,
                 id_scope,
+                child_radio_scope,
                 &elem_tree_path,
                 is_svg,
                 local_drag_disabled,
@@ -1880,6 +2535,7 @@ fn eval_node(
             Ok(DesiredNode::Element(Box::new(DesiredElement {
                 tag: tag.clone(),
                 is_svg,
+                control_id,
                 attrs,
                 props,
                 listeners: pending_listeners,
@@ -1939,6 +2595,7 @@ fn eval_node(
                 &mut branch_snap,
                 &branch_path,
                 id_scope,
+                radio_scope,
                 &branch_tree_path,
                 in_svg,
                 drag_disabled,
@@ -2042,6 +2699,7 @@ fn eval_node(
                     &mut row_snap,
                     &row_path,
                     &row_tree_path,
+                    radio_scope,
                     &row_tree_path,
                     in_svg,
                     drag_disabled,
@@ -2068,6 +2726,7 @@ fn eval_node(
                     locals_snap,
                     scope_tag,
                     &frag_tree_path,
+                    radio_scope,
                     &frag_tree_path,
                     in_svg,
                     drag_disabled,
@@ -2165,6 +2824,7 @@ fn eval_node(
                 &scope_path,
                 &child_tree_path,
                 &child_tree_path,
+                &child_tree_path,
                 in_svg,
                 drag_disabled,
                 derived_cache,
@@ -2190,6 +2850,7 @@ fn eval_node(
                     locals_snap,
                     scope_tag,
                     id_scope,
+                    radio_scope,
                     &slot_tree_path,
                     in_svg,
                     drag_disabled,
@@ -2275,6 +2936,7 @@ fn eval_node(
             Ok(DesiredNode::Element(Box::new(DesiredElement {
                 tag: "div".to_owned(),
                 is_svg: false,
+                control_id: None,
                 attrs,
                 props: FlatMap::new(),
                 listeners: Vec::new(),
@@ -2455,6 +3117,61 @@ fn is_svg_element_tag(tag: &str) -> bool {
             | "clipPath"
             | "marker"
     )
+}
+
+fn build_control_id(
+    actor_idx: usize,
+    elem_tree_path: &str,
+    tag: &str,
+    is_svg: bool,
+    attrs: &FlatMap<String, String>,
+) -> Option<Box<str>> {
+    if is_svg {
+        return None;
+    }
+    let is_input = tag.eq_ignore_ascii_case("input");
+    let is_control =
+        is_input || tag.eq_ignore_ascii_case("textarea") || tag.eq_ignore_ascii_case("select");
+    if !is_control {
+        return None;
+    }
+    let mut cid = String::with_capacity(elem_tree_path.len() + 24);
+    cid.push('a');
+    push_u64(&mut cid, actor_idx as u64);
+    cid.push('/');
+    cid.push_str(elem_tree_path);
+    if is_input {
+        let input_type = attrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("type"))
+            .map(|(_, v)| v.to_ascii_lowercase())
+            .unwrap_or_else(|| "text".to_owned());
+        cid.push_str("|t=");
+        cid.push_str(&input_type);
+        if input_type == "radio" {
+            if let Some((_, name)) = attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("name") || k.eq_ignore_ascii_case("group"))
+            {
+                cid.push_str("|n=");
+                cid.push_str(name);
+            }
+            if let Some((_, val)) = attrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("option") || k.eq_ignore_ascii_case("value"))
+            {
+                cid.push_str("|v=");
+                cid.push_str(val);
+            }
+        }
+    }
+    if let Some((_, id)) = attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("id"))
+        && !id.is_empty()
+    {
+        cid.push_str("|id=");
+        cid.push_str(id);
+    }
+    Some(cid.into_boxed_str())
 }
 
 fn push_tree_segment(base: &str, kind: char, index: u64) -> String {

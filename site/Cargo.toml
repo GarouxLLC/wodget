@@ -12,6 +12,7 @@ description = "Builds the Wodget website and its Wodget site app"
 # other two crates are already pinned by the compiler at these exact versions.
 [dependencies]
 wodget = { path = ".." }
+wodget-ssr = { path = "../crates/wodget-ssr" }
 serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
 sha2 = "=0.10.9"
 
