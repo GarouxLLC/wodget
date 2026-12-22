@@ -323,11 +323,20 @@ fn prerendered_app_pages_embed_ssr_html_replay_and_pass_link_check() {
             replay_json: Some(r#"[{"effect_id":1,"actor":0,"op":"location","body":"{}","kind":"ok","payload":"{\"route\":{\"tag\":\"Home\",\"value\":null}}"}]"#.to_owned()),
         },
     );
+    d.app.prerendered.insert(
+        "playground.html".to_owned(),
+        PrerenderedRoute {
+            dom_prefix: "wm-site".to_owned(),
+            root_html: r#"<div data-actor-root="site" data-wodget-slot="a0"><section><h1>Playground</h1></section></div>"#.to_owned(),
+            replay_json: Some(r#"[{"effect_id":1,"actor":0,"op":"location","body":"{}","kind":"ok","payload":"{\"route\":{\"tag\":\"Playground\",\"value\":{\"example\":null}}}"}]"#.to_owned()),
+        },
+    );
     let mut opts = options(None);
     opts.base = "/wodget/".to_owned();
     let site = site::build(&repository(), &opts, &d).unwrap_or_else(|e| panic!("{e}"));
     assert!(site.files.contains_key("app/stream-swap.mjs"));
     let index = text(&site, "index.html");
+    assert!(index.contains(r#"<link rel="preload" href="/wodget/app/manifest.json" as="fetch""#));
     assert!(index.contains(r#"<link rel="preload" href="/wodget/app/app.wir" as="fetch""#));
     assert!(index.contains(
         r#"<link rel="preload" href="/wodget/runtime/actor_wasm_runtime_core.wasm" as="fetch""#
@@ -335,13 +344,17 @@ fn prerendered_app_pages_embed_ssr_html_replay_and_pass_link_check() {
     assert!(index.contains(
         r#"<link rel="preload" href="/wodget/runtime/fetch_broker_wasm.wasm" as="fetch""#
     ));
-    assert!(index.contains(r#"<script src="/wodget/app/stream-swap.mjs"></script>"#));
+    assert!(!index.contains(r#"<script src="/wodget/app/stream-swap.mjs"></script>"#));
     assert!(index.contains(
         r#"<main id="app" class="workspace" data-wodget-ssr="true" data-wodget-dom-prefix="wm-site"><div data-actor-root="site" data-wodget-slot="a0">"#
     ));
     assert!(index.contains(r#"<script type="application/json" data-wodget-replay="wm-site">"#));
     assert!(index.contains("script-src 'self' 'wasm-unsafe-eval'"));
     assert!(!index.contains("'unsafe-inline'"));
+    let playground = text(&site, "playground.html");
+    assert!(playground.contains(r#"<script src="/wodget/app/stream-swap.mjs"></script>"#));
     let host_js = text(&site, "host.js");
     assert!(host_js.contains("PopStateEvent('popstate')"));
+    assert!(host_js.contains("credentials: 'same-origin'"));
+    assert!(!host_js.contains("credentials: 'omit'"));
 }

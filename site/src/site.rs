@@ -1768,7 +1768,12 @@ impl Builder<'_> {
             }
         };
         let prerendered = app.prerendered.get(page_output);
-        let swap_script = if prerendered.is_some() && app.files.contains_key("stream-swap.mjs") {
+        let needs_prehydrate_capture =
+            page_output == "playground.html" || page_output.starts_with("component/");
+        let swap_script = if prerendered.is_some()
+            && needs_prehydrate_capture
+            && app.files.contains_key("stream-swap.mjs")
+        {
             format!("\n<script src=\"{base}app/stream-swap.mjs\"></script>")
         } else {
             String::new()
@@ -1794,7 +1799,7 @@ impl Builder<'_> {
             ),
         };
         Ok(format!(
-            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"preload\" href=\"{base}app/app.wir\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/{actor_wasm_file}\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/fetch_broker_wasm.wasm\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">{swap_script}\n<script src=\"{base}assets/chrome.js\" defer></script>\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n{main_html}\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>{replay_script}\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"{APP_CSP}\">\n<title>Wodget</title>\n<meta name=\"description\" content=\"Wodget lets your agents build user interfaces with verifiable security properties: capabilities separate APIs and third-party assets from presentation, and compiler-verified flow contracts control sensitive data.\">\n<link rel=\"icon\" href=\"{base}assets/mark.svg\" type=\"image/svg+xml\">\n<link rel=\"modulepreload\" href=\"{base}app/dom-shell.mjs\">\n<link rel=\"modulepreload\" href=\"{base}host/provider.mjs\">\n<link rel=\"preload\" href=\"{base}app/manifest.json\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}app/app.wir\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/{actor_wasm_file}\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"preload\" href=\"{base}runtime/fetch_broker_wasm.wasm\" as=\"fetch\" crossorigin=\"anonymous\">\n<link rel=\"stylesheet\" href=\"{base}app/app.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/host.css\">\n<link rel=\"stylesheet\" href=\"{base}assets/chrome.css\">{swap_script}\n<script src=\"{base}assets/chrome.js\" defer></script>\n<script src=\"{base}assets/search.js\" defer></script>\n</head>\n<body>\n{}\n<noscript><p class=\"host-noscript\">This page is a Wodget program and needs JavaScript. The <a href=\"{base}{OVERVIEW_OUTPUT}\">static overview</a> and the <a href=\"{base}docs/index.html\">developer guide</a> work without it.</p></noscript>\n{main_html}\n{}\n<aside id=\"preview-panel\" class=\"preview-panel\" aria-label=\"Program preview\" hidden><div class=\"preview-bar\"><span>Preview, sandboxed with no network access</span><button id=\"preview-close\" type=\"button\">Close</button></div><div id=\"preview-slot\" class=\"preview-slot\"></div></aside>{replay_script}\n<script src=\"{base}host.js\"></script>\n</body>\n</html>\n",
             self.header(base, current, "app"),
             self.footer(base),
         ))
@@ -1888,11 +1893,13 @@ impl Builder<'_> {
       mounted = null;
     }}
   }});
+  // Use `credentials: 'same-origin'` so fetches match `<link rel="preload" as="fetch" crossorigin="anonymous">`
+  // cache keys and reuse preloaded WASM/WIR bytes without duplicate downloads.
   function compileWasmUrl(url) {{
-    const req = fetch(url, {{ credentials: 'omit' }});
+    const req = fetch(url, {{ credentials: 'same-origin' }});
     if (typeof WebAssembly.compileStreaming === 'function') {{
       return WebAssembly.compileStreaming(req).catch(function () {{
-        return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+        return fetch(url, {{ credentials: 'same-origin' }}).then(function (r) {{
           if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
           return r.arrayBuffer();
         }}).then(WebAssembly.compile);
@@ -1904,13 +1911,13 @@ impl Builder<'_> {
     }}).then(WebAssembly.compile);
   }}
   function fetchJson(url) {{
-    return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+    return fetch(url, {{ credentials: 'same-origin' }}).then(function (r) {{
       if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
       return r.json();
     }});
   }}
   function fetchBytes(url) {{
-    return fetch(url, {{ credentials: 'omit' }}).then(function (r) {{
+    return fetch(url, {{ credentials: 'same-origin' }}).then(function (r) {{
       if (!r.ok) throw new Error('failed to fetch ' + url + ': HTTP ' + r.status);
       return r.arrayBuffer();
     }}).then(function (buf) {{ return new Uint8Array(buf); }});
