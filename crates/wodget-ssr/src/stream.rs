@@ -794,7 +794,8 @@ impl SsrBundle {
     /// browser DOM shell includes in-place SSR hydration instead of appending
     /// duplicate CSR actor roots.
     pub fn supports_ssr_streaming(&self) -> bool {
-        self.manifest.dom_shell_features.has_hydration && self.dom_shell_mjs.contains("hydrateSsr")
+        self.manifest.dom_shell_features.has_hydration
+            && self.dom_shell_mjs.contains("actor_hydrate_prepare")
     }
 
     /// Rejects CSR-only bundles compiled without `--enable-ssr`.

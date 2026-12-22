@@ -525,8 +525,28 @@ if (typeof document !== 'undefined') {
 
 /// Emits the standalone CSP-safe classic script `stream-swap.mjs` (loaded
 /// synchronously in `<head>` before `<body>` so pre-hydration edit capture is
-/// guaranteed live before any control becomes interactive).
+/// guaranteed live before any control becomes interactive), minified by
+/// default when the `minify-js` crate feature is active.
 pub fn emit_stream_swap_mjs() -> String {
+    emit_stream_swap_mjs_with_options(true)
+}
+
+/// Emits `stream-swap.mjs`, optionally minified.
+pub fn emit_stream_swap_mjs_with_options(minify: bool) -> String {
+    #[cfg(feature = "minify-js")]
+    if minify {
+        static CACHE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return CACHE
+            .get_or_init(|| super::minify_js(&emit_stream_swap_mjs_unminified(), false))
+            .clone();
+    }
+    #[cfg(not(feature = "minify-js"))]
+    let _ = minify;
+    emit_stream_swap_mjs_unminified()
+}
+
+/// Emits the readable, unminified `stream-swap.mjs` classic script.
+pub fn emit_stream_swap_mjs_unminified() -> String {
     let mut out =
         String::with_capacity(SHARED_PREHYDRATE_JOURNAL_JS.len() + STREAM_SWAP_MJS_BODY.len() + 36);
     out.push_str("(() => {\n'use strict';\n");

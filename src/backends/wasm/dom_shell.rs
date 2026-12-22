@@ -22,7 +22,9 @@ mod stream_swap;
 mod tile_map;
 mod timers;
 
-pub use stream_swap::emit_stream_swap_mjs;
+pub use stream_swap::{
+    emit_stream_swap_mjs, emit_stream_swap_mjs_unminified, emit_stream_swap_mjs_with_options,
+};
 
 use crate::{
     backends::{wasm::manifest::DerivedBroker, web::navigation},
@@ -30,9 +32,14 @@ use crate::{
     ir,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "minify-js")]
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
 /// Exact adapter feature set required by a compiled Wodget WASM application.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DomShellFeatures {
     pub has_drag: bool,
     pub has_canvas: bool,
@@ -186,9 +193,77 @@ fn scan_nodes(nodes: &[ir::Node], features: &mut DomShellFeatures) {
     }
 }
 
+/// Minifies emitted JavaScript (`dom-shell.mjs` or `stream-swap.mjs`) using
+/// Oxc's spec-compliant parser, compressor, mangler, and minified codegen.
+///
+/// When the `minify-js` crate feature is disabled (for example in the browser
+/// `wodget-wasm` compiler), returns `source` unchanged.
+#[cfg(feature = "minify-js")]
+pub(crate) fn minify_js(source: &str, is_module: bool) -> String {
+    use oxc_allocator::Allocator;
+    use oxc_codegen::{Codegen, CodegenOptions};
+    use oxc_minifier::{Minifier, MinifierOptions};
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    let allocator = Allocator::default();
+    let source_type = if is_module {
+        SourceType::mjs()
+    } else {
+        SourceType::default().with_script(true)
+    };
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    debug_assert!(
+        parsed.errors.is_empty(),
+        "emitted JS failed Oxc parse before minification: {:?}",
+        parsed.errors
+    );
+    if !parsed.errors.is_empty() {
+        return source.to_owned();
+    }
+    let mut program = parsed.program;
+    let ret = Minifier::new(MinifierOptions::default()).build(&allocator, &mut program);
+    Codegen::new()
+        .with_options(CodegenOptions::minify())
+        .with_scoping(ret.scoping)
+        .build(&program)
+        .code
+}
+
 /// Emits the deterministic ES module source for `dom-shell.mjs` containing
-/// ONLY the adapter chunks enabled in `features`.
+/// ONLY the adapter chunks enabled in `features`, minified by default when
+/// the `minify-js` crate feature is active.
 pub fn emit_for(features: DomShellFeatures) -> String {
+    emit_for_with_options(features, true)
+}
+
+/// Emits the deterministic ES module source for `dom-shell.mjs` containing
+/// ONLY the adapter chunks enabled in `features`, optionally minified.
+pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String {
+    #[cfg(feature = "minify-js")]
+    if minify {
+        static CACHE: OnceLock<Mutex<HashMap<DomShellFeatures, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(cached) = guard.get(&features)
+        {
+            return cached.clone();
+        }
+        let raw = emit_for_unminified(features);
+        let minified = minify_js(&raw, true);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(features, minified.clone());
+        }
+        return minified;
+    }
+    #[cfg(not(feature = "minify-js"))]
+    let _ = minify;
+    emit_for_unminified(features)
+}
+
+/// Emits the readable, unminified ES module source for `dom-shell.mjs`
+/// containing ONLY the adapter chunks enabled in `features`.
+pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     let mut out = String::with_capacity(32 * 1024);
 
     // 1. Top-level helpers
@@ -498,6 +573,11 @@ pub fn emit_all() -> String {
     emit_for(DomShellFeatures::all())
 }
 
+/// Emits the readable, unminified ES module source for `dom-shell.mjs` with every adapter enabled.
+pub fn emit_all_unminified() -> String {
+    emit_for_unminified(DomShellFeatures::all())
+}
+
 /// Backwards-compatible alias for [`emit_all`].
 pub fn emit() -> String {
     emit_all()
@@ -550,16 +630,48 @@ mod tests {
             },
         ];
         for features in cases {
-            let src = emit_for(features);
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
             let allocator = oxc_allocator::Allocator::default();
             let parsed =
                 oxc_parser::Parser::new(&allocator, &src, oxc_span::SourceType::mjs()).parse();
             assert!(
                 parsed.errors.is_empty(),
-                "dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                "unminified dom-shell.mjs failed ES module parse for {features:?}: {:?}",
                 parsed.errors
             );
+            let min_allocator = oxc_allocator::Allocator::default();
+            let min_parsed =
+                oxc_parser::Parser::new(&min_allocator, &min_src, oxc_span::SourceType::mjs())
+                    .parse();
+            assert!(
+                min_parsed.errors.is_empty(),
+                "minified dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                min_parsed.errors
+            );
+            assert!(
+                min_src.contains("export async function mount("),
+                "minified dom-shell.mjs must preserve exported mount() signature for {features:?}"
+            );
+            #[cfg(feature = "minify-js")]
+            {
+                assert!(
+                    min_src.len() < src.len(),
+                    "minified dom-shell.mjs ({}) should be smaller than unminified ({}) for {features:?}",
+                    min_src.len(),
+                    src.len()
+                );
+                assert_eq!(
+                    min_src,
+                    emit_for(features),
+                    "minified dom-shell.mjs must be deterministic"
+                );
+            }
             if features.has_hydration {
+                assert!(
+                    min_src.contains("HydrationMismatchError"),
+                    "minified hydration dom-shell.mjs must preserve HydrationMismatchError"
+                );
                 assert!(src.contains("op === 14"), "missing OP_BIND_ROOT");
                 assert!(src.contains("op === 15"), "missing OP_BIND_NODE");
                 assert!(
@@ -638,19 +750,32 @@ mod tests {
 
     #[test]
     fn emitted_stream_swap_parses_cleanly_as_es_module_and_is_csp_safe() {
-        let src = emit_stream_swap_mjs();
-        for source_type in [
-            oxc_span::SourceType::default().with_script(true),
-            oxc_span::SourceType::mjs(),
-        ] {
-            let allocator = oxc_allocator::Allocator::default();
-            let parsed = oxc_parser::Parser::new(&allocator, &src, source_type).parse();
-            assert!(
-                parsed.errors.is_empty(),
-                "stream-swap.mjs failed parse ({source_type:?}): {:?}",
-                parsed.errors
-            );
+        let src = emit_stream_swap_mjs_unminified();
+        let min_src = emit_stream_swap_mjs();
+        for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+            for source_type in [
+                oxc_span::SourceType::default().with_script(true),
+                oxc_span::SourceType::mjs(),
+            ] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed = oxc_parser::Parser::new(&allocator, code, source_type).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} stream-swap.mjs failed parse ({source_type:?}): {:?}",
+                    parsed.errors
+                );
+            }
         }
+        #[cfg(feature = "minify-js")]
+        assert!(
+            min_src.len() < src.len(),
+            "minified stream-swap.mjs ({}) should be smaller than unminified ({})",
+            min_src.len(),
+            src.len()
+        );
+        assert!(min_src.contains("__WODGET_PREHYDRATE_JOURNAL__"));
+        assert!(min_src.contains("__WODGET_FLUSH_SWAPS__"));
+        assert!(min_src.contains("__WODGET_STOP_STREAM_SWAP__"));
         assert!(src.contains("function flushPendingSwaps("));
         assert!(src.contains("__WODGET_PREHYDRATE_JOURNAL__"));
         assert!(src.contains("__WODGET_FLUSH_SWAPS__"));

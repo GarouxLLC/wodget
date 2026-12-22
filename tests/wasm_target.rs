@@ -61,29 +61,32 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn strip_js_comments(source: &str) -> String {
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse();
+    if !parsed.errors.is_empty() {
+        return source.to_owned();
+    }
     let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '/' && chars.peek() == Some(&'/') {
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    out.push('\n');
-                    break;
-                }
-            }
-        } else if c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
+    let mut cursor = 0usize;
+    for comment in &parsed.program.comments {
+        let start = comment.span.start as usize;
+        let end = comment.span.end as usize;
+        if start >= cursor && end <= source.len() {
+            out.push_str(&source[cursor..start]);
+            cursor = end;
         }
     }
+    out.push_str(&source[cursor..]);
     out
+}
+
+/// Emit options for white-box source-audit tests that assert on exact readable
+/// internal JS variable/function declarations prior to Oxc minification.
+fn unminified_options() -> WasmEmitOptions {
+    WasmEmitOptions {
+        minify_js: false,
+        ..WasmEmitOptions::default()
+    }
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -960,7 +963,7 @@ fn finding_1_canonical_request_binds_header_names_and_enforces_redirect_error() 
         DUAL_CAP_SOURCE,
         &policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile wasm");
 
@@ -1185,7 +1188,7 @@ app "Two Actor Policy Isolation" {
         source,
         &strict_policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile two-actor app");
 
@@ -1340,7 +1343,7 @@ app "Two Actor Policy Isolation" {
         source,
         &wider_policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile with wider operator policy");
     assert_eq!(wider_bundle.broker_policy.declared.len(), 3);
@@ -1370,7 +1373,7 @@ fn finding_3_wire_get_empty_body_and_full_wire_plan_lowering() {
         &p4_source,
         &p4_policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile p4-company with Wire GET + Wire PATCH");
 
@@ -1631,7 +1634,7 @@ app "Wire Query Param" {
         wire_query_src,
         &wire_query_pol,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile wire query param");
     let q_route = &q_bundle.manifest.routes[0];
@@ -1673,7 +1676,7 @@ fn finding_4_and_8_dispatched_mutation_unknown_outcome_and_unhandled_rejection_g
         DUAL_CAP_SOURCE,
         &policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile wasm");
     let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
@@ -1916,7 +1919,7 @@ app "Neutral Confined WASM" {
 
     let options = WasmEmitOptions {
         neutral_plans: checked_plans,
-        ..WasmEmitOptions::default()
+        ..unminified_options()
     };
     let bundle = compile_wasm_neutral(
         source,
@@ -2210,13 +2213,8 @@ app "WIR v5 TypeSpec & AssetBase" {
 }"#,
     )
     .unwrap();
-    let bundle = compile_wasm(
-        source,
-        &policy,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile WIR v5 app");
+    let bundle = compile_wasm(source, &policy, Profile::Legacy, &unminified_options())
+        .expect("compile WIR v5 app");
 
     // Parse WIR1 v7 header, StringTable, scalars, and operations section byte-for-byte!
     let wir = &bundle.app_wir;
@@ -2680,7 +2678,7 @@ app "Pass2 Distinct Origins" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile multi-origin neutral app");
@@ -2870,7 +2868,7 @@ app "Pass2 Transport Plan Check" {
         Profile::Legacy,
         &inputs,
         &approval,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .err()
     .expect("missing neutral plan must fail closed");
@@ -2913,7 +2911,7 @@ app "Pass2 Transport Plan Check" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: BTreeMap::from([(expected_digest, other_plan)]),
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .err()
@@ -2940,7 +2938,7 @@ app "Pass2 Local Only" {
         Profile::Legacy,
         &local_inputs,
         &local_approval,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("local-only neutral capability compiles without transport plans");
 
@@ -3109,7 +3107,7 @@ app "Pass2 Strict Trust Dispatch" {
         Profile::Legacy,
         &wasm_inputs,
         &wasm_approval,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile confined_wasm bundle");
     let wasm_shell = strip_js_comments(&wasm_bundle.dom_shell_mjs);
@@ -3141,7 +3139,7 @@ app "Pass2 Strict Trust Dispatch" {
         Profile::Legacy,
         &js_inputs,
         &js_approval,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile trusted_host bundle");
     assert!(js_bundle.manifest.dom_shell_features.has_js_caps);
@@ -3156,7 +3154,7 @@ app "Pass2 Strict Trust Dispatch" {
         Profile::Legacy,
         &ca_inputs,
         &ca_approval,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .err()
     .expect("confined_adapter must be rejected on WASM target");
@@ -3170,7 +3168,7 @@ fn pass2_finding_4_mediated_js_fetch_single_absolute_url_and_strict_path_segment
         DUAL_CAP_SOURCE,
         &policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile wasm");
     // Inspect raw dom_shell_mjs (strip_js_comments treats '//' inside string literals as comments).
@@ -3248,7 +3246,7 @@ app "Pass2 Query And Budgets" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile small-budget neutral app");
@@ -3426,13 +3424,8 @@ app "Pass2 Wire Small Budget" {
 }"#,
     )
     .unwrap();
-    let wire_bundle = compile_wasm(
-        wire_src,
-        &wire_pol,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile wire small budget");
+    let wire_bundle = compile_wasm(wire_src, &wire_pol, Profile::Legacy, &unminified_options())
+        .expect("compile wire small budget");
     assert_eq!(wire_bundle.manifest.routes[0].request_bytes, 96);
     assert_eq!(wire_bundle.broker_plans[0].request_bytes, 96);
     assert_eq!(wire_bundle.manifest.routes[0].response_bytes, 256);
@@ -3541,7 +3534,7 @@ app "Pass2 External Link Install Validation" {
 }"#,
     )
     .unwrap();
-    let bundle = compile_wasm(source, &policy, Profile::Uix1, &WasmEmitOptions::default())
+    let bundle = compile_wasm(source, &policy, Profile::Uix1, &unminified_options())
         .expect("compile external link app");
     assert!(bundle.manifest.dom_shell_features.has_clipboard_print);
     let shell_code = strip_js_comments(&bundle.dom_shell_mjs);
@@ -3611,7 +3604,7 @@ app "Pass3 Finding1 Neutral Query" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile neutral required query app");
@@ -3688,13 +3681,8 @@ app "Pass3 Finding1 Wire Optional Query" {
 }"#,
     )
     .unwrap();
-    let wire_bundle = compile_wasm(
-        wire_src,
-        &wire_pol,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile wire optional query app");
+    let wire_bundle = compile_wasm(wire_src, &wire_pol, Profile::Legacy, &unminified_options())
+        .expect("compile wire optional query app");
 
     let w_route = &wire_bundle.manifest.routes[0];
     assert_eq!(
@@ -3942,7 +3930,7 @@ app "Pass3 Finding2 Neutral Evaluator" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile neutral evaluator + stream app");
@@ -4074,13 +4062,8 @@ app "Pass3 Finding3 Actor Scoped Links" {
 }"#,
     )
     .expect("parse two-actor link policy");
-    let bundle = compile_wasm(
-        source,
-        &policy,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile two-actor link app");
+    let bundle = compile_wasm(source, &policy, Profile::Legacy, &unminified_options())
+        .expect("compile two-actor link app");
 
     let idx_a = bundle
         .manifest
@@ -4105,7 +4088,7 @@ app "Pass3 Finding3 Actor Scoped Links" {
     );
 
     // Inspect full dom-shell.mjs document link policy & resolution wiring.
-    let full_shell = strip_js_comments(&dom_shell::emit_all());
+    let full_shell = strip_js_comments(&dom_shell::emit_all_unminified());
     assert!(full_shell.contains("function actorAllowedHostOps(actorIdx)"));
     assert!(full_shell.contains("function buildLinkPolicy(actorIdx)"));
     assert!(full_shell.contains("const allowedOps = actorAllowedHostOps(actorIdx);"));
@@ -4144,7 +4127,7 @@ app "Pass3 Finding4 No ConfinedAdapter" {
         Profile::Legacy,
         &ca_inputs,
         &ca_approval,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .err()
     .expect("Trust::ConfinedAdapter must be rejected at compile time on WASM target");
@@ -4153,7 +4136,7 @@ app "Pass3 Finding4 No ConfinedAdapter" {
 
     // Even if a tampered manifest arrives at runtime with approvedTrust === 'confined_adapter',
     // dom-shell.mjs fails closed (blockedAttacks += 1, deliverError 'denied') without calling runJsCapability.
-    let shell_code = strip_js_comments(&dom_shell::emit_all());
+    let shell_code = strip_js_comments(&dom_shell::emit_all_unminified());
     let ca_branch = shell_code
         .find("} else if (approvedTrust === 'confined_adapter') {")
         .expect("explicit fail-closed confined_adapter branch");
@@ -4181,7 +4164,7 @@ fn pass3_finding_5_wire_v2_delivers_raw_json_via_deliver_tagged_json_without_js_
         &p4_source,
         &p4_policy,
         Profile::Legacy,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile Wire v2 app");
 
@@ -4286,13 +4269,8 @@ app "Pass3 Finding6 Actor Preferences" {
 }"#,
     )
     .expect("parse preference policy");
-    let bundle = compile_wasm(
-        source,
-        &policy,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile two-actor preference app");
+    let bundle = compile_wasm(source, &policy, Profile::Legacy, &unminified_options())
+        .expect("compile two-actor preference app");
 
     assert_eq!(
         bundle.manifest.actor_names,
@@ -4341,7 +4319,7 @@ app "Pass3 Finding6 Actor Preferences" {
 
 #[test]
 fn pass3_finding_7_verify_wasm_capability_snapshots_bytes_before_hashing() {
-    let shell_code = strip_js_comments(&dom_shell::emit_all());
+    let shell_code = strip_js_comments(&dom_shell::emit_all_unminified());
     let fn_start = shell_code
         .find("export async function verifyWasmCapability(spec)")
         .expect("verifyWasmCapability");
@@ -4393,7 +4371,7 @@ app "Pass3 Finding9 Source Pin Inventory" {
         &approval,
         &WasmEmitOptions {
             source_pins: Some(stale_pins.to_owned()),
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile with stale pins");
@@ -4419,7 +4397,7 @@ app "Pass3 Finding9 Source Pin Inventory" {
         &approval,
         &WasmEmitOptions {
             source_pins: Some("not valid json".to_owned()),
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile with malformed pins");
@@ -4442,7 +4420,7 @@ app "Pass3 Finding9 Source Pin Inventory" {
         Profile::Legacy,
         &inputs,
         &approval,
-        &WasmEmitOptions::default(),
+        &unminified_options(),
     )
     .expect("compile with default pins");
     let prog = wodget::parser::parse(source).expect("parse");
@@ -4487,7 +4465,7 @@ app "Pure State Pin Check" {
         Profile::Legacy,
         &WasmEmitOptions {
             source_pins: Some(stale_pins.to_owned()),
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile pure state app with stale pins");
@@ -4552,7 +4530,7 @@ app "Pass4 Item1 Preload" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile neutral preload app");
@@ -4613,7 +4591,7 @@ app "Pass4 Item2 Broker Lifecycle" {
 }"#,
     )
     .unwrap();
-    let bundle = compile_wasm(source, &pol, Profile::Legacy, &WasmEmitOptions::default())
+    let bundle = compile_wasm(source, &pol, Profile::Legacy, &unminified_options())
         .expect("compile broker lifecycle app");
     let shell = strip_js_comments(&bundle.dom_shell_mjs);
 
@@ -4798,13 +4776,8 @@ app "Pass4 Item3 Wire Required And Optional Query" {
 }"#,
     )
     .unwrap();
-    let bundle = compile_wasm(
-        wire_src,
-        &wire_pol,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile wire required+optional query app");
+    let bundle = compile_wasm(wire_src, &wire_pol, Profile::Legacy, &unminified_options())
+        .expect("compile wire required+optional query app");
 
     let route = &bundle.manifest.routes[0];
     assert_eq!(
@@ -4973,7 +4946,7 @@ app "Pass4 Item4 Empty Grants" {
         r#"{"schema_version":3,"data":{},"capabilities":{},"records":{},"providers":{},"operations":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
     )
     .unwrap();
-    let bundle = compile_wasm(source, &pol, Profile::Legacy, &WasmEmitOptions::default())
+    let bundle = compile_wasm(source, &pol, Profile::Legacy, &unminified_options())
         .expect("compile zero-grant app");
 
     // Emitted manifest.json MUST explicitly serialize empty grant arrays (never omit them).
@@ -5091,7 +5064,7 @@ app "Pass4 Item5 Neutral Stream Hash And Typed Completion" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile neutral stream body_sha256 app");
@@ -5229,7 +5202,7 @@ app "Pass5 Finding1 Exact Neutral Request And Response Budgets" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile pass5 finding 1 bundle");
@@ -5242,7 +5215,7 @@ app "Pass5 Finding1 Exact Neutral Request And Response Budgets" {
         Some(wodget::limits::provider_headers())
     );
 
-    let full_shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let full_shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
     // Request byte budget charges serialized absolute URL + headers + body across all 3 paths.
     assert!(full_shell.contains("function checkRequestByteBudget(canonical, route)"));
     assert!(full_shell.contains("enc.encode(canonical.url).byteLength"));
@@ -5350,7 +5323,7 @@ app "Pass5 Finding2 Stream EOF And Staging Splitting" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: plans,
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile pass5 finding 2 bundle");
@@ -5381,7 +5354,7 @@ app "Pass5 Finding2 Stream EOF And Staging Splitting" {
 
 #[test]
 fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallback() {
-    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
     assert!(shell.contains("function decodeStrictCapFailure(outBytes)"));
     assert!(shell.contains("typeof parsed.code !== 'string'"));
     assert!(shell.contains("parsed.code.length === 0"));
@@ -5415,7 +5388,7 @@ fn pass5_finding_3_strict_cap_on_response_failure_decoding_no_unavailable_fallba
 
 #[test]
 fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception() {
-    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
 
     // 1. WASM stream non-2xx neutral path must NOT synthesize httpRefusalCode/unavailable
     //    and MUST fail closed immediately if cap_on_response is not a function.
@@ -5466,7 +5439,7 @@ fn pass6_finding_1_require_typed_failure_on_wasm_stream_non2xx_and_js_exception(
 
 #[test]
 fn pass6_finding_2_non2xx_neutral_stream_enforces_staging_and_chunk_limits() {
-    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
 
     assert!(
         shell.contains(
@@ -5584,13 +5557,8 @@ app "Pass6 Wire Budget Compat" {
 }"#,
     )
     .unwrap();
-    let wire_bundle = compile_wasm(
-        wire_src,
-        &wire_pol,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile pass6 wire budget compat app");
+    let wire_bundle = compile_wasm(wire_src, &wire_pol, Profile::Legacy, &unminified_options())
+        .expect("compile pass6 wire budget compat app");
     let wire_route = &wire_bundle.manifest.routes[0];
     assert_eq!(wire_route.request_bytes, 32);
     assert_eq!(wire_route.response_bytes, 24);
@@ -5863,7 +5831,7 @@ app "Pass6 Neutral V2 Uncapped" {
         &v2_approval,
         &WasmEmitOptions {
             neutral_plans: BTreeMap::from([(v2_plan_digest, checked_v2_plan)]),
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile pass6 rev-2 uncapped neutral bundle");
@@ -5952,7 +5920,7 @@ app "Pass6 Neutral V2 Uncapped" {
     );
 
     // 3. dom-shell.mjs Wire accounting & rev-2 neutral zero-uncapped checks.
-    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
     assert!(shell.contains("const WIRE_MAX_ROUTE_URL_BYTES = 8192;"));
     assert!(shell.contains("if (route.transport === 'wire') {"));
     assert!(shell.contains("parsedUrl.pathname + parsedUrl.search"));
@@ -6124,7 +6092,7 @@ app "Pass7 Credential Headers Reject" {
         &approval,
         &WasmEmitOptions {
             neutral_plans: BTreeMap::from([(plan_digest, checked_plan)]),
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .err()
@@ -6143,7 +6111,7 @@ app "Pass7 Credential Headers Reject" {
 
 #[test]
 fn pass7_finding_2_stream_cap_on_chunk_before_dispatch_and_js_stream_bounds() {
-    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
 
     // 1. In runWasmCapability, isActorStream and usesStreamTransport MUST be separated and
     //    ABI exports MUST be checked BEFORE cap_start, brokerIssue, and baseFetch; post-fetch
@@ -6241,7 +6209,7 @@ fn pass7_finding_2_stream_cap_on_chunk_before_dispatch_and_js_stream_bounds() {
 
 #[test]
 fn pass7_finding_3_trusted_host_js_catch_keeps_dispatched_mutation_unknown_over_broker_denied() {
-    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
     let js_cap_start = shell
         .find("async function runJsCapability(")
         .expect("runJsCapability");
@@ -6317,13 +6285,8 @@ app "Pass7 Wire Long Param" {
 }"#,
     )
     .unwrap();
-    let wire_bundle = compile_wasm(
-        wire_src,
-        &wire_pol,
-        Profile::Legacy,
-        &WasmEmitOptions::default(),
-    )
-    .expect("compile pass7 wire long param app");
+    let wire_bundle = compile_wasm(wire_src, &wire_pol, Profile::Legacy, &unminified_options())
+        .expect("compile pass7 wire long param app");
     let wire_route = &wire_bundle.manifest.routes[0];
     assert_eq!(wire_route.query_params.len(), 2);
     assert_eq!(wire_route.query_params[0].name, "q");
@@ -6615,7 +6578,7 @@ app "Pass7 Neutral Dynamic Path" {
             &approval,
             &WasmEmitOptions {
                 neutral_plans: BTreeMap::from([(plan_digest, checked_plan)]),
-                ..WasmEmitOptions::default()
+                ..unminified_options()
             },
         )
         .expect("compile pass7 neutral dynamic path bundle");
@@ -6977,7 +6940,7 @@ app "Pass8 Stream Transport Separation" {
                 (m_plan.digest().to_owned(), m_plan),
                 (s_plan.digest().to_owned(), s_plan),
             ]),
-            ..WasmEmitOptions::default()
+            ..unminified_options()
         },
     )
     .expect("compile pass8 stream transport separation bundle");
@@ -7018,7 +6981,7 @@ app "Pass8 Stream Transport Separation" {
 
     // 2. Verify emitted dom-shell.mjs separates `isActorStream` from `usesStreamTransport` in BOTH
     //    `runWasmCapability` and `runDirectBrokerFetch` so non-stream actor ops NEVER mid-stream-deliver.
-    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all());
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
     let wasm_cap_start = shell.find("async function runWasmCapability(").unwrap();
     let wasm_cap_end = shell[wasm_cap_start..]
         .find("function brokerCheckData(")
@@ -16435,7 +16398,7 @@ app "WIR v7 Style Params & Shell Guards" {
         r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"main":{"reads":[],"uses":[]}}}"#,
     )
     .unwrap();
-    let bundle = compile_wasm(source, &policy, Profile::Uix1, &WasmEmitOptions::default())
+    let bundle = compile_wasm(source, &policy, Profile::Uix1, &unminified_options())
         .expect("compile WIR v7 app");
 
     // 1. WIR v7 header and trailing style_params encode exact (name, unit, min, max) tuples.

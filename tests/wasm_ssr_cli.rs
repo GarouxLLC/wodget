@@ -16,28 +16,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn strip_js_comments(source: &str) -> String {
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse();
+    if !parsed.errors.is_empty() {
+        return source.to_owned();
+    }
     let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '/' && chars.peek() == Some(&'/') {
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    out.push('\n');
-                    break;
-                }
-            }
-        } else if c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
+    let mut cursor = 0usize;
+    for comment in &parsed.program.comments {
+        let start = comment.span.start as usize;
+        let end = comment.span.end as usize;
+        if start >= cursor && end <= source.len() {
+            out.push_str(&source[cursor..start]);
+            cursor = end;
         }
     }
+    out.push_str(&source[cursor..]);
     out
 }
 
@@ -83,7 +77,9 @@ fn enable_ssr_cli_compile_wasm_emits_stream_swap_manifest_preloads_and_strict_cs
     let swap_bytes = fs::read(&swap_path).unwrap();
     let swap_src = String::from_utf8(swap_bytes.clone()).unwrap();
     let swap_code = strip_js_comments(&swap_src);
-    assert!(swap_code.contains("flushPendingSwaps"));
+    assert!(swap_code.contains("__WODGET_FLUSH_SWAPS__"));
+    assert!(swap_code.contains("__WODGET_STOP_STREAM_SWAP__"));
+    assert!(swap_code.contains("__WODGET_PREHYDRATE_JOURNAL__"));
     assert!(
         !swap_code.contains("innerHTML")
             && !swap_code.contains("eval(")
@@ -409,4 +405,169 @@ fn wasm_manifest_option_b_deserializes_cleanly_when_runtime_wir_is_omitted() {
     assert_eq!(minimal_refs.stream_swap, None);
 
     fs::remove_dir_all(out).unwrap();
+}
+
+#[test]
+fn minify_js_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
+    let default_out = unique_temp_dir("minify-default");
+    let explicit_out = unique_temp_dir("minify-explicit");
+    let unmin_out = unique_temp_dir("minify-off");
+
+    for (args, out_dir) in [
+        (
+            vec![
+                "--enable-ssr",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &default_out,
+        ),
+        (
+            vec![
+                "--enable-ssr",
+                "--minify-js",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &explicit_out,
+        ),
+        (
+            vec![
+                "--enable-ssr",
+                "--no-minify-js",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            &unmin_out,
+        ),
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .arg(out_dir)
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "wodget {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    let default_shell = fs::read_to_string(default_out.join("dom-shell.mjs")).unwrap();
+    let explicit_shell = fs::read_to_string(explicit_out.join("dom-shell.mjs")).unwrap();
+    let unmin_shell = fs::read_to_string(unmin_out.join("dom-shell.mjs")).unwrap();
+    assert_eq!(
+        default_shell, explicit_shell,
+        "--minify-js must match default minified dom-shell.mjs"
+    );
+    assert!(
+        default_shell.len() < unmin_shell.len(),
+        "default minified dom-shell.mjs ({} B) must be smaller than --no-minify-js ({} B)",
+        default_shell.len(),
+        unmin_shell.len()
+    );
+    assert!(default_shell.contains("export async function mount("));
+    assert!(default_shell.contains("HydrationMismatchError"));
+
+    let default_swap = fs::read_to_string(default_out.join("stream-swap.mjs")).unwrap();
+    let explicit_swap = fs::read_to_string(explicit_out.join("stream-swap.mjs")).unwrap();
+    let unmin_swap = fs::read_to_string(unmin_out.join("stream-swap.mjs")).unwrap();
+    assert_eq!(default_swap, explicit_swap);
+    assert!(
+        default_swap.len() < unmin_swap.len(),
+        "default minified stream-swap.mjs ({} B) must be smaller than --no-minify-js ({} B)",
+        default_swap.len(),
+        unmin_swap.len()
+    );
+    assert!(unmin_swap.contains("function flushPendingSwaps("));
+    assert!(default_swap.contains("__WODGET_FLUSH_SWAPS__"));
+
+    // Manifest digests must match the emitted bytes in both modes.
+    for dir in [&default_out, &unmin_out] {
+        let manifest: WasmManifest =
+            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        for rel in ["dom-shell.mjs", "stream-swap.mjs"] {
+            let bytes = fs::read(dir.join(rel)).unwrap();
+            let entry = manifest.artifacts.get(rel).expect("artifact digest");
+            assert_eq!(entry.bytes, bytes.len());
+            assert_eq!(entry.sha256, sha256_hex(&bytes));
+        }
+    }
+
+    // Fail-closed CLI rejections: conflicts, duplicates, and non-WASM targets.
+    let bad_out = unique_temp_dir("minify-bad");
+    for (args, expected) in [
+        (
+            vec![
+                "--minify-js",
+                "--no-minify-js",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--minify-js and --no-minify-js cannot be combined",
+        ),
+        (
+            vec![
+                "--minify-js",
+                "--minify-js",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--minify-js must be supplied at most once",
+        ),
+        (
+            vec![
+                "--no-minify-js",
+                "--no-minify-js",
+                "compile-wasm",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--no-minify-js must be supplied at most once",
+        ),
+        (
+            vec![
+                "--minify-js",
+                "compile",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+                bad_out.to_str().unwrap(),
+            ],
+            "--minify-js and --no-minify-js require a WASM compile target",
+        ),
+        (
+            vec![
+                "--no-minify-js",
+                "check",
+                "examples/hello-world/app.wodget",
+                "examples/hello-world/policy.json",
+            ],
+            "--minify-js and --no-minify-js require a WASM compile target",
+        ),
+    ] {
+        let res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!res.status.success(), "expected failure for {args:?}");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains(expected),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+
+    fs::remove_dir_all(default_out).unwrap();
+    fs::remove_dir_all(explicit_out).unwrap();
+    fs::remove_dir_all(unmin_out).unwrap();
+    let _ = fs::remove_dir_all(bad_out);
 }

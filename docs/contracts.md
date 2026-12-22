@@ -421,7 +421,12 @@ admission, including denying `print_page`):
     (hashed with SHA-256 in `manifest.artifacts` and referenced by
     `manifest.runtime.stream_swap`) and sets
     `manifest.dom_shell_features.has_hydration = true`. Default CSR builds omit
-    `stream-swap.mjs` and keep `has_hydration: false`.
+    `stream-swap.mjs` and keep `has_hydration: false`. Emitted WASM shell
+    JavaScript (`dom-shell.mjs` and, when `--enable-ssr` is set,
+    `stream-swap.mjs`) is deterministically minified by default with Oxc
+    (`--minify-js`, on by default; `--no-minify-js` emits readable unminified
+    output for debugging); both flags apply exclusively to WASM compile
+    commands and fail closed on conflicts, duplicates, or non-WASM targets.
   - *`SSR-HTML-v1`, `WSRM`, and `WFRM` bind opcodes (`crates/actor-wasm-runtime/`):*
     The `#[forbid(unsafe_code)]` actor core exports
     `actor_capabilities_flags() -> u32` (`CAP_NEEDS_WIR = 1`,

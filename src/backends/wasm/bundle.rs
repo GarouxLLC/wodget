@@ -54,6 +54,9 @@ pub struct WasmEmitOptions {
     /// When `true`, enable SSR hydration support in `dom-shell.mjs` and emit
     /// the standalone CSP-safe streaming swapper (`stream-swap.mjs`).
     pub enable_ssr: bool,
+    /// When `true` (default), minify emitted WASM shell JavaScript
+    /// (`dom-shell.mjs` and `stream-swap.mjs`) with Oxc.
+    pub minify_js: bool,
 }
 
 impl Default for WasmEmitOptions {
@@ -68,6 +71,7 @@ impl Default for WasmEmitOptions {
             neutral_plans: BTreeMap::new(),
             source_pins: None,
             enable_ssr: false,
+            minify_js: true,
         }
     }
 }
@@ -248,9 +252,16 @@ pub fn emit_css(checked: &Checked<'_>) -> String {
     css
 }
 
-/// Emits the standalone CSP-safe ES module `stream-swap.mjs` for HTML streaming.
+/// Emits the standalone CSP-safe classic script `stream-swap.mjs` for HTML
+/// streaming (minified by default).
 pub fn emit_stream_swap_mjs() -> String {
     dom_shell::emit_stream_swap_mjs()
+}
+
+/// Emits the standalone CSP-safe classic script `stream-swap.mjs` for HTML
+/// streaming, optionally minified.
+pub fn emit_stream_swap_mjs_with_options(minify: bool) -> String {
+    dom_shell::emit_stream_swap_mjs_with_options(minify)
 }
 
 /// Escapes serialized JSON for safe embedding inside a
@@ -425,7 +436,7 @@ fn emit_bundle_scoped(
         .unwrap_or_default();
     let app_wir = ir_encode::encode_with_profile(checked, profile)?;
     let app_css = emit_css(checked);
-    let dom_shell_mjs = dom_shell::emit_for(dom_shell_features);
+    let dom_shell_mjs = dom_shell::emit_for_with_options(dom_shell_features, options.minify_js);
     let index_html = (!options.embed).then(|| {
         emit_index_html_with_origins(
             checked,
@@ -523,7 +534,7 @@ fn emit_bundle_scoped(
     extra_text_files.insert("flow-contract.evidence.json".to_owned(), evidence_json);
 
     let stream_swap = if options.enable_ssr {
-        let swap_mjs = emit_stream_swap_mjs();
+        let swap_mjs = emit_stream_swap_mjs_with_options(options.minify_js);
         artifacts_map.insert(
             "stream-swap.mjs".to_owned(),
             ArtifactDigest {
@@ -670,7 +681,8 @@ app "WirV9Alignment" {
             assert_eq!(bundle.manifest.wir_version, WIR_CONV_VERSION);
             assert_eq!(bundle.manifest.value_profile, profile);
             assert!(
-                bundle.dom_shell_mjs.contains("wirVersion === 9"),
+                dom_shell::emit_for_unminified(bundle.manifest.dom_shell_features)
+                    .contains("wirVersion === 9"),
                 "DOM shell must recognize WIR v9 profile byte"
             );
         }
