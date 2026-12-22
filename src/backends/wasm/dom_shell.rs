@@ -193,6 +193,10 @@ fn scan_nodes(nodes: &[ir::Node], features: &mut DomShellFeatures) {
     }
 }
 
+/// Whether Oxc JavaScript minification support was compiled into this binary
+/// via the `minify-js` Cargo feature.
+pub const JS_MINIFICATION_AVAILABLE: bool = cfg!(feature = "minify-js");
+
 /// Minifies emitted JavaScript (`dom-shell.mjs` or `stream-swap.mjs`) using
 /// Oxc's spec-compliant parser, compressor, mangler, and minified codegen.
 ///

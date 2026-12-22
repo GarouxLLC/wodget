@@ -32,7 +32,7 @@ pub struct SsrQueryRequest {
     pub query: String,
     /// Uppercase HTTP method derived strictly from the broker-checked numeric method code.
     pub method: String,
-    /// Canonical lowercase headers (including any forwarded Corollary headers).
+    /// Canonical lowercase headers (including any forwarded host headers).
     pub headers: BTreeMap<String, String>,
     /// Optional request body bytes (always `None` for `GET` requests).
     pub body: Option<Vec<u8>>,
@@ -75,8 +75,9 @@ pub trait SsrTransport: Send + Sync {
         false
     }
 
-    /// Optional viewer JSON fallback for `session_info` / `platform.current_viewer`
-    /// when `CorollaryHostContext::viewer_json` is not explicitly provided.
+    /// Optional viewer JSON fallback for `session_info` and configured host
+    /// viewer operations when [`crate::host::SsrHostContext::viewer_json`] is
+    /// not explicitly provided.
     fn current_viewer(&self) -> Option<String> {
         None
     }

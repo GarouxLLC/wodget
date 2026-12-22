@@ -253,12 +253,19 @@ function ensurePreHydrateJournal() {
     return Boolean(journal && journal.edits.size > 0);
   }
 
+  function stripCids(root) {
+    if (!root || !root.querySelectorAll) return;
+    for (const el of root.querySelectorAll('[data-wodget-cid]')) {
+      el.removeAttribute('data-wodget-cid');
+    }
+  }
+
   function replayPendingEdits(root, listeners, focusState) {
     const journal = root ? roots.get(root) : null;
     const byCid = indexControlsByCid(root);
-    if (journal && journal.edits.size > 0) {
-      replaying = true;
-      try {
+    replaying = true;
+    try {
+      if (journal && journal.edits.size > 0) {
         for (const [cid, entry] of Array.from(journal.edits.entries())) {
           const el = byCid.get(cid);
           if (!el || !el.isConnected) continue;
@@ -266,16 +273,20 @@ function ensurePreHydrateJournal() {
           journal.edits.delete(cid);
           dispatchReplayedEntry(el, entry, listeners);
         }
-      } finally {
-        replaying = false;
       }
+      if (focusState && focusState.cid && byCid.has(focusState.cid)) {
+        restoreFocus(byCid, focusState);
+        focusState.cid = null;
+      }
+    } finally {
+      replaying = false;
     }
-    if (focusState && focusState.cid && byCid.has(focusState.cid)) {
-      restoreFocus(byCid, focusState);
-      focusState.cid = null;
-    }
-    for (const el of byCid.values()) {
-      el.removeAttribute('data-wodget-cid');
+    for (const [cid, el] of byCid.entries()) {
+      const keepForEdit = Boolean(journal && journal.edits.has(cid));
+      const keepForFocus = Boolean(focusState && focusState.cid === cid);
+      if (!keepForEdit && !keepForFocus) {
+        el.removeAttribute('data-wodget-cid');
+      }
     }
     const remaining = journal ? journal.edits.size : 0;
     if (remaining === 0) {
@@ -285,24 +296,62 @@ function ensurePreHydrateJournal() {
     return remaining;
   }
 
+  function supersedeControl(root, el) {
+    const journal = root ? roots.get(root) : null;
+    if (!journal || journal.edits.size === 0) return 0;
+    if (el && el.nodeType === 1) {
+      const cid = el.getAttribute && el.getAttribute('data-wodget-cid');
+      if (cid && journal.edits.delete(cid)) {
+        el.removeAttribute('data-wodget-cid');
+      }
+      if (el.tagName === 'INPUT' && el.type === 'radio') {
+        const groupName = el.getAttribute('name') || el.getAttribute('group') || '';
+        if (groupName) {
+          const fScope = formScopeKey(el, root);
+          for (const [k, existing] of Array.from(journal.edits.entries())) {
+            if (existing.kind === 'radio' && existing.groupName === groupName && existing.formScope === fScope) {
+              journal.edits.delete(k);
+              if (root && root.querySelectorAll) {
+                for (const cand of root.querySelectorAll('[data-wodget-cid]')) {
+                  if (cand.getAttribute('data-wodget-cid') === k) {
+                    cand.removeAttribute('data-wodget-cid');
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    const remaining = journal.edits.size;
+    if (remaining === 0) {
+      if (root) {
+        roots.delete(root);
+        stripCids(root);
+      }
+      cleanupIfDone();
+    }
+    return remaining;
+  }
+
   function replayEdits(root, listeners, focusState) {
     const journal = root ? roots.get(root) : null;
     if (root) roots.delete(root);
     const byCid = indexControlsByCid(root);
-    if (journal && journal.edits.size > 0) {
-      replaying = true;
-      try {
+    replaying = true;
+    try {
+      if (journal && journal.edits.size > 0) {
         for (const entry of journal.edits.values()) {
           const el = byCid.get(entry.cid);
           if (!el || !el.isConnected) continue;
           if (!applyEntryToElement(el, entry)) continue;
           dispatchReplayedEntry(el, entry, listeners);
         }
-      } finally {
-        replaying = false;
       }
+      restoreFocus(byCid, focusState);
+    } finally {
+      replaying = false;
     }
-    restoreFocus(byCid, focusState);
     for (const el of byCid.values()) {
       el.removeAttribute('data-wodget-cid');
     }
@@ -310,7 +359,10 @@ function ensurePreHydrateJournal() {
   }
 
   function clearRoot(root) {
-    if (root) roots.delete(root);
+    if (root) {
+      roots.delete(root);
+      stripCids(root);
+    }
     cleanupIfDone();
   }
 
@@ -321,6 +373,7 @@ function ensurePreHydrateJournal() {
     hasEdits,
     isReplaying: () => replaying,
     replayPendingEdits,
+    supersedeControl,
     replayEdits,
     clearRoot,
     cleanupIfDone,

@@ -54,8 +54,10 @@ pub struct WasmEmitOptions {
     /// When `true`, enable SSR hydration support in `dom-shell.mjs` and emit
     /// the standalone CSP-safe streaming swapper (`stream-swap.mjs`).
     pub enable_ssr: bool,
-    /// When `true` (default), minify emitted WASM shell JavaScript
-    /// (`dom-shell.mjs` and `stream-swap.mjs`) with Oxc.
+    /// When `true` (default when compiled with the `minify-js` Cargo feature),
+    /// minify emitted WASM shell JavaScript (`dom-shell.mjs` and
+    /// `stream-swap.mjs`) with Oxc. Explicitly requesting `true` when the
+    /// `minify-js` feature is disabled fails closed.
     pub minify_js: bool,
 }
 
@@ -71,7 +73,7 @@ impl Default for WasmEmitOptions {
             neutral_plans: BTreeMap::new(),
             source_pins: None,
             enable_ssr: false,
-            minify_js: true,
+            minify_js: dom_shell::JS_MINIFICATION_AVAILABLE,
         }
     }
 }
@@ -424,6 +426,14 @@ fn emit_bundle_scoped(
 ) -> Result<WasmBundle, Diagnostic> {
     if options.embed {
         crate::backends::web::embed::admit_shared_document(checked)?;
+    }
+    if options.minify_js && !dom_shell::JS_MINIFICATION_AVAILABLE {
+        return Err(Diagnostic::new(
+            "WASM_MINIFY_UNAVAILABLE",
+            "JS minification was requested, but this compiler was built without the `minify-js` Cargo feature",
+            0,
+            0,
+        ));
     }
     let derived = derive_broker_with_neutral(checked, policy, approval, &options.neutral_plans)?;
     let mut dom_shell_features = DomShellFeatures::from_checked(checked, &derived);

@@ -145,7 +145,7 @@ fn run_with_args(
     if minify_js_flag && no_minify_js_flag {
         return Err("--minify-js and --no-minify-js cannot be combined".into());
     }
-    let minify_js = !no_minify_js_flag;
+    let minify_js = wodget::wasm::dom_shell::JS_MINIFICATION_AVAILABLE && !no_minify_js_flag;
     let runtime_dir = if let Some(index) = args.iter().position(|a| a.starts_with("--runtime-dir="))
     {
         let option = args.remove(index);
@@ -224,6 +224,12 @@ fn run_with_args(
     }
     if (minify_js_flag || no_minify_js_flag) && !is_wasm_command {
         return Err("--minify-js and --no-minify-js require a WASM compile target".into());
+    }
+    if minify_js_flag && !wodget::wasm::dom_shell::JS_MINIFICATION_AVAILABLE {
+        return Err(
+            "--minify-js requires the `minify-js` Cargo feature, which was disabled in this build"
+                .into(),
+        );
     }
     if (wasm_embed
         || runtime_dir.is_some()

@@ -13,8 +13,8 @@
 //!   atomic request counter for zero-double-fetch verification.
 
 use crate::{
-    corollary::CorollaryHostContext,
     engine::{InProcessActorEngine, InProcessBrokerEngine},
+    host::SsrHostContext,
     stream::{
         MAX_SSR_DEADLINE_MS, SsrBundle, SsrRequest, clean_rel_ref, safe_root_wasm_filename,
         stream_page,
@@ -291,9 +291,8 @@ impl HttpApiHandler for FixtureApiHandler {
     }
 }
 
-/// Optional per-request Corollary context builder invoked on document requests.
-pub type CorollaryContextFactory =
-    Arc<dyn Fn(&str, &str) -> Option<CorollaryHostContext> + Send + Sync>;
+/// Optional per-request host context builder invoked on document requests.
+pub type HostContextFactory = Arc<dyn Fn(&str, &str) -> Option<SsrHostContext> + Send + Sync>;
 
 /// Configuration for [`SsrServer`].
 pub struct SsrServerOptions {
@@ -303,8 +302,8 @@ pub struct SsrServerOptions {
     pub transport: Arc<dyn SsrTransport>,
     /// Optional HTTP API handler (e.g., synthetic fixture or test backend).
     pub api_handler: Option<Arc<dyn HttpApiHandler>>,
-    /// Optional Corollary context factory `(path, query) -> Option<CorollaryHostContext>`.
-    pub corollary_factory: Option<CorollaryContextFactory>,
+    /// Optional host context factory `(path, query) -> Option<SsrHostContext>`.
+    pub host_context_factory: Option<HostContextFactory>,
 }
 
 impl SsrServerOptions {
@@ -315,7 +314,7 @@ impl SsrServerOptions {
             deadline_ms,
             transport: Arc::new(DeferringSsrTransport),
             api_handler: None,
-            corollary_factory: None,
+            host_context_factory: None,
         }
     }
 
@@ -329,7 +328,7 @@ impl SsrServerOptions {
             deadline_ms,
             transport: fixture_transport,
             api_handler: Some(api_handler),
-            corollary_factory: None,
+            host_context_factory: None,
         };
         (opts, counter)
     }
@@ -342,7 +341,7 @@ struct ServerState {
     deadline_ms: u64,
     transport: Arc<dyn SsrTransport>,
     api_handler: Option<Arc<dyn HttpApiHandler>>,
-    corollary_factory: Option<CorollaryContextFactory>,
+    host_context_factory: Option<HostContextFactory>,
 }
 
 /// Handle to a background loopback SSR server started via [`spawn_ssr_server`].
@@ -398,7 +397,7 @@ fn build_server_state(
         deadline_ms: options.deadline_ms,
         transport: options.transport,
         api_handler: options.api_handler,
-        corollary_factory: options.corollary_factory,
+        host_context_factory: options.host_context_factory,
     }))
 }
 
@@ -898,10 +897,10 @@ fn handle_http_io<R: Read, W: Write>(
         }
 
         let mut req = SsrRequest::new(raw_path, raw_query).with_deadline_ms(state.deadline_ms);
-        if let Some(factory) = &state.corollary_factory
+        if let Some(factory) = &state.host_context_factory
             && let Some(ctx) = factory(raw_path, raw_query)
         {
-            req = req.with_corollary(ctx);
+            req = req.with_host(ctx);
         }
 
         let mut actor = InProcessActorEngine::new();

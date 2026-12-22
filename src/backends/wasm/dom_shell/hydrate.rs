@@ -118,10 +118,12 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const rec = fallbackRecovery;
     fallbackRecovery = null;
     if (rec.timer !== null) clearTimeout(rec.timer);
-    if (rec.abortOnUser) {
-      rootEl.removeEventListener('input', rec.abortOnUser, true);
-      rootEl.removeEventListener('change', rec.abortOnUser, true);
-      rootEl.removeEventListener('click', rec.abortOnUser, true);
+    if (rec.onControlEdit) {
+      rootEl.removeEventListener('input', rec.onControlEdit, true);
+      rootEl.removeEventListener('change', rec.onControlEdit, true);
+    }
+    if (rec.onFocusChange) {
+      rootEl.removeEventListener('focusin', rec.onFocusChange, true);
     }
     preHydrateJournal.clearRoot(rootEl);
   }
@@ -402,18 +404,35 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
     setActorDomPrefix(domPrefix || null);
     const hasPendingEdits = preHydrateJournal.hasEdits(rootEl);
     if (hasPendingEdits) {
-      const abortOnUser = () => {
-        if (!preHydrateJournal.isReplaying()) endFallbackRecovery();
+      const onControlEdit = (ev) => {
+        if (preHydrateJournal.isReplaying() || !fallbackRecovery) return;
+        const target = ev && ev.target;
+        if (fallbackRecovery.focus && fallbackRecovery.focus.cid) {
+          fallbackRecovery.focus.cid = null;
+        }
+        const remaining = preHydrateJournal.supersedeControl(rootEl, target);
+        if (remaining === 0) endFallbackRecovery();
       };
-      rootEl.addEventListener('input', abortOnUser, true);
-      rootEl.addEventListener('change', abortOnUser, true);
-      rootEl.addEventListener('click', abortOnUser, true);
+      const onFocusChange = (ev) => {
+        if (preHydrateJournal.isReplaying() || !fallbackRecovery) return;
+        const focus = fallbackRecovery.focus;
+        if (!focus || !focus.cid) return;
+        const target = ev && ev.target;
+        const targetCid = target && target.getAttribute ? target.getAttribute('data-wodget-cid') : null;
+        if (targetCid !== focus.cid) {
+          focus.cid = null;
+        }
+      };
+      rootEl.addEventListener('input', onControlEdit, true);
+      rootEl.addEventListener('change', onControlEdit, true);
+      rootEl.addEventListener('focusin', onFocusChange, true);
       fallbackRecovery = {
         focus: savedFocus,
         steps: 0,
         deadline: Date.now() + 5000,
         active: false,
-        abortOnUser,
+        onControlEdit,
+        onFocusChange,
         timer: setTimeout(endFallbackRecovery, 5000),
       };
       if (typeof actorEx.actor_set_ssr_context === 'function') {

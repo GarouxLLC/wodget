@@ -1,6 +1,6 @@
 //! Standalone program-agnostic chunked HTML streaming SSR host for Wodget
 //! WebAssembly bundles (Option A bytecode interpreter + Option B AOT-ready
-//! C-ABI traits and Corollary Platform host hooks).
+//! C-ABI traits and host-neutral SSR context hooks).
 //!
 //! All SSR orchestration lives in `#![forbid(unsafe_code)]` Rust. Per-request
 //! isolation is enforced by constructing fresh [`InProcessActorEngine`] and
@@ -11,16 +11,16 @@
 
 #![forbid(unsafe_code)]
 
-pub mod corollary;
 pub mod engine;
+pub mod host;
 pub mod http;
 pub mod stream;
 pub mod transport;
 
-pub use corollary::CorollaryHostContext;
 pub use engine::{ActorEngine, BrokerEngine, InProcessActorEngine, InProcessBrokerEngine};
+pub use host::SsrHostContext;
 pub use http::{
-    ApiResponse, ChunkedWriter, CorollaryContextFactory, FixtureApiHandler, HttpApiHandler,
+    ApiResponse, ChunkedWriter, FixtureApiHandler, HostContextFactory, HttpApiHandler,
     RunningSsrServer, SsrServerOptions, handle_http_bytes, serve_blocking, spawn_ssr_server,
 };
 pub use stream::{

@@ -14,8 +14,11 @@
 //!   so the browser hydrates and fetches them cleanly.
 
 use crate::{
-    corollary::{CorollaryHostContext, is_valid_http_header_name, is_valid_http_header_value},
     engine::{ActorEngine, BrokerEngine},
+    host::{
+        SsrHostContext, is_valid_html_data_attr_name, is_valid_html_data_attr_value,
+        is_valid_http_header_name, is_valid_http_header_value,
+    },
     transport::{SsrQueryOutcome, SsrQueryRequest, SsrTransport},
 };
 use actor_wasm_runtime::{
@@ -163,8 +166,8 @@ pub struct SsrRequest {
     pub dom_prefix: String,
     /// Wall-clock SSR query budget in milliseconds (default `250`).
     pub ssr_deadline_ms: u64,
-    /// Optional Corollary Platform host context.
-    pub corollary: Option<CorollaryHostContext>,
+    /// Optional host-supplied per-request SSR context.
+    pub host: Option<SsrHostContext>,
 }
 
 impl Default for SsrRequest {
@@ -184,7 +187,7 @@ impl SsrRequest {
             query,
             dom_prefix: next_dom_prefix(),
             ssr_deadline_ms: DEFAULT_SSR_DEADLINE_MS,
-            corollary: None,
+            host: None,
         }
     }
 
@@ -200,9 +203,9 @@ impl SsrRequest {
         self
     }
 
-    /// Attaches a Corollary Platform host context.
-    pub fn with_corollary(mut self, corollary: CorollaryHostContext) -> Self {
-        self.corollary = Some(corollary);
+    /// Attaches a per-request host context.
+    pub fn with_host(mut self, host: SsrHostContext) -> Self {
+        self.host = Some(host);
         self
     }
 }
@@ -1588,7 +1591,7 @@ fn build_canonical_query_request(
     body_json: &str,
     route: &RouteRule,
     origins: &BTreeMap<String, usize>,
-    corollary: Option<&CorollaryHostContext>,
+    host: Option<&SsrHostContext>,
 ) -> Result<CanonicalBuiltQuery, (&'static str, String)> {
     if route.local_only {
         return Err((
@@ -1901,10 +1904,10 @@ fn build_canonical_query_request(
         body: body_bytes.clone(),
     };
 
-    // Copy Corollary `forward_headers` ONLY for same-origin routes, NEVER to third-party origins!
+    // Copy host `forward_headers` ONLY for same-origin routes, NEVER to third-party origins!
     let mut headers = BTreeMap::new();
     if route.origin.is_none()
-        && let Some(ctx) = corollary
+        && let Some(ctx) = host
     {
         for (k, v) in &ctx.forward_headers {
             if is_valid_http_header_name(k) && is_valid_http_header_value(v) {
@@ -2017,14 +2020,17 @@ fn format_shell_chunk(bundle: &SsrBundle, req: &SsrRequest, chunks: &[SsrChunk])
     out.push_str("\" data-app-base=\"");
     out.push_str(&escape_attr(base));
     out.push('"');
-    if let Some(token) = req
-        .corollary
-        .as_ref()
-        .and_then(|c| c.page_binding_token.as_deref())
-    {
-        out.push_str(" data-corollary-binding=\"");
-        out.push_str(&escape_attr(token));
-        out.push('"');
+    if let Some(host) = req.host.as_ref() {
+        for (name, value) in &host.html_data_attrs {
+            let lower = name.to_ascii_lowercase();
+            if is_valid_html_data_attr_name(&lower) && is_valid_html_data_attr_value(value) {
+                out.push(' ');
+                out.push_str(&lower);
+                out.push_str("=\"");
+                out.push_str(&escape_attr(value));
+                out.push('"');
+            }
+        }
     }
     out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"Content-Security-Policy\" content=\"");
     out.push_str(&escape_attr(&bundle.csp));
@@ -2584,9 +2590,9 @@ where
                                 continue;
                             }
                             let viewer = req
-                                .corollary
+                                .host
                                 .as_ref()
-                                .and_then(|c| c.viewer_json.clone())
+                                .and_then(|h| h.viewer_json.clone())
                                 .or_else(|| transport.current_viewer());
                             if let Some(viewer_json) = viewer {
                                 let encoded = encode_deliver_response(effect_id, &viewer_json);
@@ -2628,8 +2634,12 @@ where
                         }
                     }
 
-                    // Corollary `platform.current_viewer` hook (strictly gated by OP_QUERY + approved read-only grant)
-                    if operation == "platform.current_viewer" && op_kind == OP_QUERY {
+                    // Host-configured read-only viewer operations (strictly gated by OP_QUERY + approved read-only grant)
+                    let is_host_viewer_op = req
+                        .host
+                        .as_ref()
+                        .is_some_and(|h| h.viewer_operations.contains(&operation));
+                    if is_host_viewer_op && op_kind == OP_QUERY {
                         let actor_id = (actor_idx as usize).saturating_add(1);
                         let authorized_query_route = find_actor_grant(bundle, actor_id, &operation)
                             .and_then(|(grant, _declared_slot, _approved_slot, route_slot)| {
@@ -2652,9 +2662,9 @@ where
                             });
                         if authorized_query_route.is_some() {
                             let viewer = req
-                                .corollary
+                                .host
                                 .as_ref()
-                                .and_then(|c| c.viewer_json.clone())
+                                .and_then(|h| h.viewer_json.clone())
                                 .or_else(|| transport.current_viewer());
                             if let Some(viewer_json) = viewer {
                                 let encoded = encode_deliver_response(effect_id, &viewer_json);
@@ -2801,7 +2811,7 @@ where
                         &body_json,
                         route,
                         &bundle.manifest.origins,
-                        req.corollary.as_ref(),
+                        req.host.as_ref(),
                     ) {
                         Ok(b) => b,
                         Err(_) => {

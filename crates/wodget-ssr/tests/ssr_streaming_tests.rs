@@ -7,7 +7,7 @@
 //!   zero inline `<script>`, zero inline `style="..."`, broker SSRF denial,
 //!   `Cache-Control: private, no-store`, `404` on unknown routes, `403` on non-loopback Host)
 //! - Option B Precaution P1 (`CAP_NEEDS_WIR == 0` + `runtime.wir == None` skips `load_program`)
-//! - Corollary host context (`data-corollary-binding`, `viewer_json`, forwarded headers)
+//! - Host-neutral SSR context (`html_data_attrs`, `viewer_json`, `viewer_operations`, forwarded headers)
 //! - `history_watch` SSR route resolution & replay
 //! - `FixtureSsrTransport` (`/api/*` Wire + `/demo-api/*` JSON)
 
@@ -37,8 +37,8 @@ use wodget::{
     web::profile::Profile,
 };
 use wodget_ssr::{
-    ActorEngine, BrokerEngine, ChunkedWriter, ClosureSsrTransport, CorollaryHostContext,
-    FixtureSsrTransport, InProcessActorEngine, InProcessBrokerEngine, SsrBundle, SsrQueryOutcome,
+    ActorEngine, BrokerEngine, ChunkedWriter, ClosureSsrTransport, FixtureSsrTransport,
+    InProcessActorEngine, InProcessBrokerEngine, SsrBundle, SsrHostContext, SsrQueryOutcome,
     SsrQueryRequest, SsrRequest, SsrServerOptions, SsrTransport, handle_http_bytes,
     parse_route_url, stream_page,
 };
@@ -624,7 +624,7 @@ fn http_server_headers_chunked_encoding_and_404_on_unknown_route() {
             )
         })),
         api_handler: None,
-        corollary_factory: None,
+        host_context_factory: None,
     };
 
     // 1. GET / -> 200 OK, chunked, Cache-Control: private, no-store, strict CSP
@@ -802,9 +802,9 @@ fn option_b_precaution_p1_streams_without_wir_or_load_program() {
 }
 
 #[test]
-fn corollary_context_binding_viewer_json_headers_and_history_watch() {
+fn host_context_data_attrs_viewer_json_headers_and_history_watch() {
     let source = r#"
-app "Corollary SSR Demo" {
+app "Host SSR Demo" {
   layout workspace;
 
   record Empty {}
@@ -875,37 +875,37 @@ app "Corollary SSR Demo" {
             ..WasmEmitOptions::default()
         },
     )
-    .expect("compile corollary app");
+    .expect("compile host SSR app");
     let bundle = SsrBundle::from_wasm_bundle(&wb).unwrap();
 
     let seen_tenant = Arc::new(Mutex::new(None::<String>));
     let seen_clone = Arc::clone(&seen_tenant);
     let transport = Arc::new(ClosureSsrTransport::new(move |req: &SsrQueryRequest| {
-        *seen_clone.lock().unwrap() = req.headers.get("x-corollary-tenant").cloned();
-        SsrQueryOutcome::OkJson(json!({ "greeting": "Welcome from Corollary" }).to_string())
+        *seen_clone.lock().unwrap() = req.headers.get("x-host-tenant").cloned();
+        SsrQueryOutcome::OkJson(json!({ "greeting": "Welcome from Host" }).to_string())
     }));
 
-    let corollary = CorollaryHostContext::new()
+    let host = SsrHostContext::new()
         .with_viewer_json(
-            json!({ "available": true, "principal": "user:corollary:alice", "name": "Alice Rivera" })
+            json!({ "available": true, "principal": "user:example:alice", "name": "Alice Rivera" })
                 .to_string(),
         )
-        .with_page_binding_token("cb-tok-98765")
-        .with_forward_header("X-Corollary-Tenant", "tenant-acme");
+        .with_html_data_attr("data-session-binding", "sb-tok-98765")
+        .with_forward_header("X-Host-Tenant", "tenant-acme");
 
     let req = SsrRequest::new("/", "")
         .with_deadline_ms(1_000)
-        .with_corollary(corollary);
+        .with_host(host);
     let mut actor = InProcessActorEngine::new();
     let mut broker = InProcessBrokerEngine::new();
     let mut out = Vec::new();
     let report = stream_page(&bundle, &req, &mut actor, &mut broker, transport, &mut out)
-        .expect("stream corollary page");
+        .expect("stream host page");
 
     let html = String::from_utf8(out).unwrap();
-    assert!(html.contains("data-corollary-binding=\"cb-tok-98765\""));
+    assert!(html.contains("data-session-binding=\"sb-tok-98765\""));
     assert!(html.contains("Alice Rivera"));
-    assert!(html.contains("Welcome from Corollary"));
+    assert!(html.contains("Welcome from Host"));
     assert_eq!(seen_tenant.lock().unwrap().as_deref(), Some("tenant-acme"));
     assert_eq!(report.host_ops_fulfilled, 1);
     assert_eq!(report.queries_completed, 1);
@@ -1101,7 +1101,7 @@ fn explicit_empty_grant_tables_fail_closed_on_schema_v1() {
 }
 
 #[test]
-fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
+fn cross_actor_host_ops_and_viewer_operations_are_strictly_gated() {
     let mut bundle = compile_catalog_bundle();
     bundle.manifest.actor_count = 2;
     bundle.manifest.actor_host_ops = vec![
@@ -1176,8 +1176,8 @@ fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
         }
     }
 
-    // 1. Actor 1 attempts actor 0's `session_info`, `history_watch`, and ungranted `platform.current_viewer`;
-    //    Actor 0 attempts `platform.current_viewer` as OP_MUTATION!
+    // 1. Actor 1 attempts actor 0's `session_info`, `history_watch`, and ungranted `host.current_viewer`;
+    //    Actor 0 attempts `host.current_viewer` as OP_MUTATION!
     let delivered = Arc::new(Mutex::new(Vec::new()));
     let mut actor = MultiEffectMockActor {
         effects: vec![
@@ -1199,14 +1199,14 @@ fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
                 effect_id: 12,
                 actor_idx: 1,
                 op_kind: OP_QUERY,
-                operation: "platform.current_viewer".to_owned(),
+                operation: "host.current_viewer".to_owned(),
                 body_json: "{}".to_owned(),
             },
             EffectIntent::Fetch {
                 effect_id: 13,
                 actor_idx: 0,
                 op_kind: OP_MUTATION,
-                operation: "platform.current_viewer".to_owned(),
+                operation: "host.current_viewer".to_owned(),
                 body_json: "{}".to_owned(),
             },
         ],
@@ -1216,9 +1216,10 @@ fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
     let transport = Arc::new(ClosureSsrTransport::new(|_| {
         SsrQueryOutcome::OkJson("{}".to_owned())
     }));
-    let req = SsrRequest::new("/", "").with_corollary(
-        CorollaryHostContext::new()
-            .with_viewer_json(json!({ "principal": "user:secret" }).to_string()),
+    let req = SsrRequest::new("/", "").with_host(
+        SsrHostContext::new()
+            .with_viewer_json(json!({ "principal": "user:secret" }).to_string())
+            .with_viewer_operation("host.current_viewer"),
     );
     let mut out = Vec::new();
     let report = stream_page(&bundle, &req, &mut actor, &mut broker, transport, &mut out).unwrap();
@@ -1231,21 +1232,21 @@ fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
     assert_eq!(report.queries_denied, 3);
     assert_eq!(report.mutations_deferred, 1);
 
-    // 2. When `platform.current_viewer` HAS an approved brokered query route and `viewer_json` is None,
+    // 2. When a configured `viewer_operations` entry HAS an approved brokered query route and `viewer_json` is None,
     //    it must fall through to the brokered query transport instead of silently skipping!
     let mut viewer_bundle = compile_catalog_bundle();
     let list_slot = viewer_bundle.manifest.op_to_slot["list_items"];
     viewer_bundle
         .manifest
         .op_to_slot
-        .insert("platform.current_viewer".to_owned(), list_slot);
+        .insert("host.current_viewer".to_owned(), list_slot);
     if let Some(ag) = viewer_bundle
         .manifest
         .actor_grants
         .iter_mut()
         .find(|ag| ag.operation == "list_items")
     {
-        ag.operation = "platform.current_viewer".to_owned();
+        ag.operation = "host.current_viewer".to_owned();
     }
     let delivered2 = Arc::new(Mutex::new(Vec::new()));
     let mut actor2 = MultiEffectMockActor {
@@ -1253,7 +1254,7 @@ fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
             effect_id: 20,
             actor_idx: 0,
             op_kind: OP_QUERY,
-            operation: "platform.current_viewer".to_owned(),
+            operation: "host.current_viewer".to_owned(),
             body_json: r#"{"filter":""}"#.to_owned(),
         }],
         delivered: Arc::clone(&delivered2),
@@ -1268,7 +1269,9 @@ fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
     let mut out2 = Vec::new();
     let report2 = stream_page(
         &viewer_bundle,
-        &SsrRequest::new("/", "").with_deadline_ms(1_000),
+        &SsrRequest::new("/", "")
+            .with_deadline_ms(1_000)
+            .with_host(SsrHostContext::new().with_viewer_operation("host.current_viewer")),
         &mut actor2,
         &mut broker2,
         transport2,
@@ -1280,6 +1283,44 @@ fn cross_actor_host_ops_and_platform_current_viewer_are_strictly_gated() {
     assert_eq!(report2.queries_dispatched, 1);
     assert_eq!(report2.queries_completed, 1);
     assert_eq!(*delivered2.lock().unwrap(), vec![20]);
+
+    // 3. When an authorized `viewer_operations` entry HAS `viewer_json`, it fulfills directly without calling transport.
+    let delivered3 = Arc::new(Mutex::new(Vec::new()));
+    let mut actor3 = MultiEffectMockActor {
+        effects: vec![EffectIntent::Fetch {
+            effect_id: 21,
+            actor_idx: 0,
+            op_kind: OP_QUERY,
+            operation: "host.current_viewer".to_owned(),
+            body_json: r#"{"filter":""}"#.to_owned(),
+        }],
+        delivered: Arc::clone(&delivered3),
+    };
+    let transport_hits3 = Arc::new(AtomicUsize::new(0));
+    let hits_c3 = Arc::clone(&transport_hits3);
+    let transport3 = Arc::new(ClosureSsrTransport::new(move |_| {
+        hits_c3.fetch_add(1, Ordering::SeqCst);
+        SsrQueryOutcome::OkJson(json!({ "items": [] }).to_string())
+    }));
+    let mut broker3 = InProcessBrokerEngine::new();
+    let mut out3 = Vec::new();
+    let report3 = stream_page(
+        &viewer_bundle,
+        &SsrRequest::new("/", "").with_host(
+            SsrHostContext::new()
+                .with_viewer_json(json!({ "items": [] }).to_string())
+                .with_viewer_operation("host.current_viewer"),
+        ),
+        &mut actor3,
+        &mut broker3,
+        transport3,
+        &mut out3,
+    )
+    .unwrap();
+
+    assert_eq!(transport_hits3.load(Ordering::SeqCst), 0);
+    assert_eq!(report3.host_ops_fulfilled, 1);
+    assert_eq!(*delivered3.lock().unwrap(), vec![21]);
 }
 
 #[test]
@@ -1555,7 +1596,7 @@ fn provider_neutral_trust_modes_are_denied_or_deferred() {
 }
 
 #[test]
-fn crlf_rejected_in_asset_mime_and_corollary_headers_and_blocked_on_third_party_origins() {
+fn crlf_rejected_in_asset_mime_and_host_headers_and_blocked_on_third_party_origins() {
     // 1. CRLF in asset.mime rejected during `SsrBundle::load_from_dir`
     let base = compile_catalog_bundle();
     let dir = unique_test_dir("crlf-mime");
@@ -1581,20 +1622,42 @@ fn crlf_rejected_in_asset_mime_and_corollary_headers_and_blocked_on_third_party_
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
-    // 2. CorollaryHostContext rejects/ignores CRLF & NUL headers
-    let ctx = CorollaryHostContext::new()
+    // 2. SsrHostContext rejects/ignores CRLF & NUL headers and reserved/invalid HTML data attrs
+    let ctx = SsrHostContext::new()
         .with_forward_header("X-Good", "ok-value")
         .with_forward_header("X-Bad-Val", "ok\r\nX-Injected: 1")
         .with_forward_header("X-Bad\nName", "ok")
-        .with_forward_header("X-Nul", "a\0b");
+        .with_forward_header("X-Nul", "a\0b")
+        .with_html_data_attr("data-host-binding", "ok-token")
+        .with_html_data_attr("data-wodget-manifest", "spoofed")
+        .with_html_data_attr("data-app-base", "/evil/")
+        .with_html_data_attr("onclick", "alert(1)")
+        .with_html_data_attr("data-bad-val", "bad\nval");
     assert_eq!(ctx.forward_headers.len(), 1);
     assert_eq!(
         ctx.forward_headers.get("x-good").map(String::as_str),
         Some("ok-value")
     );
+    assert_eq!(ctx.html_data_attrs.len(), 1);
+    assert_eq!(
+        ctx.html_data_attrs
+            .get("data-host-binding")
+            .map(String::as_str),
+        Some("ok-token")
+    );
     assert!(
-        CorollaryHostContext::new()
+        SsrHostContext::new()
             .try_with_forward_header("X-Evil", "val\r\nInjected: 1")
+            .is_err()
+    );
+    assert!(
+        SsrHostContext::new()
+            .try_with_html_data_attr("data-wodget-autostart", "false")
+            .is_err()
+    );
+    assert!(
+        SsrHostContext::new()
+            .try_with_html_data_attr("onload", "evil()")
             .is_err()
     );
 
@@ -1614,11 +1677,9 @@ fn crlf_rejected_in_asset_mime_and_corollary_headers_and_blocked_on_third_party_
         *seen_c.lock().unwrap() = req.headers.keys().cloned().collect();
         SsrQueryOutcome::OkJson(json!({ "items": [] }).to_string())
     }));
-    let req = SsrRequest::new("/", "")
-        .with_deadline_ms(1_000)
-        .with_corollary(
-            CorollaryHostContext::new().with_forward_header("Authorization", "Bearer secret-token"),
-        );
+    let req = SsrRequest::new("/", "").with_deadline_ms(1_000).with_host(
+        SsrHostContext::new().with_forward_header("Authorization", "Bearer secret-token"),
+    );
     let mut actor = InProcessActorEngine::new();
     let mut broker = InProcessBrokerEngine::new();
     let mut out = Vec::new();

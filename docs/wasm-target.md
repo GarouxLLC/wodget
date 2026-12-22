@@ -516,7 +516,7 @@ once fails closed):
      clean re-instantiation CSR fallback on `HydrationMismatchError`
      (`stats.hydrated`, `stats.hydrationFallback`).
 
-### Streaming Host Runtime (`crates/wodget-ssr/`) & Corollary Platform Hooks
+### Streaming Host Runtime (`crates/wodget-ssr/`) & Host Integration Hooks
 
 `crates/wodget-ssr/` (`#![forbid(unsafe_code)]`) provides the reusable Rust
 streaming host library and `wodget-ssr` loopback CLI server:
@@ -526,7 +526,7 @@ streaming host library and `wodget-ssr` loopback CLI server:
   shared cross-request heap state.
 - **Strict read-only SSR effect classification**: Immediately fulfills
   actor-authorized `history_watch`, `session_info`, and authorized read-only
-  `platform.current_viewer`; mediates only read-only direct-broker `OP_QUERY`
+  operations listed in `SsrHostContext::viewer_operations`; mediates only read-only direct-broker `OP_QUERY`
   routes through `fetch_broker_wasm.wasm` up to `ssr_deadline_ms` (cancelling
   timed-out queries in the broker and omitting them from replay); strictly
   defers `local_only` routes, provider-neutral (`confined_wasm` /
@@ -539,13 +539,13 @@ streaming host library and `wodget-ssr` loopback CLI server:
   2..N (`<template data-wodget-swap>` + `<script type="application/json" data-wodget-replay>`),
   and sends `Transfer-Encoding: chunked`, `Cache-Control: private, no-store`,
   and strict validated `Content-Security-Policy` matching `index.html`.
-- **Corollary Platform integration hooks**:
-  - `SsrTransport` plugs into Corollary's viewer-authenticated Gateway client
-    (preserving Cedar/row-level authorization and structured refusals) and
-    credential-holding integration proxy.
-  - `CorollaryHostContext` propagates `viewer_json`, `forward_headers`, and
-    `page_binding_token` (stamped onto `<html data-corollary-binding="...">` so
-    post-hydration `409 session.changed` detection remains exact).
+- **Host-neutral integration hooks (`SsrHostContext`, `SsrTransport`)**:
+  - `SsrTransport` plugs into any host's viewer-authenticated backend/gateway
+    client (preserving server-side authorization and structured refusals).
+  - `SsrHostContext` propagates `viewer_json`, explicit `viewer_operations`,
+    same-origin `forward_headers`, and validated `<html data-*>` attributes
+    (`html_data_attrs`, e.g., host session-binding tokens, while rejecting
+    reserved `data-wodget-*`, `data-app-base`, and `data-ready` attributes).
   - Immutable bundle publications gate streaming rollout per published version
     while older retained CSR publications continue mounting unchanged.
 
@@ -561,14 +561,14 @@ explicit, unproved server-host premises:
 | **S-A1** | The SSR host instantiates fresh, isolated actor and broker instances per HTTP request (zero cross-request linear memory or state sharing) and enforces CPU, memory, and `ssr_deadline_ms` bounds. | Per-request `InProcessActorEngine`/`InProcessBrokerEngine` construction and deadline tests; host runtime/Wasmtime isolation is not proved. |
 | **S-A2** | The SSR host enforces strict read-only effect classification, mediates every upstream `OP_QUERY` through `fetch_broker_wasm.wasm`, cancels timed-out queries in the broker, and never dispatches `OP_MUTATION`, `OP_STREAM`, or browser-only host ops during SSR `GET`. | Deterministic negative controls (zero SSR mutations, broker SSRF denial, timeout cancellation); host classifier refinement is not proved. |
 | **S-A3** | The SSR host authenticates the admitted bundle, escapes all embedded JSON (`data-wodget-manifest`, `data-wodget-replay`) against `</script>` breakout, emits zero inline `<script>` and zero HTML `style="..."`, enforces strict HTTP CSP (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`), and sends `Cache-Control: private, no-store` on personalized HTML streams. | Unit and headless Chromium CSP/XSS/header tests; HTTP stack and browser HTML parser are not proved. |
-| **S-A4** | `SsrTransport` and `CorollaryHostContext` propagate only authenticated viewer identity/session context for the active request, stamp accurate deployment/page-binding tokens (`data-corollary-binding`), and upstream gateways/backends retain authoritative server-side authorization. | Host integration contract tests; external gateways, auth servers, and network layers remain outside Wodget's proof boundary. |
+| **S-A4** | `SsrTransport` and `SsrHostContext` propagate only authenticated viewer identity/session context for the active request, stamp accurate host-owned `<html data-*>` binding attributes, and upstream gateways/backends retain authoritative server-side authorization. | Host integration contract tests; external gateways, auth servers, and network layers remain outside Wodget's proof boundary. |
 
 ### Option B AOT `.wasm` Forward Compatibility (`P1`–`P6`)
 
 Every Option A boundary is designed so a future AOT compiler emitting per-app
 `app.wasm` drops in without changing `dom-shell.mjs`, `stream-swap.mjs`, the
 `WSRM`/`WFRM` wire formats, `fetch_broker_wasm.wasm`, `crates/wodget-ssr/`, or
-Corollary's serving layer:
+an embedding host's serving layer:
 
 - **`P1` (`CAP_NEEDS_WIR = 0` & `runtime.wir = None`)**: Option B modules omit
   `app.wir` (`manifest.runtime.wir` deserializes as `None`) and return

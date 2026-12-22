@@ -423,10 +423,12 @@ admission, including denying `print_page`):
     `manifest.dom_shell_features.has_hydration = true`. Default CSR builds omit
     `stream-swap.mjs` and keep `has_hydration: false`. Emitted WASM shell
     JavaScript (`dom-shell.mjs` and, when `--enable-ssr` is set,
-    `stream-swap.mjs`) is deterministically minified by default with Oxc
-    (`--minify-js`, on by default; `--no-minify-js` emits readable unminified
-    output for debugging); both flags apply exclusively to WASM compile
-    commands and fail closed on conflicts, duplicates, or non-WASM targets.
+    `stream-swap.mjs`) is deterministically minified by default with Oxc when
+    built with the default `minify-js` Cargo feature (`--minify-js`, on by
+    default; `--no-minify-js` emits readable unminified output for debugging);
+    both flags apply exclusively to WASM compile commands and fail closed on
+    conflicts, duplicates, non-WASM targets, or explicit `--minify-js` when the
+    `minify-js` feature is disabled.
   - *`SSR-HTML-v1`, `WSRM`, and `WFRM` bind opcodes (`crates/actor-wasm-runtime/`):*
     The `#[forbid(unsafe_code)]` actor core exports
     `actor_capabilities_flags() -> u32` (`CAP_NEEDS_WIR = 1`,
@@ -471,14 +473,16 @@ admission, including denying `print_page`):
     and falls back cleanly to fresh CSR `actor_mount()` on any
     `HydrationMismatchError` (`stats.hydrated` / `stats.hydrationFallback`).
   - *Streaming host (`crates/wodget-ssr/`), read-only SSR effect classification,
-    and Corollary host hooks:* `crates/wodget-ssr/` (`#![forbid(unsafe_code)]`)
+    and host-neutral context hooks:* `crates/wodget-ssr/` (`#![forbid(unsafe_code)]`)
     defines byte-oriented C-ABI traits `ActorEngine` and `BrokerEngine`
     (instantiating fresh isolated per-request state), a pluggable `SsrTransport`
-    trait, and `CorollaryHostContext` (`viewer_json`, `page_binding_token`
-    stamped onto `<html data-corollary-binding="...">` for `409 session.changed`
-    detection, and `forward_headers`). SSR effect classification is strictly
-    read-only: actor-authorized `history_watch`, `session_info`, and authorized
-    read-only `platform.current_viewer` fulfill immediately; read-only
+    trait, and `SsrHostContext` (`viewer_json`, explicit `viewer_operations`,
+    validated `<html data-*>` `html_data_attrs` excluding reserved
+    `data-wodget-*` / `data-app-base` / `data-ready` attributes, and
+    `forward_headers` copied only to same-origin queries). SSR effect
+    classification is strictly read-only: actor-authorized `history_watch`,
+    `session_info`, and authorized read-only host-configured `viewer_operations`
+    fulfill immediately; read-only
     direct-broker `OP_QUERY` routes execute only through
     `fetch_broker_wasm.wasm` up to `ssr_deadline_ms` (cancelling timed-out
     queries in the broker and omitting them from replay); `local_only` routes,

@@ -738,7 +738,7 @@ fn real_chromium_ssr_streaming_hydration_zero_double_fetch_and_fallback() {
             deadline_ms: 2_000,
             transport: Arc::new(BackendTransport(Arc::clone(&backend))),
             api_handler: Some(Arc::new(BackendApi(Arc::clone(&backend)))),
-            corollary_factory: None,
+            host_context_factory: None,
         },
     )
     .expect("spawn SSR server");
@@ -1375,7 +1375,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             deadline_ms: 2_000,
             transport: Arc::new(BackendTransport(Arc::clone(&ssr_backend))),
             api_handler: Some(Arc::new(BackendApi(Arc::clone(&ssr_backend)))),
-            corollary_factory: None,
+            host_context_factory: None,
         },
     )
     .unwrap();
@@ -1391,7 +1391,7 @@ fn benchmark_ssr_streaming_vs_csr_and_classic() {
             deadline_ms: 500,
             transport: Arc::new(BackendTransport(Arc::new(SharedStationBackend::new(0)))),
             api_handler: None,
-            corollary_factory: None,
+            host_context_factory: None,
         },
     )
     .unwrap();
@@ -1679,7 +1679,7 @@ fn real_chromium_ssr_preserves_input_across_swap_skips_untouched_select_and_repl
             deadline_ms: 2_000,
             transport: Arc::new(BackendTransport(Arc::clone(&backend1))),
             api_handler: Some(Arc::new(BackendApi(Arc::clone(&backend1)))),
-            corollary_factory: None,
+            host_context_factory: None,
         },
     )
     .unwrap();
@@ -1875,7 +1875,7 @@ app "Concurrent Out-Of-Order Replay" {
             deadline_ms: 2_000,
             transport: Arc::new(DualTransport(Arc::clone(&dual_backend))),
             api_handler: Some(Arc::new(DualApi(Arc::clone(&dual_backend)))),
-            corollary_factory: None,
+            host_context_factory: None,
         },
     )
     .unwrap();
@@ -2167,7 +2167,7 @@ app "Hardening Swap Controls" {
             deadline_ms: 2_000,
             transport: Arc::new(DelayedPingTransport(450)),
             api_handler: None,
-            corollary_factory: None,
+            host_context_factory: None,
         },
     )
     .unwrap();
@@ -2488,7 +2488,7 @@ fn spawn_delayed_swap_script_server(
                                 deadline_ms: 2_000,
                                 transport: Arc::new(BackendTransport(Arc::clone(&backend_c))),
                                 api_handler: Some(Arc::new(BackendApi(backend_c))),
-                                corollary_factory: None,
+                                host_context_factory: None,
                             },
                             &mut cursor,
                             &mut stream,
@@ -2647,7 +2647,7 @@ app "Keyed Each Radio Exclusion" {
             deadline_ms: 2_000,
             transport: Arc::new(DelayedRadioTransport),
             api_handler: None,
-            corollary_factory: None,
+            host_context_factory: None,
         },
     )
     .unwrap();
@@ -3013,5 +3013,284 @@ app "QueryGatedFallback" {
 
     if let Err(err) = res {
         panic!("Chromium query-gated fallback draft test failed: {err}");
+    }
+}
+
+/// Real Chromium regression test for per-control fallback recovery:
+/// 1. Dropdown present on initial CSR render whose selected option (`s2`) arrives
+///    asynchronously retains its `data-wodget-cid` until the option mounts and restores
+///    both DOM selection and actor state.
+/// 2. Clicking an unrelated static `<h1>` heading while the fallback refetch is in-flight
+///    does NOT discard pending drafts (`draft = "Relay"` and async select `s2`).
+/// 3. Explicitly editing a separate always-mounted control during fallback supersedes only
+///    that control's pending edit while preserving all other pending edits.
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime + fetch_broker_wasm"]
+fn real_chromium_ssr_fallback_retains_async_select_and_ignores_unrelated_click() {
+    let app_source = r#"
+app "Fallback Per-Control Recovery" {
+  layout shell;
+
+  record ListReq { filter: text; }
+  record Station { id: text; name: text; }
+  record ListRes { items: list<Station>; }
+  record AddReq { name: text; }
+  record AddRes { ok: bool; added: text; }
+
+  capability list_stations query(ListReq)->ListRes;
+  capability add_station mutation(AddReq)->AddRes;
+
+  actor catalog {
+    uses list_stations, add_station;
+    state filter: text = "";
+    state selected_station: text = "a";
+    state note: text = "";
+    state draft: text = "";
+    state status: text = "idle";
+    resource stations: ListRes = list_stations(ListReq { filter: filter });
+
+    action submit_station() {
+      let _res = await add_station(AddReq { name: draft });
+      set status = "Committed: " + draft + " / " + selected_station + " / " + note;
+      refresh stations;
+    }
+
+    view {
+      <section class="panel">
+        <h1 class="static-heading">Fallback Recovery Heading</h1>
+        <p class="selected-readout">{selected_station}</p>
+        <p class="status-msg">{status}</p>
+        <select class="station-select" bind:value={selected_station}>
+          <option value="a">Default Alpha</option>
+          {#each value_or(stations.data, ListRes { items: [] }).items as item key item.id}
+            <option value={item.id}>{item.name}</option>
+          {/each}
+        </select>
+        <input class="note-input" type="text" placeholder="Note" bind:value={note}>
+        {#if has_value(stations.data)}
+          <div class="form-row">
+            <input class="draft-input" type="text" placeholder="Station name" bind:value={draft}>
+            <button class="add-btn" on:click={submit_station()}>Add Station</button>
+          </div>
+          <div class="station-list">
+            {#each value_or(stations.data, ListRes { items: [] }).items as item key item.id}
+              <div class="item">{item.name}</div>
+            {/each}
+          </div>
+        {:else}
+          <p class="loading-marker">Loading stations...</p>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+
+    let actor_wasm = build_wasm_artifact(
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+        &["--no-default-features"],
+    );
+    let broker_wasm =
+        build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
+    let policy = WodgetPolicy::from_json(E2E_APP_POLICY).expect("parse policy");
+    let wasm_bundle = compile_wasm(
+        app_source,
+        &policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile per-control fallback app");
+    let mut bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("ssr bundle");
+    bundle.wasm_files.insert(
+        bundle
+            .manifest
+            .runtime
+            .actor_wasm
+            .trim_start_matches("./")
+            .to_owned(),
+        actor_wasm,
+    );
+    bundle.wasm_files.insert(
+        bundle
+            .manifest
+            .runtime
+            .broker_wasm
+            .trim_start_matches("./")
+            .to_owned(),
+        broker_wasm,
+    );
+    let bundle = Arc::new(bundle);
+
+    // Use 300ms backend latency so we have a reliable window during CSR fallback
+    // refetch to click the static heading and inspect retained data-wodget-cid.
+    let backend = Arc::new(SharedStationBackend::new(300));
+    let release_dom_shell = Arc::new(AtomicBool::new(false));
+    let (port, stop) = spawn_tampered_mismatch_server(
+        Arc::clone(&bundle),
+        Arc::clone(&backend),
+        Arc::clone(&release_dom_shell),
+    );
+
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir("fallback-per-control");
+    let user_data_dir = work_dir.join("profile");
+    fs::create_dir_all(&user_data_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,900",
+        ])
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn headless Chromium");
+
+    let active_port_file = user_data_dir.join("DevToolsActivePort");
+    let res: Result<(), Box<dyn std::error::Error>> = (|| {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Page.enable", json!({}))?;
+        cdp.call("Runtime.enable", json!({}))?;
+
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{port}/") }),
+        )?;
+        // Wait for SSR chunk 2 swap to mount both async select option `st-2` and `.draft-input`
+        // while dom-shell.mjs is still held.
+        wait_until(
+            &mut cdp,
+            "Boolean(document.querySelector('.draft-input')) && Boolean(document.querySelector('.station-select option[value=\"st-2\"]')) && document.documentElement?.dataset?.ready !== 'true'",
+            "SSR stream did not render async select option st-2 and .draft-input before dom-shell.mjs release",
+        )?;
+
+        // Before hydration: select async option `st-2`, type `Relay` into `.draft-input`, and type `Old` into `.note-input`.
+        cdp.eval_json(
+            "(() => { const sel = document.querySelector('.station-select'); sel.value = 'st-2'; sel.dispatchEvent(new Event('change', { bubbles: true })); return sel.value; })()",
+        )?;
+        cdp.eval_json("document.querySelector('.note-input').focus()")?;
+        for ch in "Old".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+        cdp.eval_json("document.querySelector('.draft-input').focus()")?;
+        for ch in "Relay".chars() {
+            cdp.dispatch_char(ch)?;
+        }
+
+        // Release dom-shell.mjs -> HydrationMismatchError -> CSR fallback mounts loading view
+        // (.loading-marker visible, .station-select has only option `a`, .note-input already restored to `Old`).
+        release_dom_shell.store(true, Ordering::SeqCst);
+        wait_until(
+            &mut cdp,
+            "document.documentElement?.dataset?.ready === 'true' && Boolean(document.querySelector('.loading-marker'))",
+            "CSR fallback did not enter loading state while refetch was in flight",
+        )?;
+
+        // During fallback refetch:
+        // 1. Click unrelated static heading (must NOT cancel pending edits!).
+        // 2. Verify `.station-select` still retains its `data-wodget-cid` for retry while `.note-input` was restored.
+        // 3. Edit `.note-input` to `NewNote` to confirm per-control interaction only supersedes `.note-input`.
+        let mid_state = cdp.eval_json(
+            "(() => { \
+                document.querySelector('.static-heading').click(); \
+                const selCid = document.querySelector('.station-select')?.getAttribute('data-wodget-cid'); \
+                const noteEl = document.querySelector('.note-input'); \
+                const noteBefore = noteEl?.value; \
+                noteEl.value = 'NewNote'; \
+                noteEl.dispatchEvent(new Event('input', { bubbles: true })); \
+                return { selCid, noteBefore }; \
+            })()",
+        )?;
+        assert!(
+            mid_state["selCid"].as_str().is_some_and(|s| !s.is_empty()),
+            "unmatched async <select> must retain data-wodget-cid during fallback refetch: {mid_state}"
+        );
+        assert_eq!(
+            mid_state["noteBefore"],
+            Value::String("Old".to_owned()),
+            "always-mounted .note-input should have been restored on initial fallback pass: {mid_state}"
+        );
+
+        // Wait for fallback refetch to deliver options (`st-2`) and mount `.draft-input`.
+        wait_until(
+            &mut cdp,
+            "Boolean(document.querySelector('.draft-input')) && Boolean(document.querySelector('.station-select option[value=\"st-2\"]')) && document.querySelectorAll('#app .item').length === 2",
+            "CSR fallback refetch did not mount async options and .draft-input",
+        )?;
+
+        let final_state = cdp.eval_json(
+            "({ \
+                selectVal: document.querySelector('.station-select')?.value, \
+                selectReadout: document.querySelector('.selected-readout')?.textContent, \
+                draftVal: document.querySelector('.draft-input')?.value, \
+                noteVal: document.querySelector('.note-input')?.value, \
+                cidCount: document.querySelectorAll('[data-wodget-cid]').length, \
+                stats: globalThis.__WODGET_WASM__.getStats() \
+            })",
+        )?;
+        assert_eq!(
+            final_state["stats"]["hydrationFallback"],
+            Value::Bool(true),
+            "expected hydrationFallback === true: {final_state}"
+        );
+        assert_eq!(
+            final_state["selectVal"],
+            Value::String("st-2".to_owned()),
+            "async dropdown selection 'st-2' must be restored after options arrive: {final_state}"
+        );
+        assert_eq!(
+            final_state["selectReadout"],
+            Value::String("st-2".to_owned()),
+            "actor state for async dropdown must reflect 'st-2': {final_state}"
+        );
+        assert_eq!(
+            final_state["draftVal"],
+            Value::String("Relay".to_owned()),
+            "query-gated draft 'Relay' must survive unrelated heading click and other-control edit: {final_state}"
+        );
+        assert_eq!(
+            final_state["noteVal"],
+            Value::String("NewNote".to_owned()),
+            "newer user edit 'NewNote' must remain intact: {final_state}"
+        );
+        assert_eq!(
+            final_state["cidCount"],
+            json!(0),
+            "all data-wodget-cid attributes must be stripped once fallback recovery completes: {final_state}"
+        );
+
+        // Submit and verify all three values are committed in the fresh CSR actor state.
+        cdp.eval_json("document.querySelector('.add-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.status-msg')?.textContent === 'Committed: Relay / st-2 / NewNote'",
+            "submitted actor state did not reflect preserved 'Relay', 'st-2', and 'NewNote'",
+        )?;
+        assert!(cdp.console_errors.is_empty(), "{:?}", cdp.console_errors);
+        Ok(())
+    })();
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", port));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    if let Err(err) = res {
+        panic!("Chromium per-control fallback recovery test failed: {err}");
     }
 }

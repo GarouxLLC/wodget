@@ -426,16 +426,6 @@ fn minify_js_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
         (
             vec![
                 "--enable-ssr",
-                "--minify-js",
-                "compile-wasm",
-                "examples/hello-world/app.wodget",
-                "examples/hello-world/policy.json",
-            ],
-            &explicit_out,
-        ),
-        (
-            vec![
-                "--enable-ssr",
                 "--no-minify-js",
                 "compile-wasm",
                 "examples/hello-world/app.wodget",
@@ -457,32 +447,71 @@ fn minify_js_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
         );
     }
 
+    let explicit_res = Command::new(env!("CARGO_BIN_EXE_wodget"))
+        .args([
+            "--enable-ssr",
+            "--minify-js",
+            "compile-wasm",
+            "examples/hello-world/app.wodget",
+            "examples/hello-world/policy.json",
+        ])
+        .arg(&explicit_out)
+        .output()
+        .unwrap();
+
     let default_shell = fs::read_to_string(default_out.join("dom-shell.mjs")).unwrap();
-    let explicit_shell = fs::read_to_string(explicit_out.join("dom-shell.mjs")).unwrap();
     let unmin_shell = fs::read_to_string(unmin_out.join("dom-shell.mjs")).unwrap();
-    assert_eq!(
-        default_shell, explicit_shell,
-        "--minify-js must match default minified dom-shell.mjs"
-    );
-    assert!(
-        default_shell.len() < unmin_shell.len(),
-        "default minified dom-shell.mjs ({} B) must be smaller than --no-minify-js ({} B)",
-        default_shell.len(),
-        unmin_shell.len()
-    );
+    let default_swap = fs::read_to_string(default_out.join("stream-swap.mjs")).unwrap();
+    let unmin_swap = fs::read_to_string(unmin_out.join("stream-swap.mjs")).unwrap();
+
+    #[cfg(feature = "minify-js")]
+    {
+        assert!(
+            explicit_res.status.success(),
+            "wodget --minify-js failed: {}",
+            String::from_utf8_lossy(&explicit_res.stderr)
+        );
+        let explicit_shell = fs::read_to_string(explicit_out.join("dom-shell.mjs")).unwrap();
+        assert_eq!(
+            default_shell, explicit_shell,
+            "--minify-js must match default minified dom-shell.mjs"
+        );
+        assert!(
+            default_shell.len() < unmin_shell.len(),
+            "default minified dom-shell.mjs ({} B) must be smaller than --no-minify-js ({} B)",
+            default_shell.len(),
+            unmin_shell.len()
+        );
+        let explicit_swap = fs::read_to_string(explicit_out.join("stream-swap.mjs")).unwrap();
+        assert_eq!(default_swap, explicit_swap);
+        assert!(
+            default_swap.len() < unmin_swap.len(),
+            "default minified stream-swap.mjs ({} B) must be smaller than --no-minify-js ({} B)",
+            default_swap.len(),
+            unmin_swap.len()
+        );
+    }
+
+    #[cfg(not(feature = "minify-js"))]
+    {
+        assert!(
+            !explicit_res.status.success(),
+            "--minify-js must fail closed when built without the `minify-js` feature"
+        );
+        let stderr = String::from_utf8_lossy(&explicit_res.stderr);
+        assert!(
+            stderr.contains("--minify-js requires the `minify-js` Cargo feature"),
+            "unexpected stderr for --minify-js without feature: {stderr}"
+        );
+        assert_eq!(
+            default_shell, unmin_shell,
+            "default build without `minify-js` feature must match --no-minify-js"
+        );
+        assert_eq!(default_swap, unmin_swap);
+    }
+
     assert!(default_shell.contains("export async function mount("));
     assert!(default_shell.contains("HydrationMismatchError"));
-
-    let default_swap = fs::read_to_string(default_out.join("stream-swap.mjs")).unwrap();
-    let explicit_swap = fs::read_to_string(explicit_out.join("stream-swap.mjs")).unwrap();
-    let unmin_swap = fs::read_to_string(unmin_out.join("stream-swap.mjs")).unwrap();
-    assert_eq!(default_swap, explicit_swap);
-    assert!(
-        default_swap.len() < unmin_swap.len(),
-        "default minified stream-swap.mjs ({} B) must be smaller than --no-minify-js ({} B)",
-        default_swap.len(),
-        unmin_swap.len()
-    );
     assert!(unmin_swap.contains("function flushPendingSwaps("));
     assert!(default_swap.contains("__WODGET_FLUSH_SWAPS__"));
 
@@ -567,7 +596,7 @@ fn minify_js_cli_defaults_on_and_supports_explicit_flags_and_rejection() {
     }
 
     fs::remove_dir_all(default_out).unwrap();
-    fs::remove_dir_all(explicit_out).unwrap();
+    let _ = fs::remove_dir_all(explicit_out);
     fs::remove_dir_all(unmin_out).unwrap();
     let _ = fs::remove_dir_all(bad_out);
 }
