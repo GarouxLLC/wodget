@@ -1,4 +1,15 @@
-# Initial Alpha Release Preparation (`0.1.0-alpha.1`)
+# Stable releases
+
+Use **Release Wodget** on main. The operator supplies a stable version
+and may select Dry run. The workflow runs compiler CI, creates an annotated
+tag and publishes generated notes. Keep version tags protected against
+updates and deletion. See [the release contract](../contracts.md#wodget-stable-release).
+Package rehearsal remains a separate workflow.
+
+## Historical alpha release preparation (`0.1.0-alpha.1`)
+
+The alpha plan below is historical. The current workflow accepts stable
+versions only and does not publish an alpha.
 
 Status: clean-history public release candidate preparation for
 `https://github.com/GarouxLLC/wodget`. Owner decisions are recorded in
