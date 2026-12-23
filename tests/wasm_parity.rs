@@ -46,29 +46,29 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn strip_js_comments(source: &str) -> String {
+    let allocator = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&allocator, source, oxc_span::SourceType::mjs()).parse();
+    if !parsed.errors.is_empty() {
+        return source.to_owned();
+    }
     let mut out = String::with_capacity(source.len());
-    let mut chars = source.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '/' && chars.peek() == Some(&'/') {
-            for next in chars.by_ref() {
-                if next == '\n' {
-                    out.push('\n');
-                    break;
-                }
-            }
-        } else if c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            while let Some(next) = chars.next() {
-                if next == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
+    let mut cursor = 0usize;
+    for comment in &parsed.program.comments {
+        let start = comment.span.start as usize;
+        let end = comment.span.end as usize;
+        if start >= cursor && end <= source.len() {
+            out.push_str(&source[cursor..start]);
+            cursor = end;
         }
     }
+    out.push_str(&source[cursor..]);
     out
+}
+
+fn contains_js_string(source: &str, value: &str) -> bool {
+    source.contains(&format!("'{value}'"))
+        || source.contains(&format!("\"{value}\""))
+        || source.contains(&format!("`{value}`"))
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -556,9 +556,8 @@ fn all_28_host_adapters_compile_cleanly_through_compile_wasm_without_app_js_or_s
         let manifest = assert_clean_wasm_bundle_dir(name, &out_dir);
         let app_shell = fs::read_to_string(out_dir.join("dom-shell.mjs")).expect("dom-shell.mjs");
         for host_op in manifest.host_ops.values() {
-            let needle = format!("'{}'", host_op.adapter);
             assert!(
-                app_shell.contains(&needle),
+                contains_js_string(&app_shell, &host_op.adapter),
                 "{name}: tree-shaken dom-shell.mjs missing handler for declared adapter `{}`",
                 host_op.adapter
             );
@@ -717,7 +716,7 @@ app "Tile Map Parity" {
     tile_bundle.write_to(&tile_dir).unwrap();
     let tile_manifest = assert_clean_wasm_bundle_dir("tile-map", &tile_dir);
     assert!(tile_manifest.dom_shell_features.has_tile_map);
-    assert!(tile_bundle.dom_shell_mjs.contains("'tile_map'"));
+    assert!(contains_js_string(&tile_bundle.dom_shell_mjs, "tile_map"));
     for host_op in tile_manifest.host_ops.values() {
         covered.insert(host_op.adapter.clone());
     }
@@ -737,24 +736,22 @@ app "Tile Map Parity" {
     // Verify the services bundle contains every adapter it declares while tree-shaking unused ones.
     let svc_shell = &svc_bundle.dom_shell_mjs;
     for host_op in svc_manifest.host_ops.values() {
-        let needle = format!("'{}'", host_op.adapter);
         assert!(
-            svc_shell.contains(&needle),
+            contains_js_string(svc_shell, &host_op.adapter),
             "services dom-shell.mjs missing declared adapter `{}`",
             host_op.adapter
         );
     }
-    assert!(!svc_shell.contains("'document_editor'"));
-    assert!(!svc_shell.contains("'canvas_points'"));
-    assert!(!svc_shell.contains("'force_graph'"));
-    assert!(!svc_shell.contains("'tile_map'"));
+    assert!(!contains_js_string(svc_shell, "document_editor"));
+    assert!(!contains_js_string(svc_shell, "canvas_points"));
+    assert!(!contains_js_string(svc_shell, "force_graph"));
+    assert!(!contains_js_string(svc_shell, "tile_map"));
 
     // Verify full `dom_shell::emit_all()` contains all 28 HostAdapter handlers.
     let full_shell = wodget::wasm::dom_shell::emit_all();
     for adapter in HostAdapter::ALL {
-        let needle = format!("'{}'", adapter.name());
         assert!(
-            full_shell.contains(&needle),
+            contains_js_string(&full_shell, adapter.name()),
             "dom_shell::emit_all() missing handler reference for HostAdapter `{}`",
             adapter.name()
         );

@@ -51,6 +51,14 @@ pub struct WasmEmitOptions {
     /// Optional explicit source-pin inventory JSON override for `fetch_profile`
     /// classification (defaults to the built-in `verification/actor-fetch/runtime-sources.json`).
     pub source_pins: Option<String>,
+    /// When `true`, enable SSR hydration support in `dom-shell.mjs` and emit
+    /// the standalone CSP-safe streaming swapper (`stream-swap.mjs`).
+    pub enable_ssr: bool,
+    /// When `true` (default when compiled with the `minify-js` Cargo feature),
+    /// minify emitted WASM shell JavaScript (`dom-shell.mjs` and
+    /// `stream-swap.mjs`) with Oxc. Explicitly requesting `true` when the
+    /// `minify-js` feature is disabled fails closed.
+    pub minify_js: bool,
 }
 
 impl Default for WasmEmitOptions {
@@ -64,6 +72,8 @@ impl Default for WasmEmitOptions {
             broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
             neutral_plans: BTreeMap::new(),
             source_pins: None,
+            enable_ssr: false,
+            minify_js: dom_shell::JS_MINIFICATION_AVAILABLE,
         }
     }
 }
@@ -244,10 +254,47 @@ pub fn emit_css(checked: &Checked<'_>) -> String {
     css
 }
 
+/// Emits the standalone CSP-safe classic script `stream-swap.mjs` for HTML
+/// streaming (minified by default).
+pub fn emit_stream_swap_mjs() -> String {
+    dom_shell::emit_stream_swap_mjs()
+}
+
+/// Emits the standalone CSP-safe classic script `stream-swap.mjs` for HTML
+/// streaming, optionally minified.
+pub fn emit_stream_swap_mjs_with_options(minify: bool) -> String {
+    dom_shell::emit_stream_swap_mjs_with_options(minify)
+}
+
+/// Escapes serialized JSON for safe embedding inside a
+/// `<script type="application/json">` element (preventing `</script>` breakout,
+/// HTML comment parsing, and JS line separator hazards while remaining valid
+/// RFC 8259 JSON for `JSON.parse()`).
+pub fn escape_json_for_html_script(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Emits the standalone HTML shell with strict CSP (`script-src 'self' 'wasm-unsafe-eval'`),
 /// zero inline scripts, zero `app.js`, and zero `ses.js`.
 pub fn emit_index_html(checked: &Checked<'_>, base: &ApplicationBase) -> String {
-    emit_index_html_with_origins(checked, base, &BTreeMap::new(), &BTreeSet::new())
+    emit_index_html_with_origins(
+        checked,
+        base,
+        &BTreeMap::new(),
+        &BTreeSet::new(),
+        Some("app.wir"),
+    )
 }
 
 fn emit_index_html_with_origins(
@@ -255,6 +302,7 @@ fn emit_index_html_with_origins(
     base: &ApplicationBase,
     origins: &BTreeMap<String, usize>,
     img_origins: &BTreeSet<String>,
+    wir_rel: Option<&str>,
 ) -> String {
     let base_str = base.as_str();
     let connect_src = if origins.is_empty() {
@@ -303,6 +351,13 @@ fn emit_index_html_with_origins(
             )
         })
         .collect();
+    let wir_preload = wir_rel
+        .map(|rel| rel.trim_start_matches("./"))
+        .filter(|rel| !rel.is_empty())
+        .map(|rel| {
+            format!("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"{base_str}{rel}\">")
+        })
+        .unwrap_or_default();
     format!(
         r#"<!doctype html>
 <html lang="en" data-wodget-autostart="true" data-wodget-manifest="{base}manifest.json" data-app-base="{base}">
@@ -311,7 +366,7 @@ fn emit_index_html_with_origins(
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'">
-<title>{title}</title>{fonts}<link rel="stylesheet" href="{base}app.css">
+<title>{title}</title>{fonts}<link rel="modulepreload" href="{base}dom-shell.mjs">{wir_preload}<link rel="stylesheet" href="{base}app.css">
 </head>
 <body>
 <main id="app" class="{layout}"></main>
@@ -325,6 +380,7 @@ fn emit_index_html_with_origins(
         font_policy = font_policy,
         title = html::escape(&checked.program.title),
         fonts = fonts,
+        wir_preload = wir_preload,
         layout = html::escape(&checked.program.layout),
     )
 }
@@ -371,21 +427,33 @@ fn emit_bundle_scoped(
     if options.embed {
         crate::backends::web::embed::admit_shared_document(checked)?;
     }
+    if options.minify_js && !dom_shell::JS_MINIFICATION_AVAILABLE {
+        return Err(Diagnostic::new(
+            "WASM_MINIFY_UNAVAILABLE",
+            "JS minification was requested, but this compiler was built without the `minify-js` Cargo feature",
+            0,
+            0,
+        ));
+    }
     let derived = derive_broker_with_neutral(checked, policy, approval, &options.neutral_plans)?;
-    let dom_shell_features = DomShellFeatures::from_checked(checked, &derived);
+    let mut dom_shell_features = DomShellFeatures::from_checked(checked, &derived);
+    if options.enable_ssr {
+        dom_shell_features.has_hydration = true;
+    }
     let profile = options
         .value_profile
         .or_else(|| checked.neutral.as_ref().map(|n| n.value_profile))
         .unwrap_or_default();
     let app_wir = ir_encode::encode_with_profile(checked, profile)?;
     let app_css = emit_css(checked);
-    let dom_shell_mjs = dom_shell::emit_for(dom_shell_features);
+    let dom_shell_mjs = dom_shell::emit_for_with_options(dom_shell_features, options.minify_js);
     let index_html = (!options.embed).then(|| {
         emit_index_html_with_origins(
             checked,
             &options.base,
             &derived.origins,
             &derived.img_origins,
+            Some("app.wir"),
         )
     });
 
@@ -475,12 +543,28 @@ fn emit_bundle_scoped(
     );
     extra_text_files.insert("flow-contract.evidence.json".to_owned(), evidence_json);
 
+    let stream_swap = if options.enable_ssr {
+        let swap_mjs = emit_stream_swap_mjs_with_options(options.minify_js);
+        artifacts_map.insert(
+            "stream-swap.mjs".to_owned(),
+            ArtifactDigest {
+                bytes: swap_mjs.len(),
+                sha256: digest(swap_mjs.as_bytes()),
+            },
+        );
+        extra_text_files.insert("stream-swap.mjs".to_owned(), swap_mjs);
+        Some("./stream-swap.mjs".to_owned())
+    } else {
+        None
+    };
+
     let runtime = RuntimeRefs {
         actor_wasm: options.actor_wasm_url.clone(),
         broker_wasm: options.broker_wasm_url.clone(),
-        wir: "./app.wir".to_owned(),
+        wir: Some("./app.wir".to_owned()),
         css: "./app.css".to_owned(),
         dom_shell: "./dom-shell.mjs".to_owned(),
+        stream_swap,
     };
 
     let wir_version = wir_version_from_bytes(&app_wir);
@@ -607,7 +691,8 @@ app "WirV9Alignment" {
             assert_eq!(bundle.manifest.wir_version, WIR_CONV_VERSION);
             assert_eq!(bundle.manifest.value_profile, profile);
             assert!(
-                bundle.dom_shell_mjs.contains("wirVersion === 9"),
+                dom_shell::emit_for_unminified(bundle.manifest.dom_shell_features)
+                    .contains("wirVersion === 9"),
                 "DOM shell must recognize WIR v9 profile byte"
             );
         }
@@ -624,9 +709,10 @@ app "WirV9Alignment" {
             RuntimeRefs {
                 actor_wasm: "./actor_wasm_runtime.wasm".to_owned(),
                 broker_wasm: "./fetch_broker_wasm.wasm".to_owned(),
-                wir: "./app.wir".to_owned(),
+                wir: Some("./app.wir".to_owned()),
                 css: "./app.css".to_owned(),
                 dom_shell: "./dom-shell.mjs".to_owned(),
+                stream_swap: None,
             },
             &ApplicationBase::default(),
             false,
@@ -662,5 +748,96 @@ app "WirLegacyVersions" {
             assert_eq!(header_version, expected_version);
             assert_eq!(bundle.manifest.wir_version, expected_version);
         }
+    }
+
+    #[test]
+    fn enable_ssr_emits_stream_swap_artifact_hydration_shell_and_preloads() {
+        let source = r#"
+app "SsrBundleTest" {
+  layout workspace;
+  actor main {
+    state label: text = "hello";
+    view { <p>{label}</p> }
+  }
+}
+"#;
+        let program = parser::parse(source).expect("parse program");
+        let policy = minimal_policy(&program);
+        let checked = check_profile(&program, &policy, Profile::Legacy).expect("check program");
+
+        // CSR default omits stream-swap.mjs and keeps has_hydration false.
+        let csr = emit_bundle(&checked, Some(&policy), &WasmEmitOptions::default())
+            .expect("emit CSR bundle");
+        assert!(!csr.manifest.dom_shell_features.has_hydration);
+        assert_eq!(csr.manifest.runtime.wir.as_deref(), Some("./app.wir"));
+        assert_eq!(csr.manifest.runtime.stream_swap, None);
+        assert!(!csr.extra_text_files.contains_key("stream-swap.mjs"));
+        assert!(!csr.manifest.artifacts.contains_key("stream-swap.mjs"));
+        let csr_html = csr.index_html.as_deref().expect("index.html");
+        assert!(csr_html.contains("<link rel=\"modulepreload\" href=\"/dom-shell.mjs\">"));
+        assert!(
+            csr_html.contains("<link rel=\"preload\" as=\"fetch\" crossorigin href=\"/app.wir\">")
+        );
+
+        // SSR-enabled bundle emits stream-swap.mjs, digest, runtime ref, and hydration shell.
+        let ssr = emit_bundle(
+            &checked,
+            Some(&policy),
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("emit SSR bundle");
+        assert!(ssr.manifest.dom_shell_features.has_hydration);
+        assert_eq!(ssr.manifest.runtime.wir.as_deref(), Some("./app.wir"));
+        assert_eq!(
+            ssr.manifest.runtime.stream_swap.as_deref(),
+            Some("./stream-swap.mjs")
+        );
+        let swap_src = ssr
+            .extra_text_files
+            .get("stream-swap.mjs")
+            .expect("stream-swap.mjs in extra_text_files");
+        let swap_digest = ssr
+            .manifest
+            .artifacts
+            .get("stream-swap.mjs")
+            .expect("stream-swap.mjs digest in manifest.artifacts");
+        assert_eq!(swap_digest.bytes, swap_src.len());
+        assert_eq!(swap_digest.sha256, digest(swap_src.as_bytes()));
+        assert!(ssr.dom_shell_mjs.contains("HydrationMismatchError"));
+
+        // Option B Precaution P1: RuntimeRefs deserializes cleanly when `wir` is omitted.
+        let opt_b_json = r#"{"actor_wasm":"./app.wasm","broker_wasm":"./fetch_broker_wasm.wasm","css":"./app.css","dom_shell":"./dom-shell.mjs"}"#;
+        let opt_b_refs: RuntimeRefs =
+            serde_json::from_str(opt_b_json).expect("deserialize Option B RuntimeRefs");
+        assert_eq!(opt_b_refs.wir, None);
+        assert_eq!(opt_b_refs.stream_swap, None);
+        let reserialized = serde_json::to_string(&opt_b_refs).expect("serialize RuntimeRefs");
+        assert!(!reserialized.contains("\"wir\""));
+        assert!(!reserialized.contains("\"stream_swap\""));
+    }
+
+    #[test]
+    fn escape_json_for_html_script_neutralizes_script_breakout_and_preserves_json() {
+        let raw = serde_json::json!({
+            "html": "</script><script>alert(1)</script><!--&-->",
+            "sep": "\u{2028}\u{2029}"
+        })
+        .to_string();
+        let escaped = escape_json_for_html_script(&raw);
+        assert!(!escaped.contains('<'));
+        assert!(!escaped.contains('>'));
+        assert!(!escaped.contains('&'));
+        assert!(!escaped.contains('\u{2028}'));
+        assert!(!escaped.contains('\u{2029}'));
+        let reparsed: serde_json::Value =
+            serde_json::from_str(&escaped).expect("escaped JSON must remain valid RFC 8259 JSON");
+        assert_eq!(
+            reparsed["html"],
+            "</script><script>alert(1)</script><!--&-->"
+        );
+        assert_eq!(reparsed["sep"], "\u{2028}\u{2029}");
     }
 }

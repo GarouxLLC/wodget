@@ -11,7 +11,7 @@ description = "Wodget compiler entry point for WebAssembly (WASI) hosts"
 # exports the entry point itself, so this crate needs no unsafe code, no
 # wasm-bindgen and no hand-written exports.
 [dependencies]
-wodget = { path = "../.." }
+wodget = { path = "../..", default-features = false }
 serde = { version = "=1.0.228", features = ["derive"] }
 serde_json = { version = "=1.0.149", features = ["arbitrary_precision"] }
 

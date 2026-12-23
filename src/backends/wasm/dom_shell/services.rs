@@ -72,8 +72,10 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
         e.preventDefault();
         stats.syncPreventCount += 1;
         const actorOps = actorAllowedHostOps(nodeActorIdx(el));
-        const opAllowed = !Array.isArray(config.actor_host_ops) || actorOps.includes(op);
-        const hOp = opAllowed && config.host_ops ? config.host_ops[op] : null;
+        const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op);
+        const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
+          ? config.host_ops[op]
+          : null;
         if (!hOp || hOp.adapter !== 'external_open') {
           el.removeAttribute('href');
           stats.blockedAttacks += 1;
@@ -113,8 +115,10 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
       return;
     }
     const actorOps = actorAllowedHostOps(actorIdx);
-    const opAllowed = !Array.isArray(config.actor_host_ops) || actorOps.includes(op);
-    const hOp = opAllowed && config.host_ops ? config.host_ops[op] : null;
+    const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op);
+    const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
+      ? config.host_ops[op]
+      : null;
     const validHref = (hOp && hOp.adapter === 'external_open' && typeof rawHref === 'string')
       ? validateExternalUrl(hOp.configuration, rawHref)
       : null;

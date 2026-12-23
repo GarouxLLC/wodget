@@ -19,6 +19,7 @@ pub mod manifest;
 
 pub use bundle::{
     WasmBundle, WasmEmitOptions, emit_bundle, emit_bundle_with_approval, emit_css, emit_index_html,
+    emit_stream_swap_mjs, emit_stream_swap_mjs_with_options, escape_json_for_html_script,
 };
 pub use dom_shell::DomShellFeatures;
 pub use ir_encode::{WIR_MAGIC, WIR_VERSION, encode_checked, encode_program, encode_wir};

@@ -257,9 +257,14 @@ fn admits_external_https_tile_origin_and_emits_tight_img_src_in_classic_and_wasm
     );
     assert!(wasm.manifest_json.contains("\"img_origins\""));
     assert!(wasm.manifest.dom_shell_features.has_tile_map);
-    assert!(wasm.dom_shell_mjs.contains("adapter === 'tile_map'"));
-    assert!(!wasm.dom_shell_mjs.contains("adapter === 'canvas_points'"));
-    assert!(!wasm.dom_shell_mjs.contains("adapter === 'force_graph'"));
+    let has_adapter = |name: &str| {
+        wasm.dom_shell_mjs.contains(&format!("'{name}'"))
+            || wasm.dom_shell_mjs.contains(&format!("\"{name}\""))
+            || wasm.dom_shell_mjs.contains(&format!("`{name}`"))
+    };
+    assert!(has_adapter("tile_map"));
+    assert!(!has_adapter("canvas_points"));
+    assert!(!has_adapter("force_graph"));
 }
 
 #[test]

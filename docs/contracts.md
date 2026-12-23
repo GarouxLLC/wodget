@@ -285,8 +285,14 @@ admission, including denying `print_page`):
   mappings, body projection/`changes`, Wire v2 response receipts delivered raw
   through `actor_deliver_tagged_response` without JS `JSON.parse`/`JSON.stringify`,
   bodyless `GET`) and verified `CheckedPlan::digest()` `Transport::Neutral`
-  plans (rejecting plans requiring host-supplied `credential_headers` at compile
-  time with `WASM_UNSUPPORTED_CREDENTIAL_HEADERS`, bounding dynamic path
+  plans (admitting declared host-supplied `credential_headers: BTreeMap<String, usize>`
+  with normalized lowercase names and `max_bytes` limits — emitting zero
+  credential values into `manifest.json` and excluding credential headers from
+  broker `Plan.fields` — and keying neutral route grouping via `RouteGroupKey`
+  including `plan_digest` so multiple independently authorized operations
+  sharing a fixed endpoint such as `POST /api/invoke` each retain distinct
+  `RouteRule`, `credential_headers`, budgets, and `neutral_responses` entries;
+  bounding dynamic path
   segments by `provider_path_value_bytes()` (`4096`, i.e., `request_bytes.min(4096)`
   or `4096` when rev-2 uncapped) while keeping the 65,536-byte whole-URL ceiling
   enforced separately in `checkRequestByteBudget`, and
@@ -302,21 +308,55 @@ admission, including denying `print_page`):
   `body_sha256`/`end` rules over complete browser-EOF bytes before
   `brokerReturn`/`completeStream`,
   `--provider-plan` CLI flag; `--flow-contract` fails closed on `--target=wasm
-  providers-compile`), issues synchronous idempotent broker `Cancel` on
+  providers-compile`), enforces host-supplied `credential_headers` injection in
+  `dom-shell.mjs` via static `hostEnv.credentials[plan_digest]` and/or
+  sync/async `hostEnv.getCredentials(req)` (frozen
+  `{ planDigest, operation, binding, exportId, origin, destination, headers, signal }`
+  across `runWasmCapability`, `runJsCapability`, and `runDirectBrokerFetch`,
+  rejecting actor/provider overrides before credential acquisition and broker
+  `Issue`, verifying approved `origin`/`destination` against the resolved URL
+  origin, rejecting missing, undeclared, duplicate/case-conflicting,
+  fixed-header-conflicting, non-printable-ASCII (`0x20..=0x7e`), or oversized
+  values, charging credential header bytes against bounded `route.request_bytes`
+  while preserving Complete-profile `request_bytes == 0`, re-checking
+  `isEffectLive` after `await`, and injecting strictly onto outbound `fetch`
+  headers *after* broker `Issue` with zero serialization into broker frames,
+  provider objects, actor state, replay, DOM, or error strings), distinguishes
+  read-only queries (`!isMutation`, determined strictly by admitted `OP_QUERY`
+  kind rather than HTTP method, supporting `POST`-based fixed-endpoint queries)
+  from mutations in neutral response evaluation (allowing `verdict: "indeterminate"`
+  on queries to deliver validated typed `ok` variants such as declared non-2xx
+  `Status404` / `DefaultResponse` or exact `rule.completion.code` on `failed`
+  while continuing to reject `verdict: "applied"` + `failed` as `protocol` and
+  keeping mutation `verdict: "indeterminate"` and non-`not_applied` failures
+  strictly as `Outcome::Unknown`), issues synchronous idempotent broker `Cancel` on
   `ef.k === 2` and `unmount()`, invokes broker `Dispose` (`Owner::Host`,
   `CMD_DISPOSE = 7`) on `unmount()`, and guards every post-`await`
   `Issue`/`Deliver`/`Return` with `isEffectLive`, scopes document links, DOM
   `external_open` `href` validation (`actor_host_ops`, fail-closed
-  `nodeActorIdx`, end-of-frame flush after `InsertChild` attachment), and
-  preferences (`actor_names` + `max_bytes` enforcement) per actor, settles
+  `nodeActorIdx`, end-of-frame flush after `InsertChild` attachment, and
+  `runEffect` enforcing `actorAllowedHostOps(ef.actor)` before `runHostOp` so
+  unauthorized host ops fail closed with `'denied'`), and
+  preferences (`actor_names` + `max_bytes` enforcement) per actor, uses fatal
+  UTF-8 decoding (`TextDecoder('utf-8', { fatal: true })`) across capability,
+  Wire, and neutral response paths (failing closed with `'protocol'` or
+  `'unknown_completion'` on dispatched mutations), surfaces `'budget'` (or
+  `'unknown_completion'` on dispatched mutations) on `cap_set_response_headers`
+  `ERR_LIMIT_EXCEEDED` and `cap_input_ptr` input-overflow failures in Complete
+  and bounded profiles, settles
   dispatched mutation failures, deadline aborts, post-dispatch
   `WASM_BROKER_DENIED` replay errors in trusted-host JS, unmatched/`indeterminate`
-  neutral evaluator responses, and malformed/wrong-schema/duplicate-key success
+  mutation neutral evaluator responses, and malformed/wrong-schema/duplicate-key success
   bodies without explicit refusal evidence as `Outcome::Unknown`
   (`unknown_completion`), checks non-zero
   `actor_deliver_response`/`actor_deliver_tagged_response`/`actor_deliver_error`
-  return codes with `.catch()` guards on every async effect, and resolves
-  relative bundle/runtime/capability URLs via `assetBase`. `actor-wasm-runtime`
+  return codes with `.catch()` guards on every async effect, enforces a
+  per-`rootEl` `WeakSet` single-mount guard (`WODGET_ALREADY_MOUNTED`), and
+  separates validated `applicationBase` (navigation/history/links) from
+  validated `assetBase` (`hostEnv.assetBase` / `data-wodget-asset-base` /
+  manifest URL directory, gated by `hostEnv.allowedAssetOrigins` + manifest
+  origins for `app.wir`, WASM modules, manifest, provider `.wasm`, and bundled
+  assets). `actor-wasm-runtime`
   enforces `WIR1` v5 output schemas (including exact 64-bit raw JSON integer
   validation for `Scalar::Integer` without `f64` rounding, duplicate-key and
   trailing-token rejection, pre-parse effect removal without stranding, and
@@ -378,10 +418,10 @@ admission, including denying `print_page`):
   supports host-trusted injected JS capabilities (`kind: "js"`, deeply frozen
   args, one-shot brokered `ctx.transport.fetch`, and `broker_check_data` return
   checks).
-- **Closed applicability, expanded 327-pin source inventory, and claim hygiene:**
+- **Closed applicability, expanded 331-pin source inventory, and claim hygiene:**
   `build_manifest_checked` classifies every WASM bundle's `fetch_profile` via
   `fetch_profile::build_wasm_report` / `classify_wasm_checked` against the
-  327-pin `verification/actor-fetch/runtime-sources.json` inventory covering
+  331-pin `verification/actor-fetch/runtime-sources.json` inventory covering
   `src/**`, `crates/{flow-kernel-checked,fetch-boundary-checked}/{src/**,Cargo.toml,Cargo.lock}`,
   `crates/{actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/{src/**,Cargo.toml,Cargo.lock}`,
   root manifests/toolchain, and pinned `vendor/ses-2.3.0.umd.min.js` +
@@ -399,8 +439,289 @@ admission, including denying `print_page`):
   production-security claim follows from this target; `FM-01..03` remain for the
   reference machine; backends always retain server-side authorization.
 
+- **Option A HTML streaming & in-place hydration (Option B-ready, C1 test evidence only):**
+  All SSR HTML serialization, streaming swapper, hydration, and server host
+  runtime boundaries below are **C1 test evidence only** (`LAB-050`) and carry
+  **no** formal proof, IR-lowering, JS-refinement, noninterference, or
+  production-security claim; scoped Verus verification remains strictly limited
+  to `FG-01..04` (`crates/flow-kernel-checked/`) and `FM-01..03`
+  (`crates/fetch-boundary-checked/`).
+  - *CLI `--enable-ssr` and emitted bundle artifacts (`src/main.rs`,
+    `src/backends/wasm/{bundle,manifest,dom_shell}.rs`):* `--enable-ssr` applies
+    exclusively to WASM compile commands (`compile-wasm`, `compile-wasm-embed`,
+    `--target=wasm compile`, `--target=wasm compile-web`,
+    `--target=wasm providers-compile`) and fails closed on non-WASM commands,
+    `providers-compile --experimental`, or duplicate flags. All standalone WASM
+    `index.html` bundles (both CSR and `--enable-ssr`) emit
+    `<link rel="modulepreload">` for `dom-shell.mjs` and
+    `<link rel="preload" as="fetch" crossorigin>` for `app.wir` (when present)
+    while preserving zero `app.js`/`ses.js` and strict CSP
+    (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`). When
+    `--enable-ssr` is enabled, the compiler additionally emits `stream-swap.mjs`
+    (hashed with SHA-256 in `manifest.artifacts` and referenced by
+    `manifest.runtime.stream_swap`) and sets
+    `manifest.dom_shell_features.has_hydration = true`. Default CSR builds omit
+    `stream-swap.mjs` and keep `has_hydration: false`. Emitted WASM shell
+    JavaScript (`dom-shell.mjs` and, when `--enable-ssr` is set,
+    `stream-swap.mjs`) is deterministically minified by default with Oxc when
+    built with the default `minify-js` Cargo feature (`--minify-js`, on by
+    default; `--no-minify-js` emits readable unminified output for debugging);
+    both flags apply exclusively to WASM compile commands and fail closed on
+    conflicts, duplicates, non-WASM targets, or explicit `--minify-js` when the
+    `minify-js` feature is disabled.
+  - *`SSR-HTML-v1`, `WSRM`, and `WFRM` bind opcodes (`crates/actor-wasm-runtime/`):*
+    The `#[forbid(unsafe_code)]` actor core exports
+    `actor_capabilities_flags() -> u32` (`CAP_NEEDS_WIR = 1`,
+    `CAP_SSR_HTML = 2`, `CAP_HYDRATE = 4`), `actor_set_ssr_context`,
+    `actor_mount_ssr`, `actor_hydrate_prepare`, and `actor_hydrate` while
+    retaining full v1 ABI compatibility. `SSR-HTML-v1` (`ssr.rs`) renders
+    HTML5/SVG through a pure `HtmlWriter` decoupled from `VdomEngine` internals
+    with strict HTML5 text/attribute escaping, closed void-element handling, SVG
+    tag/attribute preservation, `SsrContext`-driven asset `img src` and
+    canonical `route:*` `href` formatting (with explicit root-relative
+    `SsrContext.assets` paths starting with `/` and not `//` emitted verbatim
+    without prepending `base_path`, eliminating post-hoc HTML string
+    replacement), fail-closed `external:*` `href`
+    validation (preserving approved `https://` hosts and omitting disallowed or
+    invalid `href`s), zero HTML `style="..."` attributes (maintaining strict
+    `style-src 'self'`; dynamic `style:--*` variables apply via CSSOM during
+    hydration), omission of `native:*` attributes, per-actor slots
+    (`data-wodget-slot="a{idx}"`), and deterministic hydration markers
+    (`<!--wt-->` between adjacent non-empty text siblings and `<!--wte-->` for
+    empty text nodes). SSR responses encode into `WSRM` frames
+    (`SSR_FRAME_MAGIC = 0x5753_524D`: `chunks`, `effects`, `telemetry`).
+    Hydration emits `WFRM` bind opcodes `OP_BIND_ROOT` (`0x0E`) and
+    `OP_BIND_NODE` (`0x0F`, kinds `BIND_ELEMENT = 0`, `BIND_SVG = 1`,
+    `BIND_TEXT = 2`, `BIND_EMPTY_TEXT = 3` replacing `<!--wte-->` in-place)
+    followed by hydration-only `SetAttr`/`SetProp`/`SetEventListener`/
+    `SyncDialog`/`SyncPopover`/`FocusNode`/`SyncHost` patches.
+  - *`stream-swap.mjs`, custom browser bootstrap, split bases, pre-hydration
+    context validation, boundary replay, and mismatch fallback
+    (`src/backends/wasm/dom_shell/{core,caps,history,hydrate,stream_swap}.rs`,
+    `src/server.rs`):* `stream-swap.mjs` is an external CSP-safe ES module
+    (allowlisted by `src/server.rs`; zero inline `<script>`, zero
+    `eval`/`Function`/`innerHTML`) that waits for closing
+    `<meta data-wodget-swap-end="a{idx}">` sentinels emitted after each
+    `<template data-wodget-swap="a{idx}">` (preventing partial-chunk swaps),
+    scopes swaps per `data-wodget-prefix` / `data-wodget-dom-prefix` into
+    `[data-wodget-slot="a{idx}"]` via `replaceChildren(tpl.content)`, and
+    preserves early swaps and pre-hydration edits across custom roots,
+    `autostart: false`, and independent `assetBase`. `dom-shell.mjs` supports
+    custom external browser bootstrap modules when
+    `data-wodget-autostart="false"` (omitting auto-mount so the host's
+    external module imports `{ mount }`, registers capabilities/credentials/
+    `validateContext`, and mounts once under a per-`rootEl` `WeakSet`
+    single-mount guard throwing `WODGET_ALREADY_MOUNTED` on duplicate mounts),
+    validates independent `applicationBase` (`data-app-base`, navigation/history/
+    links) and `assetBase` (`data-wodget-asset-base`, CSS/JS/bootstrap/WASM/WIR/
+    `manifest.json`/`stream-swap.mjs`/assets, gated against control chars, `..`,
+    non-http(s) schemes, and unauthorized origins), reads URL-matched inline
+    `<script type="application/json" data-wodget-manifest>` (escaped with
+    `escape_json_for_html_script` to neutralize `<`, `>`, `&`, U+2028, U+2029,
+    and skipped when a custom `hostEnv.transport.fetch` is injected), uses
+    `WebAssembly.compileStreaming` with single-fetch fallback, runs optional
+    pre-hydration `hostEnv.validateContext({ root, manifest, applicationBase, assetBase, htmlDataset })`
+    before swap flushing or replay adoption (requiring strict `verdict === true`,
+    clearing replay scripts and the pre-hydration edit journal on stale context,
+    and clearing `rootEl` while failing closed with structured `STALE_CONTEXT`
+    by default, or performing clean CSR mount when
+    `hostEnv.onStaleContext === 'csr_fallback'`, never adopting stale replay),
+    preserves pre-hydration user input (`input`, `textarea`, `select`, radios)
+    and focus edits, replays prefix-scoped
+    `<script type="application/json" data-wodget-replay>` /
+    `<script type="application/wodget-replay+json">` boundary deliveries through
+    `actor_hydrate_prepare()` → `actor_deliver_response` /
+    `actor_deliver_tagged_response` / `actor_deliver_error` → `actor_hydrate()`,
+    and falls back cleanly to fresh CSR `actor_mount()` on any
+    `HydrationMismatchError` (`stats.hydrated` / `stats.hydrationFallback`).
+  - *Embedded streaming host (`crates/wodget-ssr/`), server-side credential
+    injection, contract-keyed trusted capabilities, async streaming,
+    `PreparedBundle`, resource admission, and portable WASM providers:*
+    `crates/wodget-ssr/` (`#![forbid(unsafe_code)]`, zero third-party
+    async-runtime or web-framework dependencies) defines byte-oriented C-ABI traits `ActorEngine` and
+    `BrokerEngine` (instantiating fresh isolated per-request state), pluggable
+    sync/async transports (`SsrTransport`, `AsyncSsrTransport`,
+    `SyncTransportAdapter`, `SsrHttpRequest` alias with automatic `Debug`
+    redaction of declared `credential_headers` and sensitive auth/cookie
+    headers), capability registries (`SsrCapabilityRegistry`,
+    `AsyncSsrCapabilityRegistry`), `SsrHostContext` (`viewer_json`, explicit
+    `viewer_operations`, validated `<html data-*>` `html_data_attrs` excluding
+    reserved `data-wodget-*` / `data-app-base` / `data-ready` attributes, and
+    `forward_headers` copied only to same-origin queries), `SsrPageOptions`
+    (`autostart`, `bootstrap_module`, `stylesheets`, `application_base`,
+    `asset_base` with fail-closed path/scheme/origin and percent-encoded
+    traversal validation, `with_bootstrap_module` setting `autostart = false`
+    and `resolve()` rejecting `autostart: true` with `bootstrap_module: Some(...)`
+    to prevent double-mount races, `build_wasm_csp_with_asset_origins` aligning
+    CSP `script-src`/`style-src`/`img-src`/`font-src`/`connect-src` for
+    validated cross-origin asset origins in `manifest.origins` while scoping
+    stylesheet-only origins (`extra_style_origins`) strictly to `style-src`
+    without weakening `'none'`/`'self'` defaults, and strict `404 Not Found` isolation
+    for missing assets under `asset_base` in `SsrHttpServerConfig` without
+    falling back to document HTML), and
+    `SsrContextValidator` polling during rendering. SSR effect classification is
+    strictly read-only (determined by admitted `OP_QUERY` kind rather than HTTP
+    method, permitting `POST`-based read-only fixed-endpoint envelope queries):
+    actor-authorized `history_watch`, `session_info`, and authorized read-only
+    host-configured `viewer_operations` fulfill immediately; read-only
+    `OP_QUERY` routes execute only through `fetch_broker_wasm.wasm` up to
+    `ssr_deadline_ms` (cancelling timed-out, cancelled, or deferred queries in
+    the broker and omitting them from replay, while explicit authorization,
+    pin, or broker denials recorded under `queries_denied` deliver `"denied"`
+    into the actor and emit `"denied"` error replay entries so hydration adopts
+    the refusal instead of silently re-executing denied operations in the
+    browser):
+    - *Host-supplied `credential_headers` (`SsrCredentialMode` /
+      `AsyncSsrCredentialMode`):* Default `None` fails closed (`auth_required`)
+      on any route declaring non-empty `route.credential_headers`.
+      `HttpHeaders(Arc<dyn SsrCredentialProvider | AsyncSsrCredentialProvider>)`
+      runs pre-acquire `prevalidate_credential_route` (checking canonical
+      HTTPS/loopback HTTP `origin`, `destination == origin`, non-empty
+      `plan_digest`, request URL origin match, lowercase RFC 7230
+      `credential_headers` with `max_bytes > 0`, and non-collision with
+      existing headers) before invoking the provider, acquires a redacted-`Debug`
+      `SsrCredentialMap` (whose `entries()` accessor is crate-private) via
+      non-sensitive `SsrCredentialRequest`, validates the exact declared
+      lowercase header set (rejecting missing, undeclared,
+      duplicate/case-conflicting, and fixed/provider-conflicting headers),
+      printable-ASCII values (`0x20..=0x7e`), per-header `max_bytes` (returning
+      `"budget"` on overflow), and bounded `route.request_bytes` (preserving
+      Complete-profile neutral `request_bytes == 0`), and injects headers
+      *after* broker `Issue` authorization strictly onto outbound HTTP requests
+      with zero serialization into HTML, DOM, manifest, replay, actor state,
+      diagnostics, or `Debug`. Explicit opt-in `InProcessAuthorized` runs the
+      same `prevalidate_credential_route` parity check and authorizes
+      registered native Rust `trusted_host` capabilities in-process with
+      host-owned authorization while still enforcing admitted grants,
+      `OP_QUERY` kind, broker mediation, deadlines, and cancellation, and never
+      permitting uncredentialed `direct_broker` or `confined_wasm` routes with
+      required `credential_headers`.
+    - *Direct-broker legacy & `Transport::Neutral` queries:* Mediate through
+      `BrokerEngine`, enforce request/response header and body budgets
+      (including Complete-profile neutral `request_bytes == 0` /
+      `response_bytes == 0` with `max_response_headers` still enforced), and
+      evaluate responses via `resolve_neutral_query_response` /
+      `evaluate_neutral_response` / `matches_neutral_completion` (allowing
+      `verdict: "indeterminate"` on queries to deliver validated typed `ok`
+      variants and exact `failed` codes while rejecting `verdict: "applied"` +
+      `failed` as `protocol`).
+    - *Contract-keyed `trusted_host` capabilities (`SsrTrustedCapability` /
+      `AsyncSsrTrustedCapability`):* Register against exact admitted
+      `TrustedContractKey` (`(binding, export_id, binding_digest, optional plan_digest)`)
+      via `register_trusted_contract*` / `lookup_trusted_for_contract`, receive
+      authoritative `SsrTrustedContext` / `AsyncSsrTrustedContext` metadata
+      (`operation`, `binding`, `export_id`, `source_digest`, `binding_digest`,
+      `plan_digest`, `actor_name`, `effect_id`, `arg_json`, `route`,
+      `expected_completions`, `host_context`, `remaining_deadline`,
+      cancellation, non-secret `SsrCredentialModeKind` summary
+      (`credential_mode`, never exposing live credential provider handles to
+      capability code), and single-use broker-mediated
+      `SsrMediatedFetcher` / `AsyncSsrMediatedFetcher` enforcing `local_only`
+      refusal, canonical request validation, budgets, evaluator rules, and
+      sticky broker/credential/budget failures). Unregistered `trusted_host` routes defer cleanly.
+    - *Portable `confined_wasm` capabilities & declarative engine v2:*
+      Validate authoritative manifest `source_digest` and `allowed_imports` pins
+      fail-closed before instantiation, run WASM Capability ABI v1
+      (`WasmCapabilityInstance` with `on_response_with_headers` and
+      unconditional `WasmCapGuard` `cap_dispose()`), and support pluggable
+      sandboxed backends via `WasmCapabilityBackend`,
+      `CompiledWasmCapabilityModule`, `WasmCapabilityModuleCache` keyed by
+      `(artifact_digest, abi_version)`, `CachedWasmCapabilityFactory`, and
+      product-neutral aliases `DeclarativeHttpCapability`
+      (`InProcessGatewayCapability`), `HttpCapabilityPlan` (`GatewayPlan`), and
+      `ProviderCapabilityFactory` (`WasmCapabilityFactory`).
+      `crates/gateway-capability-wasm/` (`#[forbid(unsafe_code)]` core modules,
+      zero external dependencies) extends `GatewayPlan` with `schema_version: 2`,
+      `complete_profile`, fixed-endpoint `request_envelope` construction,
+      `response_envelope` unwrapping (discriminator `kind_field`/`expected_kind`,
+      `payload_path`, `status_path` or case-insensitive `status_header`,
+      `body_path`, `body_is_json_string`), backwards-compatible C-ABI
+      `cap_set_response_headers` header staging (excluding `set-cookie`,
+      enforcing Complete-profile 16,384 vs. bounded 1,024 header caps with
+      `ERR_LIMIT_EXCEEDED` / `cap_input_ptr` overflow mapped to `'budget'`, and
+      clearing on `cap_on_response` / `start` / `dispose`, invoked by
+      `dom-shell.mjs` before `cap_on_response` so `response_envelope.status_header`
+      has full parity across compiled `.wasm` and in-process Rust SSR),
+      `status_variants` + `default_variant`
+      tagged-union completions, exact numeric JSON lexeme preservation, and
+      Complete-profile unbounded `max_response_bytes == 0` /
+      `max_body_bytes == 0` (up to `MAX_COMPLETE_PAYLOAD_BYTES` = 32 MiB) while
+      preserving 100% v1 compatibility. Unregistered `.wasm` capabilities defer
+      cleanly to client hydration.
+    - *Executor-agnostic async streaming, `PreparedBundle`, resource admission,
+      and observability:* Pure-`std` `stream_page_async` /
+      `stream_page_prepared_async` / `stream_page_async_with_engines`
+      (`crates/wodget-ssr/src/async_stream.rs`) flush Chunk 1 immediately before
+      awaiting concurrent queries, support dependent queries, bounded output
+      backpressure (`AsyncSsrOutput`, `bounded_chunk_channel`), wakeable
+      `SsrCancellationToken` (with monotonic waker-ID cleanup on future/guard
+      drop so long-lived shared tokens never retain stale wakers), and
+      non-blocking per-render + process-wide `SsrConcurrencyLimiter` (updating
+      waiter wakers in place to preserve FIFO fairness under contention). `PreparedBundle` (`from_dir`,
+      `from_wasm_bundle`, `from_bundle`, `deployment_digest`,
+      `validate_capability_registry`, `stream_page_prepared`) performs bundle
+      loading, WIR/CSP/pin validation, and broker startup encoding once while
+      instantiating fresh isolated per-request actor, broker, invocation,
+      credential, replay, and cancellation state. `SsrResourceAdmission`
+      (`max_ssr_response_bytes`, `max_ssr_replay_bytes`, `allow_operation` hook)
+      lets hosts preserve Complete-profile zero byte limits while cleanly
+      deferring oversized SSR responses/replays to hydration without
+      synthesizing errors. `SsrStreamReport` reports strictly non-sensitive
+      metrics (`shell_prep_us`, `time_to_first_flush_us`,
+      `max_observed_concurrency`, `queries_failed`, `queries_cancelled`,
+      `queries_timed_out`, `chunks_streamed`, `total_output_bytes`,
+      `total_render_us`, and `*_ms()`).
+    - *Strict exclusions & HTTP headers:* `direct_broker` `local_only` routes,
+      streaming/`ndjson`/`stream_limits` routes, `OP_MUTATION`, `OP_STREAM`,
+      timers, and browser-only host ops are strictly deferred to client
+      hydration (`confined_adapter` and `OP_VIEW` are denied) and never executed
+      via SSR HTTP transport on SSR `GET`. Streamed HTTP responses validate
+      routes before headers (`404` on unknown routes or missing assets under
+      `asset_base`) and emit `Transfer-Encoding: chunked`,
+      `Cache-Control: private, no-store`, strict `Content-Security-Policy`
+      (`script-src 'self' 'wasm-unsafe-eval'; style-src 'self'`), zero inline
+      `<script>`, and zero HTML `style="..."`.
+  - *Option B AOT forward-compatibility precautions (`P1`–`P6`):*
+    - **P1 (Program-agnostic WASM Actor ABI):** `actor_capabilities_flags()`
+      (`CAP_NEEDS_WIR`, `CAP_SSR_HTML`, `CAP_HYDRATE`) and optional
+      `manifest.runtime.wir: Option<String>` gate `app.wir` fetching and
+      `actor_load_program` so future AOT `.wasm` apps omit `app.wir`
+      (`CAP_NEEDS_WIR = 0`, `runtime.wir = None`).
+    - **P2 (Interpreter-independent `SSR-HTML-v1`):** `HtmlWriter` and marker
+      rules are decoupled from `VdomEngine` internals.
+    - **P3 (Opaque `WFRM` hydration opcodes):** `dom-shell.mjs` binds DOM nodes
+      via `OP_BIND_ROOT` / `OP_BIND_NODE` with zero knowledge of VM layout.
+    - **P4 (Boundary replay instead of VM heap snapshots):** Hydration replays
+      external boundary deliveries through `actor_deliver_*` (re-running
+      `TypeSpec` validation) rather than snapshotting interpreter memory.
+    - **P5 (Runtime-injected `SsrContext`):** Deployment paths, assets, route
+      tables, and per-actor `external:*` host allowlists are injected at
+      runtime via `actor_set_ssr_context`, keeping artifacts portable.
+    - **P6 (Black-box C-ABI parity oracle tests):** SSR HTML, hydration `WFRM`,
+      and Chromium E2E tests exercise the exported WASM C-ABI boundary directly
+      so the suite serves as a differential oracle for Option B.
+
 ## Host and server duties
 
+- **Wodget-owned responsibilities (C1 test evidence):** Deterministic
+  compilation and admission (`manifest.json`, `app.wir`, `dom-shell.mjs`,
+  `stream-swap.mjs`), per-request actor/broker instantiation and isolation,
+  read-only SSR effect classification (`OP_QUERY` vs. deferred mutations/streams/
+  timers/browser ops), Verus-verified `fetch-boundary-checked` broker mediation
+  (`FM-01..03` for the fetch reference machine), post-broker credential header
+  validation and non-serialization, neutral response evaluation, `WasmCapGuard`
+  disposal, strict CSP/JSON-script escaping, and hydration boundary replay.
+- **Host-owned responsibilities & remaining trusted boundaries:** Authenticating
+  the complete admitted bundle and operator approval, enforcing HTTP CSP and
+  `Cache-Control: private, no-store` at the HTTP server/edge, routing
+  `application_base` vs. immutable `asset_base` deployments with `404` isolation
+  on missing assets, issuing/validating viewer sessions and credentials
+  (`SsrHostContext`, `SsrCredentialProvider`, browser `hostEnv.getCredentials`,
+  `hostEnv.validateContext`, `SsrContextValidator`), implementing any registered
+  `trusted_host` providers (which run with host trust, not confined), supplying
+  any external `WasmCapabilityBackend` runtime, and enforcing authoritative
+  server-side authorization, authentication, and input validation in every
+  backend or upstream service.
 - Emitted bundles contain trusted compiler output and C1 test scope, not an
   arbitrary-JavaScript sandbox.
 - External services and backends retain server-side authorization,

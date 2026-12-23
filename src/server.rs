@@ -510,6 +510,7 @@ fn handle(mut stream: TcpStream, state: Arc<ServeState>) -> std::io::Result<()> 
             ("app.mjs", "text/javascript; charset=utf-8", false)
         }
         "/dom-shell.mjs" => ("dom-shell.mjs", "text/javascript; charset=utf-8", true),
+        "/stream-swap.mjs" => ("stream-swap.mjs", "text/javascript; charset=utf-8", true),
         "/manifest.json" => ("manifest.json", "application/json; charset=utf-8", true),
         "/app.wir" => ("app.wir", "application/octet-stream", true),
         "/ir.json" => ("ir.json", "application/json; charset=utf-8", false),

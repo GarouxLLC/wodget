@@ -27,9 +27,12 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   }
 
   function parseRouteUrl(cfg, pathname, search) {
-    const base = config.base_path || '/';
+    const base = applicationBase;
     const trimBase = base.endsWith('/') ? base.slice(0, -1) : base;
-    let rel = pathname.startsWith(trimBase) ? pathname.slice(trimBase.length) : pathname;
+    let rel = pathname;
+    if (trimBase && (pathname === trimBase || pathname.startsWith(trimBase + '/'))) {
+      rel = pathname.slice(trimBase.length) || '/';
+    }
     if (!rel || rel === '/index.html') rel = '/';
     if (!rel.startsWith('/')) rel = '/' + rel;
     if (rel.length > 1 && rel.endsWith('/')) rel = rel.slice(0, -1);
@@ -73,7 +76,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   }
 
   function formatRouteUrl(cfg, route) {
-    const base = config.base_path || '/';
+    const base = applicationBase;
     const trimBase = base.endsWith('/') ? base.slice(0, -1) : base;
     if (!cfg || !cfg.routes || !route) return base;
     const spec = routeSpecs(cfg).find((entry) => entry.tag === route.tag);
@@ -123,26 +126,47 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
   function syncRouteHref(el) {
     const op = el.dataset.routeOp;
     const arg = el.dataset.routeArg;
-    const hostOp = op && config.host_ops && config.host_ops[op];
-    if (hostOp && arg) {
-      try { el.setAttribute('href', formatRouteUrl(hostOp.configuration, JSON.parse(arg))); } catch {}
-    }
     if (!el._routeClickBound && op) {
       el._routeClickBound = true;
       el.addEventListener('click', (e) => {
         if (listeners.has(`${el._wid}:click`)) return;
+        const clickOp = el.dataset.routeOp;
+        if (!clickOp) return;
         e.preventDefault();
         stats.syncPreventCount += 1;
-        const hOp = config.host_ops && config.host_ops[el.dataset.routeOp];
-        if (!hOp || !el.dataset.routeArg) return;
+        const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
+          || actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp);
+        const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, clickOp)
+          ? config.host_ops[clickOp]
+          : null;
+        if (!hOp || (hOp.adapter !== 'history_push' && hOp.adapter !== 'history_replace') || !el.dataset.routeArg) return;
         void (async () => {
           if (!(await allowNavigation())) return;
-          const url = formatRouteUrl(hOp.configuration, JSON.parse(el.dataset.routeArg));
+          let parsedArg;
+          try { parsedArg = JSON.parse(el.dataset.routeArg); } catch { return; }
+          const url = formatRouteUrl(hOp.configuration, parsedArg);
           if (hOp.adapter === 'history_replace') historyApi.replaceState(url);
           else historyApi.pushState(url);
           notifyHistoryWatchers();
         })();
       });
+    }
+    if (!op) return;
+    const actorIdx = nodeActorIdx(el);
+    if (actorIdx < 0) {
+      el.removeAttribute('href');
+      if (activePendingDomSync) activePendingDomSync.set(el, syncRouteHref);
+      return;
+    }
+    const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
+      || actorAllowedHostOps(actorIdx).includes(op);
+    const hostOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
+      ? config.host_ops[op]
+      : null;
+    if (hostOp && (hostOp.adapter === 'history_push' || hostOp.adapter === 'history_replace') && arg) {
+      try { el.setAttribute('href', formatRouteUrl(hostOp.configuration, JSON.parse(arg))); } catch {}
+    } else {
+      el.removeAttribute('href');
     }
   }
 "#;

@@ -91,11 +91,21 @@ fn validate_edit(model: &Value, input: &Value, partial: bool) -> bool {
                 .iter()
                 .all(|f| object.contains_key(f["name"].as_str().unwrap())))
 }
-#[derive(Default)]
 pub struct Store {
     rows: BTreeMap<String, Vec<Value>>,
     deleted: BTreeSet<String>,
     next: usize,
+}
+impl Default for Store {
+    fn default() -> Self {
+        let mut store = Self {
+            rows: BTreeMap::new(),
+            deleted: BTreeSet::new(),
+            next: 0,
+        };
+        store.initialize();
+        store
+    }
 }
 impl Store {
     fn initialize(&mut self) {
@@ -161,17 +171,7 @@ impl Store {
             self.rows.insert(name.into(), rows);
         }
     }
-    pub fn call(&mut self, path: &str, input: Value) -> Result<Value, u16> {
-        if let Some(operation) = path.strip_prefix("/demo-api/p9_delete_") {
-            let result = self.call(&format!("/demo-api/p7_delete_{operation}"), input)?;
-            return Ok(if result["tag"] == "Saved" {
-                json!({"tag":"Deleted","value":null})
-            } else {
-                result
-            });
-        }
-        // P7 retains its original text fixture contract; P9 uses the generated
-        // The typed array contract. Both reach the same synthetic records.
+    fn normalize_id_in(mut input: Value) -> Result<Value, u16> {
         if input["id_in"].is_array() {
             let values = input["id_in"].as_array().unwrap();
             if values.is_empty()
@@ -188,10 +188,241 @@ impl Store {
                 .map(|v| v.as_str().unwrap())
                 .collect::<Vec<_>>()
                 .join(",");
-            let mut input = input;
             input["id_in"] = json!(joined);
-            return self.call(path, input);
         }
+        Ok(input)
+    }
+    fn query_pipeline_summary(&self, input: &Value) -> Result<Value, u16> {
+        if input.as_object().is_none_or(|o| {
+            o.keys()
+                .any(|k| !["owner_id", "cursor", "page_size"].contains(&k.as_str()))
+        }) || !input["cursor"].is_null()
+            || input["page_size"] != 6
+        {
+            return Err(400);
+        }
+        if !input["owner_id"].is_null()
+            && !input["owner_id"]
+                .as_str()
+                .is_some_and(|s| Scalar::Uuid.normalize(s).as_deref() == Some(s))
+        {
+            return Err(400);
+        }
+        let mut groups: BTreeMap<String, (usize, Option<i128>)> = BTreeMap::new();
+        for row in &self.rows["opportunity"] {
+            if self.deleted.contains(row["id"].as_str().unwrap())
+                || (!input["owner_id"].is_null() && row["owner_id"] != input["owner_id"])
+            {
+                continue;
+            }
+            let group = groups
+                .entry(row["stage"].as_str().unwrap().to_owned())
+                .or_default();
+            group.0 += 1;
+            if let Some(amount) = row["amount"].as_str() {
+                let cents: i128 = amount.replace('.', "").parse().map_err(|_| 500u16)?;
+                group.1 = Some(group.1.unwrap_or(0).checked_add(cents).ok_or(500u16)?);
+            }
+        }
+        let mut items = vec![];
+        for (stage, (count, amount)) in groups {
+            let amount = amount.map(|c| {
+                format!(
+                    "{}{}.{:02}",
+                    if c < 0 { "-" } else { "" },
+                    c.abs() / 100,
+                    c.abs() % 100
+                )
+            });
+            if amount.as_ref().is_some_and(|v| {
+                (Scalar::Decimal {
+                    precision: 18,
+                    scale: 2,
+                })
+                .normalize(v)
+                .is_none()
+            }) {
+                return Err(500);
+            }
+            items.push(json!({"stage":stage,"count":count.to_string(),"amount":amount}));
+        }
+        Ok(json!({"items":items,"next_cursor":null,"has_more":false}))
+    }
+    fn query_list(&self, model: &Value, rows: &[Value], input: &Value) -> Result<Value, u16> {
+        let object = input.as_object().ok_or(400u16)?;
+        let filters = model["filters"].as_array().unwrap();
+        if object.keys().any(|k| {
+            !["cursor", "page_size", "sort"].contains(&k.as_str())
+                && !filters.iter().any(|f| f["name"] == *k)
+        }) {
+            return Err(400);
+        }
+        for f in filters {
+            let value = &input[f["name"].as_str().unwrap()];
+            if value.is_null() {
+                continue;
+            }
+            if f["op"] == "in" {
+                if !value.as_str().is_some_and(|s| {
+                    s.split(',').count() <= 100
+                        && s.split(',')
+                            .all(|v| Scalar::Uuid.normalize(v).as_deref() == Some(v))
+                }) {
+                    return Err(400);
+                }
+            } else {
+                let mut f = f.clone();
+                f["nullable"] = json!(false);
+                if !valid(&f, value) {
+                    return Err(400);
+                }
+            }
+        }
+        let size = input["page_size"]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= 100)
+            .ok_or(400u16)? as usize;
+        let sort = model["sorts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == input["sort"])
+            .ok_or(400u16)?;
+        let mut result: Vec<_> = rows
+            .iter()
+            .filter(|r| !self.deleted.contains(r["id"].as_str().unwrap()))
+            .filter(|r| {
+                filters.iter().all(|f| {
+                    let v = &input[f["name"].as_str().unwrap()];
+                    if v.is_null() {
+                        return true;
+                    }
+                    let col = f["column"]
+                        .as_str()
+                        .unwrap()
+                        .split('.')
+                        .next_back()
+                        .unwrap();
+                    let a = &r[col];
+                    match f["op"].as_str().unwrap() {
+                        "prefix" => a
+                            .as_str()
+                            .is_some_and(|a| a.starts_with(v.as_str().unwrap())),
+                        "eq" => a == v,
+                        "in" => v
+                            .as_str()
+                            .unwrap()
+                            .split(',')
+                            .any(|v| a.as_str() == Some(v)),
+                        "gte" => !a.is_null() && compare(f, a, v) != Ordering::Less,
+                        "lte" => !a.is_null() && compare(f, a, v) != Ordering::Greater,
+                        _ => false,
+                    }
+                })
+            })
+            .cloned()
+            .collect();
+        result.sort_by(|a, b| {
+            for c in sort["columns"].as_array().unwrap() {
+                let col = c["column"]
+                    .as_str()
+                    .unwrap()
+                    .split('.')
+                    .next_back()
+                    .unwrap();
+                let f = model["fields"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|f| f["name"] == col)
+                    .unwrap();
+                let mut order = compare(f, &a[col], &b[col]);
+                if c["direction"] == "desc" {
+                    order = order.reverse();
+                }
+                if !order.is_eq() {
+                    return order;
+                }
+            }
+            Ordering::Equal
+        });
+        let start = match input.get("cursor") {
+            None | Some(Value::Null) => 0,
+            Some(Value::String(c)) => c
+                .strip_prefix("offset:")
+                .and_then(|v| v.parse::<usize>().ok())
+                .ok_or(400u16)?,
+            _ => return Err(400),
+        };
+        if start > result.len() {
+            return Err(400);
+        }
+        let end = (start + size).min(result.len());
+        Ok(
+            json!({"items":result[start..end],"next_cursor":if end<result.len(){Some(format!("offset:{end}"))}else{None},"has_more":end<result.len()}),
+        )
+    }
+    pub fn query_readonly(&self, path: &str, input: Value) -> Result<Value, u16> {
+        if path.starts_with("/demo-api/p9_delete_") || path == "/demo-api/p9_update_member" {
+            return Err(405);
+        }
+        let input = Self::normalize_id_in(input)?;
+        if path == "/demo-api/p7_pipeline_summary" {
+            return self.query_pipeline_summary(&input);
+        }
+        let operation = path.strip_prefix("/demo-api/p7_").ok_or(404u16)?;
+        let (model, op) = MODEL
+            .iter()
+            .find_map(|m| {
+                m["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|o| o["name"] == operation)
+                    .map(|o| (m, o))
+            })
+            .ok_or(404u16)?;
+        let entity = model["name"].as_str().unwrap();
+        let kind = op["kind"].as_str().unwrap();
+        let rows = self.rows.get(entity).ok_or(404u16)?;
+        if kind == "list" {
+            return self.query_list(model, rows, &input);
+        }
+        if kind == "read_one" {
+            let object = input.as_object().ok_or(400u16)?;
+            if object.keys().any(|k| k != "id") {
+                return Err(400);
+            }
+            let key = input["id"]
+                .as_str()
+                .filter(|v| Scalar::Uuid.normalize(v).as_deref() == Some(v))
+                .ok_or(400u16)?;
+            let Some(row) = rows.iter().find(|r| r["id"] == key) else {
+                return Err(404);
+            };
+            return if self.deleted.contains(key) {
+                Err(404)
+            } else {
+                Ok(row.clone())
+            };
+        }
+        match kind {
+            "create" | "update_one" | "delete_one" | "restore_one" => Err(405),
+            _ => Err(404),
+        }
+    }
+    pub fn call(&mut self, path: &str, input: Value) -> Result<Value, u16> {
+        if let Some(operation) = path.strip_prefix("/demo-api/p9_delete_") {
+            let result = self.call(&format!("/demo-api/p7_delete_{operation}"), input)?;
+            return Ok(if result["tag"] == "Saved" {
+                json!({"tag":"Deleted","value":null})
+            } else {
+                result
+            });
+        }
+        // P7 retains its original text fixture contract; P9 uses the generated
+        // The typed array contract. Both reach the same synthetic records.
+        let input = Self::normalize_id_in(input)?;
         self.initialize();
         if path == "/demo-api/p9_update_member" {
             let object = input.as_object().ok_or(400u16)?;
@@ -233,60 +464,7 @@ impl Store {
             return Ok(json!({"tag":"Saved","value":{"id":key}}));
         }
         if path == "/demo-api/p7_pipeline_summary" {
-            if input.as_object().is_none_or(|o| {
-                o.keys()
-                    .any(|k| !["owner_id", "cursor", "page_size"].contains(&k.as_str()))
-            }) || !input["cursor"].is_null()
-                || input["page_size"] != 6
-            {
-                return Err(400);
-            }
-            if !input["owner_id"].is_null()
-                && !input["owner_id"]
-                    .as_str()
-                    .is_some_and(|s| Scalar::Uuid.normalize(s).as_deref() == Some(s))
-            {
-                return Err(400);
-            }
-            let mut groups: BTreeMap<String, (usize, Option<i128>)> = BTreeMap::new();
-            for row in &self.rows["opportunity"] {
-                if self.deleted.contains(row["id"].as_str().unwrap())
-                    || (!input["owner_id"].is_null() && row["owner_id"] != input["owner_id"])
-                {
-                    continue;
-                }
-                let group = groups
-                    .entry(row["stage"].as_str().unwrap().to_owned())
-                    .or_default();
-                group.0 += 1;
-                if let Some(amount) = row["amount"].as_str() {
-                    let cents: i128 = amount.replace('.', "").parse().map_err(|_| 500u16)?;
-                    group.1 = Some(group.1.unwrap_or(0).checked_add(cents).ok_or(500u16)?);
-                }
-            }
-            let mut items = vec![];
-            for (stage, (count, amount)) in groups {
-                let amount = amount.map(|c| {
-                    format!(
-                        "{}{}.{:02}",
-                        if c < 0 { "-" } else { "" },
-                        c.abs() / 100,
-                        c.abs() % 100
-                    )
-                });
-                if amount.as_ref().is_some_and(|v| {
-                    (Scalar::Decimal {
-                        precision: 18,
-                        scale: 2,
-                    })
-                    .normalize(v)
-                    .is_none()
-                }) {
-                    return Err(500);
-                }
-                items.push(json!({"stage":stage,"count":count.to_string(),"amount":amount}));
-            }
-            return Ok(json!({"items":items,"next_cursor":null,"has_more":false}));
+            return self.query_pipeline_summary(&input);
         }
         let operation = path.strip_prefix("/demo-api/p7_").ok_or(404u16)?;
         let (model, op) = MODEL
@@ -302,121 +480,11 @@ impl Store {
             .ok_or(404u16)?;
         let entity = model["name"].as_str().unwrap();
         let kind = op["kind"].as_str().unwrap();
-        let rows = self.rows.get_mut(entity).unwrap();
         if kind == "list" {
-            let object = input.as_object().ok_or(400u16)?;
-            let filters = model["filters"].as_array().unwrap();
-            if object.keys().any(|k| {
-                !["cursor", "page_size", "sort"].contains(&k.as_str())
-                    && !filters.iter().any(|f| f["name"] == *k)
-            }) {
-                return Err(400);
-            }
-            for f in filters {
-                let value = &input[f["name"].as_str().unwrap()];
-                if value.is_null() {
-                    continue;
-                }
-                if f["op"] == "in" {
-                    if !value.as_str().is_some_and(|s| {
-                        s.split(',').count() <= 100
-                            && s.split(',')
-                                .all(|v| Scalar::Uuid.normalize(v).as_deref() == Some(v))
-                    }) {
-                        return Err(400);
-                    }
-                } else {
-                    let mut f = f.clone();
-                    f["nullable"] = json!(false);
-                    if !valid(&f, value) {
-                        return Err(400);
-                    }
-                }
-            }
-            let size = input["page_size"]
-                .as_u64()
-                .filter(|v| *v > 0 && *v <= 100)
-                .ok_or(400u16)? as usize;
-            let sort = model["sorts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|s| s["name"] == input["sort"])
-                .ok_or(400u16)?;
-            let mut result: Vec<_> = rows
-                .iter()
-                .filter(|r| !self.deleted.contains(r["id"].as_str().unwrap()))
-                .filter(|r| {
-                    filters.iter().all(|f| {
-                        let v = &input[f["name"].as_str().unwrap()];
-                        if v.is_null() {
-                            return true;
-                        }
-                        let col = f["column"]
-                            .as_str()
-                            .unwrap()
-                            .split('.')
-                            .next_back()
-                            .unwrap();
-                        let a = &r[col];
-                        match f["op"].as_str().unwrap() {
-                            "prefix" => a
-                                .as_str()
-                                .is_some_and(|a| a.starts_with(v.as_str().unwrap())),
-                            "eq" => a == v,
-                            "in" => v
-                                .as_str()
-                                .unwrap()
-                                .split(',')
-                                .any(|v| a.as_str() == Some(v)),
-                            "gte" => !a.is_null() && compare(f, a, v) != Ordering::Less,
-                            "lte" => !a.is_null() && compare(f, a, v) != Ordering::Greater,
-                            _ => false,
-                        }
-                    })
-                })
-                .cloned()
-                .collect();
-            result.sort_by(|a, b| {
-                for c in sort["columns"].as_array().unwrap() {
-                    let col = c["column"]
-                        .as_str()
-                        .unwrap()
-                        .split('.')
-                        .next_back()
-                        .unwrap();
-                    let f = model["fields"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|f| f["name"] == col)
-                        .unwrap();
-                    let mut order = compare(f, &a[col], &b[col]);
-                    if c["direction"] == "desc" {
-                        order = order.reverse();
-                    }
-                    if !order.is_eq() {
-                        return order;
-                    }
-                }
-                Ordering::Equal
-            });
-            let start = match input.get("cursor") {
-                None | Some(Value::Null) => 0,
-                Some(Value::String(c)) => c
-                    .strip_prefix("offset:")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .ok_or(400u16)?,
-                _ => return Err(400),
-            };
-            if start > result.len() {
-                return Err(400);
-            }
-            let end = (start + size).min(result.len());
-            return Ok(
-                json!({"items":result[start..end],"next_cursor":if end<result.len(){Some(format!("offset:{end}"))}else{None},"has_more":end<result.len()}),
-            );
+            let rows = self.rows.get(entity).unwrap();
+            return self.query_list(model, rows, &input);
         }
+        let rows = self.rows.get_mut(entity).unwrap();
         if kind == "create" {
             if !validate_edit(model, &input, false) {
                 return Err(400);

@@ -18,6 +18,18 @@ pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
 pub const WIR_CONV_VERSION: u32 = 9;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
+pub const SSR_FRAME_MAGIC: u32 = 0x5753_524D; // "WSRM"
+
+// Capability bitflags returned by `actor_capabilities_flags()`.
+pub const CAP_NEEDS_WIR: u32 = 1 << 0;
+pub const CAP_SSR_HTML: u32 = 1 << 1;
+pub const CAP_HYDRATE: u32 = 1 << 2;
+
+// Bind node kind tags for `OP_BIND_NODE`.
+pub const BIND_ELEMENT: u8 = 0;
+pub const BIND_SVG: u8 = 1;
+pub const BIND_TEXT: u8 = 2;
+pub const BIND_EMPTY_TEXT: u8 = 3;
 
 pub const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_VEC_LEN: usize = 32_768;
@@ -77,6 +89,8 @@ pub const OP_SYNC_DIALOG: u8 = 0x0A;
 pub const OP_SYNC_POPOVER: u8 = 0x0B;
 pub const OP_FOCUS_NODE: u8 = 0x0C;
 pub const OP_SYNC_HOST: u8 = 0x0D;
+pub const OP_BIND_ROOT: u8 = 0x0E;
+pub const OP_BIND_NODE: u8 = 0x0F;
 
 // Effect intent opcodes.
 pub const EFFECT_FETCH: u8 = 0x01;
@@ -680,6 +694,20 @@ pub enum PatchOp {
         listener_id: u32,
         arg_json: String,
     },
+    BindRoot {
+        root_id: u32,
+        actor_idx: u32,
+        actor_name: String,
+        expected_child_count: u32,
+    },
+    BindNode {
+        node_id: u32,
+        parent_id: u32,
+        child_index: u32,
+        kind: u8,
+        tag: String,
+        expected_child_count: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -716,6 +744,56 @@ pub struct ResponseFrame {
     pub patches: Vec<PatchOp>,
     pub effects: Vec<EffectIntent>,
     pub telemetry: TelemetryStats,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SsrChunk {
+    pub actor_idx: u32,
+    pub slot_id: String,
+    pub actor_name: String,
+    pub html: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SsrResponseFrame {
+    pub chunks: Vec<SsrChunk>,
+    pub effects: Vec<EffectIntent>,
+    pub telemetry: TelemetryStats,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SsrRouteOp {
+    pub op_name: String,
+    pub cfg_json: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SsrActorExternalOp {
+    pub op_name: String,
+    pub allowed_hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SsrContext {
+    pub base_path: String,
+    pub profile: String,
+    pub assets: Vec<(String, String)>,
+    pub route_ops: Vec<SsrRouteOp>,
+    pub actor_external_ops: Vec<Vec<SsrActorExternalOp>>,
+    pub actor_route_ops: Vec<Vec<SsrRouteOp>>,
+}
+
+impl SsrContext {
+    pub const fn new() -> Self {
+        Self {
+            base_path: String::new(),
+            profile: String::new(),
+            assets: Vec::new(),
+            route_ops: Vec::new(),
+            actor_external_ops: Vec::new(),
+            actor_route_ops: Vec::new(),
+        }
+    }
 }
 
 pub struct Decoder<'a> {
@@ -817,9 +895,9 @@ impl<'a> Decoder<'a> {
         self.read_value_str(ValueProfile::Bounded)
     }
 
-    fn read_value_str(&mut self, profile: ValueProfile) -> Result<String, i32> {
+    fn read_bounded_str(&mut self, max_bytes: usize) -> Result<String, i32> {
         let len = usize::try_from(self.read_u32()?).map_err(|_| ERR_LIMIT_EXCEEDED)?;
-        if len > profile.limit(MAX_STR_BYTES) {
+        if len > max_bytes {
             return Err(ERR_LIMIT_EXCEEDED);
         }
         if len > self.remaining() {
@@ -830,6 +908,10 @@ impl<'a> Decoder<'a> {
         let s = std::str::from_utf8(slice).map_err(|_| ERR_INVALID_TAG)?;
         self.pos = end;
         Ok(s.to_owned())
+    }
+
+    fn read_value_str(&mut self, profile: ValueProfile) -> Result<String, i32> {
+        self.read_bounded_str(profile.limit(MAX_STR_BYTES))
     }
 
     pub fn read_str(&mut self) -> Result<String, i32> {
@@ -1928,8 +2010,46 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
             listener_id: d.read_u32()?,
             arg_json: d.read_str()?,
         }),
+        OP_BIND_ROOT => Ok(PatchOp::BindRoot {
+            root_id: d.read_u32()?,
+            actor_idx: d.read_u32()?,
+            actor_name: d.read_str()?,
+            expected_child_count: d.read_u32()?,
+        }),
+        OP_BIND_NODE => {
+            let node_id = d.read_u32()?;
+            let parent_id = d.read_u32()?;
+            let child_index = d.read_u32()?;
+            let kind = d.read_u8()?;
+            if kind > BIND_EMPTY_TEXT {
+                return Err(ERR_INVALID_TAG);
+            }
+            let tag = d.read_str()?;
+            let expected_child_count = d.read_u32()?;
+            Ok(PatchOp::BindNode {
+                node_id,
+                parent_id,
+                child_index,
+                kind,
+                tag,
+                expected_child_count,
+            })
+        }
         _ => Err(ERR_INVALID_TAG),
     })?;
+    let effects = decode_effects_and_telemetry(&mut d)?;
+    let (effects, telemetry) = effects;
+    d.finish()?;
+    Ok(ResponseFrame {
+        patches,
+        effects,
+        telemetry,
+    })
+}
+
+fn decode_effects_and_telemetry(
+    d: &mut Decoder<'_>,
+) -> Result<(Vec<EffectIntent>, TelemetryStats), i32> {
     let effects = d.read_vec(MAX_VEC_LEN, |d| match d.read_u8()? {
         EFFECT_FETCH => Ok(EffectIntent::Fetch {
             effect_id: d.read_u32()?,
@@ -1956,13 +2076,89 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
         renders_total: d.read_u32()?,
         state_commits_total: d.read_u32()?,
     };
+    Ok((effects, telemetry))
+}
+
+pub fn decode_ssr_frame(bytes: &[u8]) -> Result<SsrResponseFrame, i32> {
+    decode_ssr_frame_with_profile(bytes, ValueProfile::Bounded)
+}
+
+pub fn decode_ssr_frame_with_profile(
+    bytes: &[u8],
+    profile: ValueProfile,
+) -> Result<SsrResponseFrame, i32> {
+    let max_frame_bytes = profile.limit(MAX_INPUT_BYTES);
+    if bytes.len() > max_frame_bytes {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    let mut d = Decoder::new(bytes);
+    let magic = d.read_u32()?;
+    if magic != SSR_FRAME_MAGIC {
+        return Err(ERR_BAD_MAGIC);
+    }
+    let chunks = d.read_vec(MAX_VEC_LEN, |d| {
+        Ok(SsrChunk {
+            actor_idx: d.read_u32()?,
+            slot_id: d.read_str()?,
+            actor_name: d.read_str()?,
+            html: d.read_bounded_str(max_frame_bytes)?,
+        })
+    })?;
+    let (effects, telemetry) = decode_effects_and_telemetry(&mut d)?;
     d.finish()?;
-    Ok(ResponseFrame {
-        patches,
+    Ok(SsrResponseFrame {
+        chunks,
         effects,
         telemetry,
     })
 }
+
+pub fn decode_ssr_context(bytes: &[u8]) -> Result<SsrContext, i32> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    let mut d = Decoder::new(bytes);
+    let base_path = d.read_str()?;
+    let profile = d.read_str()?;
+    let assets = d.read_vec(MAX_VEC_LEN, |d| Ok((d.read_str()?, d.read_str()?)))?;
+    let route_ops = d.read_vec(MAX_VEC_LEN, |d| {
+        Ok(SsrRouteOp {
+            op_name: d.read_str()?,
+            cfg_json: d.read_str()?,
+        })
+    })?;
+    let actor_external_ops = d.read_vec(MAX_VEC_LEN, |d| {
+        d.read_vec(MAX_VEC_LEN, |d2| {
+            Ok(SsrActorExternalOp {
+                op_name: d2.read_str()?,
+                allowed_hosts: d2.read_vec(MAX_VEC_LEN, Decoder::read_str)?,
+            })
+        })
+    })?;
+    let actor_route_ops = if d.remaining() > 0 {
+        d.read_vec(MAX_VEC_LEN, |d| {
+            d.read_vec(MAX_VEC_LEN, |d2| {
+                Ok(SsrRouteOp {
+                    op_name: d2.read_str()?,
+                    cfg_json: d2.read_str()?,
+                })
+            })
+        })?
+    } else {
+        Vec::new()
+    };
+    d.finish()?;
+    Ok(SsrContext {
+        base_path,
+        profile,
+        assets,
+        route_ops,
+        actor_external_ops,
+        actor_route_ops,
+    })
+}
+
+pub use encode::{encode_ssr_context, encode_ssr_frame};
 
 /// Deterministic binary encoders for `.wir` programs, events, responses, and frames.
 pub mod encode {
@@ -3048,7 +3244,44 @@ pub mod encode {
                 e.write_u32(*listener_id);
                 e.write_str(arg_json);
             }
+            PatchOp::BindRoot {
+                root_id,
+                actor_idx,
+                actor_name,
+                expected_child_count,
+            } => {
+                e.write_u8(OP_BIND_ROOT);
+                e.write_u32(*root_id);
+                e.write_u32(*actor_idx);
+                e.write_str(actor_name);
+                e.write_u32(*expected_child_count);
+            }
+            PatchOp::BindNode {
+                node_id,
+                parent_id,
+                child_index,
+                kind,
+                tag,
+                expected_child_count,
+            } => {
+                e.write_u8(OP_BIND_NODE);
+                e.write_u32(*node_id);
+                e.write_u32(*parent_id);
+                e.write_u32(*child_index);
+                e.write_u8(*kind);
+                e.write_str(tag);
+                e.write_u32(*expected_child_count);
+            }
         });
+        write_effects_and_telemetry(&mut e, effects, telemetry);
+        e.into_bytes()
+    }
+
+    fn write_effects_and_telemetry(
+        e: &mut Encoder,
+        effects: &[EffectIntent],
+        telemetry: TelemetryStats,
+    ) {
         e.write_vec(effects, |e, eff| match eff {
             EffectIntent::Fetch {
                 effect_id,
@@ -3084,6 +3317,49 @@ pub mod encode {
         e.write_u32(telemetry.actions_total);
         e.write_u32(telemetry.renders_total);
         e.write_u32(telemetry.state_commits_total);
+    }
+
+    pub fn encode_ssr_frame(
+        chunks: &[SsrChunk],
+        effects: &[EffectIntent],
+        telemetry: TelemetryStats,
+    ) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.write_u32(SSR_FRAME_MAGIC);
+        e.write_vec(chunks, |e, chunk| {
+            e.write_u32(chunk.actor_idx);
+            e.write_str(&chunk.slot_id);
+            e.write_str(&chunk.actor_name);
+            e.write_str(&chunk.html);
+        });
+        write_effects_and_telemetry(&mut e, effects, telemetry);
+        e.into_bytes()
+    }
+
+    pub fn encode_ssr_context(ctx: &SsrContext) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.write_str(&ctx.base_path);
+        e.write_str(&ctx.profile);
+        e.write_vec(&ctx.assets, |e, (sym, path)| {
+            e.write_str(sym);
+            e.write_str(path);
+        });
+        e.write_vec(&ctx.route_ops, |e, op| {
+            e.write_str(&op.op_name);
+            e.write_str(&op.cfg_json);
+        });
+        e.write_vec(&ctx.actor_external_ops, |e, actor_ops| {
+            e.write_vec(actor_ops, |e2, op| {
+                e2.write_str(&op.op_name);
+                e2.write_vec(&op.allowed_hosts, |e3, host| e3.write_str(host));
+            });
+        });
+        e.write_vec(&ctx.actor_route_ops, |e, actor_ops| {
+            e.write_vec(actor_ops, |e2, op| {
+                e2.write_str(&op.op_name);
+                e2.write_str(&op.cfg_json);
+            });
+        });
         e.into_bytes()
     }
 }

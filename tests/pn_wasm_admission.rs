@@ -1014,3 +1014,230 @@ fn embed_static_still_rejects_confined_wasm() {
     let checked = admission::check(&program, &pol, Profile::Uix1, &inputs, &app).unwrap();
     assert!(wodget::web::embed::emit_static_with_materials(&checked, &BTreeMap::new()).is_err());
 }
+
+#[test]
+fn wasm_neutral_admission_supports_credential_headers_and_rejects_invalid_headers() {
+    use wodget::providers::neutral::plans;
+    use wodget::wasm::{WasmEmitOptions, compile_wasm_neutral};
+
+    let origin = "http://127.0.0.1:43721";
+    let valid_plan_json = json!({
+        "schema_version": 2,
+        "family": "transport",
+        "audience": "items-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "invoke"}],
+            "query": {},
+            "method": "POST",
+            "headers": {
+                "content-type": { "kind": "fixed", "value": "application/json" }
+            },
+            "credential_headers": {
+                "authorization": 256,
+                "x-session-token": 128
+            },
+            "credentials": "omit",
+            "request_bytes": 0,
+            "response_bytes": 0,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [
+                    {
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": { "tag": "ok", "variant": null }
+                    },
+                    {
+                        "status": 404,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "indeterminate",
+                        "completion": { "tag": "ok", "variant": null }
+                    }
+                ]
+            }
+        }
+    });
+    let checked_plan = plans::parse(&valid_plan_json.to_string()).expect("valid credential plan");
+    let plan_digest = checked_plan.digest().to_owned();
+
+    // Forbidden, uppercase, zero-length, or colliding credential_headers must fail neutral plan validation.
+    for bad_creds in [
+        json!({ "cookie": 64 }),
+        json!({ "sec-fetch-mode": 64 }),
+        json!({ "proxy-authorization": 64 }),
+        json!({ "Authorization": 64 }),
+        json!({ "x-token": 0 }),
+        json!({ "content-type": 64 }),
+    ] {
+        let mut bad = valid_plan_json.clone();
+        bad["transport"]["credential_headers"] = bad_creds;
+        assert!(
+            plans::parse(&bad.to_string()).is_err(),
+            "invalid credential_headers must fail plan validation: {bad}"
+        );
+    }
+
+    let inv_plan = plans::parse(
+        r#"{"schema_version":1,"family":"invocation","audience":"current_invocation","destination":"host:invocation"}"#,
+    )
+    .unwrap();
+    let inv_digest = inv_plan.digest().to_owned();
+
+    let c = transport_contract("list", Kind::Query);
+    let checked_c = contract::validate(c.clone()).unwrap();
+    let cid = checked_c.digest();
+    let ports = BTreeMap::from([
+        (
+            "pn.identity".to_owned(),
+            boundary::PortGrant {
+                direction: Direction::Ingress,
+                family: EffectFamily::Identity,
+                audience: "current_invocation".into(),
+                destination: "host:invocation".into(),
+                plan_digest: inv_digest.clone(),
+            },
+        ),
+        (
+            "pn.completion".to_owned(),
+            boundary::PortGrant {
+                direction: Direction::Ingress,
+                family: EffectFamily::Completion,
+                audience: "current_invocation".into(),
+                destination: "host:invocation".into(),
+                plan_digest: inv_digest,
+            },
+        ),
+        (
+            "wire.request".to_owned(),
+            boundary::PortGrant {
+                direction: Direction::Egress,
+                family: EffectFamily::Transport,
+                audience: "items-api".into(),
+                destination: origin.into(),
+                plan_digest: plan_digest.clone(),
+            },
+        ),
+        (
+            "wire.response".to_owned(),
+            boundary::PortGrant {
+                direction: Direction::Ingress,
+                family: EffectFamily::Transport,
+                audience: "items-api".into(),
+                destination: origin.into(),
+                plan_digest: plan_digest.clone(),
+            },
+        ),
+    ]);
+    let wasm_bytes = b"\0asm\x01\0\0\0cred-wasm";
+    let manifest = make_manifest(ManifestSpec {
+        id: "cap.wasm_gateway",
+        contract_digest: &cid,
+        export_name: "list",
+        op_name: "list",
+        ports: ports.clone(),
+        delivery: Delivery::Runtime,
+        trust: Trust::ConfinedWasm,
+        source_digest: Some(sha256_hex(wasm_bytes)),
+        allowed_imports: vec![],
+    });
+    let checked_b = binding::validate(
+        manifest.clone(),
+        &BTreeMap::from([(cid.clone(), checked_c)]),
+    )
+    .unwrap();
+    let inputs = Inputs::validate(Package {
+        schema_version: 1,
+        contracts: BTreeMap::from([(cid.clone(), c)]),
+        bindings: BTreeMap::from([("cap.wasm_gateway".into(), manifest)]),
+    })
+    .unwrap();
+    let policy = Policy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "actors": { "main": {"reads": [], "uses": ["fetch_items"]} },
+        "operations": {
+            "fetch_items": {
+                "kind": "query",
+                "input": "text",
+                "output": "text",
+                "binding": "items_binding"
+            }
+        },
+        "providers": {
+            "items_binding": {
+                "transport": "neutral",
+                "configuration": {"binding": "cap.wasm_gateway", "export": "list"}
+            }
+        }
+    }))
+    .unwrap();
+    let approval = boundary::Policy {
+        schema_version: boundary::SCHEMA_VERSION,
+        relays: vec![],
+        bindings: BTreeMap::from([(
+            "cap.wasm_gateway".into(),
+            boundary::BindingGrant {
+                digest: checked_b.digest().into(),
+                delivery: Delivery::Runtime,
+                trust: Trust::ConfinedWasm,
+                exports: BTreeMap::from([(
+                    "list".into(),
+                    boundary::ExportGrant {
+                        contract_digest: cid,
+                        operation: "list".into(),
+                        kind: Kind::Query,
+                        limits: Limits::default(),
+                        ports,
+                    },
+                )]),
+            },
+        )]),
+        actors: BTreeMap::from([(
+            "main".into(),
+            BTreeMap::from([(
+                "fetch_items".into(),
+                boundary::UseGrant {
+                    binding: "cap.wasm_gateway".into(),
+                    export: "list".into(),
+                },
+            )]),
+        )]),
+    };
+
+    let bundle = compile_wasm_neutral(
+        PURE_WASM_SOURCE,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            neutral_plans: BTreeMap::from([(plan_digest.clone(), checked_plan)]),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile_wasm_neutral must admit v2 complete-profile plan with credential_headers");
+
+    let slot = bundle.manifest.op_to_slot["fetch_items"];
+    let route = &bundle.manifest.routes[slot];
+    assert_eq!(route.request_bytes, 0);
+    assert_eq!(route.response_bytes, 0);
+    assert_eq!(route.plan_digest.as_deref(), Some(plan_digest.as_str()));
+    assert_eq!(
+        route.credential_headers,
+        BTreeMap::from([
+            ("authorization".to_owned(), 256),
+            ("x-session-token".to_owned(), 128),
+        ])
+    );
+    assert!(
+        !bundle.manifest_json.contains("Bearer "),
+        "manifest.json must never contain credential values"
+    );
+}

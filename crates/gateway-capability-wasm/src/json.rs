@@ -2,7 +2,9 @@
 //! projection/envelope unwrapping helpers with zero external dependencies.
 
 pub const MAX_JSON_DEPTH: usize = 32;
+pub const MAX_WRITE_JSON_DEPTH: usize = MAX_JSON_DEPTH + 4;
 pub const MAX_JSON_NODES: usize = 32_768;
+pub const COMPLETE_MAX_JSON_NODES: usize = 1_048_576;
 pub const MAX_JSON_STR_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +69,27 @@ impl JsonValue {
             .map(|(_, v)| v)
     }
 
+    pub fn get_path(&self, path: &[String]) -> Option<&JsonValue> {
+        let mut current = self;
+        for seg in path {
+            current = current.get(seg)?;
+        }
+        Some(current)
+    }
+
+    pub fn take_path(self, path: &[String]) -> Option<JsonValue> {
+        let mut current = self;
+        for seg in path {
+            current = match current {
+                JsonValue::Object(fields) => {
+                    fields.into_iter().find(|(k, _)| k == seg).map(|(_, v)| v)?
+                }
+                _ => return None,
+            };
+        }
+        Some(current)
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }
@@ -89,23 +112,41 @@ impl JsonValue {
     }
 
     /// Canonical UTF-8 JSON with object keys sorted lexicographically.
-    pub fn to_canonical_json(&self) -> String {
+    /// Fails closed with `JsonError::Limit` if nesting exceeds `MAX_WRITE_JSON_DEPTH`.
+    pub fn try_to_canonical_json(&self) -> Result<String, JsonError> {
         let mut out = String::new();
-        self.write_json(&mut out, true, 0);
-        out
+        self.try_write_json(&mut out, true, 0)?;
+        Ok(out)
+    }
+
+    /// Standard JSON preserving key insertion order.
+    /// Fails closed with `JsonError::Limit` if nesting exceeds `MAX_WRITE_JSON_DEPTH`.
+    pub fn try_to_json_string(&self) -> Result<String, JsonError> {
+        let mut out = String::new();
+        self.try_write_json(&mut out, false, 0)?;
+        Ok(out)
+    }
+
+    /// Canonical UTF-8 JSON with object keys sorted lexicographically.
+    pub fn to_canonical_json(&self) -> String {
+        self.try_to_canonical_json()
+            .unwrap_or_else(|_| "null".to_owned())
     }
 
     /// Standard JSON preserving key insertion order.
     pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
-        self.write_json(&mut out, false, 0);
-        out
+        self.try_to_json_string()
+            .unwrap_or_else(|_| "null".to_owned())
     }
 
-    fn write_json(&self, out: &mut String, sort_keys: bool, depth: usize) {
-        if depth > MAX_JSON_DEPTH {
-            out.push_str("null");
-            return;
+    fn try_write_json(
+        &self,
+        out: &mut String,
+        sort_keys: bool,
+        depth: usize,
+    ) -> Result<(), JsonError> {
+        if depth > MAX_WRITE_JSON_DEPTH {
+            return Err(JsonError::Limit);
         }
         match self {
             Self::Null => out.push_str("null"),
@@ -120,7 +161,7 @@ impl JsonValue {
                     if i > 0 {
                         out.push(',');
                     }
-                    item.write_json(out, sort_keys, depth + 1);
+                    item.try_write_json(out, sort_keys, depth + 1)?;
                 }
                 out.push(']');
             }
@@ -129,31 +170,14 @@ impl JsonValue {
                 if sort_keys {
                     let mut pairs: Vec<(&str, &JsonValue)> =
                         fields.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                    // Tiny insertion sort avoids std's ~15 KB driftsort in WASM.
-                    for i in 1..pairs.len() {
-                        let mut j = i;
-                        while j > 0 {
-                            let Some(&(prev_k, _)) = pairs.get(j - 1) else {
-                                break;
-                            };
-                            let Some(&(cur_k, _)) = pairs.get(j) else {
-                                break;
-                            };
-                            if prev_k > cur_k {
-                                pairs.swap(j - 1, j);
-                                j -= 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
+                    pairs.sort_by_key(|(a, _)| *a);
                     for (pos, (k, v)) in pairs.into_iter().enumerate() {
                         if pos > 0 {
                             out.push(',');
                         }
                         write_json_str(out, k);
                         out.push(':');
-                        v.write_json(out, sort_keys, depth + 1);
+                        v.try_write_json(out, sort_keys, depth + 1)?;
                     }
                 } else {
                     for (i, (k, v)) in fields.iter().enumerate() {
@@ -162,12 +186,13 @@ impl JsonValue {
                         }
                         write_json_str(out, k);
                         out.push(':');
-                        v.write_json(out, sort_keys, depth + 1);
+                        v.try_write_json(out, sort_keys, depth + 1)?;
                     }
                 }
                 out.push('}');
             }
         }
+        Ok(())
     }
 }
 
@@ -257,20 +282,26 @@ struct Parser<'a> {
     bytes: &'a [u8],
     pos: usize,
     nodes: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    max_str_bytes: usize,
 }
 
 impl<'a> Parser<'a> {
-    fn new(input: &'a str) -> Self {
+    fn new(input: &'a str, max_depth: usize, max_nodes: usize, max_str_bytes: usize) -> Self {
         Self {
             bytes: input.as_bytes(),
             pos: 0,
             nodes: 0,
+            max_depth,
+            max_nodes,
+            max_str_bytes,
         }
     }
 
     fn bump_node(&mut self) -> Result<(), JsonError> {
         self.nodes += 1;
-        if self.nodes > MAX_JSON_NODES {
+        if self.nodes > self.max_nodes {
             return Err(JsonError::Limit);
         }
         Ok(())
@@ -310,7 +341,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
-        if depth > MAX_JSON_DEPTH {
+        if depth > self.max_depth {
             return Err(JsonError::Limit);
         }
         self.bump_node()?;
@@ -399,7 +430,7 @@ impl<'a> Parser<'a> {
                     out.push_str(slice);
                 }
             }
-            if out.len() > MAX_JSON_STR_BYTES {
+            if out.len() > self.max_str_bytes {
                 return Err(JsonError::Limit);
             }
         }
@@ -461,7 +492,10 @@ impl<'a> Parser<'a> {
             }
         }
         let raw_bytes = self.bytes.get(start..self.pos).ok_or(JsonError::Syntax)?;
-        if !is_float && let Some(i) = parse_i64_ascii(raw_bytes) {
+        if !is_float
+            && raw_bytes != b"-0"
+            && let Some(i) = parse_i64_ascii(raw_bytes)
+        {
             return Ok(JsonValue::Int(i));
         }
         let raw = std::str::from_utf8(raw_bytes).map_err(|_| JsonError::Syntax)?;
@@ -506,24 +540,95 @@ impl<'a> Parser<'a> {
                 return Err(JsonError::Syntax);
             }
             let val = self.parse_value(depth)?;
-            // Last-key-wins for duplicate keys, keeping vector compact.
-            if let Some((_, slot)) = fields.iter_mut().find(|(k, _)| k == &key) {
-                *slot = val;
-            } else {
-                fields.push((key, val));
-            }
+            fields.push((key, val));
             self.skip_ws();
             match self.next() {
                 Some(b',') => continue,
-                Some(b'}') => return Ok(JsonValue::Object(fields)),
+                Some(b'}') => {
+                    dedup_object_fields(&mut fields);
+                    return Ok(JsonValue::Object(fields));
+                }
                 _ => return Err(JsonError::Syntax),
             }
         }
     }
 }
 
+/// Deduplicates object keys in O(N log N) time with zero key clones, preserving
+/// first-seen key order and last-key-wins value semantics.
+fn dedup_object_fields(fields: &mut Vec<(String, JsonValue)>) {
+    if fields.len() <= 1 {
+        return;
+    }
+    let mut order: Vec<usize> = (0..fields.len()).collect();
+    order.sort_by(|&a, &b| {
+        let ka = fields.get(a).map(|(k, _)| k.as_str()).unwrap_or("");
+        let kb = fields.get(b).map(|(k, _)| k.as_str()).unwrap_or("");
+        ka.cmp(kb).then_with(|| a.cmp(&b))
+    });
+    let has_dups = order.windows(2).any(|w| {
+        let Some(&a) = w.first() else {
+            return false;
+        };
+        let Some(&b) = w.get(1) else {
+            return false;
+        };
+        fields.get(a).map(|(k, _)| k.as_str()) == fields.get(b).map(|(k, _)| k.as_str())
+    });
+    if !has_dups {
+        return;
+    }
+    let mut removed = vec![false; fields.len()];
+    let mut run_start = 0usize;
+    while run_start < order.len() {
+        let Some(&first) = order.get(run_start) else {
+            break;
+        };
+        let mut run_end = run_start + 1;
+        while let Some(&cur) = order.get(run_end) {
+            if fields.get(first).map(|(k, _)| k.as_str())
+                == fields.get(cur).map(|(k, _)| k.as_str())
+            {
+                run_end += 1;
+            } else {
+                break;
+            }
+        }
+        if run_end - run_start > 1 {
+            if let Some(&last) = order.get(run_end - 1)
+                && first < last
+                && let Some((head, tail)) = fields.split_at_mut_checked(last)
+                && let (Some((_, dst)), Some((_, src))) = (head.get_mut(first), tail.first_mut())
+            {
+                std::mem::swap(dst, src);
+            }
+            for &dup_idx in order.get(run_start + 1..run_end).unwrap_or(&[]) {
+                if let Some(slot) = removed.get_mut(dup_idx) {
+                    *slot = true;
+                }
+            }
+        }
+        run_start = run_end;
+    }
+    let mut idx = 0usize;
+    fields.retain(|_| {
+        let keep = !removed.get(idx).copied().unwrap_or(false);
+        idx += 1;
+        keep
+    });
+}
+
 pub fn parse_json(input: &str) -> Result<JsonValue, JsonError> {
-    let mut p = Parser::new(input);
+    parse_json_with_limits(input, MAX_JSON_DEPTH, MAX_JSON_NODES, MAX_JSON_STR_BYTES)
+}
+
+pub fn parse_json_with_limits(
+    input: &str,
+    max_depth: usize,
+    max_nodes: usize,
+    max_str_bytes: usize,
+) -> Result<JsonValue, JsonError> {
+    let mut p = Parser::new(input, max_depth, max_nodes, max_str_bytes);
     let val = p.parse_value(0)?;
     p.skip_ws();
     if p.pos != p.bytes.len() {
@@ -581,4 +686,56 @@ fn project_object(fields: Vec<(String, JsonValue)>, keep: &[String]) -> JsonValu
         }
     }
     JsonValue::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_keys_preserve_first_order_and_last_value_n_log_n() {
+        let parsed = parse_json(r#"{"b":1,"a":2,"b":3,"c":4,"a":5,"b":6}"#).expect("parse dups");
+        assert_eq!(parsed.to_json_string(), r#"{"b":6,"a":5,"c":4}"#);
+        assert_eq!(parsed.to_canonical_json(), r#"{"a":5,"b":6,"c":4}"#);
+
+        // Large Complete-profile object with reverse-ordered keys + duplicate overwrites.
+        let mut raw = String::from("{");
+        for i in (0..4_000usize).rev() {
+            if raw.len() > 1 {
+                raw.push(',');
+            }
+            raw.push_str(&format!(r#""k_{i:04}":{i}"#));
+        }
+        raw.push_str(r#","k_0000":99999,"k_3999":88888}"#);
+        let big = parse_json_with_limits(
+            &raw,
+            MAX_JSON_DEPTH,
+            COMPLETE_MAX_JSON_NODES,
+            MAX_JSON_STR_BYTES,
+        )
+        .expect("parse large object");
+        assert_eq!(big.as_object().map(<[_]>::len), Some(4_000));
+        assert_eq!(big.get("k_0000"), Some(&JsonValue::Int(99_999)));
+        assert_eq!(big.get("k_3999"), Some(&JsonValue::Int(88_888)));
+        let canonical = big.try_to_canonical_json().expect("canonical large object");
+        assert!(canonical.starts_with(r#"{"k_0000":99999,"k_0001":1,"#));
+        assert!(canonical.ends_with(r#","k_3999":88888}"#));
+    }
+
+    #[test]
+    fn write_depth_supports_wrapper_headroom_and_fails_closed_above_limit() {
+        let mut v36 = JsonValue::Str("ok".to_owned());
+        for _ in 0..MAX_WRITE_JSON_DEPTH {
+            v36 = JsonValue::Object(vec![("n".to_owned(), v36)]);
+        }
+        let s36 = v36
+            .try_to_canonical_json()
+            .expect("depth == MAX_WRITE_JSON_DEPTH must serialize");
+        assert!(s36.contains(r#""ok""#));
+        assert!(!s36.contains("null"));
+
+        let v37 = JsonValue::Object(vec![("n".to_owned(), v36)]);
+        assert_eq!(v37.try_to_canonical_json(), Err(JsonError::Limit));
+        assert_eq!(v37.try_to_json_string(), Err(JsonError::Limit));
+    }
 }

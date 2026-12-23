@@ -33,6 +33,54 @@
         "destination": "/components.html"
       },
       {
+        "source": "/component/disclosure",
+        "destination": "/component/disclosure.html"
+      },
+      {
+        "source": "/component/form-field",
+        "destination": "/component/form-field.html"
+      },
+      {
+        "source": "/component/tabs",
+        "destination": "/component/tabs.html"
+      },
+      {
+        "source": "/component/listbox",
+        "destination": "/component/listbox.html"
+      },
+      {
+        "source": "/component/menu-button",
+        "destination": "/component/menu-button.html"
+      },
+      {
+        "source": "/component/combobox",
+        "destination": "/component/combobox.html"
+      },
+      {
+        "source": "/component/notices",
+        "destination": "/component/notices.html"
+      },
+      {
+        "source": "/component/selection-toolbar",
+        "destination": "/component/selection-toolbar.html"
+      },
+      {
+        "source": "/component/document-outline",
+        "destination": "/component/document-outline.html"
+      },
+      {
+        "source": "/component/split-pane",
+        "destination": "/component/split-pane.html"
+      },
+      {
+        "source": "/component/comment-composer",
+        "destination": "/component/comment-composer.html"
+      },
+      {
+        "source": "/component/anchored-popover",
+        "destination": "/component/anchored-popover.html"
+      },
+      {
         "source": "/component/**",
         "destination": "/components.html"
       }

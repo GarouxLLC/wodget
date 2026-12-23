@@ -7,9 +7,22 @@ pub(super) const TOP_LEVEL_CORE: &str = r#"// Wodget First-Class WebAssembly Tar
 const snapshottedFetch = globalThis.fetch.bind(globalThis);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const decFatal = new TextDecoder('utf-8', { fatal: true });
+const mountedRoots = new WeakSet();
 
 const WFRM = 0x5746524d;
+const ERR_LIMIT_EXCEEDED = -6;
 const ERR_RUNTIME = -10;
+
+function decodeUtf8Strict(bytes, label = 'response') {
+  try {
+    return decFatal.decode(bytes);
+  } catch {
+    const err = new Error(`INVALID_UTF8_RESPONSE: ${label} is not valid UTF-8`);
+    err.code = 'protocol';
+    throw err;
+  }
+}
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const ORIGIN_NONE = 0;
 const ORIGIN_SAME = 1;
@@ -106,7 +119,11 @@ function callWasm(ex, pre, fn, payload) {
   const t0 = performance.now();
   if (payload && payload.length) {
     const p = ex[`${pre}_input_ptr`](payload.length) >>> 0;
-    if (p === 0) throw new Error(`${pre}_input_ptr(${payload.length}) failed`);
+    if (p === 0) {
+      const err = new Error(`CAP_INPUT_BUDGET_EXCEEDED: ${pre}_input_ptr(${payload.length}) failed`);
+      err.code = 'budget';
+      throw err;
+    }
     new Uint8Array(ex.memory.buffer, p, payload.length).set(payload);
   } else if (payload) {
     ex[`${pre}_input_ptr`](0);
@@ -191,32 +208,249 @@ function nativeDateValid(kind, s) {
   return false;
 }
 
-function resolveResourceUrl(src, base) {
+function resolveResourceUrl(src, base, allowedOrigins = null) {
   if (typeof src !== 'string') return src;
-  return new URL(src, base).href;
+  const checkPath = src.startsWith('./') ? src.slice(2) : src;
+  if (hasUnsafeBasePath(checkPath)) {
+    throw new Error('INVALID_RESOURCE_URL: unsafe or malformed resource URL');
+  }
+  let parsed;
+  try {
+    parsed = new URL(src, base);
+  } catch {
+    throw new Error('INVALID_RESOURCE_URL: malformed resource URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('INVALID_RESOURCE_URL: disallowed resource URL scheme');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('INVALID_RESOURCE_URL: userinfo not permitted in resource URL');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('INVALID_RESOURCE_URL: query or hash not permitted in resource URL');
+  }
+  if (allowedOrigins && !allowedOrigins.has(parsed.origin)) {
+    throw new Error(`INVALID_RESOURCE_URL: unauthorized resource origin ${parsed.origin}`);
+  }
+  return parsed.href;
 }
 
-async function loadBinaryResource(src, fetcher) {
+function hasUnsafeBasePath(raw) {
+  if (typeof raw !== 'string' || !raw) return true;
+  if (/[\u0000-\u0020\u007f\\?#]/.test(raw) || raw.startsWith('//')) return true;
+  if (/%(?![0-9a-fA-F]{2})/.test(raw) || /%(?:[01][0-9a-f]|20|23|25|2e|2f|3f|5c|7f)/i.test(raw)) return true;
+  let pathPart = raw;
+  const schemeMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(raw);
+  if (schemeMatch) {
+    const scheme = schemeMatch[0].toLowerCase();
+    if (scheme !== 'http://' && scheme !== 'https://') return true;
+    const slashIdx = raw.indexOf('/', schemeMatch[0].length);
+    const rawAuthority = slashIdx === -1
+      ? raw.slice(schemeMatch[0].length)
+      : raw.slice(schemeMatch[0].length, slashIdx);
+    if (rawAuthority.includes('@')) return true;
+    pathPart = slashIdx === -1 ? '/' : raw.slice(slashIdx);
+  } else if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) {
+    return true;
+  }
+  for (const seg of pathPart.split('/')) {
+    if (seg === '.' || seg === '..') return true;
+  }
+  return false;
+}
+
+function collectAllowedAssetOrigins(hostEnv, config) {
+  const allowed = new Set();
+  if (typeof location === 'undefined') {
+    allowed.add('http://localhost');
+  } else if (location.origin && location.origin !== 'null') {
+    allowed.add(location.origin);
+  }
+  const addOrigin = (raw) => {
+    if (typeof raw !== 'string' || !raw) return;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        allowed.add(parsed.origin);
+      }
+    } catch {}
+  };
+  if (hostEnv && Array.isArray(hostEnv.allowedAssetOrigins)) {
+    for (const o of hostEnv.allowedAssetOrigins) addOrigin(o);
+  }
+  if (config && typeof config === 'object') {
+    if (config.origins && typeof config.origins === 'object') {
+      for (const o of Object.keys(config.origins)) addOrigin(o);
+    }
+  }
+  return allowed;
+}
+
+function collectAllowedImageOrigins(allowedAssetOrigins, config) {
+  const allowed = new Set(allowedAssetOrigins);
+  if (config && typeof config === 'object' && Array.isArray(config.img_origins)) {
+    for (const raw of config.img_origins) {
+      if (typeof raw !== 'string' || !raw) continue;
+      try {
+        const parsed = new URL(raw);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          allowed.add(parsed.origin);
+        }
+      } catch {}
+    }
+  }
+  return allowed;
+}
+
+function validateApplicationBase(raw) {
+  if (raw === null || raw === undefined || raw === '') return '/';
+  if (hasUnsafeBasePath(raw)) {
+    throw new Error('INVALID_APPLICATION_BASE: unsafe or malformed applicationBase');
+  }
+  const isAbsUrl = /^https?:\/\//i.test(raw);
+  if (!isAbsUrl && !raw.startsWith('/')) {
+    throw new Error('INVALID_APPLICATION_BASE: applicationBase must be an absolute path or same-origin URL');
+  }
+  const baseHref = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+  let parsed;
+  try {
+    parsed = new URL(raw, baseHref);
+  } catch {
+    throw new Error('INVALID_APPLICATION_BASE: malformed applicationBase URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('INVALID_APPLICATION_BASE: disallowed applicationBase scheme');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('INVALID_APPLICATION_BASE: userinfo not permitted in applicationBase');
+  }
+  if (typeof location !== 'undefined' && location.origin === 'null' && /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw)) {
+    throw new Error(`INVALID_APPLICATION_BASE: cross-origin applicationBase ${parsed.origin} rejected under opaque origin`);
+  }
+  if (typeof location !== 'undefined' && location.origin && location.origin !== 'null' && parsed.origin !== location.origin) {
+    throw new Error(`INVALID_APPLICATION_BASE: cross-origin applicationBase ${parsed.origin} rejected`);
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('INVALID_APPLICATION_BASE: query or hash not permitted in applicationBase');
+  }
+  let p = parsed.pathname || '/';
+  if (!p.startsWith('/')) p = '/' + p;
+  if (!p.endsWith('/')) p += '/';
+  return p;
+}
+
+function validateAssetBase(raw, allowedOrigins) {
+  if (hasUnsafeBasePath(raw)) {
+    throw new Error('INVALID_ASSET_BASE: unsafe or malformed assetBase');
+  }
+  const baseHref = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+  let parsed;
+  try {
+    parsed = new URL(raw, baseHref);
+  } catch {
+    throw new Error('INVALID_ASSET_BASE: malformed assetBase URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('INVALID_ASSET_BASE: disallowed assetBase scheme');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('INVALID_ASSET_BASE: userinfo not permitted in assetBase');
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('INVALID_ASSET_BASE: query or hash not permitted in assetBase');
+  }
+  if (allowedOrigins && !allowedOrigins.has(parsed.origin)) {
+    throw new Error(`INVALID_ASSET_BASE: unauthorized asset origin ${parsed.origin}`);
+  }
+  if (!parsed.pathname.endsWith('/')) {
+    parsed.pathname += '/';
+  }
+  return parsed;
+}
+
+async function loadBinaryResource(src, fetcher, cacheMode = 'no-store') {
   if (src instanceof Uint8Array) return src;
   if (src instanceof ArrayBuffer) return new Uint8Array(src);
   if (typeof src === 'string') {
-    const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
+    const resp = await fetcher(src, { cache: cacheMode, redirect: 'error' });
     if (!resp.ok) throw new Error(`failed to fetch ${src}: HTTP ${resp.status}`);
     return new Uint8Array(await resp.arrayBuffer());
   }
   throw new Error('invalid binary resource input');
 }
 
-async function loadWasmModule(src, fetcher) {
-  if (src instanceof WebAssembly.Module) return { mod: src, bytesLen: 0 };
+async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
+  const hint = Number(artifactBytesHint);
+  const fallbackBytes = Number.isFinite(hint) && hint > 0 ? hint : 0;
+  if (src instanceof WebAssembly.Module) return { mod: src, bytesLen: fallbackBytes };
+  if (typeof src === 'string') {
+    const cacheMode = fetcher === snapshottedFetch ? 'default' : 'no-store';
+    const resp = await fetcher(src, { cache: cacheMode, redirect: 'error' });
+    if (!resp.ok) throw new Error(`failed to fetch ${src}: HTTP ${resp.status}`);
+    if (typeof WebAssembly.compileStreaming === 'function' && fetcher === snapshottedFetch) {
+      const streamResp = typeof resp.clone === 'function' ? resp.clone() : resp;
+      try {
+        const mod = await WebAssembly.compileStreaming(Promise.resolve(streamResp));
+        if (streamResp !== resp && resp.body && typeof resp.body.cancel === 'function') {
+          resp.body.cancel().catch(() => {});
+        }
+        const cl = resp.headers ? Number(resp.headers.get('content-length')) : 0;
+        const encHeader = resp.headers ? resp.headers.get('content-encoding') : null;
+        const bytesLen = (!encHeader && Number.isFinite(cl) && cl > 0) ? cl : fallbackBytes;
+        return { mod, bytesLen };
+      } catch {
+        if (streamResp === resp) throw new Error(`failed to compile wasm module ${src}`);
+        // Fall back to arrayBuffer() + WebAssembly.compile() without a second network request.
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const mod = await WebAssembly.compile(bytes);
+        return { mod, bytesLen: bytes.length };
+      }
+    }
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    const mod = await WebAssembly.compile(bytes);
+    return { mod, bytesLen: bytes.length };
+  }
   const bytes = await loadBinaryResource(src, fetcher);
   const mod = await WebAssembly.compile(bytes);
   return { mod, bytesLen: bytes.length };
 }
 
-async function loadConfig(src, fetcher) {
+async function loadConfig(src, fetcher, baseHref = undefined) {
   if (src && typeof src === 'object') return src;
   if (typeof src === 'string') {
+    if (fetcher === snapshottedFetch && typeof document !== 'undefined' && typeof location !== 'undefined') {
+      const resolveBase = baseHref || location.href;
+      let resolvedSrc = null;
+      try {
+        resolvedSrc = new URL(src, resolveBase).href;
+      } catch {}
+      if (resolvedSrc) {
+        const docManifest = document.documentElement && document.documentElement.dataset
+          ? document.documentElement.dataset.wodgetManifest
+          : null;
+        let resolvedDocManifest = null;
+        if (docManifest) {
+          try {
+            resolvedDocManifest = new URL(docManifest, resolveBase).href;
+          } catch {}
+        }
+        for (const inlineEl of document.querySelectorAll('script[type="application/json"][data-wodget-manifest]')) {
+          if (!inlineEl.textContent) continue;
+          const tag = inlineEl.getAttribute('data-wodget-manifest');
+          let matches = false;
+          if (tag && tag !== 'true') {
+            try {
+              matches = new URL(tag, resolveBase).href === resolvedSrc;
+            } catch {}
+          } else if (resolvedDocManifest && resolvedDocManifest === resolvedSrc) {
+            matches = true;
+          }
+          if (matches) {
+            return JSON.parse(inlineEl.textContent);
+          }
+        }
+      }
+    }
     const resp = await fetcher(src, { cache: 'no-store', redirect: 'error' });
     if (!resp.ok) throw new Error(`failed to fetch config ${src}: HTTP ${resp.status}`);
     return resp.json();
@@ -232,48 +466,95 @@ pub(super) const MOUNT_OPEN: &str = r#"
  */
 export async function mount(rootEl, hostEnv = {}) {
   if (!rootEl) throw new Error('mount() requires a target DOM root element');
+  if (mountedRoots.has(rootEl)) {
+    throw new Error('WODGET_ALREADY_MOUNTED: target root element already has an active mount');
+  }
+  mountedRoots.add(rootEl);
+  let mountCommitted = false;
+  let disposeOnMountError = null;
+  try {
 
   const baseFetch = (hostEnv.transport && typeof hostEnv.transport.fetch === 'function')
     ? hostEnv.transport.fetch.bind(hostEnv.transport)
     : snapshottedFetch;
-
-  const rawConfigSrc = hostEnv.config || hostEnv.manifest;
-  const initialAssetBase = hostEnv.assetBase
-    ? new URL(hostEnv.assetBase, location.href)
+  const hostCredentialsInput = Object.prototype.hasOwnProperty.call(hostEnv, 'credentials')
+    ? hostEnv.credentials
     : null;
-  const configSrc = (typeof rawConfigSrc === 'string' && initialAssetBase)
-    ? resolveResourceUrl(rawConfigSrc, initialAssetBase)
+  const hostGetCredentials = typeof hostEnv.getCredentials === 'function'
+    ? hostEnv.getCredentials.bind(hostEnv)
+    : null;
+
+  const docDataset = (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset)
+    ? document.documentElement.dataset
+    : null;
+  const rawConfigSrc = hostEnv.config || hostEnv.manifest;
+  const preConfigObj = (rawConfigSrc && typeof rawConfigSrc === 'object') ? rawConfigSrc : null;
+  const preAllowedAssetOrigins = collectAllowedAssetOrigins(hostEnv, preConfigObj);
+  const rawExplicitAssetBase = hostEnv.assetBase
+    ?? (docDataset && docDataset.wodgetAssetBase ? docDataset.wodgetAssetBase : null);
+  const initialAssetBase = rawExplicitAssetBase
+    ? validateAssetBase(rawExplicitAssetBase, preAllowedAssetOrigins)
+    : null;
+  const defaultConfigBase = typeof location !== 'undefined' ? location.href : 'http://localhost/';
+  const configSrc = typeof rawConfigSrc === 'string'
+    ? resolveResourceUrl(rawConfigSrc, initialAssetBase || defaultConfigBase, preAllowedAssetOrigins)
     : rawConfigSrc;
-  const config = await loadConfig(configSrc, baseFetch);
-  const assetBase = initialAssetBase
-    || (typeof rawConfigSrc === 'string'
-      ? new URL('.', new URL(rawConfigSrc, location.href))
-      : new URL('.', import.meta.url));
+  const config = await loadConfig(configSrc, baseFetch, initialAssetBase ? initialAssetBase.href : undefined);
+  const allowedAssetOrigins = collectAllowedAssetOrigins(hostEnv, config);
+  const allowedImageOrigins = collectAllowedImageOrigins(allowedAssetOrigins, config);
+  const rawAppBase = hostEnv.applicationBase
+    ?? (docDataset && docDataset.appBase ? docDataset.appBase : null)
+    ?? (config && config.base_path)
+    ?? '/';
+  const applicationBase = validateApplicationBase(rawAppBase);
+  const assetBase = rawExplicitAssetBase
+    ? validateAssetBase(rawExplicitAssetBase, allowedAssetOrigins)
+    : (typeof rawConfigSrc === 'string'
+      ? validateAssetBase(new URL('.', new URL(configSrc, defaultConfigBase)).href, allowedAssetOrigins)
+      : validateAssetBase(applicationBase, allowedAssetOrigins));
+  const valueProfile = config.value_profile ?? 'bounded';
   const runtimeRefs = config.runtime || {};
-  const wirSrc = resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase);
-  const actorSrc = resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase);
-  const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase);
+  const hasWirRef = hostEnv.wir !== undefined
+    ? hostEnv.wir != null
+    : runtimeRefs.wir != null;
+  const wirSrc = hasWirRef
+    ? resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)
+    : null;
+  const actorSrc = resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase, allowedAssetOrigins);
+  const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
+  const artifactBytesHint = (ref) => {
+    if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return 0;
+    const cleaned = ref.replace(/^\.\//, '');
+    const direct = Object.prototype.hasOwnProperty.call(config.artifacts, cleaned) ? config.artifacts[cleaned] : null;
+    if (direct && Number.isFinite(Number(direct.bytes))) return Number(direct.bytes);
+    const baseName = cleaned.split('/').pop();
+    const byName = baseName && Object.prototype.hasOwnProperty.call(config.artifacts, baseName) ? config.artifacts[baseName] : null;
+    return byName && Number.isFinite(Number(byName.bytes)) ? Number(byName.bytes) : 0;
+  };
+  const wirCacheMode = baseFetch === snapshottedFetch ? 'default' : 'no-store';
 
   const [wirBytes, actorLoaded, brokerLoaded] = await Promise.all([
-    loadBinaryResource(wirSrc, baseFetch),
-    loadWasmModule(actorSrc, baseFetch),
-    loadWasmModule(brokerSrc, baseFetch),
+    wirSrc != null ? loadBinaryResource(wirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
+    loadWasmModule(actorSrc, baseFetch, artifactBytesHint(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm')),
+    loadWasmModule(brokerSrc, baseFetch, artifactBytesHint(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm')),
   ]);
 
-  // The operator manifest and actor program must select the same value policy.
-  if (wirBytes.byteLength < 8) {
-    throw new Error('WIR header truncated');
-  }
-  const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
-  const wirVersion = wirHeader.getUint32(4, true);
-  const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9;
-  if (hasProfileByte && wirBytes.byteLength < 9) {
-    throw new Error(`WIR v${wirVersion} profile header truncated`);
-  }
-  const profileTag = hasProfileByte ? wirHeader.getUint8(8) : 0;
-  const valueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
-  if (!valueProfile || valueProfile !== (config.value_profile ?? 'bounded')) {
-    throw new Error('WIR value profile differs from manifest');
+  if (wirBytes) {
+    // The operator manifest and actor program must select the same value policy.
+    if (wirBytes.byteLength < 8) {
+      throw new Error('WIR header truncated');
+    }
+    const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
+    const wirVersion = wirHeader.getUint32(4, true);
+    const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9;
+    if (hasProfileByte && wirBytes.byteLength < 9) {
+      throw new Error(`WIR v${wirVersion} profile header truncated`);
+    }
+    const profileTag = hasProfileByte ? wirHeader.getUint8(8) : 0;
+    const wirValueProfile = profileTag === 0 ? 'bounded' : profileTag === 1 ? 'complete' : null;
+    if (!wirValueProfile || wirValueProfile !== valueProfile) {
+      throw new Error('WIR value profile differs from manifest');
+    }
   }
 
   if (hostEnv.disableAmbientFetch) {
@@ -286,7 +567,7 @@ export async function mount(rootEl, hostEnv = {}) {
     WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null)),
     WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
   ]);
-  const actorEx = aInst.exports;
+  let actorEx = aInst.exports;
   aMem = actorEx.memory;
   const brokerEx = bInst.exports;
   bMem = brokerEx.memory;
@@ -294,14 +575,20 @@ export async function mount(rootEl, hostEnv = {}) {
   if ((actorEx.actor_abi_version() >>> 0) !== 1 || (brokerEx.broker_abi_version() >>> 0) !== 1) {
     throw new Error('WASM actor/broker ABI version mismatch');
   }
+  const capFlags = typeof actorEx.actor_capabilities_flags === 'function'
+    ? (actorEx.actor_capabilities_flags() >>> 0)
+    : 1;
 
   const stats = {
     ready: false,
     disposed: false,
+    hydrated: false,
+    hydrationFallback: false,
+    staleContext: false,
     error: null,
     actorWasmBytes: actorLoaded.bytesLen,
     brokerWasmBytes: brokerLoaded.bytesLen,
-    wirBytes: wirBytes.length,
+    wirBytes: wirBytes ? wirBytes.length : 0,
     eventCount: 0,
     syncPreventCount: 0,
     controlledInputWrites: 0,
@@ -561,6 +848,10 @@ export async function mount(rootEl, hostEnv = {}) {
     for (let aid = 1; aid <= actorCount; aid++) {
       ensureActorEntered(aid);
     }
+    disposeOnMountError = () => {
+      stats.disposed = true;
+      brokerDispose();
+    };
   }
 
   function deliverJson(id, val) {
@@ -661,8 +952,16 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     const entry = config.assets && Object.prototype.hasOwnProperty.call(config.assets, symbol)
       ? config.assets[symbol]
       : null;
-    if (!entry || !entry.path) return null;
-    return new URL(entry.path, assetBase).href;
+    if (!entry || !entry.path || hasUnsafeBasePath(entry.path)) return null;
+    try {
+      const resolved = new URL(entry.path, assetBase);
+      if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') return null;
+      if (resolved.username || resolved.password) return null;
+      if (allowedImageOrigins && !allowedImageOrigins.has(resolved.origin)) return null;
+      return resolved.href;
+    } catch {
+      return null;
+    }
   }
 
   function applyInlineStyle(el, cssText) {
@@ -703,7 +1002,9 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     if (el._imgApplied === raw) return;
     const rev = (el._imgRev = (el._imgRev || 0) + 1);
     el._imgApplied = raw;
-    el.src = url;
+    if (el.getAttribute('src') !== url && el.src !== url) {
+      el.src = url;
+    }
     const notify = (loaded) => {
       if (stats.disposed || el._imgRev !== rev || !el.isConnected) return;
       const evName = loaded ? 'load' : 'error';
@@ -712,6 +1013,8 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     };
     if (typeof el.decode === 'function') {
       el.decode().then(() => notify(true), () => notify(false));
+    } else if (el.complete) {
+      Promise.resolve().then(() => notify(el.naturalWidth > 0));
     } else {
       el.addEventListener('load', () => notify(true), { once: true });
       el.addEventListener('error', () => notify(false), { once: true });
@@ -805,9 +1108,30 @@ pub(super) const MOUNT_HOST_VIEW_CLOSE: &str = r#"
   function syncHostView(nodeId, op, lid, argJson) {
     const el = nodes.get(nodeId);
     if (!el) return;
-    const hostOp = config.host_ops && config.host_ops[op];
-    const adapter = hostOp ? hostOp.adapter : op;
-    const cfg = hostOp ? hostOp.configuration : null;
+    const actorIdx = nodeActorIdx(el);
+    if (actorIdx < 0) {
+      if (activePendingDomSync) {
+        activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson));
+      }
+      return;
+    }
+    const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
+      || actorAllowedHostOps(actorIdx).includes(op);
+    const hostOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
+      ? config.host_ops[op]
+      : null;
+    if (!hostOp) {
+      const existing = hostViews.get(nodeId);
+      if (existing) {
+        existing.inst.dispose();
+        hostViews.delete(nodeId);
+      }
+      stats.blockedAttacks += 1;
+      recordError('denied', 'host view operation denied for actor');
+      return;
+    }
+    const adapter = hostOp.adapter;
+    const cfg = hostOp.configuration ?? null;
     let entry = hostViews.get(nodeId);
     if (!entry || entry.op !== op) {
       if (entry) entry.inst.dispose();
@@ -893,7 +1217,19 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
     el.style.top = `${Math.max(8, Math.min(window.innerHeight - 80, Math.round(rect.bottom + 4)))}px`;
   }
 
-  function applyFrame(bytes, triggerEvent = null) {
+  function dispatchEffects(effects, triggerEvent = null) {
+    for (const ef of effects) {
+      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
+        const msg = String(err && err.message || err);
+        recordError('unhandled_effect', msg);
+        if (ef.k === 1) {
+          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
+        }
+      });
+    }
+  }
+
+  function applyFrame(bytes, triggerEvent = null, deferEffects = false) {
     const r = new BR(bytes);
     if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
     const pCount = r.u32();
@@ -967,7 +1303,7 @@ pub(super) const MOUNT_APPLY_REMOVE_ATTR_PREFIX: &str = r#"          }
           else if (el.tagName === 'IMG' && k === 'src') syncImgSrc(el, null);
 "#;
 
-pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.removeAttribute(k);
+pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.removeAttribute(k);
         }
       } else if (op === 6) {
         const el = nodes.get(r.u32()), pk = r.u8v();
@@ -1104,7 +1440,9 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
         if (el && el.focus) el.focus({ preventScroll: ps });
       } else if (op === 13) {
         pendingHostViews.push([r.u32(), r.str(), r.u32(), r.str()]);
-      }
+"#;
+
+pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
     }
     } finally {
       activePendingDomSync = prevPendingDomSync;
@@ -1124,15 +1462,12 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
       else if (ek === 3) effects.push({ k: 3, id: r.u32(), ms: r.u32() });
     }
     for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
-    for (const ef of effects) {
-      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
-        const msg = String(err && err.message || err);
-        recordError('unhandled_effect', msg);
-        if (ef.k === 1) {
-          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
-        }
-      });
+    if (!deferEffects) {
+      dispatchEffects(effects, triggerEvent);
     }
+"#;
+
+pub(super) const MOUNT_APPLY_RETURN_AND_WIRE: &str = r#"    return effects;
   }
 
   function buildCanonicalFetchRequest(urlStr, methodInput, hasBody, bodyBytes, headersObj, credentialsCode = 0, signal = undefined, route = null) {
@@ -1157,6 +1492,12 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
       const schemeMatch = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.exec(noFragQuery);
       if (schemeMatch) {
         const pathStart = noFragQuery.indexOf('/', schemeMatch[0].length);
+        const rawAuthority = pathStart === -1
+          ? noFragQuery.slice(schemeMatch[0].length)
+          : noFragQuery.slice(schemeMatch[0].length, pathStart);
+        if (rawAuthority.includes('@')) {
+          invalidReason = 'userinfo not permitted in fetch URL';
+        }
         rawPath = pathStart === -1 ? '/' : noFragQuery.slice(pathStart);
       }
     }
@@ -1170,6 +1511,9 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
     if (!invalidReason && parsed && parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       invalidReason = 'disallowed URL protocol';
     }
+    if (!invalidReason && parsed && (parsed.username || parsed.password)) {
+      invalidReason = 'userinfo not permitted in fetch URL';
+    }
 
     let segs = [];
     if (!invalidReason) {
@@ -1179,8 +1523,8 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
         const trimmed = rawPath.startsWith('/') ? rawPath.slice(1) : rawPath;
         segs = trimmed.split('/');
         for (const s of segs) {
-          if (s === '' || s === '.' || s === '..' || s.includes('\\')) {
-            invalidReason = 'empty, dot, or backslash path segment rejected';
+          if (s === '' || s === '.' || s === '..' || s.includes('\\') || s.includes('%')) {
+            invalidReason = 'empty, dot, percent, or backslash path segment rejected';
             break;
           }
         }
@@ -1188,7 +1532,10 @@ pub(super) const MOUNT_APPLY_SUFFIX_AND_WIRE: &str = r#"          else el.remove
     }
     if (!invalidReason && parsed) {
       const parsedSegs = parsed.pathname === '/' ? [] : parsed.pathname.slice(1).split('/');
-      if (parsedSegs.length !== segs.length) {
+      if (
+        parsedSegs.length !== segs.length
+        || parsedSegs.some((s, i) => !s || s === '.' || s === '..' || s !== segs[i])
+      ) {
         invalidReason = 'normalized URL path diverged from raw path segments';
       }
     }
@@ -1295,8 +1642,20 @@ pub(super) const MOUNT_RUN_EFFECT_MID: &str = r#"      cancelBrokerEffect(ef.id)
       timers.set(ef.id, setTimeout(() => { timers.delete(ef.id); deliverJson(ef.id, 'null'); }, ef.ms));
       return;
     }
-    const hostOp = config.host_ops && config.host_ops[ef.op];
-    if (hostOp) { await runHostOp(ef, hostOp, triggerEvent); return; }
+    const hostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
+      ? config.host_ops[ef.op]
+      : null;
+    if (hostOp) {
+      const hostOpAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
+        || actorAllowedHostOps(ef.actor).includes(ef.op);
+      if (!hostOpAllowed) {
+        stats.blockedAttacks += 1;
+        deliverError(ef.id, 'denied', 'host operation denied for actor');
+        return;
+      }
+      await runHostOp(ef, hostOp, triggerEvent);
+      return;
+    }
 "#;
 
 pub(super) const MOUNT_RUN_EFFECT_CLOSE: &str = r#"  }
@@ -1353,24 +1712,41 @@ pub(super) const MOUNT_PROBES: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_BOOT_AND_UNMOUNT_OPEN: &str = r#"
-  if (callWasm(actorEx, 'actor', 'actor_load_program', wirBytes).rc < 0) {
-    throw new Error('actor_load_program failed');
-  }
-  if (typeof actorEx.actor_set_dom_prefix === 'function') {
-    const domPrefix = (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
-      ? hostEnv.domPrefix
-      : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-        ? `wm-${crypto.randomUUID()}`
-        : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
-    if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', enc.encode(domPrefix)).rc < 0) {
-      throw new Error('actor_set_dom_prefix failed');
+pub(super) const MOUNT_BOOT_HELPERS: &str = r#"
+  function loadActorProgramIfNeeded() {
+    if ((capFlags & 1) !== 0) {
+      if (!wirBytes) throw new Error('actor runtime requires app.wir (CAP_NEEDS_WIR) but wir was omitted');
+      if (callWasm(actorEx, 'actor', 'actor_load_program', wirBytes).rc < 0) {
+        throw new Error('actor_load_program failed');
+      }
     }
   }
-  const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
-  if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
-  applyFrame(mountRes.out);
-  stats.ready = true;
+
+  function setActorDomPrefix(preferredPrefix) {
+    if (typeof actorEx.actor_set_dom_prefix === 'function') {
+      const domPrefix = (typeof preferredPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(preferredPrefix))
+        ? preferredPrefix
+        : (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
+          ? hostEnv.domPrefix
+          : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? `wm-${crypto.randomUUID()}`
+            : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
+      if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', enc.encode(domPrefix)).rc < 0) {
+        throw new Error('actor_set_dom_prefix failed');
+      }
+    }
+  }
+
+  function mountCsrFresh() {
+    loadActorProgramIfNeeded();
+    setActorDomPrefix(null);
+    const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
+    if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
+    applyFrame(mountRes.out);
+  }
+"#;
+
+pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
 
   function unmount() {
     if (stats.disposed) return;
@@ -1392,8 +1768,10 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
     rootEl.replaceChildren();
     nodes.clear();
     listeners.clear();
+    mountedRoots.delete(rootEl);
   }
 
+  mountCommitted = true;
   return Object.freeze({
     unmount,
     getStats: () => ({
@@ -1412,6 +1790,15 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
     testReplayAttack,
     testAmbientAttack: runAmbient,
   });
+  } catch (mountErr) {
+    if (!mountCommitted) {
+      if (disposeOnMountError) {
+        try { disposeOnMountError(); } catch {}
+      }
+      mountedRoots.delete(rootEl);
+    }
+    throw mountErr;
+  }
 }
 
 // Standalone auto-boot when loaded by index.html with data-wodget-autostart="true".

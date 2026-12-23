@@ -958,6 +958,27 @@ app "Wodget" {
         font-size: 34px;
       }
     }
+    @media (max-width: 560px) {
+      .workspace {
+        padding: 0 16px 40px;
+      }
+      .hero-title {
+        font-size: 30px;
+      }
+      .component-stage {
+        padding: 16px;
+      }
+      .workspace .example-link,
+      .button,
+      .workspace .cta,
+      .workspace .cta-secondary,
+      .workspace .cta-accent,
+      .workspace .cta-ghost {
+        display: inline-flex;
+        align-items: center;
+        min-height: 44px;
+      }
+    }
   }
   actor site {
     uses location,

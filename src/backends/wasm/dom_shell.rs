@@ -16,9 +16,15 @@ mod documents;
 mod drag;
 mod force_graph;
 mod history;
+mod hydrate;
 mod services;
+mod stream_swap;
 mod tile_map;
 mod timers;
+
+pub use stream_swap::{
+    emit_stream_swap_mjs, emit_stream_swap_mjs_unminified, emit_stream_swap_mjs_with_options,
+};
 
 use crate::{
     backends::{wasm::manifest::DerivedBroker, web::navigation},
@@ -26,9 +32,14 @@ use crate::{
     ir,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "minify-js")]
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+};
 
 /// Exact adapter feature set required by a compiled Wodget WASM application.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DomShellFeatures {
     pub has_drag: bool,
     pub has_canvas: bool,
@@ -43,6 +54,8 @@ pub struct DomShellFeatures {
     pub has_preferences_session: bool,
     pub has_wasm_caps: bool,
     pub has_js_caps: bool,
+    #[serde(default)]
+    pub has_hydration: bool,
 }
 
 impl DomShellFeatures {
@@ -60,6 +73,7 @@ impl DomShellFeatures {
             has_preferences_session: true,
             has_wasm_caps: true,
             has_js_caps: true,
+            has_hydration: true,
         }
     }
 
@@ -179,13 +193,89 @@ fn scan_nodes(nodes: &[ir::Node], features: &mut DomShellFeatures) {
     }
 }
 
+/// Whether Oxc JavaScript minification support was compiled into this binary
+/// via the `minify-js` Cargo feature.
+pub const JS_MINIFICATION_AVAILABLE: bool = cfg!(feature = "minify-js");
+
+/// Minifies emitted JavaScript (`dom-shell.mjs` or `stream-swap.mjs`) using
+/// Oxc's spec-compliant parser, compressor, mangler, and minified codegen.
+///
+/// When the `minify-js` crate feature is disabled (for example in the browser
+/// `wodget-wasm` compiler), returns `source` unchanged.
+#[cfg(feature = "minify-js")]
+pub(crate) fn minify_js(source: &str, is_module: bool) -> String {
+    use oxc_allocator::Allocator;
+    use oxc_codegen::{Codegen, CodegenOptions};
+    use oxc_minifier::{Minifier, MinifierOptions};
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    let allocator = Allocator::default();
+    let source_type = if is_module {
+        SourceType::mjs()
+    } else {
+        SourceType::default().with_script(true)
+    };
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    debug_assert!(
+        parsed.errors.is_empty(),
+        "emitted JS failed Oxc parse before minification: {:?}",
+        parsed.errors
+    );
+    if !parsed.errors.is_empty() {
+        return source.to_owned();
+    }
+    let mut program = parsed.program;
+    let ret = Minifier::new(MinifierOptions::default()).build(&allocator, &mut program);
+    Codegen::new()
+        .with_options(CodegenOptions::minify())
+        .with_scoping(ret.scoping)
+        .build(&program)
+        .code
+}
+
 /// Emits the deterministic ES module source for `dom-shell.mjs` containing
-/// ONLY the adapter chunks enabled in `features`.
+/// ONLY the adapter chunks enabled in `features`, minified by default when
+/// the `minify-js` crate feature is active.
 pub fn emit_for(features: DomShellFeatures) -> String {
+    emit_for_with_options(features, true)
+}
+
+/// Emits the deterministic ES module source for `dom-shell.mjs` containing
+/// ONLY the adapter chunks enabled in `features`, optionally minified.
+pub fn emit_for_with_options(features: DomShellFeatures, minify: bool) -> String {
+    #[cfg(feature = "minify-js")]
+    if minify {
+        static CACHE: OnceLock<Mutex<HashMap<DomShellFeatures, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(cached) = guard.get(&features)
+        {
+            return cached.clone();
+        }
+        let raw = emit_for_unminified(features);
+        let minified = minify_js(&raw, true);
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(features, minified.clone());
+        }
+        return minified;
+    }
+    #[cfg(not(feature = "minify-js"))]
+    let _ = minify;
+    emit_for_unminified(features)
+}
+
+/// Emits the readable, unminified ES module source for `dom-shell.mjs`
+/// containing ONLY the adapter chunks enabled in `features`.
+pub fn emit_for_unminified(features: DomShellFeatures) -> String {
     let mut out = String::with_capacity(32 * 1024);
 
     // 1. Top-level helpers
     out.push_str(core::TOP_LEVEL_CORE);
+    if features.has_hydration {
+        out.push_str(stream_swap::SHARED_PREHYDRATE_JOURNAL_JS);
+        out.push_str(hydrate::TOP_LEVEL_HYDRATE);
+    }
     if features.has_clipboard_print || features.has_documents {
         out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
         out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
@@ -252,6 +342,16 @@ pub fn emit_for(features: DomShellFeatures) -> String {
         );
     }
     out.push_str(core::MOUNT_APPLY_SET_ATTR_ELSE);
+    if features.has_hydration {
+        // Only attach data-wodget-cid while bounded CSR fallback recovery is active.
+        let needle = "            el.setAttribute(k, v);\n";
+        if let Some(pos) = out.rfind(needle) {
+            out.replace_range(
+                pos..pos + needle.len(),
+                "            if (k !== 'data-wodget-cid' || fallbackRecovery) el.setAttribute(k, v);\n",
+            );
+        }
+    }
     if features.has_drag {
         out.push_str(
             "            if (k === 'data-drag-source' || k === 'data-drag-target') bindDrag(el, id);\n",
@@ -271,7 +371,15 @@ pub fn emit_for(features: DomShellFeatures) -> String {
             "          else if (k === 'href') { el._rawExternalHref = null; el.removeAttribute('href'); if (el.hasAttribute('data-external-op')) syncExternalLink(el); }\n          else if (k === 'data-external-op') { el.removeAttribute(k); syncExternalLink(el); }\n",
         );
     }
-    out.push_str(core::MOUNT_APPLY_SUFFIX_AND_WIRE);
+    out.push_str(core::MOUNT_APPLY_BEFORE_BIND_OPS);
+    if features.has_hydration {
+        out.push_str(hydrate::APPLY_BIND_OPS);
+    }
+    out.push_str(core::MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE);
+    if features.has_hydration {
+        out.push_str("    if (!deferEffects && fallbackRecovery) advanceFallbackRecovery();\n");
+    }
+    out.push_str(core::MOUNT_APPLY_RETURN_AND_WIRE);
 
     // 6. Capabilities & direct brokered fetch
     let has_network_caps = features.has_wasm_caps || features.has_js_caps;
@@ -407,7 +515,13 @@ pub fn emit_for(features: DomShellFeatures) -> String {
       }
     } finally {
       inFlightCtrl.delete(ef.id);
-    }
+"#,
+        );
+        if features.has_hydration {
+            out.push_str("      settleFallbackRecoveryIfIdle();\n");
+        }
+        out.push_str(
+            r#"    }
 "#,
         );
     } else {
@@ -427,7 +541,24 @@ pub fn emit_for(features: DomShellFeatures) -> String {
     if features.has_wasm_caps {
         out.push_str("\n  await preloadWasmCapabilities();\n");
     }
-    out.push_str(core::MOUNT_BOOT_AND_UNMOUNT_OPEN);
+    out.push_str(core::MOUNT_BOOT_HELPERS);
+    if features.has_hydration {
+        out.push_str(hydrate::MOUNT_HYDRATE_OPEN);
+        if features.has_history {
+            out.push_str(hydrate::MOUNT_HYDRATE_REPLAY_HISTORY_HOOK);
+        }
+        out.push_str(hydrate::MOUNT_HYDRATE_MID);
+        if features.has_history {
+            out.push_str(hydrate::MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP);
+        }
+        out.push_str(hydrate::MOUNT_HYDRATE_CLOSE);
+    } else {
+        out.push_str("  mountCsrFresh();\n");
+    }
+    out.push_str(core::MOUNT_READY_AND_UNMOUNT_OPEN);
+    if features.has_hydration {
+        out.push_str("    endFallbackRecovery();\n");
+    }
     if features.has_drag {
         out.push_str("    cancelDragSession();\n");
     }
@@ -444,6 +575,11 @@ pub fn emit_for(features: DomShellFeatures) -> String {
 /// Emits the full ES module source for `dom-shell.mjs` with every adapter enabled.
 pub fn emit_all() -> String {
     emit_for(DomShellFeatures::all())
+}
+
+/// Emits the readable, unminified ES module source for `dom-shell.mjs` with every adapter enabled.
+pub fn emit_all_unminified() -> String {
+    emit_for_unminified(DomShellFeatures::all())
 }
 
 /// Backwards-compatible alias for [`emit_all`].
@@ -486,16 +622,198 @@ mod tests {
                 has_drag: true,
                 ..DomShellFeatures::default()
             },
+            DomShellFeatures {
+                has_hydration: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_history: true,
+                has_wasm_caps: true,
+                ..DomShellFeatures::default()
+            },
         ];
         for features in cases {
-            let src = emit_for(features);
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
             let allocator = oxc_allocator::Allocator::default();
             let parsed =
                 oxc_parser::Parser::new(&allocator, &src, oxc_span::SourceType::mjs()).parse();
             assert!(
                 parsed.errors.is_empty(),
-                "dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                "unminified dom-shell.mjs failed ES module parse for {features:?}: {:?}",
                 parsed.errors
+            );
+            let min_allocator = oxc_allocator::Allocator::default();
+            let min_parsed =
+                oxc_parser::Parser::new(&min_allocator, &min_src, oxc_span::SourceType::mjs())
+                    .parse();
+            assert!(
+                min_parsed.errors.is_empty(),
+                "minified dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                min_parsed.errors
+            );
+            assert!(
+                min_src.contains("export async function mount("),
+                "minified dom-shell.mjs must preserve exported mount() signature for {features:?}"
+            );
+            #[cfg(feature = "minify-js")]
+            {
+                assert!(
+                    min_src.len() < src.len(),
+                    "minified dom-shell.mjs ({}) should be smaller than unminified ({}) for {features:?}",
+                    min_src.len(),
+                    src.len()
+                );
+                assert_eq!(
+                    min_src,
+                    emit_for(features),
+                    "minified dom-shell.mjs must be deterministic"
+                );
+            }
+            if features.has_hydration {
+                assert!(
+                    min_src.contains("HydrationMismatchError"),
+                    "minified hydration dom-shell.mjs must preserve HydrationMismatchError"
+                );
+                assert!(src.contains("op === 14"), "missing OP_BIND_ROOT");
+                assert!(src.contains("op === 15"), "missing OP_BIND_NODE");
+                assert!(
+                    src.contains("expectedChildren"),
+                    "missing strict expectedChildren bind validation"
+                );
+                assert!(
+                    src.contains("child.namespaceURI === SVG_NS"),
+                    "missing SVG namespace bind check"
+                );
+                assert!(
+                    src.contains("child.nodeValue !== tagOrText"),
+                    "missing strict BIND_TEXT content verification"
+                );
+                assert!(
+                    !src.contains("child._imgApplied = child.getAttribute('src')"),
+                    "must not pre-populate _imgApplied with URL during BIND_NODE"
+                );
+                assert!(
+                    src.contains("HydrationMismatchError"),
+                    "missing HydrationMismatchError"
+                );
+                assert!(
+                    src.contains("actor_hydrate_prepare"),
+                    "missing actor_hydrate_prepare"
+                );
+                assert!(src.contains("actor_hydrate"), "missing actor_hydrate");
+                let disp_idx = src
+                    .find("dispatchEffects(deferredEffects, null)")
+                    .expect("dispatchEffects(deferredEffects)");
+                let restore_idx = src
+                    .find("preHydrateJournal.replayEdits(rootEl, listeners, savedFocus)")
+                    .expect("preHydrateJournal.replayEdits");
+                assert!(
+                    disp_idx < restore_idx,
+                    "deferred/hydrate effects must be dispatched before replaying pre-hydration edits"
+                );
+                assert!(
+                    src.contains("ensurePreHydrateJournal"),
+                    "hydration dom-shell.mjs must include shared pre-hydration edit journal"
+                );
+                assert!(
+                    src.contains("data-wodget-cid"),
+                    "hydration dom-shell.mjs must key pre-hydration edits strictly by data-wodget-cid"
+                );
+            } else {
+                assert!(
+                    !src.contains("HydrationMismatchError"),
+                    "CSR dom-shell.mjs must tree-shake hydration code"
+                );
+            }
+            assert!(
+                src.contains("actor_capabilities_flags"),
+                "dom-shell.mjs must probe actor_capabilities_flags (Precaution P1)"
+            );
+            assert!(
+                src.contains("WebAssembly.compileStreaming"),
+                "dom-shell.mjs must use WebAssembly.compileStreaming with fallback"
+            );
+            assert!(
+                src.contains("data-wodget-manifest"),
+                "dom-shell.mjs must check inline manifest script"
+            );
+            assert!(
+                src.contains("fetcher === snapshottedFetch && typeof document !== 'undefined'"),
+                "loadConfig must skip inline manifest lookup when custom fetcher is supplied"
+            );
+            assert!(
+                src.contains(
+                    "querySelectorAll('script[type=\"application/json\"][data-wodget-manifest]')"
+                ),
+                "loadConfig must iterate all inline manifest scripts"
+            );
+        }
+    }
+
+    #[test]
+    fn emitted_stream_swap_parses_cleanly_as_es_module_and_is_csp_safe() {
+        let src = emit_stream_swap_mjs_unminified();
+        let min_src = emit_stream_swap_mjs();
+        for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+            for source_type in [
+                oxc_span::SourceType::default().with_script(true),
+                oxc_span::SourceType::mjs(),
+            ] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed = oxc_parser::Parser::new(&allocator, code, source_type).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} stream-swap.mjs failed parse ({source_type:?}): {:?}",
+                    parsed.errors
+                );
+            }
+        }
+        #[cfg(feature = "minify-js")]
+        assert!(
+            min_src.len() < src.len(),
+            "minified stream-swap.mjs ({}) should be smaller than unminified ({})",
+            min_src.len(),
+            src.len()
+        );
+        assert!(min_src.contains("__WODGET_PREHYDRATE_JOURNAL__"));
+        assert!(min_src.contains("__WODGET_FLUSH_SWAPS__"));
+        assert!(min_src.contains("__WODGET_STOP_STREAM_SWAP__"));
+        assert!(src.contains("function flushPendingSwaps("));
+        assert!(src.contains("__WODGET_PREHYDRATE_JOURNAL__"));
+        assert!(src.contains("__WODGET_FLUSH_SWAPS__"));
+        assert!(src.contains("__WODGET_STOP_STREAM_SWAP__"));
+        assert!(src.contains("data-wodget-swap"));
+        assert!(src.contains("data-wodget-swap-end"));
+        assert!(src.contains("data-wodget-prefix"));
+        assert!(src.contains("data-wodget-dom-prefix"));
+        assert!(src.contains("wodgetHydrated"));
+        assert!(src.contains("removeEventListener('DOMContentLoaded'"));
+        assert!(src.contains("data-wodget-slot"));
+        assert!(src.contains("replaceChildren"));
+        assert!(
+            !src.contains("node.tagName === 'TEMPLATE'"),
+            "MutationObserver must wait for closing meta[data-wodget-swap-end] sentinel, never raw <template> open tag"
+        );
+        for forbidden in [
+            "eval(",
+            "new Function",
+            "innerHTML",
+            "outerHTML",
+            "document.write",
+            "insertAdjacentHTML",
+            "ses.js",
+            "app.js",
+        ] {
+            let code_only: String = src
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !code_only.contains(forbidden),
+                "stream-swap.mjs must not contain `{forbidden}`"
             );
         }
     }

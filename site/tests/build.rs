@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use wodget_site::repo::Repo;
-use wodget_site::site::{self, AppBundle, Demo, Options, WasmRuntimes};
+use wodget_site::site::{self, AppBundle, Demo, Options, PrerenderedRoute, WasmRuntimes};
 
 fn repository() -> Repo {
     Repo::new(
@@ -29,6 +29,7 @@ fn demo() -> Demo {
                 stub("dom-shell.mjs"),
             ]),
             runtime_profile: "core".into(),
+            prerendered: BTreeMap::new(),
         },
         wasm: b"\0asm".to_vec(),
         runtimes: WasmRuntimes {
@@ -277,4 +278,83 @@ fn chrome_and_host_css_prevent_header_layout_shifts() {
         host.contains("#app {\n  min-height: calc(100vh - var(--header-height));"),
         "host.css must reserve viewport height on #app before WASM mounts"
     );
+}
+
+#[test]
+fn mobile_nav_dropdown_and_accessibility_are_published() {
+    let site = site::build(&repository(), &options(None), &demo()).unwrap();
+    assert!(site.files.contains_key("assets/chrome.js"));
+    for page in [
+        "index.html",
+        "docs/index.html",
+        "examples/index.html",
+        "why.html",
+    ] {
+        let html = text(&site, page);
+        assert!(html.contains("assets/chrome.js"), "{page}");
+        assert!(html.contains("id=\"site-nav\""), "{page}");
+        assert!(html.contains("aria-label=\"Search\""), "{page}");
+        assert!(
+            html.contains("class=\"menu-button\""),
+            "{page} missing mobile menu toggle"
+        );
+        assert!(
+            html.contains("aria-controls=\"site-nav\""),
+            "{page} menu toggle must control #site-nav"
+        );
+    }
+    let chrome = text(&site, "assets/chrome.css");
+    assert!(!chrome.contains("overflow-x: auto;\n    scrollbar-width: none;"));
+    assert!(chrome.contains("scroll-padding-top:"));
+    assert!(chrome.contains("100dvh"));
+}
+
+#[test]
+fn prerendered_app_pages_embed_ssr_html_replay_and_pass_link_check() {
+    let mut d = demo();
+    d.app
+        .files
+        .insert("stream-swap.mjs".to_owned(), b"/* swap */".to_vec());
+    d.app.prerendered.insert(
+        "index.html".to_owned(),
+        PrerenderedRoute {
+            dom_prefix: "wm-site".to_owned(),
+            root_html: r#"<div data-actor-root="site" data-wodget-slot="a0"><section><a href="/wodget/">Home</a><a href="/wodget/playground.html">Playground</a></section></div>"#.to_owned(),
+            replay_json: Some(r#"[{"effect_id":1,"actor":0,"op":"location","body":"{}","kind":"ok","payload":"{\"route\":{\"tag\":\"Home\",\"value\":null}}"}]"#.to_owned()),
+        },
+    );
+    d.app.prerendered.insert(
+        "playground.html".to_owned(),
+        PrerenderedRoute {
+            dom_prefix: "wm-site".to_owned(),
+            root_html: r#"<div data-actor-root="site" data-wodget-slot="a0"><section><h1>Playground</h1></section></div>"#.to_owned(),
+            replay_json: Some(r#"[{"effect_id":1,"actor":0,"op":"location","body":"{}","kind":"ok","payload":"{\"route\":{\"tag\":\"Playground\",\"value\":{\"example\":null}}}"}]"#.to_owned()),
+        },
+    );
+    let mut opts = options(None);
+    opts.base = "/wodget/".to_owned();
+    let site = site::build(&repository(), &opts, &d).unwrap_or_else(|e| panic!("{e}"));
+    assert!(site.files.contains_key("app/stream-swap.mjs"));
+    let index = text(&site, "index.html");
+    assert!(index.contains(r#"<link rel="preload" href="/wodget/app/manifest.json" as="fetch""#));
+    assert!(index.contains(r#"<link rel="preload" href="/wodget/app/app.wir" as="fetch""#));
+    assert!(index.contains(
+        r#"<link rel="preload" href="/wodget/runtime/actor_wasm_runtime_core.wasm" as="fetch""#
+    ));
+    assert!(index.contains(
+        r#"<link rel="preload" href="/wodget/runtime/fetch_broker_wasm.wasm" as="fetch""#
+    ));
+    assert!(!index.contains(r#"<script src="/wodget/app/stream-swap.mjs"></script>"#));
+    assert!(index.contains(
+        r#"<main id="app" class="workspace" data-wodget-ssr="true" data-wodget-dom-prefix="wm-site"><div data-actor-root="site" data-wodget-slot="a0">"#
+    ));
+    assert!(index.contains(r#"<script type="application/json" data-wodget-replay="wm-site">"#));
+    assert!(index.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(!index.contains("'unsafe-inline'"));
+    let playground = text(&site, "playground.html");
+    assert!(playground.contains(r#"<script src="/wodget/app/stream-swap.mjs"></script>"#));
+    let host_js = text(&site, "host.js");
+    assert!(host_js.contains("PopStateEvent('popstate')"));
+    assert!(host_js.contains("credentials: 'same-origin'"));
+    assert!(!host_js.contains("credentials: 'omit'"));
 }

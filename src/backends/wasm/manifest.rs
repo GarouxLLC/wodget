@@ -73,9 +73,12 @@ pub struct ArtifactDigest {
 pub struct RuntimeRefs {
     pub actor_wasm: String,
     pub broker_wasm: String,
-    pub wir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wir: Option<String>,
     pub css: String,
     pub dom_shell: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_swap: Option<String>,
 }
 
 /// Flow-contract check status and canonical identity recorded in `manifest.json`.
@@ -298,6 +301,8 @@ pub struct RouteRule {
     pub stream_limits: Option<NeutralStreamLimits>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub neutral_responses: Vec<NeutralResponseRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub credential_headers: BTreeMap<String, usize>,
     pub grant: WireGrant,
     pub plan: WirePlan,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +388,17 @@ struct HeaderSpec {
     fixed: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RouteGroupKey {
+    transport: String,
+    binding: String,
+    export: String,
+    origin: String,
+    method: String,
+    path: String,
+    plan_digest: String,
+}
+
 struct RouteSpec {
     binding: String,
     export: Option<String>,
@@ -402,6 +418,7 @@ struct RouteSpec {
     deadline_ms: Option<u32>,
     stream_limits: Option<NeutralStreamLimits>,
     neutral_responses: Vec<NeutralResponseRule>,
+    credential_headers: BTreeMap<String, usize>,
     path_segments: Vec<(bool, String)>, // (is_dynamic, literal_or_placeholder)
     query_rules: Vec<QueryParamSpec>,
     header_rules: Vec<HeaderSpec>,
@@ -699,8 +716,7 @@ pub fn derive_broker_with_neutral(
         }
     }
 
-    let mut grouped: BTreeMap<(String, String, String, String, String, String), RouteSpec> =
-        BTreeMap::new();
+    let mut grouped: BTreeMap<RouteGroupKey, RouteSpec> = BTreeMap::new();
     let mut host_ops: BTreeMap<String, HostOpConfig> = BTreeMap::new();
     let mut op_to_binding: BTreeMap<String, String> = BTreeMap::new();
     let mut op_to_export: BTreeMap<String, String> = BTreeMap::new();
@@ -806,6 +822,7 @@ pub fn derive_broker_with_neutral(
                 deadline_ms,
                 stream_limits,
                 neutral_responses,
+                credential_headers,
                 path_segments,
                 query_rules,
                 header_rules,
@@ -860,18 +877,22 @@ pub fn derive_broker_with_neutral(
                         0,
                     ));
                 }
-                if !t.credential_headers.is_empty() {
-                    let names: Vec<&str> =
-                        t.credential_headers.keys().map(String::as_str).collect();
-                    return Err(Diagnostic::new(
-                        "WASM_UNSUPPORTED_CREDENTIAL_HEADERS",
-                        format!(
-                            "neutral transport plan for operation `{op_name}` requires host-supplied credential_headers ({}) which the WASM backend does not support",
-                            names.join(", ")
-                        ),
-                        0,
-                        0,
-                    ));
+                let mut credential_headers = BTreeMap::new();
+                for (k, &v) in &t.credential_headers {
+                    let lower = k.to_ascii_lowercase();
+                    if v == 0
+                        || credential_headers.insert(lower.clone(), v).is_some()
+                        || t.headers.keys().any(|hk| hk.eq_ignore_ascii_case(&lower))
+                    {
+                        return Err(Diagnostic::new(
+                            "WASM_NEUTRAL_CREDENTIAL_HEADERS_INVALID",
+                            format!(
+                                "neutral transport plan for operation `{op_name}` has invalid or conflicting credential header `{lower}`"
+                            ),
+                            0,
+                            0,
+                        ));
+                    }
                 }
                 let method_code = neutral_method_code(t.method);
                 let credentials = match t.credentials {
@@ -980,6 +1001,7 @@ pub fn derive_broker_with_neutral(
                     deadline_ms,
                     stream_limits,
                     neutral_responses,
+                    credential_headers,
                     segs,
                     query_rules,
                     header_rules,
@@ -1003,6 +1025,7 @@ pub fn derive_broker_with_neutral(
                     None,
                     None,
                     Vec::new(),
+                    BTreeMap::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -1016,14 +1039,15 @@ pub fn derive_broker_with_neutral(
 
             let method_str = http_method_name(method_code).to_owned();
             let origin_key = origin.clone().unwrap_or_default();
-            let key = (
-                "neutral".to_owned(),
-                resolution.binding.clone(),
-                resolution.export.clone(),
-                origin_key,
-                method_str,
-                path.clone(),
-            );
+            let key = RouteGroupKey {
+                transport: "neutral".to_owned(),
+                binding: resolution.binding.clone(),
+                export: resolution.export.clone(),
+                origin: origin_key,
+                method: method_str,
+                path: path.clone(),
+                plan_digest: plan_digest.clone().unwrap_or_default(),
+            };
             let entry = grouped.entry(key).or_insert_with(|| RouteSpec {
                 binding: resolution.binding.clone(),
                 export: Some(resolution.export.clone()),
@@ -1043,6 +1067,7 @@ pub fn derive_broker_with_neutral(
                 deadline_ms,
                 stream_limits,
                 neutral_responses,
+                credential_headers,
                 path_segments,
                 query_rules,
                 header_rules,
@@ -1178,14 +1203,15 @@ pub fn derive_broker_with_neutral(
 
             let method_str = http_method_name(method_code).to_owned();
             // Keep each Wire operation's route distinct so query/body/response plans never collide.
-            let key = (
-                "wire".to_owned(),
-                binding_name.clone(),
-                op_name.clone(),
-                String::new(),
-                method_str,
-                binding.path.clone(),
-            );
+            let key = RouteGroupKey {
+                transport: "wire".to_owned(),
+                binding: binding_name.clone(),
+                export: op_name.clone(),
+                origin: String::new(),
+                method: method_str,
+                path: binding.path.clone(),
+                plan_digest: String::new(),
+            };
             let entry = grouped.entry(key).or_insert_with(|| RouteSpec {
                 binding: binding_name,
                 export: Some(op_name.clone()),
@@ -1205,6 +1231,7 @@ pub fn derive_broker_with_neutral(
                 deadline_ms: None,
                 stream_limits: None,
                 neutral_responses: Vec::new(),
+                credential_headers: BTreeMap::new(),
                 path_segments,
                 query_rules,
                 header_rules,
@@ -1230,14 +1257,15 @@ pub fn derive_broker_with_neutral(
             fixed: Some("application/json".to_owned()),
         }];
         let method_str = http_method_name(method_code).to_owned();
-        let key = (
-            transport_name.clone(),
-            binding_name.clone(),
-            String::new(),
-            String::new(),
-            method_str,
-            binding.path.clone(),
-        );
+        let key = RouteGroupKey {
+            transport: transport_name.clone(),
+            binding: binding_name.clone(),
+            export: String::new(),
+            origin: String::new(),
+            method: method_str,
+            path: binding.path.clone(),
+            plan_digest: String::new(),
+        };
         let entry = grouped.entry(key).or_insert_with(|| RouteSpec {
             binding: binding_name,
             export: None,
@@ -1257,6 +1285,7 @@ pub fn derive_broker_with_neutral(
             deadline_ms: None,
             stream_limits: None,
             neutral_responses: Vec::new(),
+            credential_headers: BTreeMap::new(),
             path_segments,
             query_rules: Vec::new(),
             header_rules,
@@ -1525,6 +1554,7 @@ pub fn derive_broker_with_neutral(
             deadline_ms: group.deadline_ms,
             stream_limits: group.stream_limits,
             neutral_responses: group.neutral_responses,
+            credential_headers: group.credential_headers,
             // Representative grant updated below once per-actor grants are derived.
             grant: WireGrant {
                 actor: ACTOR_DEFAULT,

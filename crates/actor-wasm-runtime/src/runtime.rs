@@ -7,9 +7,11 @@ use std::sync::Arc;
 use crate::{
     ir_bin::{
         ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME,
-        ERR_UNINITIALIZED, MAX_INPUT_BYTES, PatchOp, TelemetryStats, decode_deliver_error,
-        decode_deliver_response_with_profile, decode_deliver_tagged_response_with_profile,
-        decode_event_input_with_profile, decode_program, encode::encode_response_frame,
+        ERR_UNINITIALIZED, MAX_INPUT_BYTES, PatchOp, SsrChunk, SsrContext, TelemetryStats,
+        decode_deliver_error, decode_deliver_response_with_profile,
+        decode_deliver_tagged_response_with_profile, decode_event_input_with_profile,
+        decode_program, decode_ssr_context,
+        encode::{encode_response_frame, encode_ssr_frame},
     },
     vdom::{VdomEngine, is_svg_id_ident},
     vm::Vm,
@@ -22,12 +24,21 @@ struct LoadedSession {
     vm: Vm,
     vdom: VdomEngine,
     mounted: bool,
+    ssr_mode: bool,
+    hydrating: bool,
+}
+
+enum FrameOut {
+    Patches(Vec<PatchOp>),
+    Ssr(Vec<SsrChunk>),
 }
 
 pub struct Runtime {
     input: Vec<u8>,
     output: Vec<u8>,
     dom_prefix: String,
+    ssr_context: SsrContext,
+    emit_control_ids_on_next_mount: bool,
     session: Option<LoadedSession>,
 }
 
@@ -45,6 +56,8 @@ impl Runtime {
             input: Vec::new(),
             output: Vec::new(),
             dom_prefix: String::new(),
+            ssr_context: SsrContext::new(),
+            emit_control_ids_on_next_mount: false,
             session: None,
         }
     }
@@ -88,7 +101,11 @@ impl Runtime {
     }
 
     pub fn set_dom_prefix(&mut self, prefix: &str) -> i32 {
-        if self.session.as_ref().is_some_and(|s| s.mounted) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.mounted || s.hydrating)
+        {
             return ERR_INVALID_TAG;
         }
         if prefix.len() > MAX_DOM_PREFIX_BYTES || (!prefix.is_empty() && !is_svg_id_ident(prefix)) {
@@ -113,6 +130,28 @@ impl Runtime {
         let owned = prefix.to_owned();
         self.release_oversized_input();
         self.set_dom_prefix(&owned)
+    }
+
+    pub fn set_ssr_context(&mut self, ctx: SsrContext) -> i32 {
+        self.ssr_context = ctx;
+        self.emit_control_ids_on_next_mount = true;
+        0
+    }
+
+    pub fn set_ssr_context_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let ctx = match decode_ssr_context(&self.input[..len]) {
+            Ok(c) => c,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
+        };
+        self.release_oversized_input();
+        self.set_ssr_context(ctx)
     }
 
     pub fn set_input_bytes(&mut self, bytes: &[u8]) -> Result<usize, i32> {
@@ -145,6 +184,8 @@ impl Runtime {
             vm,
             vdom,
             mounted: false,
+            ssr_mode: false,
+            hydrating: false,
         });
         i32::try_from(actor_count).unwrap_or(i32::MAX)
     }
@@ -184,18 +225,178 @@ impl Runtime {
         }
     }
 
+    fn run_delivery_transactional<F>(&mut self, deliver: F) -> i32
+    where
+        F: FnOnce(&mut Vm) -> Result<(), i32>,
+    {
+        let ssr_context = &self.ssr_context;
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        if !session.mounted && !session.hydrating {
+            return ERR_UNINITIALIZED;
+        }
+        let snapshot = session.clone();
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
+        let outcome: Result<FrameOut, i32> = (|| {
+            deliver(&mut session.vm)?;
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            if session.hydrating && !session.mounted {
+                session
+                    .vdom
+                    .try_hydrate_prepare_dirty(&mut session.vm)
+                    .map_err(|_| ERR_RUNTIME)?;
+                Ok(FrameOut::Patches(Vec::new()))
+            } else if session.ssr_mode {
+                let chunks = session
+                    .vdom
+                    .try_render_ssr_dirty(&mut session.vm, ssr_context)
+                    .map_err(|_| ERR_RUNTIME)?;
+                Ok(FrameOut::Ssr(chunks))
+            } else {
+                let patches = session
+                    .vdom
+                    .try_render_dirty(&mut session.vm)
+                    .map_err(|_| ERR_RUNTIME)?;
+                Ok(FrameOut::Patches(patches))
+            }
+        })();
+        match outcome {
+            Ok(FrameOut::Patches(patches)) => {
+                self.write_frame(patches);
+                0
+            }
+            Ok(FrameOut::Ssr(chunks)) => {
+                self.write_ssr_frame(chunks);
+                0
+            }
+            Err(code) => {
+                let err = session
+                    .vdom
+                    .last_error()
+                    .or_else(|| session.vm.last_error())
+                    .map(str::to_owned);
+                *session = snapshot;
+                session.vm.clear_last_error();
+                session.vdom.clear_last_error();
+                if let Some(msg) = err {
+                    session.vdom.set_last_error(msg);
+                }
+                code
+            }
+        }
+    }
+
     pub fn mount(&mut self) -> i32 {
         self.output.clear();
+        let emit_control_ids = std::mem::take(&mut self.emit_control_ids_on_next_mount);
         self.run_transactional(false, |session| {
             session.vm.flush_all_resources();
             if let Some(err) = session.vm.take_last_error() {
                 session.vdom.set_last_error(err);
                 return Err(ERR_RUNTIME);
             }
+            session
+                .vdom
+                .set_emit_control_ids_budget(if emit_control_ids { 32 } else { 0 });
             let patches = session
                 .vdom
                 .try_mount_all(&mut session.vm)
                 .map_err(|_| ERR_RUNTIME)?;
+            session.ssr_mode = false;
+            session.hydrating = false;
+            session.mounted = true;
+            Ok((0, patches))
+        })
+    }
+
+    pub fn mount_ssr(&mut self) -> i32 {
+        self.output.clear();
+        self.emit_control_ids_on_next_mount = false;
+        let ssr_context = &self.ssr_context;
+        let Some(session) = self.session.as_mut() else {
+            return ERR_UNINITIALIZED;
+        };
+        session.vdom.set_emit_control_ids_budget(0);
+        let snapshot = session.clone();
+        session.vm.clear_last_error();
+        session.vdom.clear_last_error();
+        let outcome: Result<Vec<SsrChunk>, i32> = (|| {
+            session.vm.flush_all_resources();
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            let chunks = session
+                .vdom
+                .try_mount_ssr(&mut session.vm, ssr_context)
+                .map_err(|_| ERR_RUNTIME)?;
+            session.ssr_mode = true;
+            session.hydrating = false;
+            session.mounted = true;
+            Ok(chunks)
+        })();
+        match outcome {
+            Ok(chunks) => {
+                self.write_ssr_frame(chunks);
+                0
+            }
+            Err(code) => {
+                let err = session
+                    .vdom
+                    .last_error()
+                    .or_else(|| session.vm.last_error())
+                    .map(str::to_owned);
+                *session = snapshot;
+                session.vm.clear_last_error();
+                session.vdom.clear_last_error();
+                if let Some(msg) = err {
+                    session.vdom.set_last_error(msg);
+                }
+                code
+            }
+        }
+    }
+
+    pub fn hydrate_prepare(&mut self) -> i32 {
+        self.output.clear();
+        self.run_transactional(false, |session| {
+            session.hydrating = true;
+            session.mounted = false;
+            session.ssr_mode = false;
+            session.vm.flush_all_resources();
+            if let Some(err) = session.vm.take_last_error() {
+                session.vdom.set_last_error(err);
+                return Err(ERR_RUNTIME);
+            }
+            session
+                .vdom
+                .try_hydrate_prepare(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            Ok((0, Vec::new()))
+        })
+    }
+
+    pub fn hydrate(&mut self) -> i32 {
+        self.output.clear();
+        self.run_transactional(false, |session| {
+            if !session.hydrating {
+                session.vm.flush_all_resources();
+                if let Some(err) = session.vm.take_last_error() {
+                    session.vdom.set_last_error(err);
+                    return Err(ERR_RUNTIME);
+                }
+            }
+            let patches = session
+                .vdom
+                .try_hydrate_all(&mut session.vm)
+                .map_err(|_| ERR_RUNTIME)?;
+            session.hydrating = false;
+            session.ssr_mode = false;
             session.mounted = true;
             Ok((0, patches))
         })
@@ -216,6 +417,9 @@ impl Runtime {
         };
         self.release_oversized_input();
         self.run_transactional(true, |session| {
+            if session.ssr_mode {
+                return Err(ERR_INVALID_TAG);
+            }
             let (policy_flags, patches) = session.vdom.dispatch_event(&mut session.vm, event)?;
             Ok((i32::from(policy_flags), patches))
         })
@@ -235,19 +439,9 @@ impl Runtime {
                 }
             };
         self.release_oversized_input();
-        self.run_transactional(true, |session| {
-            if session.vm.deliver_response(effect_id, &json).is_err() {
-                return Err(ERR_JSON_PARSE);
-            }
-            if let Some(err) = session.vm.take_last_error() {
-                session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
-            }
-            let patches = session
-                .vdom
-                .try_render_dirty(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
-            Ok((0, patches))
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_response(effect_id, &json)
+                .map_err(|_| ERR_JSON_PARSE)
         })
     }
 
@@ -267,23 +461,9 @@ impl Runtime {
             }
         };
         self.release_oversized_input();
-        self.run_transactional(true, |session| {
-            if session
-                .vm
-                .deliver_tagged_response(effect_id, &variant, &raw_json)
-                .is_err()
-            {
-                return Err(ERR_JSON_PARSE);
-            }
-            if let Some(err) = session.vm.take_last_error() {
-                session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
-            }
-            let patches = session
-                .vdom
-                .try_render_dirty(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
-            Ok((0, patches))
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_tagged_response(effect_id, &variant, &raw_json)
+                .map_err(|_| ERR_JSON_PARSE)
         })
     }
 
@@ -300,49 +480,25 @@ impl Runtime {
             }
         };
         self.release_oversized_input();
-        self.run_transactional(true, |session| {
-            session.vm.deliver_error(effect_id, &code, &message);
-            if let Some(err) = session.vm.take_last_error() {
-                session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
-            }
-            let patches = session
-                .vdom
-                .try_render_dirty(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
-            Ok((0, patches))
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_error(effect_id, &code, &message);
+            Ok(())
         })
     }
 
     pub fn cancel_effect(&mut self, effect_id: u32) -> i32 {
         self.output.clear();
-        self.run_transactional(true, |session| {
-            session.vm.deliver_error(effect_id, "cancelled", "");
-            if let Some(err) = session.vm.take_last_error() {
-                session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
-            }
-            let patches = session
-                .vdom
-                .try_render_dirty(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
-            Ok((0, patches))
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_error(effect_id, "cancelled", "");
+            Ok(())
         })
     }
 
     pub fn stream_complete(&mut self, effect_id: u32) -> i32 {
         self.output.clear();
-        self.run_transactional(true, |session| {
-            session.vm.complete_stream(effect_id);
-            if let Some(err) = session.vm.take_last_error() {
-                session.vdom.set_last_error(err);
-                return Err(ERR_RUNTIME);
-            }
-            let patches = session
-                .vdom
-                .try_render_dirty(&mut session.vm)
-                .map_err(|_| ERR_RUNTIME)?;
-            Ok((0, patches))
+        self.run_delivery_transactional(|vm| {
+            vm.complete_stream(effect_id);
+            Ok(())
         })
     }
 
@@ -378,6 +534,8 @@ impl Runtime {
 
     pub fn dispose(&mut self) -> i32 {
         self.output.clear();
+        self.ssr_context = SsrContext::new();
+        self.dom_prefix.clear();
         if let Some(mut session) = self.session.take() {
             session.vm.dispose_all();
             let effects = session.vm.take_effects();
@@ -400,8 +558,13 @@ impl Runtime {
             return;
         };
         let effects = session.vm.take_effects();
+        let vdom_nodes_live = if session.hydrating && !session.mounted {
+            0
+        } else {
+            session.vdom.live_node_count
+        };
         let telemetry = TelemetryStats {
-            vdom_nodes_live: session.vdom.live_node_count,
+            vdom_nodes_live,
             patches_emitted: u32::try_from(patches.len()).unwrap_or(u32::MAX),
             effects_emitted: u32::try_from(effects.len()).unwrap_or(u32::MAX),
             active_effects: u32::try_from(session.vm.pending_effects.len()).unwrap_or(u32::MAX),
@@ -410,5 +573,27 @@ impl Runtime {
             state_commits_total: session.vm.state_commits_total,
         };
         self.output = encode_response_frame(&patches, &effects, telemetry);
+    }
+
+    fn write_ssr_frame(&mut self, chunks: Vec<SsrChunk>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let effects = session.vm.take_effects();
+        let vdom_nodes_live = if session.hydrating && !session.mounted {
+            0
+        } else {
+            session.vdom.live_node_count
+        };
+        let telemetry = TelemetryStats {
+            vdom_nodes_live,
+            patches_emitted: 0,
+            effects_emitted: u32::try_from(effects.len()).unwrap_or(u32::MAX),
+            active_effects: u32::try_from(session.vm.pending_effects.len()).unwrap_or(u32::MAX),
+            actions_total: session.vm.actions_total,
+            renders_total: session.vdom.renders_total,
+            state_commits_total: session.vm.state_commits_total,
+        };
+        self.output = encode_ssr_frame(&chunks, &effects, telemetry);
     }
 }
