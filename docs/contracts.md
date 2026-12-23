@@ -421,15 +421,18 @@ admission, including denying `print_page`):
   supports host-trusted injected JS capabilities (`kind: "js"`, deeply frozen
   args, one-shot brokered `ctx.transport.fetch`, and `broker_check_data` return
   checks).
-- **Closed applicability, expanded 331-pin source inventory, and claim hygiene:**
+- **Closed applicability, scoped fail-closed source inventory, and claim hygiene:**
   `build_manifest_checked` classifies every WASM bundle's `fetch_profile` via
   `fetch_profile::build_wasm_report` / `classify_wasm_checked` against the
-  331-pin `verification/actor-fetch/runtime-sources.json` inventory covering
-  `src/**`, `crates/{flow-kernel-checked,fetch-boundary-checked}/{src/**,Cargo.toml,Cargo.lock}`,
-  `crates/{actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/{src/**,Cargo.toml,Cargo.lock}`,
-  root manifests/toolchain, and pinned `vendor/ses-2.3.0.umd.min.js` +
-  `vendor/SES-LICENSE` (reporting `incomplete` with `source_inventory` when any
-  compiler or WASM runtime crate pin is missing or stale). Pure
+  scoped fail-closed `verification/actor-fetch/runtime-sources.json` inventory
+  covering root manifests/toolchain, pinned `vendor/ses-2.3.0.umd.min.js` +
+  `vendor/SES-LICENSE`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/**`,
+  `src/providers/neutral/**`, `src/boundary/**`,
+  `src/runtime/{provider*,authority.rs,broker.rs}`, `src/backends/web/embed.rs`,
+  `src/backends/wasm/**`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`
+  (reporting `incomplete` with `source_inventory` when any scoped compiler or
+  WASM runtime crate pin is missing or stale). Pure
   `confined_wasm` (or zero-external-provider) WASM bundles with fetch-free host
   adapters, no legacy transports, and current source pins classify as
   `applicable_conditional` under `pn3.embed.wasm.confined.v1`
@@ -777,6 +780,27 @@ only; does not execute Verus proofs or upgrade any `pending` obligation):
   `src/backends/wasm/**`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`)
   while failing closed if any file is added or modified inside those scoped
   roots without re-pinning.
+- **WASM actor-runtime, broker wire, and DOM shell isolation hardening (C1):**
+  - `crates/actor-wasm-runtime/src/{vm.rs,vdom.rs,runtime.rs,doc_engine.rs}`:
+    enforces `actor_def.reads` on `Expr::SrcData` (`READ_DENIED`) and
+    `actor_def.uses` on `Stmt::Invoke`/`InvokeUpdate` (`CAP_DENIED`); dirties
+    only actors explicitly reading a written store; restricts `Stmt::Invalidate`
+    strictly to the calling actor (zero cross-actor private query reads);
+    enforces `owner == caller_actor` and per-actor `DOC_MAX_RETAINED_HANDLES`
+    FIFO eviction in `DocEngine`; replaces wrapping generation/effect-ID
+    counters with fail-closed checked increments (`COUNTER_OVERFLOW`); and
+    aligns `Expr::Let` to parallel outer-scope evaluation while preserving
+    `$letlazy` error deferral.
+  - `crates/fetch-broker-wasm/src/{wire.rs,broker.rs}`: replaces silent `u32`
+    saturation in wire encoding with fallible `ERR_LIMIT_EXCEEDED` errors and
+    rollback-safe `try_encode_*` paths.
+  - `src/backends/wasm/dom_shell/{core.rs,services.rs,history.rs,hydrate.rs}`:
+    enforces `nodeActorIdx(el) === ef.actor` and actor-root containment on
+    `focus`, `scroll_to`, and anchored popover/fallback resolution; invokes
+    `actor_dispose()` on `unmount()`; removes all permissive legacy
+    `actor_host_ops` fallbacks so missing/non-array `actor_host_ops` always
+    fails closed; and enforces per-actor DOM node ownership guards in the
+    `WFRM` patcher without changing the `WFRM` binary format (`tests/wasm_actor_isolation.rs`).
 - **Prospective Stage 0 governance:** `AGENTS.md`, `verification/README.md`,
   `verification/production-applicability.md`, and the four `verification/*/`
   assumption/theorem ledgers prospectively register `FG-05..07`, `FM-04..08`,

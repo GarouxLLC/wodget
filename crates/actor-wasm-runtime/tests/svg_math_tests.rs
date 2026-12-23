@@ -1677,6 +1677,7 @@ fn fix3_multi_actor_render_is_atomic_and_preserves_actor0_sync() {
     // be mutated/cleared so that once Actor 1 is fixed, Actor 0 still patches the browser DOM!
     let mut actor0 = empty_actor("left");
     actor0.reads = vec!["shared".into()];
+    actor0.uses = vec!["write_mode".into()];
     actor0.actions.push(Action {
         name: "set_mode".into(),
         scope: None,

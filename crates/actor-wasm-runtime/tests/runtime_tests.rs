@@ -5947,7 +5947,7 @@ fn expr_let_uses_parallel_outer_env_semantics_and_preserves_letlazy() {
         .expect("lazy let untaken");
     assert_eq!(val_lazy, Value::Num(11.0));
 
-    // Reading the erroring $letlazy0 binding still raises MATH_DOMAIN.
+    // Reading the erroring $letlazy0 binding still raises the deferred division error.
     let lazy_taken = Expr::Let {
         bindings: vec![(
             "$letlazy0".into(),
@@ -5961,6 +5961,6 @@ fn expr_let_uses_parallel_outer_env_semantics_and_preserves_letlazy() {
     };
     assert_eq!(
         vm.eval_expr_fresh(0, &lazy_taken, &[], None, ""),
-        Err("MATH_DOMAIN".to_owned())
+        Err("division error".to_owned())
     );
 }
