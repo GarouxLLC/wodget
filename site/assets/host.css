@@ -59,10 +59,24 @@
   }
 }
 
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 body {
   margin: 0;
   background: var(--ground);
   color: var(--ink);
+}
+
+/* Reserve viewport height before the WebAssembly app mounts so the footer
+   does not flash beneath the header and the scrollbar is already present on
+   first paint. */
+#app {
+  min-height: calc(100vh - var(--header-height));
+  min-height: calc(100dvh - var(--header-height));
 }
 
 .host-noscript {

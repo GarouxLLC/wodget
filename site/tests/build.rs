@@ -259,3 +259,22 @@ fn a_subpath_base_only_changes_absolute_host_pages() {
     assert!(nested_host.contains("compileWasmUrl('/wodget/runtime/actor_wasm_runtime_core.wasm')"));
     assert!(nested_host.contains("compileWasmUrl('/wodget/runtime/fetch_broker_wasm.wasm')"));
 }
+
+#[test]
+fn chrome_and_host_css_prevent_header_layout_shifts() {
+    let site = site::build(&repository(), &options(None), &demo()).unwrap();
+    let chrome = text(&site, "assets/chrome.css");
+    assert!(
+        chrome.contains("scrollbar-gutter: stable;"),
+        "chrome.css must reserve the scrollbar gutter so the centered header does not shift"
+    );
+    assert!(
+        chrome.contains("line-height: 1.6;"),
+        "chrome.css must pin header/footer line-height across static and app host pages"
+    );
+    let host = text(&site, "assets/host.css");
+    assert!(
+        host.contains("#app {\n  min-height: calc(100vh - var(--header-height));"),
+        "host.css must reserve viewport height on #app before WASM mounts"
+    );
+}

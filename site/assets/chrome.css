@@ -4,6 +4,13 @@
    app. Both stylesheets define the tokens it uses: the rail colours, --teal,
    --ink, --ink-2, --line, --r, --sans, --page-width and --header-height. */
 
+/* Reserve the vertical scrollbar gutter on every page so centered header
+   and footer content cannot shift horizontally between short and tall pages
+   or while the WebAssembly app mounts into #app. */
+html {
+  scrollbar-gutter: stable;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -44,6 +51,7 @@
   border-bottom: 1px solid var(--rail-line);
   color: #ffffff;
   font-family: var(--sans);
+  line-height: 1.6;
 }
 
 .site-header :focus-visible {
@@ -124,6 +132,7 @@
   border-top: 1px solid var(--line);
   font-family: var(--sans);
   font-size: 0.875rem;
+  line-height: 1.6;
   color: var(--ink-2);
 }
 
