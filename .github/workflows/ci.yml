@@ -34,6 +34,13 @@ jobs:
           persist-credentials: false
           ref: ${{ github.sha }}
       - uses: ./.github/actions/setup
+      - name: Test stable release selection and retry behavior
+        run: |
+          $tests = Join-Path $env:RUNNER_TEMP 'release-tests.exe'
+          rustc --edition 2024 --test .github/release.rs -o $tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Format and lint public compiler/tooling
         run: |
           $ErrorActionPreference = 'Stop'

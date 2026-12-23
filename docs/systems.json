@@ -6,6 +6,11 @@
     "verification":  "verification/README.md",
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (FG-01..04, FM-01..03, conditional FM-JS) are tracked separately under verification/.",
     "obligations":  [
+    {
+      "id": "WODGET-STABLE-RELEASE",
+      "level": "C1",
+      "paths": [".github/release.rs", ".github/workflows/release-wodget.yml", "docs/contracts.md"]
+    },
                         {
                             "id":  "LAB-049",
                             "level":  "C1",
