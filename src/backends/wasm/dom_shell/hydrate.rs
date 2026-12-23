@@ -31,12 +31,18 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           throw new HydrationMismatchError(`actor root a${actorIdx} (${name}) child count mismatch: expected ${expectedChildren}, got ${el.childNodes.length}`);
         }
         el._actorIdx = actorIdx;
+        el._isActorRoot = true;
         nodes.set(rid, el);
+        actorRoots.set(actorIdx, el);
       } else if (op === 15) {
         const id = r.u32(), parentId = r.u32(), childIndex = r.u32(), kind = r.u8v(), tagOrText = r.str(), expectedChildren = r.u32();
         const parent = nodes.get(parentId);
         if (!parent) {
           throw new HydrationMismatchError(`missing parent ${parentId} for node ${id}`);
+        }
+        const parentActor = nodeActorIdx(parent);
+        if (parentActor < 0) {
+          throw new HydrationMismatchError(`unowned parent ${parentId} for node ${id}`);
         }
         const ltag = (kind === 0 || kind === 1) ? tagOrText.toLowerCase() : '';
         // Unwrap HTML5-parser-inserted implicit <tbody> directly into <table> so
@@ -60,17 +66,22 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         if (!child) {
           throw new HydrationMismatchError(`missing child[${childIndex}] under parent ${parentId} for node ${id}`);
         }
+        if (typeof child._actorIdx === 'number' && child._actorIdx !== parentActor) {
+          throw new HydrationMismatchError(`cross-actor bind conflict on node ${id} under parent ${parentId}`);
+        }
         if (kind === 3) {
           if (child.nodeType !== 8 || child.nodeValue !== 'wte') {
             throw new HydrationMismatchError(`expected empty-text marker at child[${childIndex}] under parent ${parentId}`);
           }
           const tn = document.createTextNode('');
+          tn._actorIdx = parentActor;
           parent.replaceChild(tn, child);
           nodes.set(id, tn);
         } else if (kind === 2) {
           if (child.nodeType !== 3 || child.nodeValue !== tagOrText) {
             throw new HydrationMismatchError(`expected text node at child[${childIndex}] under parent ${parentId}`);
           }
+          child._actorIdx = parentActor;
           nodes.set(id, child);
         } else if (kind === 0 || kind === 1) {
           const nsOk = kind === 1 ? (child.namespaceURI === SVG_NS) : (child.namespaceURI !== SVG_NS);
@@ -95,6 +106,7 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
             }
           }
           child._wid = id;
+          child._actorIdx = parentActor;
           if (kind === 0) {
             if (ltag === 'input' || ltag === 'textarea') {
               child.addEventListener('compositionstart', () => { child._comp = true; });
@@ -382,8 +394,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
 pub(super) const MOUNT_HYDRATE_REPLAY_HISTORY_HOOK: &str = r#"        const replayHostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
           ? config.host_ops[ef.op]
           : null;
-        const replayHostOpAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
-          || actorAllowedHostOps(ef.actor).includes(ef.op);
+        const replayHostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);
         if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed) {
           historyWatchers.set(ef.id, { op: ef.op, cfg: replayHostOp.configuration || {} });
         }
@@ -412,6 +423,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       for (const hv of hostViews.values()) hv.inst.dispose();
       hostViews.clear();
       nodes.clear();
+      actorRoots.clear();
       listeners.clear();
 "#;
 

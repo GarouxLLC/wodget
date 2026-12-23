@@ -16859,7 +16859,10 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .find("await runHostOp(ef, hostOp, triggerEvent);")
         .expect("runHostOp dispatch");
     assert!(check_pos < denied_pos && denied_pos < dispatch_pos);
-    assert!(run_eff.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"));
+    assert!(
+        !run_eff.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "runEffect must fail closed when actor_host_ops is absent"
+    );
 
     // 2. P1 #5 & P1 #6: input_ptr budget errors propagate as 'budget' (not 'protocol'/'unavailable').
     assert!(shell.contains("const ERR_LIMIT_EXCEEDED = -6;"));
@@ -17057,8 +17060,8 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "hydration replay must use own-property lookup on config.host_ops"
     );
     assert!(
-        hydrate_body.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
-        "hydration replay must gate historyWatchers on actor_host_ops / explicit grants"
+        !hydrate_body.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "hydration replay must fail closed when actor_host_ops is absent"
     );
     assert!(
         hydrate_body.contains("actorAllowedHostOps(ef.actor).includes(ef.op)"),
@@ -17266,11 +17269,8 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "syncRouteHref must use own-property host_ops checks on both href sync and click"
     );
     assert!(
-        route_href_fn
-            .matches("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)")
-            .count()
-            >= 2,
-        "syncRouteHref must gate on actor_host_ops / explicit grants on both href sync and click"
+        !route_href_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "syncRouteHref must fail closed when actor_host_ops is absent"
     );
     assert!(
         route_href_fn.contains("actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp)"),
@@ -17503,8 +17503,8 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "syncHostView must defer detached nodes via activePendingDomSync until attached to actor root"
     );
     assert!(
-        sync_hv_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
-        "syncHostView must gate on actor_host_ops / explicit grants"
+        !sync_hv_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "syncHostView must fail closed when actor_host_ops is absent"
     );
     assert!(
         sync_hv_fn.contains("actorAllowedHostOps(actorIdx).includes(op)"),
@@ -17564,12 +17564,16 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("let dragSession = null;")
         .expect("end of syncExternalLink");
     let ext_fn = &shell[ext_start..ext_start + ext_end];
+    assert!(
+        !ext_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "syncExternalLink must fail closed when actor_host_ops is absent"
+    );
     assert_eq!(
         ext_fn
-            .matches("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op)")
+            .matches("const opAllowed = actorOps.includes(op);")
             .count(),
         2,
-        "syncExternalLink must gate both click and sync paths on (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op)"
+        "syncExternalLink must gate both click and sync paths on actorOps.includes(op)"
     );
     assert_eq!(
         ext_fn
