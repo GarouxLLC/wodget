@@ -518,6 +518,10 @@ impl Runtime {
             match Arc::make_mut(&mut session.vm.docs).handle_call_json(_raw_json) {
                 Ok(resp) => {
                     session.vm.bump_global_revision();
+                    if let Some(err) = session.vm.take_last_error() {
+                        session.vdom.set_last_error(err);
+                        return ERR_RUNTIME;
+                    }
                     self.output = resp.into_bytes();
                     0
                 }

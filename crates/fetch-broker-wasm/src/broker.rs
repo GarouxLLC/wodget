@@ -118,7 +118,10 @@ impl Broker {
             Err(code) => return code,
         };
         let obs = session.machine.step(&frame, session.work_limit);
-        wire::encode_observation(&mut self.output, obs);
+        if let Err(code) = wire::try_encode_observation(&mut self.output, obs) {
+            self.output.clear();
+            return code;
+        }
         i32::from(wire::observation_tag(obs))
     }
 
@@ -177,7 +180,12 @@ impl Broker {
             &input.frames,
             input.limit,
         );
-        wire::encode_trace_report(&mut self.output, report.complete, &report.observations);
+        if let Err(code) =
+            wire::try_encode_trace_report(&mut self.output, report.complete, &report.observations)
+        {
+            self.output.clear();
+            return code;
+        }
         i32::try_from(report.observations.len()).unwrap_or(ERR_LIMIT_EXCEEDED)
     }
 

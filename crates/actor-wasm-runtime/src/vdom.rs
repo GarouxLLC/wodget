@@ -2582,6 +2582,9 @@ fn eval_node(
             branch_tree_path.push(if taken { '1' } else { '0' });
             live_scopes.insert(branch_path.clone());
             vm.ensure_scope_mounted(actor_idx, &branch_path);
+            if let Some(err) = vm.take_last_error() {
+                return Err(err);
+            }
             let saved = locals.len();
             locals.push(("$path".to_owned(), Value::Text(branch_path.clone())));
             let mut branch_snap: Option<Arc<[(String, Value)]>> = None;
@@ -2688,6 +2691,10 @@ fn eval_node(
                 }
                 live_scopes.insert(row_path.clone());
                 vm.ensure_scope_mounted(actor_idx, &row_path);
+                if let Some(err) = vm.take_last_error() {
+                    locals.truncate(saved);
+                    return Err(err);
+                }
                 locals.push(("$path".to_owned(), Value::Text(row_path.clone())));
                 let mut row_snap: Option<Arc<[(String, Value)]>> = None;
                 let row_children = eval_nodes(
@@ -2758,6 +2765,9 @@ fn eval_node(
             let child_tree_path = push_tree_segment(tree_path, 'c', u64::from(*instance));
             live_scopes.insert(scope_path.clone());
             vm.ensure_scope_initialized(actor_idx, *instance, &scope_path);
+            if let Some(err) = vm.take_last_error() {
+                return Err(err);
+            }
 
             let saved = locals.len();
             let mut evaluated_consumers = Vec::with_capacity(reference_aliases.len());
@@ -3186,7 +3196,7 @@ fn push_tree_segment(base: &str, kind: char, index: u64) -> String {
 }
 
 fn is_fatal_view_error(err: &str) -> bool {
-    err == "MATH_DOMAIN" || err == "VALUE_REJECTED"
+    crate::vm::is_fatal_runtime_error(err)
 }
 
 fn scope_local_id(dom_prefix: &str, actor_idx: usize, id_scope: &str, id: &str) -> String {

@@ -5695,12 +5695,39 @@ fn problem_reply(code: &str, retry: &str, message: &str) -> Value {
 // Actor-Scoped Document Engine & `actor_doc_call` Dispatcher
 // ============================================================================
 
+const MAX_DOC_HANDLE_ID: u64 = (1u64 << 53) - 1;
+
+fn parse_handle_id(val: &Value) -> Option<u64> {
+    let h = val.get_field("$doc_handle").and_then(Value::as_num)?;
+    if !h.is_finite() || h < 1.0 || h.fract() != 0.0 || h > crate::value::MAX_SAFE_INT_F64 {
+        return None;
+    }
+    Some(h as u64)
+}
+
+fn parse_actor_idx(req: &Value) -> Option<usize> {
+    let n = req.get_field("actor_idx").and_then(Value::as_num)?;
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > crate::value::MAX_SAFE_INT_F64 {
+        return None;
+    }
+    usize::try_from(n as u64).ok()
+}
+
+fn parse_optional_actor_idx(req: &Value) -> Result<Option<usize>, ()> {
+    match req.get_field("actor_idx") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => parse_actor_idx(req).map(Some).ok_or(()),
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct DocEngine {
     next_handle: u64,
     next_attachment_gen: u64,
     docs: IndexedMap<u64, (usize, WireDoc)>,
+    doc_handles_by_actor: IndexedMap<usize, VecDeque<u64>>,
     texts: IndexedMap<u64, (usize, String, String)>, // handle -> (actor_idx, text, digest_hex)
+    text_handles_by_actor: IndexedMap<usize, VecDeque<u64>>,
     editors: IndexedMap<String, MountedEditor>,
 }
 
@@ -5710,93 +5737,116 @@ impl DocEngine {
             next_handle: 1,
             next_attachment_gen: 1,
             docs: IndexedMap::new(),
+            doc_handles_by_actor: IndexedMap::new(),
             texts: IndexedMap::new(),
+            text_handles_by_actor: IndexedMap::new(),
             editors: IndexedMap::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.docs.clear();
+        self.doc_handles_by_actor.clear();
         self.texts.clear();
+        self.text_handles_by_actor.clear();
         self.editors.clear();
     }
 
-    fn alloc_handle(&mut self) -> u64 {
+    fn alloc_handle(&mut self) -> Result<u64, DocError> {
         let id = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
-        id
+        if id == 0 || id >= MAX_DOC_HANDLE_ID {
+            return Err(DocError::LimitExceeded);
+        }
+        let next = self
+            .next_handle
+            .checked_add(1)
+            .ok_or(DocError::LimitExceeded)?;
+        self.next_handle = next;
+        Ok(id)
     }
 
-    pub fn store_doc(&mut self, actor_idx: usize, kind: &str, doc: WireDoc) -> Value {
-        if self.docs.len() >= DOC_MAX_RETAINED_HANDLES {
-            let oldest = self.docs.keys().next().copied();
-            if let Some(oldest) = oldest {
+    pub fn store_doc(
+        &mut self,
+        actor_idx: usize,
+        kind: &str,
+        doc: WireDoc,
+    ) -> Result<Value, DocError> {
+        let id = self.alloc_handle()?;
+        let queue = self.doc_handles_by_actor.get_or_insert_default(actor_idx);
+        while queue.len() >= DOC_MAX_RETAINED_HANDLES {
+            if let Some(oldest) = queue.pop_front() {
                 self.docs.remove(&oldest);
             }
         }
-        let id = self.alloc_handle();
+        queue.push_back(id);
         let digest = doc.digest_hex.clone();
         let node_count = doc.node_count;
         self.docs.insert(id, (actor_idx, doc));
-        Value::record(vec![
+        Ok(Value::record(vec![
             ("$doc_handle".to_owned(), Value::Num(id as f64)),
             ("$doc_kind".to_owned(), Value::Text(kind.to_owned())),
             ("digest".to_owned(), Value::Text(digest)),
             ("node_count".to_owned(), Value::Num(node_count as f64)),
-        ])
+        ]))
     }
 
-    pub fn store_text(&mut self, actor_idx: usize, text: String) -> Value {
-        if self.texts.len() >= DOC_MAX_RETAINED_HANDLES {
-            let oldest = self.texts.keys().next().copied();
-            if let Some(oldest) = oldest {
+    pub fn store_text(&mut self, actor_idx: usize, text: String) -> Result<Value, DocError> {
+        let id = self.alloc_handle()?;
+        let queue = self.text_handles_by_actor.get_or_insert_default(actor_idx);
+        while queue.len() >= DOC_MAX_RETAINED_HANDLES {
+            if let Some(oldest) = queue.pop_front() {
                 self.texts.remove(&oldest);
             }
         }
-        let id = self.alloc_handle();
+        queue.push_back(id);
         let digest = sha256_hex(text.as_bytes());
         let len = text.chars().count();
         self.texts.insert(id, (actor_idx, text, digest.clone()));
-        Value::record(vec![
+        Ok(Value::record(vec![
             ("$doc_handle".to_owned(), Value::Num(id as f64)),
             ("$doc_kind".to_owned(), Value::Text("doc_text".to_owned())),
             ("digest".to_owned(), Value::Text(digest)),
             ("length".to_owned(), Value::Num(len as f64)),
-        ])
+        ]))
     }
 
-    pub fn get_doc_by_handle(&self, handle: u64) -> Option<&WireDoc> {
-        self.docs.get(&handle).map(|(_, d)| d)
+    pub fn get_doc_by_handle(&self, actor_idx: usize, handle: u64) -> Option<&WireDoc> {
+        self.docs
+            .get(&handle)
+            .and_then(|(owner, d)| (*owner == actor_idx).then_some(d))
     }
 
-    pub fn get_text_by_handle(&self, handle: u64) -> Option<&str> {
-        self.texts.get(&handle).map(|(_, s, _)| s.as_str())
+    pub fn get_text_by_handle(&self, actor_idx: usize, handle: u64) -> Option<&str> {
+        self.texts
+            .get(&handle)
+            .and_then(|(owner, s, _)| (*owner == actor_idx).then_some(s.as_str()))
     }
 
     pub fn resolve_doc(
         &self,
+        actor_idx: usize,
         val: &Value,
         policy: &LinkPolicy,
         enforce_policy: bool,
     ) -> Result<WireDoc, DocError> {
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            let id = h as u64;
+        if val.get_field("$doc_handle").is_some() {
+            let id = parse_handle_id(val).ok_or(DocError::InvalidInput)?;
             return self
                 .docs
                 .get(&id)
-                .map(|(_, d)| d.clone())
+                .and_then(|(owner, d)| (*owner == actor_idx).then(|| d.clone()))
                 .ok_or(DocError::InvalidInput);
         }
         decode_wire_value(val, policy, enforce_policy)
     }
 
-    pub fn resolve_text(&self, val: &Value) -> Result<String, DocError> {
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            let id = h as u64;
+    pub fn resolve_text(&self, actor_idx: usize, val: &Value) -> Result<String, DocError> {
+        if val.get_field("$doc_handle").is_some() {
+            let id = parse_handle_id(val).ok_or(DocError::InvalidInput)?;
             return self
                 .texts
                 .get(&id)
-                .map(|(_, s, _)| s.clone())
+                .and_then(|(owner, s, _)| (*owner == actor_idx).then(|| s.clone()))
                 .ok_or(DocError::InvalidInput);
         }
         val.as_str()
@@ -5804,12 +5854,18 @@ impl DocEngine {
             .ok_or(DocError::InvalidInput)
     }
 
-    /// Builtin `document_outline(doc)` — works on `$doc_handle`, raw WireDocument,
-    /// and legacy synthetic handle records carrying an `"outline"` field.
-    pub fn eval_outline(&self, val: &Value) -> Value {
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            if let Some((_, doc)) = self.docs.get(&(h as u64)) {
-                return extract_outline(&doc.normalized);
+    /// Builtin `document_outline(doc)` — works on `$doc_handle` (owned by `actor_idx`),
+    /// raw WireDocument, and legacy synthetic handle records carrying an `"outline"` field.
+    pub fn eval_outline(&self, actor_idx: usize, val: &Value) -> Value {
+        if val.get_field("$doc_handle").is_some() {
+            if let Some(id) = parse_handle_id(val)
+                && let Some((owner, doc)) = self.docs.get(&id)
+            {
+                return if *owner == actor_idx {
+                    extract_outline(&doc.normalized)
+                } else {
+                    Value::list(Vec::new())
+                };
             }
             if let Some(o) = val.get_field("outline") {
                 return o.clone();
@@ -5826,16 +5882,29 @@ impl DocEngine {
             .unwrap_or_else(|| Value::list(Vec::new()))
     }
 
-    /// Builtin `document_range_valid(doc, revision, range)` — works on `$doc_handle`,
-    /// raw WireDocument, and legacy synthetic handle records.
-    pub fn eval_range_valid(&self, doc_val: &Value, revision: &str, range: &Value) -> bool {
-        if let Some(h) = doc_val.get_field("$doc_handle").and_then(Value::as_num) {
-            if let Some((_, doc)) = self.docs.get(&(h as u64)) {
-                return build_doc_index(&doc.normalized)
-                    .is_some_and(|idx| range_bounds(&idx, revision, range).is_some());
+    /// Builtin `document_range_valid(doc, revision, range)` — works on `$doc_handle`
+    /// (owned by `actor_idx`), raw WireDocument, and legacy synthetic handle records.
+    pub fn eval_range_valid(
+        &self,
+        actor_idx: usize,
+        doc_val: &Value,
+        revision: &str,
+        range: &Value,
+    ) -> bool {
+        if doc_val.get_field("$doc_handle").is_some() {
+            if let Some(id) = parse_handle_id(doc_val)
+                && let Some((owner, doc)) = self.docs.get(&id)
+            {
+                return *owner == actor_idx
+                    && build_doc_index(&doc.normalized)
+                        .is_some_and(|idx| range_bounds(&idx, revision, range).is_some());
             }
-            // Fall through to legacy synthetic handle record check.
-            return legacy_range_valid(doc_val, revision, range);
+            // Only allow legacy synthetic handle fallback when explicit `nodes` map is present;
+            // stale/foreign `$doc_handle` records fail closed.
+            if doc_val.get_field("nodes").is_some() {
+                return legacy_range_valid(doc_val, revision, range);
+            }
+            return false;
         }
         if doc_val.get_field("root").is_some()
             && doc_val
@@ -5878,10 +5947,12 @@ impl DocEngine {
     }
 
     fn op_document_parse(&mut self, req: &Value) -> Value {
-        let actor_idx = req
-            .get_field("actor_idx")
-            .and_then(Value::as_num)
-            .unwrap_or(0.0) as usize;
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![(
+                "reply".to_owned(),
+                problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+            )]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let references = req
             .get_field("references")
@@ -5894,9 +5965,9 @@ impl DocEngine {
         let source_val = req.get_field("source").unwrap_or(&Value::Null);
         let reply = (|| -> Result<Value, DocError> {
             let fmt = DocFormat::parse_str(fmt_str)?;
-            let source = self.resolve_text(source_val)?;
+            let source = self.resolve_text(actor_idx, source_val)?;
             let parsed = parse_markdown(&source, fmt, references, &policy)?;
-            let handle = self.store_doc(actor_idx, "document", parsed.doc);
+            let handle = self.store_doc(actor_idx, "document", parsed.doc)?;
             let warnings =
                 Value::list(parsed.warnings.iter().map(ParseWarning::to_value).collect());
             Ok(Value::variant(
@@ -5928,10 +5999,12 @@ impl DocEngine {
     }
 
     fn op_document_export(&mut self, req: &Value) -> Value {
-        let actor_idx = req
-            .get_field("actor_idx")
-            .and_then(Value::as_num)
-            .unwrap_or(0.0) as usize;
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![(
+                "reply".to_owned(),
+                problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+            )]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let references = req
             .get_field("references")
@@ -5944,9 +6017,9 @@ impl DocEngine {
         let doc_val = req.get_field("document").unwrap_or(&Value::Null);
         match (|| -> Result<(Value, String), DocError> {
             let fmt = DocFormat::parse_str(fmt_str)?;
-            let doc = self.resolve_doc(doc_val, &policy, false)?;
+            let doc = self.resolve_doc(actor_idx, doc_val, &policy, false)?;
             let exported = export_markdown(&doc, fmt, references, &policy)?;
-            let handle = self.store_text(actor_idx, exported.clone());
+            let handle = self.store_text(actor_idx, exported.clone())?;
             let reply = Value::variant("Ok", Value::record(vec![("text".to_owned(), handle)]));
             Ok((reply, exported))
         })() {
@@ -5974,10 +6047,23 @@ impl DocEngine {
     }
 
     fn op_doc_read(&self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("error".to_owned(), Value::Text("invalid_input".to_owned())),
+            ]);
+        };
         let val = req.get_field("value").unwrap_or(&Value::Null);
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            let id = h as u64;
-            if let Some((_, doc)) = self.docs.get(&id) {
+        if val.get_field("$doc_handle").is_some() {
+            let Some(id) = parse_handle_id(val) else {
+                return Value::record(vec![
+                    ("ok".to_owned(), Value::Bool(false)),
+                    ("error".to_owned(), Value::Text("stale_handle".to_owned())),
+                ]);
+            };
+            if let Some((owner, doc)) = self.docs.get(&id)
+                && *owner == actor_idx
+            {
                 let kind = val
                     .get_field("$doc_kind")
                     .and_then(Value::as_str)
@@ -5990,7 +6076,9 @@ impl DocEngine {
                     ("node_count".to_owned(), Value::Num(doc.node_count as f64)),
                 ]);
             }
-            if let Some((_, text, digest)) = self.texts.get(&id) {
+            if let Some((owner, text, digest)) = self.texts.get(&id)
+                && *owner == actor_idx
+            {
                 return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(true)),
                     ("kind".to_owned(), Value::Text("doc_text".to_owned())),
@@ -6024,10 +6112,19 @@ impl DocEngine {
     }
 
     fn op_reader_prepare(&self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                (
+                    "error".to_owned(),
+                    Value::Text("invalid_document".to_owned()),
+                ),
+            ]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let doc_val = req.get_field("document").unwrap_or(&Value::Null);
         let enforce_links = !policy.external_hosts.is_empty() || !policy.routes.is_empty();
-        let doc = match self.resolve_doc(doc_val, &policy, enforce_links) {
+        let doc = match self.resolve_doc(actor_idx, doc_val, &policy, enforce_links) {
             Ok(d) => d,
             Err(_) => {
                 return Value::record(vec![
@@ -6136,6 +6233,12 @@ impl DocEngine {
     }
 
     fn op_reader_range_text(&self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("valid".to_owned(), Value::Bool(false)),
+            ]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let doc_val = req.get_field("document").unwrap_or(&Value::Null);
         let rev = req
@@ -6144,7 +6247,7 @@ impl DocEngine {
             .unwrap_or("");
         let start = req.get_field("start").cloned().unwrap_or(Value::Null);
         let end = req.get_field("end").cloned().unwrap_or(Value::Null);
-        let Ok(doc) = self.resolve_doc(doc_val, &policy, false) else {
+        let Ok(doc) = self.resolve_doc(actor_idx, doc_val, &policy, false) else {
             return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("valid".to_owned(), Value::Bool(false)),
@@ -6197,15 +6300,27 @@ impl DocEngine {
     }
 
     fn op_editor_sync(&mut self, req: &Value) -> Value {
-        let actor_idx = req
-            .get_field("actor_idx")
-            .and_then(Value::as_num)
-            .unwrap_or(0.0) as usize;
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("error".to_owned(), Value::Text("invalid_input".to_owned())),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        if let Some(existing) = self.editors.get(editor_id.as_str())
+            && existing.actor_idx != actor_idx
+        {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("error".to_owned(), Value::Text("stale_owner".to_owned())),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        }
         let node_id = req
             .get_field("node_id")
             .and_then(Value::as_num)
@@ -6238,6 +6353,7 @@ impl DocEngine {
             let events = self
                 .editors
                 .get(editor_id.as_str())
+                .filter(|ed| ed.actor_idx == actor_idx)
                 .map(|ed| vec![ed.rejected_envelope("schema")])
                 .unwrap_or_default();
             return Value::record(vec![
@@ -6251,7 +6367,7 @@ impl DocEngine {
             _ => None,
         };
         let doc_val = input.get_field("document").unwrap_or(&Value::Null);
-        let doc = match self.resolve_doc(doc_val, &policy, false) {
+        let doc = match self.resolve_doc(actor_idx, doc_val, &policy, false) {
             Ok(d) => d,
             Err(_) => {
                 return Value::record(vec![
@@ -6394,8 +6510,15 @@ impl DocEngine {
                 ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
+        let Some(next_attach_gen) = self.next_attachment_gen.checked_add(1) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("error".to_owned(), Value::Text("limit_exceeded".to_owned())),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let attach = self.next_attachment_gen.to_string();
-        self.next_attachment_gen = self.next_attachment_gen.saturating_add(1);
+        self.next_attachment_gen = next_attach_gen;
         let inc = format!("editor:{attach}:1");
         let Ok(session) = EditorSession::new(session_id, inc.clone(), revision, reset_epoch, fp)
         else {
@@ -6456,7 +6579,7 @@ impl DocEngine {
             bytes: snap.canonical.len(),
         };
         let actor_idx = ed.actor_idx;
-        let handle = self.store_doc(actor_idx, "document_value", snap);
+        let handle = self.store_doc(actor_idx, "document_value", snap)?;
         let ed = self.editors.get_mut(editor_id).expect("editor exists");
         let seq = ed.session.sequence;
         ed.session.document = fp;
@@ -6481,6 +6604,13 @@ impl DocEngine {
     }
 
     fn op_editor_input(&mut self, req: &Value) -> Value {
+        let Ok(caller_actor) = parse_optional_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("changed".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
@@ -6505,7 +6635,11 @@ impl DocEngine {
             .and_then(|v| Selection::from_value(v).ok());
 
         let outcome = {
-            let Some(ed) = self.editors.get_mut(editor_id.as_str()) else {
+            let Some(ed) = self
+                .editors
+                .get_mut(editor_id.as_str())
+                .filter(|ed| caller_actor.is_none_or(|a| ed.actor_idx == a))
+            else {
                 return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(false)),
                     ("changed".to_owned(), Value::Bool(false)),
@@ -6586,11 +6720,21 @@ impl DocEngine {
     }
 
     fn op_editor_selection(&mut self, req: &Value) -> Value {
+        let Ok(caller_actor) = parse_optional_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(ed) = self.editors.get_mut(editor_id) else {
+        let Some(ed) = self
+            .editors
+            .get_mut(editor_id)
+            .filter(|ed| caller_actor.is_none_or(|a| ed.actor_idx == a))
+        else {
             return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("events".to_owned(), Value::list(Vec::new())),
@@ -6617,15 +6761,28 @@ impl DocEngine {
     }
 
     fn op_editor_flush(&mut self, req: &Value) -> Value {
+        let Ok(caller_actor) = parse_optional_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let dirty = self
+        let Some(ed) = self
             .editors
             .get(editor_id.as_str())
-            .is_some_and(|e| e.dirty_snapshot);
+            .filter(|ed| caller_actor.is_none_or(|a| ed.actor_idx == a))
+        else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
+        let dirty = ed.dirty_snapshot;
         let mut events = Vec::new();
         if dirty && let Ok(Some(ev)) = self.emit_changed_snapshot(&editor_id) {
             events.push(ev);
@@ -6636,13 +6793,15 @@ impl DocEngine {
         ])
     }
 
-    fn find_editor_key(&self, target: &str) -> Option<String> {
-        if self.editors.contains_key(target) {
+    fn find_editor_key(&self, actor_idx: usize, target: &str) -> Option<String> {
+        if let Some(ed) = self.editors.get(target)
+            && ed.actor_idx == actor_idx
+        {
             return Some(target.to_owned());
         }
         if let Ok(nid) = target.parse::<u32>() {
             for (k, ed) in self.editors.iter() {
-                if ed.node_id == nid {
+                if ed.actor_idx == actor_idx && ed.node_id == nid {
                     return Some(k.clone());
                 }
             }
@@ -6651,6 +6810,15 @@ impl DocEngine {
     }
 
     fn op_editor_state(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                (
+                    "reply".to_owned(),
+                    problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+                ),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let Some(arg) = req.get_field("arg") else {
             return Value::record(vec![
                 (
@@ -6668,7 +6836,7 @@ impl DocEngine {
             .get_field("session_id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(key) = self.find_editor_key(target) else {
+        let Some(key) = self.find_editor_key(actor_idx, target) else {
             return Value::record(vec![
                 (
                     "reply".to_owned(),
@@ -6723,6 +6891,16 @@ impl DocEngine {
     }
 
     fn op_editor_command(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                (
+                    "reply".to_owned(),
+                    problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+                ),
+                ("changed".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let Some(arg) = req.get_field("arg") else {
             return Value::record(vec![
                 (
@@ -6760,7 +6938,7 @@ impl DocEngine {
             .to_owned();
         let cmd_val = cmd.get_field("value").cloned().unwrap_or(Value::Null);
 
-        let Some(key) = self.find_editor_key(target) else {
+        let Some(key) = self.find_editor_key(actor_idx, target) else {
             return Value::record(vec![
                 (
                     "reply".to_owned(),
@@ -6943,10 +7121,19 @@ impl DocEngine {
     }
 
     fn op_editor_dispose(&mut self, req: &Value) -> Value {
+        let Ok(caller_actor) = parse_optional_actor_idx(req) else {
+            return Value::record(vec![("ok".to_owned(), Value::Bool(false))]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
             .unwrap_or("");
+        if let Some(caller) = caller_actor
+            && let Some(ed) = self.editors.get(editor_id)
+            && ed.actor_idx != caller
+        {
+            return Value::record(vec![("ok".to_owned(), Value::Bool(false))]);
+        }
         self.editors.remove(editor_id);
         Value::record(vec![("ok".to_owned(), Value::Bool(true))])
     }

@@ -1415,6 +1415,7 @@ fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
     // and renders a `route:navigate` anchor.
     let mut shell = empty_actor("shell");
     shell.reads.push("workspace".into());
+    shell.uses.push("set_theme".into());
     shell.resources.push(Resource {
         name: "current_route".into(),
         operation: "location".into(),
@@ -1616,7 +1617,7 @@ fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
             .any(|p| matches!(p, PatchOp::SetText { text, .. } if text == "people"))
     );
 
-    // Cross-actor Stmt::Invalidate from shell actor forces company actor's `list_companies` to refetch!
+    // B07 isolation: Stmt::Invalidate from shell actor MUST NOT invalidate company actor's `list_companies`!
     let inv = dispatch(
         &mut rt,
         EventInput::DomEvent {
@@ -1624,7 +1625,7 @@ fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
             payload: EventPayload::None { mods: 0 },
         },
     );
-    assert!(inv.effects.iter().any(|e| matches!(
+    assert!(!inv.effects.iter().any(|e| matches!(
         e,
         EffectIntent::Fetch {
             actor_idx: 1,
@@ -3349,6 +3350,7 @@ fn cross_commit_derived_memoization_and_revision_invalidation() {
     ];
 
     let mut actor_b = empty_actor("beta");
+    actor_b.uses.push("cap".to_owned());
     actor_b.state = vec![("tick".to_owned(), Value::Num(0.0))];
     actor_b.actions = vec![
         Action {
@@ -5358,4 +5360,607 @@ fn wir_profile_is_validated_and_scoped_to_each_loaded_program() {
     let len = runtime.set_input_bytes(&encode_program(&p)).unwrap();
     assert_eq!(runtime.load_program_from_input(len), 0);
     assert!(runtime.reserve_input(MAX_INPUT_BYTES + 1).is_none());
+}
+
+#[test]
+fn b06_unauthorized_src_data_and_invoke_fail_closed_and_dirtying_is_scoped() {
+    use actor_wasm_runtime::{ir_bin::ERR_RUNTIME, vdom::VdomEngine, vm::Vm};
+
+    // 1. Unauthorized Expr::SrcData in view render fails closed with ERR_RUNTIME / READ_DENIED.
+    let mut reader_denied = empty_actor("sneaky_view");
+    reader_denied.view.push(Node::Text {
+        value: Expr::SrcData {
+            store: "secret".into(),
+            field: "token".into(),
+        },
+    });
+    let prog_view = Program {
+        value_profile: Default::default(),
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![DataStore {
+            name: "secret".into(),
+            fields: vec![("token".into(), Value::Text("top-secret".into()))],
+        }],
+        functions: vec![],
+        actors: vec![reader_denied],
+        style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
+    };
+    let bytes = encode_program(&prog_view);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.mount(), ERR_RUNTIME);
+    assert_eq!(rt.last_error(), Some("READ_DENIED"));
+
+    // 2. Unauthorized Expr::SrcData, Stmt::Invoke, and Stmt::InvokeUpdate in actions all fail closed.
+    let mut attacker = empty_actor("attacker");
+    attacker
+        .state
+        .push(("leaked".into(), Value::Text("none".into())));
+    attacker.actions.push(Action {
+        name: "steal_read".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["leaked".into()],
+            value: Expr::SrcData {
+                store: "secret".into(),
+                field: "token".into(),
+            },
+        }],
+    });
+    attacker.actions.push(Action {
+        name: "forged_invoke".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Invoke {
+            capability: "write_secret".into(),
+            store: "secret".into(),
+            field: "token".into(),
+            argument: lit_str("pwned"),
+        }],
+    });
+    attacker.actions.push(Action {
+        name: "forged_invoke_update".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::InvokeUpdate {
+            capability: "write_secret".into(),
+            store: "secret".into(),
+            field: "token".into(),
+            binding: "cur".into(),
+            current: lit_str("cur"),
+            value: lit_str("pwned2"),
+        }],
+    });
+
+    // Authorized writer + authorized reader + unrelated actor with empty `reads`.
+    let mut writer = empty_actor("writer");
+    writer.uses.push("write_secret".into());
+    writer.actions.push(Action {
+        name: "update_secret".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Invoke {
+            capability: "write_secret".into(),
+            store: "secret".into(),
+            field: "token".into(),
+            argument: lit_str("rotated"),
+        }],
+    });
+
+    let mut authorized_reader = empty_actor("reader");
+    authorized_reader.reads.push("secret".into());
+    authorized_reader.view.push(Node::Text {
+        value: Expr::SrcData {
+            store: "secret".into(),
+            field: "token".into(),
+        },
+    });
+
+    let unrelated = empty_actor("unrelated"); // reads is empty!
+
+    let prog = Program {
+        value_profile: Default::default(),
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![DataStore {
+            name: "secret".into(),
+            fields: vec![("token".into(), Value::Text("initial".into()))],
+        }],
+        functions: vec![],
+        actors: vec![attacker, writer, authorized_reader, unrelated],
+        style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
+    };
+
+    let mut vm = Vm::new(prog);
+    let mut vdom = VdomEngine::new(4);
+    let _ = vdom.mount_all(&mut vm);
+
+    // Clear dirty flags across all actors before testing.
+    for a in &mut vm.actors {
+        a.dirty = false;
+    }
+
+    // Unauthorized read fails closed with READ_DENIED.
+    vm.dispatch_action(0, "steal_read", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("READ_DENIED"));
+    assert_eq!(vm.actors[0].state[0], Value::Text("none".into()));
+
+    // Unauthorized Invoke fails closed with CAP_DENIED and does not modify data store.
+    vm.dispatch_action(0, "forged_invoke", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("CAP_DENIED"));
+    assert_eq!(
+        vm.data_stores.get("secret").and_then(|s| s.get("token")),
+        Some(&Value::Text("initial".into()))
+    );
+
+    // Unauthorized InvokeUpdate fails closed with CAP_DENIED and does not modify data store.
+    vm.dispatch_action(0, "forged_invoke_update", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("CAP_DENIED"));
+    assert_eq!(
+        vm.data_stores.get("secret").and_then(|s| s.get("token")),
+        Some(&Value::Text("initial".into()))
+    );
+
+    // Authorized Invoke writes store and ONLY dirties actor 2 (`reads: ["secret"]`),
+    // NOT actor 3 (`reads: []`) and NOT actor 0 (`reads: []`).
+    for a in &mut vm.actors {
+        a.dirty = false;
+    }
+    vm.dispatch_action(1, "update_secret", vec![]);
+    assert_eq!(vm.last_error(), None);
+    assert_eq!(
+        vm.data_stores.get("secret").and_then(|s| s.get("token")),
+        Some(&Value::Text("rotated".into()))
+    );
+    assert!(vm.actors[2].dirty, "authorized reader must be dirtied");
+    assert!(
+        !vm.actors[3].dirty,
+        "unrelated actor with empty reads must NOT be dirtied"
+    );
+    assert!(
+        !vm.actors[0].dirty,
+        "non-reader actor with empty reads must NOT be dirtied"
+    );
+}
+
+#[test]
+fn b07_stmt_invalidate_is_actor_scoped_and_never_reads_other_actors_queries() {
+    use actor_wasm_runtime::vm::Vm;
+
+    // Actor 0 ("attacker") has its own query `q_own` (query="shared_q") and an action
+    // that runs Stmt::Invalidate with a predicate that traps (1/0 => MATH_DOMAIN) if
+    // it ever sees Actor 1's private secret data ("secret-b").
+    let mut attacker = empty_actor("attacker");
+    attacker.resources.push(Resource {
+        name: "own_res".into(),
+        operation: "shared_q".into(),
+        op_kind: OP_QUERY,
+        query: Some("shared_q".into()),
+        argument: Expr::Record(vec![("who".into(), lit_str("a"))]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+    attacker.actions.push(Action {
+        name: "probe_invalidate".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Invalidate {
+            query: "shared_q".into(),
+            input: "inp".into(),
+            result: "res".into(),
+            // If predicate ever ran against Actor 1's private data ("secret-b"),
+            // it would trigger MATH_DOMAIN (1/0). Against Actor 0's data ("public-a"),
+            // it returns true cleanly!
+            predicate: Expr::If {
+                cond: Box::new(Expr::Binary {
+                    op: BinaryOp::Eq,
+                    lhs: Box::new(local("res")),
+                    rhs: Box::new(lit_str("secret-b")),
+                }),
+                yes: Box::new(Expr::Binary {
+                    op: BinaryOp::Div,
+                    lhs: Box::new(lit_num(1.0)),
+                    rhs: Box::new(lit_num(0.0)),
+                }),
+                no: Box::new(lit_bool(true)),
+            },
+            targets: vec![],
+        }],
+    });
+    attacker.actions.push(Action {
+        name: "admitted_mutation".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Await {
+            settled: false,
+            effect: OP_MUTATION,
+            name: None,
+            operation: "mutate_shared".into(),
+            argument: Expr::Record(vec![]),
+        }],
+    });
+
+    // Actor 1 ("victim") has BOTH a root resource and a family resource on `shared_q`.
+    let mut victim = empty_actor("victim");
+    victim.resources.push(Resource {
+        name: "victim_root".into(),
+        operation: "shared_q".into(),
+        op_kind: OP_QUERY,
+        query: Some("shared_q".into()),
+        argument: Expr::Record(vec![("who".into(), lit_str("b"))]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+    victim.resources.push(Resource {
+        name: "victim_fam".into(),
+        operation: "shared_q".into(),
+        op_kind: OP_QUERY,
+        query: Some("shared_q".into()),
+        argument: Expr::List(vec![Expr::Record(vec![("id".into(), lit_str("k1"))])]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: Some(FamilyOptions {
+            key: "id".into(),
+            max_instances: 4,
+        }),
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+
+    let prog = Program {
+        value_profile: Default::default(),
+        scalars: vec![],
+        operations: vec![OperationSpec {
+            name: "mutate_shared".into(),
+            kind: OP_MUTATION,
+            invalidates: vec![(vec!["shared_q".into()], None)],
+            output_type: None,
+            item_type: None,
+        }],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![attacker, victim],
+        style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
+    };
+
+    let mut vm = Vm::new(prog);
+    vm.flush_all_resources();
+    let initial_effects = vm.take_effects();
+    for eff in initial_effects {
+        if let EffectIntent::Fetch {
+            effect_id,
+            actor_idx,
+            ..
+        } = eff
+        {
+            let payload = if actor_idx == 0 {
+                r#""public-a""#
+            } else {
+                r#""secret-b""#
+            };
+            vm.deliver_response(effect_id, payload).unwrap();
+        }
+    }
+    let _ = vm.take_effects();
+
+    // Attacker runs Stmt::Invalidate:
+    // - MUST NOT trap (proving victim's private data was NEVER passed to attacker's predicate!)
+    // - MUST invalidate attacker's own resource
+    // - MUST NOT invalidate victim's root or family resources
+    vm.dispatch_action(0, "probe_invalidate", vec![]);
+    assert_eq!(
+        vm.last_error(),
+        None,
+        "attacker predicate must never inspect victim's private query data"
+    );
+    vm.flush_all_resources();
+    let effects = vm.take_effects();
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::Fetch { actor_idx: 0, .. })),
+        "calling actor's own resource must still invalidate and refetch"
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::Fetch { actor_idx: 1, .. })),
+        "other actor's resources must NOT be invalidated by Stmt::Invalidate"
+    );
+
+    // Complete actor 0's refetch, then verify admitted mutation (`trigger_op_invalidations`)
+    // still invalidates across actors as intended.
+    for eff in effects {
+        if let EffectIntent::Fetch { effect_id, .. } = eff {
+            vm.deliver_response(effect_id, r#""public-a-2""#).unwrap();
+        }
+    }
+    let _ = vm.take_effects();
+
+    vm.dispatch_action(0, "admitted_mutation", vec![]);
+    let mut_eff = vm
+        .take_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            EffectIntent::Fetch {
+                effect_id,
+                operation,
+                ..
+            } if operation == "mutate_shared" => Some(effect_id),
+            _ => None,
+        })
+        .expect("mutation effect");
+    vm.deliver_response(mut_eff, "null").unwrap();
+    let post_mut_effects = vm.take_effects();
+    assert!(
+        post_mut_effects
+            .iter()
+            .any(|e| matches!(e, EffectIntent::Fetch { actor_idx: 1, .. })),
+        "admitted mutation invalidations must remain intact"
+    );
+}
+
+#[test]
+fn monotonic_counters_fail_closed_on_overflow_without_wrapping() {
+    use actor_wasm_runtime::vm::Vm;
+
+    let mut actor = empty_actor("counter_actor");
+    actor.uses.push("set_store".into());
+    actor.state.push(("x".into(), Value::Num(0.0)));
+    actor.resources.push(Resource {
+        name: "q".into(),
+        operation: "fetch_q".into(),
+        op_kind: OP_QUERY,
+        query: Some("fetch_q".into()),
+        argument: Expr::Record(vec![]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+    actor.actions.push(Action {
+        name: "do_await".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Await {
+            settled: false,
+            effect: OP_MUTATION,
+            name: None,
+            operation: "op".into(),
+            argument: Expr::Record(vec![]),
+        }],
+    });
+    actor.actions.push(Action {
+        name: "do_set".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Set {
+            scope: None,
+            path: vec!["x".into()],
+            value: lit_num(42.0),
+        }],
+    });
+    actor.actions.push(Action {
+        name: "do_invoke".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Invoke {
+            capability: "set_store".into(),
+            store: "shared".into(),
+            field: "v".into(),
+            argument: lit_num(99.0),
+        }],
+    });
+
+    let prog = Program {
+        value_profile: Default::default(),
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![DataStore {
+            name: "shared".into(),
+            fields: vec![("v".into(), Value::Num(1.0))],
+        }],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
+    };
+
+    // 1. next_effect_id overflow on Stmt::Await fails closed without wrapping or emitting Fetch.
+    let mut vm = Vm::new(prog.clone());
+    vm.next_effect_id = u32::MAX;
+    vm.dispatch_action(0, "do_await", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert_eq!(vm.next_effect_id, u32::MAX, "next_effect_id must not wrap");
+    assert!(
+        vm.take_effects().is_empty(),
+        "must not emit Fetch on overflow"
+    );
+
+    // 2. global_revision overflow on bump_global_revision and Stmt::Invoke fails closed.
+    let mut vm = Vm::new(prog.clone());
+    vm.global_revision = u64::MAX;
+    vm.bump_global_revision();
+    assert_eq!(vm.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert_eq!(
+        vm.global_revision,
+        u64::MAX,
+        "global_revision must not wrap"
+    );
+    vm.dispatch_action(0, "do_invoke", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert_eq!(
+        vm.data_stores.get("shared").and_then(|s| s.get("v")),
+        Some(&Value::Num(1.0)),
+        "store must not be mutated on counter overflow"
+    );
+
+    // 3. actor.revision overflow on Stmt::Set fails closed without mutating state.
+    let mut vm = Vm::new(prog.clone());
+    vm.actors[0].revision = u64::MAX;
+    vm.dispatch_action(0, "do_set", vec![]);
+    assert_eq!(vm.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert_eq!(
+        vm.actors[0].revision,
+        u64::MAX,
+        "actor revision must not wrap"
+    );
+    assert_eq!(
+        vm.actors[0].state[0],
+        Value::Num(0.0),
+        "state must not be mutated on counter overflow"
+    );
+
+    // 4. next_scope_gen overflow on ensure_scope_mounted fails closed and returns 0.
+    let mut vm = Vm::new(prog.clone());
+    vm.actors[0].next_scope_gen = u64::MAX;
+    let scope_gen = vm.ensure_scope_mounted(0, "/c1");
+    assert_eq!(scope_gen, 0);
+    assert_eq!(vm.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert_eq!(
+        vm.actors[0].next_scope_gen,
+        u64::MAX,
+        "next_scope_gen must not wrap"
+    );
+    assert!(vm.scope_generation(0, "/c1").is_none());
+
+    // 5. cell.generation overflow on resource query start fails closed without emitting Fetch.
+    let mut vm = Vm::new(prog);
+    vm.actors[0].resources.get_mut("q").unwrap().root.generation = u32::MAX;
+    vm.flush_all_resources();
+    assert_eq!(vm.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert_eq!(
+        vm.actors[0].resources.get("q").unwrap().root.generation,
+        u32::MAX,
+        "cell generation must not wrap"
+    );
+    assert!(
+        vm.take_effects().is_empty(),
+        "must not emit Fetch on overflow"
+    );
+}
+
+#[test]
+fn expr_let_uses_parallel_outer_env_semantics_and_preserves_letlazy() {
+    use actor_wasm_runtime::vm::Vm;
+
+    let actor = empty_actor("let_actor");
+    let prog = Program {
+        value_profile: Default::default(),
+        scalars: vec![],
+        operations: vec![],
+        data_stores: vec![],
+        functions: vec![],
+        actors: vec![actor],
+        style_params: vec![],
+        type_table: vec![],
+        zone_tables: vec![],
+    };
+    let mut vm = Vm::new(prog);
+
+    // Parallel let: outer x = 10; let x = 1, y = x in x + y => 1 + 10 = 11 (NOT 1 + 1 = 2).
+    let parallel_expr = Expr::Let {
+        bindings: vec![("x".into(), lit_num(1.0)), ("y".into(), local("x"))],
+        body: Box::new(Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(local("x")),
+            rhs: Box::new(local("y")),
+        }),
+    };
+    let outer_locals = vec![("x".to_owned(), Value::Num(10.0))];
+    let val = vm
+        .eval_expr_fresh(0, &parallel_expr, &outer_locals, None, "")
+        .expect("parallel let eval");
+    assert_eq!(val, Value::Num(11.0));
+
+    // $letlazy deferred error: untaken branch avoids reading $letlazy0 => succeeds with outer value;
+    // AND $letlazy1 reads outer x (10), not shadowed sibling x (1).
+    let lazy_untaken = Expr::Let {
+        bindings: vec![
+            ("x".into(), lit_num(1.0)),
+            (
+                "$letlazy0".into(),
+                Expr::Binary {
+                    op: BinaryOp::Div,
+                    lhs: Box::new(lit_num(1.0)),
+                    rhs: Box::new(lit_num(0.0)),
+                },
+            ),
+            ("$letlazy1".into(), local("x")),
+        ],
+        body: Box::new(Expr::If {
+            cond: Box::new(lit_bool(false)),
+            yes: Box::new(local("$letlazy0")),
+            no: Box::new(Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(local("x")),
+                rhs: Box::new(local("$letlazy1")),
+            }),
+        }),
+    };
+    let val_lazy = vm
+        .eval_expr_fresh(0, &lazy_untaken, &outer_locals, None, "")
+        .expect("lazy let untaken");
+    assert_eq!(val_lazy, Value::Num(11.0));
+
+    // Reading the erroring $letlazy0 binding still raises MATH_DOMAIN.
+    let lazy_taken = Expr::Let {
+        bindings: vec![(
+            "$letlazy0".into(),
+            Expr::Binary {
+                op: BinaryOp::Div,
+                lhs: Box::new(lit_num(1.0)),
+                rhs: Box::new(lit_num(0.0)),
+            },
+        )],
+        body: Box::new(local("$letlazy0")),
+    };
+    assert_eq!(
+        vm.eval_expr_fresh(0, &lazy_taken, &[], None, ""),
+        Err("MATH_DOMAIN".to_owned())
+    );
 }

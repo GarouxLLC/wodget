@@ -273,7 +273,10 @@ impl PendingEffect {
 }
 
 pub(crate) fn is_fatal_runtime_error(err: &str) -> bool {
-    err == "MATH_DOMAIN" || err == "VALUE_REJECTED"
+    matches!(
+        err,
+        "MATH_DOMAIN" | "VALUE_REJECTED" | "READ_DENIED" | "CAP_DENIED" | "COUNTER_OVERFLOW"
+    )
 }
 
 pub(crate) struct ActorScopeSnapshot {
@@ -321,6 +324,7 @@ impl Vm {
         }
 
         let mut next_form_owner: u32 = 1;
+        let mut init_error: Option<String> = None;
         let mut actors = Vec::with_capacity(program.actors.len());
         for actor in &program.actors {
             let mut state = Vec::with_capacity(actor.state.len());
@@ -329,8 +333,12 @@ impl Vm {
                 state_indices.insert(name.clone(), idx);
                 let mut val = initial.clone();
                 if is_form_record(&val) {
-                    val = init_form_value(val, next_form_owner);
-                    next_form_owner = next_form_owner.wrapping_add(1).max(1);
+                    if let Some(next_owner) = next_form_owner.checked_add(1) {
+                        val = init_form_value(val, next_form_owner);
+                        next_form_owner = next_owner;
+                    } else if init_error.is_none() {
+                        init_error = Some("COUNTER_OVERFLOW".to_owned());
+                    }
                 }
                 state.push(val);
             }
@@ -378,7 +386,7 @@ impl Vm {
             state_commits_total: 0,
             effects_emitted_total: 0,
             global_revision: 1,
-            last_error: None,
+            last_error: init_error,
             #[cfg(feature = "doc-engine")]
             docs: Arc::new(DocEngine::new()),
         }
@@ -416,22 +424,39 @@ impl Vm {
         }
     }
 
+    fn fail_counter_overflow(&mut self) -> String {
+        let err = "COUNTER_OVERFLOW".to_owned();
+        self.last_error = Some(err.clone());
+        err
+    }
+
     pub fn bump_global_revision(&mut self) {
-        self.global_revision = self.global_revision.wrapping_add(1).max(1);
+        let Some(next) = self.global_revision.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return;
+        };
+        self.global_revision = next;
     }
 
     fn mark_actor_mutated(&mut self, actor_idx: usize) {
+        let Some(next) = self.actors[actor_idx].revision.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return;
+        };
         let actor = &mut self.actors[actor_idx];
         actor.dirty = true;
-        actor.revision = actor.revision.wrapping_add(1).max(1);
+        actor.revision = next;
     }
 
     fn mark_actor_action_changed(&mut self, actor_idx: usize) {
-        let actor = &mut self.actors[actor_idx];
-        actor.dirty = true;
-        if actor.derived_reads_actions {
-            actor.revision = actor.revision.wrapping_add(1).max(1);
+        if self.actors[actor_idx].derived_reads_actions {
+            let Some(next) = self.actors[actor_idx].revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            self.actors[actor_idx].revision = next;
         }
+        self.actors[actor_idx].dirty = true;
     }
 
     pub fn take_derived_cache(&mut self, actor_idx: usize) -> (Vec<Option<Value>>, Vec<bool>) {
@@ -494,10 +519,14 @@ impl Vm {
         std::mem::take(&mut self.out_effects)
     }
 
-    fn alloc_effect_id(&mut self) -> u32 {
+    fn alloc_effect_id(&mut self) -> Result<u32, String> {
         let id = self.next_effect_id;
-        self.next_effect_id = self.next_effect_id.wrapping_add(1).max(1);
-        id
+        let next = self
+            .next_effect_id
+            .checked_add(1)
+            .ok_or_else(|| self.fail_counter_overflow())?;
+        self.next_effect_id = next;
+        Ok(id)
     }
 
     fn push_effect(&mut self, intent: EffectIntent) {
@@ -516,7 +545,11 @@ impl Vm {
             return scope_gen;
         }
         let scope_gen = actor_rt.next_scope_gen;
-        actor_rt.next_scope_gen = scope_gen.wrapping_add(1).max(1);
+        let Some(next_gen) = scope_gen.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return 0;
+        };
+        actor_rt.next_scope_gen = next_gen;
         actor_rt
             .scope_generations
             .insert(scope_path.to_owned(), scope_gen);
@@ -559,6 +592,9 @@ impl Vm {
 
     pub fn ensure_scope_initialized(&mut self, actor_idx: usize, use_id: u32, scope_path: &str) {
         self.ensure_scope_mounted(actor_idx, scope_path);
+        if self.last_error.is_some() {
+            return;
+        }
         let program = Arc::clone(&self.program);
         let Some((_, defaults)) = program
             .actors
@@ -568,6 +604,27 @@ impl Vm {
             return;
         };
         let mut mutated = false;
+        let mut missing_forms: u32 = 0;
+        let mut missing_any = false;
+        {
+            let existing = self.actors[actor_idx].scope_state.get(scope_path);
+            for (name, val) in defaults {
+                let absent = existing.is_none_or(|entry| !entry.contains_key(name.as_str()));
+                if absent {
+                    missing_any = true;
+                    if is_form_record(val) {
+                        missing_forms = missing_forms.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if missing_any
+            && (self.next_form_owner.checked_add(missing_forms).is_none()
+                || self.actors[actor_idx].revision.checked_add(1).is_none())
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         let entry = self.actors[actor_idx]
             .scope_state
             .get_or_insert_default(scope_path.to_owned());
@@ -575,7 +632,11 @@ impl Vm {
             if !entry.contains_key(name.as_str()) {
                 let initialized = if is_form_record(val) {
                     let owner = self.next_form_owner;
-                    self.next_form_owner = self.next_form_owner.wrapping_add(1).max(1);
+                    let Some(next_owner) = self.next_form_owner.checked_add(1) else {
+                        let _ = self.fail_counter_overflow();
+                        return;
+                    };
+                    self.next_form_owner = next_owner;
                     init_form_value(val.clone(), owner)
                 } else {
                     val.clone()
@@ -585,13 +646,17 @@ impl Vm {
             }
         }
         if mutated {
-            self.actors[actor_idx].revision =
-                self.actors[actor_idx].revision.wrapping_add(1).max(1);
+            let Some(next_rev) = self.actors[actor_idx].revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            self.actors[actor_idx].revision = next_rev;
         }
     }
 
     pub fn prune_dead_scopes(&mut self, actor_idx: usize, live_paths: &IndexedSet<String>) {
         let mut scopes_pruned = false;
+        let mut revision_overflow = false;
         if let Some(actor_rt) = self.actors.get_mut(actor_idx) {
             let before_state = actor_rt.scope_state.len();
             actor_rt
@@ -604,10 +669,18 @@ impl Vm {
             if actor_rt.scope_state.len() != before_state
                 || actor_rt.scope_generations.len() != before_gens
             {
-                actor_rt.revision = actor_rt.revision.wrapping_add(1).max(1);
-                scopes_pruned = true;
+                if let Some(next_rev) = actor_rt.revision.checked_add(1) {
+                    actor_rt.revision = next_rev;
+                    scopes_pruned = true;
+                } else {
+                    revision_overflow = true;
+                }
             }
         } else {
+            return;
+        }
+        if revision_overflow {
+            let _ = self.fail_counter_overflow();
             return;
         }
 
@@ -663,11 +736,15 @@ impl Vm {
                         if let Some(cell) = cell
                             && cell.generation == generation
                         {
+                            let Some(next_rev) = cell.revision.checked_add(1) else {
+                                let _ = self.fail_counter_overflow();
+                                return;
+                            };
                             cell.pending = false;
                             cell.appending = false;
                             cell.active_effect = None;
                             cell.status = "cancelled".to_owned();
-                            cell.revision = cell.revision.wrapping_add(1);
+                            cell.revision = next_rev;
                         }
                     }
                     scopes_pruned = true;
@@ -878,12 +955,17 @@ impl Vm {
                     _ => Ok(Value::Null),
                 }
             }
-            Expr::SrcData { store, field } => Ok(self
-                .data_stores
-                .get(store)
-                .and_then(|s| s.get(field))
-                .cloned()
-                .unwrap_or(Value::Null)),
+            Expr::SrcData { store, field } => {
+                if !actor_def.reads.iter().any(|r| r == store) {
+                    return Err("READ_DENIED".to_owned());
+                }
+                Ok(self
+                    .data_stores
+                    .get(store)
+                    .and_then(|s| s.get(field))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
             Expr::SrcInteraction { .. } => Ok(interaction.cloned().unwrap_or(Value::Null)),
             Expr::Derived { index, name } => {
                 let idx = actor_def
@@ -1176,12 +1258,12 @@ impl Vm {
                 )
             }
             Expr::Let { bindings, body } => {
-                let mut child_locals = locals.to_vec();
+                let mut evaluated = Vec::with_capacity(bindings.len());
                 for (name, val_expr) in bindings {
                     let res = self.eval_expr(
                         actor_idx,
                         val_expr,
-                        &child_locals,
+                        locals,
                         interaction,
                         scope_tag,
                         derived_cache,
@@ -1190,13 +1272,16 @@ impl Vm {
                         depth + 1,
                     );
                     match res {
-                        Ok(v) => child_locals.push((name.clone(), v)),
+                        Ok(v) => evaluated.push((name.clone(), v)),
                         Err(e) if name.starts_with("$letlazy") => {
-                            child_locals.push((format!("$letlazy_err:{name}"), Value::Text(e)));
+                            evaluated.push((format!("$letlazy_err:{name}"), Value::Text(e)));
                         }
                         Err(e) => return Err(e),
                     }
                 }
+                let mut child_locals = Vec::with_capacity(locals.len() + evaluated.len());
+                child_locals.extend_from_slice(locals);
+                child_locals.extend(evaluated);
                 self.eval_expr(
                     actor_idx,
                     body,
@@ -2198,7 +2283,7 @@ impl Vm {
                 #[cfg(feature = "doc-engine")]
                 {
                     let doc = vals.first().unwrap_or(&Value::Null);
-                    Ok(self.docs.eval_outline(doc))
+                    Ok(self.docs.eval_outline(actor_idx, doc))
                 }
                 #[cfg(not(feature = "doc-engine"))]
                 {
@@ -2216,7 +2301,7 @@ impl Vm {
                     let revision = vals.get(1).and_then(Value::as_str).unwrap_or("");
                     let range = vals.get(2).unwrap_or(&Value::Null);
                     Ok(Value::Bool(
-                        self.docs.eval_range_valid(doc, revision, range),
+                        self.docs.eval_range_valid(actor_idx, doc, revision, range),
                     ))
                 }
                 #[cfg(not(feature = "doc-engine"))]
@@ -2791,17 +2876,29 @@ impl Vm {
                 return false;
             }
             self.retire_resource(actor_idx, res_name);
+            if self.last_error.is_some() {
+                return false;
+            }
+            let mut rev_overflow = false;
             if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
-                rt.root.key = Some(target_key.to_owned());
-                rt.root.status = if enabled { "waiting" } else { "idle" }.to_owned();
-                rt.root.data = Value::Null;
-                rt.root.pending = false;
-                rt.root.error = None;
-                rt.root.failure_code = None;
-                rt.root.revision = rt.root.revision.wrapping_add(1);
+                if let Some(next_rev) = rt.root.revision.checked_add(1) {
+                    rt.root.key = Some(target_key.to_owned());
+                    rt.root.status = if enabled { "waiting" } else { "idle" }.to_owned();
+                    rt.root.data = Value::Null;
+                    rt.root.pending = false;
+                    rt.root.error = None;
+                    rt.root.failure_code = None;
+                    rt.root.revision = next_rev;
+                } else {
+                    rev_overflow = true;
+                }
+            }
+            if rev_overflow {
+                let _ = self.fail_counter_overflow();
+                return false;
             }
             self.mark_actor_mutated(actor_idx);
-            return true;
+            return self.last_error.is_none();
         }
 
         let arg_val = match self.eval_expr_fresh(actor_idx, &res_def.argument, &[], None, "") {
@@ -2904,11 +3001,14 @@ impl Vm {
                         identity,
                         full_key,
                     );
+                    if self.last_error.is_some() {
+                        return false;
+                    }
                     any_started = true;
                 }
             }
             self.recompute_family_summary(actor_idx, res_name, any_started);
-            any_started
+            any_started && self.last_error.is_none()
         } else {
             let identity = build_resource_identity(&arg_val, &watch_val, &parent_revisions);
             let (force, invalidation) = {
@@ -2930,7 +3030,7 @@ impl Vm {
                 return false;
             }
             self.start_cell_query(actor_idx, res_def, None, arg_val, identity, full_key);
-            true
+            self.last_error.is_none()
         }
     }
 
@@ -2943,6 +3043,31 @@ impl Vm {
         identity: String,
         full_key: String,
     ) {
+        let (next_gen, next_rev) = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get_mut(&res_def.name)
+                .expect("resource runtime exists");
+            let cell = match &family_key {
+                Some(k) => rt.members.get_or_insert_default(k.clone()),
+                None => &mut rt.root,
+            };
+            let Some(ng) = cell.generation.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            let Some(nr) = cell.revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            (ng, nr)
+        };
+        if self.next_effect_id.checked_add(1).is_none()
+            || self.actors[actor_idx].revision.checked_add(1).is_none()
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         let prev_effect = {
             let rt = self.actors[actor_idx]
                 .resources
@@ -2958,7 +3083,9 @@ impl Vm {
             self.cancel_effect_internal(eff_id);
         }
 
-        let effect_id = self.alloc_effect_id();
+        let Ok(effect_id) = self.alloc_effect_id() else {
+            return;
+        };
         let body_json = input.to_json_string();
         let generation = {
             let rt = self.actors[actor_idx]
@@ -2970,7 +3097,7 @@ impl Vm {
                 None => &mut rt.root,
             };
             let identity_changed = cell.identity.as_deref() != Some(identity.as_str());
-            cell.generation = cell.generation.wrapping_add(1);
+            cell.generation = next_gen;
             cell.key = Some(full_key);
             cell.identity = Some(identity);
             cell.input = input.clone();
@@ -2988,7 +3115,7 @@ impl Vm {
             cell.error = None;
             cell.failure_code = None;
             cell.active_effect = Some(effect_id);
-            cell.revision = cell.revision.wrapping_add(1);
+            cell.revision = next_rev;
             cell.generation
         };
 
@@ -3057,7 +3184,31 @@ impl Vm {
             next_input
         };
 
-        let effect_id = self.alloc_effect_id();
+        let next_gen = {
+            let rt = self.actors[actor_idx]
+                .resources
+                .get(res_name)
+                .expect("resource exists");
+            let cell = match &family_key {
+                Some(k) => rt.members.get(k).expect("family member exists"),
+                None => &rt.root,
+            };
+            let Some(ng) = cell.generation.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
+            ng
+        };
+        if self.next_effect_id.checked_add(1).is_none()
+            || self.actors[actor_idx].revision.checked_add(1).is_none()
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
+
+        let Ok(effect_id) = self.alloc_effect_id() else {
+            return;
+        };
         let body_json = next_req.to_json_string();
         let generation = {
             let rt = self.actors[actor_idx]
@@ -3068,7 +3219,7 @@ impl Vm {
                 Some(k) => rt.members.get_mut(k).expect("family member exists"),
                 None => &mut rt.root,
             };
-            cell.generation = cell.generation.wrapping_add(1);
+            cell.generation = next_gen;
             cell.pending = true;
             cell.appending = true;
             cell.status = "loading".to_owned();
@@ -3107,14 +3258,28 @@ impl Vm {
     }
 
     fn retire_resource(&mut self, actor_idx: usize, res_name: &str) {
+        let Some(next_actor_rev) = self.actors[actor_idx].revision.checked_add(1) else {
+            let _ = self.fail_counter_overflow();
+            return;
+        };
+        if let Some(rt) = self.actors[actor_idx].resources.get(res_name)
+            && (rt.root.generation.checked_add(1).is_none()
+                || rt
+                    .members
+                    .values()
+                    .any(|cell| cell.generation.checked_add(1).is_none()))
+        {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         let mut to_cancel = Vec::new();
         if let Some(rt) = self.actors[actor_idx].resources.get_mut(res_name) {
-            rt.root.generation = rt.root.generation.wrapping_add(1);
+            rt.root.generation = rt.root.generation.checked_add(1).expect("checked above");
             if let Some(id) = rt.root.active_effect.take() {
                 to_cancel.push(id);
             }
             for cell in rt.members.values_mut() {
-                cell.generation = cell.generation.wrapping_add(1);
+                cell.generation = cell.generation.checked_add(1).expect("checked above");
                 if let Some(id) = cell.active_effect.take() {
                     to_cancel.push(id);
                 }
@@ -3125,7 +3290,7 @@ impl Vm {
         for id in to_cancel {
             self.cancel_effect_internal(id);
         }
-        self.actors[actor_idx].revision = self.actors[actor_idx].revision.wrapping_add(1).max(1);
+        self.actors[actor_idx].revision = next_actor_rev;
     }
 
     fn cancel_effect_internal(&mut self, effect_id: u32) {
@@ -3165,7 +3330,11 @@ impl Vm {
             rt.root.complete = complete;
             rt.root.capped = capped;
             if changed {
-                rt.root.revision = rt.root.revision.wrapping_add(1);
+                let Some(next_rev) = rt.root.revision.checked_add(1) else {
+                    let _ = self.fail_counter_overflow();
+                    return;
+                };
+                rt.root.revision = next_rev;
             }
         }
         if changed {
@@ -3488,6 +3657,9 @@ impl Vm {
                 match self.eval_expr_fresh(actor_idx, &value, &exec.locals, None, "") {
                     Ok(val) => {
                         self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                        if let Some(err) = self.last_error.clone() {
+                            return Err(err);
+                        }
                     }
                     Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                     Err(_) => {}
@@ -3511,6 +3683,9 @@ impl Vm {
                         match next_val {
                             Ok(val) => {
                                 self.assign_state_path(actor_idx, scope, &exec.locals, &path, val);
+                                if let Some(err) = self.last_error.clone() {
+                                    return Err(err);
+                                }
                             }
                             Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                             Err(_) => {}
@@ -3618,7 +3793,7 @@ impl Vm {
                         arg_val.set_field(ref_field, Value::Text(resolved));
                     }
                 }
-                let effect_id = self.alloc_effect_id();
+                let effect_id = self.alloc_effect_id()?;
                 let body_json = arg_val.to_json_string();
                 let scope_tag = exec.scope_tag.clone();
                 let scope_gen = exec.scope_gen;
@@ -3659,19 +3834,31 @@ impl Vm {
                     rt.root.key = None;
                 }
                 self.mark_actor_mutated(actor_idx);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 Ok(false)
             }
             Stmt::Cancel { name } => {
                 self.retire_resource(actor_idx, &name);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 if let Some(rt) = self.actors[actor_idx].resources.get_mut(&name) {
                     rt.root.status = "cancelled".to_owned();
                     rt.root.pending = false;
                 }
                 self.mark_actor_mutated(actor_idx);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 Ok(false)
             }
             Stmt::CancelAction { name } => {
                 self.cancel_action_executions(actor_idx, &name);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 Ok(false)
             }
             Stmt::ResourceCommand { command, name, key } => {
@@ -3697,9 +3884,15 @@ impl Vm {
                             }
                         }
                         self.mark_actor_mutated(actor_idx);
+                        if let Some(err) = self.last_error.clone() {
+                            return Err(err);
+                        }
                     }
                     "append" => {
                         self.append_resource(actor_idx, &name, key_val);
+                        if let Some(err) = self.last_error.clone() {
+                            return Err(err);
+                        }
                     }
                     _ => {}
                 }
@@ -3712,110 +3905,121 @@ impl Vm {
                 predicate,
                 targets,
             } => {
-                for target_actor in 0..self.actors.len() {
-                    let matching: Vec<(String, bool)> = self.program.actors[target_actor]
-                        .resources
-                        .iter()
-                        .filter(|r| {
-                            let matches_query =
-                                r.query.as_deref() == Some(query.as_str()) || r.operation == query;
-                            let matches_target = targets.is_empty()
-                                || target_actor != actor_idx
-                                || targets.iter().any(|t| t == &r.name);
-                            matches_query && matches_target
-                        })
-                        .map(|r| (r.name.clone(), r.family.is_some()))
-                        .collect();
+                // B07 isolation: Stmt::Invalidate operates strictly on the calling
+                // actor's own resources and never inspects or invalidates any other actor.
+                let matching: Vec<(String, bool)> = self.program.actors[actor_idx]
+                    .resources
+                    .iter()
+                    .filter(|r| {
+                        let matches_query =
+                            r.query.as_deref() == Some(query.as_str()) || r.operation == query;
+                        let matches_target =
+                            targets.is_empty() || targets.iter().any(|t| t == &r.name);
+                        matches_query && matches_target
+                    })
+                    .map(|r| (r.name.clone(), r.family.is_some()))
+                    .collect();
 
-                    let mut actor_invalidated = false;
-                    for (res_name, is_family) in matching {
-                        if is_family {
-                            let cells: Vec<(String, Value, Value)> = self.actors[target_actor]
-                                .resources
-                                .get(&res_name)
-                                .map(|rt| {
-                                    rt.members
-                                        .iter()
-                                        .map(|(k, c)| (k.clone(), c.input.clone(), c.data.clone()))
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                            let mut to_force = Vec::new();
-                            for (k, inp, data) in cells {
-                                let mut pred_locals = exec.locals.clone();
-                                pred_locals.push((input.clone(), inp));
-                                pred_locals.push((result.clone(), data));
-                                let hit = match self.eval_expr_fresh(
-                                    actor_idx,
-                                    &predicate,
-                                    &pred_locals,
-                                    None,
-                                    "",
-                                ) {
-                                    Ok(v) => v.as_bool().unwrap_or(false),
-                                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
-                                    Err(_) => false,
-                                };
-                                if hit {
-                                    to_force.push(k);
-                                }
+                // Evaluate all predicates before committing any invalidations
+                // (matching Classic Web `invalidateQuery`).
+                let mut selected_family: Vec<(String, Vec<String>)> = Vec::new();
+                let mut selected_root: Vec<String> = Vec::new();
+                for (res_name, is_family) in matching {
+                    if is_family {
+                        let cells: Vec<(String, Value, Value)> = self.actors[actor_idx]
+                            .resources
+                            .get(&res_name)
+                            .map(|rt| {
+                                rt.members
+                                    .iter()
+                                    .map(|(k, c)| (k.clone(), c.input.clone(), c.data.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut to_force = Vec::new();
+                        for (k, inp, data) in cells {
+                            let mut pred_locals = exec.locals.clone();
+                            pred_locals.push((input.clone(), inp));
+                            pred_locals.push((result.clone(), data));
+                            let hit = match self.eval_expr_fresh(
+                                actor_idx,
+                                &predicate,
+                                &pred_locals,
+                                None,
+                                "",
+                            ) {
+                                Ok(v) => v.as_bool().unwrap_or(false),
+                                Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                                Err(_) => false,
+                            };
+                            if hit {
+                                to_force.push(k);
                             }
-                            if !to_force.is_empty()
-                                && let Some(rt) =
-                                    self.actors[target_actor].resources.get_mut(&res_name)
-                            {
-                                for k in to_force {
-                                    rt.force_keys.insert(k);
-                                }
-                                actor_invalidated = true;
-                            }
-                        } else {
-                            let cell_pair = self.actors[target_actor]
-                                .resources
-                                .get(&res_name)
-                                .map(|rt| (rt.root.input.clone(), rt.root.data.clone()));
-                            if let Some((inp, data)) = cell_pair {
-                                let mut pred_locals = exec.locals.clone();
-                                pred_locals.push((input.clone(), inp));
-                                pred_locals.push((result.clone(), data));
-                                let hit = match self.eval_expr_fresh(
-                                    actor_idx,
-                                    &predicate,
-                                    &pred_locals,
-                                    None,
-                                    "",
-                                ) {
-                                    Ok(v) => v.as_bool().unwrap_or(false),
-                                    Err(e) if is_fatal_runtime_error(&e) => return Err(e),
-                                    Err(_) => false,
-                                };
-                                if hit
-                                    && let Some(rt) =
-                                        self.actors[target_actor].resources.get_mut(&res_name)
-                                {
-                                    rt.force = true;
-                                    rt.root.key = None;
-                                    actor_invalidated = true;
-                                }
+                        }
+                        if !to_force.is_empty() {
+                            selected_family.push((res_name, to_force));
+                        }
+                    } else {
+                        let cell_pair = self.actors[actor_idx]
+                            .resources
+                            .get(&res_name)
+                            .map(|rt| (rt.root.input.clone(), rt.root.data.clone()));
+                        if let Some((inp, data)) = cell_pair {
+                            let mut pred_locals = exec.locals.clone();
+                            pred_locals.push((input.clone(), inp));
+                            pred_locals.push((result.clone(), data));
+                            let hit = match self.eval_expr_fresh(
+                                actor_idx,
+                                &predicate,
+                                &pred_locals,
+                                None,
+                                "",
+                            ) {
+                                Ok(v) => v.as_bool().unwrap_or(false),
+                                Err(e) if is_fatal_runtime_error(&e) => return Err(e),
+                                Err(_) => false,
+                            };
+                            if hit {
+                                selected_root.push(res_name);
                             }
                         }
                     }
-                    if actor_invalidated {
-                        self.mark_actor_mutated(target_actor);
+                }
+                for (res_name, keys) in selected_family {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&res_name) {
+                        for k in keys {
+                            rt.force_keys.insert(k);
+                        }
+                    }
+                }
+                for res_name in selected_root {
+                    if let Some(rt) = self.actors[actor_idx].resources.get_mut(&res_name) {
+                        rt.force = true;
+                        rt.root.key = None;
                     }
                 }
                 self.mark_actor_mutated(actor_idx);
+                if let Some(err) = self.last_error.clone() {
+                    return Err(err);
+                }
                 Ok(false)
             }
             Stmt::Invoke {
+                capability,
                 store,
                 field,
                 argument,
-                ..
             } => {
+                if !self.program.actors[actor_idx]
+                    .uses
+                    .iter()
+                    .any(|u| u == &capability)
+                {
+                    return Err("CAP_DENIED".to_owned());
+                }
                 match self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "") {
                     Ok(val) => {
-                        self.write_data_store(&store, &field, val);
+                        self.write_data_store(&store, &field, val)?;
                     }
                     Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                     Err(_) => {}
@@ -3823,13 +4027,20 @@ impl Vm {
                 Ok(false)
             }
             Stmt::InvokeUpdate {
+                capability,
                 store,
                 field,
                 binding,
                 current,
                 value,
-                ..
             } => {
+                if !self.program.actors[actor_idx]
+                    .uses
+                    .iter()
+                    .any(|u| u == &capability)
+                {
+                    return Err("CAP_DENIED".to_owned());
+                }
                 match self.eval_expr_fresh(actor_idx, &current, &exec.locals, None, "") {
                     Ok(curr_val) => {
                         let saved = exec.locals.len();
@@ -3839,7 +4050,7 @@ impl Vm {
                         exec.locals.truncate(saved);
                         match next_val {
                             Ok(val) => {
-                                self.write_data_store(&store, &field, val);
+                                self.write_data_store(&store, &field, val)?;
                             }
                             Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                             Err(_) => {}
@@ -3902,6 +4113,10 @@ impl Vm {
         let Some(root_field) = path.first() else {
             return;
         };
+        if self.actors[actor_idx].revision.checked_add(1).is_none() {
+            let _ = self.fail_counter_overflow();
+            return;
+        }
         if let Some(use_id) = scope {
             let key = scope_var_name(use_id);
             let Some(scope_path) = lookup_local(locals, &key).and_then(Value::as_str) else {
@@ -3928,18 +4143,22 @@ impl Vm {
         self.mark_actor_mutated(actor_idx);
     }
 
-    fn write_data_store(&mut self, store: &str, field: &str, val: Value) {
+    fn write_data_store(&mut self, store: &str, field: &str, val: Value) -> Result<(), String> {
+        let next_rev = self
+            .global_revision
+            .checked_add(1)
+            .ok_or_else(|| self.fail_counter_overflow())?;
         self.data_stores
             .get_or_insert_default(store.to_owned())
             .insert(field.to_owned(), val);
         self.state_commits_total = self.state_commits_total.saturating_add(1);
-        self.bump_global_revision();
+        self.global_revision = next_rev;
         for (idx, actor) in self.actors.iter_mut().enumerate() {
-            let reads = &self.program.actors[idx].reads;
-            if reads.is_empty() || reads.iter().any(|r| r == store) {
+            if self.program.actors[idx].reads.iter().any(|r| r == store) {
                 actor.dirty = true;
             }
         }
+        Ok(())
     }
 
     fn cancel_action_executions(&mut self, actor_idx: usize, action_name: &str) {
@@ -4202,7 +4421,9 @@ impl Vm {
                 arg_val.set_field(ref_field, Value::Text(resolved));
             }
         }
-        let effect_id = self.alloc_effect_id();
+        let Ok(effect_id) = self.alloc_effect_id() else {
+            return;
+        };
         let body_json = arg_val.to_json_string();
         self.pending_effects.insert(
             effect_id,
@@ -4260,12 +4481,16 @@ impl Vm {
             if cell.generation != generation {
                 false
             } else {
+                let Some(next_rev) = cell.revision.checked_add(1) else {
+                    let _ = self.fail_counter_overflow();
+                    return;
+                };
                 cell.pending = false;
                 cell.appending = false;
                 cell.complete = true;
                 cell.status = "ready".to_owned();
                 cell.active_effect = None;
-                cell.revision = cell.revision.wrapping_add(1);
+                cell.revision = next_rev;
                 true
             }
         };
@@ -4320,6 +4545,10 @@ impl Vm {
                     if cell.generation != generation {
                         false
                     } else {
+                        let Some(next_rev) = cell.revision.checked_add(1) else {
+                            let _ = self.fail_counter_overflow();
+                            return;
+                        };
                         cell.pending = false;
                         cell.appending = false;
                         cell.active_effect = None;
@@ -4336,7 +4565,7 @@ impl Vm {
                                 message.to_owned()
                             });
                         }
-                        cell.revision = cell.revision.wrapping_add(1);
+                        cell.revision = next_rev;
                         true
                     }
                 };
@@ -4471,6 +4700,10 @@ impl Vm {
                 Some(k) => rt.members.get_mut(k).expect("member exists"),
                 None => &mut rt.root,
             };
+            let Some(next_rev) = cell.revision.checked_add(1) else {
+                let _ = self.fail_counter_overflow();
+                return;
+            };
             cell.data = final_data.clone();
             cell.pages = pages;
             if let Some(nc) = &next_cursor
@@ -4495,7 +4728,7 @@ impl Vm {
             }
             cell.error = None;
             cell.failure_code = None;
-            cell.revision = cell.revision.wrapping_add(1);
+            cell.revision = next_rev;
         }
 
         if family_key.is_some() {
@@ -4534,7 +4767,11 @@ impl Vm {
             for r in &program.actors[actor_idx].resources {
                 if invalidated_ops.contains(r.operation.as_str()) {
                     if let Some(rt) = self.actors[actor_idx].resources.get_mut(&r.name) {
-                        rt.invalidation = rt.invalidation.wrapping_add(1);
+                        let Some(next_inv) = rt.invalidation.checked_add(1) else {
+                            let _ = self.fail_counter_overflow();
+                            return;
+                        };
+                        rt.invalidation = next_inv;
                         rt.force = true;
                     }
                     mutated = true;
