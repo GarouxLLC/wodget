@@ -16,6 +16,8 @@ use crate::{
 pub const CAP_ABI_VERSION: u32 = 1;
 pub const MAX_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_COMPLETE_INPUT_BYTES: usize = MAX_COMPLETE_PAYLOAD_BYTES;
+pub const MAX_STAGED_RESPONSE_HEADERS: usize = 1024;
+pub const COMPLETE_MAX_STAGED_RESPONSE_HEADERS: usize = 16_384;
 
 // Non-negative status tags (>= 0).
 pub const STATUS_OK: i32 = 0;
@@ -48,6 +50,7 @@ pub struct GatewayEngine {
     plan: Option<GatewayPlan>,
     phase: ActivePhase,
     stream_buf: Vec<u8>,
+    pending_response_headers: Vec<(String, String)>,
     custom_max_input_bytes: Option<usize>,
 }
 
@@ -65,6 +68,7 @@ impl GatewayEngine {
             plan: None,
             phase: ActivePhase::Idle,
             stream_buf: Vec::new(),
+            pending_response_headers: Vec::new(),
             custom_max_input_bytes: None,
         }
     }
@@ -83,6 +87,7 @@ impl GatewayEngine {
             plan: None,
             phase: ActivePhase::Idle,
             stream_buf: Vec::new(),
+            pending_response_headers: Vec::new(),
             custom_max_input_bytes: Some(clamped),
         }
     }
@@ -139,6 +144,7 @@ impl GatewayEngine {
     pub fn init_plan_from_input(&mut self, len: usize) -> i32 {
         self.output.clear();
         self.stream_buf.clear();
+        self.pending_response_headers.clear();
         self.phase = ActivePhase::Idle;
         if len > self.effective_max_input_bytes() {
             return ERR_BAD_INPUT_LEN;
@@ -160,6 +166,7 @@ impl GatewayEngine {
     pub fn start_from_input(&mut self, op_id: u32, arg_len: usize) -> i32 {
         self.output.clear();
         self.stream_buf.clear();
+        self.pending_response_headers.clear();
         let max_input = self.effective_max_input_bytes();
         if arg_len > max_input {
             return ERR_BAD_INPUT_LEN;
@@ -243,7 +250,12 @@ impl GatewayEngine {
         self.phase = ActivePhase::Finished;
         match projected {
             Ok(val) => {
-                let bytes = val.to_canonical_json().into_bytes();
+                let Ok(json) = val.try_to_canonical_json() else {
+                    self.output = FailureCode::Budget
+                        .to_error_json("local result exceeds JSON serialization depth");
+                    return STATUS_COMPLETE_ERR;
+                };
+                let bytes = json.into_bytes();
                 if !unbounded && bytes.len() > max_response_bytes {
                     self.output =
                         FailureCode::Budget.to_error_json("local result exceeds response limit");
@@ -259,8 +271,64 @@ impl GatewayEngine {
         }
     }
 
+    pub fn set_response_headers_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        self.pending_response_headers.clear();
+        let op_idx = match self.phase {
+            ActivePhase::AwaitingResponse { op_idx } | ActivePhase::Streaming { op_idx, .. } => {
+                op_idx
+            }
+            _ => return ERR_BAD_STATE,
+        };
+        let max_input = self.effective_max_input_bytes();
+        if len > max_input {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let Some(slice) = self.input.get(..len) else {
+            return ERR_BAD_INPUT_LEN;
+        };
+        let Some(op) = self.plan.as_ref().and_then(|p| p.ops.get(op_idx)) else {
+            return ERR_UNINITIALIZED;
+        };
+        let Ok(text) = std::str::from_utf8(slice) else {
+            return ERR_UTF8;
+        };
+        let parsed = match parse_json_for_op(text, op, max_input) {
+            Ok(v) => v,
+            Err(JsonError::Limit) => return ERR_LIMIT_EXCEEDED,
+            Err(JsonError::Syntax) => return ERR_BAD_INPUT_LEN,
+        };
+        let Some(arr) = parsed.as_array() else {
+            return ERR_BAD_INPUT_LEN;
+        };
+        let max_headers = if op_uses_complete_limits(op) {
+            COMPLETE_MAX_STAGED_RESPONSE_HEADERS
+        } else {
+            MAX_STAGED_RESPONSE_HEADERS
+        };
+        if arr.len() > max_headers {
+            return ERR_LIMIT_EXCEEDED;
+        }
+        let mut staged = Vec::with_capacity(arr.len());
+        for entry in arr {
+            let Some(pair) = entry.as_array() else {
+                return ERR_BAD_INPUT_LEN;
+            };
+            let [k_val, v_val] = pair else {
+                return ERR_BAD_INPUT_LEN;
+            };
+            let (Some(k), Some(v)) = (k_val.as_str(), v_val.as_str()) else {
+                return ERR_BAD_INPUT_LEN;
+            };
+            staged.push((k.to_owned(), v.to_owned()));
+        }
+        self.pending_response_headers = staged;
+        STATUS_OK
+    }
+
     pub fn on_response_from_input(&mut self, status: u32, body_len: usize) -> i32 {
-        self.on_response_with_headers_from_input(status, &[], body_len)
+        let staged = std::mem::take(&mut self.pending_response_headers);
+        self.on_response_with_headers_from_input(status, &staged, body_len)
     }
 
     pub fn on_response_with_headers_from_input(
@@ -270,6 +338,7 @@ impl GatewayEngine {
         body_len: usize,
     ) -> i32 {
         self.output.clear();
+        self.pending_response_headers.clear();
         let max_input = self.effective_max_input_bytes();
         if body_len > max_input {
             return ERR_BAD_INPUT_LEN;
@@ -325,7 +394,12 @@ impl GatewayEngine {
                 op.response_project.as_deref(),
             ) {
                 Ok(val) => {
-                    let out = val.to_canonical_json().into_bytes();
+                    let Ok(json) = val.try_to_canonical_json() else {
+                        self.output = FailureCode::Budget
+                            .to_error_json("response exceeds JSON serialization depth");
+                        return STATUS_COMPLETE_ERR;
+                    };
+                    let out = json.into_bytes();
                     if !op.is_unbounded_response() && out.len() > op.max_response_bytes {
                         self.output = FailureCode::Budget
                             .to_error_json("projected response exceeds max_response_bytes");
@@ -357,7 +431,12 @@ impl GatewayEngine {
 
         match outcome {
             Ok(val) => {
-                let out = val.to_canonical_json().into_bytes();
+                let Ok(json) = val.try_to_canonical_json() else {
+                    self.output = FailureCode::Budget
+                        .to_error_json("response exceeds JSON serialization depth");
+                    return STATUS_COMPLETE_ERR;
+                };
+                let out = json.into_bytes();
                 if !op.is_unbounded_response() && out.len() > op.max_response_bytes {
                     self.output = FailureCode::Budget
                         .to_error_json("projected response exceeds max_response_bytes");
@@ -395,8 +474,7 @@ impl GatewayEngine {
         } else {
             op.max_response_bytes
         };
-        let use_complete_json =
-            unbounded || op.complete_profile || op.max_response_bytes > MAX_PAYLOAD_BYTES;
+        let use_complete_json = op_uses_complete_limits(op);
         let unwrap_path = op.response_unwrap.clone();
         let project_fields = op.response_project.clone();
 
@@ -481,7 +559,14 @@ impl GatewayEngine {
             };
             match unwrap_and_project(parsed, unwrap_path.as_deref(), project_fields.as_deref()) {
                 Ok(val) => {
-                    let out = val.to_canonical_json().into_bytes();
+                    let Ok(json) = val.try_to_canonical_json() else {
+                        self.phase = ActivePhase::Finished;
+                        self.stream_buf.clear();
+                        self.output = FailureCode::Budget
+                            .to_error_json("stream item exceeds JSON serialization depth");
+                        return STATUS_COMPLETE_ERR;
+                    };
+                    let out = json.into_bytes();
                     if !unbounded && out.len() > max_bytes {
                         self.phase = ActivePhase::Finished;
                         self.stream_buf.clear();
@@ -509,19 +594,23 @@ impl GatewayEngine {
         self.output.clear();
         self.stream_buf.fill(0);
         self.stream_buf.clear();
+        self.pending_response_headers.clear();
         self.plan = None;
         self.phase = ActivePhase::Idle;
         STATUS_OK
     }
 }
 
-fn parse_json_for_op(text: &str, op: &OpPlan, max_input: usize) -> Result<JsonValue, JsonError> {
-    if op.is_unbounded_response()
+fn op_uses_complete_limits(op: &OpPlan) -> bool {
+    op.is_unbounded_response()
         || op.is_unbounded_body()
         || op.complete_profile
         || op.max_response_bytes > MAX_PAYLOAD_BYTES
         || op.max_body_bytes > MAX_PAYLOAD_BYTES
-    {
+}
+
+fn parse_json_for_op(text: &str, op: &OpPlan, max_input: usize) -> Result<JsonValue, JsonError> {
+    if op_uses_complete_limits(op) {
         parse_json_with_limits(text, MAX_JSON_DEPTH, COMPLETE_MAX_JSON_NODES, max_input)
     } else {
         parse_json(text)
@@ -953,11 +1042,23 @@ fn build_request_envelope(
                     }
                 },
                 InnerBodyMode::JsonStringOfArg => {
-                    fields.push((name.clone(), JsonValue::Str(arg.to_canonical_json())));
+                    let s = arg.try_to_canonical_json().map_err(|_| {
+                        (
+                            FailureCode::Budget,
+                            "request body exceeds JSON serialization depth",
+                        )
+                    })?;
+                    fields.push((name.clone(), JsonValue::Str(s)));
                 }
                 InnerBodyMode::JsonStringOfField { field, required } => match arg.get(field) {
                     Some(v) if !v.is_null() => {
-                        fields.push((name.clone(), JsonValue::Str(v.to_canonical_json())));
+                        let s = v.try_to_canonical_json().map_err(|_| {
+                            (
+                                FailureCode::Budget,
+                                "request body exceeds JSON serialization depth",
+                            )
+                        })?;
+                        fields.push((name.clone(), JsonValue::Str(s)));
                     }
                     _ => {
                         if *required {
@@ -1155,7 +1256,15 @@ fn build_normalized_request(
     // 4. Encode bounded request body (or declarative fixed-endpoint request envelope).
     let (has_body, body_bytes): (bool, Vec<u8>) = if let Some(env) = &op.request_envelope {
         let env_val = build_request_envelope(env, arg)?;
-        let bytes = env_val.to_canonical_json().into_bytes();
+        let bytes = env_val
+            .try_to_canonical_json()
+            .map_err(|_| {
+                (
+                    FailureCode::Budget,
+                    "request body exceeds JSON serialization depth",
+                )
+            })?
+            .into_bytes();
         let limit = if op.is_unbounded_body() {
             max_input
         } else {
@@ -1174,7 +1283,15 @@ fn build_normalized_request(
         match op.body_mode {
             BodyMode::None => (false, Vec::new()),
             BodyMode::JsonArg => {
-                let bytes = arg.to_canonical_json().into_bytes();
+                let bytes = arg
+                    .try_to_canonical_json()
+                    .map_err(|_| {
+                        (
+                            FailureCode::Budget,
+                            "request body exceeds JSON serialization depth",
+                        )
+                    })?
+                    .into_bytes();
                 if bytes.len() > limit {
                     return Err((FailureCode::Budget, "request body exceeds max_body_bytes"));
                 }
@@ -1185,7 +1302,15 @@ fn build_normalized_request(
                 let Some(field_val) = arg.get(field_name) else {
                     return Err((FailureCode::Protocol, "missing required request body field"));
                 };
-                let bytes = field_val.to_canonical_json().into_bytes();
+                let bytes = field_val
+                    .try_to_canonical_json()
+                    .map_err(|_| {
+                        (
+                            FailureCode::Budget,
+                            "request body exceeds JSON serialization depth",
+                        )
+                    })?
+                    .into_bytes();
                 if bytes.len() > limit {
                     return Err((FailureCode::Budget, "request body exceeds max_body_bytes"));
                 }
@@ -1868,5 +1993,256 @@ mod tests {
         );
         let err = parse_json(std::str::from_utf8(eng.output()).unwrap()).unwrap();
         assert_eq!(err.get("code"), Some(&JsonValue::Str("unavailable".into())));
+    }
+
+    #[test]
+    fn staged_response_headers_via_c_abi_helper_support_status_header_and_clear() {
+        let plan = r#"{
+            "schema_version": 2,
+            "ops": [
+                {
+                    "op_id": 0,
+                    "method": "POST",
+                    "path_template": "/api/invoke",
+                    "response_envelope": {
+                        "payload_path": ["envelope"],
+                        "body_path": ["envelope", "data"],
+                        "status_header": "x-upstream-status"
+                    },
+                    "status_variants": [
+                        { "status": 200, "variant": "Status200" },
+                        { "status": 404, "variant": "Status404" }
+                    ]
+                }
+            ]
+        }"#;
+
+        let mut eng = GatewayEngine::new();
+        load_plan(&mut eng, plan);
+
+        // Staging headers while Idle must fail closed with ERR_BAD_STATE.
+        let hdr_len = eng
+            .set_input_bytes(br#"[["x-upstream-status","200"]]"#)
+            .expect("set hdr");
+        assert_eq!(eng.set_response_headers_from_input(hdr_len), ERR_BAD_STATE);
+
+        // Start op, stage response headers (mixed case + outer whitespace), then invoke `on_response_from_input`.
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+        let hdr_len = eng
+            .set_input_bytes(
+                br#"[["content-type","application/json"],["X-Upstream-Status"," 404 "]]"#,
+            )
+            .expect("set hdr");
+        assert_eq!(eng.set_response_headers_from_input(hdr_len), STATUS_OK);
+        let body_len = eng
+            .set_input_bytes(br#"{"envelope":{"data":{"missing":"rec-7"}}}"#)
+            .expect("set body");
+        assert_eq!(
+            eng.on_response_from_input(200, body_len),
+            STATUS_COMPLETE_OK
+        );
+        assert_eq!(
+            std::str::from_utf8(eng.output()).unwrap(),
+            r#"{"tag":"Status404","value":{"missing":"rec-7"}}"#
+        );
+
+        // Next invocation without staging headers MUST NOT see previously staged headers (fails closed as protocol).
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+        let body_len = eng
+            .set_input_bytes(br#"{"envelope":{"data":{"ok":true}}}"#)
+            .expect("set body");
+        assert_eq!(
+            eng.on_response_from_input(200, body_len),
+            STATUS_COMPLETE_ERR
+        );
+        let err = parse_json(std::str::from_utf8(eng.output()).unwrap()).unwrap();
+        assert_eq!(err.get("code"), Some(&JsonValue::Str("protocol".into())));
+
+        // Staged headers are also cleared on a new `start_from_input` and reject malformed JSON / non-UTF-8 / over-limit arrays.
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+        let bad_utf8_len = eng.set_input_bytes(&[0xFF, 0xFE]).expect("set bad utf8");
+        assert_eq!(eng.set_response_headers_from_input(bad_utf8_len), ERR_UTF8);
+        for bad_hdr_json in [
+            b"{}".as_slice(),
+            b"[123]".as_slice(),
+            br#"[["only-one"]]"#.as_slice(),
+            br#"[["k",42]]"#.as_slice(),
+            b"not-json".as_slice(),
+        ] {
+            let len = eng.set_input_bytes(bad_hdr_json).expect("set bad hdr");
+            assert_eq!(
+                eng.set_response_headers_from_input(len),
+                ERR_BAD_INPUT_LEN,
+                "must reject malformed headers {bad_hdr_json:?}"
+            );
+        }
+
+        // Stage valid header, then restart op without calling on_response -> staged header must be cleared.
+        let valid_len = eng
+            .set_input_bytes(br#"[["x-upstream-status","200"]]"#)
+            .expect("set valid hdr");
+        assert_eq!(eng.set_response_headers_from_input(valid_len), STATUS_OK);
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+        let body_len = eng
+            .set_input_bytes(br#"{"envelope":{"data":{"ok":true}}}"#)
+            .expect("set body");
+        assert_eq!(
+            eng.on_response_from_input(200, body_len),
+            STATUS_COMPLETE_ERR
+        );
+        let err = parse_json(std::str::from_utf8(eng.output()).unwrap()).unwrap();
+        assert_eq!(err.get("code"), Some(&JsonValue::Str("protocol".into())));
+    }
+
+    #[test]
+    fn staged_response_headers_respect_complete_profile_vs_bounded_v1_limits() {
+        fn build_headers_json(count: usize, extra_value_padding: usize) -> String {
+            let mut out = String::with_capacity(count * 32 + extra_value_padding + 64);
+            out.push_str(r#"[["x-upstream-status","200"]"#);
+            for i in 1..count {
+                out.push_str(r#",["x-h-"#);
+                push_u64(&mut out, i as u64);
+                out.push_str(r#"","v"#);
+                if i == 1 && extra_value_padding > 0 {
+                    for _ in 0..extra_value_padding {
+                        out.push('a');
+                    }
+                }
+                out.push_str(r#""]"#);
+            }
+            out.push(']');
+            out
+        }
+
+        // Bounded v1 plan enforces MAX_STAGED_RESPONSE_HEADERS (1024).
+        let bounded_plan = r#"{
+            "version": 1,
+            "ops": [{
+                "op_id": 0,
+                "method": "GET",
+                "path_template": "/bounded"
+            }]
+        }"#;
+        let mut eng = GatewayEngine::new();
+        load_plan(&mut eng, bounded_plan);
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+
+        let ok_1024 = build_headers_json(MAX_STAGED_RESPONSE_HEADERS, 0);
+        let len_1024 = eng.set_input_bytes(ok_1024.as_bytes()).expect("set 1024");
+        assert_eq!(eng.set_response_headers_from_input(len_1024), STATUS_OK);
+
+        let over_1025 = build_headers_json(MAX_STAGED_RESPONSE_HEADERS + 1, 0);
+        let len_1025 = eng.set_input_bytes(over_1025.as_bytes()).expect("set 1025");
+        assert_eq!(
+            eng.set_response_headers_from_input(len_1025),
+            ERR_LIMIT_EXCEEDED
+        );
+
+        // Complete-profile v2 plan allows >1024 headers and >1 MiB staged header payloads,
+        // and enforces COMPLETE_MAX_STAGED_RESPONSE_HEADERS with ERR_LIMIT_EXCEEDED.
+        let complete_plan = r#"{
+            "schema_version": 2,
+            "ops": [{
+                "op_id": 0,
+                "method": "GET",
+                "path_template": "/complete",
+                "max_response_bytes": 0,
+                "response_envelope": {
+                    "status_header": "x-upstream-status"
+                },
+                "status_variants": [{ "status": 200, "variant": "Ok" }]
+            }]
+        }"#;
+        load_plan(&mut eng, complete_plan);
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+
+        // >1024 headers AND >1 MiB header value payload succeeds under Complete profile.
+        let complete_hdrs = build_headers_json(1_500, 1_100_000);
+        assert!(complete_hdrs.len() > MAX_INPUT_BYTES);
+        let len_complete = eng
+            .set_input_bytes(complete_hdrs.as_bytes())
+            .expect("set complete headers");
+        assert_eq!(eng.set_response_headers_from_input(len_complete), STATUS_OK);
+        let body_len = eng.set_input_bytes(br#"{"ok":true}"#).expect("set body");
+        assert_eq!(
+            eng.on_response_from_input(200, body_len),
+            STATUS_COMPLETE_OK
+        );
+        assert_eq!(
+            std::str::from_utf8(eng.output()).unwrap(),
+            r#"{"tag":"Ok","value":{"ok":true}}"#
+        );
+
+        // Exceeding COMPLETE_MAX_STAGED_RESPONSE_HEADERS fails closed with ERR_LIMIT_EXCEEDED.
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+        let over_complete = build_headers_json(COMPLETE_MAX_STAGED_RESPONSE_HEADERS + 1, 0);
+        let len_over = eng
+            .set_input_bytes(over_complete.as_bytes())
+            .expect("set over complete headers");
+        assert_eq!(
+            eng.set_response_headers_from_input(len_over),
+            ERR_LIMIT_EXCEEDED
+        );
+    }
+
+    #[test]
+    fn max_depth_32_payload_wrapped_by_request_envelope_and_status_variants_has_no_null_corruption()
+    {
+        // Construct a 32-deep JSON object: outermost `{` at depth 0, innermost `{` at depth 31,
+        // and scalar leaf `"deep-leaf"` at depth == MAX_JSON_DEPTH (32).
+        let mut deep_32 = String::from(r#""deep-leaf""#);
+        for _ in 0..MAX_JSON_DEPTH {
+            deep_32 = format!(r#"{{"d":{deep_32}}}"#);
+        }
+        assert!(parse_json(&deep_32).is_ok());
+        let deep_33 = format!(r#"{{"d":{deep_32}}}"#);
+        assert_eq!(parse_json(&deep_33), Err(JsonError::Limit));
+
+        let plan = r#"{
+            "schema_version": 2,
+            "ops": [{
+                "op_id": 0,
+                "method": "POST",
+                "path_template": "/api/invoke",
+                "request_envelope": {
+                    "fields": {
+                        "method": { "inner_method": "POST" },
+                        "body": { "inner_body": "arg" }
+                    }
+                },
+                "status_variants": [
+                    { "status": 200, "variant": "Status200" }
+                ],
+                "default_variant": "FallbackVariant"
+            }]
+        }"#;
+        let mut eng = GatewayEngine::new();
+        load_plan(&mut eng, plan);
+
+        // 1. Request envelope wraps 32-deep arg at depth 33 -> ZERO "null" corruption.
+        let (rc_req, req) = run_start(&mut eng, 0, &deep_32);
+        assert_eq!(rc_req, STATUS_NEED_TRANSPORT);
+        let req_body = extract_req_body(&req);
+        assert_eq!(req_body, format!(r#"{{"body":{deep_32},"method":"POST"}}"#));
+        assert!(!req_body.contains("null"));
+
+        // 2. status_variants wraps 32-deep response at depth 33 -> ZERO "null" corruption.
+        let (rc_200, out_200) = run_response(&mut eng, 200, &[], deep_32.as_bytes());
+        assert_eq!(rc_200, STATUS_COMPLETE_OK);
+        assert_eq!(
+            out_200,
+            format!(r#"{{"tag":"Status200","value":{deep_32}}}"#)
+        );
+        assert!(!out_200.contains("null"));
+
+        // 3. default_variant wraps 32-deep response at depth 33 -> ZERO "null" corruption.
+        assert_eq!(run_start(&mut eng, 0, "{}").0, STATUS_NEED_TRANSPORT);
+        let (rc_def, out_def) = run_response(&mut eng, 201, &[], deep_32.as_bytes());
+        assert_eq!(rc_def, STATUS_COMPLETE_OK);
+        assert_eq!(
+            out_def,
+            format!(r#"{{"tag":"FallbackVariant","value":{deep_32}}}"#)
+        );
+        assert!(!out_def.contains("null"));
     }
 }

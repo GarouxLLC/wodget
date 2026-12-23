@@ -384,6 +384,7 @@ fn capabilities_and_wire_codecs_roundtrip_and_reject_malformed() {
             }],
             vec![],
         ],
+        actor_route_ops: Vec::new(),
     };
     let encoded_ctx = encode_ssr_context(&ctx);
     assert_eq!(decode_ssr_context(&encoded_ctx), Ok(ctx.clone()));
@@ -985,6 +986,7 @@ fn ssr_assets_routes_external_fail_closed_and_csp_style_omission() {
             }],
             vec![],
         ],
+        actor_route_ops: Vec::new(),
     };
 
     let mut ssr_rt = load_runtime(&program, Some(&ctx));

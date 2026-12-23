@@ -10,14 +10,17 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     env, fs,
+    future::Future,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
+    pin::Pin,
     process::{Command as ProcessCommand, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
+    task::{Context, Poll, Wake, Waker},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -33,14 +36,20 @@ use wodget::{
         contract::{Contract as NeutralContract, Limits as NeutralLimits},
         plans as neutral_plans,
     },
-    wasm::{WasmEmitOptions, compile_wasm, compile_wasm_neutral},
+    wasm::{ValueProfile, WasmEmitOptions, compile_wasm, compile_wasm_neutral},
     web::profile::Profile,
 };
 use wodget_ssr::{
-    ApiResponse, ChunkedWriter, ClosureHttpSsrTransport, HttpApiHandler, InProcessActorEngine,
-    InProcessBrokerEngine, InProcessGatewayCapability, SsrBundle, SsrCapabilityRegistry,
-    SsrHttpOutcome, SsrHttpResponse, SsrMediatedFetchRequest, SsrQueryOutcome, SsrQueryRequest,
-    SsrRequest, SsrServerOptions, SsrTransport, sha256_hex, spawn_ssr_server, stream_page,
+    ApiResponse, AsyncSsrCapabilityRegistry, AsyncSsrCredentialMode, AsyncSsrOutput,
+    AsyncSsrRequest, AsyncSsrTransport, AsyncSsrTrustedCapability, AsyncSsrTrustedContext,
+    ChunkedWriter, ClosureCredentialProvider, ClosureHttpSsrTransport, DeclarativeHttpCapability,
+    HttpApiHandler, InProcessActorEngine, InProcessBrokerEngine, InProcessGatewayCapability,
+    PreparedBundle, ServedAsset, SsrBundle, SsrCancellationToken, SsrCapabilityRegistry,
+    SsrConcurrencyLimiter, SsrCredentialMap, SsrHostContext, SsrHttpOutcome, SsrHttpRequest,
+    SsrHttpResponse, SsrHttpServerConfig, SsrMediatedFetchRequest, SsrPageOptions, SsrQueryOutcome,
+    SsrQueryRequest, SsrRequest, SsrServerOptions, SsrStreamReport, SsrTransport,
+    SyncCredentialProviderAdapter, TrustedContractKey, VecAsyncOutput, WasmCapGuard,
+    WasmCapabilityFactory, sha256_hex, spawn_ssr_server, stream_page, stream_page_prepared_async,
 };
 
 const E2E_APP_SOURCE: &str = r#"
@@ -227,7 +236,20 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+type WasmArtifactKey = (String, String, Vec<String>);
+
 fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]) -> Vec<u8> {
+    static CACHE: OnceLock<Mutex<BTreeMap<WasmArtifactKey, Vec<u8>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let key: WasmArtifactKey = (
+        crate_rel.to_owned(),
+        artifact_name.to_owned(),
+        extra_args.iter().map(|s| (*s).to_owned()).collect(),
+    );
+    if let Some(cached) = cache.lock().unwrap().get(&key) {
+        return cached.clone();
+    }
+
     let root = repo_root();
     let manifest_path = root.join(crate_rel).join("Cargo.toml");
     let mut cmd = ProcessCommand::new("cargo");
@@ -255,7 +277,10 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
         .join("wasm32-unknown-unknown")
         .join("release")
         .join(artifact_name);
-    fs::read(&wasm_path).unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()))
+    let bytes =
+        fs::read(&wasm_path).unwrap_or_else(|e| panic!("read {}: {e}", wasm_path.display()));
+    cache.lock().unwrap().insert(key, bytes.clone());
+    bytes
 }
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -4024,8 +4049,7 @@ app "Neutral SSR E2E" {
     status_cap.trust = "direct_broker".to_owned();
     ssr_bundle.manifest_json = serde_json::to_string_pretty(&ssr_bundle.manifest).unwrap();
 
-    let bundle = Arc::new(ssr_bundle);
-    let api_origin_id = bundle.manifest.origins[&api_origin];
+    let api_origin_id = ssr_bundle.manifest.origins[&api_origin];
 
     // 3. Configure SSR capability registry:
     //    - Register `notes.gateway` (`InProcessGatewayCapability` pinned to `gateway_wasm` digest)
@@ -4140,19 +4164,20 @@ app "Neutral SSR E2E" {
         }
     }));
 
-    // External strict-CSP ES module that mounts `dom-shell.mjs` with browser capabilities
-    // matching the manifest pins + invocation counters to prove zero double-execution!
+    // External strict-CSP ES module served natively under `asset_base` via `SsrPageOptions`
+    // (ZERO HTML rewriting, ZERO inline scripts) that mounts `dom-shell.mjs` with browser
+    // capabilities matching the manifest pins + invocation counters to prove zero double-execution!
     let boot_neutral_mjs = format!(
-        r#"import {{ mount }} from '/dom-shell.mjs';
+        r#"import {{ mount }} from './dom-shell.mjs';
 
 globalThis.__TRUSTED_JS_INVOKES__ = 0;
 
-const capResp = await fetch('/gateway_capability_wasm.wasm', {{ cache: 'no-store' }});
+const capResp = await fetch(new URL('./gateway_capability_wasm.wasm', import.meta.url), {{ cache: 'no-store' }});
 const capBytes = new Uint8Array(await capResp.arrayBuffer());
 const root = document.getElementById('app');
 
 const handle = await mount(root, {{
-  config: '/manifest.json',
+  config: './manifest.json',
   disableAmbientFetch: true,
   capabilities: {{
     'notes.gateway': {{
@@ -4193,196 +4218,38 @@ globalThis.__WODGET_WASM__ = handle;
         layout_plan_json = layout_gw_plan,
     );
 
-    // Streaming per-chunk writer that rewrites only the autostart flag and boot module URL
-    // on each flushed SSR chunk before forwarding live into HTTP `Transfer-Encoding: chunked`.
-    struct ChunkRewriteWriter<W: Write> {
-        inner: ChunkedWriter<W>,
-        buf: Vec<u8>,
-        chunks_written: usize,
-    }
-    impl<W: Write> ChunkRewriteWriter<W> {
-        fn new(w: W) -> Self {
-            Self {
-                inner: ChunkedWriter::new(w),
-                buf: Vec::new(),
-                chunks_written: 0,
-            }
-        }
-        fn finish(mut self) -> std::io::Result<usize> {
-            self.flush()?;
-            self.inner.finish()?;
-            Ok(self.chunks_written)
-        }
-    }
-    impl<W: Write> Write for ChunkRewriteWriter<W> {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.buf.extend_from_slice(data);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            if !self.buf.is_empty() {
-                let raw = String::from_utf8(std::mem::take(&mut self.buf)).map_err(|e| {
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string())
-                })?;
-                let wired = raw
-                    .replace(
-                        "data-wodget-autostart=\"true\"",
-                        "data-wodget-autostart=\"false\"",
-                    )
-                    .replace(
-                        "<script type=\"module\" src=\"/dom-shell.mjs\"></script>",
-                        "<script type=\"module\" src=\"/boot-neutral.mjs\"></script>",
-                    );
-                self.inner.write_all(wired.as_bytes())?;
-                self.inner.flush()?;
-                self.chunks_written += 1;
-            }
-            Ok(())
-        }
-    }
+    ssr_bundle.assets.insert(
+        "boot-neutral.mjs".to_owned(),
+        ServedAsset {
+            bytes: boot_neutral_mjs.into_bytes(),
+            mime: "text/javascript; charset=utf-8".to_owned(),
+        },
+    );
+    let bundle = Arc::new(ssr_bundle);
 
-    // 4. Spawn a loopback SSR server that streams live `Transfer-Encoding: chunked` HTML
-    //    from `stream_page` with `ssr_caps` + `ssr_transport` and loads `/boot-neutral.mjs`
-    //    (strict CSP `script-src 'self'`, zero inline scripts!).
+    // 4. Spawn the built-in `wodget-ssr` loopback server using first-class `SsrPageOptions`
+    //    and `SsrHttpServerConfig` (autostart=false, custom external bootstrap_module,
+    //    independent `application_base` & `asset_base`, strict CSP, zero HTML rewriting!).
+    let page_options = SsrPageOptions::new()
+        .with_autostart(false)
+        .with_bootstrap_module("boot-neutral.mjs")
+        .with_application_base("/")
+        .with_asset_base("/assets/neutral-v1/");
     let ssr_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind neutral SSR server");
-    let ssr_port = ssr_listener.local_addr().unwrap().port();
-    let ssr_stop = Arc::new(AtomicBool::new(false));
-    let ssr_stop_c = Arc::clone(&ssr_stop);
-    let streamed_chunks = Arc::new(AtomicUsize::new(0));
-    let streamed_chunks_srv = Arc::clone(&streamed_chunks);
-    let bundle_srv = Arc::clone(&bundle);
-    let boot_srv = Arc::new(boot_neutral_mjs);
-    let caps_srv = Arc::clone(&ssr_caps);
-    let transport_srv = Arc::clone(&ssr_transport);
-    thread::spawn(move || {
-        for stream in ssr_listener.incoming() {
-            if ssr_stop_c.load(Ordering::SeqCst) {
-                break;
-            }
-            let Ok(mut stream) = stream else { continue };
-            let bundle = Arc::clone(&bundle_srv);
-            let boot_mjs = Arc::clone(&boot_srv);
-            let caps = Arc::clone(&caps_srv);
-            let transport = Arc::clone(&transport_srv);
-            let streamed_chunks = Arc::clone(&streamed_chunks_srv);
-            thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-                let mut head = Vec::new();
-                let mut buf = [0u8; 1024];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let Ok(n) = stream.read(&mut buf) else { return };
-                    if n == 0 {
-                        return;
-                    }
-                    head.extend_from_slice(&buf[..n]);
-                }
-                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-                let req_str = String::from_utf8_lossy(&head[..head_end]);
-                let target = req_str
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or("/");
-                let (path, query) = target.split_once('?').unwrap_or((target, ""));
-
-                if path == "/" {
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: private, no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
-                        bundle.csp
-                    );
-                    let _ = stream.flush();
-                    let mut chunk_writer = ChunkRewriteWriter::new(&mut stream);
-                    let mut actor = InProcessActorEngine::new();
-                    let mut broker = InProcessBrokerEngine::new();
-                    let req = SsrRequest::new("/", query)
-                        .with_deadline_ms(1_500)
-                        .with_capabilities(Arc::clone(&caps));
-                    let rep = stream_page(
-                        &bundle,
-                        &req,
-                        &mut actor,
-                        &mut broker,
-                        Arc::clone(&transport),
-                        &mut chunk_writer,
-                    )
-                    .expect("stream neutral SSR HTML");
-                    let flushed = chunk_writer.finish().expect("finish chunked SSR stream");
-                    streamed_chunks.store(flushed, Ordering::SeqCst);
-                    assert_eq!(
-                        rep.queries_completed, 3,
-                        "notes + profile + direct_status on SSR: {rep:?}"
-                    );
-                    assert_eq!(
-                        rep.queries_deferred, 1,
-                        "unregistered thirdparty.layout deferred: {rep:?}"
-                    );
-                    assert_eq!(rep.mutations_deferred, 0);
-                    return;
-                }
-
-                let (status, mime, body): (&str, &str, Vec<u8>) = if path == "/boot-neutral.mjs" {
-                    (
-                        "200 OK",
-                        "text/javascript; charset=utf-8",
-                        boot_mjs.as_bytes().to_vec(),
-                    )
-                } else if path == "/dom-shell.mjs" {
-                    (
-                        "200 OK",
-                        "text/javascript; charset=utf-8",
-                        bundle.dom_shell_mjs.as_bytes().to_vec(),
-                    )
-                } else if path == "/stream-swap.mjs" {
-                    (
-                        "200 OK",
-                        "text/javascript; charset=utf-8",
-                        bundle
-                            .stream_swap_mjs
-                            .as_deref()
-                            .unwrap_or("")
-                            .as_bytes()
-                            .to_vec(),
-                    )
-                } else if path == "/app.css" {
-                    (
-                        "200 OK",
-                        "text/css; charset=utf-8",
-                        bundle.app_css.as_bytes().to_vec(),
-                    )
-                } else if path == "/app.wir" {
-                    (
-                        "200 OK",
-                        "application/octet-stream",
-                        bundle.wir_bytes.clone().unwrap_or_default(),
-                    )
-                } else if path == "/manifest.json" {
-                    (
-                        "200 OK",
-                        "application/json; charset=utf-8",
-                        bundle.manifest_json.as_bytes().to_vec(),
-                    )
-                } else if let Some(name) = path.strip_prefix('/')
-                    && let Some(bytes) = bundle.wasm_files.get(name)
-                {
-                    ("200 OK", "application/wasm", bytes.clone())
-                } else {
-                    ("404 Not Found", "text/plain", b"Not found".to_vec())
-                };
-
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: private, no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
-                    body.len(),
-                    bundle.csp
-                );
-                let _ = stream.write_all(&body);
-            });
-        }
-    });
+    let srv = spawn_ssr_server(
+        Arc::clone(&bundle),
+        ssr_listener,
+        SsrHttpServerConfig::from(SsrServerOptions {
+            deadline_ms: 1_500,
+            transport: ssr_transport as Arc<dyn SsrTransport>,
+            api_handler: None,
+            host_context_factory: None,
+            capabilities: Some(Arc::clone(&ssr_caps)),
+        })
+        .with_page_options(page_options),
+    )
+    .expect("spawn neutral SSR server");
+    let ssr_origin = srv.origin();
 
     // 5. Launch real headless Chromium and verify live chunked hydration, zero double-execution,
     //    deferred third-party WASM execution, post-hydration interactive `confined_wasm` mutation,
@@ -4417,10 +4284,7 @@ globalThis.__WODGET_WASM__ = handle;
         cdp.call("Runtime.enable", json!({}))?;
         cdp.call("Log.enable", json!({}))?;
 
-        cdp.call(
-            "Page.navigate",
-            json!({ "url": format!("http://127.0.0.1:{ssr_port}/") }),
-        )?;
+        cdp.call("Page.navigate", json!({ "url": format!("{ssr_origin}/") }))?;
 
         // Wait for hydration AND deferred third-party WASM capability (`compute_layout`) to finish.
         wait_until(
@@ -4432,11 +4296,29 @@ globalThis.__WODGET_WASM__ = handle;
         // Pause briefly to guarantee no delayed redundant fetch fires after hydration.
         thread::sleep(Duration::from_millis(200));
 
-        assert!(
-            streamed_chunks.load(Ordering::SeqCst) >= 3,
-            "expected multi-chunk HTTP streaming (>=3 chunks), got {}",
-            streamed_chunks.load(Ordering::SeqCst)
+        // Verify first-class `SsrPageOptions` shell attributes & zero inline executable scripts.
+        let shell_meta = cdp.eval_json(
+            "({ \
+                autostart: document.documentElement.dataset.wodgetAutostart, \
+                appBase: document.documentElement.dataset.appBase, \
+                assetBase: document.documentElement.dataset.wodgetAssetBase, \
+                bootScript: Array.from(document.querySelectorAll('script[type=\"module\"]')).map((s) => s.getAttribute('src')), \
+                inlineExecScripts: Array.from(document.querySelectorAll('script')).filter((s) => s.type !== 'application/json' && (!s.src || (s.textContent || '').trim().length > 0)).length \
+            })",
+        )?;
+        assert_eq!(shell_meta["autostart"], json!("false"), "{shell_meta}");
+        assert_eq!(shell_meta["appBase"], json!("/"), "{shell_meta}");
+        assert_eq!(
+            shell_meta["assetBase"],
+            json!("/assets/neutral-v1/"),
+            "{shell_meta}"
         );
+        assert_eq!(
+            shell_meta["bootScript"],
+            json!(["/assets/neutral-v1/boot-neutral.mjs"]),
+            "{shell_meta}"
+        );
+        assert_eq!(shell_meta["inlineExecScripts"], json!(0), "{shell_meta}");
 
         let hydrated_state = cdp.eval_json(
             "({ \
@@ -4548,8 +4430,7 @@ globalThis.__WODGET_WASM__ = handle;
         Ok(())
     })();
 
-    ssr_stop.store(true, Ordering::SeqCst);
-    let _ = TcpStream::connect(("127.0.0.1", ssr_port));
+    drop(srv);
     api_stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", api_port));
     let _ = child.kill();
@@ -4559,4 +4440,3328 @@ globalThis.__WODGET_WASM__ = handle;
     if let Err(err) = res {
         panic!("Chromium provider-neutral SSR test failed: {err}");
     }
+}
+
+// ============================================================================
+// Executor-Agnostic Async Helpers for Sec. 13 E2E & Sec. 14 Local Benchmark
+// ============================================================================
+
+fn block_on_std<F: Future>(fut: F) -> F::Output {
+    struct CondWaker {
+        ready: Mutex<bool>,
+        cv: Condvar,
+    }
+    impl Wake for CondWaker {
+        fn wake(self: Arc<Self>) {
+            *self.ready.lock().unwrap() = true;
+            self.cv.notify_one();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.ready.lock().unwrap() = true;
+            self.cv.notify_one();
+        }
+    }
+
+    let state = Arc::new(CondWaker {
+        ready: Mutex::new(true),
+        cv: Condvar::new(),
+    });
+    let waker = Waker::from(Arc::clone(&state));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = std::pin::pin!(fut);
+
+    loop {
+        *state.ready.lock().unwrap() = false;
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(out) => return out,
+            Poll::Pending => {
+                let mut ready = state.ready.lock().unwrap();
+                while !*ready {
+                    ready = state.cv.wait(ready).unwrap();
+                }
+            }
+        }
+    }
+}
+
+struct AsyncGate {
+    open: AtomicBool,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl AsyncGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            open: AtomicBool::new(false),
+            wakers: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn release(&self) {
+        if !self.open.swap(true, Ordering::AcqRel) {
+            let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
+            for w in wakers {
+                w.wake();
+            }
+        }
+    }
+
+    async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            if self.open.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            let mut guard = self.wakers.lock().unwrap();
+            if self.open.load(Ordering::Acquire) {
+                return Poll::Ready(());
+            }
+            if !guard.iter().any(|w| w.will_wake(cx.waker())) {
+                guard.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+struct AsyncBarrier {
+    target: usize,
+    arrived: AtomicUsize,
+    wakers: Mutex<Vec<Waker>>,
+}
+
+impl AsyncBarrier {
+    fn new(target: usize) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            arrived: AtomicUsize::new(0),
+            wakers: Mutex::new(Vec::new()),
+        })
+    }
+
+    async fn arrive_and_wait(&self) {
+        let prev = self.arrived.fetch_add(1, Ordering::AcqRel);
+        if prev + 1 >= self.target {
+            let wakers = std::mem::take(&mut *self.wakers.lock().unwrap());
+            for w in wakers {
+                w.wake();
+            }
+            return;
+        }
+        std::future::poll_fn(|cx| {
+            if self.arrived.load(Ordering::Acquire) >= self.target {
+                return Poll::Ready(());
+            }
+            let mut guard = self.wakers.lock().unwrap();
+            if self.arrived.load(Ordering::Acquire) >= self.target {
+                return Poll::Ready(());
+            }
+            if !guard.iter().any(|w| w.will_wake(cx.waker())) {
+                guard.push(cx.waker().clone());
+            }
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+struct AsyncSleepFuture {
+    done: Arc<AtomicBool>,
+    waker: Arc<Mutex<Option<Waker>>>,
+    started: bool,
+    dur: Duration,
+}
+
+fn async_sleep(dur: Duration) -> AsyncSleepFuture {
+    AsyncSleepFuture {
+        done: Arc::new(AtomicBool::new(false)),
+        waker: Arc::new(Mutex::new(None)),
+        started: false,
+        dur,
+    }
+}
+
+impl Future for AsyncSleepFuture {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if this.done.load(Ordering::Acquire) {
+            return Poll::Ready(());
+        }
+        *this.waker.lock().unwrap() = Some(cx.waker().clone());
+        if !this.started {
+            this.started = true;
+            let done = Arc::clone(&this.done);
+            let waker = Arc::clone(&this.waker);
+            let dur = this.dur;
+            thread::spawn(move || {
+                thread::sleep(dur);
+                done.store(true, Ordering::Release);
+                if let Some(w) = waker.lock().unwrap().take() {
+                    w.wake();
+                }
+            });
+        }
+        if this.done.load(Ordering::Acquire) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+struct ChunkedTcpAsyncOutput {
+    inner: ChunkedWriter<TcpStream>,
+    recorded_html: Vec<u8>,
+    chunk_times: Vec<Instant>,
+    on_first_flush: Option<Box<dyn FnOnce(Instant) + Send>>,
+}
+
+impl ChunkedTcpAsyncOutput {
+    fn new(stream: TcpStream, on_first_flush: Option<Box<dyn FnOnce(Instant) + Send>>) -> Self {
+        Self {
+            inner: ChunkedWriter::new(stream),
+            recorded_html: Vec::new(),
+            chunk_times: Vec::new(),
+            on_first_flush,
+        }
+    }
+
+    fn finish(self) -> std::io::Result<(Vec<u8>, Vec<Instant>)> {
+        let _ = self.inner.finish()?;
+        Ok((self.recorded_html, self.chunk_times))
+    }
+}
+
+impl AsyncSsrOutput for ChunkedTcpAsyncOutput {
+    fn write_chunk<'a>(
+        &'a mut self,
+        chunk: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        self.recorded_html.extend_from_slice(&chunk);
+        let res = self.inner.write_all(&chunk);
+        Box::pin(async move { res })
+    }
+
+    fn flush<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>> {
+        let res = self.inner.flush();
+        let now = Instant::now();
+        self.chunk_times.push(now);
+        if let Some(cb) = self.on_first_flush.take() {
+            cb(now);
+        }
+        Box::pin(async move { res })
+    }
+}
+
+// ============================================================================
+// Sec. 13: Product-Neutral Orders & Inventory Full End-to-End Compatibility
+// Fixture & All 15 Real-Chromium Assertions
+// ============================================================================
+
+struct OrdersDeploymentCompiled {
+    prepared: PreparedBundle,
+    binding_digest: String,
+    plan_digests: BTreeMap<String, String>,
+}
+
+fn compile_orders_inventory_deployment(
+    revision_tag: &str,
+    api_origin: &str,
+    actor_wasm: &[u8],
+    broker_wasm: &[u8],
+    bootstrap_mjs: String,
+    host_theme_css: &str,
+) -> OrdersDeploymentCompiled {
+    let app_source = format!(
+        r#"
+app "Orders & Inventory {revision_tag}" {{
+  layout shell;
+
+  record Empty {{}}
+  record OrderParam {{ id: text; }}
+  union AppRoute {{ Dashboard; OrderDetail(OrderParam); }}
+  record RouteLocation {{ route: option<AppRoute>; }}
+
+  record OrderItem {{ id: text; title: text; qty: number; }}
+  record OrdersList {{ viewer: text; lead_id: text; items: list<OrderItem>; }}
+  record Problem {{ code: text; detail: text; }}
+  union OrdersReply {{ Status200(OrdersList); DefaultResponse(Problem); }}
+
+  record InventorySummary {{ warehouse_count: number; available_units: number; }}
+  union InventoryReply {{ Status200(InventorySummary); DefaultResponse(Problem); }}
+
+  record WarehouseStatus {{ state: text; region: text; }}
+  union WarehouseReply {{ Status200(WarehouseStatus); DefaultResponse(Problem); }}
+
+  record OrderDetailRec {{ id: text; summary: text; }}
+  union OrderDetailReply {{
+    Status200(OrderDetailRec);
+    Status404(Problem);
+    Status409(Problem);
+    DefaultResponse(Problem);
+  }}
+
+  record AuditReq {{ order_id: text; }}
+  record AuditTrail {{ order_id: text; note: text; }}
+  union AuditReply {{ Status200(AuditTrail); DefaultResponse(Problem); }}
+
+  record RestockReq {{ order_id: text; delta: number; }}
+  record RestockOk {{ order_id: text; new_qty: number; }}
+  union RestockReply {{
+    Status200(RestockOk);
+    Status409(Problem);
+    DefaultResponse(Problem);
+  }}
+
+  record PrefsRes {{ theme: text; density: text; }}
+  union PrefsReply {{ Status200(PrefsRes); DefaultResponse(Problem); }}
+
+  capability watch_route stream(Empty) -> RouteLocation;
+  capability push_route mutation(AppRoute) -> RouteLocation;
+  capability list_orders query(text) -> OrdersReply;
+  capability inventory_summary query(text) -> InventoryReply;
+  capability warehouse_status query(text) -> WarehouseReply;
+  capability lookup_missing_order query(text) -> OrderDetailReply;
+  capability order_audit_trail query(AuditReq) -> AuditReply;
+  capability submit_restock mutation(RestockReq) -> RestockReply;
+  capability browser_workspace_prefs query(text) -> PrefsReply;
+
+  fn route_title(r: AppRoute) -> text = match (r) {{
+    Dashboard => "Dashboard";
+    OrderDetail(p) => "Order Detail: " + p.id;
+  }};
+
+  fn orders_lead(r: OrdersReply) -> text = match (r) {{
+    Status200(o) => o.lead_id;
+    DefaultResponse(_p) => "";
+  }};
+
+  fn orders_viewer(r: OrdersReply) -> text = match (r) {{
+    Status200(o) => o.viewer;
+    DefaultResponse(_p) => "unknown";
+  }};
+
+  fn orders_items(r: OrdersReply) -> list<OrderItem> = match (r) {{
+    Status200(o) => o.items;
+    DefaultResponse(_p) => OrdersList {{ viewer: "", lead_id: "", items: [] }}.items;
+  }};
+
+  fn inventory_warehouses(r: InventoryReply) -> number = match (r) {{
+    Status200(s) => s.warehouse_count;
+    DefaultResponse(_p) => 0;
+  }};
+
+  fn inventory_units(r: InventoryReply) -> number = match (r) {{
+    Status200(s) => s.available_units;
+    DefaultResponse(_p) => 0;
+  }};
+
+  fn warehouse_label(r: WarehouseReply) -> text = match (r) {{
+    Status200(w) => w.state + ":" + w.region;
+    DefaultResponse(p) => "WH_ERR:" + p.code;
+  }};
+
+  fn missing_label(r: OrderDetailReply) -> text = match (r) {{
+    Status200(d) => "FOUND:" + d.id;
+    Status404(p) => "MISSING_404:" + p.code + ":" + p.detail;
+    Status409(p) => "CONFLICT_409:" + p.code + ":" + p.detail;
+    DefaultResponse(p) => "DEFAULT:" + p.code + ":" + p.detail;
+  }};
+
+  fn audit_label(r: AuditReply) -> text = match (r) {{
+    Status200(a) => a.order_id + ":" + a.note;
+    DefaultResponse(p) => "AUDIT_ERR:" + p.code;
+  }};
+
+  fn restock_label(r: RestockReply) -> text = match (r) {{
+    Status200(ok) => "RESTOCKED:" + ok.order_id;
+    Status409(p) => "RESTOCK_CONFLICT:" + p.code;
+    DefaultResponse(p) => "RESTOCK_DEFAULT:" + p.code;
+  }};
+
+  fn restock_qty(r: RestockReply) -> number = match (r) {{
+    Status200(ok) => ok.new_qty;
+    Status409(_p) => 0;
+    DefaultResponse(_p) => 0;
+  }};
+
+  fn prefs_label(r: PrefsReply) -> text = match (r) {{
+    Status200(p) => p.theme + ":" + p.density;
+    DefaultResponse(e) => "PREFS_ERR:" + e.code;
+  }};
+
+  style {{
+    body {{ font-family: system-ui, sans-serif; margin: 0; padding: 16px; }}
+    .shell {{ max-width: 840px; margin: 0 auto; display: grid; gap: 10px; }}
+  }}
+
+  actor console {{
+    uses watch_route, push_route, list_orders, inventory_summary, warehouse_status,
+         lookup_missing_order, order_audit_trail, submit_restock, browser_workspace_prefs;
+
+    state restock_status: text = "idle";
+    state restock_new_qty: number = 0;
+    resource location: RouteLocation = watch_route(Empty {{}});
+    derive current_route: AppRoute = value_or(value_or(location.data, RouteLocation {{ route: null }}).route, AppRoute::Dashboard());
+
+    resource orders: OrdersReply = list_orders("active");
+    resource inventory: InventoryReply = inventory_summary("all");
+    resource warehouse: WarehouseReply = warehouse_status("primary");
+    resource missing: OrderDetailReply = lookup_missing_order("ord-missing");
+    resource audit: AuditReply = order_audit_trail(AuditReq {{
+      order_id: orders_lead(value_or(orders.data, OrdersReply::DefaultResponse(Problem {{ code: "", detail: "" }})))
+    }}) when has_value(orders.data);
+    resource prefs: PrefsReply = browser_workspace_prefs("workspace");
+
+    action go_dashboard() {{
+      await push_route(AppRoute::Dashboard());
+    }}
+
+    action go_order_99() {{
+      await push_route(AppRoute::OrderDetail(OrderParam {{ id: "ord-99" }}));
+    }}
+
+    action refresh_missing() {{
+      refresh missing;
+    }}
+
+    action do_restock() {{
+      let res = await submit_restock(RestockReq {{ order_id: "ord-42", delta: 25 }});
+      set restock_status = restock_label(res);
+      set restock_new_qty = restock_qty(res);
+    }}
+
+    view {{
+      <section class="orders-console">
+        <h1 class="deploy-heading">Orders &amp; Inventory [{revision_tag}]</h1>
+        <p class="route-title">{{route_title(current_route)}}</p>
+        <div class="nav-row">
+          <button class="nav-dashboard-btn" on:click={{go_dashboard()}}>Dashboard</button>
+          <button class="nav-order99-btn" on:click={{go_order_99()}}>Order 99</button>
+          <button class="restock-btn" on:click={{do_restock()}}>Restock</button>
+          <button class="refresh-missing-btn" on:click={{refresh_missing()}}>Recheck Missing</button>
+        </div>
+        <p class="restock-status">{{restock_status}}:{{restock_new_qty}}</p>
+
+        {{#if has_value(orders.data)}}
+          <p class="viewer-label">{{orders_viewer(value_or(orders.data, OrdersReply::DefaultResponse(Problem {{ code: "", detail: "" }})))}}</p>
+          <ul class="orders-list">
+            {{#each orders_items(value_or(orders.data, OrdersReply::DefaultResponse(Problem {{ code: "", detail: "" }}))) as item key item.id}}
+              <li class="order-item">{{item.id}}:{{item.title}}</li>
+            {{/each}}
+          </ul>
+        {{:else}}
+          <p class="orders-loading">Loading orders...</p>
+        {{/if}}
+
+        {{#if has_value(inventory.data)}}
+          <p class="inventory-ok">Warehouses:{{inventory_warehouses(value_or(inventory.data, InventoryReply::DefaultResponse(Problem {{ code: "", detail: "" }})))}}:Units:{{inventory_units(value_or(inventory.data, InventoryReply::DefaultResponse(Problem {{ code: "", detail: "" }})))}}</p>
+        {{:else}}
+          <p class="inventory-loading">Loading inventory...</p>
+        {{/if}}
+
+        {{#if has_value(warehouse.data)}}
+          <p class="warehouse-ok">{{warehouse_label(value_or(warehouse.data, WarehouseReply::DefaultResponse(Problem {{ code: "", detail: "" }})))}}</p>
+        {{:else}}
+          <p class="warehouse-loading">Loading warehouse...</p>
+        {{/if}}
+
+        {{#if has_value(missing.data)}}
+          <p class="missing-status-404">{{missing_label(value_or(missing.data, OrderDetailReply::DefaultResponse(Problem {{ code: "", detail: "" }})))}}</p>
+        {{:else}}
+          <p class="missing-loading">Checking missing order...</p>
+        {{/if}}
+
+        {{#if has_value(audit.data)}}
+          <p class="audit-ok">{{audit_label(value_or(audit.data, AuditReply::DefaultResponse(Problem {{ code: "", detail: "" }})))}}</p>
+        {{:else}}
+          <p class="audit-loading">Loading audit trail...</p>
+        {{/if}}
+
+        {{#if has_value(prefs.data)}}
+          <p class="prefs-ok">{{prefs_label(value_or(prefs.data, PrefsReply::DefaultResponse(Problem {{ code: "", detail: "" }})))}}</p>
+        {{:else}}
+          <p class="prefs-pending">Preferences pending hydration...</p>
+        {{/if}}
+      </section>
+    }}
+  }}
+}}
+"#
+    );
+
+    let inv_plan = json!({
+        "schema_version": 1,
+        "family": "invocation",
+        "audience": "current_invocation",
+        "destination": "host:invocation"
+    });
+    let inv_digest = sha256_hex(&serde_json::to_vec(&inv_plan).unwrap());
+
+    let mut checked_plans = BTreeMap::new();
+    let mut plan_digests = BTreeMap::new();
+    let mut register_v2_plan = |op_name: &str, rules: Value| -> String {
+        let plan_json = json!({
+            "schema_version": 2,
+            "family": "transport",
+            "audience": format!("orders-api-{op_name}"),
+            "destination": api_origin,
+            "transport": {
+                "origin": api_origin,
+                "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "invoke"}],
+                "query": {},
+                "method": "POST",
+                "headers": {
+                    "content-type": { "kind": "fixed", "value": "application/json" },
+                    "x-operation": { "kind": "fixed", "value": op_name }
+                },
+                "credential_headers": {
+                    "x-session-proof": 128,
+                    "x-application-binding": 1024
+                },
+                "credentials": "omit",
+                "request_bytes": 0,
+                "response_bytes": 0,
+                "deadline_ms": 15000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": rules
+                }
+            }
+        });
+        let checked = neutral_plans::parse(&plan_json.to_string()).expect("parse v2 plan");
+        let digest = checked.digest().to_owned();
+        checked_plans.insert(digest.clone(), checked);
+        plan_digests.insert(op_name.to_owned(), digest.clone());
+        digest
+    };
+
+    let ok_default_rules = json!([
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "200" },
+            "verdict": "applied",
+            "completion": { "tag": "ok", "variant": "Status200" }
+        },
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "500" },
+            "verdict": "indeterminate",
+            "completion": { "tag": "ok", "variant": "DefaultResponse" }
+        }
+    ]);
+    let missing_rules = json!([
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "200" },
+            "verdict": "applied",
+            "completion": { "tag": "ok", "variant": "Status200" }
+        },
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "404" },
+            "verdict": "indeterminate",
+            "completion": { "tag": "ok", "variant": "Status404" }
+        },
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "409" },
+            "verdict": "indeterminate",
+            "completion": { "tag": "ok", "variant": "Status409" }
+        },
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "418" },
+            "verdict": "indeterminate",
+            "completion": { "tag": "ok", "variant": "DefaultResponse" }
+        }
+    ]);
+    let restock_rules = json!([
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "200" },
+            "verdict": "applied",
+            "completion": { "tag": "ok", "variant": "Status200" }
+        },
+        {
+            "status": 200,
+            "body_sha256": null,
+            "headers": { "x-upstream-status": "409" },
+            "verdict": "indeterminate",
+            "completion": { "tag": "ok", "variant": "Status409" }
+        }
+    ]);
+
+    let d_list_orders = register_v2_plan("list_orders", ok_default_rules.clone());
+    let d_inventory = register_v2_plan("inventory_summary", ok_default_rules.clone());
+    let d_warehouse = register_v2_plan("warehouse_status", ok_default_rules.clone());
+    let d_missing = register_v2_plan("lookup_missing_order", missing_rules);
+    let d_audit = register_v2_plan("order_audit_trail", ok_default_rules.clone());
+    let d_restock = register_v2_plan("submit_restock", restock_rules);
+    let d_prefs = register_v2_plan("browser_workspace_prefs", ok_default_rules);
+
+    let transport_ports = vec![
+        json!({"id":"pn.identity","direction":"ingress","family":"identity","schema":{"kind":"text"}}),
+        json!({"id":"pn.completion","direction":"ingress","family":"completion","schema":{"kind":"bool"}}),
+        json!({"id":"request","direction":"egress","family":"transport","schema":{"kind":"text"}}),
+        json!({"id":"response","direction":"ingress","family":"transport","schema":{"kind":"text"}}),
+    ];
+    let make_grants = |op_name: &str, digest: &str| {
+        json!({
+            "pn.identity": {"direction":"ingress","family":"identity","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "pn.completion": {"direction":"ingress","family":"completion","audience":"current_invocation","destination":"host:invocation","plan_digest":&inv_digest},
+            "request": {"direction":"egress","family":"transport","audience":format!("orders-api-{op_name}"),"destination":api_origin,"plan_digest":digest},
+            "response": {"direction":"ingress","family":"transport","audience":format!("orders-api-{op_name}"),"destination":api_origin,"plan_digest":digest}
+        })
+    };
+
+    let raw_contract: NeutralContract = serde_json::from_value(json!({
+        "schema_version": 2,
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "schemas": {
+            "OrderItem": { "kind": "record", "fields": { "id": { "kind": "text" }, "title": { "kind": "text" }, "qty": { "kind": "number" } } },
+            "OrdersList": { "kind": "record", "fields": { "viewer": { "kind": "text" }, "lead_id": { "kind": "text" }, "items": { "kind": "list", "item": { "kind": "named", "name": "OrderItem" } } } },
+            "Problem": { "kind": "record", "fields": { "code": { "kind": "text" }, "detail": { "kind": "text" } } },
+            "OrdersReply": { "kind": "union", "variants": { "Status200": { "kind": "named", "name": "OrdersList" }, "DefaultResponse": { "kind": "named", "name": "Problem" } } },
+            "InventorySummary": { "kind": "record", "fields": { "warehouse_count": { "kind": "number" }, "available_units": { "kind": "number" } } },
+            "InventoryReply": { "kind": "union", "variants": { "Status200": { "kind": "named", "name": "InventorySummary" }, "DefaultResponse": { "kind": "named", "name": "Problem" } } },
+            "WarehouseStatus": { "kind": "record", "fields": { "state": { "kind": "text" }, "region": { "kind": "text" } } },
+            "WarehouseReply": { "kind": "union", "variants": { "Status200": { "kind": "named", "name": "WarehouseStatus" }, "DefaultResponse": { "kind": "named", "name": "Problem" } } },
+            "OrderDetailRec": { "kind": "record", "fields": { "id": { "kind": "text" }, "summary": { "kind": "text" } } },
+            "OrderDetailReply": { "kind": "union", "variants": { "Status200": { "kind": "named", "name": "OrderDetailRec" }, "Status404": { "kind": "named", "name": "Problem" }, "Status409": { "kind": "named", "name": "Problem" }, "DefaultResponse": { "kind": "named", "name": "Problem" } } },
+            "AuditReq": { "kind": "record", "fields": { "order_id": { "kind": "text" } } },
+            "AuditTrail": { "kind": "record", "fields": { "order_id": { "kind": "text" }, "note": { "kind": "text" } } },
+            "AuditReply": { "kind": "union", "variants": { "Status200": { "kind": "named", "name": "AuditTrail" }, "DefaultResponse": { "kind": "named", "name": "Problem" } } },
+            "RestockReq": { "kind": "record", "fields": { "order_id": { "kind": "text" }, "delta": { "kind": "number" } } },
+            "RestockOk": { "kind": "record", "fields": { "order_id": { "kind": "text" }, "new_qty": { "kind": "number" } } },
+            "RestockReply": { "kind": "union", "variants": { "Status200": { "kind": "named", "name": "RestockOk" }, "Status409": { "kind": "named", "name": "Problem" }, "DefaultResponse": { "kind": "named", "name": "Problem" } } },
+            "PrefsRes": { "kind": "record", "fields": { "theme": { "kind": "text" }, "density": { "kind": "text" } } },
+            "PrefsReply": { "kind": "union", "variants": { "Status200": { "kind": "named", "name": "PrefsRes" }, "DefaultResponse": { "kind": "named", "name": "Problem" } } }
+        },
+        "operations": {
+            "list_orders": { "kind": "query", "input": { "kind": "text" }, "output": { "kind": "named", "name": "OrdersReply" }, "ports": &transport_ports, "limits": NeutralLimits::default(), "errors": "host_failure1", "retry": "no_automatic_retry" },
+            "inventory_summary": { "kind": "query", "input": { "kind": "text" }, "output": { "kind": "named", "name": "InventoryReply" }, "ports": &transport_ports, "limits": NeutralLimits::default(), "errors": "host_failure1", "retry": "no_automatic_retry" },
+            "warehouse_status": { "kind": "query", "input": { "kind": "text" }, "output": { "kind": "named", "name": "WarehouseReply" }, "ports": &transport_ports, "limits": NeutralLimits::default(), "errors": "host_failure1", "retry": "no_automatic_retry" },
+            "lookup_missing_order": { "kind": "query", "input": { "kind": "text" }, "output": { "kind": "named", "name": "OrderDetailReply" }, "ports": &transport_ports, "limits": NeutralLimits::default(), "errors": "host_failure1", "retry": "no_automatic_retry" },
+            "order_audit_trail": { "kind": "query", "input": { "kind": "named", "name": "AuditReq" }, "output": { "kind": "named", "name": "AuditReply" }, "ports": &transport_ports, "limits": NeutralLimits::default(), "errors": "host_failure1", "retry": "no_automatic_retry" },
+            "submit_restock": { "kind": "mutation", "input": { "kind": "named", "name": "RestockReq" }, "output": { "kind": "named", "name": "RestockReply" }, "ports": &transport_ports, "limits": NeutralLimits::default(), "errors": "host_failure1", "retry": "no_automatic_retry" },
+            "browser_workspace_prefs": { "kind": "query", "input": { "kind": "text" }, "output": { "kind": "named", "name": "PrefsReply" }, "ports": &transport_ports, "limits": NeutralLimits::default(), "errors": "host_failure1", "retry": "no_automatic_retry" }
+        }
+    }))
+    .unwrap();
+    let checked_contract = neutral_contract::validate(raw_contract.clone()).unwrap();
+    let contract_digest = checked_contract.digest();
+    let contracts_map = BTreeMap::from([(contract_digest.clone(), checked_contract)]);
+
+    let impl_digest = sha256_hex(format!("orders-provider-{revision_tag}").as_bytes());
+    let orders_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "orders.provider",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::TrustedHost,
+        "instance_scope": "invocation",
+        "implementation_digest": &impl_digest,
+        "source_digest": null,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": { "kind": "bool" },
+            "custody": "browser",
+            "value": { "tag": "bool", "value": false }
+        },
+        "exports": {
+            "list_orders": { "contract_digest": &contract_digest, "operation": "list_orders", "ports": make_grants("list_orders", &d_list_orders) },
+            "inventory_summary": { "contract_digest": &contract_digest, "operation": "inventory_summary", "ports": make_grants("inventory_summary", &d_inventory) },
+            "warehouse_status": { "contract_digest": &contract_digest, "operation": "warehouse_status", "ports": make_grants("warehouse_status", &d_warehouse) },
+            "lookup_missing_order": { "contract_digest": &contract_digest, "operation": "lookup_missing_order", "ports": make_grants("lookup_missing_order", &d_missing) },
+            "order_audit_trail": { "contract_digest": &contract_digest, "operation": "order_audit_trail", "ports": make_grants("order_audit_trail", &d_audit) },
+            "submit_restock": { "contract_digest": &contract_digest, "operation": "submit_restock", "ports": make_grants("submit_restock", &d_restock) }
+        }
+    }))
+    .unwrap();
+    let prefs_manifest: NeutralManifest = serde_json::from_value(json!({
+        "schema_version": 1,
+        "id": "prefs.browser",
+        "abi": "pn2",
+        "codec": "pn_value1",
+        "delivery": Delivery::Runtime,
+        "trust": Trust::TrustedHost,
+        "instance_scope": "invocation",
+        "implementation_digest": &impl_digest,
+        "source_digest": null,
+        "allowed_imports": [],
+        "configuration": {
+            "contract_digest": &contract_digest,
+            "schema": { "kind": "bool" },
+            "custody": "browser",
+            "value": { "tag": "bool", "value": false }
+        },
+        "exports": {
+            "browser_workspace_prefs": { "contract_digest": &contract_digest, "operation": "browser_workspace_prefs", "ports": make_grants("browser_workspace_prefs", &d_prefs) }
+        }
+    }))
+    .unwrap();
+
+    let orders_checked =
+        neutral_binding::validate(orders_manifest.clone(), &contracts_map).unwrap();
+    let prefs_checked = neutral_binding::validate(prefs_manifest.clone(), &contracts_map).unwrap();
+    let binding_digest = orders_checked.digest().to_owned();
+
+    let inputs = NeutralInputs::validate(NeutralPackage {
+        schema_version: 1,
+        contracts: BTreeMap::from([(contract_digest.clone(), raw_contract)]),
+        bindings: BTreeMap::from([
+            ("orders.provider".into(), orders_manifest),
+            ("prefs.browser".into(), prefs_manifest),
+        ]),
+    })
+    .unwrap();
+
+    let approval: boundary::Policy = serde_json::from_value(json!({
+        "schema_version": 2,
+        "bindings": {
+            "orders.provider": {
+                "digest": &binding_digest,
+                "delivery": Delivery::Runtime,
+                "trust": Trust::TrustedHost,
+                "exports": {
+                    "list_orders": { "contract_digest": &contract_digest, "operation": "list_orders", "kind": "query", "limits": NeutralLimits::default(), "ports": make_grants("list_orders", &d_list_orders) },
+                    "inventory_summary": { "contract_digest": &contract_digest, "operation": "inventory_summary", "kind": "query", "limits": NeutralLimits::default(), "ports": make_grants("inventory_summary", &d_inventory) },
+                    "warehouse_status": { "contract_digest": &contract_digest, "operation": "warehouse_status", "kind": "query", "limits": NeutralLimits::default(), "ports": make_grants("warehouse_status", &d_warehouse) },
+                    "lookup_missing_order": { "contract_digest": &contract_digest, "operation": "lookup_missing_order", "kind": "query", "limits": NeutralLimits::default(), "ports": make_grants("lookup_missing_order", &d_missing) },
+                    "order_audit_trail": { "contract_digest": &contract_digest, "operation": "order_audit_trail", "kind": "query", "limits": NeutralLimits::default(), "ports": make_grants("order_audit_trail", &d_audit) },
+                    "submit_restock": { "contract_digest": &contract_digest, "operation": "submit_restock", "kind": "mutation", "limits": NeutralLimits::default(), "ports": make_grants("submit_restock", &d_restock) }
+                }
+            },
+            "prefs.browser": {
+                "digest": prefs_checked.digest(),
+                "delivery": Delivery::Runtime,
+                "trust": Trust::TrustedHost,
+                "exports": {
+                    "browser_workspace_prefs": { "contract_digest": &contract_digest, "operation": "browser_workspace_prefs", "kind": "query", "limits": NeutralLimits::default(), "ports": make_grants("browser_workspace_prefs", &d_prefs) }
+                }
+            }
+        },
+        "actors": {
+            "console": {
+                "list_orders": { "binding": "orders.provider", "export": "list_orders" },
+                "inventory_summary": { "binding": "orders.provider", "export": "inventory_summary" },
+                "warehouse_status": { "binding": "orders.provider", "export": "warehouse_status" },
+                "lookup_missing_order": { "binding": "orders.provider", "export": "lookup_missing_order" },
+                "order_audit_trail": { "binding": "orders.provider", "export": "order_audit_trail" },
+                "submit_restock": { "binding": "orders.provider", "export": "submit_restock" },
+                "browser_workspace_prefs": { "binding": "prefs.browser", "export": "browser_workspace_prefs" }
+            }
+        }
+    }))
+    .unwrap();
+
+    let nav_routes = json!({
+        "routes": {
+            "Dashboard": { "path": "/" },
+            "OrderDetail": { "path": "/orders/:id" }
+        },
+        "fallback": "Dashboard"
+    });
+    let policy = WodgetPolicy::from_value(json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "records": {
+            "Empty": {},
+            "OrderParam": { "id": "text" },
+            "RouteLocation": { "route": { "option": { "record": "AppRoute" } } },
+            "OrderItem": { "id": "text", "title": "text", "qty": "number" },
+            "OrdersList": { "viewer": "text", "lead_id": "text", "items": { "list": { "record": "OrderItem" } } },
+            "Problem": { "code": "text", "detail": "text" },
+            "InventorySummary": { "warehouse_count": "number", "available_units": "number" },
+            "WarehouseStatus": { "state": "text", "region": "text" },
+            "OrderDetailRec": { "id": "text", "summary": "text" },
+            "AuditReq": { "order_id": "text" },
+            "AuditTrail": { "order_id": "text", "note": "text" },
+            "RestockReq": { "order_id": "text", "delta": "number" },
+            "RestockOk": { "order_id": "text", "new_qty": "number" },
+            "PrefsRes": { "theme": "text", "density": "text" }
+        },
+        "unions": {
+            "AppRoute": { "Dashboard": null, "OrderDetail": { "record": "OrderParam" } },
+            "OrdersReply": { "Status200": { "record": "OrdersList" }, "DefaultResponse": { "record": "Problem" } },
+            "InventoryReply": { "Status200": { "record": "InventorySummary" }, "DefaultResponse": { "record": "Problem" } },
+            "WarehouseReply": { "Status200": { "record": "WarehouseStatus" }, "DefaultResponse": { "record": "Problem" } },
+            "OrderDetailReply": { "Status200": { "record": "OrderDetailRec" }, "Status404": { "record": "Problem" }, "Status409": { "record": "Problem" }, "DefaultResponse": { "record": "Problem" } },
+            "AuditReply": { "Status200": { "record": "AuditTrail" }, "DefaultResponse": { "record": "Problem" } },
+            "RestockReply": { "Status200": { "record": "RestockOk" }, "Status409": { "record": "Problem" }, "DefaultResponse": { "record": "Problem" } },
+            "PrefsReply": { "Status200": { "record": "PrefsRes" }, "DefaultResponse": { "record": "Problem" } }
+        },
+        "actors": {
+            "console": {
+                "reads": [],
+                "uses": [
+                    "watch_route", "push_route", "list_orders", "inventory_summary",
+                    "warehouse_status", "lookup_missing_order", "order_audit_trail",
+                    "submit_restock", "browser_workspace_prefs"
+                ]
+            }
+        },
+        "operations": {
+            "watch_route": { "kind": "stream", "input": { "record": "Empty" }, "output": { "record": "RouteLocation" }, "binding": "watch_route" },
+            "push_route": { "kind": "mutation", "input": { "record": "AppRoute" }, "output": { "record": "RouteLocation" }, "binding": "push_route" },
+            "list_orders": { "kind": "query", "input": "text", "output": { "record": "OrdersReply" }, "binding": "list_orders" },
+            "inventory_summary": { "kind": "query", "input": "text", "output": { "record": "InventoryReply" }, "binding": "inventory_summary" },
+            "warehouse_status": { "kind": "query", "input": "text", "output": { "record": "WarehouseReply" }, "binding": "warehouse_status" },
+            "lookup_missing_order": { "kind": "query", "input": "text", "output": { "record": "OrderDetailReply" }, "binding": "lookup_missing_order" },
+            "order_audit_trail": { "kind": "query", "input": { "record": "AuditReq" }, "output": { "record": "AuditReply" }, "binding": "order_audit_trail" },
+            "submit_restock": { "kind": "mutation", "input": { "record": "RestockReq" }, "output": { "record": "RestockReply" }, "binding": "submit_restock" },
+            "browser_workspace_prefs": { "kind": "query", "input": "text", "output": { "record": "PrefsReply" }, "binding": "browser_workspace_prefs" }
+        },
+        "providers": {
+            "watch_route": { "transport": "host", "adapter": "history_watch", "configuration": &nav_routes },
+            "push_route": { "transport": "host", "adapter": "history_push", "configuration": &nav_routes },
+            "list_orders": { "transport": "neutral", "configuration": { "binding": "orders.provider", "export": "list_orders" } },
+            "inventory_summary": { "transport": "neutral", "configuration": { "binding": "orders.provider", "export": "inventory_summary" } },
+            "warehouse_status": { "transport": "neutral", "configuration": { "binding": "orders.provider", "export": "warehouse_status" } },
+            "lookup_missing_order": { "transport": "neutral", "configuration": { "binding": "orders.provider", "export": "lookup_missing_order" } },
+            "order_audit_trail": { "transport": "neutral", "configuration": { "binding": "orders.provider", "export": "order_audit_trail" } },
+            "submit_restock": { "transport": "neutral", "configuration": { "binding": "orders.provider", "export": "submit_restock" } },
+            "browser_workspace_prefs": { "transport": "neutral", "configuration": { "binding": "prefs.browser", "export": "browser_workspace_prefs" } }
+        }
+    }))
+    .unwrap();
+
+    let mut wasm_bundle = compile_wasm_neutral(
+        &app_source,
+        &policy,
+        Profile::Uix1,
+        &inputs,
+        &approval,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            value_profile: Some(ValueProfile::Complete),
+            neutral_plans: checked_plans,
+            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile Orders & Inventory neutral SSR bundle");
+    wasm_bundle.binary_files.insert(
+        "actor_wasm_runtime_core.wasm".to_owned(),
+        actor_wasm.to_vec(),
+    );
+    wasm_bundle
+        .binary_files
+        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.to_vec());
+
+    let mut ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle");
+    ssr_bundle.assets.insert(
+        "bootstrap.mjs".to_owned(),
+        ServedAsset {
+            bytes: bootstrap_mjs.into_bytes(),
+            mime: "text/javascript; charset=utf-8".to_owned(),
+        },
+    );
+    ssr_bundle.assets.insert(
+        "host-theme.css".to_owned(),
+        ServedAsset {
+            bytes: host_theme_css.as_bytes().to_vec(),
+            mime: "text/css; charset=utf-8".to_owned(),
+        },
+    );
+    let prepared = PreparedBundle::from_bundle(ssr_bundle).expect("PreparedBundle");
+    OrdersDeploymentCompiled {
+        prepared,
+        binding_digest,
+        plan_digests,
+    }
+}
+
+#[test]
+#[ignore = "requires real Chromium and wasm32-unknown-unknown toolchain"]
+fn real_chromium_ssr_orders_inventory_complete_e2e() {
+    let actor_wasm = build_wasm_artifact(
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+        &["--no-default-features"],
+    );
+    let broker_wasm =
+        build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
+
+    // 1. Bind a real loopback authenticated invoke API server first so `api_origin` is pinned
+    //    into all revision 2 Complete-profile transport plans and strict CSP `connect-src`.
+    let api_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind Orders invoke API");
+    let api_port = api_listener.local_addr().unwrap().port();
+    let api_origin = format!("http://127.0.0.1:{api_port}");
+
+    const PROOF_ALPHA: &str = "secret-proof-alpha-9f8e7d6c";
+    const BINDING_ALPHA: &str = "secret-binding-alpha-1a2b3c4d";
+    const PROOF_BETA: &str = "secret-proof-beta-5e4d3c2b";
+    const BINDING_BETA: &str = "secret-binding-beta-7f8e9a0b";
+
+    #[derive(Clone)]
+    struct SessionConfig {
+        viewer: &'static str,
+        proof: &'static str,
+        binding: &'static str,
+        deployment_id: &'static str,
+        session_gen: &'static str,
+        expected_deployment_id: &'static str,
+        expected_session_gen: &'static str,
+    }
+
+    struct OrdersBackendState {
+        hits: Mutex<BTreeMap<String, usize>>,
+        missing_status_override: AtomicUsize, // 404 default; 409 / 418 for Chromium differential check
+        in_flight: AtomicUsize,
+        peak_in_flight: AtomicUsize,
+        barrier_enabled: AtomicBool,
+        barrier: Arc<AsyncBarrier>,
+        slow_gate_enabled: AtomicBool,
+        warehouse_in_flight: AtomicBool,
+        warehouse_completed: AtomicBool,
+        slow_query_gate: Arc<AsyncGate>,
+        asset_seen_while_query_in_flight: AtomicBool,
+        first_chunk_flushed_at: Mutex<Option<Instant>>,
+        first_asset_req_at: Mutex<Option<Instant>>,
+        slow_query_finished_at: Mutex<Option<Instant>>,
+        wasm_hold: AtomicBool,
+        wasm_cv: (Mutex<bool>, Condvar),
+        last_streamed_html: Mutex<String>,
+        last_report_debug: Mutex<String>,
+        last_request_debug: Mutex<String>,
+        captured_http_req_debugs: Mutex<Vec<String>>,
+        last_report: Mutex<Option<SsrStreamReport>>,
+        session: Mutex<SessionConfig>,
+    }
+
+    impl OrdersBackendState {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                hits: Mutex::new(BTreeMap::new()),
+                missing_status_override: AtomicUsize::new(404),
+                in_flight: AtomicUsize::new(0),
+                peak_in_flight: AtomicUsize::new(0),
+                barrier_enabled: AtomicBool::new(true),
+                barrier: AsyncBarrier::new(2),
+                slow_gate_enabled: AtomicBool::new(true),
+                warehouse_in_flight: AtomicBool::new(false),
+                warehouse_completed: AtomicBool::new(false),
+                slow_query_gate: AsyncGate::new(),
+                asset_seen_while_query_in_flight: AtomicBool::new(false),
+                first_chunk_flushed_at: Mutex::new(None),
+                first_asset_req_at: Mutex::new(None),
+                slow_query_finished_at: Mutex::new(None),
+                wasm_hold: AtomicBool::new(true),
+                wasm_cv: (Mutex::new(false), Condvar::new()),
+                last_streamed_html: Mutex::new(String::new()),
+                last_report_debug: Mutex::new(String::new()),
+                last_request_debug: Mutex::new(String::new()),
+                captured_http_req_debugs: Mutex::new(Vec::new()),
+                last_report: Mutex::new(None),
+                session: Mutex::new(SessionConfig {
+                    viewer: "Viewer-Alpha",
+                    proof: PROOF_ALPHA,
+                    binding: BINDING_ALPHA,
+                    deployment_id: "rev-2026a",
+                    session_gen: "gen-1",
+                    expected_deployment_id: "rev-2026a",
+                    expected_session_gen: "gen-1",
+                }),
+            })
+        }
+
+        fn bump_hit(&self, op: &str) {
+            let mut m = self.hits.lock().unwrap();
+            *m.entry(op.to_owned()).or_insert(0) += 1;
+        }
+
+        fn hit_count(&self, op: &str) -> usize {
+            self.hits.lock().unwrap().get(op).copied().unwrap_or(0)
+        }
+
+        fn reset_hits(&self) {
+            self.hits.lock().unwrap().clear();
+        }
+
+        fn enter_in_flight(&self) {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev = self.peak_in_flight.load(Ordering::SeqCst);
+            while cur > prev {
+                match self.peak_in_flight.compare_exchange_weak(
+                    prev,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+        }
+
+        fn leave_in_flight(&self) {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        }
+
+        fn release_wasm(&self) {
+            self.wasm_hold.store(false, Ordering::SeqCst);
+            let (lock, cv) = &self.wasm_cv;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        fn invoke_envelope(
+            &self,
+            op: &str,
+            proof: Option<&str>,
+            binding: Option<&str>,
+            req_body: &[u8],
+        ) -> (u16, String) {
+            let viewer_opt = match (proof, binding) {
+                (Some(PROOF_ALPHA), Some(BINDING_ALPHA)) => Some("Viewer-Alpha"),
+                (Some(PROOF_BETA), Some(BINDING_BETA)) => Some("Viewer-Beta"),
+                _ => None,
+            };
+            let Some(viewer) = viewer_opt else {
+                return (
+                    500,
+                    json!({
+                        "kind": "response",
+                        "response": {
+                            "status": 500,
+                            "headers": [["content-type", "application/json"]],
+                            "body": json!({ "code": "unauthenticated", "detail": "missing credentials" }).to_string()
+                        }
+                    })
+                    .to_string(),
+                );
+            };
+            self.bump_hit(op);
+            let parsed: Value = serde_json::from_slice(req_body).unwrap_or_else(|_| json!({}));
+            assert_eq!(
+                parsed.get("schema_version").and_then(Value::as_u64),
+                Some(1),
+                "expected provider request envelope schema_version=1 for {op}, got: {parsed}"
+            );
+
+            let (logical_status, inner_body) = match op {
+                "list_orders" => {
+                    let (lead_id, title) = if viewer == "Viewer-Alpha" {
+                        ("ord-42", "Alpha Turbines")
+                    } else {
+                        ("ord-88", "Beta Relays")
+                    };
+                    (
+                        200u16,
+                        json!({
+                            "viewer": viewer,
+                            "lead_id": lead_id,
+                            "items": [
+                                { "id": lead_id, "title": title, "qty": 12 }
+                            ]
+                        })
+                        .to_string(),
+                    )
+                }
+                "inventory_summary" => (
+                    200u16,
+                    json!({ "warehouse_count": 3, "available_units": 420 }).to_string(),
+                ),
+                "warehouse_status" => (
+                    200u16,
+                    json!({ "state": "OPERATIONAL", "region": "us-central" }).to_string(),
+                ),
+                "lookup_missing_order" => {
+                    let st = self.missing_status_override.load(Ordering::SeqCst) as u16;
+                    match st {
+                        404 => (
+                            404u16,
+                            json!({ "code": "order_not_found", "detail": "ord-missing" })
+                                .to_string(),
+                        ),
+                        409 => (
+                            409u16,
+                            json!({ "code": "order_locked", "detail": "ord-missing" }).to_string(),
+                        ),
+                        _ => (
+                            418u16,
+                            json!({ "code": "fallback_upstream", "detail": "ord-missing" })
+                                .to_string(),
+                        ),
+                    }
+                }
+                "order_audit_trail" => {
+                    let order_id = parsed["body"]["order_id"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                        .to_owned();
+                    (
+                        200u16,
+                        json!({ "order_id": order_id, "note": format!("verified-for-{viewer}") })
+                            .to_string(),
+                    )
+                }
+                "submit_restock" => {
+                    let order_id = parsed["body"]["order_id"]
+                        .as_str()
+                        .unwrap_or("ord-42")
+                        .to_owned();
+                    let delta = parsed["body"]["delta"].as_u64().unwrap_or(0);
+                    (
+                        200u16,
+                        json!({ "order_id": order_id, "new_qty": 12 + delta }).to_string(),
+                    )
+                }
+                "browser_workspace_prefs" => (
+                    200u16,
+                    json!({
+                        "theme": if viewer == "Viewer-Alpha" { "slate" } else { "amber" },
+                        "density": "compact"
+                    })
+                    .to_string(),
+                ),
+                other => (
+                    500u16,
+                    json!({ "code": "unknown_op", "detail": other }).to_string(),
+                ),
+            };
+
+            let envelope = json!({
+                "kind": "response",
+                "response": {
+                    "status": logical_status,
+                    "headers": [["content-type", "application/json"]],
+                    "body": inner_body
+                }
+            })
+            .to_string();
+            (logical_status, envelope)
+        }
+    }
+
+    let state = OrdersBackendState::new();
+
+    // Spawn the real loopback invoke API server for browser-side calls (`browser_workspace_prefs`,
+    // `submit_restock`, and post-hydration `lookup_missing_order` differential refreshes).
+    let api_stop = Arc::new(AtomicBool::new(false));
+    let api_stop_c = Arc::clone(&api_stop);
+    let state_api = Arc::clone(&state);
+    thread::spawn(move || {
+        for stream in api_listener.incoming() {
+            if api_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let st = Arc::clone(&state_api);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let head_str = String::from_utf8_lossy(&head[..head_end]);
+                let mut first = head_str
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace();
+                let method = first.next().unwrap_or_default().to_owned();
+                let target = first.next().unwrap_or_default().to_owned();
+                let (path, _) = target.split_once('?').unwrap_or((&target, ""));
+
+                if method == "OPTIONS" {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, x-operation, x-session-proof, x-application-binding\r\nAccess-Control-Expose-Headers: x-upstream-status, content-type\r\nConnection: close\r\n\r\n"
+                    );
+                    return;
+                }
+
+                let mut headers_map = BTreeMap::new();
+                for line in head_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers_map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                    }
+                }
+                let content_len: usize = headers_map
+                    .get("content-length")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let mut req_body = head[head_end..].to_vec();
+                while req_body.len() < content_len {
+                    let Ok(n) = stream.read(&mut buf) else { break };
+                    if n == 0 {
+                        break;
+                    }
+                    req_body.extend_from_slice(&buf[..n]);
+                }
+                req_body.truncate(content_len);
+
+                if method == "POST" && path == "/api/invoke" {
+                    let op = headers_map
+                        .get("x-operation")
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let proof = headers_map.get("x-session-proof").map(String::as_str);
+                    let binding = headers_map.get("x-application-binding").map(String::as_str);
+                    let (upstream_status, body) = st.invoke_envelope(op, proof, binding, &req_body);
+                    let body_bytes = body.into_bytes();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Upstream-Status: {upstream_status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: x-upstream-status, content-type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body_bytes.len()
+                    );
+                    let _ = stream.write_all(&body_bytes);
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            });
+        }
+    });
+
+    // External strict-CSP bootstrap module (ZERO inline JS, ZERO credentials in HTML/DOM/manifest!)
+    let bootstrap_mjs = r#"import { mount } from './dom-shell.mjs';
+
+const hostFetch = globalThis.fetch.bind(globalThis);
+globalThis.__BROWSER_CAP_INVOKES__ = {};
+
+function makeEnvelopeProvider(bindingName) {
+  return {
+    kind: 'js',
+    create(ctx) {
+      return {
+        async invoke(arg) {
+          globalThis.__BROWSER_CAP_INVOKES__[ctx.operation] =
+            (globalThis.__BROWSER_CAP_INVOKES__[ctx.operation] || 0) + 1;
+          const reqEnvelope = {
+            schema_version: 1,
+            method: ctx.operation === 'submit_restock' ? 'POST' : 'GET',
+            path: `/v1/${ctx.operation}`,
+            query: [],
+            headers: [['accept', 'application/json']],
+            body: arg,
+          };
+          const resp = await ctx.transport.fetch('/api/invoke', {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'x-operation': ctx.operation,
+            },
+            body: JSON.stringify(reqEnvelope),
+          });
+          const env = await resp.json();
+          if (!env || env.kind !== 'response' || !env.response) {
+            throw new Error(`bad envelope from ${bindingName}`);
+          }
+          const innerStatus = Number(env.response.status);
+          const innerVal = JSON.parse(env.response.body);
+          let variant = 'DefaultResponse';
+          if (innerStatus === 200) variant = 'Status200';
+          else if (innerStatus === 404) variant = 'Status404';
+          else if (innerStatus === 409) variant = 'Status409';
+          return { tag: variant, value: innerVal };
+        },
+      };
+    },
+  };
+}
+
+const root = document.getElementById('app');
+try {
+  const handle = await mount(root, {
+    config: './manifest.json',
+    disableAmbientFetch: true,
+    async getCredentials() {
+      const resp = await hostFetch('/host/credentials', { cache: 'no-store' });
+      if (!resp.ok) throw new Error('credential fetch failed');
+      return await resp.json();
+    },
+    async validateContext(info) {
+      const resp = await hostFetch('/host/session-context', { cache: 'no-store' });
+      if (!resp.ok) return false;
+      const expected = await resp.json();
+      return (
+        info.htmlDataset.deploymentId === expected.deploymentId &&
+        info.htmlDataset.sessionGeneration === expected.sessionGeneration
+      );
+    },
+    capabilities: {
+      'orders.provider': makeEnvelopeProvider('orders.provider'),
+      'prefs.browser': makeEnvelopeProvider('prefs.browser'),
+    },
+  });
+  document.documentElement.dataset.ready = 'true';
+  globalThis.__WODGET_WASM__ = handle;
+} catch (err) {
+  globalThis.__BOOT_ERROR__ = {
+    code: err && err.code ? err.code : 'BOOT_ERR',
+    message: String((err && err.message) || err),
+  };
+  document.documentElement.dataset.staleRejected = 'true';
+}
+"#;
+    let host_theme_css = ":root { --orders-host-theme: applied; } body { background: #fafafa; }\n";
+
+    // 2. Compile TWO simultaneous immutable deployments (`rev-2026a` and `rev-2026b`) via the REAL
+    //    `compile_wasm_neutral` compiler pipeline!
+    let deploy_a = compile_orders_inventory_deployment(
+        "rev-2026a",
+        &api_origin,
+        &actor_wasm,
+        &broker_wasm,
+        bootstrap_mjs.to_owned(),
+        host_theme_css,
+    );
+    let deploy_b = compile_orders_inventory_deployment(
+        "rev-2026b",
+        &api_origin,
+        &actor_wasm,
+        &broker_wasm,
+        bootstrap_mjs.to_owned(),
+        host_theme_css,
+    );
+    assert_ne!(
+        deploy_a.prepared.deployment_digest(),
+        deploy_b.prepared.deployment_digest(),
+        "distinct immutable deployments must produce distinct deployment digests"
+    );
+
+    // Build contract-keyed native Rust async SSR provider (`orders.provider` ONLY; `prefs.browser`
+    // is deliberately unregistered so SSR defers it cleanly!).
+    struct OrdersAsyncTrusted {
+        state: Arc<OrdersBackendState>,
+    }
+
+    impl AsyncSsrTrustedCapability for OrdersAsyncTrusted {
+        fn invoke_async(
+            &self,
+            ctx: AsyncSsrTrustedContext,
+        ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+            let st = Arc::clone(&self.state);
+            Box::pin(async move {
+                let op = ctx.operation.clone();
+                st.enter_in_flight();
+
+                if st.barrier_enabled.load(Ordering::SeqCst)
+                    && (op == "list_orders" || op == "inventory_summary")
+                {
+                    st.barrier.arrive_and_wait().await;
+                }
+                if op == "warehouse_status" && st.slow_gate_enabled.load(Ordering::SeqCst) {
+                    st.warehouse_in_flight.store(true, Ordering::SeqCst);
+                    st.slow_query_gate.wait().await;
+                }
+
+                let arg_val: Value = serde_json::from_str(&ctx.arg_json).unwrap_or(Value::Null);
+                let req_envelope = json!({
+                    "schema_version": 1,
+                    "method": "GET",
+                    "path": format!("/v1/{op}"),
+                    "query": [],
+                    "headers": [["accept", "application/json"]],
+                    "body": arg_val
+                })
+                .to_string()
+                .into_bytes();
+
+                let mut fetch_req = SsrMediatedFetchRequest::post_json("/api/invoke", req_envelope);
+                fetch_req
+                    .headers
+                    .push(("x-operation".to_owned(), op.clone()));
+                let resp = match ctx.fetcher.fetch_async(fetch_req).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        st.leave_in_flight();
+                        return SsrQueryOutcome::Error {
+                            code: e.code().to_owned(),
+                            message: e.to_string(),
+                        };
+                    }
+                };
+                if op == "warehouse_status" {
+                    st.warehouse_completed.store(true, Ordering::SeqCst);
+                    *st.slow_query_finished_at.lock().unwrap() = Some(Instant::now());
+                }
+                st.leave_in_flight();
+
+                let env: Value = match serde_json::from_slice(&resp.body) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return SsrQueryOutcome::Error {
+                            code: "protocol".to_owned(),
+                            message: "bad response envelope JSON".to_owned(),
+                        };
+                    }
+                };
+                let inner_status = env["response"]["status"].as_u64().unwrap_or(500);
+                let inner_body: Value = env["response"]["body"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or(Value::Null);
+                let variant = match inner_status {
+                    200 => "Status200",
+                    404 => "Status404",
+                    409 => "Status409",
+                    _ => "DefaultResponse",
+                };
+                SsrQueryOutcome::OkJson(json!({ "tag": variant, "value": inner_body }).to_string())
+            })
+        }
+    }
+
+    let make_async_caps = |dep: &OrdersDeploymentCompiled, st: Arc<OrdersBackendState>| {
+        let cap: Arc<dyn AsyncSsrTrustedCapability> = Arc::new(OrdersAsyncTrusted { state: st });
+        let mut reg = AsyncSsrCapabilityRegistry::new();
+        for op in [
+            "list_orders",
+            "inventory_summary",
+            "warehouse_status",
+            "lookup_missing_order",
+            "order_audit_trail",
+        ] {
+            let key = TrustedContractKey::new("orders.provider", op, &dep.binding_digest)
+                .with_plan_digest(&dep.plan_digests[op]);
+            reg = reg.register_trusted_contract_key(key, Arc::clone(&cap));
+        }
+        Arc::new(reg)
+    };
+    let caps_a = make_async_caps(&deploy_a, Arc::clone(&state));
+    let caps_b = make_async_caps(&deploy_b, Arc::clone(&state));
+
+    // Async SSR transport executing mediated invoke requests in-process while verifying injected credentials!
+    struct OrdersAsyncTransport {
+        state: Arc<OrdersBackendState>,
+    }
+    impl AsyncSsrTransport for OrdersAsyncTransport {
+        fn execute_http_async<'a>(
+            &'a self,
+            req: SsrHttpRequest,
+            cancel: SsrCancellationToken,
+        ) -> Pin<Box<dyn Future<Output = SsrHttpOutcome> + Send + 'a>> {
+            Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return SsrHttpOutcome::Error {
+                        code: "cancelled".to_owned(),
+                        message: "cancelled".to_owned(),
+                    };
+                }
+                assert_eq!(req.method, "POST");
+                assert_eq!(req.path, "/api/invoke");
+                let op = req
+                    .headers
+                    .get("x-operation")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let proof = req.headers.get("x-session-proof").map(String::as_str);
+                let binding = req.headers.get("x-application-binding").map(String::as_str);
+                assert!(
+                    proof.is_some() && binding.is_some(),
+                    "SSR transport must receive host-injected credential headers for {op}"
+                );
+                self.state
+                    .captured_http_req_debugs
+                    .lock()
+                    .unwrap()
+                    .push(format!("{req:?}"));
+                let (upstream_status, body) = self.state.invoke_envelope(
+                    op,
+                    proof,
+                    binding,
+                    req.body.as_deref().unwrap_or(&[]),
+                );
+                SsrHttpOutcome::Response(SsrHttpResponse {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_owned(), "application/json".to_owned()),
+                        ("x-upstream-status".to_owned(), upstream_status.to_string()),
+                    ],
+                    body: body.into_bytes(),
+                })
+            })
+        }
+    }
+    let async_transport = Arc::new(OrdersAsyncTransport {
+        state: Arc::clone(&state),
+    });
+
+    // 3. Assertion 13 (Cancellation releases rendering resources & concurrency permits):
+    {
+        let limiter = SsrConcurrencyLimiter::new(2);
+        let cancel = SsrCancellationToken::new();
+        let entered = Arc::new(AtomicBool::new(false));
+
+        struct HangingTransport {
+            entered: Arc<AtomicBool>,
+        }
+        impl AsyncSsrTransport for HangingTransport {
+            fn execute_http_async<'a>(
+                &'a self,
+                _req: SsrHttpRequest,
+                cancel: SsrCancellationToken,
+            ) -> Pin<Box<dyn Future<Output = SsrHttpOutcome> + Send + 'a>> {
+                self.entered.store(true, Ordering::SeqCst);
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    SsrHttpOutcome::Error {
+                        code: "cancelled".to_owned(),
+                        message: "cancelled by token".to_owned(),
+                    }
+                })
+            }
+        }
+        let prep_c = deploy_a.prepared.clone();
+        let caps_c = make_async_caps(&deploy_a, OrdersBackendState::new());
+        let lim_c = Arc::clone(&limiter);
+        let tok_c = cancel.clone();
+        let ent_c = Arc::clone(&entered);
+        let cred_provider = Arc::new(SyncCredentialProviderAdapter::new(Arc::new(
+            ClosureCredentialProvider::new(|_| {
+                Ok(SsrCredentialMap::new()
+                    .with_header("x-session-proof", PROOF_ALPHA)
+                    .with_header("x-application-binding", BINDING_ALPHA))
+            }),
+        )));
+        let handle = thread::spawn(move || {
+            let mut out = VecAsyncOutput::new();
+            let req = AsyncSsrRequest::new("/applications/orders/app/", "")
+                .with_deadline_ms(10_000)
+                .with_application_base("/applications/orders/app/")
+                .with_asset_base("/applications/orders/deployments/rev-2026a/files/")
+                .with_async_capabilities(caps_c)
+                .with_async_credential_provider(cred_provider)
+                .with_global_limiter(lim_c)
+                .with_cancellation(tok_c);
+            block_on_std(stream_page_prepared_async(
+                &prep_c,
+                &req,
+                Arc::new(HangingTransport { entered: ent_c }),
+                &mut out,
+            ))
+            .expect("cancelled stream_page_prepared_async")
+        });
+
+        let wait_start = Instant::now();
+        while (!entered.load(Ordering::SeqCst) || limiter.in_use() == 0)
+            && wait_start.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(entered.load(Ordering::SeqCst), "query did not enter");
+        assert!(
+            limiter.in_use() >= 1,
+            "limiter permit must be held in-flight"
+        );
+        cancel.cancel();
+        let cancel_rep = handle.join().expect("join cancelled render");
+        assert!(
+            cancel_rep.queries_cancelled >= 1,
+            "expected cancelled queries >= 1, got {cancel_rep:?}"
+        );
+        assert_eq!(
+            limiter.in_use(),
+            0,
+            "cancellation must release all concurrency permits"
+        );
+    }
+
+    // 4. Spawn host HTTP server serving BOTH immutable deployments simultaneously:
+    //    - `/applications/orders/app/*` -> `rev-2026a` (`asset_base = /applications/orders/deployments/rev-2026a/files/`)
+    //    - `/applications/orders-b/app/*` -> `rev-2026b` (`asset_base = /applications/orders/deployments/rev-2026b/files/`)
+    //    - Unknown asset under either `/files/*` -> 404 Not Found (NEVER HTML fallback!)
+    //    - `/host/credentials` & `/host/session-context` -> host-owned session endpoints (zero secrets in HTML!)
+    let host_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind host SSR server");
+    let host_port = host_listener.local_addr().unwrap().port();
+    let host_stop = Arc::new(AtomicBool::new(false));
+    let host_stop_c = Arc::clone(&host_stop);
+    let prep_a_srv = deploy_a.prepared.clone();
+    let prep_b_srv = deploy_b.prepared.clone();
+    let caps_a_srv = Arc::clone(&caps_a);
+    let caps_b_srv = Arc::clone(&caps_b);
+    let transport_srv = Arc::clone(&async_transport);
+    let state_srv = Arc::clone(&state);
+
+    thread::spawn(move || {
+        for stream in host_listener.incoming() {
+            if host_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let prep_a = prep_a_srv.clone();
+            let prep_b = prep_b_srv.clone();
+            let caps_a = Arc::clone(&caps_a_srv);
+            let caps_b = Arc::clone(&caps_b_srv);
+            let transport = Arc::clone(&transport_srv);
+            let st = Arc::clone(&state_srv);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let req_str = String::from_utf8_lossy(&head[..head_end]);
+                let target = req_str
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+                if path == "/host/credentials" {
+                    let sess = st.session.lock().unwrap().clone();
+                    let body = json!({
+                        "x-session-proof": sess.proof,
+                        "x-application-binding": sess.binding
+                    })
+                    .to_string()
+                    .into_bytes();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                    return;
+                }
+                if path == "/host/session-context" {
+                    let sess = st.session.lock().unwrap().clone();
+                    let body = json!({
+                        "deploymentId": sess.expected_deployment_id,
+                        "sessionGeneration": sess.expected_session_gen
+                    })
+                    .to_string()
+                    .into_bytes();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                    return;
+                }
+
+                // Asset serving under immutable deployment bases (strict 404 on unknown asset, NEVER HTML fallback!)
+                let asset_match = if let Some(rel) =
+                    path.strip_prefix("/applications/orders/deployments/rev-2026a/files/")
+                {
+                    Some((rel, prep_a.bundle(), true))
+                } else {
+                    path.strip_prefix("/applications/orders/deployments/rev-2026b/files/")
+                        .map(|rel| (rel, prep_b.bundle(), false))
+                };
+                if let Some((rel, bundle, is_deploy_a)) = asset_match {
+                    let is_real_asset = rel == "app.css"
+                        || rel == "host-theme.css"
+                        || rel == "stream-swap.mjs"
+                        || rel == "dom-shell.mjs"
+                        || rel == "bootstrap.mjs";
+                    if is_deploy_a && is_real_asset && st.slow_gate_enabled.load(Ordering::SeqCst) {
+                        {
+                            let mut ts = st.first_asset_req_at.lock().unwrap();
+                            if ts.is_none() {
+                                *ts = Some(Instant::now());
+                            }
+                        }
+                        // Wait briefly so warehouse_status enters in-flight, verify it is still
+                        // running while Chromium is already downloading Chunk-1 assets, then release!
+                        let wait_in = Instant::now();
+                        while !st.warehouse_in_flight.load(Ordering::SeqCst)
+                            && wait_in.elapsed() < Duration::from_millis(500)
+                        {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        if st.warehouse_in_flight.load(Ordering::SeqCst)
+                            && !st.warehouse_completed.load(Ordering::SeqCst)
+                        {
+                            st.asset_seen_while_query_in_flight
+                                .store(true, Ordering::SeqCst);
+                        }
+                        st.slow_query_gate.release();
+                    }
+
+                    // Assertion 5: hold `actor_wasm_runtime_core.wasm` behind gate until CDP verifies
+                    // streamed query results are ALREADY visible in the DOM before WASM finishes!
+                    if is_deploy_a
+                        && rel == "actor_wasm_runtime_core.wasm"
+                        && st.wasm_hold.load(Ordering::SeqCst)
+                    {
+                        let (lock, cv) = &st.wasm_cv;
+                        let mut released = lock.lock().unwrap();
+                        let start = Instant::now();
+                        while !*released
+                            && st.wasm_hold.load(Ordering::SeqCst)
+                            && start.elapsed() < Duration::from_secs(10)
+                        {
+                            let (g, _) = cv
+                                .wait_timeout(released, Duration::from_millis(100))
+                                .unwrap();
+                            released = g;
+                        }
+                    }
+
+                    let served: Option<(&str, Vec<u8>)> = if let Some(a) = bundle.assets.get(rel) {
+                        Some((a.mime.as_str(), a.bytes.clone()))
+                    } else if rel == "dom-shell.mjs" {
+                        Some((
+                            "text/javascript; charset=utf-8",
+                            bundle.dom_shell_mjs.as_bytes().to_vec(),
+                        ))
+                    } else if rel == "stream-swap.mjs" {
+                        bundle
+                            .stream_swap_mjs
+                            .as_ref()
+                            .map(|s| ("text/javascript; charset=utf-8", s.as_bytes().to_vec()))
+                    } else if rel == "app.css" {
+                        Some((
+                            "text/css; charset=utf-8",
+                            bundle.app_css.as_bytes().to_vec(),
+                        ))
+                    } else if rel == "app.wir" {
+                        bundle
+                            .wir_bytes
+                            .as_ref()
+                            .map(|w| ("application/octet-stream", w.clone()))
+                    } else if rel == "manifest.json" {
+                        Some((
+                            "application/json; charset=utf-8",
+                            bundle.manifest_json.as_bytes().to_vec(),
+                        ))
+                    } else {
+                        bundle
+                            .wasm_files
+                            .get(rel)
+                            .map(|w| ("application/wasm", w.clone()))
+                    };
+
+                    if let Some((mime, body)) = served {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: public, max-age=31536000, immutable\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                            body.len(),
+                            bundle.csp
+                        );
+                        let _ = stream.write_all(&body);
+                    } else {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nNot found"
+                        );
+                    }
+                    return;
+                }
+
+                // Document routes for Deployment A (`/applications/orders/app/...`) and Deployment B (`/applications/orders-b/app/...`)
+                let doc_route = if path.starts_with("/applications/orders/app") {
+                    Some((
+                        &prep_a,
+                        Arc::clone(&caps_a),
+                        "/applications/orders/app/",
+                        "/applications/orders/deployments/rev-2026a/files/",
+                        true,
+                    ))
+                } else if path.starts_with("/applications/orders-b/app") {
+                    Some((
+                        &prep_b,
+                        Arc::clone(&caps_b),
+                        "/applications/orders-b/app/",
+                        "/applications/orders/deployments/rev-2026b/files/",
+                        false,
+                    ))
+                } else {
+                    None
+                };
+
+                if let Some((prepared, caps, app_base, asset_base, is_primary)) = doc_route {
+                    let sess = st.session.lock().unwrap().clone();
+                    let proof = sess.proof;
+                    let binding = sess.binding;
+                    let cred_provider = Arc::new(SyncCredentialProviderAdapter::new(Arc::new(
+                        ClosureCredentialProvider::new(move |_| {
+                            Ok(SsrCredentialMap::new()
+                                .with_header("x-session-proof", proof)
+                                .with_header("x-application-binding", binding))
+                        }),
+                    )));
+                    let dep_id = if is_primary {
+                        sess.deployment_id
+                    } else {
+                        "rev-2026b"
+                    };
+                    let host_ctx = SsrHostContext::new()
+                        .with_html_data_attr("data-deployment-id", dep_id)
+                        .with_html_data_attr("data-session-generation", sess.session_gen);
+                    let page_opts = SsrPageOptions::new()
+                        .with_autostart(false)
+                        .with_bootstrap_module("bootstrap.mjs")
+                        .with_stylesheet("host-theme.css")
+                        .with_application_base(app_base)
+                        .with_asset_base(asset_base);
+                    let req = AsyncSsrRequest::new(path, query)
+                        .with_deadline_ms(8_000)
+                        .with_page_options(page_opts)
+                        .with_host(host_ctx)
+                        .with_async_capabilities(caps)
+                        .with_credential_mode(AsyncSsrCredentialMode::HttpHeaders(cred_provider))
+                        .with_max_concurrency(8);
+
+                    let req_debug = format!("{req:?}");
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: private, no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                        prepared.csp()
+                    );
+                    let _ = stream.flush();
+
+                    let st_flush = Arc::clone(&st);
+                    let mut out = ChunkedTcpAsyncOutput::new(
+                        stream,
+                        Some(Box::new(move |ts| {
+                            if is_primary {
+                                *st_flush.first_chunk_flushed_at.lock().unwrap() = Some(ts);
+                            }
+                        })),
+                    );
+                    let rep = block_on_std(stream_page_prepared_async(
+                        prepared, &req, transport, &mut out,
+                    ))
+                    .expect("stream_page_prepared_async");
+                    let (raw_html, _times) = out.finish().expect("finish chunked TCP stream");
+                    if is_primary {
+                        *st.last_streamed_html.lock().unwrap() =
+                            String::from_utf8_lossy(&raw_html).into_owned();
+                        *st.last_report_debug.lock().unwrap() = format!("{rep:?}");
+                        *st.last_request_debug.lock().unwrap() = req_debug;
+                        *st.last_report.lock().unwrap() = Some(rep);
+                    }
+                    return;
+                }
+
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot found"
+                );
+            });
+        }
+    });
+
+    // Verify 404 isolation on unknown asset path under `asset_base` (NO HTML fallback!)
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", host_port)).unwrap();
+        let _ = write!(
+            s,
+            "GET /applications/orders/deployments/rev-2026a/files/unknown-asset.js HTTP/1.1\r\nHost: 127.0.0.1:{host_port}\r\nConnection: close\r\n\r\n"
+        );
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        assert!(
+            resp.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "missing asset under asset_base must return 404: {resp}"
+        );
+        assert!(
+            !resp.contains("<!doctype html>") && !resp.contains("<!DOCTYPE html>"),
+            "missing asset must NEVER fall back to document HTML"
+        );
+    }
+
+    // 5. Launch real headless Chromium and verify ALL 15 assertions + deep links + dual deployments + differential check!
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir("orders-e2e");
+    let user_data_dir = work_dir.join("profile");
+    fs::create_dir_all(&user_data_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,900",
+        ])
+        .arg(format!("--user-data-dir={}", user_data_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn headless Chromium");
+
+    let active_port_file = user_data_dir.join("DevToolsActivePort");
+    let res: Result<(), Box<dyn std::error::Error>> = (|| {
+        let mut cdp = CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+        cdp.call("Page.enable", json!({}))?;
+        cdp.call("Runtime.enable", json!({}))?;
+        cdp.call("Log.enable", json!({}))?;
+
+        // ---- Phase A: Deep link `/applications/orders/app/orders/ord-42` with WASM gate held ----
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{host_port}/applications/orders/app/orders/ord-42") }),
+        )?;
+
+        // Assertions 4 & 5: Wait for progressive streamed query data (including dependent audit
+        // trail and indeterminate Status404) to appear in the live DOM BEFORE WASM finishes downloading!
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.route-title')?.textContent === 'Order Detail: ord-42' \
+             && document.querySelectorAll('.order-item').length === 1 \
+             && document.querySelector('.inventory-ok')?.textContent === 'Warehouses:3:Units:420' \
+             && document.querySelector('.warehouse-ok')?.textContent === 'OPERATIONAL:us-central' \
+             && document.querySelector('.missing-status-404')?.textContent === 'MISSING_404:order_not_found:ord-missing' \
+             && document.querySelector('.audit-ok')?.textContent === 'ord-42:verified-for-Viewer-Alpha'",
+            "streamed Orders & Inventory query results did not render progressively before WASM download",
+        )?;
+
+        // Assertion 5 check: app MUST NOT be hydrated yet because `actor_wasm_runtime_core.wasm` is still held!
+        assert!(
+            state.wasm_hold.load(Ordering::SeqCst),
+            "WASM download gate must still be held when streamed DOM is already visible"
+        );
+        let pre_wasm_ready = cdp.eval_json("document.documentElement.dataset.ready || null")?;
+        assert_eq!(
+            pre_wasm_ready,
+            Value::Null,
+            "data-ready must not be set before WASM download finishes"
+        );
+
+        // Assertions 1, 2, 3: Causal proof of Chunk 1 flush < slowest query, asset download during
+        // in-flight queries, and >= 2 simultaneously in-flight backend queries!
+        let chunk1_at = state
+            .first_chunk_flushed_at
+            .lock()
+            .unwrap()
+            .expect("Chunk 1 flush timestamp");
+        let asset_at = state
+            .first_asset_req_at
+            .lock()
+            .unwrap()
+            .expect("first asset request timestamp");
+        let slow_done_at = state
+            .slow_query_finished_at
+            .lock()
+            .unwrap()
+            .expect("slow query completion timestamp");
+        assert!(
+            chunk1_at < slow_done_at,
+            "Assertion 1 failed: Chunk 1 must flush BEFORE slowest query completes"
+        );
+        assert!(
+            state
+                .asset_seen_while_query_in_flight
+                .load(Ordering::SeqCst)
+                && asset_at < slow_done_at,
+            "Assertion 2 failed: browser must start downloading assets WHILE backend queries are still running"
+        );
+        assert!(
+            state.peak_in_flight.load(Ordering::SeqCst) >= 2,
+            "Assertion 3 failed: peak in-flight queries must be >= 2, got {}",
+            state.peak_in_flight.load(Ordering::SeqCst)
+        );
+        let rep_wait = Instant::now();
+        let rep_a = loop {
+            if let Some(rep) = state.last_report.lock().unwrap().clone() {
+                break rep;
+            }
+            assert!(
+                rep_wait.elapsed() < Duration::from_secs(5),
+                "SSR report for primary render did not arrive within 5s"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            rep_a.max_observed_concurrency >= 2,
+            "Assertion 3 failed: report.max_observed_concurrency must be >= 2: {rep_a:?}"
+        );
+        assert!(
+            rep_a.chunks_streamed >= 2,
+            "Assertion 4 failed: report.chunks_streamed must be >= 2 for progressive streaming: {rep_a:?}"
+        );
+        assert!(
+            rep_a.update_chunks >= 2,
+            "Assertion 4 failed: report.update_chunks must be >= 2 for multi-chunk progressive streaming: {rep_a:?}"
+        );
+        assert_eq!(
+            rep_a.queries_completed, 5,
+            "expected 4 initial + 1 dependent SSR queries completed: {rep_a:?}"
+        );
+        assert_eq!(
+            rep_a.queries_deferred, 1,
+            "Assertion 15 failed: unregistered browser-only prefs.browser must defer cleanly: {rep_a:?}"
+        );
+
+        // Now release WASM download gate -> browser completes mount, hydrates in place, preserves DOM,
+        // and runs deferred `browser_workspace_prefs` via authenticated browser JS provider!
+        state.release_wasm();
+
+        // Assertions 6, 8, 9: wait for hydration + deferred browser-only preferences + host stylesheet!
+        wait_until(
+            &mut cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.prefs-ok')?.textContent === 'slate:compact'",
+            "hydration or deferred authenticated browser_workspace_prefs did not complete",
+        )?;
+        thread::sleep(Duration::from_millis(150));
+
+        let hydrated = cdp.eval_json(
+            "({ \
+                heading: document.querySelector('.deploy-heading')?.textContent, \
+                route: document.querySelector('.route-title')?.textContent, \
+                viewer: document.querySelector('.viewer-label')?.textContent, \
+                order: document.querySelector('.order-item')?.textContent, \
+                inventory: document.querySelector('.inventory-ok')?.textContent, \
+                warehouse: document.querySelector('.warehouse-ok')?.textContent, \
+                missing: document.querySelector('.missing-status-404')?.textContent, \
+                audit: document.querySelector('.audit-ok')?.textContent, \
+                prefs: document.querySelector('.prefs-ok')?.textContent, \
+                hostTheme: getComputedStyle(document.documentElement).getPropertyValue('--orders-host-theme').trim(), \
+                browserInvokes: globalThis.__BROWSER_CAP_INVOKES__, \
+                stats: globalThis.__WODGET_WASM__.getStats(), \
+                inlineExecScripts: Array.from(document.querySelectorAll('script')).filter((s) => s.type !== 'application/json' && (!s.src || (s.textContent || '').trim().length > 0)).length \
+            })",
+        )?;
+        assert_eq!(hydrated["stats"]["hydrated"], json!(true), "{hydrated}");
+        assert_eq!(
+            hydrated["stats"]["hydrationFallback"],
+            json!(false),
+            "{hydrated}"
+        );
+        assert_eq!(hydrated["inlineExecScripts"], json!(0), "{hydrated}");
+        assert_eq!(hydrated["hostTheme"], json!("applied"), "{hydrated}");
+        assert_eq!(
+            hydrated["heading"],
+            json!("Orders & Inventory [rev-2026a]"),
+            "{hydrated}"
+        );
+        assert_eq!(hydrated["route"], json!("Order Detail: ord-42"));
+        assert_eq!(hydrated["viewer"], json!("Viewer-Alpha"));
+        assert_eq!(hydrated["order"], json!("ord-42:Alpha Turbines"));
+        assert_eq!(
+            hydrated["missing"],
+            json!("MISSING_404:order_not_found:ord-missing")
+        );
+        assert_eq!(hydrated["audit"], json!("ord-42:verified-for-Viewer-Alpha"));
+        assert_eq!(hydrated["prefs"], json!("slate:compact"));
+
+        // Assertion 7: ZERO duplicate backend requests for completed SSR queries!
+        for op in [
+            "list_orders",
+            "inventory_summary",
+            "warehouse_status",
+            "lookup_missing_order",
+            "order_audit_trail",
+        ] {
+            assert_eq!(
+                state.hit_count(op),
+                1,
+                "Assertion 7 failed: SSR query {op} must have exact backend hit count == 1"
+            );
+            assert!(
+                hydrated["browserInvokes"][op].is_null(),
+                "Assertion 7 failed: SSR-replayed query {op} must not invoke browser provider"
+            );
+        }
+        // Assertion 8: deferred browser-only capability executed once in browser with credentials!
+        assert_eq!(state.hit_count("browser_workspace_prefs"), 1);
+        assert_eq!(
+            hydrated["browserInvokes"]["browser_workspace_prefs"],
+            json!(1)
+        );
+        // Assertion 10 (part 1): mutation has 0 hits during SSR & hydration!
+        assert_eq!(state.hit_count("submit_restock"), 0);
+
+        // Assertion 11: ZERO credential values in HTML, DOM, manifest, replay, or Debug outputs!
+        let outer_html = cdp
+            .eval_json("document.documentElement.outerHTML")?
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let streamed_html = state.last_streamed_html.lock().unwrap().clone();
+        let report_dbg = state.last_report_debug.lock().unwrap().clone();
+        let request_dbg = state.last_request_debug.lock().unwrap().clone();
+        let http_req_debugs = state.captured_http_req_debugs.lock().unwrap().clone();
+        assert!(
+            http_req_debugs.len() >= 5,
+            "Assertion 11 failed: expected >= 5 captured outbound SsrHttpRequest Debug strings, got {}",
+            http_req_debugs.len()
+        );
+        for dbg in &http_req_debugs {
+            assert!(
+                dbg.contains("[REDACTED]")
+                    && dbg.contains("\"x-session-proof\": \"[REDACTED]\"")
+                    && dbg.contains("\"x-application-binding\": \"[REDACTED]\""),
+                "Assertion 11 failed: outbound SsrHttpRequest Debug must redact credential headers: {dbg}"
+            );
+        }
+        for secret in [PROOF_ALPHA, BINDING_ALPHA, PROOF_BETA, BINDING_BETA] {
+            assert!(
+                !streamed_html.contains(secret),
+                "Assertion 11 failed: secret leaked into streamed HTML"
+            );
+            assert!(
+                !outer_html.contains(secret),
+                "Assertion 11 failed: secret leaked into live DOM"
+            );
+            assert!(
+                !deploy_a.prepared.bundle().manifest_json.contains(secret),
+                "Assertion 11 failed: secret leaked into manifest.json"
+            );
+            assert!(
+                !report_dbg.contains(secret),
+                "Assertion 11 failed: secret leaked into SsrStreamReport Debug"
+            );
+            assert!(
+                !request_dbg.contains(secret),
+                "Assertion 11 failed: secret leaked into AsyncSsrRequest Debug"
+            );
+            for dbg in &http_req_debugs {
+                assert!(
+                    !dbg.contains(secret),
+                    "Assertion 11 failed: secret leaked into outbound SsrHttpRequest Debug: {dbg}"
+                );
+            }
+        }
+
+        // Assertion 10 (part 2): Trigger mutation ONLY after browser interaction!
+        cdp.eval_json("document.querySelector('.restock-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.restock-status')?.textContent === 'RESTOCKED:ord-42:37'",
+            "Assertion 10 failed: post-hydration authenticated mutation did not complete",
+        )?;
+        assert_eq!(state.hit_count("submit_restock"), 1);
+
+        // Real-Chromium Differential Parity check (Sec. 6): compare browser JS provider on
+        // `Status409` & `DefaultResponse` against native Rust SSR & confined WASM v2!
+        state.missing_status_override.store(409, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('.refresh-missing-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.missing-status-404')?.textContent === 'CONFLICT_409:order_locked:ord-missing'",
+            "Chromium differential check for Status409 failed",
+        )?;
+        state.missing_status_override.store(418, Ordering::SeqCst);
+        cdp.eval_json("document.querySelector('.refresh-missing-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.missing-status-404')?.textContent === 'DEFAULT:fallback_upstream:ord-missing'",
+            "Chromium differential check for DefaultResponse failed",
+        )?;
+        // Cross-check confined WASM v2 DeclarativeHttpCapability on the exact same envelope!
+        {
+            let origin_id = deploy_a.prepared.manifest().origins[&api_origin];
+            let v2_plan = json!({
+                "schema_version": 2,
+                "ops": [{
+                    "op_id": 1,
+                    "operation": "lookup_missing_order",
+                    "kind": "http",
+                    "origin_id": origin_id,
+                    "origin": &api_origin,
+                    "method": "POST",
+                    "credentials": 0,
+                    "path_template": "/api/invoke",
+                    "fixed_headers": [["content-type", "application/json"], ["x-operation", "lookup_missing_order"]],
+                    "response_envelope": {
+                        "kind_field": ["kind"],
+                        "expected_kind": "response",
+                        "status_header": "x-upstream-status",
+                        "body_path": ["response", "body"],
+                        "body_is_json_string": true
+                    },
+                    "status_variants": [
+                        { "status": 200, "variant": "Status200" },
+                        { "status": 404, "variant": "Status404" },
+                        { "status": 409, "variant": "Status409" }
+                    ],
+                    "default_variant": "DefaultResponse",
+                    "max_response_bytes": 0
+                }]
+            })
+            .to_string();
+            let cap = DeclarativeHttpCapability::from_plan_json(v2_plan).unwrap();
+            for (st_code, expected_tag) in [
+                (404u16, "Status404"),
+                (409, "Status409"),
+                (418, "DefaultResponse"),
+            ] {
+                state
+                    .missing_status_override
+                    .store(st_code as usize, Ordering::SeqCst);
+                let (hdr_st, env) = state.invoke_envelope(
+                    "lookup_missing_order",
+                    Some(PROOF_ALPHA),
+                    Some(BINDING_ALPHA),
+                    br#"{"schema_version":1,"method":"GET","path":"/v1/lookup_missing_order","body":"ord-missing"}"#,
+                );
+                let mut inst = WasmCapGuard::new(cap.instantiate().unwrap());
+                assert_eq!(inst.init_plan(cap.plan_json()), 0);
+                assert_eq!(inst.start(1, br#""ord-missing""#), 1);
+                assert_eq!(
+                    inst.on_response_with_headers(
+                        200,
+                        &[("x-upstream-status".to_owned(), hdr_st.to_string())],
+                        env.as_bytes()
+                    ),
+                    2
+                );
+                let out_val: Value = serde_json::from_slice(inst.output()).unwrap();
+                assert_eq!(out_val["tag"], json!(expected_tag));
+            }
+        }
+        state.missing_status_override.store(404, Ordering::SeqCst);
+
+        // History navigation under stable `application_base = /applications/orders/app/`:
+        cdp.eval_json("document.querySelector('.nav-order99-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.route-title')?.textContent === 'Order Detail: ord-99' && location.pathname === '/applications/orders/app/orders/ord-99'",
+            "history_push navigation to /applications/orders/app/orders/ord-99 failed",
+        )?;
+        cdp.eval_json("document.querySelector('.nav-dashboard-btn').click()")?;
+        wait_until(
+            &mut cdp,
+            "document.querySelector('.route-title')?.textContent === 'Dashboard' && location.pathname === '/applications/orders/app/'",
+            "history_push navigation to /applications/orders/app/ failed",
+        )?;
+
+        // ---- Phase B: Concurrent per-request session isolation + Chromium Viewer-Beta reload (Assertion 12) ----
+        state.barrier_enabled.store(false, Ordering::SeqCst);
+        state.slow_gate_enabled.store(false, Ordering::SeqCst);
+        {
+            // Prove true overlapping concurrent isolation: spawn Session Alpha and Session Beta
+            // `stream_page_prepared_async` renders simultaneously against the SAME `deploy_a.prepared`
+            // bundle, synchronizing both renders in flight at a 2-party barrier inside `list_orders`!
+            struct ConcurrentIsoTrusted {
+                list_orders_barrier: Arc<AsyncBarrier>,
+                in_flight: Arc<AtomicUsize>,
+                peak_in_flight: Arc<AtomicUsize>,
+            }
+            impl AsyncSsrTrustedCapability for ConcurrentIsoTrusted {
+                fn invoke_async(
+                    &self,
+                    ctx: AsyncSsrTrustedContext,
+                ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                    let barrier = Arc::clone(&self.list_orders_barrier);
+                    let in_flight = Arc::clone(&self.in_flight);
+                    let peak = Arc::clone(&self.peak_in_flight);
+                    Box::pin(async move {
+                        let op = ctx.operation.clone();
+                        if op == "list_orders" {
+                            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                            let mut prev = peak.load(Ordering::SeqCst);
+                            while cur > prev {
+                                match peak.compare_exchange_weak(
+                                    prev,
+                                    cur,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                ) {
+                                    Ok(_) => break,
+                                    Err(actual) => prev = actual,
+                                }
+                            }
+                            barrier.arrive_and_wait().await;
+                        }
+                        let arg_val: Value =
+                            serde_json::from_str(&ctx.arg_json).unwrap_or(Value::Null);
+                        let req_envelope = json!({
+                            "schema_version": 1,
+                            "method": "GET",
+                            "path": format!("/v1/{op}"),
+                            "query": [],
+                            "headers": [["accept", "application/json"]],
+                            "body": arg_val
+                        })
+                        .to_string()
+                        .into_bytes();
+                        let mut fetch_req =
+                            SsrMediatedFetchRequest::post_json("/api/invoke", req_envelope);
+                        fetch_req
+                            .headers
+                            .push(("x-operation".to_owned(), op.clone()));
+                        let resp = match ctx.fetcher.fetch_async(fetch_req).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                if op == "list_orders" {
+                                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                                }
+                                return SsrQueryOutcome::Error {
+                                    code: e.code().to_owned(),
+                                    message: e.to_string(),
+                                };
+                            }
+                        };
+                        if op == "list_orders" {
+                            in_flight.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        let env: Value = match serde_json::from_slice(&resp.body) {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return SsrQueryOutcome::Error {
+                                    code: "protocol".to_owned(),
+                                    message: "bad response envelope JSON".to_owned(),
+                                };
+                            }
+                        };
+                        let inner_status = env["response"]["status"].as_u64().unwrap_or(500);
+                        let inner_body: Value = env["response"]["body"]
+                            .as_str()
+                            .and_then(|s| serde_json::from_str(s).ok())
+                            .unwrap_or(Value::Null);
+                        let variant = match inner_status {
+                            200 => "Status200",
+                            404 => "Status404",
+                            409 => "Status409",
+                            _ => "DefaultResponse",
+                        };
+                        SsrQueryOutcome::OkJson(
+                            json!({ "tag": variant, "value": inner_body }).to_string(),
+                        )
+                    })
+                }
+            }
+
+            let iso_barrier = AsyncBarrier::new(2);
+            let iso_in_flight = Arc::new(AtomicUsize::new(0));
+            let iso_peak = Arc::new(AtomicUsize::new(0));
+            let iso_cap: Arc<dyn AsyncSsrTrustedCapability> = Arc::new(ConcurrentIsoTrusted {
+                list_orders_barrier: Arc::clone(&iso_barrier),
+                in_flight: Arc::clone(&iso_in_flight),
+                peak_in_flight: Arc::clone(&iso_peak),
+            });
+            let mut iso_reg = AsyncSsrCapabilityRegistry::new();
+            for op in [
+                "list_orders",
+                "inventory_summary",
+                "warehouse_status",
+                "lookup_missing_order",
+                "order_audit_trail",
+            ] {
+                let key = TrustedContractKey::new("orders.provider", op, &deploy_a.binding_digest)
+                    .with_plan_digest(&deploy_a.plan_digests[op]);
+                iso_reg = iso_reg.register_trusted_contract_key(key, Arc::clone(&iso_cap));
+            }
+            let iso_caps = Arc::new(iso_reg);
+
+            let spawn_concurrent_session =
+                |route_path: &'static str,
+                 proof: &'static str,
+                 binding: &'static str,
+                 session_gen: &'static str| {
+                    let prep = deploy_a.prepared.clone();
+                    let caps = Arc::clone(&iso_caps);
+                    let tr = Arc::clone(&async_transport);
+                    thread::spawn(move || {
+                        let cred = Arc::new(SyncCredentialProviderAdapter::new(Arc::new(
+                            ClosureCredentialProvider::new(move |_| {
+                                Ok(SsrCredentialMap::new()
+                                    .with_header("x-session-proof", proof)
+                                    .with_header("x-application-binding", binding))
+                            }),
+                        )));
+                        let host_ctx = SsrHostContext::new()
+                            .with_html_data_attr("data-deployment-id", "rev-2026a")
+                            .with_html_data_attr("data-session-generation", session_gen);
+                        let page_opts = SsrPageOptions::new()
+                            .with_autostart(false)
+                            .with_bootstrap_module("bootstrap.mjs")
+                            .with_stylesheet("host-theme.css")
+                            .with_application_base("/applications/orders/app/")
+                            .with_asset_base("/applications/orders/deployments/rev-2026a/files/");
+                        let req = AsyncSsrRequest::new(route_path, "")
+                            .with_deadline_ms(8_000)
+                            .with_page_options(page_opts)
+                            .with_host(host_ctx)
+                            .with_async_capabilities(caps)
+                            .with_credential_mode(AsyncSsrCredentialMode::HttpHeaders(cred))
+                            .with_max_concurrency(8);
+                        let mut out = VecAsyncOutput::new();
+                        let rep =
+                            block_on_std(stream_page_prepared_async(&prep, &req, tr, &mut out))
+                                .expect("concurrent session render");
+                        let html = out.into_string().expect("utf8 concurrent HTML");
+                        (rep, html)
+                    })
+                };
+
+            let alpha_thread = spawn_concurrent_session(
+                "/applications/orders/app/orders/ord-42",
+                PROOF_ALPHA,
+                BINDING_ALPHA,
+                "gen-concurrent-alpha",
+            );
+            let beta_thread = spawn_concurrent_session(
+                "/applications/orders/app/orders/ord-88",
+                PROOF_BETA,
+                BINDING_BETA,
+                "gen-concurrent-beta",
+            );
+            let (rep_alpha, html_alpha) = alpha_thread.join().expect("join Alpha concurrent");
+            let (rep_beta, html_beta) = beta_thread.join().expect("join Beta concurrent");
+
+            assert!(
+                iso_peak.load(Ordering::SeqCst) >= 2,
+                "Assertion 12 failed: Alpha and Beta renders must overlap in flight simultaneously"
+            );
+            assert_eq!(rep_alpha.queries_completed, 5, "{rep_alpha:?}");
+            assert_eq!(rep_beta.queries_completed, 5, "{rep_beta:?}");
+            assert!(
+                html_alpha.contains("Viewer-Alpha")
+                    && html_alpha.contains("Order Detail: ord-42")
+                    && html_alpha.contains("Alpha Turbines")
+                    && html_alpha.contains("ord-42:verified-for-Viewer-Alpha")
+                    && html_alpha.contains("gen-concurrent-alpha"),
+                "Assertion 12 failed: concurrent Alpha render missing Alpha data"
+            );
+            assert!(
+                !html_alpha.contains("Viewer-Beta")
+                    && !html_alpha.contains("Beta Relays")
+                    && !html_alpha.contains("ord-88")
+                    && !html_alpha.contains("gen-concurrent-beta"),
+                "Assertion 12 failed: concurrent Beta data leaked into Alpha render"
+            );
+            assert!(
+                html_beta.contains("Viewer-Beta")
+                    && html_beta.contains("Order Detail: ord-88")
+                    && html_beta.contains("Beta Relays")
+                    && html_beta.contains("ord-88:verified-for-Viewer-Beta")
+                    && html_beta.contains("gen-concurrent-beta"),
+                "Assertion 12 failed: concurrent Beta render missing Beta data"
+            );
+            assert!(
+                !html_beta.contains("Viewer-Alpha")
+                    && !html_beta.contains("Alpha Turbines")
+                    && !html_beta.contains("ord-42")
+                    && !html_beta.contains("gen-concurrent-alpha"),
+                "Assertion 12 failed: concurrent Alpha data leaked into Beta render"
+            );
+            for secret in [PROOF_ALPHA, BINDING_ALPHA, PROOF_BETA, BINDING_BETA] {
+                assert!(!html_alpha.contains(secret));
+                assert!(!html_beta.contains(secret));
+            }
+        }
+
+        state.reset_hits();
+        {
+            let mut s = state.session.lock().unwrap();
+            s.viewer = "Viewer-Beta";
+            s.proof = PROOF_BETA;
+            s.binding = BINDING_BETA;
+            s.deployment_id = "rev-2026a";
+            s.session_gen = "gen-beta";
+            s.expected_deployment_id = "rev-2026a";
+            s.expected_session_gen = "gen-beta";
+        }
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{host_port}/applications/orders/app/orders/ord-88") }),
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.prefs-ok')?.textContent === 'amber:compact'",
+            "Session Beta reload on /applications/orders/app/orders/ord-88 failed",
+        )?;
+        let beta_state = cdp.eval_json(
+            "({ \
+                route: document.querySelector('.route-title')?.textContent, \
+                viewer: document.querySelector('.viewer-label')?.textContent, \
+                order: document.querySelector('.order-item')?.textContent, \
+                audit: document.querySelector('.audit-ok')?.textContent, \
+                prefs: document.querySelector('.prefs-ok')?.textContent \
+            })",
+        )?;
+        assert_eq!(beta_state["route"], json!("Order Detail: ord-88"));
+        assert_eq!(beta_state["viewer"], json!("Viewer-Beta"));
+        assert_eq!(beta_state["order"], json!("ord-88:Beta Relays"));
+        assert_eq!(
+            beta_state["audit"],
+            json!("ord-88:verified-for-Viewer-Beta")
+        );
+        assert_eq!(beta_state["prefs"], json!("amber:compact"));
+        let beta_html = cdp.eval_json("document.documentElement.outerHTML")?;
+        assert!(
+            !beta_html.as_str().unwrap_or("").contains("Viewer-Alpha")
+                && !beta_html.as_str().unwrap_or("").contains("Alpha Turbines"),
+            "Assertion 12 failed: Session Alpha data leaked into Session Beta"
+        );
+
+        // ---- Phase C: Simultaneous second immutable deployment (`rev-2026b`) ----
+        {
+            let mut s = state.session.lock().unwrap();
+            s.expected_deployment_id = "rev-2026b";
+        }
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{host_port}/applications/orders-b/app/") }),
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.documentElement?.dataset?.ready === 'true' && document.querySelector('.deploy-heading')?.textContent === 'Orders & Inventory [rev-2026b]'",
+            "simultaneous second immutable deployment rev-2026b did not hydrate cleanly",
+        )?;
+        assert_eq!(
+            cdp.eval_json("document.documentElement.dataset.wodgetAssetBase")?,
+            json!("/applications/orders/deployments/rev-2026b/files/")
+        );
+
+        // ---- Phase D: Assertion 14 (Changed session context -> `hostEnv.validateContext` rejects stale hydration!) ----
+        {
+            let mut s = state.session.lock().unwrap();
+            s.deployment_id = "rev-2026a";
+            s.session_gen = "gen-stale-1";
+            s.expected_deployment_id = "rev-2026a";
+            s.expected_session_gen = "gen-fresh-2";
+        }
+        cdp.call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{host_port}/applications/orders/app/") }),
+        )?;
+        wait_until(
+            &mut cdp,
+            "document.documentElement?.dataset?.staleRejected === 'true'",
+            "Assertion 14 failed: stale context was not rejected by hostEnv.validateContext",
+        )?;
+        let stale_check = cdp.eval_json(
+            "({ \
+                bootErr: globalThis.__BOOT_ERROR__, \
+                hasHandle: Boolean(globalThis.__WODGET_WASM__), \
+                ready: document.documentElement.dataset.ready || null, \
+                remainingReplays: document.querySelectorAll('script[data-wodget-replay]').length \
+            })",
+        )?;
+        assert_eq!(
+            stale_check["bootErr"]["code"],
+            json!("STALE_CONTEXT"),
+            "{stale_check}"
+        );
+        assert_eq!(stale_check["hasHandle"], json!(false), "{stale_check}");
+        assert_eq!(stale_check["ready"], Value::Null, "{stale_check}");
+        assert_eq!(stale_check["remainingReplays"], json!(0), "{stale_check}");
+
+        assert!(
+            cdp.console_errors.is_empty(),
+            "expected 0 uncaught JS/CSP console errors across all 15 E2E checks, got: {:?}",
+            cdp.console_errors
+        );
+        Ok(())
+    })();
+
+    host_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", host_port));
+    api_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", api_port));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    if let Err(err) = res {
+        panic!("Chromium Orders & Inventory Complete E2E test failed: {err}");
+    }
+}
+
+// ============================================================================
+// Sec. 14: Repeatable Local Streaming SSR Benchmark (CSR vs Sequential SSR vs
+// Concurrent Async SSR + 20-Request Concurrent Throughput)
+// ============================================================================
+
+async fn join_all_std<T>(mut futs: Vec<Pin<Box<dyn Future<Output = T> + Send>>>) -> Vec<T> {
+    let total = futs.len();
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+    let mut completed = 0usize;
+    std::future::poll_fn(|cx| {
+        for (idx, fut) in futs.iter_mut().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            if let Poll::Ready(val) = fut.as_mut().poll(cx) {
+                results[idx] = Some(val);
+                completed += 1;
+            }
+        }
+        if completed == total {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    results.into_iter().map(Option::unwrap).collect()
+}
+
+fn approx_process_rss_kib() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        let output = ProcessCommand::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .ok()?;
+        let line = String::from_utf8_lossy(&output.stdout);
+        // CSV columns: "Image Name","PID","Session Name","Session#","Mem Usage" (e.g. "24,512 K")
+        let last_col = line.trim().rsplit("\",\"").next()?;
+        let digits: String = last_col.chars().filter(|c| c.is_ascii_digit()).collect();
+        digits.parse::<u64>().ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let statm = fs::read_to_string("/proc/self/statm").ok()?;
+        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(rss_pages.saturating_mul(4))
+    }
+}
+
+#[test]
+#[ignore = "requires real Chromium and wasm32-unknown-unknown toolchain"]
+fn real_chromium_ssr_local_benchmark() {
+    const QUERY_LATENCY_MS: u64 = 60;
+    const WASM_DOWNLOAD_DELAY_MS: u64 = 100;
+    const ITERATIONS: usize = 3;
+
+    let bench_source = r#"
+app "Orders 4-Query Benchmark" {
+  layout shell;
+
+  record BenchReq { key: text; }
+  record BenchRes { label: text; }
+
+  capability q_orders query(BenchReq) -> BenchRes;
+  capability q_inventory query(BenchReq) -> BenchRes;
+  capability q_shipments query(BenchReq) -> BenchRes;
+  capability q_alerts query(BenchReq) -> BenchRes;
+
+  style {
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; }
+    .shell { max-width: 780px; margin: 0 auto; display: grid; gap: 8px; }
+    .bench-card-ok { padding: 8px; border: 1px solid #bbb; border-radius: 6px; }
+  }
+
+  actor dashboard {
+    uses q_orders, q_inventory, q_shipments, q_alerts;
+    resource r1: BenchRes = q_orders(BenchReq { key: "orders" });
+    resource r2: BenchRes = q_inventory(BenchReq { key: "inventory" });
+    resource r3: BenchRes = q_shipments(BenchReq { key: "shipments" });
+    resource r4: BenchRes = q_alerts(BenchReq { key: "alerts" });
+
+    view {
+      <section class="bench-grid">
+        <h1>Orders Operations Dashboard</h1>
+        {#if has_value(r1.data)}
+          <p class="bench-card-ok">{value_or(r1.data, BenchRes { label: "" }).label}</p>
+        {:else}
+          <p class="bench-loading">Loading orders...</p>
+        {/if}
+        {#if has_value(r2.data)}
+          <p class="bench-card-ok">{value_or(r2.data, BenchRes { label: "" }).label}</p>
+        {:else}
+          <p class="bench-loading">Loading inventory...</p>
+        {/if}
+        {#if has_value(r3.data)}
+          <p class="bench-card-ok">{value_or(r3.data, BenchRes { label: "" }).label}</p>
+        {:else}
+          <p class="bench-loading">Loading shipments...</p>
+        {/if}
+        {#if has_value(r4.data)}
+          <p class="bench-card-ok">{value_or(r4.data, BenchRes { label: "" }).label}</p>
+        {:else}
+          <p class="bench-loading">Loading alerts...</p>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+    let bench_policy = WodgetPolicy::from_json(
+        r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "BenchReq": { "key": "text" },
+    "BenchRes": { "label": "text" }
+  },
+  "providers": {
+    "orders_api": { "transport": "json", "path": "/api/bench/orders" },
+    "inventory_api": { "transport": "json", "path": "/api/bench/inventory" },
+    "shipments_api": { "transport": "json", "path": "/api/bench/shipments" },
+    "alerts_api": { "transport": "json", "path": "/api/bench/alerts" }
+  },
+  "operations": {
+    "q_orders": { "kind": "query", "input": { "record": "BenchReq" }, "output": { "record": "BenchRes" }, "binding": "orders_api" },
+    "q_inventory": { "kind": "query", "input": { "record": "BenchReq" }, "output": { "record": "BenchRes" }, "binding": "inventory_api" },
+    "q_shipments": { "kind": "query", "input": { "record": "BenchReq" }, "output": { "record": "BenchRes" }, "binding": "shipments_api" },
+    "q_alerts": { "kind": "query", "input": { "record": "BenchReq" }, "output": { "record": "BenchRes" }, "binding": "alerts_api" }
+  },
+  "actors": {
+    "dashboard": { "reads": [], "uses": ["q_orders", "q_inventory", "q_shipments", "q_alerts"] }
+  }
+}"#,
+    )
+    .expect("parse benchmark policy");
+
+    let actor_wasm = build_wasm_artifact(
+        "crates/actor-wasm-runtime",
+        "actor_wasm_runtime.wasm",
+        &["--no-default-features"],
+    );
+    let broker_wasm =
+        build_wasm_artifact("crates/fetch-broker-wasm", "fetch_broker_wasm.wasm", &[]);
+
+    // Compile Mode 1 (CSR-only) and Modes 2/3 (Streaming SSR) from the EXACT same source & policy!
+    let mut csr_wasm = compile_wasm(
+        bench_source,
+        &bench_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: false,
+            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile CSR benchmark bundle");
+    csr_wasm.binary_files.insert(
+        "actor_wasm_runtime_core.wasm".to_owned(),
+        actor_wasm.clone(),
+    );
+    csr_wasm
+        .binary_files
+        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+
+    let mut ssr_wasm = compile_wasm(
+        bench_source,
+        &bench_policy,
+        Profile::Uix1,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            actor_wasm_url: "./actor_wasm_runtime_core.wasm".to_owned(),
+            broker_wasm_url: "./fetch_broker_wasm.wasm".to_owned(),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile SSR benchmark bundle");
+    ssr_wasm.binary_files.insert(
+        "actor_wasm_runtime_core.wasm".to_owned(),
+        actor_wasm.clone(),
+    );
+    ssr_wasm
+        .binary_files
+        .insert("fetch_broker_wasm.wasm".to_owned(), broker_wasm.clone());
+
+    let prepared_ssr = PreparedBundle::from_wasm_bundle(&ssr_wasm).expect("PreparedBundle");
+    let bundle_footprint_bytes: usize = prepared_ssr.bundle().manifest_json.len()
+        + prepared_ssr.bundle().app_css.len()
+        + prepared_ssr.bundle().dom_shell_mjs.len()
+        + prepared_ssr
+            .bundle()
+            .stream_swap_mjs
+            .as_deref()
+            .map_or(0, str::len)
+        + prepared_ssr
+            .bundle()
+            .wir_bytes
+            .as_deref()
+            .map_or(0, <[u8]>::len)
+        + prepared_ssr
+            .bundle()
+            .wasm_files
+            .values()
+            .map(Vec::len)
+            .sum::<usize>();
+
+    // Shared async transport simulating 4 independent 60ms backend queries (non-blocking via async_sleep!).
+    struct BenchAsyncTransport {
+        latency_ms: u64,
+        hits: Arc<AtomicUsize>,
+    }
+    impl AsyncSsrTransport for BenchAsyncTransport {
+        fn execute_http_async<'a>(
+            &'a self,
+            _req: SsrHttpRequest,
+            _cancel: SsrCancellationToken,
+        ) -> Pin<Box<dyn Future<Output = SsrHttpOutcome> + Send + 'a>> {
+            Box::pin(async { SsrHttpOutcome::Defer })
+        }
+
+        fn execute_query_async<'a>(
+            &'a self,
+            req: SsrQueryRequest,
+            cancel: SsrCancellationToken,
+        ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send + 'a>> {
+            let latency_ms = self.latency_ms;
+            let hits = Arc::clone(&self.hits);
+            Box::pin(async move {
+                async_sleep(Duration::from_millis(latency_ms)).await;
+                if cancel.is_cancelled() {
+                    return SsrQueryOutcome::Error {
+                        code: "cancelled".to_owned(),
+                        message: "cancelled".to_owned(),
+                    };
+                }
+                hits.fetch_add(1, Ordering::SeqCst);
+                let label = format!("DATA:{}", req.path.trim_start_matches("/api/bench/"));
+                SsrQueryOutcome::OkJson(json!({ "label": label }).to_string())
+            })
+        }
+    }
+
+    let query_hits = Arc::new(AtomicUsize::new(0));
+    let ssr_transport = Arc::new(BenchAsyncTransport {
+        latency_ms: QUERY_LATENCY_MS,
+        hits: Arc::clone(&query_hits),
+    });
+
+    // Mode 1 (CSR) HTTP server with identical 60ms API latency + 100ms WASM download latency
+    let csr_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind CSR bench server");
+    let csr_port = csr_listener.local_addr().unwrap().port();
+    let csr_stop = Arc::new(AtomicBool::new(false));
+    let csr_stop_c = Arc::clone(&csr_stop);
+    let csr_files = Arc::new({
+        let mut m = BTreeMap::<String, (&'static str, Vec<u8>)>::new();
+        m.insert(
+            "/index.html".to_owned(),
+            (
+                "text/html; charset=utf-8",
+                csr_wasm
+                    .index_html
+                    .as_deref()
+                    .expect("CSR index.html")
+                    .as_bytes()
+                    .to_vec(),
+            ),
+        );
+        m.insert(
+            "/app.css".to_owned(),
+            (
+                "text/css; charset=utf-8",
+                csr_wasm.app_css.as_bytes().to_vec(),
+            ),
+        );
+        m.insert(
+            "/dom-shell.mjs".to_owned(),
+            (
+                "text/javascript; charset=utf-8",
+                csr_wasm.dom_shell_mjs.as_bytes().to_vec(),
+            ),
+        );
+        m.insert(
+            "/manifest.json".to_owned(),
+            (
+                "application/json; charset=utf-8",
+                csr_wasm.manifest_json.as_bytes().to_vec(),
+            ),
+        );
+        m.insert(
+            "/app.wir".to_owned(),
+            ("application/octet-stream", csr_wasm.app_wir.clone()),
+        );
+        for (name, bytes) in &csr_wasm.binary_files {
+            let mime = if name.ends_with(".wasm") {
+                "application/wasm"
+            } else {
+                "application/octet-stream"
+            };
+            m.insert(format!("/{name}"), (mime, bytes.clone()));
+        }
+        m
+    });
+    let csr_hits = Arc::clone(&query_hits);
+    let csr_csp = Arc::new(prepared_ssr.csp().to_owned());
+    thread::spawn(move || {
+        for stream in csr_listener.incoming() {
+            if csr_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let files = Arc::clone(&csr_files);
+            let hits = Arc::clone(&csr_hits);
+            let csp = Arc::clone(&csr_csp);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let head_str = String::from_utf8_lossy(&head[..head_end]);
+                let mut first = head_str
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace();
+                let method = first.next().unwrap_or_default().to_owned();
+                let target = first.next().unwrap_or_default().to_owned();
+                let (path, _) = target.split_once('?').unwrap_or((&target, ""));
+
+                if method == "POST" && path.starts_with("/api/bench/") {
+                    thread::sleep(Duration::from_millis(QUERY_LATENCY_MS));
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let label = format!("DATA:{}", path.trim_start_matches("/api/bench/"));
+                    let body = json!({ "label": label }).to_string().into_bytes();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                    return;
+                }
+
+                if path == "/actor_wasm_runtime_core.wasm" {
+                    thread::sleep(Duration::from_millis(WASM_DOWNLOAD_DELAY_MS));
+                }
+                let lookup = if path == "/" { "/index.html" } else { path };
+                if let Some((mime, body)) = files.get(lookup) {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {csp}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(body);
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            });
+        }
+    });
+
+    // Mode 2 (Sequential SSR, max_concurrency = 1) & Mode 3 (Concurrent SSR, max_concurrency = 4) server
+    let ssr_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind SSR bench server");
+    let ssr_port = ssr_listener.local_addr().unwrap().port();
+    let ssr_stop = Arc::new(AtomicBool::new(false));
+    let ssr_stop_c = Arc::clone(&ssr_stop);
+    let ssr_mode_conc = Arc::new(AtomicUsize::new(1));
+    let ssr_mode_conc_srv = Arc::clone(&ssr_mode_conc);
+    let last_ssr_report: Arc<Mutex<Option<SsrStreamReport>>> = Arc::new(Mutex::new(None));
+    let last_ssr_report_srv = Arc::clone(&last_ssr_report);
+    let prep_srv = prepared_ssr.clone();
+    let transport_srv = Arc::clone(&ssr_transport);
+    let ssr_api_hits = Arc::clone(&query_hits);
+    thread::spawn(move || {
+        for stream in ssr_listener.incoming() {
+            if ssr_stop_c.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = stream else { continue };
+            let prep = prep_srv.clone();
+            let transport = Arc::clone(&transport_srv);
+            let mode_conc = Arc::clone(&ssr_mode_conc_srv);
+            let rep_slot = Arc::clone(&last_ssr_report_srv);
+            let hits = Arc::clone(&ssr_api_hits);
+            thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+                let mut head = Vec::new();
+                let mut buf = [0u8; 2048];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = stream.read(&mut buf) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                }
+                let head_end = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let head_str = String::from_utf8_lossy(&head[..head_end]);
+                let mut first = head_str
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .split_whitespace();
+                let method = first.next().unwrap_or_default().to_owned();
+                let target = first.next().unwrap_or_default().to_owned();
+                let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+
+                if method == "POST" && path.starts_with("/api/bench/") {
+                    // Should NEVER be hit after SSR hydration (counts duplicates if it were!)
+                    thread::sleep(Duration::from_millis(QUERY_LATENCY_MS));
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let label = format!("DUP:{}", path.trim_start_matches("/api/bench/"));
+                    let body = json!({ "label": label }).to_string().into_bytes();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(&body);
+                    return;
+                }
+
+                if path == "/" {
+                    let conc = mode_conc.load(Ordering::SeqCst);
+                    let req = AsyncSsrRequest::new("/", query)
+                        .with_deadline_ms(4_000)
+                        .with_max_concurrency(conc);
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: private, no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                        prep.csp()
+                    );
+                    let _ = stream.flush();
+                    let mut out = ChunkedTcpAsyncOutput::new(stream, None);
+                    let rep =
+                        block_on_std(stream_page_prepared_async(&prep, &req, transport, &mut out))
+                            .expect("stream bench SSR page");
+                    let _ = out.finish();
+                    *rep_slot.lock().unwrap() = Some(rep);
+                    return;
+                }
+
+                if path == "/actor_wasm_runtime_core.wasm" {
+                    thread::sleep(Duration::from_millis(WASM_DOWNLOAD_DELAY_MS));
+                }
+                let bundle = prep.bundle();
+                let served: Option<(&str, Vec<u8>)> = if path == "/dom-shell.mjs" {
+                    Some((
+                        "text/javascript; charset=utf-8",
+                        bundle.dom_shell_mjs.as_bytes().to_vec(),
+                    ))
+                } else if path == "/stream-swap.mjs" {
+                    bundle
+                        .stream_swap_mjs
+                        .as_ref()
+                        .map(|s| ("text/javascript; charset=utf-8", s.as_bytes().to_vec()))
+                } else if path == "/app.css" {
+                    Some((
+                        "text/css; charset=utf-8",
+                        bundle.app_css.as_bytes().to_vec(),
+                    ))
+                } else if path == "/app.wir" {
+                    bundle
+                        .wir_bytes
+                        .as_ref()
+                        .map(|w| ("application/octet-stream", w.clone()))
+                } else if path == "/manifest.json" {
+                    Some((
+                        "application/json; charset=utf-8",
+                        bundle.manifest_json.as_bytes().to_vec(),
+                    ))
+                } else if let Some(name) = path.strip_prefix('/') {
+                    bundle
+                        .wasm_files
+                        .get(name)
+                        .map(|w| ("application/wasm", w.clone()))
+                } else {
+                    None
+                };
+                if let Some((mime, body)) = served {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                        bundle.csp
+                    );
+                    let _ = stream.write_all(&body);
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                }
+            });
+        }
+    });
+
+    // Launch real headless Chromium and measure all 3 modes across ITERATIONS runs!
+    let browser_bin = find_browser();
+    let work_dir = unique_temp_dir("local-bench");
+    let profile_dir = work_dir.join("profile");
+    fs::create_dir_all(&profile_dir).unwrap();
+    let mut child = ProcessCommand::new(&browser_bin)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+        ])
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("about:blank")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("launch Chromium for local benchmark");
+
+    #[derive(Default)]
+    struct ModeSamples {
+        ttfb_ms: Vec<f64>,
+        first_data_ms: Vec<f64>,
+        all_data_ms: Vec<f64>,
+        ready_ms: Vec<f64>,
+        dup_queries: usize,
+        server_render_ms: Vec<f64>,
+        server_first_flush_ms: Vec<f64>,
+        max_concurrency: usize,
+        output_bytes: usize,
+    }
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let bench_res: Result<(ModeSamples, ModeSamples, ModeSamples), Box<dyn std::error::Error>> =
+        (|| {
+            let mut cdp =
+                CdpClient::connect_when_ready(&active_port_file, Duration::from_secs(15))?;
+            cdp.call("Page.enable", json!({}))?;
+            cdp.call("Runtime.enable", json!({}))?;
+            cdp.call("Log.enable", json!({}))?;
+            cdp.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({
+                "source": r#"(() => {
+                    const m = { firstDataMs: null, allDataMs: null, readyMs: null };
+                    globalThis.__SSR_BENCH__ = m;
+                    const check = () => {
+                        const now = performance.now();
+                        const cards = document.querySelectorAll('.bench-card-ok').length;
+                        if (m.firstDataMs === null && cards >= 1) m.firstDataMs = now;
+                        if (m.allDataMs === null && cards >= 4) m.allDataMs = now;
+                        if (m.readyMs === null && document.documentElement && document.documentElement.dataset.ready === 'true') {
+                            m.readyMs = now;
+                        }
+                    };
+                    const obs = new MutationObserver(check);
+                    const attach = () => {
+                        if (document.documentElement) {
+                            obs.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-ready'] });
+                            check();
+                        } else {
+                            setTimeout(attach, 1);
+                        }
+                    };
+                    attach();
+                    document.addEventListener('DOMContentLoaded', check);
+                })();"#
+            }),
+        )?;
+
+            let mut run_mode = |url: &str,
+                                is_ssr: bool,
+                                conc: usize|
+             -> Result<ModeSamples, Box<dyn std::error::Error>> {
+                if is_ssr {
+                    ssr_mode_conc.store(conc, Ordering::SeqCst);
+                }
+                let mut samples = ModeSamples::default();
+                // 1 warmup + ITERATIONS measured runs
+                for run_idx in 0..=ITERATIONS {
+                    cdp.call("Page.navigate", json!({ "url": "about:blank" }))?;
+                    thread::sleep(Duration::from_millis(30));
+                    query_hits.store(0, Ordering::SeqCst);
+                    *last_ssr_report.lock().unwrap() = None;
+                    cdp.console_errors.clear();
+
+                    cdp.call("Page.navigate", json!({ "url": url }))?;
+                    wait_until(
+                        &mut cdp,
+                        "document.documentElement?.dataset?.ready === 'true' && document.querySelectorAll('.bench-card-ok').length === 4",
+                        &format!("benchmark navigation to {url} timed out"),
+                    )?;
+                    thread::sleep(Duration::from_millis(80));
+                    assert!(
+                        cdp.console_errors.is_empty(),
+                        "benchmark console errors for {url}: {:?}",
+                        cdp.console_errors
+                    );
+
+                    let m = cdp.eval_json(
+                        r#"(() => {
+                        const nav = performance.getEntriesByType('navigation')[0];
+                        const b = globalThis.__SSR_BENCH__ || {};
+                        return {
+                            ttfb: nav ? nav.responseStart : 0,
+                            firstData: b.firstDataMs ?? performance.now(),
+                            allData: b.allDataMs ?? performance.now(),
+                            ready: b.readyMs ?? performance.now(),
+                        };
+                    })()"#,
+                    )?;
+                    let hits = query_hits.load(Ordering::SeqCst);
+                    assert_eq!(
+                        hits, 4,
+                        "expected exactly 4 backend hits for {url}, got {hits}"
+                    );
+
+                    if run_idx > 0 {
+                        samples.ttfb_ms.push(m["ttfb"].as_f64().unwrap_or(0.0));
+                        samples
+                            .first_data_ms
+                            .push(m["firstData"].as_f64().unwrap_or(0.0));
+                        samples
+                            .all_data_ms
+                            .push(m["allData"].as_f64().unwrap_or(0.0));
+                        samples.ready_ms.push(m["ready"].as_f64().unwrap_or(0.0));
+                        samples.dup_queries += hits.saturating_sub(4);
+                        if let Some(rep) = last_ssr_report.lock().unwrap().clone() {
+                            samples.server_render_ms.push(rep.total_render_ms());
+                            samples
+                                .server_first_flush_ms
+                                .push(rep.time_to_first_flush_ms());
+                            samples.max_concurrency =
+                                samples.max_concurrency.max(rep.max_observed_concurrency);
+                            samples.output_bytes = rep.total_output_bytes;
+                        }
+                    }
+                }
+                Ok(samples)
+            };
+
+            let csr_samples = run_mode(&format!("http://127.0.0.1:{csr_port}/"), false, 1)?;
+            let seq_samples = run_mode(&format!("http://127.0.0.1:{ssr_port}/"), true, 1)?;
+            let conc_samples = run_mode(&format!("http://127.0.0.1:{ssr_port}/"), true, 4)?;
+            Ok((csr_samples, seq_samples, conc_samples))
+        })();
+
+    csr_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", csr_port));
+    ssr_stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", ssr_port));
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&work_dir);
+
+    let (mut csr, mut seq, mut conc) = bench_res.expect("real Chromium local benchmark failed");
+
+    // Measure concurrent document request throughput: 20 concurrent async SSR renders via `stream_page_prepared_async`!
+    const CONCURRENT_DOCS: usize = 20;
+    const THROUGHPUT_QUERY_MS: u64 = 20;
+    let tp_hits = Arc::new(AtomicUsize::new(0));
+    let tp_transport = Arc::new(BenchAsyncTransport {
+        latency_ms: THROUGHPUT_QUERY_MS,
+        hits: Arc::clone(&tp_hits),
+    });
+    let tp_start = Instant::now();
+    let tp_futs: Vec<Pin<Box<dyn Future<Output = SsrStreamReport> + Send>>> = (0..CONCURRENT_DOCS)
+        .map(|_| {
+            let prep = prepared_ssr.clone();
+            let tr = Arc::clone(&tp_transport);
+            let fut: Pin<Box<dyn Future<Output = SsrStreamReport> + Send>> = Box::pin(async move {
+                let mut out = VecAsyncOutput::new();
+                let req = AsyncSsrRequest::new("/", "")
+                    .with_deadline_ms(4_000)
+                    .with_max_concurrency(4);
+                stream_page_prepared_async(&prep, &req, tr, &mut out)
+                    .await
+                    .expect("concurrent prepared async render")
+            });
+            fut
+        })
+        .collect();
+    let tp_reports = block_on_std(join_all_std(tp_futs));
+    let tp_wall_ms = tp_start.elapsed().as_secs_f64() * 1_000.0;
+    let tp_req_per_sec = (CONCURRENT_DOCS as f64) / (tp_wall_ms / 1_000.0).max(0.0001);
+    let mut tp_render_ms: Vec<f64> = tp_reports
+        .iter()
+        .map(SsrStreamReport::total_render_ms)
+        .collect();
+    let tp_p50_ms = median(&mut tp_render_ms);
+    let tp_p95_ms =
+        tp_render_ms[(tp_render_ms.len().saturating_mul(95) / 100).min(tp_render_ms.len() - 1)];
+    assert_eq!(tp_hits.load(Ordering::SeqCst), CONCURRENT_DOCS * 4);
+    assert!(tp_reports.iter().all(|r| r.queries_completed == 4));
+
+    let csr_ttfb = median(&mut csr.ttfb_ms);
+    let csr_first = median(&mut csr.first_data_ms);
+    let csr_all = median(&mut csr.all_data_ms);
+    let csr_ready = median(&mut csr.ready_ms);
+
+    let seq_ttfb = median(&mut seq.ttfb_ms);
+    let seq_first = median(&mut seq.first_data_ms);
+    let seq_all = median(&mut seq.all_data_ms);
+    let seq_ready = median(&mut seq.ready_ms);
+    let seq_srv_ms = median(&mut seq.server_render_ms);
+    let seq_flush_ms = median(&mut seq.server_first_flush_ms);
+
+    let conc_ttfb = median(&mut conc.ttfb_ms);
+    let conc_first = median(&mut conc.first_data_ms);
+    let conc_all = median(&mut conc.all_data_ms);
+    let conc_ready = median(&mut conc.ready_ms);
+    let conc_srv_ms = median(&mut conc.server_render_ms);
+    let conc_flush_ms = median(&mut conc.server_first_flush_ms);
+    let rss_kib = approx_process_rss_kib().unwrap_or(0);
+
+    println!(
+        "\n=== Wodget Streaming SSR Local Benchmark (4 queries x {QUERY_LATENCY_MS}ms, WASM delay {WASM_DOWNLOAD_DELAY_MS}ms, {ITERATIONS} runs median) ==="
+    );
+    println!(
+        "| Mode | TTFB (ms) | First Data (ms) | Complete Data (ms) | Hydrated (ms) | Dup Queries | Server Flush (ms) | Server Render (ms) | Peak Conc |"
+    );
+    println!(
+        "|------|----------:|----------------:|-------------------:|--------------:|------------:|------------------:|-------------------:|----------:|"
+    );
+    println!(
+        "| Mode 1: CSR Only (no SSR) | {csr_ttfb:9.2} | {csr_first:15.2} | {csr_all:18.2} | {csr_ready:13.2} | {:11} | {:17} | {:18} | {:9} |",
+        csr.dup_queries, "-", "-", "-"
+    );
+    println!(
+        "| Mode 2: Streaming SSR (seq, c=1) | {seq_ttfb:9.2} | {seq_first:15.2} | {seq_all:18.2} | {seq_ready:13.2} | {:11} | {seq_flush_ms:17.2} | {seq_srv_ms:18.2} | {:9} |",
+        seq.dup_queries, seq.max_concurrency
+    );
+    println!(
+        "| Mode 3: Streaming SSR (conc, c=4) | {conc_ttfb:9.2} | {conc_first:15.2} | {conc_all:18.2} | {conc_ready:13.2} | {:11} | {conc_flush_ms:17.2} | {conc_srv_ms:18.2} | {:9} |",
+        conc.dup_queries, conc.max_concurrency
+    );
+    println!(
+        "PreparedBundle footprint: {} bytes | Streamed HTML output: {} bytes | Approx process RSS: {} KiB",
+        bundle_footprint_bytes, conc.output_bytes, rss_kib
+    );
+    println!(
+        "Concurrent Document Throughput ({CONCURRENT_DOCS} parallel async renders x 4 queries @ {THROUGHPUT_QUERY_MS}ms): wall={tp_wall_ms:.2}ms | throughput={tp_req_per_sec:.1} req/s | p50={tp_p50_ms:.2}ms | p95={tp_p95_ms:.2}ms\n"
+    );
+
+    // Core assertions verifying measurable streaming & concurrency wins and zero duplicates:
+    assert_eq!(csr.dup_queries, 0);
+    assert_eq!(seq.dup_queries, 0);
+    assert_eq!(conc.dup_queries, 0);
+    assert_eq!(seq.max_concurrency, 1);
+    assert!(
+        conc.max_concurrency >= 2,
+        "concurrent SSR must run multiple queries in flight, got {}",
+        conc.max_concurrency
+    );
+    assert!(
+        conc_all < seq_all,
+        "concurrent SSR complete data ({conc_all:.2}ms) must beat sequential SSR ({seq_all:.2}ms)"
+    );
+    assert!(
+        conc_first < csr_first,
+        "concurrent SSR first visible data ({conc_first:.2}ms) must beat CSR ({csr_first:.2}ms)"
+    );
 }

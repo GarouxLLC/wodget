@@ -2,6 +2,7 @@
 //! local-only fixture transport (`FixtureSsrTransport`), and closure-backed
 //! test transport (`ClosureSsrTransport`).
 
+use crate::host::is_sensitive_header_name;
 use std::{
     collections::BTreeMap,
     fmt,
@@ -12,7 +13,6 @@ use std::{
     thread,
     time::Duration,
 };
-use crate::host::is_sensitive_header_name;
 use wodget::{
     fixture::Fixture, providers::wire_fixture::Store as WireFixtureStore, wasm::RouteRule,
 };

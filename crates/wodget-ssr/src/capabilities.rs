@@ -18,7 +18,8 @@
 
 use crate::{
     host::{
-        SsrCredentialMode, SsrHostContext, is_valid_http_header_name, is_valid_http_header_value,
+        SsrCredentialModeKind, SsrHostContext, is_valid_http_header_name,
+        is_valid_http_header_value,
     },
     stream::is_valid_csp_origin,
     transport::{SsrHttpResponse, SsrQueryOutcome, SsrQueryRequest, http_refusal_code},
@@ -202,11 +203,17 @@ pub fn measure_response_headers(
 
 /// Looks up a header value from raw response headers with WHATWG Fetch
 /// `Headers.get(name)` semantics: ASCII case-insensitive name match, outer HTTP
-/// whitespace (`' '` / `'\t'`) trimmed per value, and duplicate headers joined
-/// with `", "`.
+/// whitespace (`' '` / `'\t'`) trimmed per value, duplicate headers joined
+/// with `", "`, and `set-cookie` strictly excluded (`None`).
 pub fn get_response_header(headers: &[(String, String)], name: &str) -> Option<String> {
+    if name.eq_ignore_ascii_case("set-cookie") {
+        return None;
+    }
     let mut combined: Option<String> = None;
     for (k, v) in headers {
+        if k.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
         if k.eq_ignore_ascii_case(name) {
             let trimmed = trim_http_whitespace(v);
             match &mut combined {
@@ -398,10 +405,7 @@ pub fn evaluate_neutral_response(
 ///   [`http_refusal_code`]).
 /// - Rejects `verdict == "applied"` with `completion.tag == "failed"`, 0 matches,
 ///   ambiguous multi-matches, or completion mismatches as `code = "protocol"`.
-pub fn resolve_neutral_query_response(
-    route: &RouteRule,
-    resp: SsrHttpResponse,
-) -> SsrQueryOutcome {
+pub fn resolve_neutral_query_response(route: &RouteRule, resp: SsrHttpResponse) -> SsrQueryOutcome {
     let status = resp.status;
     let rule = match evaluate_neutral_response(route, &resp, None, None) {
         NeutralEvalResult::ProtocolError { reason, .. } => {
@@ -1675,8 +1679,9 @@ pub struct SsrTrustedContext<'a> {
     pub deadline_ms: u64,
     /// Cancellation flag signaled when the request deadline expires or the host cancels rendering.
     pub cancelled: Arc<AtomicBool>,
-    /// Active credential mode authorizing this invocation.
-    pub credential_mode: &'a SsrCredentialMode,
+    /// Active credential mode kind authorizing this invocation (never exposes
+    /// a live credential provider handle).
+    pub credential_mode: SsrCredentialModeKind,
     /// Broker-mediated HTTP fetcher bound to the active broker call and transport.
     pub fetcher: &'a mut dyn SsrMediatedFetcher,
 }
@@ -1963,10 +1968,15 @@ impl WasmCapabilityInstance for InProcessGatewayInstance {
         headers: &[(String, String)],
         body: &[u8],
     ) -> i32 {
+        let filtered: Vec<(String, String)> = headers
+            .iter()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"))
+            .cloned()
+            .collect();
         match self.engine.set_input_bytes(body) {
             Ok(len) => self
                 .engine
-                .on_response_with_headers_from_input(status, headers, len),
+                .on_response_with_headers_from_input(status, &filtered, len),
             Err(code) => code,
         }
     }
@@ -1980,7 +1990,7 @@ impl WasmCapabilityInstance for InProcessGatewayInstance {
     }
 }
 
-/// Built-in [`WasmCapabilityFactory`] backed by the `#![forbid(unsafe_code)]`
+/// Built-in [`WasmCapabilityFactory`] backed by the `#[forbid(unsafe_code)]`
 /// in-process `gateway_capability_wasm::engine::GatewayEngine`.
 ///
 /// Validates the declarative `GatewayPlan` JSON at construction time, derives
@@ -3302,6 +3312,21 @@ mod tests {
         assert!(
             count_err.contains("response header count 2 exceeded 1"),
             "{count_err}"
+        );
+    }
+
+    #[test]
+    fn get_response_header_excludes_set_cookie() {
+        let headers = vec![
+            ("Set-Cookie".to_owned(), "sid=secret".to_owned()),
+            ("set-cookie".to_owned(), "other=1".to_owned()),
+            ("X-Custom".to_owned(), " ok ".to_owned()),
+        ];
+        assert_eq!(get_response_header(&headers, "set-cookie"), None);
+        assert_eq!(get_response_header(&headers, "Set-Cookie"), None);
+        assert_eq!(
+            get_response_header(&headers, "x-custom"),
+            Some("ok".to_owned())
         );
     }
 }

@@ -34,7 +34,9 @@ pub extern "C" fn cap_abi_version() -> u32 {
 }
 
 /// Ensures the linear-memory input buffer holds at least `len` bytes (capped at
-/// `MAX_INPUT_BYTES` = 1 MiB) and returns its pointer, or `0` on failure.
+/// `MAX_INPUT_BYTES` = 1 MiB by default, or `MAX_COMPLETE_INPUT_BYTES` = 32 MiB
+/// when a Complete-profile v2 plan is loaded) and returns its pointer, or `0`
+/// on failure.
 ///
 /// Hosts MUST construct their `Uint8Array` view over `exports.memory.buffer`
 /// *after* calling `cap_input_ptr`, because growing the buffer may grow memory.
@@ -76,6 +78,16 @@ pub extern "C" fn cap_start(op_id: u32, arg_len: u32) -> i32 {
     };
     with_engine(engine::ERR_REENTRANT, |eng| {
         eng.start_from_input(op_id, arg_len)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cap_set_response_headers(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return engine::ERR_BAD_INPUT_LEN;
+    };
+    with_engine(engine::ERR_REENTRANT, |eng| {
+        eng.set_response_headers_from_input(len)
     })
 }
 

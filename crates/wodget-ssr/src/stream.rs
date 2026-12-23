@@ -28,7 +28,8 @@ use crate::{
         ResolvedPageOptions, SsrCredentialMode, SsrCredentialProvider, SsrCredentialRequest,
         SsrHostContext, SsrPageOptions, SsrResourceAdmission, SsrResourceAdmissionRequest,
         is_valid_html_data_attr_name, is_valid_html_data_attr_value, is_valid_http_header_name,
-        is_valid_http_header_value, validate_and_prepare_credential_headers,
+        is_valid_http_header_value, prevalidate_credential_route,
+        validate_and_prepare_credential_headers,
     },
     transport::{
         SsrHttpOutcome, SsrHttpResponse, SsrQueryOutcome, SsrQueryRequest, SsrTransport,
@@ -325,7 +326,11 @@ fn validate_manifest_wasm_pins(manifest: &WasmManifest) -> io::Result<()> {
                 ));
             };
             let lower = digest.to_ascii_lowercase();
-            if lower.len() != 64 || !lower.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            if lower.len() != 64
+                || !lower
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
@@ -365,6 +370,7 @@ impl PreparedBundle {
             .values()
             .any(|a| a.kind == AssetKind::Font || a.mime.starts_with("font/"));
         let _ = build_wasm_csp(has_fonts, &bundle.manifest.origins)?;
+        validate_manifest_portable_paths(&bundle.manifest)?;
         validate_manifest_wasm_pins(&bundle.manifest)?;
         let deployment_digest = compute_deployment_digest(&bundle);
         let (broker_init_bytes, broker_check_plan_bytes) = pre_encode_broker_startup(&bundle);
@@ -552,9 +558,10 @@ impl SsrRequest {
         self
     }
 
-    /// Sets a custom external ES bootstrap module for this request.
+    /// Sets a custom external ES bootstrap module for this request and disables
+    /// `autostart` so `dom-shell.mjs` does not race with the bootstrap module.
     pub fn with_bootstrap_module(mut self, module: impl Into<String>) -> Self {
-        self.page_options.bootstrap_module = Some(module.into());
+        self.page_options = self.page_options.with_bootstrap_module(module);
         self
     }
 
@@ -626,7 +633,9 @@ pub struct SsrStreamReport {
     /// execution (including `SsrTransport`, `trusted_host`, and `confined_wasm`
     /// capabilities; decremented if execution returns `Defer`).
     pub queries_dispatched: usize,
-    /// Number of queries that completed before `ssr_deadline_ms` and were delivered.
+    /// Number of queries that completed before `ssr_deadline_ms` and were delivered
+    /// to the actor (includes both successful deliveries and delivered error queries
+    /// also counted in [`Self::queries_failed`]).
     pub queries_completed: usize,
     /// Number of queries that resolved to an error outcome (delivered via
     /// `deliver_error`) or failed actor delivery with a non-zero return code.
@@ -765,7 +774,34 @@ pub fn is_valid_csp_origin(s: &str) -> bool {
 /// Builds the strict Content-Security-Policy header / `<meta>` value matching
 /// `src/backends/wasm/bundle.rs` and `src/server.rs` byte-for-byte.
 pub fn build_wasm_csp(has_fonts: bool, origins: &BTreeMap<String, usize>) -> io::Result<String> {
-    let mut connect_src = String::from("'self'");
+    build_wasm_csp_with_asset_origins(has_fonts, origins, &BTreeSet::new())
+}
+
+/// Builds the strict Content-Security-Policy header / `<meta>` value, extending
+/// `script-src`, `style-src`, `img-src`, `font-src` (when fonts are present),
+/// and `connect-src` with validated cross-origin deployment asset origins from
+/// [`SsrPageOptions`] without introducing `'unsafe-inline'` or loosening
+/// `'none'` defaults.
+pub fn build_wasm_csp_with_asset_origins(
+    has_fonts: bool,
+    origins: &BTreeMap<String, usize>,
+    extra_asset_origins: &BTreeSet<String>,
+) -> io::Result<String> {
+    build_wasm_csp_with_split_origins(has_fonts, origins, extra_asset_origins, &BTreeSet::new())
+}
+
+/// Builds the strict Content-Security-Policy header / `<meta>` value with
+/// separate full asset origins (`asset_base` / `bootstrap_module`) and
+/// stylesheet-only origins (`stylesheets`), so stylesheet-only origins widen
+/// ONLY `style-src` and NEVER `script-src`, `connect-src`, `img-src`, or
+/// `font-src`.
+pub(crate) fn build_wasm_csp_with_split_origins(
+    has_fonts: bool,
+    origins: &BTreeMap<String, usize>,
+    extra_asset_origins: &BTreeSet<String>,
+    extra_style_origins: &BTreeSet<String>,
+) -> io::Result<String> {
+    let mut connect_origins: BTreeSet<&str> = BTreeSet::new();
     for origin in origins.keys() {
         if !is_valid_csp_origin(origin) {
             return Err(io::Error::new(
@@ -773,13 +809,82 @@ pub fn build_wasm_csp(has_fonts: bool, origins: &BTreeMap<String, usize>) -> io:
                 format!("invalid origin in wasm manifest: {origin:?}"),
             ));
         }
+        connect_origins.insert(origin.as_str());
+    }
+    let mut asset_suffix = String::new();
+    for origin in extra_asset_origins {
+        if !is_valid_csp_origin(origin) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid asset origin for CSP: {origin:?}"),
+            ));
+        }
+        asset_suffix.push(' ');
+        asset_suffix.push_str(origin);
+        connect_origins.insert(origin.as_str());
+    }
+    let mut style_origins: BTreeSet<&str> =
+        extra_asset_origins.iter().map(String::as_str).collect();
+    for origin in extra_style_origins {
+        if !is_valid_csp_origin(origin) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid stylesheet origin for CSP: {origin:?}"),
+            ));
+        }
+        style_origins.insert(origin.as_str());
+    }
+    let mut style_suffix = String::new();
+    for origin in style_origins {
+        style_suffix.push(' ');
+        style_suffix.push_str(origin);
+    }
+    let mut connect_src = String::from("'self'");
+    for origin in connect_origins {
         connect_src.push(' ');
         connect_src.push_str(origin);
     }
-    let font_policy = if has_fonts { "'self'" } else { "'none'" };
+    let script_src = format!("'self' 'wasm-unsafe-eval'{asset_suffix}");
+    let style_src = format!("'self'{style_suffix}");
+    let img_src = format!("'self'{asset_suffix}");
+    let font_policy = if has_fonts {
+        format!("'self'{asset_suffix}")
+    } else {
+        "'none'".to_owned()
+    };
     Ok(format!(
-        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src {connect_src}; img-src 'self'; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'"
+        "default-src 'none'; script-src {script_src}; style-src {style_src}; connect-src {connect_src}; img-src {img_src}; font-src {font_policy}; base-uri 'none'; form-action 'none'; object-src 'none'"
     ))
+}
+
+pub(crate) fn resolve_page_csp(
+    bundle: &SsrBundle,
+    page: &ResolvedPageOptions,
+) -> io::Result<String> {
+    for origin in bundle.manifest.origins.keys() {
+        if !is_valid_csp_origin(origin) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid origin in wasm manifest: {origin:?}"),
+            ));
+        }
+    }
+    let extra_assets = page.extra_asset_origins();
+    let extra_styles = page.extra_style_origins();
+    if extra_assets.is_empty() && extra_styles.is_empty() {
+        return Ok(bundle.csp.clone());
+    }
+    let has_fonts = bundle
+        .manifest
+        .assets
+        .values()
+        .any(|a| a.kind == AssetKind::Font || a.mime.starts_with("font/"));
+    build_wasm_csp_with_split_origins(
+        has_fonts,
+        &bundle.manifest.origins,
+        &extra_assets,
+        &extra_styles,
+    )
 }
 
 /// Validates a root-level `.wasm` filename (`/<ASCII [A-Za-z0-9._-]+>.wasm`)
@@ -825,18 +930,102 @@ pub(crate) fn is_safe_dom_prefix(s: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+fn decode_rel_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn has_forbidden_rel_percent_escape(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return true;
+            }
+            let Some(hi) = decode_rel_hex_nibble(bytes[i + 1]) else {
+                return true;
+            };
+            let Some(lo) = decode_rel_hex_nibble(bytes[i + 2]) else {
+                return true;
+            };
+            let decoded = (hi << 4) | lo;
+            if matches!(decoded, b'.' | b'/' | b'\\' | b'%' | b'?' | b'#')
+                || decoded <= 0x20
+                || decoded >= 0x7f
+            {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn is_portable_rel_path(path: &str) -> bool {
     if path.is_empty()
         || path.starts_with('/')
         || path.ends_with('/')
-        || path
-            .bytes()
-            .any(|b| b < 32 || b == 127 || b == b'\\' || b == b':')
+        || path.bytes().any(|b| {
+            b <= 0x20
+                || b >= 0x7f
+                || matches!(
+                    b,
+                    b'\\' | b':' | b'?' | b'#' | b'<' | b'>' | b'"' | b'\'' | b'`'
+                )
+        })
+        || has_forbidden_rel_percent_escape(path)
     {
         return false;
     }
     path.split('/')
         .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn validate_portable_manifest_path(field: &str, raw: &str) -> io::Result<()> {
+    let clean = raw.trim_start_matches("./");
+    if !is_portable_rel_path(clean) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("non-portable manifest {field} path `{raw}`"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_manifest_portable_paths(manifest: &WasmManifest) -> io::Result<()> {
+    if !manifest.runtime.css.is_empty() {
+        validate_portable_manifest_path("runtime.css", &manifest.runtime.css)?;
+    }
+    if !manifest.runtime.dom_shell.is_empty() {
+        validate_portable_manifest_path("runtime.dom_shell", &manifest.runtime.dom_shell)?;
+    }
+    if let Some(rel) = manifest.runtime.stream_swap.as_deref() {
+        validate_portable_manifest_path("runtime.stream_swap", rel)?;
+    }
+    if !manifest.runtime.actor_wasm.is_empty() {
+        validate_portable_manifest_path("runtime.actor_wasm", &manifest.runtime.actor_wasm)?;
+    }
+    if !manifest.runtime.broker_wasm.is_empty() {
+        validate_portable_manifest_path("runtime.broker_wasm", &manifest.runtime.broker_wasm)?;
+    }
+    if let Some(rel) = manifest.runtime.wir.as_deref() {
+        validate_portable_manifest_path("runtime.wir", rel)?;
+    }
+    for asset in manifest.assets.values() {
+        validate_asset_mime(&asset.mime)?;
+        validate_portable_manifest_path("asset.path", &asset.path)?;
+        for lic in &asset.licenses {
+            validate_portable_manifest_path("asset.license", lic)?;
+        }
+    }
+    Ok(())
 }
 
 fn read_regular_bounded(root: &Path, rel: &str, max_bytes: usize) -> io::Result<Vec<u8>> {
@@ -999,6 +1188,7 @@ impl SsrBundle {
                 || obj.contains_key("broker_approved")
         }) || manifest.schema_version >= 2;
         normalize_manifest_base_path(&mut manifest)?;
+        validate_manifest_portable_paths(&manifest)?;
 
         let wir_bytes = match manifest.runtime.wir.as_deref() {
             Some(rel) => {
@@ -1063,11 +1253,18 @@ impl SsrBundle {
             manifest.runtime.actor_wasm.as_str(),
             manifest.runtime.broker_wasm.as_str(),
         ] {
-            let clean = clean_rel_ref(runtime_wasm);
-            if !clean.is_empty()
-                && !wasm_files.contains_key(clean)
+            if runtime_wasm.is_empty() {
+                continue;
+            }
+            let clean = runtime_wasm.trim_start_matches("./");
+            if !is_portable_rel_path(clean) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("non-portable manifest runtime wasm path `{runtime_wasm}`"),
+                ));
+            }
+            if !wasm_files.contains_key(clean)
                 && !assets.contains_key(clean)
-                && is_portable_rel_path(clean)
                 && is_regular_non_symlink(&root.join(clean))
             {
                 let bytes = read_regular_bounded(&root, clean, MAX_ASSET_BYTES * 4)?;
@@ -1136,9 +1333,7 @@ impl SsrBundle {
     pub fn from_wasm_bundle(bundle: &WasmBundle) -> io::Result<Self> {
         let mut manifest = bundle.manifest.clone();
         normalize_manifest_base_path(&mut manifest)?;
-        for asset in manifest.assets.values() {
-            validate_asset_mime(&asset.mime)?;
-        }
+        validate_manifest_portable_paths(&manifest)?;
 
         let mut wasm_files = BTreeMap::new();
         let mut assets = BTreeMap::new();
@@ -1319,7 +1514,8 @@ impl SsrBundle {
 /// Populates:
 /// - `base_path` and `profile`
 /// - `assets` (symbol -> relative path)
-/// - `route_ops` from `host_ops` with `history_*` adapters
+/// - `route_ops` / `actor_route_ops` from `host_ops` with `history_push` / `history_replace`
+///   adapters (scoped per actor from `actor_host_ops` when explicit grants are present)
 /// - `actor_external_ops` from `actor_host_ops` + `host_ops` with `external_open`
 pub fn build_ssr_context(manifest: &WasmManifest) -> SsrContext {
     let base = if manifest.base_path.is_empty() {
@@ -1327,7 +1523,10 @@ pub fn build_ssr_context(manifest: &WasmManifest) -> SsrContext {
     } else {
         manifest.base_path.as_str()
     };
-    build_ssr_context_for_bases(manifest, base, base)
+    let has_explicit_grants = !manifest.actor_host_ops.is_empty()
+        || !manifest.actor_grants.is_empty()
+        || manifest.schema_version >= 2;
+    build_ssr_context_for_bases(manifest, base, base, has_explicit_grants)
 }
 
 /// Builds [`SsrContext`] with independent runtime `application_base` and
@@ -1336,6 +1535,7 @@ pub(crate) fn build_ssr_context_for_bases(
     manifest: &WasmManifest,
     application_base: &str,
     asset_base: &str,
+    has_explicit_grants: bool,
 ) -> SsrContext {
     let assets = manifest
         .assets
@@ -1344,61 +1544,85 @@ pub(crate) fn build_ssr_context_for_bases(
             let clean = clean_rel_ref(&entry.path);
             let mapped = if asset_base == application_base {
                 entry.path.clone()
-            } else if asset_base.starts_with("http://") || asset_base.starts_with("https://") {
-                format!("{asset_base}{clean}")
-            } else if application_base == "/" {
-                format!("{}{clean}", clean_rel_ref(asset_base))
-            } else if let Some(stripped) = asset_base.strip_prefix(application_base) {
-                format!("{}{clean}", clean_rel_ref(stripped))
             } else {
-                entry.path.clone()
+                // `actor-wasm-runtime::ssr` emits both `http(s)://...` URLs and
+                // root-relative `/...` (not `//`) paths verbatim without
+                // prepending `application_base`.
+                format!("{asset_base}{clean}")
             };
             (sym.clone(), mapped)
         })
         .collect();
 
-    let route_ops = manifest
-        .host_ops
-        .iter()
-        .filter(|(_, cfg)| cfg.adapter.starts_with("history_"))
-        .map(|(op_name, cfg)| {
-            let cfg_json = cfg
-                .configuration
-                .as_ref()
-                .and_then(|v| serde_json::to_string(v).ok())
-                .unwrap_or_else(|| "{}".to_owned());
-            SsrRouteOp {
-                op_name: op_name.clone(),
-                cfg_json,
-            }
-        })
-        .collect();
+    let explicit_host_grants = !manifest.actor_host_ops.is_empty() || has_explicit_grants;
+    let route_ops = if explicit_host_grants {
+        Vec::new()
+    } else {
+        manifest
+            .host_ops
+            .iter()
+            .filter(|(_, cfg)| matches!(cfg.adapter.as_str(), "history_push" | "history_replace"))
+            .map(|(op_name, cfg)| {
+                let cfg_json = cfg
+                    .configuration
+                    .as_ref()
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_else(|| "{}".to_owned());
+                SsrRouteOp {
+                    op_name: op_name.clone(),
+                    cfg_json,
+                }
+            })
+            .collect()
+    };
 
+    let mut actor_route_ops = if explicit_host_grants {
+        Vec::with_capacity(manifest.actor_count)
+    } else {
+        Vec::new()
+    };
     let mut actor_external_ops = Vec::with_capacity(manifest.actor_count);
     for actor_idx in 0..manifest.actor_count {
+        let mut r_ops = Vec::new();
         let mut ext_ops = Vec::new();
         if let Some(allowed_ops) = manifest.actor_host_ops.get(actor_idx) {
             for op_name in allowed_ops {
-                if let Some(host_op) = manifest.host_ops.get(op_name)
-                    && host_op.adapter == "external_open"
-                {
-                    let allowed_hosts = host_op
-                        .configuration
-                        .as_ref()
-                        .and_then(|cfg| cfg.get("hosts"))
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|item| item.as_str().map(str::to_owned))
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    ext_ops.push(SsrActorExternalOp {
-                        op_name: op_name.clone(),
-                        allowed_hosts,
-                    });
+                if let Some(host_op) = manifest.host_ops.get(op_name) {
+                    if explicit_host_grants
+                        && matches!(host_op.adapter.as_str(), "history_push" | "history_replace")
+                    {
+                        let cfg_json = host_op
+                            .configuration
+                            .as_ref()
+                            .and_then(|v| serde_json::to_string(v).ok())
+                            .unwrap_or_else(|| "{}".to_owned());
+                        r_ops.push(SsrRouteOp {
+                            op_name: op_name.clone(),
+                            cfg_json,
+                        });
+                    }
+                    if host_op.adapter == "external_open" {
+                        let allowed_hosts = host_op
+                            .configuration
+                            .as_ref()
+                            .and_then(|cfg| cfg.get("hosts"))
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|item| item.as_str().map(str::to_owned))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        ext_ops.push(SsrActorExternalOp {
+                            op_name: op_name.clone(),
+                            allowed_hosts,
+                        });
+                    }
                 }
             }
+        }
+        if explicit_host_grants {
+            actor_route_ops.push(r_ops);
         }
         actor_external_ops.push(ext_ops);
     }
@@ -1409,6 +1633,7 @@ pub(crate) fn build_ssr_context_for_bases(
         assets,
         route_ops,
         actor_external_ops,
+        actor_route_ops,
     }
 }
 
@@ -1562,7 +1787,11 @@ impl<'a, B: BrokerEngine> BrokerSession<'a, B> {
         }
     }
 
-    pub(crate) fn issue(&mut self, opened: &OpenedBrokerCall, request: BrokerRequest) -> io::Result<bool> {
+    pub(crate) fn issue(
+        &mut self,
+        opened: &OpenedBrokerCall,
+        request: BrokerRequest,
+    ) -> io::Result<bool> {
         let frame = BrokerFrame {
             caller: Owner::Adapter {
                 grant: opened.call.grant,
@@ -2036,245 +2265,259 @@ pub(crate) fn build_canonical_query_request(
     let mut fields: Vec<Field> = Vec::new();
     let mut field_idx: usize = 0;
     let mut route_headers: BTreeMap<String, String> = BTreeMap::new();
-    let (canonical_path, canonical_query, has_body, body_bytes) =
-        if let Some(wire_plan) = &route.wire_plan {
-            let arg: JsonValue = if body_json.trim().is_empty() {
-                JsonValue::Object(JsonMap::new())
-            } else {
-                serde_json::from_str(body_json)
-                    .map_err(|_| ("protocol", "malformed wire argument JSON".to_owned()))?
-            };
-            let arg_obj = arg.as_object();
-            let template = if wire_plan.path_template.is_empty() {
-                route.path.as_str()
-            } else {
-                wire_plan.path_template.as_str()
-            };
-            let mut url_segs = Vec::new();
-            for seg in template.split('/').filter(|s| !s.is_empty()) {
-                if let Some(param_name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                    let mapping = wire_plan
-                        .parameters
-                        .iter()
-                        .find(|p| p.location == "path" && p.name == param_name)
-                        .ok_or_else(|| {
-                            (
-                                "protocol",
-                                format!("missing wire path parameter {param_name}"),
-                            )
-                        })?;
-                    let raw_val = arg_obj.and_then(|o| o.get(&mapping.field)).ok_or_else(|| {
+    let (canonical_path, canonical_query, has_body, body_bytes) = if let Some(wire_plan) =
+        &route.wire_plan
+    {
+        let arg: JsonValue = if body_json.trim().is_empty() {
+            JsonValue::Object(JsonMap::new())
+        } else {
+            serde_json::from_str(body_json)
+                .map_err(|_| ("protocol", "malformed wire argument JSON".to_owned()))?
+        };
+        let arg_obj = arg.as_object();
+        let template = if wire_plan.path_template.is_empty() {
+            route.path.as_str()
+        } else {
+            wire_plan.path_template.as_str()
+        };
+        let mut url_segs = Vec::new();
+        for seg in template.split('/').filter(|s| !s.is_empty()) {
+            if let Some(param_name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                let mapping = wire_plan
+                    .parameters
+                    .iter()
+                    .find(|p| p.location == "path" && p.name == param_name)
+                    .ok_or_else(|| {
                         (
                             "protocol",
                             format!("missing wire path parameter {param_name}"),
                         )
                     })?;
-                    let str_val = json_scalar_to_string(raw_val).ok_or_else(|| {
-                        (
-                            "protocol",
-                            format!("invalid wire path parameter {param_name}"),
-                        )
-                    })?;
-                    if !is_safe_wire_path_segment(&str_val) {
-                        return Err((
-                            "denied",
-                            format!("unsafe wire path segment for {param_name}"),
-                        ));
-                    }
-                    fields.push(Field {
-                        name: field_idx,
-                        channel: CHANNEL_PATH,
-                        value: str_val.as_bytes().to_vec(),
-                    });
-                    field_idx += 1;
-                    url_segs.push(encode_uri_component(&str_val));
-                } else {
-                    fields.push(Field {
-                        name: field_idx,
-                        channel: CHANNEL_PATH,
-                        value: seg.as_bytes().to_vec(),
-                    });
-                    field_idx += 1;
-                    url_segs.push(encode_uri_component(seg));
-                }
-            }
-
-            let mut qs = String::new();
-            for p in wire_plan
-                .parameters
-                .iter()
-                .filter(|p| p.location == "query")
-            {
-                let required = route
-                    .query_params
-                    .iter()
-                    .find(|q| q.name == p.name)
-                    .is_some_and(|q| q.required);
-                let raw_val = arg_obj.and_then(|o| o.get(&p.field));
-                if let Some(v) = raw_val
-                    && (v.is_object() || v.is_array())
-                {
-                    return Err((
+                let raw_val = arg_obj.and_then(|o| o.get(&mapping.field)).ok_or_else(|| {
+                    (
                         "protocol",
-                        format!("invalid wire query parameter {}", p.name),
+                        format!("missing wire path parameter {param_name}"),
+                    )
+                })?;
+                let str_val = json_scalar_to_string(raw_val).ok_or_else(|| {
+                    (
+                        "protocol",
+                        format!("invalid wire path parameter {param_name}"),
+                    )
+                })?;
+                if !is_safe_wire_path_segment(&str_val) {
+                    return Err((
+                        "denied",
+                        format!("unsafe wire path segment for {param_name}"),
                     ));
                 }
-                if required {
-                    let v = raw_val.filter(|v| !v.is_null()).ok_or_else(|| {
-                        (
-                            "protocol",
-                            format!("missing required wire query parameter {}", p.name),
-                        )
-                    })?;
-                    let str_val = json_scalar_to_string(v).ok_or_else(|| {
-                        (
-                            "protocol",
-                            format!("invalid wire query parameter {}", p.name),
-                        )
-                    })?;
-                    push_query_fields(&mut fields, &mut field_idx, &p.name, str_val.as_bytes());
+                fields.push(Field {
+                    name: field_idx,
+                    channel: CHANNEL_PATH,
+                    value: str_val.as_bytes().to_vec(),
+                });
+                field_idx += 1;
+                url_segs.push(encode_uri_component(&str_val));
+            } else {
+                fields.push(Field {
+                    name: field_idx,
+                    channel: CHANNEL_PATH,
+                    value: seg.as_bytes().to_vec(),
+                });
+                field_idx += 1;
+                url_segs.push(encode_uri_component(seg));
+            }
+        }
+
+        let mut qs = String::new();
+        for p in wire_plan
+            .parameters
+            .iter()
+            .filter(|p| p.location == "query")
+        {
+            let required = route
+                .query_params
+                .iter()
+                .find(|q| q.name == p.name)
+                .is_some_and(|q| q.required);
+            let raw_val = arg_obj.and_then(|o| o.get(&p.field));
+            if let Some(v) = raw_val
+                && (v.is_object() || v.is_array())
+            {
+                return Err((
+                    "protocol",
+                    format!("invalid wire query parameter {}", p.name),
+                ));
+            }
+            if required {
+                let v = raw_val.filter(|v| !v.is_null()).ok_or_else(|| {
+                    (
+                        "protocol",
+                        format!("missing required wire query parameter {}", p.name),
+                    )
+                })?;
+                let str_val = json_scalar_to_string(v).ok_or_else(|| {
+                    (
+                        "protocol",
+                        format!("invalid wire query parameter {}", p.name),
+                    )
+                })?;
+                push_query_fields(&mut fields, &mut field_idx, &p.name, str_val.as_bytes());
+                if !qs.is_empty() {
+                    qs.push('&');
+                }
+                qs.push_str(&encode_form_component(&p.name));
+                qs.push('=');
+                qs.push_str(&encode_form_component(&str_val));
+            } else {
+                let opt_str = raw_val
+                    .filter(|v| !v.is_null())
+                    .and_then(json_scalar_to_string);
+                push_optional_query_fields(
+                    &mut fields,
+                    &mut field_idx,
+                    &p.name,
+                    opt_str.as_deref().map(str::as_bytes),
+                );
+                if let Some(str_val) = opt_str {
                     if !qs.is_empty() {
                         qs.push('&');
                     }
                     qs.push_str(&encode_form_component(&p.name));
                     qs.push('=');
                     qs.push_str(&encode_form_component(&str_val));
-                } else {
-                    let opt_str = raw_val
-                        .filter(|v| !v.is_null())
-                        .and_then(json_scalar_to_string);
-                    push_optional_query_fields(
-                        &mut fields,
-                        &mut field_idx,
-                        &p.name,
-                        opt_str.as_deref().map(str::as_bytes),
-                    );
-                    if let Some(str_val) = opt_str {
-                        if !qs.is_empty() {
-                            qs.push('&');
-                        }
-                        qs.push_str(&encode_form_component(&p.name));
-                        qs.push('=');
-                        qs.push_str(&encode_form_component(&str_val));
-                    }
                 }
             }
+        }
 
-            let mut has_body = false;
-            let mut body_bytes = Vec::new();
-            if method_code != METHOD_GET
-                && let Some(body_plan) = &wire_plan.body
-            {
-                let body_val = if let Some(field) = &body_plan.field {
-                    arg_obj
-                        .and_then(|o| o.get(field))
-                        .ok_or_else(|| ("protocol", format!("missing wire body field {field}")))?
-                } else {
-                    &arg
-                };
-                if body_plan.nonempty && !body_val.as_object().is_some_and(|o| !o.is_empty()) {
-                    return Err(("budget", "empty wire body rejected".to_owned()));
-                }
-                has_body = true;
-                body_bytes = body_val.to_string().into_bytes();
-                push_header_fields(
-                    &mut fields,
-                    &mut field_idx,
-                    "content-type",
-                    b"application/json",
-                );
-                route_headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let mut has_body = false;
+        let mut body_bytes = Vec::new();
+        if method_code != METHOD_GET
+            && let Some(body_plan) = &wire_plan.body
+        {
+            let body_val = if let Some(field) = &body_plan.field {
+                arg_obj
+                    .and_then(|o| o.get(field))
+                    .ok_or_else(|| ("protocol", format!("missing wire body field {field}")))?
+            } else {
+                &arg
+            };
+            if body_plan.nonempty && !body_val.as_object().is_some_and(|o| !o.is_empty()) {
+                return Err(("budget", "empty wire body rejected".to_owned()));
             }
+            has_body = true;
+            body_bytes = body_val.to_string().into_bytes();
+            push_header_fields(
+                &mut fields,
+                &mut field_idx,
+                "content-type",
+                b"application/json",
+            );
+            route_headers.insert("content-type".to_owned(), "application/json".to_owned());
+        }
 
-            let canonical_path = format!("/{}", url_segs.join("/"));
-            (canonical_path, qs, has_body, body_bytes)
+        let canonical_path = format!("/{}", url_segs.join("/"));
+        (canonical_path, qs, has_body, body_bytes)
+    } else {
+        let raw_path = route.path.as_str();
+        if raw_path.is_empty()
+            || raw_path.starts_with("//")
+            || raw_path.contains('#')
+            || raw_path.bytes().any(|b| b < 32 || b == 127 || b == b'\\')
+        {
+            return Err(("denied", "unsafe route path rejected".to_owned()));
+        }
+        let (path_only, query_part) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+        let trimmed = path_only.strip_prefix('/').unwrap_or(path_only);
+        let segs: Vec<&str> = if trimmed.is_empty() {
+            Vec::new()
         } else {
-            let raw_path = route.path.as_str();
-            if raw_path.is_empty()
-                || raw_path.starts_with("//")
-                || raw_path.contains('#')
-                || raw_path.bytes().any(|b| b < 32 || b == 127 || b == b'\\')
-            {
-                return Err(("denied", "unsafe route path rejected".to_owned()));
-            }
-            let (path_only, query_part) = raw_path.split_once('?').unwrap_or((raw_path, ""));
-            let trimmed = path_only.strip_prefix('/').unwrap_or(path_only);
-            let segs: Vec<&str> = if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                trimmed.split('/').collect()
-            };
-            for &s in &segs {
-                if s.is_empty() || s == "." || s == ".." || s.contains('\\') {
-                    return Err((
-                        "denied",
-                        "empty, dot, or backslash path segment rejected".to_owned(),
-                    ));
-                }
-                fields.push(Field {
-                    name: field_idx,
-                    channel: CHANNEL_PATH,
-                    value: s.as_bytes().to_vec(),
-                });
-                field_idx += 1;
-            }
-            if !query_part.is_empty() {
-                if query_part.contains('#') {
-                    return Err((
-                        "denied",
-                        "fragment rejected in route query string".to_owned(),
-                    ));
-                }
-                for pair in query_part.split('&').filter(|p| !p.is_empty()) {
-                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-                    let Ok(dk) = decode_form_component_strict(k) else {
-                        return Err((
-                            "denied",
-                            "invalid percent-encoding in route query key".to_owned(),
-                        ));
-                    };
-                    let Ok(dv) = decode_form_component_strict(v) else {
-                        return Err((
-                            "denied",
-                            "invalid percent-encoding in route query value".to_owned(),
-                        ));
-                    };
-                    push_query_fields(&mut fields, &mut field_idx, &dk, dv.as_bytes());
-                }
-            }
-            let has_body = method_code != METHOD_GET;
-            let body_bytes = if has_body {
-                if body_json.is_empty() {
-                    b"{}".to_vec()
-                } else {
-                    body_json.as_bytes().to_vec()
-                }
-            } else {
-                Vec::new()
-            };
-            let emit_content_type = has_body
-                && (route.transport.as_deref() != Some("neutral")
-                    || route
-                        .plan
-                        .fields
-                        .iter()
-                        .any(|f| f.channel == CHANNEL_HEADER));
-            if emit_content_type {
-                push_header_fields(
-                    &mut fields,
-                    &mut field_idx,
-                    "content-type",
-                    b"application/json",
-                );
-                route_headers.insert("content-type".to_owned(), "application/json".to_owned());
-            }
-            let canonical_path = if segs.is_empty() {
-                "/".to_owned()
-            } else {
-                format!("/{}", segs.join("/"))
-            };
-            (canonical_path, query_part.to_owned(), has_body, body_bytes)
+            trimmed.split('/').collect()
         };
+        for &s in &segs {
+            if s.is_empty() || s == "." || s == ".." || s.contains('\\') {
+                return Err((
+                    "denied",
+                    "empty, dot, or backslash path segment rejected".to_owned(),
+                ));
+            }
+            fields.push(Field {
+                name: field_idx,
+                channel: CHANNEL_PATH,
+                value: s.as_bytes().to_vec(),
+            });
+            field_idx += 1;
+        }
+        if !query_part.is_empty() {
+            if query_part.contains('#') {
+                return Err((
+                    "denied",
+                    "fragment rejected in route query string".to_owned(),
+                ));
+            }
+            for pair in query_part.split('&').filter(|p| !p.is_empty()) {
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                let Ok(dk) = decode_form_component_strict(k) else {
+                    return Err((
+                        "denied",
+                        "invalid percent-encoding in route query key".to_owned(),
+                    ));
+                };
+                let Ok(dv) = decode_form_component_strict(v) else {
+                    return Err((
+                        "denied",
+                        "invalid percent-encoding in route query value".to_owned(),
+                    ));
+                };
+                push_query_fields(&mut fields, &mut field_idx, &dk, dv.as_bytes());
+            }
+        }
+        let has_body = method_code != METHOD_GET;
+        let body_bytes = if has_body {
+            if body_json.is_empty() {
+                b"{}".to_vec()
+            } else {
+                body_json.as_bytes().to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        if route.transport.as_deref() == Some("neutral") {
+            // Emit fixed header pairs declared in `route.plan.fields` in exact plan order
+            // so `fetch-boundary-checked` binds both header names and fixed values.
+            let header_rules: Vec<_> = route
+                .plan
+                .fields
+                .iter()
+                .filter(|f| f.channel == CHANNEL_HEADER)
+                .collect();
+            let mut i = 0;
+            while i + 1 < header_rules.len() {
+                if let (Some(hdr_name), Some(hdr_val)) = (
+                    header_rules[i].fixed.as_deref(),
+                    header_rules[i + 1].fixed.as_deref(),
+                ) {
+                    push_header_fields(&mut fields, &mut field_idx, hdr_name, hdr_val.as_bytes());
+                    route_headers.insert(hdr_name.to_ascii_lowercase(), hdr_val.to_owned());
+                }
+                i += 2;
+            }
+        } else if has_body {
+            push_header_fields(
+                &mut fields,
+                &mut field_idx,
+                "content-type",
+                b"application/json",
+            );
+            route_headers.insert("content-type".to_owned(), "application/json".to_owned());
+        }
+        let canonical_path = if segs.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", segs.join("/"))
+        };
+        (canonical_path, query_part.to_owned(), has_body, body_bytes)
+    };
 
     let rel_url = if canonical_query.is_empty() {
         canonical_path.clone()
@@ -2398,7 +2641,11 @@ pub(crate) fn find_actor_grant(
     }
 }
 
-pub(crate) fn is_actor_host_op_authorized(bundle: &SsrBundle, actor_idx: u32, operation: &str) -> bool {
+pub(crate) fn is_actor_host_op_authorized(
+    bundle: &SsrBundle,
+    actor_idx: u32,
+    operation: &str,
+) -> bool {
     if bundle.manifest.actor_host_ops.is_empty() && !bundle.has_explicit_grants {
         return true;
     }
@@ -2494,6 +2741,7 @@ pub(crate) fn format_shell_chunk(
     bundle: &SsrBundle,
     req: &SsrRequest,
     page: &ResolvedPageOptions,
+    resolved_csp: &str,
     chunks: &[SsrChunk],
 ) -> String {
     let manifest = &bundle.manifest;
@@ -2524,7 +2772,7 @@ pub(crate) fn format_shell_chunk(
         }
     }
     out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><meta http-equiv=\"Content-Security-Policy\" content=\"");
-    out.push_str(&escape_attr(&bundle.csp));
+    out.push_str(&escape_attr(resolved_csp));
     out.push_str("\"><title>");
     out.push_str(&escape_text(&manifest.title));
     out.push_str("</title>");
@@ -2538,7 +2786,10 @@ pub(crate) fn format_shell_chunk(
         .collect();
     for (path, mime) in font_preloads {
         out.push_str("<link rel=\"preload\" as=\"font\" href=\"");
-        out.push_str(&escape_attr(&format!("{asset_base}{}", clean_rel_ref(path))));
+        out.push_str(&escape_attr(&format!(
+            "{asset_base}{}",
+            clean_rel_ref(path)
+        )));
         out.push_str("\" type=\"");
         out.push_str(&escape_attr(mime));
         out.push_str("\" crossorigin>");
@@ -2653,6 +2904,15 @@ pub(crate) fn format_shell_chunk(
     out
 }
 
+pub(crate) fn serialized_replay_entries_bytes(replay_entries: &[ReplayEntry]) -> io::Result<usize> {
+    if replay_entries.is_empty() {
+        return Ok(0);
+    }
+    let raw_json = serde_json::to_string(replay_entries)
+        .map_err(|e| io::Error::other(format!("replay JSON serialization failed: {e}")))?;
+    Ok(escape_json_for_html_script(&raw_json).len())
+}
+
 pub(crate) fn format_update_chunk_string(
     dom_prefix: &str,
     chunks: &[SsrChunk],
@@ -2678,11 +2938,12 @@ pub(crate) fn format_update_chunk_string(
     if !replay_entries.is_empty() {
         let raw_json = serde_json::to_string(replay_entries)
             .map_err(|e| io::Error::other(format!("replay JSON serialization failed: {e}")))?;
-        replay_bytes = raw_json.len();
+        let escaped_json = escape_json_for_html_script(&raw_json);
+        replay_bytes = escaped_json.len();
         out.push_str("<script type=\"application/json\" data-wodget-replay=\"");
         out.push_str(&escaped_prefix);
         out.push_str("\">");
-        out.push_str(&escape_json_for_html_script(&raw_json));
+        out.push_str(&escaped_json);
         out.push_str("</script>");
     }
     Ok((out, replay_bytes))
@@ -2740,6 +3001,7 @@ pub(crate) fn route_response_limit(route: &RouteRule) -> Option<usize> {
 enum WorkerQueryOutcome {
     Outcome(SsrQueryOutcome),
     TimedOut,
+    Cancelled,
 }
 
 enum WorkerMsg {
@@ -2819,7 +3081,10 @@ impl QueryWork {
     }
 }
 
-pub(crate) fn clamp_remaining_budget(rem: Duration, route_deadline_ms: Option<u32>) -> (Duration, u64) {
+pub(crate) fn clamp_remaining_budget(
+    rem: Duration,
+    route_deadline_ms: Option<u32>,
+) -> (Duration, u64) {
     let dur = match route_deadline_ms.filter(|&ms| ms > 0) {
         Some(ms) => rem.min(Duration::from_millis(u64::from(ms))),
         None => rem,
@@ -2844,6 +3109,11 @@ pub(crate) fn inject_sync_credentials(
     if route.credential_headers.is_empty() {
         return Ok(());
     }
+    let existing_pairs: Vec<(String, String)> = query_req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     match credential_mode {
         SsrCredentialMode::None => Err((
             "auth_required",
@@ -2851,6 +3121,8 @@ pub(crate) fn inject_sync_credentials(
         )),
         SsrCredentialMode::InProcessAuthorized => {
             if allow_in_process_authorized {
+                prevalidate_credential_route(route, &query_req.url, &existing_pairs)
+                    .map_err(|err| (err.code(), err.to_string()))?;
                 Ok(())
             } else {
                 Err((
@@ -2860,6 +3132,8 @@ pub(crate) fn inject_sync_credentials(
             }
         }
         SsrCredentialMode::HttpHeaders(provider) => {
+            prevalidate_credential_route(route, &query_req.url, &existing_pairs)
+                .map_err(|err| (err.code(), err.to_string()))?;
             let cred_req = SsrCredentialRequest {
                 plan_digest: route.plan_digest.clone(),
                 operation: operation.to_owned(),
@@ -2872,7 +3146,7 @@ pub(crate) fn inject_sync_credentials(
             };
             let creds = provider
                 .acquire(&cred_req)
-                .map_err(|err| (err.code(), err.to_string()))?;
+                .map_err(|err| (err.code(), err.safe_message().to_owned()))?;
             let validated = validate_and_prepare_credential_headers(
                 route,
                 &creds,
@@ -2880,7 +3154,6 @@ pub(crate) fn inject_sync_credentials(
                 &query_req.url,
                 query_req.body.as_deref().map_or(0, <[u8]>::len),
                 query_req.origin.as_deref(),
-                route.destination.as_deref(),
             )?;
             for (k, v) in validated {
                 query_req.headers.insert(k, v);
@@ -2925,13 +3198,16 @@ fn execute_direct_neutral_http<T: SsrTransport + ?Sized>(
     transport: &T,
     req: &SsrQueryRequest,
     resource_admission: &SsrResourceAdmission,
-) -> SsrQueryOutcome {
+) -> WorkerQueryOutcome {
     let resp = match transport.execute_http(req) {
         SsrHttpOutcome::Response(resp) => resp,
         SsrHttpOutcome::Error { code, message } => {
-            return SsrQueryOutcome::Error { code, message };
+            if code == "cancelled" {
+                return WorkerQueryOutcome::Cancelled;
+            }
+            return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error { code, message });
         }
-        SsrHttpOutcome::Defer => return SsrQueryOutcome::Defer,
+        SsrHttpOutcome::Defer => return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer),
     };
 
     let max_resp_bytes = get_route_response_limit(&req.route);
@@ -2939,48 +3215,48 @@ fn execute_direct_neutral_http<T: SsrTransport + ?Sized>(
         match measure_response_headers(&resp.headers, &req.route, max_resp_bytes) {
             Ok(rem) => rem,
             Err(reason) => {
-                return SsrQueryOutcome::Error {
+                return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
                     code: "budget".to_owned(),
                     message: reason,
-                };
+                });
             }
         };
     if let Some(rem) = remaining_body_bytes
         && resp.body.len() > rem
     {
         let display_max = max_resp_bytes.unwrap_or(rem);
-        return SsrQueryOutcome::Error {
+        return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
             code: "budget".to_owned(),
             message: format!(
                 "RESPONSE_BUDGET_EXCEEDED: response ({} bytes) exceeded {} bytes",
                 resp.body.len(),
                 display_max
             ),
-        };
+        });
     }
 
     // Host resource admission deferral for oversized SSR responses (Sec. 10).
     if resource_admission.response_exceeds_ssr_limit(resp.body.len()) {
-        return SsrQueryOutcome::Defer;
+        return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer);
     }
 
     if has_neutral_evaluator(&req.route) {
-        return resolve_neutral_query_response(&req.route, resp);
+        return WorkerQueryOutcome::Outcome(resolve_neutral_query_response(&req.route, resp));
     }
 
     if (200..300).contains(&resp.status) {
         match String::from_utf8(resp.body) {
-            Ok(body_text) => SsrQueryOutcome::OkJson(body_text),
-            Err(_) => SsrQueryOutcome::Error {
+            Ok(body_text) => WorkerQueryOutcome::Outcome(SsrQueryOutcome::OkJson(body_text)),
+            Err(_) => WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
                 code: "protocol".to_owned(),
                 message: "neutral response body is not valid UTF-8".to_owned(),
-            },
+            }),
         }
     } else {
-        SsrQueryOutcome::Error {
+        WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
             code: http_refusal_code(resp.status).to_owned(),
             message: format!("HTTP {}", resp.status),
-        }
+        })
     }
 }
 
@@ -2989,6 +3265,7 @@ pub(crate) fn is_closed_failure_code(code: &str) -> bool {
         code,
         "denied"
             | "auth_required"
+            | "session_expired"
             | "forbidden"
             | "not_found"
             | "conflict"
@@ -3009,10 +3286,48 @@ pub(crate) struct MediatedFetchState {
     pub(crate) cancelled: bool,
     pub(crate) broker_denied: bool,
     pub(crate) auth_required_failure: Option<String>,
+    pub(crate) credential_unavailable: Option<String>,
     pub(crate) request_budget_denied: bool,
     pub(crate) budget_failure: Option<String>,
     pub(crate) eval_failure: Option<(String, String)>,
     pub(crate) last_neutral_eval: Option<NeutralEvalResult>,
+}
+
+impl MediatedFetchState {
+    /// Returns a fail-closed error immediately if any sticky refusal/failure flag
+    /// has already been latched on this mediated fetch session.
+    pub(crate) fn sticky_failure(&self) -> Option<SsrMediatedFetchError> {
+        if let Some(msg) = &self.budget_failure {
+            return Some(SsrMediatedFetchError::Budget(msg.clone()));
+        }
+        if let Some((code, msg)) = &self.eval_failure {
+            return Some(match code.as_str() {
+                "auth_required" => SsrMediatedFetchError::AuthRequired(msg.clone()),
+                "denied" => SsrMediatedFetchError::Denied(msg.clone()),
+                "budget" => SsrMediatedFetchError::Budget(msg.clone()),
+                "protocol" => SsrMediatedFetchError::Protocol(msg.clone()),
+                "cancelled" => SsrMediatedFetchError::Cancelled,
+                _ => SsrMediatedFetchError::Unavailable(msg.clone()),
+            });
+        }
+        if let Some(msg) = &self.auth_required_failure {
+            return Some(SsrMediatedFetchError::AuthRequired(msg.clone()));
+        }
+        if self.request_budget_denied {
+            return Some(SsrMediatedFetchError::Budget(
+                "REQUEST_BUDGET_EXCEEDED: mediated fetch already exceeded budget".to_owned(),
+            ));
+        }
+        if self.broker_denied {
+            return Some(SsrMediatedFetchError::Denied(
+                "WASM_BROKER_DENIED: mediated fetch already denied".to_owned(),
+            ));
+        }
+        if let Some(msg) = &self.credential_unavailable {
+            return Some(SsrMediatedFetchError::Unavailable(msg.clone()));
+        }
+        None
+    }
 }
 
 struct WorkerMediatedFetcher<'a, T: SsrTransport + ?Sized> {
@@ -3047,8 +3362,9 @@ impl<T: SsrTransport + ?Sized> SsrMediatedFetcher for WorkerMediatedFetcher<'_, 
                 "WASM_BROKER_DENIED: unauthorized or replayed fetch".to_owned(),
             ));
         }
-        self.state.broker_denied = false;
-        self.state.request_budget_denied = false;
+        if let Some(err) = self.state.sticky_failure() {
+            return Err(err);
+        }
         let mut canonical = build_canonical_fetch_request(
             self.effect_id,
             &req,
@@ -3145,9 +3461,25 @@ impl<T: SsrTransport + ?Sized> SsrMediatedFetcher for WorkerMediatedFetcher<'_, 
                     self.state.broker_denied = true;
                     Err(SsrMediatedFetchError::Denied(msg))
                 }
-                _ => Err(SsrMediatedFetchError::Unavailable(msg)),
+                _ => {
+                    self.state.credential_unavailable = Some(msg.clone());
+                    Err(SsrMediatedFetchError::Unavailable(msg))
+                }
             };
         }
+
+        // Recompute remaining transport deadline after credential acquisition so
+        // credential latency is deducted from the budget handed to `execute_http`.
+        let Some(post_cred_rem) = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            self.state.cancelled = true;
+            return Err(SsrMediatedFetchError::Cancelled);
+        };
+        let (_, post_cred_ms) = clamp_remaining_budget(post_cred_rem, self.route.deadline_ms);
+        canonical.query_req.deadline_ms = post_cred_ms;
 
         if self.transport.defers_all_queries() {
             self.state.deferred = true;
@@ -3176,6 +3508,10 @@ impl<T: SsrTransport + ?Sized> SsrMediatedFetcher for WorkerMediatedFetcher<'_, 
                         Err(SsrMediatedFetchError::Denied(message))
                     }
                     "protocol" => Err(SsrMediatedFetchError::Protocol(message)),
+                    "cancelled" => {
+                        self.state.cancelled = true;
+                        Err(SsrMediatedFetchError::Cancelled)
+                    }
                     _ => Err(SsrMediatedFetchError::Unavailable(message)),
                 };
             }
@@ -3248,6 +3584,38 @@ pub(crate) fn finalize_trusted_host_outcome(
     {
         return Some(SsrQueryOutcome::Error { code, message });
     }
+    if let Some(auth_msg) = state.auth_required_failure {
+        return Some(SsrQueryOutcome::Error {
+            code: "auth_required".to_owned(),
+            message: auth_msg,
+        });
+    }
+    if state.request_budget_denied {
+        let message = match outcome {
+            SsrQueryOutcome::Error { message, .. } if !message.is_empty() => message,
+            _ => "REQUEST_BUDGET_EXCEEDED".to_owned(),
+        };
+        return Some(SsrQueryOutcome::Error {
+            code: "budget".to_owned(),
+            message,
+        });
+    }
+    if state.broker_denied {
+        let message = match outcome {
+            SsrQueryOutcome::Error { message, .. } if !message.is_empty() => message,
+            _ => "WASM_BROKER_DENIED: mediated fetch denied".to_owned(),
+        };
+        return Some(SsrQueryOutcome::Error {
+            code: "denied".to_owned(),
+            message,
+        });
+    }
+    if let Some(unavail_msg) = state.credential_unavailable {
+        return Some(SsrQueryOutcome::Error {
+            code: "unavailable".to_owned(),
+            message: unavail_msg,
+        });
+    }
     if state.cancelled {
         return None;
     }
@@ -3300,6 +3668,9 @@ pub(crate) fn finalize_trusted_host_outcome(
                     message: auth_msg,
                 });
             }
+            if !state.dispatched && code == "cancelled" {
+                return None;
+            }
             if neutral_eval && state.dispatched {
                 let matched_rule = match state.last_neutral_eval {
                     Some(NeutralEvalResult::Matched(ref rule))
@@ -3340,17 +3711,11 @@ pub(crate) fn finalize_trusted_host_outcome(
                             message,
                         });
                     }
-                    if rule.completion.tag == "failed" {
-                        return Some(SsrQueryOutcome::Error {
-                            code: "protocol".to_owned(),
-                            message: format!(
-                                "trusted_host capability error ({code}) violates approved neutral evaluator rule: {message}"
-                            ),
-                        });
-                    }
                     return Some(SsrQueryOutcome::Error {
-                        code: "unavailable".to_owned(),
-                        message,
+                        code: "protocol".to_owned(),
+                        message: format!(
+                            "trusted_host capability error ({code}) violates approved neutral evaluator rule: {message}"
+                        ),
                     });
                 }
                 let normalized_code = if state.request_budget_denied {
@@ -3448,16 +3813,28 @@ fn execute_trusted_host_worker<T: SsrTransport + ?Sized>(
             host_context: host,
             remaining_deadline: deadline_dur,
             deadline_ms,
-            cancelled: cancel_flag,
-            credential_mode,
+            cancelled: Arc::clone(&cancel_flag),
+            credential_mode: credential_mode.kind(),
             fetcher: &mut fetcher,
         };
         capability.invoke(&mut ctx)
     };
 
+    let pre_fetch_cancelled = !state.cancelled
+        && !state.dispatched
+        && matches!(&outcome, SsrQueryOutcome::Error { code, .. } if code == "cancelled");
     match finalize_trusted_host_outcome(route, state, outcome, resource_admission) {
         Some(resolved) => WorkerQueryOutcome::Outcome(resolved),
-        None => WorkerQueryOutcome::TimedOut,
+        None => {
+            if pre_fetch_cancelled
+                || cancel_flag.load(Ordering::Acquire)
+                || Instant::now() < deadline
+            {
+                WorkerQueryOutcome::Cancelled
+            } else {
+                WorkerQueryOutcome::TimedOut
+            }
+        }
     }
 }
 
@@ -3606,7 +3983,13 @@ fn execute_confined_wasm_worker<T: SsrTransport + ?Sized>(
                         message: "broker denied WASM capability request".to_owned(),
                     });
                 }
-                Err(SsrMediatedFetchError::Cancelled) => return WorkerQueryOutcome::TimedOut,
+                Err(SsrMediatedFetchError::Cancelled) => {
+                    return if Instant::now() < deadline {
+                        WorkerQueryOutcome::Cancelled
+                    } else {
+                        WorkerQueryOutcome::TimedOut
+                    };
+                }
                 Err(err) => {
                     return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
                         code: err.code().to_owned(),
@@ -3640,13 +4023,24 @@ fn execute_confined_wasm_worker<T: SsrTransport + ?Sized>(
                 false,
             ) {
                 if code == "cancelled" {
-                    return WorkerQueryOutcome::TimedOut;
+                    return WorkerQueryOutcome::Cancelled;
                 }
                 return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
                     code: code.to_owned(),
                     message,
                 });
             }
+
+            // Recompute remaining transport deadline after credential acquisition so
+            // credential latency is deducted from the budget handed to `execute_http`.
+            let Some(post_cred_rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return WorkerQueryOutcome::TimedOut;
+            };
+            let (_, post_cred_ms) = clamp_remaining_budget(post_cred_rem, route.deadline_ms);
+            canonical.query_req.deadline_ms = post_cred_ms;
 
             if transport.defers_all_queries() {
                 return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer);
@@ -3658,6 +4052,9 @@ fn execute_confined_wasm_worker<T: SsrTransport + ?Sized>(
                     return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer);
                 }
                 SsrHttpOutcome::Error { code, message } => {
+                    if code == "cancelled" {
+                        return WorkerQueryOutcome::Cancelled;
+                    }
                     return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error { code, message });
                 }
             };
@@ -3692,8 +4089,17 @@ fn execute_confined_wasm_worker<T: SsrTransport + ?Sized>(
             }
 
             let neutral_eval = has_neutral_evaluator(route);
-            let on_resp_rc =
-                inst.on_response_with_headers(u32::from(resp.status), &resp.headers, &resp.body);
+            let filtered_headers: Vec<(String, String)> = resp
+                .headers
+                .iter()
+                .filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"))
+                .cloned()
+                .collect();
+            let on_resp_rc = inst.on_response_with_headers(
+                u32::from(resp.status),
+                &filtered_headers,
+                &resp.body,
+            );
             match on_resp_rc {
                 STATUS_COMPLETE_OK => {
                     let Ok(out_text) = String::from_utf8(inst.output().to_vec()) else {
@@ -3710,7 +4116,9 @@ fn execute_confined_wasm_worker<T: SsrTransport + ?Sized>(
                                 if serde_json::from_str::<JsonValue>(&out_text).is_err() {
                                     return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
                                         code: "protocol".to_owned(),
-                                        message: "WASM capability neutral ok payload is not valid JSON".to_owned(),
+                                        message:
+                                            "WASM capability neutral ok payload is not valid JSON"
+                                                .to_owned(),
                                     });
                                 }
                             }
@@ -3829,19 +4237,32 @@ fn execute_query_work<T: SsrTransport + ?Sized>(
                 false,
             ) {
                 if code == "cancelled" {
-                    return WorkerQueryOutcome::TimedOut;
+                    return WorkerQueryOutcome::Cancelled;
                 }
                 return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
                     code: code.to_owned(),
                     message,
                 });
             }
+            let Some(post_cred_rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return WorkerQueryOutcome::TimedOut;
+            };
+            let (_, post_cred_ms) = clamp_remaining_budget(post_cred_rem, route.deadline_ms);
+            query_req.deadline_ms = post_cred_ms;
             if transport.defers_all_queries() {
                 return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer);
             }
             let outcome = transport.execute_query(&query_req);
             match &outcome {
-                SsrQueryOutcome::OkJson(s) if resource_admission.response_exceeds_ssr_limit(s.len()) => {
+                SsrQueryOutcome::Error { code, .. } if code == "cancelled" => {
+                    WorkerQueryOutcome::Cancelled
+                }
+                SsrQueryOutcome::OkJson(s)
+                    if resource_admission.response_exceeds_ssr_limit(s.len()) =>
+                {
                     WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer)
                 }
                 SsrQueryOutcome::Tagged { raw_json, .. }
@@ -3871,21 +4292,25 @@ fn execute_query_work<T: SsrTransport + ?Sized>(
                 false,
             ) {
                 if code == "cancelled" {
-                    return WorkerQueryOutcome::TimedOut;
+                    return WorkerQueryOutcome::Cancelled;
                 }
                 return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error {
                     code: code.to_owned(),
                     message,
                 });
             }
+            let Some(post_cred_rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return WorkerQueryOutcome::TimedOut;
+            };
+            let (_, post_cred_ms) = clamp_remaining_budget(post_cred_rem, route.deadline_ms);
+            query_req.deadline_ms = post_cred_ms;
             if transport.defers_all_queries() {
                 return WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer);
             }
-            WorkerQueryOutcome::Outcome(execute_direct_neutral_http(
-                transport,
-                &query_req,
-                &resource_admission,
-            ))
+            execute_direct_neutral_http(transport, &query_req, &resource_admission)
         }
         QueryWork::TrustedHost {
             capability,
@@ -4147,6 +4572,129 @@ impl<A: ActorEngine, B: BrokerEngine> Drop for SsrSessionGuard<'_, A, B> {
     }
 }
 
+pub(crate) fn is_non_deferrable_error_code(code: &str) -> bool {
+    matches!(
+        code,
+        "denied" | "auth_required" | "forbidden" | "budget" | "protocol"
+    )
+}
+
+/// Prepares an error [`ReplayEntry`] under `resource_admission.max_ssr_replay_bytes`.
+///
+/// Non-deferrable security/protocol/budget errors (`denied`, `auth_required`,
+/// `forbidden`, `budget`, `protocol`) MUST NEVER defer to browser hydration:
+/// when the full message would exceed `max_ssr_replay_bytes`, its message is
+/// replaced with the short static string `"SSR error"` and returned as `Some`
+/// for unconditional delivery. Deferrable transient error codes return `None`
+/// when the serialized replay entry would exceed `max_ssr_replay_bytes`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn admit_error_replay(
+    resource_admission: &SsrResourceAdmission,
+    emitted_replay_bytes: usize,
+    effect_id: u32,
+    actor: u32,
+    op: String,
+    body: String,
+    code: String,
+    message: String,
+) -> io::Result<Option<(ReplayEntry, String)>> {
+    let mut replay = ReplayEntry {
+        effect_id,
+        actor,
+        op,
+        body,
+        kind: "error",
+        variant: None,
+        payload: None,
+        code: Some(code.clone()),
+        message: Some(message.clone()),
+    };
+    let exact_replay_bytes = serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+    if resource_admission.replay_would_exceed_limit(emitted_replay_bytes, exact_replay_bytes) {
+        if is_non_deferrable_error_code(&code) {
+            const BOUNDED_ERR_MSG: &str = "SSR error";
+            if message.len() > BOUNDED_ERR_MSG.len() {
+                replay.message = Some(BOUNDED_ERR_MSG.to_owned());
+                return Ok(Some((replay, BOUNDED_ERR_MSG.to_owned())));
+            }
+            return Ok(Some((replay, message)));
+        }
+        return Ok(None);
+    }
+    Ok(Some((replay, message)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_error_effect<A: ActorEngine>(
+    actor: &mut A,
+    runtime_profile: RuntimeValueProfile,
+    effect_id: u32,
+    actor_idx: u32,
+    operation: String,
+    body_json: String,
+    code: &str,
+    reason: &str,
+    replay_steps: &mut usize,
+    sync_chunks: &mut Vec<SsrChunk>,
+    sync_replays: &mut Vec<ReplayEntry>,
+    pending_effects: &mut VecDeque<EffectIntent>,
+) -> io::Result<()> {
+    let err_bytes = encode_deliver_error(effect_id, code, reason);
+    let (rc, out) = actor.deliver_error(&err_bytes);
+    if rc == 0 {
+        let frame = decode_ssr_frame_with_profile(&out, runtime_profile).map_err(|decode_rc| {
+            io::Error::other(format!(
+                "decode {code}-error WSRM frame failed with rc={decode_rc}"
+            ))
+        })?;
+        *replay_steps += 1;
+        sync_chunks.extend(frame.chunks);
+        sync_replays.push(ReplayEntry {
+            effect_id,
+            actor: actor_idx,
+            op: operation,
+            body: body_json,
+            kind: "error",
+            variant: None,
+            payload: None,
+            code: Some(code.to_owned()),
+            message: Some(reason.to_owned()),
+        });
+        pending_effects.extend(frame.effects);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deliver_denied_effect<A: ActorEngine>(
+    actor: &mut A,
+    runtime_profile: RuntimeValueProfile,
+    effect_id: u32,
+    actor_idx: u32,
+    operation: String,
+    body_json: String,
+    reason: &str,
+    replay_steps: &mut usize,
+    sync_chunks: &mut Vec<SsrChunk>,
+    sync_replays: &mut Vec<ReplayEntry>,
+    pending_effects: &mut VecDeque<EffectIntent>,
+) -> io::Result<()> {
+    deliver_error_effect(
+        actor,
+        runtime_profile,
+        effect_id,
+        actor_idx,
+        operation,
+        body_json,
+        "denied",
+        reason,
+        replay_steps,
+        sync_chunks,
+        sync_replays,
+        pending_effects,
+    )
+}
+
 /// Streams a complete progressive HTML5 document using a pre-validated
 /// [`PreparedBundle`] (Sec. 12) while creating fresh per-request isolated
 /// actor, broker, invocation, credential, replay, and cancellation state.
@@ -4220,6 +4768,7 @@ where
     let render_start = Instant::now();
     if prepared.is_none() {
         bundle.validate_ssr_compatible()?;
+        validate_manifest_portable_paths(&bundle.manifest)?;
     }
 
     let cap_flags = actor.capabilities_flags();
@@ -4240,6 +4789,7 @@ where
     let resolved_page = req
         .page_options
         .resolve(&bundle.manifest.base_path, &bundle.manifest.origins)?;
+    let resolved_csp = resolve_page_csp(bundle, &resolved_page)?;
 
     if let Some(validator) = &req.context_validator
         && !validator()
@@ -4311,6 +4861,7 @@ where
         &bundle.manifest,
         &resolved_page.application_base,
         &resolved_page.asset_base,
+        bundle.has_explicit_grants,
     );
     let ctx_bytes = encode_ssr_context(&ssr_ctx);
     let ctx_rc = guard.actor.set_ssr_context(&ctx_bytes);
@@ -4341,17 +4892,18 @@ where
     let mut report = SsrStreamReport::default();
 
     // 5. Flush Chunk 1 immediately.
-    let shell_html = format_shell_chunk(bundle, req, &resolved_page, &mount_frame.chunks);
-    report.shell_prep_us = render_start
-        .elapsed()
-        .as_micros()
-        .min(u128::from(u64::MAX)) as u64;
+    let shell_html = format_shell_chunk(
+        bundle,
+        req,
+        &resolved_page,
+        &resolved_csp,
+        &mount_frame.chunks,
+    );
+    report.shell_prep_us = render_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     writer.write_all(shell_html.as_bytes())?;
     writer.flush()?;
-    report.time_to_first_flush_us = render_start
-        .elapsed()
-        .as_micros()
-        .min(u128::from(u64::MAX)) as u64;
+    report.time_to_first_flush_us =
+        render_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     report.chunks_flushed += 1;
     report.chunks_streamed += 1;
     report.total_output_bytes = report.total_output_bytes.saturating_add(shell_html.len());
@@ -4404,12 +4956,24 @@ where
                     // Host operations
                     if let Some(host_op) = bundle.manifest.host_ops.get(&operation) {
                         if host_op.adapter == "history_watch" {
-                            if op_kind == OP_MUTATION {
-                                report.mutations_deferred += 1;
-                                continue;
-                            }
-                            if !is_actor_host_op_authorized(bundle, actor_idx, &operation) {
+                            if !matches!(op_kind, OP_STREAM | OP_QUERY)
+                                || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
+                            {
+                                let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "unauthorized or invalid history_watch host operation",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             }
                             let cfg = host_op
@@ -4451,14 +5015,24 @@ where
                             continue;
                         }
                         if host_op.adapter == "session_info" {
-                            if op_kind == OP_MUTATION {
-                                report.mutations_deferred += 1;
-                                continue;
-                            }
                             if op_kind != OP_QUERY
                                 || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
                             {
+                                let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "unauthorized or invalid session_info host operation",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             }
                             let viewer = req
@@ -4520,14 +5094,16 @@ where
                                     && route.slot == route_slot
                                     && grant.kind == 0
                                     && grant.actor == actor_id
-                                    && route.kind != "mutation"
-                                    && route.kind != "stream";
+                                    && route.kind == "query";
                                 if !valid_grant {
                                     return None;
                                 }
                                 let trust =
                                     find_approved_trust(&bundle.manifest, route, &operation);
-                                if matches!(trust, Some("confined_adapter")) {
+                                if !matches!(
+                                    trust,
+                                    None | Some("direct_broker" | "trusted_host" | "confined_wasm")
+                                ) {
                                     return None;
                                 }
                                 Some(route)
@@ -4584,7 +5160,21 @@ where
                         continue;
                     }
                     if op_kind != OP_QUERY {
+                        let _ = guard.transition(effect_id, EffectDisposition::Denied);
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            guard.actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "unsupported effect op_kind denied during SSR",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     }
 
@@ -4599,11 +5189,39 @@ where
                     let Some((grant, declared_slot, approved_slot, route_slot)) =
                         find_actor_grant(bundle, actor_id, &operation)
                     else {
+                        let _ = guard.transition(effect_id, EffectDisposition::Denied);
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            guard.actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "missing actor grant for SSR query",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     };
                     let Some(route) = bundle.manifest.routes.get(route_slot) else {
+                        let _ = guard.transition(effect_id, EffectDisposition::Denied);
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            guard.actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "missing manifest route for SSR query",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     };
                     if route.kind == "mutation" {
@@ -4619,7 +5237,21 @@ where
                         || route.slot != route_slot
                         || grant.kind != 0
                     {
+                        let _ = guard.transition(effect_id, EffectDisposition::Denied);
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            guard.actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "invalid query route or grant metadata",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     }
 
@@ -4630,12 +5262,38 @@ where
                         Some("confined_adapter") => {
                             let _ = guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
+                            deliver_denied_effect(
+                                guard.actor,
+                                runtime_profile,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "confined_adapter trust is not supported on WASM/SSR",
+                                &mut replay_steps,
+                                &mut sync_chunks,
+                                &mut sync_replays,
+                                &mut pending_effects,
+                            )?;
                             continue;
                         }
                         Some("direct_broker" | "trusted_host" | "confined_wasm") | None => {}
                         Some(_) => {
                             let _ = guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
+                            deliver_denied_effect(
+                                guard.actor,
+                                runtime_profile,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "unsupported capability trust mode denied",
+                                &mut replay_steps,
+                                &mut sync_chunks,
+                                &mut sync_replays,
+                                &mut pending_effects,
+                            )?;
                             continue;
                         }
                     }
@@ -4647,12 +5305,8 @@ where
                         continue;
                     }
 
-                    let binding_opt = resolve_binding_name(
-                        &bundle.manifest,
-                        route,
-                        approved_cap,
-                        &operation,
-                    );
+                    let binding_opt =
+                        resolve_binding_name(&bundle.manifest, route, approved_cap, &operation);
                     let binding_name = binding_opt.unwrap_or(operation.as_str()).to_owned();
 
                     // Host resource admission hook (Sec. 10): allow host to cleanly defer.
@@ -4699,6 +5353,19 @@ where
                             else {
                                 let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied trusted_host capability call",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
 
@@ -4710,8 +5377,7 @@ where
                                 binding: binding_name,
                                 export_id: route.export.clone(),
                                 source_digest: approved_cap.and_then(|c| c.source_digest.clone()),
-                                binding_digest: approved_cap
-                                    .and_then(|c| c.binding_digest.clone()),
+                                binding_digest: approved_cap.and_then(|c| c.binding_digest.clone()),
                                 plan_digest: route.plan_digest.clone(),
                                 actor_name,
                                 arg_json: body_json.clone(),
@@ -4751,11 +5417,39 @@ where
                             let Some(cap_entry) = approved_cap else {
                                 let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "missing approved manifest capability entry for confined_wasm",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
-                            if validate_wasm_cap_pins(cap_entry, factory.as_ref()).is_err() {
+                            if let Err(pin_err) =
+                                validate_wasm_cap_pins(cap_entry, factory.as_ref())
+                            {
                                 let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    &pin_err,
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             }
 
@@ -4779,6 +5473,19 @@ where
                             else {
                                 let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied confined_wasm capability call",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
 
@@ -4815,8 +5522,7 @@ where
 
                             // If no credentials are required and transport explicitly defers all
                             // queries (default static-only mode), defer cleanly to hydration.
-                            if route.credential_headers.is_empty()
-                                && transport.defers_all_queries()
+                            if route.credential_headers.is_empty() && transport.defers_all_queries()
                             {
                                 let _ = guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
@@ -4844,6 +5550,19 @@ where
                             else {
                                 let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied query open_call",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
 
@@ -4855,10 +5574,31 @@ where
                                 req.host.as_ref(),
                             ) {
                                 Ok(b) => b,
-                                Err(_) => {
+                                Err((err_code, err_msg)) => {
                                     let _ = guard.broker_sess.cancel(&opened);
-                                    let _ = guard.transition(effect_id, EffectDisposition::Denied);
-                                    report.queries_denied += 1;
+                                    if err_code == "denied" {
+                                        let _ =
+                                            guard.transition(effect_id, EffectDisposition::Denied);
+                                        report.queries_denied += 1;
+                                    } else {
+                                        let _ =
+                                            guard.transition(effect_id, EffectDisposition::Failed);
+                                        report.queries_failed += 1;
+                                    }
+                                    deliver_error_effect(
+                                        guard.actor,
+                                        runtime_profile,
+                                        effect_id,
+                                        actor_idx,
+                                        operation,
+                                        body_json,
+                                        err_code,
+                                        &err_msg,
+                                        &mut replay_steps,
+                                        &mut sync_chunks,
+                                        &mut sync_replays,
+                                        &mut pending_effects,
+                                    )?;
                                     continue;
                                 }
                             };
@@ -4867,6 +5607,19 @@ where
                                 let _ = guard.broker_sess.cancel(&opened);
                                 let _ = guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    guard.actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied query issue",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             }
 
@@ -5096,6 +5849,11 @@ where
                         let _ = guard.transition(effect_id, EffectDisposition::TimedOut);
                         report.queries_timed_out += 1;
                     }
+                    WorkerQueryOutcome::Cancelled => {
+                        let _ = guard.broker_sess.cancel(&entry.opened);
+                        let _ = guard.transition(effect_id, EffectDisposition::Cancelled);
+                        report.queries_cancelled += 1;
+                    }
                     WorkerQueryOutcome::Outcome(SsrQueryOutcome::Defer) => {
                         let _ = guard.broker_sess.cancel(&entry.opened);
                         let _ = guard.transition(effect_id, EffectDisposition::Deferred);
@@ -5113,7 +5871,25 @@ where
                                 json_payload.len(),
                                 limit
                             );
-                            let err_bytes = encode_deliver_error(effect_id, "budget", &err_msg);
+                            let Some((replay, delivered_msg)) = admit_error_replay(
+                                &req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                entry.actor_idx,
+                                entry.operation,
+                                entry.body_json,
+                                "budget".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                let _ = guard.transition(effect_id, EffectDisposition::Deferred);
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "budget", &delivered_msg);
                             let (erc, eout) = guard.actor.deliver_error(&err_bytes);
                             if erc == 0 {
                                 let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
@@ -5126,36 +5902,40 @@ where
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
                                 let _ = guard.transition(effect_id, EffectDisposition::Completed);
-                                let replay = ReplayEntry {
-                                    effect_id,
-                                    actor: entry.actor_idx,
-                                    op: entry.operation,
-                                    body: entry.body_json,
-                                    kind: "error",
-                                    variant: None,
-                                    payload: None,
-                                    code: Some("budget".to_owned()),
-                                    message: Some(err_msg),
-                                };
-                                emitted_replay_bytes = emitted_replay_bytes.saturating_add(
-                                    flush_update_chunk(
+                                emitted_replay_bytes =
+                                    emitted_replay_bytes.saturating_add(flush_update_chunk(
                                         writer,
                                         &req.dom_prefix,
                                         &frame.chunks,
                                         &[replay],
                                         &mut report,
-                                    )?,
-                                );
+                                    )?);
                                 pending_effects.extend(frame.effects);
                             } else if guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
                             }
                             continue;
                         }
-                        if req.resource_admission.response_exceeds_ssr_limit(json_payload.len())
+                        let replay = ReplayEntry {
+                            effect_id,
+                            actor: entry.actor_idx,
+                            op: entry.operation,
+                            body: entry.body_json,
+                            kind: "ok",
+                            variant: None,
+                            payload: Some(json_payload),
+                            code: None,
+                            message: None,
+                        };
+                        let exact_replay_bytes =
+                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let raw_payload = replay.payload.as_deref().unwrap_or("");
+                        if req
+                            .resource_admission
+                            .response_exceeds_ssr_limit(raw_payload.len())
                             || req
                                 .resource_admission
-                                .replay_would_exceed_limit(emitted_replay_bytes, json_payload.len())
+                                .replay_would_exceed_limit(emitted_replay_bytes, exact_replay_bytes)
                         {
                             let _ = guard.broker_sess.cancel(&entry.opened);
                             let _ = guard.transition(effect_id, EffectDisposition::Deferred);
@@ -5167,9 +5947,32 @@ where
                             let _ = guard.broker_sess.cancel(&entry.opened);
                             let _ = guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
+                            let mut denied_chunks = Vec::new();
+                            let mut denied_replays = Vec::new();
+                            deliver_denied_effect(
+                                guard.actor,
+                                runtime_profile,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "broker denied query return",
+                                &mut replay_steps,
+                                &mut denied_chunks,
+                                &mut denied_replays,
+                                &mut pending_effects,
+                            )?;
+                            emitted_replay_bytes =
+                                emitted_replay_bytes.saturating_add(flush_update_chunk(
+                                    writer,
+                                    &req.dom_prefix,
+                                    &denied_chunks,
+                                    &denied_replays,
+                                    &mut report,
+                                )?);
                             continue;
                         }
-                        let encoded = encode_deliver_response(effect_id, &json_payload);
+                        let encoded = encode_deliver_response(effect_id, raw_payload);
                         let (rc, out) = guard.actor.deliver_response(&encoded);
                         if rc == 0 {
                             let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
@@ -5181,30 +5984,36 @@ where
                             replay_steps += 1;
                             report.queries_completed += 1;
                             let _ = guard.transition(effect_id, EffectDisposition::Completed);
-                            let replay = ReplayEntry {
-                                effect_id,
-                                actor: entry.actor_idx,
-                                op: entry.operation,
-                                body: entry.body_json,
-                                kind: "ok",
-                                variant: None,
-                                payload: Some(json_payload),
-                                code: None,
-                                message: None,
-                            };
-                            emitted_replay_bytes = emitted_replay_bytes.saturating_add(
-                                flush_update_chunk(
+                            emitted_replay_bytes =
+                                emitted_replay_bytes.saturating_add(flush_update_chunk(
                                     writer,
                                     &req.dom_prefix,
                                     &frame.chunks,
                                     &[replay],
                                     &mut report,
-                                )?,
-                            );
+                                )?);
                             pending_effects.extend(frame.effects);
                         } else if rc != ERR_RUNTIME {
                             let err_msg = format!("actor_deliver_response failed (rc={rc})");
-                            let err_bytes = encode_deliver_error(effect_id, "protocol", &err_msg);
+                            let Some((err_replay, delivered_msg)) = admit_error_replay(
+                                &req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "protocol".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                let _ = guard.transition(effect_id, EffectDisposition::Deferred);
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "protocol", &delivered_msg);
                             let (erc, eout) = guard.actor.deliver_error(&err_bytes);
                             if erc == 0 {
                                 let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
@@ -5217,26 +6026,14 @@ where
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
                                 let _ = guard.transition(effect_id, EffectDisposition::Completed);
-                                let replay = ReplayEntry {
-                                    effect_id,
-                                    actor: entry.actor_idx,
-                                    op: entry.operation,
-                                    body: entry.body_json,
-                                    kind: "error",
-                                    variant: None,
-                                    payload: None,
-                                    code: Some("protocol".to_owned()),
-                                    message: Some(err_msg),
-                                };
-                                emitted_replay_bytes = emitted_replay_bytes.saturating_add(
-                                    flush_update_chunk(
+                                emitted_replay_bytes =
+                                    emitted_replay_bytes.saturating_add(flush_update_chunk(
                                         writer,
                                         &req.dom_prefix,
                                         &frame.chunks,
-                                        &[replay],
+                                        &[err_replay],
                                         &mut report,
-                                    )?,
-                                );
+                                    )?);
                                 pending_effects.extend(frame.effects);
                             } else if guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
@@ -5256,7 +6053,25 @@ where
                                 raw_json.len(),
                                 limit
                             );
-                            let err_bytes = encode_deliver_error(effect_id, "budget", &err_msg);
+                            let Some((replay, delivered_msg)) = admit_error_replay(
+                                &req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                entry.actor_idx,
+                                entry.operation,
+                                entry.body_json,
+                                "budget".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                let _ = guard.transition(effect_id, EffectDisposition::Deferred);
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "budget", &delivered_msg);
                             let (erc, eout) = guard.actor.deliver_error(&err_bytes);
                             if erc == 0 {
                                 let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
@@ -5269,36 +6084,40 @@ where
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
                                 let _ = guard.transition(effect_id, EffectDisposition::Completed);
-                                let replay = ReplayEntry {
-                                    effect_id,
-                                    actor: entry.actor_idx,
-                                    op: entry.operation,
-                                    body: entry.body_json,
-                                    kind: "error",
-                                    variant: None,
-                                    payload: None,
-                                    code: Some("budget".to_owned()),
-                                    message: Some(err_msg),
-                                };
-                                emitted_replay_bytes = emitted_replay_bytes.saturating_add(
-                                    flush_update_chunk(
+                                emitted_replay_bytes =
+                                    emitted_replay_bytes.saturating_add(flush_update_chunk(
                                         writer,
                                         &req.dom_prefix,
                                         &frame.chunks,
                                         &[replay],
                                         &mut report,
-                                    )?,
-                                );
+                                    )?);
                                 pending_effects.extend(frame.effects);
                             } else if guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
                             }
                             continue;
                         }
-                        if req.resource_admission.response_exceeds_ssr_limit(raw_json.len())
+                        let replay = ReplayEntry {
+                            effect_id,
+                            actor: entry.actor_idx,
+                            op: entry.operation,
+                            body: entry.body_json,
+                            kind: "tagged",
+                            variant: Some(variant),
+                            payload: Some(raw_json),
+                            code: None,
+                            message: None,
+                        };
+                        let exact_replay_bytes =
+                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let raw_payload = replay.payload.as_deref().unwrap_or("");
+                        if req
+                            .resource_admission
+                            .response_exceeds_ssr_limit(raw_payload.len())
                             || req
                                 .resource_admission
-                                .replay_would_exceed_limit(emitted_replay_bytes, raw_json.len())
+                                .replay_would_exceed_limit(emitted_replay_bytes, exact_replay_bytes)
                         {
                             let _ = guard.broker_sess.cancel(&entry.opened);
                             let _ = guard.transition(effect_id, EffectDisposition::Deferred);
@@ -5310,10 +6129,36 @@ where
                             let _ = guard.broker_sess.cancel(&entry.opened);
                             let _ = guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
+                            let mut denied_chunks = Vec::new();
+                            let mut denied_replays = Vec::new();
+                            deliver_denied_effect(
+                                guard.actor,
+                                runtime_profile,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "broker denied tagged query return",
+                                &mut replay_steps,
+                                &mut denied_chunks,
+                                &mut denied_replays,
+                                &mut pending_effects,
+                            )?;
+                            emitted_replay_bytes =
+                                emitted_replay_bytes.saturating_add(flush_update_chunk(
+                                    writer,
+                                    &req.dom_prefix,
+                                    &denied_chunks,
+                                    &denied_replays,
+                                    &mut report,
+                                )?);
                             continue;
                         }
-                        let encoded =
-                            encode_deliver_tagged_response(effect_id, &variant, &raw_json);
+                        let encoded = encode_deliver_tagged_response(
+                            effect_id,
+                            replay.variant.as_deref().unwrap_or(""),
+                            raw_payload,
+                        );
                         let (rc, out) = guard.actor.deliver_tagged_response(&encoded);
                         if rc == 0 {
                             let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
@@ -5325,30 +6170,36 @@ where
                             replay_steps += 1;
                             report.queries_completed += 1;
                             let _ = guard.transition(effect_id, EffectDisposition::Completed);
-                            let replay = ReplayEntry {
-                                effect_id,
-                                actor: entry.actor_idx,
-                                op: entry.operation,
-                                body: entry.body_json,
-                                kind: "tagged",
-                                variant: Some(variant),
-                                payload: Some(raw_json),
-                                code: None,
-                                message: None,
-                            };
-                            emitted_replay_bytes = emitted_replay_bytes.saturating_add(
-                                flush_update_chunk(
+                            emitted_replay_bytes =
+                                emitted_replay_bytes.saturating_add(flush_update_chunk(
                                     writer,
                                     &req.dom_prefix,
                                     &frame.chunks,
                                     &[replay],
                                     &mut report,
-                                )?,
-                            );
+                                )?);
                             pending_effects.extend(frame.effects);
                         } else if rc != ERR_RUNTIME {
                             let err_msg = format!("actor_deliver_tagged_response failed (rc={rc})");
-                            let err_bytes = encode_deliver_error(effect_id, "protocol", &err_msg);
+                            let Some((err_replay, delivered_msg)) = admit_error_replay(
+                                &req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "protocol".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                let _ = guard.transition(effect_id, EffectDisposition::Deferred);
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "protocol", &delivered_msg);
                             let (erc, eout) = guard.actor.deliver_error(&err_bytes);
                             if erc == 0 {
                                 let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
@@ -5361,26 +6212,14 @@ where
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
                                 let _ = guard.transition(effect_id, EffectDisposition::Completed);
-                                let replay = ReplayEntry {
-                                    effect_id,
-                                    actor: entry.actor_idx,
-                                    op: entry.operation,
-                                    body: entry.body_json,
-                                    kind: "error",
-                                    variant: None,
-                                    payload: None,
-                                    code: Some("protocol".to_owned()),
-                                    message: Some(err_msg),
-                                };
-                                emitted_replay_bytes = emitted_replay_bytes.saturating_add(
-                                    flush_update_chunk(
+                                emitted_replay_bytes =
+                                    emitted_replay_bytes.saturating_add(flush_update_chunk(
                                         writer,
                                         &req.dom_prefix,
                                         &frame.chunks,
-                                        &[replay],
+                                        &[err_replay],
                                         &mut report,
-                                    )?,
-                                );
+                                    )?);
                                 pending_effects.extend(frame.effects);
                             } else if guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
@@ -5391,7 +6230,23 @@ where
                     }
                     WorkerQueryOutcome::Outcome(SsrQueryOutcome::Error { code, message }) => {
                         let _ = guard.broker_sess.cancel(&entry.opened);
-                        let encoded = encode_deliver_error(effect_id, &code, &message);
+                        let Some((replay, delivered_msg)) = admit_error_replay(
+                            &req.resource_admission,
+                            emitted_replay_bytes,
+                            effect_id,
+                            entry.actor_idx,
+                            entry.operation,
+                            entry.body_json,
+                            code.clone(),
+                            message,
+                        )?
+                        else {
+                            let _ = guard.transition(effect_id, EffectDisposition::Deferred);
+                            report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
+                            report.queries_deferred += 1;
+                            continue;
+                        };
+                        let encoded = encode_deliver_error(effect_id, &code, &delivered_msg);
                         let (rc, out) = guard.actor.deliver_error(&encoded);
                         if rc == 0 {
                             let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
@@ -5404,26 +6259,14 @@ where
                             report.queries_completed += 1;
                             report.queries_failed += 1;
                             let _ = guard.transition(effect_id, EffectDisposition::Completed);
-                            let replay = ReplayEntry {
-                                effect_id,
-                                actor: entry.actor_idx,
-                                op: entry.operation,
-                                body: entry.body_json,
-                                kind: "error",
-                                variant: None,
-                                payload: None,
-                                code: Some(code),
-                                message: Some(message),
-                            };
-                            emitted_replay_bytes = emitted_replay_bytes.saturating_add(
-                                flush_update_chunk(
+                            emitted_replay_bytes =
+                                emitted_replay_bytes.saturating_add(flush_update_chunk(
                                     writer,
                                     &req.dom_prefix,
                                     &frame.chunks,
                                     &[replay],
                                     &mut report,
-                                )?,
-                            );
+                                )?);
                             pending_effects.extend(frame.effects);
                         } else if guard.transition(effect_id, EffectDisposition::Failed) {
                             report.queries_failed += 1;
@@ -5466,10 +6309,7 @@ where
 
     cancel_flag.store(true, Ordering::Release);
     guard.dispose_all();
-    report.total_render_us = render_start
-        .elapsed()
-        .as_micros()
-        .min(u128::from(u64::MAX)) as u64;
+    report.total_render_us = render_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     Ok(report)
 }
 
@@ -5492,6 +6332,7 @@ pub struct PrerenderedPage {
 /// Network queries, mutations, streams, and timers are deferred to the browser.
 pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<PrerenderedPage> {
     bundle.validate_ssr_compatible()?;
+    validate_manifest_portable_paths(&bundle.manifest)?;
     if !is_safe_dom_prefix(&req.dom_prefix) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -5536,10 +6377,14 @@ pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<Prere
         .inspect_err(|_| {
             let _ = actor.dispose();
         })?;
+    let _resolved_csp = resolve_page_csp(bundle, &resolved_page).inspect_err(|_| {
+        let _ = actor.dispose();
+    })?;
     let ssr_ctx = build_ssr_context_for_bases(
         &bundle.manifest,
         &resolved_page.application_base,
         &resolved_page.asset_base,
+        bundle.has_explicit_grants,
     );
     let ctx_bytes = encode_ssr_context(&ssr_ctx);
     let ctx_rc = actor.set_ssr_context(&ctx_bytes);
@@ -5594,19 +6439,15 @@ pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<Prere
             continue;
         };
         if host_op.adapter == "history_watch"
-            && op_kind != OP_MUTATION
+            && matches!(op_kind, OP_STREAM | OP_QUERY)
             && is_actor_host_op_authorized(bundle, actor_idx, &operation)
         {
             let cfg = host_op
                 .configuration
                 .clone()
                 .unwrap_or_else(|| JsonValue::Object(JsonMap::new()));
-            let route_val = parse_route_url(
-                &resolved_page.application_base,
-                &cfg,
-                &req.path,
-                &req.query,
-            );
+            let route_val =
+                parse_route_url(&resolved_page.application_base, &cfg, &req.path, &req.query);
             let payload_str = route_val.to_string();
             let encoded = encode_deliver_response(effect_id, &payload_str);
             let (rc, out) = actor.deliver_response(&encoded);

@@ -54,17 +54,18 @@ use wodget_ssr::{
     ActorEngine, AsyncSsrCapabilityRegistry, AsyncSsrRequest, AsyncSsrTransport,
     AsyncSsrTrustedCapability, AsyncSsrTrustedContext, BrokerEngine, CachedWasmCapabilityFactory,
     ChunkedWriter, ClosureCredentialProvider, ClosureHttpSsrTransport, ClosureSsrTransport,
-    ClosureTrustedCapability, CompiledWasmCapabilityModule, DeclarativeHttpCapability, FixtureSsrTransport,
-    HttpCapabilityPlan, InProcessActorEngine, InProcessBrokerEngine, InProcessGatewayCapability,
-    PreparedBundle, ProviderCapabilityFactory, SsrBundle, SsrCancellationToken,
-    SsrCapabilityRegistry, SsrConcurrencyLimiter, SsrCredentialError, SsrCredentialMap,
-    SsrCredentialMode, SsrHostContext, SsrHttpOutcome, SsrHttpRequest, SsrHttpResponse,
-    SsrMediatedFetchError, SsrMediatedFetchRequest, SsrPageOptions, SsrQueryOutcome,
-    SsrQueryRequest, SsrRequest, SsrResourceAdmission, SsrServerOptions, SsrTransport,
-    SyncTransportAdapter, TrustedContractKey, VecAsyncOutput, WasmCapabilityBackend,
+    ClosureTrustedCapability, CompiledWasmCapabilityModule, DeclarativeHttpCapability,
+    FixtureSsrTransport, HttpCapabilityPlan, InProcessActorEngine, InProcessBrokerEngine,
+    InProcessGatewayCapability, PreparedBundle, ProviderCapabilityFactory, SsrBundle,
+    SsrCancellationToken, SsrCapabilityRegistry, SsrConcurrencyLimiter, SsrCredentialError,
+    SsrCredentialMap, SsrCredentialModeKind, SsrHostContext, SsrHttpOutcome, SsrHttpRequest,
+    SsrHttpResponse, SsrMediatedFetchError, SsrMediatedFetchRequest, SsrPageOptions,
+    SsrQueryOutcome, SsrQueryRequest, SsrRequest, SsrResourceAdmission, SsrServerOptions,
+    SsrTransport, SyncTransportAdapter, TrustedContractKey, VecAsyncOutput, WasmCapabilityBackend,
     WasmCapabilityFactory, WasmCapabilityInstance, WasmCapabilityModuleCache,
-    bounded_chunk_channel, handle_http_bytes, parse_route_url, sha256_hex, stream_page,
-    stream_page_async, stream_page_prepared, stream_page_prepared_async,
+    bounded_chunk_channel, build_wasm_csp_with_asset_origins, handle_http_bytes, parse_route_url,
+    sha256_hex, stream_page, stream_page_async, stream_page_async_with_engines,
+    stream_page_prepared, stream_page_prepared_async,
 };
 
 const CATALOG_APP_SOURCE: &str = r#"
@@ -5064,13 +5065,13 @@ app "Review Findings Regression" {
         None,
     );
 
-    // 1. Finding #1 / #7: trusted_host capability returning forged `code: "forbidden"`
-    //    after an HTTP 200 (`ok` rule) normalizes to `"unavailable"` (matching browser
-    //    `dom_shell/caps.rs::runJsCapability`), while a mismatched code after HTTP 404
-    //    (`not_applied` + `failed("not_found")`) normalizes to `"protocol"` (never passing
+    // 1. Finding #1 / #7 / P2 #10: trusted_host capability returning forged `code: "forbidden"`
+    //    after either an HTTP 200 (`ok` rule) or HTTP 404 (`not_applied` + `failed("not_found")`)
+    //    violates the approved neutral evaluator rule and normalizes to `"protocol"` (matching
+    //    `dom_shell/caps.rs::runJsCapability` and `provider_transport.rs`, never passing
     //    `"forbidden"` through!).
     for (status, body, expected_code) in [
-        (200u16, r#"{"label":"Valid"}"#, "unavailable"),
+        (200u16, r#"{"label":"Valid"}"#, "protocol"),
         (404u16, not_found_body, "protocol"),
     ] {
         let body_bytes = body.as_bytes().to_vec();
@@ -5474,7 +5475,7 @@ app "Trusted Sticky And Error Norm" {
         //     `state.dispatched` check fires BEFORE deadline check -> 2nd fetch sees `Denied`
         //     (never `Cancelled`), and stream NEVER erases sticky failure into `Defer`!
         let mut short_dl_bundle = bundle.clone();
-        short_dl_bundle.manifest.routes[0].deadline_ms = Some(40);
+        short_dl_bundle.manifest.routes[0].deadline_ms = Some(150);
         let second_after_dl_denied = Arc::new(AtomicBool::new(false));
         let second_after_dl_c = Arc::clone(&second_after_dl_denied);
         let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -5489,7 +5490,7 @@ app "Trusted Sticky And Error Norm" {
         }));
         let reg2 = SsrCapabilityRegistry::new().register_trusted_fn("fetch_item", move |ctx| {
             let _ = ctx.fetcher.fetch(SsrMediatedFetchRequest::get("/api/item"));
-            thread::sleep(Duration::from_millis(65));
+            thread::sleep(Duration::from_millis(180));
             let second = ctx.fetcher.fetch(SsrMediatedFetchRequest::get("/api/item"));
             if matches!(second, Err(SsrMediatedFetchError::Denied(_))) {
                 second_after_dl_c.store(true, Ordering::SeqCst);
@@ -5562,7 +5563,7 @@ app "Trusted Sticky And Error Norm" {
     assert_eq!(replays_forged[0]["kind"], "error");
     assert_eq!(replays_forged[0]["code"], "unavailable");
 
-    // 2b. Matched `200 ok` + capability returns error with `"WASM_BROKER_DENIED"` in message -> `"unavailable"` (NOT `"denied"`!).
+    // 2b. Matched `200 ok` + capability returns error with `"WASM_BROKER_DENIED"` in message -> `"protocol"` (NOT `"denied"`!).
     let replays_200_spoof = run_norm(
         Arc::new(ClosureHttpSsrTransport::new(|_| {
             SsrHttpOutcome::Response(SsrHttpResponse {
@@ -5584,8 +5585,8 @@ app "Trusted Sticky And Error Norm" {
     );
     assert_eq!(replays_200_spoof[0]["kind"], "error");
     assert_eq!(
-        replays_200_spoof[0]["code"], "unavailable",
-        "local error after matched 200 ok must deliver 'unavailable' even with WASM_BROKER_DENIED in message"
+        replays_200_spoof[0]["code"], "protocol",
+        "local error after matched 200 ok must deliver 'protocol' even with WASM_BROKER_DENIED in message"
     );
 
     // 2c. Matched `404 not_found` + mismatched error with `"WASM_BROKER_DENIED"` in message -> `"protocol"` (NOT `"denied"`!).
@@ -6806,7 +6807,7 @@ app "Credential Injection Test" {
             SsrCredentialMap::new()
                 .with_header("authorization", "Bearer ok")
                 .with_header("x-host-key", "A".repeat(33)),
-            "denied",
+            "budget",
         ),
         (
             "provider_error",
@@ -6870,7 +6871,7 @@ app "Credential Injection Test" {
     //    while Complete-profile `request_bytes == 0` allows unbounded credential-injected request.
     {
         let mut tight_bundle = direct_bundle.clone();
-        tight_bundle.manifest.routes[0].request_bytes = 30;
+        tight_bundle.manifest.routes[0].request_bytes = 70;
         let provider = Arc::new(ClosureCredentialProvider::new(|_| {
             Ok(SsrCredentialMap::new()
                 .with_header("authorization", "Bearer 1234567890abcdef")
@@ -6971,7 +6972,10 @@ app "Credential Injection Test" {
         let saw_in_process = Arc::new(AtomicBool::new(false));
         let sip = Arc::clone(&saw_in_process);
         let caps = SsrCapabilityRegistry::new().register_trusted_fn("cred.trusted", move |ctx| {
-            if matches!(ctx.credential_mode, SsrCredentialMode::InProcessAuthorized) {
+            if matches!(
+                ctx.credential_mode,
+                SsrCredentialModeKind::InProcessAuthorized
+            ) {
                 sip.store(true, Ordering::SeqCst);
             }
             SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
@@ -7129,7 +7133,7 @@ app "Trusted Contract Correspondence" {
                 assert!(ctx.remaining_deadline > Duration::ZERO);
                 assert!(!ctx.cancelled.load(Ordering::Acquire));
                 assert!(ctx.host_context.is_some());
-                assert!(matches!(ctx.credential_mode, SsrCredentialMode::None));
+                assert_eq!(ctx.credential_mode, SsrCredentialModeKind::None);
                 obs.lock().unwrap().push(ctx.operation.to_owned());
                 SsrQueryOutcome::OkJson(r#"{"msg":"verified-contract"}"#.to_owned())
             })),
@@ -7285,7 +7289,7 @@ app "Shared POST Invoke & Indeterminate Queries" {
             input_schema: json!({"kind":"text"}),
             output_schema: json!({"kind":"named","name":"LookupOutcome"}),
             lang_in: json!("text"),
-            lang_out: json!({"union":"LookupOutcome"}),
+            lang_out: json!({"record":"LookupOutcome"}),
             origin: Some(origin),
             transport_plan: Some(make_post_plan("alpha")),
         },
@@ -7295,7 +7299,7 @@ app "Shared POST Invoke & Indeterminate Queries" {
             input_schema: json!({"kind":"text"}),
             output_schema: json!({"kind":"named","name":"LookupOutcome"}),
             lang_in: json!("text"),
-            lang_out: json!({"union":"LookupOutcome"}),
+            lang_out: json!({"record":"LookupOutcome"}),
             origin: Some(origin),
             transport_plan: Some(make_post_plan("beta")),
         },
@@ -7376,7 +7380,11 @@ app "Shared POST Invoke & Indeterminate Queries" {
         assert_eq!(rep.queries_completed, 2);
         assert_eq!(rep.queries_failed, 0);
         let executed = seen_ops.lock().unwrap();
-        assert!(!executed.iter().any(|op| op == "mutate" || op == "mutate_item"));
+        assert!(
+            !executed
+                .iter()
+                .any(|op| op == "mutate" || op == "mutate_item")
+        );
         let html_text = String::from_utf8(html).unwrap();
         assert!(html_text.contains(">alpha-ready<"));
         assert!(html_text.contains(">beta-ready<"));
@@ -7496,19 +7504,21 @@ app "Shared POST Invoke & Indeterminate Queries" {
                     "credentials": 0,
                     "path_template": "/api/invoke",
                     "fixed_headers": [
-                        { "name": "content-type", "value": "application/json" },
-                        { "name": "x-op-tag", "value": "alpha" }
+                        ["content-type", "application/json"],
+                        ["x-op-tag", "alpha"]
                     ],
                     "request_envelope": {
-                        "kind": "fixed_json_with_arg",
-                        "fields": { "op": "lookup_alpha" },
-                        "arg_field": "input"
+                        "fields": {
+                            "op": { "literal": "lookup_alpha" },
+                            "input": { "inner_body": "arg" }
+                        }
                     },
                     "response_envelope": {
-                        "kind": "json_status_body",
+                        "kind_field": ["kind"],
+                        "expected_kind": "response",
                         "status_path": ["response", "status"],
                         "body_path": ["response", "body"],
-                        "body_encoding": "json_string"
+                        "body_is_json_string": true
                     },
                     "status_variants": [
                         { "status": 200, "variant": "Status200" },
@@ -7527,19 +7537,21 @@ app "Shared POST Invoke & Indeterminate Queries" {
                     "credentials": 0,
                     "path_template": "/api/invoke",
                     "fixed_headers": [
-                        { "name": "content-type", "value": "application/json" },
-                        { "name": "x-op-tag", "value": "beta" }
+                        ["content-type", "application/json"],
+                        ["x-op-tag", "beta"]
                     ],
                     "request_envelope": {
-                        "kind": "fixed_json_with_arg",
-                        "fields": { "op": "lookup_beta" },
-                        "arg_field": "input"
+                        "fields": {
+                            "op": { "literal": "lookup_beta" },
+                            "input": { "inner_body": "arg" }
+                        }
                     },
                     "response_envelope": {
-                        "kind": "json_status_body",
+                        "kind_field": ["kind"],
+                        "expected_kind": "response",
                         "status_path": ["response", "status"],
                         "body_path": ["response", "body"],
-                        "body_encoding": "json_string"
+                        "body_is_json_string": true
                     },
                     "status_variants": [
                         { "status": 200, "variant": "Status200" },
@@ -7910,7 +7922,10 @@ app "Async Dual Query" {
                 // Now release slow query!
                 {
                     let mut g = bstate_consumer.lock().unwrap();
-                    assert_eq!(g.arrived, 2, "both queries must have been polled concurrently");
+                    assert_eq!(
+                        g.arrived, 2,
+                        "both queries must have been polled concurrently"
+                    );
                     g.slow_released = true;
                     for w in g.wakers.drain(..) {
                         w.wake();
@@ -8342,8 +8357,8 @@ app "Async Trusted" {
             Vec::new(),
             None,
         );
-        let async_caps = AsyncSsrCapabilityRegistry::new()
-            .register_trusted("async.trusted", AsyncDemoTrusted);
+        let async_caps =
+            AsyncSsrCapabilityRegistry::new().register_trusted("async.trusted", AsyncDemoTrusted);
         let transport = Arc::new(SyncTransportAdapter::new(Arc::new(
             ClosureHttpSsrTransport::new(|_| {
                 SsrHttpOutcome::Response(SsrHttpResponse {
@@ -8849,4 +8864,3990 @@ app "WASM Module Cache & Metrics" {
     }
     assert_eq!(instantiations.load(Ordering::SeqCst), 2);
     assert_eq!(disposals.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn audit_p1_p2_p3_async_tagged_drop_guard_credentials_disjoint_img_csp_and_trusted_protocol() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    // ------------------------------------------------------------------------
+    // 1. P1 #2: Async `SsrQueryOutcome::Tagged` enforces `max_response_bytes`
+    //    AND falls back to `"protocol"` error delivery on non-zero actor rc.
+    // ------------------------------------------------------------------------
+    {
+        let mut bundle = compile_catalog_bundle();
+        let list_slot = bundle.manifest.op_to_slot["list_items"];
+        bundle.manifest.routes[list_slot].response_bytes = 32;
+
+        // 1a. Oversized async Tagged payload -> `"budget"` error replay.
+        let transport_budget = Arc::new(SyncTransportAdapter::new(Arc::new(
+            ClosureSsrTransport::new(|_| SsrQueryOutcome::Tagged {
+                variant: "ok".to_owned(),
+                raw_json: format!(r#"{{"items":[],"pad":"{}"}}"#, "z".repeat(128)),
+            }),
+        )));
+        let mut out = VecAsyncOutput::new();
+        let rep = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "").with_deadline_ms(1_500),
+            transport_budget,
+            &mut out,
+        ))
+        .unwrap();
+        assert_eq!(rep.queries_failed, 1);
+        let replays = extract_replay_entries(&out.into_string().unwrap());
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0]["kind"], "error");
+        assert_eq!(replays[0]["code"], "budget");
+
+        // 1b. Non-zero non-ERR_RUNTIME return from `deliver_tagged_response` -> `"protocol"` error replay.
+        struct RejectingTaggedActor(InProcessActorEngine);
+        impl ActorEngine for RejectingTaggedActor {
+            fn capabilities_flags(&self) -> u32 {
+                self.0.capabilities_flags()
+            }
+            fn load_program(&mut self, wir: &[u8]) -> i32 {
+                self.0.load_program(wir)
+            }
+            fn set_dom_prefix(&mut self, prefix: &str) -> i32 {
+                self.0.set_dom_prefix(prefix)
+            }
+            fn set_ssr_context(&mut self, ctx: &[u8]) -> i32 {
+                self.0.set_ssr_context(ctx)
+            }
+            fn mount_ssr(&mut self) -> (i32, Vec<u8>) {
+                self.0.mount_ssr()
+            }
+            fn deliver_response(&mut self, bytes: &[u8]) -> (i32, Vec<u8>) {
+                self.0.deliver_response(bytes)
+            }
+            fn deliver_tagged_response(&mut self, _bytes: &[u8]) -> (i32, Vec<u8>) {
+                (-3, Vec::new())
+            }
+            fn deliver_error(&mut self, bytes: &[u8]) -> (i32, Vec<u8>) {
+                self.0.deliver_error(bytes)
+            }
+            fn cancel_effect(&mut self, effect_id: u32) -> (i32, Vec<u8>) {
+                self.0.cancel_effect(effect_id)
+            }
+            fn dispose(&mut self) -> (i32, Vec<u8>) {
+                self.0.dispose()
+            }
+        }
+        let mut bundle_proto = compile_catalog_bundle();
+        bundle_proto.manifest.routes[list_slot].response_bytes = 4096;
+        let prepared_proto = PreparedBundle::from_bundle(bundle_proto).unwrap();
+        let transport_bad = Arc::new(SyncTransportAdapter::new(Arc::new(
+            ClosureSsrTransport::new(|_| SsrQueryOutcome::Tagged {
+                variant: "ok".to_owned(),
+                raw_json: r#"{"items":[]}"#.to_owned(),
+            }),
+        )));
+        let mut out2 = VecAsyncOutput::new();
+        let rep2 = block_on_std(stream_page_async_with_engines(
+            &prepared_proto,
+            &AsyncSsrRequest::new("/", "").with_deadline_ms(1_500),
+            RejectingTaggedActor(InProcessActorEngine::new()),
+            InProcessBrokerEngine::new(),
+            transport_bad,
+            &mut out2,
+        ))
+        .unwrap();
+        assert_eq!(rep2.queries_failed, 1);
+        let replays2 = extract_replay_entries(&out2.into_string().unwrap());
+        assert_eq!(replays2.len(), 1);
+        assert_eq!(replays2[0]["kind"], "error");
+        assert_eq!(replays2[0]["code"], "protocol");
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. P1 #4: Dropping `stream_page_async_with_engines` mid-flight disposes
+    //    actor AND cancels active queries; early `?` error also disposes actor.
+    // ------------------------------------------------------------------------
+    {
+        struct SpyActor {
+            inner: InProcessActorEngine,
+            disposed: Arc<AtomicUsize>,
+        }
+        impl ActorEngine for SpyActor {
+            fn capabilities_flags(&self) -> u32 {
+                self.inner.capabilities_flags()
+            }
+            fn load_program(&mut self, wir: &[u8]) -> i32 {
+                self.inner.load_program(wir)
+            }
+            fn set_dom_prefix(&mut self, prefix: &str) -> i32 {
+                self.inner.set_dom_prefix(prefix)
+            }
+            fn set_ssr_context(&mut self, ctx: &[u8]) -> i32 {
+                self.inner.set_ssr_context(ctx)
+            }
+            fn mount_ssr(&mut self) -> (i32, Vec<u8>) {
+                self.inner.mount_ssr()
+            }
+            fn deliver_response(&mut self, bytes: &[u8]) -> (i32, Vec<u8>) {
+                self.inner.deliver_response(bytes)
+            }
+            fn deliver_tagged_response(&mut self, bytes: &[u8]) -> (i32, Vec<u8>) {
+                self.inner.deliver_tagged_response(bytes)
+            }
+            fn deliver_error(&mut self, bytes: &[u8]) -> (i32, Vec<u8>) {
+                self.inner.deliver_error(bytes)
+            }
+            fn cancel_effect(&mut self, effect_id: u32) -> (i32, Vec<u8>) {
+                self.inner.cancel_effect(effect_id)
+            }
+            fn dispose(&mut self) -> (i32, Vec<u8>) {
+                self.disposed.fetch_add(1, Ordering::SeqCst);
+                self.inner.dispose()
+            }
+        }
+
+        struct HangingTransport {
+            started: Arc<AtomicBool>,
+            query_token: Arc<Mutex<Option<SsrCancellationToken>>>,
+        }
+        impl AsyncSsrTransport for HangingTransport {
+            fn execute_http_async<'a>(
+                &'a self,
+                _req: SsrHttpRequest,
+                _cancel: SsrCancellationToken,
+            ) -> Pin<Box<dyn Future<Output = SsrHttpOutcome> + Send + 'a>> {
+                Box::pin(async { SsrHttpOutcome::Defer })
+            }
+            fn execute_query_async<'a>(
+                &'a self,
+                _req: SsrQueryRequest,
+                cancel: SsrCancellationToken,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send + 'a>> {
+                self.started.store(true, Ordering::SeqCst);
+                *self.query_token.lock().unwrap() = Some(cancel.clone());
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    SsrQueryOutcome::Error {
+                        code: "cancelled".to_owned(),
+                        message: "cancelled".to_owned(),
+                    }
+                })
+            }
+        }
+
+        let prepared = PreparedBundle::from_bundle(compile_catalog_bundle()).unwrap();
+
+        // 2a. Early `?` return (invalid page_options) must dispose actor.
+        let early_disposed = Arc::new(AtomicUsize::new(0));
+        let mut early_out = VecAsyncOutput::new();
+        let early_res = block_on_std(stream_page_async_with_engines(
+            &prepared,
+            &AsyncSsrRequest::new("/", "")
+                .with_page_options(SsrPageOptions::new().with_application_base("/bad/%2e%2e/")),
+            SpyActor {
+                inner: InProcessActorEngine::new(),
+                disposed: Arc::clone(&early_disposed),
+            },
+            InProcessBrokerEngine::new(),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer),
+            ))),
+            &mut early_out,
+        ));
+        assert!(early_res.is_err());
+        assert_eq!(
+            early_disposed.load(Ordering::SeqCst),
+            1,
+            "early `?` error must dispose actor via RAII guard"
+        );
+
+        // 2b. Dropping the future mid-flight must dispose actor AND cancel active query.
+        let mid_disposed = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicBool::new(false));
+        let query_token = Arc::new(Mutex::new(None::<SsrCancellationToken>));
+        let mut mid_out = VecAsyncOutput::new();
+        let req = AsyncSsrRequest::new("/", "").with_deadline_ms(5_000);
+        let transport = Arc::new(HangingTransport {
+            started: Arc::clone(&started),
+            query_token: Arc::clone(&query_token),
+        });
+        {
+            let mut fut = Box::pin(stream_page_async_with_engines(
+                &prepared,
+                &req,
+                SpyActor {
+                    inner: InProcessActorEngine::new(),
+                    disposed: Arc::clone(&mid_disposed),
+                },
+                InProcessBrokerEngine::new(),
+                transport,
+                &mut mid_out,
+            ));
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert!(started.load(Ordering::SeqCst));
+            // Drop `fut` while query is still pending!
+        }
+        assert_eq!(
+            mid_disposed.load(Ordering::SeqCst),
+            1,
+            "dropping async render future must call actor.dispose()"
+        );
+        assert!(
+            query_token
+                .lock()
+                .unwrap()
+                .as_ref()
+                .expect("query token captured")
+                .is_cancelled(),
+            "dropping async render future must cancel in-flight query token"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. P1 #3 + P3 #13 + P2 #10: Credential origin/destination/plan_digest/
+    //    max_bytes==0 hardening, raw provider error redaction,
+    //    InProcessAuthorized collision check, and trusted_host error after ok rule.
+    // ------------------------------------------------------------------------
+    {
+        let origin = "https://strict-cred.example.test";
+        let src = r#"
+app "Strict Cred & Protocol" {
+  layout shell;
+  record PingRes { ok: bool; }
+  capability ping query(text)->PingRes;
+  actor main {
+    uses ping;
+    resource res: PingRes = ping("go");
+    view {
+      <section>
+        {#if has_value(res.data)}<p>ok</p>{:else}<p>{value_or(res.error, "loading")}</p>{/if}
+      </section>
+    }
+  }
+}
+"#;
+        let plan = json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "strict-cred",
+            "destination": origin,
+            "transport": {
+                "origin": origin,
+                "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"ping"}],
+                "query": {},
+                "method": "GET",
+                "headers": {},
+                "credential_headers": { "authorization": 64, "x-session-proof": 64 },
+                "credentials": "omit",
+                "request_bytes": 256,
+                "response_bytes": 4096,
+                "deadline_ms": 5000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": [{
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": { "tag": "ok", "variant": null }
+                    }]
+                }
+            }
+        });
+        let (mut direct_bundle, _) = compile_neutral_ssr_bundle(
+            src,
+            "main",
+            "strict.direct",
+            Trust::TrustedHost,
+            json!({ "PingRes": { "ok": "bool" } }),
+            json!({}),
+            json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+            &[NeutralOpSpec {
+                name: "ping",
+                kind: "query",
+                input_schema: json!({"kind":"text"}),
+                output_schema: json!({"kind":"named","name":"PingRes"}),
+                lang_in: json!("text"),
+                lang_out: json!({"record":"PingRes"}),
+                origin: Some(origin),
+                transport_plan: Some(plan.clone()),
+            }],
+            None,
+            Vec::new(),
+            None,
+        );
+        direct_bundle.manifest.capabilities.approved[0].trust = "direct_broker".to_owned();
+
+        // 3a. Raw credential provider error message MUST NEVER leak into HTML or replay!
+        let provider_leaking = Arc::new(ClosureCredentialProvider::new(|_| {
+            Err(SsrCredentialError::AuthRequired(
+                "INTERNAL_SECRET_DIAG_DO_NOT_LEAK_9911".to_owned(),
+            ))
+        }));
+        let mut actor = InProcessActorEngine::new();
+        let mut broker = InProcessBrokerEngine::new();
+        let mut html = Vec::new();
+        let _ = stream_page(
+            &direct_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_credential_provider(provider_leaking),
+            &mut actor,
+            &mut broker,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut html,
+        )
+        .unwrap();
+        let html_text = String::from_utf8(html).unwrap();
+        assert!(
+            !html_text.contains("INTERNAL_SECRET_DIAG_DO_NOT_LEAK_9911"),
+            "raw provider error text must never leak into HTML or replay"
+        );
+        let replays = extract_replay_entries(&html_text);
+        assert_eq!(replays[0]["code"], "auth_required");
+
+        // 3b. Tampered route metadata (destination != origin, missing plan_digest, max_bytes == 0)
+        //     must ALL fail closed with `"denied"`.
+        let valid_provider = Arc::new(ClosureCredentialProvider::new(|_| {
+            Ok(SsrCredentialMap::new()
+                .with_header("authorization", "Bearer ok")
+                .with_header("x-session-proof", "proof-ok"))
+        }));
+        type BundleMutator = fn(&mut SsrBundle);
+        let tampered_variants: [(&str, BundleMutator); 3] = [
+            ("destination_mismatch", |b| {
+                b.manifest.routes[0].destination = Some("https://other.example.test".to_owned());
+            }),
+            ("missing_plan_digest", |b| {
+                b.manifest.routes[0].plan_digest = None;
+            }),
+            ("zero_max_bytes", |b| {
+                b.manifest.routes[0]
+                    .credential_headers
+                    .insert("authorization".to_owned(), 0);
+            }),
+        ];
+        for (label, mutate) in tampered_variants {
+            let mut tb = direct_bundle.clone();
+            mutate(&mut tb);
+            let mut a = InProcessActorEngine::new();
+            let mut br = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let _ = stream_page(
+                &tb,
+                &SsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_credential_provider(Arc::clone(&valid_provider) as _),
+                &mut a,
+                &mut br,
+                Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+                &mut out,
+            )
+            .unwrap();
+            let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+            assert_eq!(replays.len(), 1, "{label}");
+            assert_eq!(replays[0]["kind"], "error", "{label}");
+            assert_eq!(replays[0]["code"], "denied", "{label}");
+        }
+
+        // 3c. P3 #13: InProcessAuthorized still blocks provider-supplied header colliding with
+        //     declared `route.credential_headers` AND P2 #10: trusted_host returning Error after
+        //     matching an `"ok"` evaluator rule returns `"protocol"` (not `"unavailable"`).
+        let (trusted_bundle, _) = compile_neutral_ssr_bundle(
+            src,
+            "main",
+            "strict.trusted",
+            Trust::TrustedHost,
+            json!({ "PingRes": { "ok": "bool" } }),
+            json!({}),
+            json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+            &[NeutralOpSpec {
+                name: "ping",
+                kind: "query",
+                input_schema: json!({"kind":"text"}),
+                output_schema: json!({"kind":"named","name":"PingRes"}),
+                lang_in: json!("text"),
+                lang_out: json!({"record":"PingRes"}),
+                origin: Some(origin),
+                transport_plan: Some(plan),
+            }],
+            None,
+            Vec::new(),
+            None,
+        );
+        // P3 #13 check: InProcessAuthorized still rejects provider-supplied header colliding
+        // with declared `route.credential_headers` (`x-session-proof`).
+        {
+            let collision_denied = Arc::new(AtomicBool::new(false));
+            let cd = Arc::clone(&collision_denied);
+            let caps =
+                SsrCapabilityRegistry::new().register_trusted_fn("strict.trusted", move |ctx| {
+                    let mut freq = SsrMediatedFetchRequest::get("/api/ping");
+                    freq.headers.push((
+                        "X-Session-Proof".to_owned(),
+                        "forged-by-provider".to_owned(),
+                    ));
+                    if matches!(
+                        ctx.fetcher.fetch(freq),
+                        Err(SsrMediatedFetchError::Denied(_))
+                    ) {
+                        cd.store(true, Ordering::SeqCst);
+                    }
+                    SsrQueryOutcome::Error {
+                        code: "denied".to_owned(),
+                        message: "collision rejected".to_owned(),
+                    }
+                });
+            let mut tb_collision = trusted_bundle.clone();
+            // Allow `x-session-proof` through the broker plan as a non-fixed header so the
+            // post-broker `InProcessAuthorized` credential collision check is what rejects it.
+            tb_collision.manifest.routes[0]
+                .plan
+                .fields
+                .push(wodget::wasm::WireFieldRule {
+                    name: 2,
+                    channel: 2,
+                    max_bytes: 15,
+                    fixed: Some("x-session-proof".to_owned()),
+                });
+            tb_collision.manifest.routes[0]
+                .plan
+                .fields
+                .push(wodget::wasm::WireFieldRule {
+                    name: 3,
+                    channel: 2,
+                    max_bytes: 64,
+                    fixed: None,
+                });
+            let mut a = InProcessActorEngine::new();
+            let mut br = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let _ = stream_page(
+                &tb_collision,
+                &SsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_capabilities(caps)
+                    .with_in_process_authorized(),
+                &mut a,
+                &mut br,
+                Arc::new(ClosureHttpSsrTransport::new(|_| {
+                    panic!("colliding credential header must never reach transport")
+                })),
+                &mut out,
+            )
+            .unwrap();
+            assert!(
+                collision_denied.load(Ordering::SeqCst),
+                "InProcessAuthorized must reject provider header colliding with route.credential_headers"
+            );
+        }
+
+        // P2 #10 check: HTTP 200 matches `"ok"` rule, provider returns Error -> `"protocol"`.
+        {
+            let caps = SsrCapabilityRegistry::new().register_trusted_fn("strict.trusted", |ctx| {
+                let _ = ctx
+                    .fetcher
+                    .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                    .expect("fetch succeeds");
+                SsrQueryOutcome::Error {
+                    code: "unavailable".to_owned(),
+                    message: "synthetic provider failure after 200 ok".to_owned(),
+                }
+            });
+            let mut a = InProcessActorEngine::new();
+            let mut br = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let _ = stream_page(
+                &trusted_bundle,
+                &SsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_capabilities(caps)
+                    .with_in_process_authorized(),
+                &mut a,
+                &mut br,
+                Arc::new(ClosureHttpSsrTransport::new(|_| {
+                    SsrHttpOutcome::Response(SsrHttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: br#"{"ok":true}"#.to_vec(),
+                    })
+                })),
+                &mut out,
+            )
+            .unwrap();
+            let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+            assert_eq!(replays.len(), 1);
+            assert_eq!(replays[0]["kind"], "error");
+            assert_eq!(
+                replays[0]["code"], "protocol",
+                "error returned after matching an `ok` rule must normalize to `protocol`"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. P1 #5 + P2 #6 + P2 #8 + P2 #9: Disjoint root-relative `img src`,
+    //    cross-origin asset CSP, bootstrap_module autostart guard, and
+    //    percent-encoded traversal rejection.
+    // ------------------------------------------------------------------------
+    {
+        // P2 #8: `with_bootstrap_module` automatically sets `autostart = false`;
+        // explicitly forcing `autostart = true` + `bootstrap_module` fails closed!
+        let auto_off = SsrPageOptions::new().with_bootstrap_module("boot.mjs");
+        assert!(!auto_off.autostart);
+
+        let bundle = compile_catalog_bundle();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let err = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "").with_page_options(
+                SsrPageOptions::new()
+                    .with_bootstrap_module("boot.mjs")
+                    .with_autostart(true),
+            ),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut out,
+        )
+        .expect_err("autostart=true with bootstrap_module must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // P2 #9: Reject percent-encoded traversal and malformed `%` escapes.
+        for bad in [
+            SsrPageOptions::new().with_application_base("/app/%2e%2e/"),
+            SsrPageOptions::new().with_asset_base("/static/%2E%2E/"),
+            SsrPageOptions::new().with_bootstrap_module("/static/%2fboot.mjs"),
+            SsrPageOptions::new().with_stylesheet("/static/%5cstyle.css"),
+            SsrPageOptions::new().with_stylesheet("/static/bad%2.css"),
+            SsrPageOptions::new().with_stylesheet("/static/bad%ZZ.css"),
+        ] {
+            let mut a = InProcessActorEngine::new();
+            let mut b = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let e = stream_page(
+                &bundle,
+                &SsrRequest::new("/", "").with_page_options(bad),
+                &mut a,
+                &mut b,
+                Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+                &mut out,
+            )
+            .expect_err("encoded traversal / malformed % must fail closed");
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        // P2 #6: Cross-origin authorized `asset_base` extends emitted CSP directives.
+        let mut cdn_bundle = with_dummy_http_runtimes(compile_catalog_bundle());
+        cdn_bundle
+            .manifest
+            .origins
+            .insert("https://cdn.example.test".to_owned(), 2);
+        let cdn_opts = SsrPageOptions::new()
+            .with_application_base("/portal/")
+            .with_asset_base("https://cdn.example.test/rev-1/")
+            .with_bootstrap_module("https://cdn.example.test/rev-1/boot.mjs")
+            .with_stylesheet("https://cdn.example.test/rev-1/theme.css");
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut html = Vec::new();
+        let _ = stream_page(
+            &cdn_bundle,
+            &SsrRequest::new("/portal/", "").with_page_options(cdn_opts.clone()),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut html,
+        )
+        .unwrap();
+        let html_text = String::from_utf8(html).unwrap();
+        let expected_csp = build_wasm_csp_with_asset_origins(
+            false,
+            &cdn_bundle.manifest.origins,
+            &std::collections::BTreeSet::from(["https://cdn.example.test".to_owned()]),
+        )
+        .unwrap();
+        assert!(
+            expected_csp.contains("script-src 'self' 'wasm-unsafe-eval' https://cdn.example.test")
+        );
+        assert!(expected_csp.contains("style-src 'self' https://cdn.example.test"));
+        assert!(expected_csp.contains("img-src 'self' https://cdn.example.test"));
+        assert!(!expected_csp.contains("unsafe-inline"));
+        assert!(html_text.contains("https://cdn.example.test"));
+
+        // Verify HTTP server response header also includes the extended CSP!
+        let mut resp = Vec::new();
+        let raw_http = "GET /portal/ HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        handle_http_bytes(
+            Arc::new(cdn_bundle),
+            8080,
+            SsrServerOptions::static_only(1_500).with_page_options(cdn_opts),
+            &mut Cursor::new(raw_http.as_bytes()),
+            &mut resp,
+        )
+        .unwrap();
+        let resp_str = String::from_utf8(resp).unwrap();
+        assert!(
+            resp_str.contains(&format!("Content-Security-Policy: {expected_csp}\r\n")),
+            "HTTP CSP header must include authorized cross-origin asset origin: {resp_str}"
+        );
+
+        // P1 #5: Disjoint root-relative `application_base = "/portal/"` +
+        //        `asset_base = "/static/v99/"` emits `<img src="/static/v99/assets/...">`!
+        let img_source = r#"
+app "Disjoint Asset Img" {
+  layout shell;
+  asset logo: image from "./logo.png";
+  actor main {
+    view {
+      <section>
+        <img class="logo" src={logo} alt="Logo">
+      </section>
+    }
+  }
+}
+"#;
+        let img_policy = WodgetPolicy::from_json(
+            r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {},
+  "actors": {
+    "main": { "reads": [], "uses": [] }
+  }
+}"#,
+        )
+        .unwrap();
+        // Minimal valid 1x1 PNG.
+        const PNG_1X1: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, b'I', b'D', b'A', b'T', 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let linked = wodget::modules::link(
+            "app.ifc",
+            &BTreeMap::from([("app.ifc".to_owned(), img_source.to_owned())]),
+        )
+        .unwrap()
+        .with_asset_snapshots(&BTreeMap::from([("logo.png".to_owned(), PNG_1X1.to_vec())]))
+        .unwrap();
+        let img_wasm = wodget::wasm::compile_wasm_linked(
+            &linked,
+            &img_policy,
+            Profile::Uix1,
+            None,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        let img_bundle = SsrBundle::from_wasm_bundle(&img_wasm).unwrap();
+        let asset_rel = img_bundle
+            .manifest
+            .assets
+            .values()
+            .next()
+            .expect("bundled image asset")
+            .path
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_owned();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut img_html = Vec::new();
+        let _ = stream_page(
+            &img_bundle,
+            &SsrRequest::new("/portal/", "").with_page_options(
+                SsrPageOptions::new()
+                    .with_application_base("/portal/")
+                    .with_asset_base("/static/v99/"),
+            ),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut img_html,
+        )
+        .unwrap();
+        let img_html_str = String::from_utf8(img_html).unwrap();
+        let expected_src = format!(r#"src="/static/v99/{asset_rel}""#);
+        let wrong_src = format!(r#"src="/portal/{asset_rel}""#);
+        assert!(
+            img_html_str.contains(&expected_src),
+            "disjoint root-relative asset_base must resolve img src under asset_base ({expected_src}): {img_html_str}"
+        );
+        assert!(
+            !img_html_str.contains(&wrong_src),
+            "img src must NOT resolve under application_base ({wrong_src})"
+        );
+        assert!(
+            !img_html_str.contains("wodget-ssr-asset-base.invalid"),
+            "internal sentinel must never leak into emitted HTML"
+        );
+    }
+}
+
+#[test]
+fn audit_remediation_p1_p2_p3_ssr_core_invariants() {
+    use std::pin::Pin;
+    use wodget_ssr::{
+        AsyncSsrCapabilityRegistry, AsyncSsrCredentialProvider, AsyncSsrTrustedCapability,
+        AsyncSsrTrustedContext, SyncCredentialProviderAdapter, prerender_route,
+    };
+
+    // ------------------------------------------------------------------------
+    // Helper neutral bundle with declared credential_headers
+    // ------------------------------------------------------------------------
+    let cred_source = r#"
+app "Audit Remediation Core" {
+  layout shell;
+  record PingRes { ok: bool; }
+  capability ping query(text)->PingRes;
+  actor main {
+    uses ping;
+    resource res: PingRes = ping("go");
+    view {
+      <section>
+        {#if has_value(res.error)}
+          <p class="err">ERR</p>
+        {:else}
+          {#if has_value(res.data)}
+            <p class="ok">OK</p>
+          {:else}
+            <p class="loading">LOAD</p>
+          {/if}
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+    let origin = "https://remedy.example.test";
+    let cred_plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "remedy-api",
+        "destination": origin,
+        "transport": {
+            "origin": origin,
+            "path": [{"kind":"literal","value":"api"},{"kind":"literal","value":"ping"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": { "authorization": 64 },
+            "credentials": "omit",
+            "request_bytes": 256,
+            "response_bytes": 4096,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{
+                    "status": 200,
+                    "body_sha256": null,
+                    "headers": {},
+                    "verdict": "applied",
+                    "completion": { "tag": "ok", "variant": null }
+                }]
+            }
+        }
+    });
+    let (trusted_cred_bundle, _) = compile_neutral_ssr_bundle(
+        cred_source,
+        "main",
+        "remedy.trusted",
+        Trust::TrustedHost,
+        json!({ "PingRes": { "ok": "bool" } }),
+        json!({}),
+        json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+        &[NeutralOpSpec {
+            name: "ping",
+            kind: "query",
+            input_schema: json!({"kind":"text"}),
+            output_schema: json!({"kind":"named","name":"PingRes"}),
+            lang_in: json!("text"),
+            lang_out: json!({"record":"PingRes"}),
+            origin: Some(origin),
+            transport_plan: Some(cred_plan.clone()),
+        }],
+        None,
+        Vec::new(),
+        None,
+    );
+    let mut direct_cred_bundle = trusted_cred_bundle.clone();
+    direct_cred_bundle.manifest.capabilities.approved[0].trust = "direct_broker".to_owned();
+
+    // ------------------------------------------------------------------------
+    // 1. P1 #1: SsrTrustedContext & AsyncSsrTrustedContext expose only
+    //    SsrCredentialModeKind (never a live provider handle).
+    // ------------------------------------------------------------------------
+    {
+        let sync_kind = Arc::new(Mutex::new(None));
+        let sk = Arc::clone(&sync_kind);
+        let provider = Arc::new(ClosureCredentialProvider::new(|_| {
+            Ok(SsrCredentialMap::new().with_header("authorization", "Bearer tok"))
+        }));
+        let caps = SsrCapabilityRegistry::new().register_trusted_fn("remedy.trusted", move |ctx| {
+            *sk.lock().unwrap() = Some(ctx.credential_mode);
+            let resp = ctx
+                .fetcher
+                .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                .expect("mediated fetch succeeds");
+            SsrQueryOutcome::OkJson(String::from_utf8(resp.body).unwrap())
+        });
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &trusted_cred_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(caps)
+                .with_credential_provider(Arc::clone(&provider) as _),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|req| {
+                assert_eq!(
+                    req.headers.get("authorization").map(String::as_str),
+                    Some("Bearer tok")
+                );
+                SsrHttpOutcome::Response(SsrHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"ok":true}"#.to_vec(),
+                })
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_completed, 1);
+        assert_eq!(
+            *sync_kind.lock().unwrap(),
+            Some(SsrCredentialModeKind::HttpHeaders)
+        );
+
+        struct AsyncKindProbe {
+            seen: Arc<Mutex<Option<SsrCredentialModeKind>>>,
+        }
+        impl AsyncSsrTrustedCapability for AsyncKindProbe {
+            fn invoke_async(
+                &self,
+                ctx: AsyncSsrTrustedContext,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                let seen = Arc::clone(&self.seen);
+                Box::pin(async move {
+                    *seen.lock().unwrap() = Some(ctx.credential_mode);
+                    let resp = ctx
+                        .fetcher
+                        .fetch_async(SsrMediatedFetchRequest::get("/api/ping"))
+                        .await
+                        .expect("async mediated fetch succeeds");
+                    SsrQueryOutcome::OkJson(String::from_utf8(resp.body).unwrap())
+                })
+            }
+        }
+        let async_kind = Arc::new(Mutex::new(None));
+        let async_caps = AsyncSsrCapabilityRegistry::new().register_trusted(
+            "remedy.trusted",
+            AsyncKindProbe {
+                seen: Arc::clone(&async_kind),
+            },
+        );
+        let async_provider: Arc<dyn AsyncSsrCredentialProvider> =
+            Arc::new(SyncCredentialProviderAdapter::new(provider));
+        let async_transport = Arc::new(SyncTransportAdapter::new(Arc::new(
+            ClosureHttpSsrTransport::new(|_| {
+                SsrHttpOutcome::Response(SsrHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"ok":true}"#.to_vec(),
+                })
+            }),
+        )));
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &trusted_cred_bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_async_capabilities(async_caps)
+                .with_async_credential_provider(async_provider),
+            async_transport,
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.queries_completed, 1);
+        assert_eq!(
+            *async_kind.lock().unwrap(),
+            Some(SsrCredentialModeKind::HttpHeaders)
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. P1 #2: finalize_trusted_host_outcome enforces sticky auth_required
+    //    and broker_denied even when handler returns Defer or OkJson!
+    // ------------------------------------------------------------------------
+    for swallow_with_defer in [true, false] {
+        // 2a. AuthRequired cannot be swallowed by Defer or OkJson.
+        let missing_provider = Arc::new(ClosureCredentialProvider::new(|_| {
+            Ok(SsrCredentialMap::new())
+        }));
+        let caps_auth =
+            SsrCapabilityRegistry::new().register_trusted_fn("remedy.trusted", move |ctx| {
+                let err = ctx
+                    .fetcher
+                    .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                    .unwrap_err();
+                assert!(matches!(err, SsrMediatedFetchError::AuthRequired(_)));
+                if swallow_with_defer {
+                    SsrQueryOutcome::Defer
+                } else {
+                    SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+                }
+            });
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &trusted_cred_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(caps_auth)
+                .with_credential_provider(missing_provider),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_deferred, 0);
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0]["kind"], "error");
+        assert_eq!(replays[0]["code"], "auth_required");
+
+        // 2b. Broker denial cannot be swallowed by Defer or OkJson.
+        let ok_provider = Arc::new(ClosureCredentialProvider::new(|_| {
+            Ok(SsrCredentialMap::new().with_header("authorization", "Bearer ok"))
+        }));
+        let caps_denied =
+            SsrCapabilityRegistry::new().register_trusted_fn("remedy.trusted", move |ctx| {
+                let err = ctx
+                    .fetcher
+                    .fetch(SsrMediatedFetchRequest::get(
+                        "https://evil.example/api/ping",
+                    ))
+                    .unwrap_err();
+                assert!(matches!(err, SsrMediatedFetchError::Denied(_)));
+                if swallow_with_defer {
+                    SsrQueryOutcome::Defer
+                } else {
+                    SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+                }
+            });
+        let mut a2 = InProcessActorEngine::new();
+        let mut b2 = InProcessBrokerEngine::new();
+        let mut out2 = Vec::new();
+        let rep2 = stream_page(
+            &trusted_cred_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(caps_denied)
+                .with_credential_provider(ok_provider),
+            &mut a2,
+            &mut b2,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut out2,
+        )
+        .unwrap();
+        assert_eq!(rep2.queries_deferred, 0);
+        let replays2 = extract_replay_entries(&String::from_utf8(out2).unwrap());
+        assert_eq!(replays2.len(), 1);
+        assert_eq!(replays2[0]["kind"], "error");
+        assert_eq!(replays2[0]["code"], "denied");
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. P1 #3: queries_denied paths deliver "denied" error AND emit error
+    //    ReplayEntry in both sync and async SSR (while deferred emits 0 replay).
+    // ------------------------------------------------------------------------
+    {
+        // 3a. confined_adapter -> denied error replay in sync AND async!
+        let mut ca_bundle = direct_cred_bundle.clone();
+        ca_bundle.manifest.capabilities.approved[0].trust = "confined_adapter".to_owned();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut sync_out = Vec::new();
+        let sync_rep = stream_page(
+            &ca_bundle,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut sync_out,
+        )
+        .unwrap();
+        assert_eq!(sync_rep.queries_denied, 1);
+        assert_eq!(sync_rep.replay_entries_emitted, 1);
+        let sync_html = String::from_utf8(sync_out).unwrap();
+        assert!(sync_html.contains("<p class=\"err\">ERR</p>"));
+        let sync_replays = extract_replay_entries(&sync_html);
+        assert_eq!(sync_replays.len(), 1);
+        assert_eq!(sync_replays[0]["kind"], "error");
+        assert_eq!(sync_replays[0]["code"], "denied");
+
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &ca_bundle,
+            &AsyncSsrRequest::new("/", "").with_deadline_ms(1_500),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureHttpSsrTransport::new(|_| panic!("must not fetch")),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.queries_denied, 1);
+        assert_eq!(async_rep.replay_entries_emitted, 1);
+        let async_html = async_out.into_string().unwrap();
+        assert!(async_html.contains("<p class=\"err\">ERR</p>"));
+        let async_replays = extract_replay_entries(&async_html);
+        assert_eq!(async_replays.len(), 1);
+        assert_eq!(async_replays[0]["kind"], "error");
+        assert_eq!(async_replays[0]["code"], "denied");
+
+        // 3b. Missing actor grant -> denied error replay in sync AND async!
+        let mut no_grant_bundle = direct_cred_bundle.clone();
+        no_grant_bundle.manifest.actor_grants.clear();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut ng_out = Vec::new();
+        let ng_rep = stream_page(
+            &no_grant_bundle,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut ng_out,
+        )
+        .unwrap();
+        assert_eq!(ng_rep.queries_denied, 1);
+        let ng_replays = extract_replay_entries(&String::from_utf8(ng_out).unwrap());
+        assert_eq!(ng_replays.len(), 1);
+        assert_eq!(ng_replays[0]["kind"], "error");
+        assert_eq!(ng_replays[0]["code"], "denied");
+
+        // 3c. Unregistered trusted_host (deferred, NOT denied) MUST still emit 0 replay!
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut def_out = Vec::new();
+        let def_rep = stream_page(
+            &trusted_cred_bundle,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut def_out,
+        )
+        .unwrap();
+        assert_eq!(def_rep.queries_deferred, 1);
+        assert_eq!(def_rep.queries_denied, 0);
+        assert_eq!(def_rep.replay_entries_emitted, 0);
+        assert!(extract_replay_entries(&String::from_utf8(def_out).unwrap()).is_empty());
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. P1 #4: Pre-flight credential route validation rejects tampered routes
+    //    BEFORE calling provider.acquire / acquire_async AND in InProcessAuthorized!
+    // ------------------------------------------------------------------------
+    {
+        let mut bad_dest = direct_cred_bundle.clone();
+        bad_dest.manifest.routes[0].destination = Some("https://wrong.example.test".to_owned());
+        let acquire_calls = Arc::new(AtomicUsize::new(0));
+        let ac = Arc::clone(&acquire_calls);
+        let spy_provider = Arc::new(ClosureCredentialProvider::new(move |_| {
+            ac.fetch_add(1, Ordering::SeqCst);
+            Ok(SsrCredentialMap::new().with_header("authorization", "Bearer secret"))
+        }));
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let _ = stream_page(
+            &bad_dest,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_credential_provider(Arc::clone(&spy_provider) as _),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            acquire_calls.load(Ordering::SeqCst),
+            0,
+            "provider.acquire must NEVER be called when pre-flight route validation fails"
+        );
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays[0]["code"], "denied");
+
+        // Also check InProcessAuthorized rejects tampered destination/plan_digest!
+        let mut bad_inproc = trusted_cred_bundle.clone();
+        bad_inproc.manifest.routes[0].plan_digest = None;
+        let caps = SsrCapabilityRegistry::new().register_trusted_fn("remedy.trusted", |ctx| {
+            let err = ctx
+                .fetcher
+                .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                .unwrap_err();
+            assert!(matches!(err, SsrMediatedFetchError::Denied(_)));
+            SsrQueryOutcome::Defer
+        });
+        let mut a2 = InProcessActorEngine::new();
+        let mut b2 = InProcessBrokerEngine::new();
+        let mut out2 = Vec::new();
+        let _ = stream_page(
+            &bad_inproc,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(caps)
+                .with_in_process_authorized(),
+            &mut a2,
+            &mut b2,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut out2,
+        )
+        .unwrap();
+        let replays2 = extract_replay_entries(&String::from_utf8(out2).unwrap());
+        assert_eq!(replays2[0]["code"], "denied");
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. P2 #1: Percent-encoding tightening (%25, %3f, %23, %20, %00, %7f)
+    // ------------------------------------------------------------------------
+    {
+        let bundle = compile_catalog_bundle();
+        for bad in [
+            "/app%252e/",
+            "/app%3fq=1/",
+            "/app%23frag/",
+            "/app%20space/",
+            "/app%00nul/",
+            "/app%7fdel/",
+        ] {
+            let mut a = InProcessActorEngine::new();
+            let mut b = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            assert!(
+                stream_page(
+                    &bundle,
+                    &SsrRequest::new("/", "").with_application_base(bad),
+                    &mut a,
+                    &mut b,
+                    Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+                    &mut out,
+                )
+                .is_err(),
+                "application_base={bad:?} must be rejected"
+            );
+            assert!(
+                stream_page(
+                    &bundle,
+                    &SsrRequest::new("/", "").with_asset_base(bad),
+                    &mut InProcessActorEngine::new(),
+                    &mut InProcessBrokerEngine::new(),
+                    Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+                    &mut Vec::new(),
+                )
+                .is_err(),
+                "asset_base={bad:?} must be rejected"
+            );
+            let bad_file = format!("{bad}boot.mjs");
+            assert!(
+                stream_page(
+                    &bundle,
+                    &SsrRequest::new("/", "").with_bootstrap_module(&bad_file),
+                    &mut InProcessActorEngine::new(),
+                    &mut InProcessBrokerEngine::new(),
+                    Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+                    &mut Vec::new(),
+                )
+                .is_err(),
+                "bootstrap_module={bad_file:?} must be rejected"
+            );
+            assert!(
+                stream_page(
+                    &bundle,
+                    &SsrRequest::new("/", "").with_stylesheet(&bad_file),
+                    &mut InProcessActorEngine::new(),
+                    &mut InProcessBrokerEngine::new(),
+                    Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+                    &mut Vec::new(),
+                )
+                .is_err(),
+                "stylesheet={bad_file:?} must be rejected"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. P2 #3: history_watch rejects OP_VIEW (op_kind == 3) in sync, async,
+    //    and prerender_route!
+    // ------------------------------------------------------------------------
+    {
+        let mut hw_bundle = compile_catalog_bundle();
+        hw_bundle.manifest.actor_host_ops = vec![vec!["watch_route".to_owned()]];
+        hw_bundle.manifest.host_ops.insert(
+            "watch_route".to_owned(),
+            HostOpConfig {
+                adapter: "history_watch".to_owned(),
+                kind: "stream".to_owned(),
+                configuration: Some(json!({ "routes": [], "fallback": "Home" })),
+            },
+        );
+        struct HistoryViewActor {
+            errors_received: Arc<AtomicUsize>,
+        }
+        impl ActorEngine for HistoryViewActor {
+            fn capabilities_flags(&self) -> u32 {
+                CAP_SSR_HTML
+            }
+            fn load_program(&mut self, _: &[u8]) -> i32 {
+                0
+            }
+            fn set_dom_prefix(&mut self, _: &str) -> i32 {
+                0
+            }
+            fn set_ssr_context(&mut self, _: &[u8]) -> i32 {
+                0
+            }
+            fn mount_ssr(&mut self) -> (i32, Vec<u8>) {
+                (
+                    0,
+                    encode_ssr_frame(
+                        &[SsrChunk {
+                            actor_idx: 0,
+                            slot_id: "a0".to_owned(),
+                            actor_name: "catalog".to_owned(),
+                            html: "<p>hw</p>".to_owned(),
+                        }],
+                        &[EffectIntent::Fetch {
+                            effect_id: 77,
+                            actor_idx: 0,
+                            op_kind: actor_wasm_runtime::ir_bin::OP_VIEW,
+                            operation: "watch_route".to_owned(),
+                            body_json: "{}".to_owned(),
+                        }],
+                        TelemetryStats::default(),
+                    ),
+                )
+            }
+            fn deliver_response(&mut self, _: &[u8]) -> (i32, Vec<u8>) {
+                panic!("history_watch OP_VIEW must NEVER receive deliver_response");
+            }
+            fn deliver_tagged_response(&mut self, _: &[u8]) -> (i32, Vec<u8>) {
+                (0, encode_ssr_frame(&[], &[], TelemetryStats::default()))
+            }
+            fn deliver_error(&mut self, _: &[u8]) -> (i32, Vec<u8>) {
+                self.errors_received.fetch_add(1, Ordering::SeqCst);
+                (0, encode_ssr_frame(&[], &[], TelemetryStats::default()))
+            }
+            fn cancel_effect(&mut self, _: u32) -> (i32, Vec<u8>) {
+                (0, Vec::new())
+            }
+            fn dispose(&mut self) -> (i32, Vec<u8>) {
+                (0, Vec::new())
+            }
+        }
+        let errs_sync = Arc::new(AtomicUsize::new(0));
+        let mut actor = HistoryViewActor {
+            errors_received: Arc::clone(&errs_sync),
+        };
+        let mut broker = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &hw_bundle,
+            &SsrRequest::new("/", ""),
+            &mut actor,
+            &mut broker,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_denied, 1);
+        assert_eq!(rep.host_ops_fulfilled, 0);
+        assert_eq!(errs_sync.load(Ordering::SeqCst), 1);
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0]["kind"], "error");
+        assert_eq!(replays[0]["code"], "denied");
+
+        let errs_async = Arc::new(AtomicUsize::new(0));
+        let prep = PreparedBundle::from_bundle(hw_bundle).unwrap();
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async_with_engines(
+            &prep,
+            &AsyncSsrRequest::new("/", ""),
+            HistoryViewActor {
+                errors_received: Arc::clone(&errs_async),
+            },
+            InProcessBrokerEngine::new(),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.queries_denied, 1);
+        assert_eq!(async_rep.host_ops_fulfilled, 0);
+        assert_eq!(errs_async.load(Ordering::SeqCst), 1);
+        let async_replays = extract_replay_entries(&async_out.into_string().unwrap());
+        assert_eq!(async_replays[0]["code"], "denied");
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. P2 #5: Non-neutral route with request_bytes == 0 rejects credentials
+    //    with "budget" (not treated as unbounded).
+    // ------------------------------------------------------------------------
+    {
+        let mut non_neutral_zero = direct_cred_bundle.clone();
+        non_neutral_zero.manifest.routes[0].transport = Some("wire".to_owned());
+        non_neutral_zero.manifest.routes[0].request_bytes = 0;
+        let provider = Arc::new(ClosureCredentialProvider::new(|_| {
+            Ok(SsrCredentialMap::new().with_header("authorization", "Bearer tok"))
+        }));
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let _ = stream_page(
+            &non_neutral_zero,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_credential_provider(provider),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+            &mut out,
+        )
+        .unwrap();
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays[0]["kind"], "error");
+        assert_eq!(replays[0]["code"], "budget");
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. P2 #7: "session_expired" is preserved in is_closed_failure_code!
+    // ------------------------------------------------------------------------
+    {
+        let mut no_eval_bundle = trusted_cred_bundle.clone();
+        no_eval_bundle.manifest.routes[0].neutral_responses.clear();
+        no_eval_bundle.manifest.routes[0].credential_headers.clear();
+        let caps = SsrCapabilityRegistry::new().register_trusted_fn("remedy.trusted", |_| {
+            SsrQueryOutcome::Error {
+                code: "session_expired".to_owned(),
+                message: "session rotated".to_owned(),
+            }
+        });
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let _ = stream_page(
+            &no_eval_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(caps),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| SsrHttpOutcome::Defer)),
+            &mut out,
+        )
+        .unwrap();
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0]["kind"], "error");
+        assert_eq!(replays[0]["code"], "session_expired");
+    }
+
+    // ------------------------------------------------------------------------
+    // 9. P2 #8: Post-credential deadline recalculation prevents transport
+    //    execution after slow credential acquisition exhausts deadline!
+    // ------------------------------------------------------------------------
+    {
+        let slow_provider = Arc::new(ClosureCredentialProvider::new(|_| {
+            thread::sleep(Duration::from_millis(80));
+            Ok(SsrCredentialMap::new().with_header("authorization", "Bearer late"))
+        }));
+        let transport_hits = Arc::new(AtomicUsize::new(0));
+        let th = Arc::clone(&transport_hits);
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &direct_cred_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(30)
+                .with_credential_provider(slow_provider),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(move |_| {
+                th.fetch_add(1, Ordering::SeqCst);
+                SsrHttpOutcome::Response(SsrHttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"ok":true}"#.to_vec(),
+                })
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            transport_hits.load(Ordering::SeqCst),
+            0,
+            "transport must NOT be invoked after credential provider exhausts deadline"
+        );
+        assert_eq!(rep.queries_timed_out, 1);
+    }
+
+    // ------------------------------------------------------------------------
+    // 10. P2 #9: max_ssr_replay_bytes measures exact HTML-escaped serialized
+    //     ReplayEntry length AND applies to SsrQueryOutcome::Error!
+    // ------------------------------------------------------------------------
+    {
+        let catalog = compile_catalog_bundle();
+        // Raw JSON payload with `<` characters expands 6x under HTML script escaping (`\u003c`).
+        let tricky_payload = json!({
+            "items": [{ "id": "1", "name": "<".repeat(25) }]
+        })
+        .to_string();
+        assert!(tricky_payload.len() < 120);
+        // Limit is larger than raw payload (120) but smaller than serialized+escaped ReplayEntry (~300+ B).
+        let replay_limit = 160usize;
+        let payload_c = tricky_payload.clone();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &catalog,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(replay_limit),
+                ),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(move |_| {
+                SsrQueryOutcome::OkJson(payload_c.clone())
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_deferred, 1);
+        assert_eq!(rep.replay_entries_emitted, 0);
+        assert!(extract_replay_entries(&String::from_utf8(out).unwrap()).is_empty());
+
+        // Error outcome with large message exceeding max_ssr_replay_bytes must ALSO defer cleanly!
+        let mut a2 = InProcessActorEngine::new();
+        let mut b2 = InProcessBrokerEngine::new();
+        let mut out2 = Vec::new();
+        let rep2 = stream_page(
+            &catalog,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(120),
+                ),
+            &mut a2,
+            &mut b2,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Error {
+                code: "unavailable".to_owned(),
+                message: "E".repeat(400),
+            })),
+            &mut out2,
+        )
+        .unwrap();
+        assert_eq!(rep2.queries_deferred, 1);
+        assert_eq!(rep2.replay_entries_emitted, 0);
+        assert!(extract_replay_entries(&String::from_utf8(out2).unwrap()).is_empty());
+
+        // Async Error outcome parity:
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &catalog,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_resource_admission(
+                    SsrResourceAdmission::new().with_max_ssr_replay_bytes(120),
+                ),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Error {
+                    code: "unavailable".to_owned(),
+                    message: "E".repeat(400),
+                }),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.queries_deferred, 1);
+        assert_eq!(async_rep.replay_entries_emitted, 0);
+    }
+
+    // ------------------------------------------------------------------------
+    // 11. P2 #10: Shared SsrCancellationToken retains ZERO wakers after
+    //     stream_page_async completes!
+    // ------------------------------------------------------------------------
+    {
+        let catalog = compile_catalog_bundle();
+        let shared_token = SsrCancellationToken::new();
+        let mut async_out = VecAsyncOutput::new();
+        let rep = block_on_std(stream_page_async(
+            &catalog,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_cancellation(shared_token.clone()),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| {
+                    SsrQueryOutcome::OkJson(json!({ "items": [] }).to_string())
+                }),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(rep.queries_completed, 1);
+        assert_eq!(
+            shared_token.registered_waker_count(),
+            0,
+            "completed async render must unregister its cancellation waker"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 12. P2 #2 + P3: Literal old sentinel string in actor text is NEVER
+    //     stripped; stylesheet-only origin widens ONLY style-src; cross-origin
+    //     asset_base does NOT serve statics under application_base; set-cookie
+    //     is filtered before on_response_with_headers; sync execute_http
+    //     "cancelled" maps cleanly without fabricating "unavailable".
+    // ------------------------------------------------------------------------
+    {
+        // 12a. Literal sentinel string is preserved verbatim in HTML!
+        let catalog = compile_catalog_bundle();
+        let literal = "https://wodget-ssr-asset-base.invalid/keep-me";
+        let lit_payload = json!({
+            "items": [{ "id": "1", "name": literal }]
+        })
+        .to_string();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let _ = stream_page(
+            &catalog,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(move |_| {
+                SsrQueryOutcome::OkJson(lit_payload.clone())
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8(out).unwrap().contains(literal),
+            "literal text must NEVER be corrupted by a sentinel replacement"
+        );
+
+        // 12b. Stylesheet-only origin widens ONLY style-src (not script-src/img-src)!
+        let mut style_bundle = with_dummy_http_runtimes(compile_catalog_bundle());
+        style_bundle
+            .manifest
+            .origins
+            .insert("https://styles.example.test".to_owned(), 2);
+        let style_opts = SsrPageOptions::new()
+            .with_application_base("/portal/")
+            .with_stylesheet("https://styles.example.test/theme.css");
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut html = Vec::new();
+        let _ = stream_page(
+            &style_bundle,
+            &SsrRequest::new("/portal/", "").with_page_options(style_opts),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut html,
+        )
+        .unwrap();
+        let html_str = String::from_utf8(html).unwrap();
+        assert!(
+            html_str.contains("style-src &#39;self&#39; https://styles.example.test;"),
+            "stylesheet-only origin must widen style-src: {html_str}"
+        );
+        assert!(
+            html_str.contains("script-src &#39;self&#39; &#39;wasm-unsafe-eval&#39;;"),
+            "stylesheet-only origin must NOT widen script-src: {html_str}"
+        );
+        assert!(
+            html_str.contains("img-src &#39;self&#39;;"),
+            "stylesheet-only origin must NOT widen img-src: {html_str}"
+        );
+
+        let mut style_http_resp = Vec::new();
+        let style_req = "GET /portal/ HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        handle_http_bytes(
+            Arc::new(style_bundle),
+            8080,
+            SsrServerOptions::static_only(1_500).with_page_options(
+                SsrPageOptions::new()
+                    .with_application_base("/portal/")
+                    .with_stylesheet("https://styles.example.test/theme.css"),
+            ),
+            &mut Cursor::new(style_req.as_bytes()),
+            &mut style_http_resp,
+        )
+        .unwrap();
+        let style_http_str = String::from_utf8(style_http_resp).unwrap();
+        assert!(
+            style_http_str.contains("style-src 'self' https://styles.example.test;"),
+            "HTTP CSP header must widen style-src: {style_http_str}"
+        );
+        assert!(
+            style_http_str.contains("script-src 'self' 'wasm-unsafe-eval';"),
+            "HTTP CSP header must NOT widen script-src for stylesheet-only origin: {style_http_str}"
+        );
+
+        // 12c. Cross-origin asset_base must NOT silently serve static bundle files under application_base!
+        let mut cdn_bundle = with_dummy_http_runtimes(compile_catalog_bundle());
+        cdn_bundle
+            .manifest
+            .origins
+            .insert("https://cdn.example.test".to_owned(), 2);
+        let cdn_opts = SsrPageOptions::new()
+            .with_application_base("/portal/")
+            .with_asset_base("https://cdn.example.test/rev-1/");
+        let mut resp = Vec::new();
+        let req_static = "GET /portal/app.css HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n";
+        handle_http_bytes(
+            Arc::new(cdn_bundle),
+            8080,
+            SsrServerOptions::static_only(1_500).with_page_options(cdn_opts),
+            &mut Cursor::new(req_static.as_bytes()),
+            &mut resp,
+        )
+        .unwrap();
+        let resp_str = String::from_utf8(resp).unwrap();
+        assert!(
+            resp_str.starts_with("HTTP/1.1 404 Not Found\r\n"),
+            "cross-origin asset_base must NOT serve bundle statics under application_base: {resp_str}"
+        );
+
+        // 12d. set-cookie is filtered before WasmCapabilityInstance::on_response_with_headers!
+        let saw_headers = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        struct HeaderSpyInst {
+            saw: Arc<Mutex<Vec<(String, String)>>>,
+            out: Vec<u8>,
+        }
+        impl WasmCapabilityInstance for HeaderSpyInst {
+            fn abi_version(&mut self) -> u32 {
+                1
+            }
+            fn init_plan(&mut self, _: &[u8]) -> i32 {
+                0
+            }
+            fn start(&mut self, _: u32, _: &[u8]) -> i32 {
+                self.out = br#"{"origin_id":2,"origin":"https://remedy.example.test","method":0,"credentials":0,"path_segments":["api","ping"],"query_pairs":[],"header_pairs":[],"has_body":false,"body_bytes":[]}"#.to_vec();
+                1
+            }
+            fn on_response(&mut self, _: u32, _: &[u8]) -> i32 {
+                self.out = br#"{"ok":true}"#.to_vec();
+                2
+            }
+            fn on_response_with_headers(
+                &mut self,
+                _: u32,
+                headers: &[(String, String)],
+                _: &[u8],
+            ) -> i32 {
+                *self.saw.lock().unwrap() = headers.to_vec();
+                self.out = br#"{"ok":true}"#.to_vec();
+                2
+            }
+            fn output(&self) -> &[u8] {
+                &self.out
+            }
+            fn dispose(&mut self) -> i32 {
+                0
+            }
+        }
+        struct HeaderSpyFactory {
+            digest: String,
+            saw: Arc<Mutex<Vec<(String, String)>>>,
+        }
+        impl WasmCapabilityFactory for HeaderSpyFactory {
+            fn source_digest(&self) -> Option<&str> {
+                Some(&self.digest)
+            }
+            fn allowed_imports(&self) -> Option<&[String]> {
+                Some(&[])
+            }
+            fn plan_json(&self) -> &[u8] {
+                b""
+            }
+            fn op_id_for(&self, _: &str) -> Option<u32> {
+                Some(0)
+            }
+            fn instantiate(&self) -> Result<Box<dyn WasmCapabilityInstance>, String> {
+                Ok(Box::new(HeaderSpyInst {
+                    saw: Arc::clone(&self.saw),
+                    out: Vec::new(),
+                }))
+            }
+        }
+        let dummy_digest = sha256_hex(b"header-spy-wasm");
+        let mut wasm_bundle = direct_cred_bundle.clone();
+        wasm_bundle.manifest.routes[0].credential_headers.clear();
+        wasm_bundle.manifest.capabilities.approved[0].trust = "confined_wasm".to_owned();
+        wasm_bundle.manifest.capabilities.approved[0].source_digest = Some(dummy_digest.clone());
+        wasm_bundle.manifest.capabilities.approved[0]
+            .allowed_imports
+            .clear();
+        let reg = SsrCapabilityRegistry::new().register_wasm(
+            "remedy.trusted",
+            HeaderSpyFactory {
+                digest: dummy_digest,
+                saw: Arc::clone(&saw_headers),
+            },
+        );
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &wasm_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(reg),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| {
+                SsrHttpOutcome::Response(SsrHttpResponse {
+                    status: 200,
+                    headers: vec![
+                        ("Set-Cookie".to_owned(), "sid=secret-cookie".to_owned()),
+                        ("X-Trace".to_owned(), "ok".to_owned()),
+                    ],
+                    body: br#"{"ok":true}"#.to_vec(),
+                })
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_completed, 1);
+        let seen = saw_headers.lock().unwrap().clone();
+        assert!(
+            !seen
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("set-cookie")),
+            "Set-Cookie must be stripped before on_response_with_headers: {seen:?}"
+        );
+        assert!(seen.iter().any(|(k, v)| k == "X-Trace" && v == "ok"));
+
+        // 12e. Sync execute_http returning code=="cancelled" maps cleanly without
+        //      synthesizing an "unavailable" error replay!
+        let mut cancel_bundle = trusted_cred_bundle.clone();
+        cancel_bundle.manifest.routes[0].credential_headers.clear();
+        let caps = SsrCapabilityRegistry::new().register_trusted_fn("remedy.trusted", |ctx| {
+            let err = ctx
+                .fetcher
+                .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                .unwrap_err();
+            assert_eq!(err, SsrMediatedFetchError::Cancelled);
+            SsrQueryOutcome::Error {
+                code: "cancelled".to_owned(),
+                message: "cancelled".to_owned(),
+            }
+        });
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &cancel_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(caps),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| SsrHttpOutcome::Error {
+                code: "cancelled".to_owned(),
+                message: "aborted".to_owned(),
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_cancelled, 1);
+        assert_eq!(rep.queries_timed_out, 0);
+        assert_eq!(rep.replay_entries_emitted, 0);
+
+        // 12f. prerender_route still succeeds cleanly without sentinel logic.
+        let prerendered = prerender_route(&catalog, &SsrRequest::new("/", "")).unwrap();
+        assert!(!prerendered.root_html.is_empty());
+    }
+}
+
+#[test]
+fn round2_audit_remediation_regressions() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Wake, Waker};
+    use wodget_ssr::{AsyncSsrCredentialProvider, AsyncSsrOutput, SsrCredentialRequest};
+
+    let catalog = compile_catalog_bundle();
+
+    // ------------------------------------------------------------------------
+    // 1. P1-1: Tight `max_ssr_replay_bytes` MUST NEVER defer non-deferrable
+    //    security/protocol/budget errors (`denied`, `auth_required`,
+    //    `forbidden`, `budget`, `protocol`) to browser hydration!
+    // ------------------------------------------------------------------------
+    for code in ["denied", "auth_required", "forbidden", "budget", "protocol"] {
+        for replay_limit in [0usize, 120usize] {
+            let code_s = code.to_owned();
+            let mut a = InProcessActorEngine::new();
+            let mut b = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let rep = stream_page(
+                &catalog,
+                &SsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_resource_admission(
+                        SsrResourceAdmission::new().with_max_ssr_replay_bytes(replay_limit),
+                    ),
+                &mut a,
+                &mut b,
+                Arc::new(ClosureSsrTransport::new(move |_| SsrQueryOutcome::Error {
+                    code: code_s.clone(),
+                    message: "X".repeat(500),
+                })),
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(
+                rep.queries_deferred, 0,
+                "sync {code} (limit={replay_limit}) must NEVER defer"
+            );
+            assert_eq!(rep.queries_failed, 1, "sync {code} (limit={replay_limit})");
+            assert_eq!(
+                rep.replay_entries_emitted, 1,
+                "sync {code} (limit={replay_limit})"
+            );
+            let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+            assert_eq!(replays.len(), 1);
+            assert_eq!(replays[0]["kind"], "error");
+            assert_eq!(replays[0]["code"], code);
+            assert_eq!(replays[0]["message"], "SSR error");
+
+            let code_a = code.to_owned();
+            let mut async_out = VecAsyncOutput::new();
+            let async_rep = block_on_std(stream_page_async(
+                &catalog,
+                &AsyncSsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_resource_admission(
+                        SsrResourceAdmission::new().with_max_ssr_replay_bytes(replay_limit),
+                    ),
+                Arc::new(SyncTransportAdapter::new(Arc::new(
+                    ClosureSsrTransport::new(move |_| SsrQueryOutcome::Error {
+                        code: code_a.clone(),
+                        message: "X".repeat(500),
+                    }),
+                ))),
+                &mut async_out,
+            ))
+            .unwrap();
+            assert_eq!(
+                async_rep.queries_deferred, 0,
+                "async {code} (limit={replay_limit}) must NEVER defer"
+            );
+            assert_eq!(
+                async_rep.queries_failed, 1,
+                "async {code} (limit={replay_limit})"
+            );
+            assert_eq!(
+                async_rep.replay_entries_emitted, 1,
+                "async {code} (limit={replay_limit})"
+            );
+            let async_replays = extract_replay_entries(&async_out.into_string().unwrap());
+            assert_eq!(async_replays.len(), 1);
+            assert_eq!(async_replays[0]["kind"], "error");
+            assert_eq!(async_replays[0]["code"], code);
+            assert_eq!(async_replays[0]["message"], "SSR error");
+        }
+    }
+
+    // Response-budget overflow (`OkJson` > route.response_bytes) also emits `"budget"`
+    // unconditionally even when `max_ssr_replay_bytes == 10`.
+    {
+        let mut tight_route_bundle = catalog.clone();
+        let slot = tight_route_bundle.manifest.op_to_slot["list_items"];
+        tight_route_bundle.manifest.routes[slot].response_bytes = 32;
+        let oversized = json!({ "items": [{ "id": "1", "name": "A".repeat(100) }] }).to_string();
+
+        let oversized_s = oversized.clone();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &tight_route_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_resource_admission(SsrResourceAdmission::new().with_max_ssr_replay_bytes(10)),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(move |_| {
+                SsrQueryOutcome::OkJson(oversized_s.clone())
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_deferred, 0);
+        assert_eq!(rep.queries_failed, 1);
+        assert_eq!(rep.replay_entries_emitted, 1);
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays[0]["code"], "budget");
+        assert_eq!(replays[0]["message"], "SSR error");
+
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &tight_route_bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_resource_admission(SsrResourceAdmission::new().with_max_ssr_replay_bytes(10)),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(move |_| SsrQueryOutcome::OkJson(oversized.clone())),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.queries_deferred, 0);
+        assert_eq!(async_rep.queries_failed, 1);
+        assert_eq!(async_rep.replay_entries_emitted, 1);
+        let async_replays = extract_replay_entries(&async_out.into_string().unwrap());
+        assert_eq!(async_replays[0]["code"], "budget");
+        assert_eq!(async_replays[0]["message"], "SSR error");
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. P2-1: `history_watch` and `session_info` with `OP_MUTATION` MUST fail
+    //    closed with `queries_denied` + `"denied"` replay (NEVER defer!).
+    // ------------------------------------------------------------------------
+    {
+        let mut host_bundle = catalog.clone();
+        host_bundle.manifest.host_ops.insert(
+            "watch_route".to_owned(),
+            HostOpConfig {
+                adapter: "history_watch".to_owned(),
+                kind: "stream".to_owned(),
+                configuration: None,
+            },
+        );
+        host_bundle.manifest.host_ops.insert(
+            "get_session".to_owned(),
+            HostOpConfig {
+                adapter: "session_info".to_owned(),
+                kind: "query".to_owned(),
+                configuration: None,
+            },
+        );
+        if host_bundle.manifest.actor_host_ops.is_empty() {
+            host_bundle
+                .manifest
+                .actor_host_ops
+                .push(vec!["watch_route".to_owned(), "get_session".to_owned()]);
+        } else {
+            host_bundle.manifest.actor_host_ops[0].push("watch_route".to_owned());
+            host_bundle.manifest.actor_host_ops[0].push("get_session".to_owned());
+        }
+
+        struct HostOpMutationActor {
+            errors_received: Arc<AtomicUsize>,
+        }
+        impl ActorEngine for HostOpMutationActor {
+            fn capabilities_flags(&self) -> u32 {
+                CAP_SSR_HTML | CAP_HYDRATE
+            }
+            fn load_program(&mut self, _: &[u8]) -> i32 {
+                0
+            }
+            fn set_dom_prefix(&mut self, _: &str) -> i32 {
+                0
+            }
+            fn set_ssr_context(&mut self, _: &[u8]) -> i32 {
+                0
+            }
+            fn mount_ssr(&mut self) -> (i32, Vec<u8>) {
+                (
+                    0,
+                    encode_ssr_frame(
+                        &[SsrChunk {
+                            actor_idx: 0,
+                            slot_id: "a0".to_owned(),
+                            actor_name: "catalog".to_owned(),
+                            html: "<p>host-mut</p>".to_owned(),
+                        }],
+                        &[
+                            EffectIntent::Fetch {
+                                effect_id: 91,
+                                actor_idx: 0,
+                                op_kind: OP_MUTATION,
+                                operation: "watch_route".to_owned(),
+                                body_json: "{}".to_owned(),
+                            },
+                            EffectIntent::Fetch {
+                                effect_id: 92,
+                                actor_idx: 0,
+                                op_kind: OP_MUTATION,
+                                operation: "get_session".to_owned(),
+                                body_json: "{}".to_owned(),
+                            },
+                        ],
+                        TelemetryStats::default(),
+                    ),
+                )
+            }
+            fn deliver_response(&mut self, _: &[u8]) -> (i32, Vec<u8>) {
+                panic!("OP_MUTATION on history_watch/session_info must NEVER deliver_response");
+            }
+            fn deliver_tagged_response(&mut self, _: &[u8]) -> (i32, Vec<u8>) {
+                (0, encode_ssr_frame(&[], &[], TelemetryStats::default()))
+            }
+            fn deliver_error(&mut self, _: &[u8]) -> (i32, Vec<u8>) {
+                self.errors_received.fetch_add(1, Ordering::SeqCst);
+                (0, encode_ssr_frame(&[], &[], TelemetryStats::default()))
+            }
+            fn cancel_effect(&mut self, _: u32) -> (i32, Vec<u8>) {
+                (0, Vec::new())
+            }
+            fn dispose(&mut self) -> (i32, Vec<u8>) {
+                (0, Vec::new())
+            }
+        }
+
+        let errs_sync = Arc::new(AtomicUsize::new(0));
+        let mut actor = HostOpMutationActor {
+            errors_received: Arc::clone(&errs_sync),
+        };
+        let mut broker = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &host_bundle,
+            &SsrRequest::new("/", ""),
+            &mut actor,
+            &mut broker,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.mutations_deferred, 0);
+        assert_eq!(rep.host_ops_fulfilled, 0);
+        assert_eq!(rep.queries_denied, 2);
+        assert_eq!(rep.replay_entries_emitted, 2);
+        assert_eq!(errs_sync.load(Ordering::SeqCst), 2);
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays.len(), 2);
+        assert!(
+            replays
+                .iter()
+                .all(|r| r["kind"] == "error" && r["code"] == "denied")
+        );
+
+        let errs_async = Arc::new(AtomicUsize::new(0));
+        let prep = PreparedBundle::from_bundle(host_bundle).unwrap();
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async_with_engines(
+            &prep,
+            &AsyncSsrRequest::new("/", ""),
+            HostOpMutationActor {
+                errors_received: Arc::clone(&errs_async),
+            },
+            InProcessBrokerEngine::new(),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.mutations_deferred, 0);
+        assert_eq!(async_rep.host_ops_fulfilled, 0);
+        assert_eq!(async_rep.queries_denied, 2);
+        assert_eq!(async_rep.replay_entries_emitted, 2);
+        assert_eq!(errs_async.load(Ordering::SeqCst), 2);
+        let async_replays = extract_replay_entries(&async_out.into_string().unwrap());
+        assert_eq!(async_replays.len(), 2);
+        assert!(
+            async_replays
+                .iter()
+                .all(|r| r["kind"] == "error" && r["code"] == "denied")
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. P2-2: Sticky `credential_unavailable` prevents a misbehaving
+    //    `trusted_host` capability from swallowing credential-provider outages
+    //    into `OkJson` or `Defer` (sync & async parity).
+    // ------------------------------------------------------------------------
+    let ping_source = r#"
+app "Round2 Neutral" {
+  layout shell;
+  record PingRes { ok: bool; }
+  capability ping query(text)->PingRes;
+  actor main {
+    uses ping;
+    resource res: PingRes = ping("go");
+    view {
+      <section>
+        {#if has_value(res.error)}
+          <p class="err">ERR</p>
+        {:else}
+          {#if has_value(res.data)}
+            <p class="ok">OK</p>
+          {:else}
+            <p class="loading">LOAD</p>
+          {/if}
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+    let r2_origin = "https://round2.example.test";
+    let make_ping_plan = |cred_headers: Value| {
+        json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "round2-api",
+            "destination": r2_origin,
+            "transport": {
+                "origin": r2_origin,
+                "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "ping"}],
+                "query": {},
+                "method": "GET",
+                "headers": {},
+                "credential_headers": cred_headers,
+                "credentials": "omit",
+                "request_bytes": 256,
+                "response_bytes": 4096,
+                "deadline_ms": 5000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": [{
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": { "tag": "ok", "variant": null }
+                    }]
+                }
+            }
+        })
+    };
+    let make_ping_bundle =
+        |binding: &str, trust: Trust, cred_headers: Value, digest: Option<String>| {
+            compile_neutral_ssr_bundle(
+                ping_source,
+                "main",
+                binding,
+                trust,
+                json!({ "PingRes": { "ok": "bool" } }),
+                json!({}),
+                json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+                &[NeutralOpSpec {
+                    name: "ping",
+                    kind: "query",
+                    input_schema: json!({"kind": "text"}),
+                    output_schema: json!({"kind": "named", "name": "PingRes"}),
+                    lang_in: json!("text"),
+                    lang_out: json!({"record": "PingRes"}),
+                    origin: Some(r2_origin),
+                    transport_plan: Some(make_ping_plan(cred_headers)),
+                }],
+                digest,
+                Vec::new(),
+                None,
+            )
+            .0
+        };
+    {
+        let trusted_bundle = make_ping_bundle(
+            "sticky.trusted",
+            Trust::TrustedHost,
+            json!({ "authorization": 64 }),
+            None,
+        );
+
+        struct UnavailAsyncCredProvider;
+        impl AsyncSsrCredentialProvider for UnavailAsyncCredProvider {
+            fn acquire_async<'a>(
+                &'a self,
+                _req: &'a SsrCredentialRequest,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<SsrCredentialMap, SsrCredentialError>> + Send + 'a>,
+            > {
+                Box::pin(async {
+                    Err(SsrCredentialError::Unavailable(
+                        "SECRET_VAULT_KEY_DO_NOT_LEAK".to_owned(),
+                    ))
+                })
+            }
+        }
+
+        struct SwallowingAsyncCap {
+            return_defer: bool,
+        }
+        impl AsyncSsrTrustedCapability for SwallowingAsyncCap {
+            fn invoke_async(
+                &self,
+                ctx: AsyncSsrTrustedContext,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                let return_defer = self.return_defer;
+                Box::pin(async move {
+                    let err = ctx
+                        .fetcher
+                        .fetch_async(SsrMediatedFetchRequest::get("/api/ping"))
+                        .await
+                        .unwrap_err();
+                    assert!(matches!(err, SsrMediatedFetchError::Unavailable(_)));
+                    if return_defer {
+                        SsrQueryOutcome::Defer
+                    } else {
+                        SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+                    }
+                })
+            }
+        }
+
+        for return_defer in [false, true] {
+            let sync_caps =
+                SsrCapabilityRegistry::new().register_trusted_fn("sticky.trusted", move |ctx| {
+                    let err = ctx
+                        .fetcher
+                        .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                        .unwrap_err();
+                    assert!(matches!(err, SsrMediatedFetchError::Unavailable(_)));
+                    if return_defer {
+                        SsrQueryOutcome::Defer
+                    } else {
+                        SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+                    }
+                });
+            let sync_cred = Arc::new(ClosureCredentialProvider::new(|_| {
+                Err(SsrCredentialError::Unavailable(
+                    "SECRET_VAULT_KEY_DO_NOT_LEAK".to_owned(),
+                ))
+            }));
+            let mut a = InProcessActorEngine::new();
+            let mut b = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            let rep = stream_page(
+                &trusted_bundle,
+                &SsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_capabilities(sync_caps)
+                    .with_credential_provider(sync_cred),
+                &mut a,
+                &mut b,
+                Arc::new(ClosureHttpSsrTransport::new(|_| {
+                    panic!("transport must not run when credentials unavailable")
+                })),
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(rep.queries_deferred, 0);
+            assert_eq!(rep.queries_failed, 1);
+            let html = String::from_utf8(out).unwrap();
+            assert!(!html.contains("SECRET_VAULT_KEY_DO_NOT_LEAK"));
+            let replays = extract_replay_entries(&html);
+            assert_eq!(replays.len(), 1);
+            assert_eq!(replays[0]["code"], "unavailable");
+            assert_eq!(
+                replays[0]["message"],
+                "host credential provider unavailable"
+            );
+
+            let async_caps = AsyncSsrCapabilityRegistry::new()
+                .register_trusted("sticky.trusted", SwallowingAsyncCap { return_defer });
+            let mut async_out = VecAsyncOutput::new();
+            let async_rep = block_on_std(stream_page_async(
+                &trusted_bundle,
+                &AsyncSsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_async_capabilities(async_caps)
+                    .with_async_credential_provider(Arc::new(UnavailAsyncCredProvider)),
+                Arc::new(SyncTransportAdapter::new(Arc::new(
+                    ClosureHttpSsrTransport::new(|_| {
+                        panic!("transport must not run when credentials unavailable")
+                    }),
+                ))),
+                &mut async_out,
+            ))
+            .unwrap();
+            assert_eq!(async_rep.queries_deferred, 0);
+            assert_eq!(async_rep.queries_failed, 1);
+            let async_html = async_out.into_string().unwrap();
+            assert!(!async_html.contains("SECRET_VAULT_KEY_DO_NOT_LEAK"));
+            let async_replays = extract_replay_entries(&async_html);
+            assert_eq!(async_replays.len(), 1);
+            assert_eq!(async_replays[0]["code"], "unavailable");
+            assert_eq!(
+                async_replays[0]["message"],
+                "host credential provider unavailable"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. P2-3: Non-portable `runtime.*` and `assets[*].path` (including `?`,
+    //    `#`, percent escapes, traversal, absolute URLs) fail closed in
+    //    `from_wasm_bundle`, `PreparedBundle::from_bundle`, `stream_page`,
+    //    and `load_from_dir`.
+    // ------------------------------------------------------------------------
+    {
+        let bad_paths = [
+            "app.css?v=1",
+            "app.css#frag",
+            "app%2e%2e/x.js",
+            "dir%2ffile.js",
+            "dir%5cfile.js",
+            "app%252e.js",
+            "app%3fq=1.js",
+            "app%23h.js",
+            "app%20space.js",
+            "app%7fdel.js",
+            "app%zz.js",
+            "../escape.js",
+            "//evil.example/x.js",
+            "https://evil.example/x.js",
+        ];
+
+        let catalog_policy = WodgetPolicy::from_json(CATALOG_APP_POLICY).unwrap();
+        let mut wasm_bundle = compile_wasm(
+            CATALOG_APP_SOURCE,
+            &catalog_policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .unwrap();
+        let orig_css = wasm_bundle.manifest.runtime.css.clone();
+
+        for bad in bad_paths {
+            wasm_bundle.manifest.runtime.css = bad.to_owned();
+            assert!(
+                SsrBundle::from_wasm_bundle(&wasm_bundle).is_err(),
+                "from_wasm_bundle must reject runtime.css={bad:?}"
+            );
+            wasm_bundle.manifest.runtime.css = orig_css.clone();
+
+            let mut tampered = catalog.clone();
+            tampered.manifest.runtime.dom_shell = bad.to_owned();
+            assert!(
+                PreparedBundle::from_bundle(tampered.clone()).is_err(),
+                "PreparedBundle must reject runtime.dom_shell={bad:?}"
+            );
+
+            let mut a = InProcessActorEngine::new();
+            let mut b = InProcessBrokerEngine::new();
+            let mut out = Vec::new();
+            assert!(
+                stream_page(
+                    &tampered,
+                    &SsrRequest::new("/", ""),
+                    &mut a,
+                    &mut b,
+                    Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+                    &mut out,
+                )
+                .is_err(),
+                "stream_page must reject tampered runtime.dom_shell={bad:?}"
+            );
+
+            let mut tampered_wasm = catalog.clone();
+            tampered_wasm.manifest.runtime.actor_wasm = bad.to_owned();
+            assert!(
+                PreparedBundle::from_bundle(tampered_wasm).is_err(),
+                "PreparedBundle must reject runtime.actor_wasm={bad:?}"
+            );
+
+            let mut tampered_broker = catalog.clone();
+            tampered_broker.manifest.runtime.broker_wasm = bad.to_owned();
+            assert!(
+                PreparedBundle::from_bundle(tampered_broker).is_err(),
+                "PreparedBundle must reject runtime.broker_wasm={bad:?}"
+            );
+
+            let mut tampered_swap = catalog.clone();
+            tampered_swap.manifest.runtime.stream_swap = Some(bad.to_owned());
+            assert!(
+                PreparedBundle::from_bundle(tampered_swap).is_err(),
+                "PreparedBundle must reject runtime.stream_swap={bad:?}"
+            );
+
+            let mut tampered_wir = catalog.clone();
+            tampered_wir.manifest.runtime.wir = Some(bad.to_owned());
+            assert!(
+                PreparedBundle::from_bundle(tampered_wir).is_err(),
+                "PreparedBundle must reject runtime.wir={bad:?}"
+            );
+
+            let mut tampered_asset = catalog.clone();
+            tampered_asset.manifest.assets.insert(
+                "logo".to_owned(),
+                wodget::assets::bundle::AssetEntry {
+                    symbol: "logo".to_owned(),
+                    kind: wodget::assets::bundle::AssetKind::Image,
+                    path: bad.to_owned(),
+                    mime: "image/svg+xml".to_owned(),
+                    sha256: "0".repeat(64),
+                    bytes: 4,
+                    width: None,
+                    height: None,
+                    licenses: Vec::new(),
+                },
+            );
+            assert!(
+                PreparedBundle::from_bundle(tampered_asset).is_err(),
+                "PreparedBundle must reject asset.path={bad:?}"
+            );
+        }
+
+        // `load_from_dir` must fail closed when `manifest.runtime.actor_wasm` or `broker_wasm` is non-portable.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "wodget_ssr_p2_3_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp_dir).unwrap();
+        wasm_bundle.manifest.runtime.actor_wasm = "../evil.wasm".to_owned();
+        let bad_manifest_json = serde_json::to_string(&wasm_bundle.manifest).unwrap();
+        fs::write(tmp_dir.join("manifest.json"), &bad_manifest_json).unwrap();
+        fs::write(tmp_dir.join("app.css"), &wasm_bundle.app_css).unwrap();
+        fs::write(tmp_dir.join("dom-shell.mjs"), &wasm_bundle.dom_shell_mjs).unwrap();
+        fs::write(tmp_dir.join("app.wir"), &wasm_bundle.app_wir).unwrap();
+        let load_res = SsrBundle::load_from_dir(&tmp_dir);
+        let _ = fs::remove_dir_all(&tmp_dir);
+        assert!(
+            load_res.is_err(),
+            "load_from_dir must fail closed on non-portable runtime.actor_wasm"
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. P2-6: Global concurrency permit is released IMMEDIATELY upon query
+    //    completion BEFORE backpressured `flush_async_update_chunk().await`!
+    // ------------------------------------------------------------------------
+    {
+        struct PermitInspectingOutput {
+            limiter: Arc<SsrConcurrencyLimiter>,
+            chunk_count: usize,
+            in_use_during_update_flush: Arc<AtomicUsize>,
+            buf: Vec<u8>,
+        }
+        impl AsyncSsrOutput for PermitInspectingOutput {
+            fn write_chunk<'a>(
+                &'a mut self,
+                chunk: Vec<u8>,
+            ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+                Box::pin(async move {
+                    self.chunk_count += 1;
+                    // Chunk 1 = initial shell, Chunk 2 = query update chunk.
+                    if self.chunk_count == 2 {
+                        self.in_use_during_update_flush
+                            .store(self.limiter.in_use(), Ordering::SeqCst);
+                        // Also prove a permit can actually be acquired right now!
+                        let acquired = self.limiter.try_acquire();
+                        assert!(
+                            acquired.is_some(),
+                            "global concurrency permit MUST be released before update chunk flush"
+                        );
+                        drop(acquired);
+                    }
+                    self.buf.extend_from_slice(&chunk);
+                    Ok(())
+                })
+            }
+            fn flush<'a>(
+                &'a mut self,
+            ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let limiter = SsrConcurrencyLimiter::new(1);
+        let in_use_observed = Arc::new(AtomicUsize::new(999));
+        let mut out = PermitInspectingOutput {
+            limiter: Arc::clone(&limiter),
+            chunk_count: 0,
+            in_use_during_update_flush: Arc::clone(&in_use_observed),
+            buf: Vec::new(),
+        };
+        let rep = block_on_std(stream_page_async(
+            &catalog,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_global_limiter(Arc::clone(&limiter)),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| {
+                    SsrQueryOutcome::OkJson(json!({ "items": [] }).to_string())
+                }),
+            ))),
+            &mut out,
+        ))
+        .unwrap();
+        assert_eq!(rep.queries_completed, 1);
+        assert_eq!(rep.update_chunks, 1);
+        assert_eq!(
+            in_use_observed.load(Ordering::SeqCst),
+            0,
+            "limiter.in_use() must already be 0 during backpressured update chunk write"
+        );
+        assert_eq!(limiter.in_use(), 0);
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. P2-8: Sync `queries_cancelled` vs `queries_timed_out` parity with
+    //    async on credential cancel and HTTP `"cancelled"` (direct neutral +
+    //    confined WASM), plus clean `queries_timed_out` on real deadline expiry.
+    // ------------------------------------------------------------------------
+    {
+        // 6a. Direct neutral HTTP returning `code == "cancelled"` -> `queries_cancelled == 1`, `queries_timed_out == 0`, 0 replay.
+        let mut direct_neutral_bundle =
+            make_ping_bundle("cancel.direct", Trust::TrustedHost, json!({}), None);
+        direct_neutral_bundle.manifest.capabilities.approved[0].trust = "direct_broker".to_owned();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &direct_neutral_bundle,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| SsrHttpOutcome::Error {
+                code: "cancelled".to_owned(),
+                message: "client disconnected".to_owned(),
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_cancelled, 1);
+        assert_eq!(rep.queries_timed_out, 0);
+        assert_eq!(rep.queries_failed, 0);
+        assert_eq!(rep.replay_entries_emitted, 0);
+
+        // 6b. Confined WASM HTTP returning `code == "cancelled"` -> `queries_cancelled == 1`, `queries_timed_out == 0`, 0 replay.
+        let wasm_bytes = b"cancel-parity-wasm-cap";
+        let wasm_bundle = make_ping_bundle(
+            "cancel.wasm",
+            Trust::ConfinedWasm,
+            json!({}),
+            Some(sha256_hex(wasm_bytes)),
+        );
+        let origin_id = *wasm_bundle.manifest.origins.values().next().unwrap();
+        let origin_str = wasm_bundle.manifest.origins.keys().next().unwrap().clone();
+        let cap_plan = json!({
+            "schema_version": 1,
+            "ops": [{
+                "op_id": 1,
+                "operation": "ping",
+                "kind": "http",
+                "origin_id": origin_id,
+                "origin": origin_str,
+                "method": "GET",
+                "credentials": 0,
+                "path_template": "/api/ping",
+                "max_response_bytes": 1024
+            }]
+        })
+        .to_string();
+        let wasm_cap = InProcessGatewayCapability::from_plan_json(cap_plan)
+            .unwrap()
+            .with_wasm_bytes_digest(wasm_bytes)
+            .with_allowed_imports(Vec::<String>::new());
+        let wasm_caps = SsrCapabilityRegistry::new().register_wasm("cancel.wasm", wasm_cap);
+        let mut wa = InProcessActorEngine::new();
+        let mut wb = InProcessBrokerEngine::new();
+        let mut wout = Vec::new();
+        let wrep = stream_page(
+            &wasm_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(wasm_caps),
+            &mut wa,
+            &mut wb,
+            Arc::new(ClosureHttpSsrTransport::new(|_| SsrHttpOutcome::Error {
+                code: "cancelled".to_owned(),
+                message: "cancelled".to_owned(),
+            })),
+            &mut wout,
+        )
+        .unwrap();
+        assert_eq!(wrep.queries_cancelled, 1);
+        assert_eq!(wrep.queries_timed_out, 0);
+        assert_eq!(wrep.queries_failed, 0);
+        assert_eq!(wrep.replay_entries_emitted, 0);
+
+        // 6c. Credential provider returning `SsrCredentialError::Cancelled` -> `queries_cancelled == 1`, `queries_timed_out == 0`.
+        let mut cred_bundle = make_ping_bundle(
+            "cancel.cred",
+            Trust::TrustedHost,
+            json!({ "authorization": 64 }),
+            None,
+        );
+        cred_bundle.manifest.capabilities.approved[0].trust = "direct_broker".to_owned();
+        let cancel_cred = Arc::new(ClosureCredentialProvider::new(|_| {
+            Err(SsrCredentialError::Cancelled)
+        }));
+        let mut ca = InProcessActorEngine::new();
+        let mut cb = InProcessBrokerEngine::new();
+        let mut cout = Vec::new();
+        let crep = stream_page(
+            &cred_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_credential_provider(cancel_cred),
+            &mut ca,
+            &mut cb,
+            Arc::new(ClosureHttpSsrTransport::new(|_| {
+                panic!("transport must not run after credential cancel")
+            })),
+            &mut cout,
+        )
+        .unwrap();
+        assert_eq!(crep.queries_cancelled, 1);
+        assert_eq!(crep.queries_timed_out, 0);
+        assert_eq!(crep.replay_entries_emitted, 0);
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. P3: `build_canonical_query_request` preserves `"budget"` error code
+    //    (not rewritten to `"denied"`), and `InProcessGatewayInstance` strips
+    //    `Set-Cookie` as defense-in-depth.
+    // ------------------------------------------------------------------------
+    {
+        let mut budget_bundle = catalog.clone();
+        let slot = budget_bundle.manifest.op_to_slot["list_items"];
+        // Force request_bytes to 1 byte so `build_canonical_query_request` fails with `"budget"`.
+        budget_bundle.manifest.routes[slot].request_bytes = 1;
+
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &budget_bundle,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(|_| {
+                panic!("oversized request must not reach transport")
+            })),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(rep.queries_failed, 1);
+        assert_eq!(rep.queries_denied, 0);
+        let replays = extract_replay_entries(&String::from_utf8(out).unwrap());
+        assert_eq!(replays.len(), 1);
+        assert_eq!(replays[0]["code"], "budget");
+
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &budget_bundle,
+            &AsyncSsrRequest::new("/", "").with_deadline_ms(1_500),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| panic!("oversized request must not reach transport")),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.queries_failed, 1);
+        assert_eq!(async_rep.queries_denied, 0);
+        let async_replays = extract_replay_entries(&async_out.into_string().unwrap());
+        assert_eq!(async_replays.len(), 1);
+        assert_eq!(async_replays[0]["code"], "budget");
+
+        // Defense-in-depth: `InProcessGatewayInstance::on_response_with_headers` strips `Set-Cookie`.
+        let cookie_plan = json!({
+            "schema_version": 2,
+            "ops": [{
+                "op_id": 1,
+                "operation": "probe",
+                "kind": "http",
+                "origin_id": 1,
+                "method": "GET",
+                "credentials": 0,
+                "path_template": "/probe",
+                "response_envelope": {
+                    "kind_field": ["kind"],
+                    "expected_kind": "response",
+                    "payload_path": ["response"],
+                    "status_header": "set-cookie",
+                    "body_path": ["response", "body"],
+                    "body_is_json_string": true
+                },
+                "status_variants": [{ "status": 200, "variant": "Status200" }],
+                "max_response_bytes": 1024
+            }]
+        })
+        .to_string();
+        let gw_cap = InProcessGatewayCapability::from_plan_json(cookie_plan).unwrap();
+        let mut inst = gw_cap.instantiate().unwrap();
+        assert_eq!(
+            inst.init_plan(gw_cap.plan_json()),
+            gateway_capability_wasm::engine::STATUS_OK
+        );
+        assert_eq!(
+            inst.start(1, b"{}"),
+            gateway_capability_wasm::engine::STATUS_NEED_TRANSPORT
+        );
+        let rc = inst.on_response_with_headers(
+            200,
+            &[("Set-Cookie".to_owned(), "200".to_owned())],
+            br#"{"kind":"response","response":{"body":"{}"}}"#,
+        );
+        assert_eq!(
+            rc,
+            gateway_capability_wasm::engine::STATUS_COMPLETE_ERR,
+            "InProcessGatewayInstance must strip Set-Cookie so it cannot be observed as a header"
+        );
+        let _ = inst.dispose();
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. P3: `SsrConcurrencyLimiter::release` catches panicking wakers cleanly.
+    // ------------------------------------------------------------------------
+    {
+        struct PanickingWake;
+        impl Wake for PanickingWake {
+            fn wake(self: Arc<Self>) {
+                panic!("synthetic waker panic");
+            }
+        }
+        let limiter = SsrConcurrencyLimiter::new(1);
+        let p1 = limiter.try_acquire().unwrap();
+        let mut fut = limiter.acquire_async(SsrCancellationToken::new());
+        let waker = Waker::from(Arc::new(PanickingWake));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        // Dropping `p1` triggers `release()` -> `waker.wake()` which panics;
+        // `catch_unwind` must absorb it without aborting or poisoning the limiter!
+        drop(p1);
+        assert_eq!(limiter.in_use(), 0);
+        let p2 = limiter.try_acquire();
+        assert!(p2.is_some());
+        drop(p2);
+    }
+}
+
+#[test]
+fn round3_audit_remediation_regressions() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use wodget_ssr::{
+        AsyncSsrCredentialProvider, SsrCredentialRequest, build_ssr_context, prerender_route,
+        spawn_ssr_server,
+    };
+
+    // ------------------------------------------------------------------------
+    // 1. P2 #3: SSR `route_ops` excludes `history_watch` and scopes
+    //    `history_push`/`history_replace` strictly per actor (`actor_route_ops`).
+    // ------------------------------------------------------------------------
+    {
+        use actor_wasm_runtime::ir_bin::{
+            Actor as WirActor, Node as WirNode, Program as WirProgram, encode::encode_program,
+        };
+
+        const TWO_ACTOR_SHELL_SRC: &str = r#"
+app "Round3 Route Scoping" {
+  layout main;
+  actor nav_owner { view { <nav></nav> } }
+  actor unprivileged { view { <aside></aside> } }
+}
+"#;
+        let policy: WodgetPolicy = serde_json::from_str(
+            r#"{
+              "schema_version": 3,
+              "data": {},
+              "capabilities": {},
+              "records": {},
+              "providers": {},
+              "operations": {},
+              "actors": {
+                "nav_owner": { "reads": [], "uses": [] },
+                "unprivileged": { "reads": [], "uses": [] }
+              }
+            }"#,
+        )
+        .unwrap();
+        let wasm_bundle = compile_wasm(
+            TWO_ACTOR_SHELL_SRC,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..Default::default()
+            },
+        )
+        .expect("compile 2-actor shell");
+        let mut route_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).unwrap();
+        let route_link = |class: &str, op: &str, id: &str| WirNode::Element {
+            tag: "a".to_owned(),
+            attributes: vec![
+                ("class".to_owned(), class.to_owned()),
+                ("data-route-op".to_owned(), op.to_owned()),
+                (
+                    "data-route-arg".to_owned(),
+                    format!(r#"{{"tag":"Detail","value":{{"id":"{id}"}}}}"#),
+                ),
+            ],
+            binding: None,
+            events: Vec::new(),
+            dynamic: Vec::new(),
+            children: Vec::new(),
+        };
+        let make_actor = |name: &str, view: Vec<WirNode>| WirActor {
+            name: name.to_owned(),
+            reads: Vec::new(),
+            uses: Vec::new(),
+            state: Vec::new(),
+            scope_fields: Vec::new(),
+            derived: Vec::new(),
+            resources: Vec::new(),
+            resource_order: Vec::new(),
+            interactions: Vec::new(),
+            actions: Vec::new(),
+            view,
+        };
+        let crafted_program = WirProgram {
+            actors: vec![
+                make_actor(
+                    "nav_owner",
+                    vec![
+                        route_link("ok-push", "push_route", "7"),
+                        route_link("ok-replace", "replace_route", "8"),
+                        route_link("bad-watch", "watch_route", "9"),
+                    ],
+                ),
+                make_actor(
+                    "unprivileged",
+                    vec![
+                        route_link("unauth-push", "push_route", "77"),
+                        route_link("unauth-replace", "replace_route", "88"),
+                        route_link("unauth-watch", "watch_route", "99"),
+                    ],
+                ),
+            ],
+            ..WirProgram::default()
+        };
+        route_bundle.wir_bytes = Some(encode_program(&crafted_program));
+        let route_cfg = json!({
+            "routes": {
+                "Detail": { "path": "/items/:id" }
+            }
+        });
+        route_bundle.manifest.host_ops.insert(
+            "push_route".to_owned(),
+            HostOpConfig {
+                kind: "mutation".to_owned(),
+                adapter: "history_push".to_owned(),
+                configuration: Some(route_cfg.clone()),
+            },
+        );
+        route_bundle.manifest.host_ops.insert(
+            "replace_route".to_owned(),
+            HostOpConfig {
+                kind: "mutation".to_owned(),
+                adapter: "history_replace".to_owned(),
+                configuration: Some(route_cfg.clone()),
+            },
+        );
+        route_bundle.manifest.host_ops.insert(
+            "watch_route".to_owned(),
+            HostOpConfig {
+                kind: "stream".to_owned(),
+                adapter: "history_watch".to_owned(),
+                configuration: Some(route_cfg),
+            },
+        );
+        // Actor 0 is granted `push_route`, `replace_route`, and `watch_route`;
+        // Actor 1 is granted ONLY `watch_route` (NOT `push_route` or `replace_route`).
+        route_bundle.manifest.actor_host_ops = vec![
+            vec![
+                "push_route".to_owned(),
+                "replace_route".to_owned(),
+                "watch_route".to_owned(),
+            ],
+            vec!["watch_route".to_owned()],
+        ];
+        route_bundle.has_explicit_grants = true;
+
+        let ctx = build_ssr_context(&route_bundle.manifest);
+        assert!(
+            ctx.route_ops.is_empty(),
+            "explicit-grant manifests must clear global route_ops"
+        );
+        assert_eq!(ctx.actor_route_ops.len(), 2);
+        let a0_names: Vec<&str> = ctx.actor_route_ops[0]
+            .iter()
+            .map(|r| r.op_name.as_str())
+            .collect();
+        assert_eq!(a0_names, vec!["push_route", "replace_route"]);
+        assert!(
+            ctx.actor_route_ops[1].is_empty(),
+            "actor 1 with only history_watch must have ZERO route_ops, got {:?}",
+            ctx.actor_route_ops[1]
+        );
+
+        let assert_route_html = |html: &str, label: &str| {
+            assert!(
+                html.contains(r#"href="/items/7""#),
+                "{label}: authorized actor 0 history_push must get href: {html}"
+            );
+            assert!(
+                html.contains(r#"href="/items/8""#),
+                "{label}: authorized actor 0 history_replace must get href: {html}"
+            );
+            assert!(
+                !html.contains("/items/9\""),
+                "{label}: history_watch must NEVER produce server-rendered href: {html}"
+            );
+            assert!(
+                !html.contains("/items/77")
+                    && !html.contains("/items/88")
+                    && !html.contains("/items/99"),
+                "{label}: unauthorized actor 1 must NEVER get server-rendered href: {html}"
+            );
+        };
+
+        // Sync stream_page
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut sync_out = Vec::new();
+        stream_page(
+            &route_bundle,
+            &SsrRequest::new("/", ""),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut sync_out,
+        )
+        .unwrap();
+        assert_route_html(&String::from_utf8(sync_out).unwrap(), "sync");
+
+        // Async stream_page_async
+        let mut async_out = VecAsyncOutput::new();
+        block_on_std(stream_page_async(
+            &route_bundle,
+            &AsyncSsrRequest::new("/", ""),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_route_html(&async_out.into_string().unwrap(), "async");
+
+        // Static prerender_route
+        let pre = prerender_route(&route_bundle, &SsrRequest::new("/", "")).unwrap();
+        assert_route_html(&pre.root_html, "prerender");
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. P2 #4: Pre-`Issue` sticky refusal in `WorkerMediatedFetcher` and
+    //    `AsyncWorkerMediatedFetcher` MUST short-circuit retries with ZERO
+    //    `provider.acquire*` and ZERO outbound `execute_http` calls!
+    // ------------------------------------------------------------------------
+    {
+        let ping_source = r#"
+app "Round3 Sticky Fetcher" {
+  layout shell;
+  record PingRes { ok: bool; }
+  capability ping query(text)->PingRes;
+  actor main {
+    uses ping;
+    resource res: PingRes = ping("go");
+    view {
+      <section>
+        {#if has_value(res.error)}
+          <p class="err">ERR</p>
+        {:else}
+          <p class="ok">OK</p>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+        let r3_origin = "https://round3.example.test";
+        let plan = json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "round3-api",
+            "destination": r3_origin,
+            "transport": {
+                "origin": r3_origin,
+                "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "ping"}],
+                "query": {},
+                "method": "GET",
+                "headers": {},
+                "credential_headers": { "authorization": 64 },
+                "credentials": "omit",
+                "request_bytes": 128,
+                "response_bytes": 4096,
+                "deadline_ms": 5000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": [{
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": { "tag": "ok", "variant": null }
+                    }]
+                }
+            }
+        });
+        let (trusted_bundle, _) = compile_neutral_ssr_bundle(
+            ping_source,
+            "main",
+            "r3.trusted",
+            Trust::TrustedHost,
+            json!({ "PingRes": { "ok": "bool" } }),
+            json!({}),
+            json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+            &[NeutralOpSpec {
+                name: "ping",
+                kind: "query",
+                input_schema: json!({"kind": "text"}),
+                output_schema: json!({"kind": "named", "name": "PingRes"}),
+                lang_in: json!("text"),
+                lang_out: json!({"record": "PingRes"}),
+                origin: Some(r3_origin),
+                transport_plan: Some(plan),
+            }],
+            None,
+            Vec::new(),
+            None,
+        );
+
+        #[derive(Clone, Copy)]
+        enum PreIssueFailKind {
+            BadOriginUrl,
+            CredentialHeaderOverride,
+            RequestBudget,
+        }
+
+        impl PreIssueFailKind {
+            fn bad_req(self) -> SsrMediatedFetchRequest {
+                match self {
+                    Self::BadOriginUrl => {
+                        SsrMediatedFetchRequest::get("https://evil.invalid/api/ping")
+                    }
+                    Self::CredentialHeaderOverride => {
+                        let mut req = SsrMediatedFetchRequest::get("/api/ping");
+                        req.headers
+                            .push(("Authorization".to_owned(), "Bearer spoofed".to_owned()));
+                        req
+                    }
+                    Self::RequestBudget => {
+                        SsrMediatedFetchRequest::get(format!("/api/ping?pad={}", "x".repeat(256)))
+                    }
+                }
+            }
+
+            fn expected_code(self) -> &'static str {
+                match self {
+                    Self::BadOriginUrl | Self::CredentialHeaderOverride => "denied",
+                    Self::RequestBudget => "budget",
+                }
+            }
+        }
+
+        struct CountingAsyncCred {
+            calls: Arc<AtomicUsize>,
+        }
+        impl AsyncSsrCredentialProvider for CountingAsyncCred {
+            fn acquire_async<'a>(
+                &'a self,
+                _req: &'a SsrCredentialRequest,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<SsrCredentialMap, SsrCredentialError>> + Send + 'a>,
+            > {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    let mut map = SsrCredentialMap::new();
+                    map.insert("authorization", "Bearer real-secret");
+                    Ok(map)
+                })
+            }
+        }
+
+        struct RetryAfterPreIssueAsyncCap {
+            kind: PreIssueFailKind,
+        }
+        impl AsyncSsrTrustedCapability for RetryAfterPreIssueAsyncCap {
+            fn invoke_async(
+                &self,
+                ctx: AsyncSsrTrustedContext,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                let kind = self.kind;
+                Box::pin(async move {
+                    let first_err = ctx
+                        .fetcher
+                        .fetch_async(kind.bad_req())
+                        .await
+                        .expect_err("first pre-Issue request must fail");
+                    assert_eq!(first_err.code(), kind.expected_code());
+
+                    // Retry with a completely valid request: MUST short-circuit fail-closed!
+                    let retry_err = ctx
+                        .fetcher
+                        .fetch_async(SsrMediatedFetchRequest::get("/api/ping"))
+                        .await
+                        .expect_err("retry after sticky pre-Issue failure must fail closed");
+                    assert_eq!(retry_err.code(), kind.expected_code());
+
+                    SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+                })
+            }
+        }
+
+        for kind in [
+            PreIssueFailKind::BadOriginUrl,
+            PreIssueFailKind::CredentialHeaderOverride,
+            PreIssueFailKind::RequestBudget,
+        ] {
+            // Sync path
+            let sync_cred_calls = Arc::new(AtomicUsize::new(0));
+            let sync_http_calls = Arc::new(AtomicUsize::new(0));
+            let sync_caps =
+                SsrCapabilityRegistry::new().register_trusted_fn("r3.trusted", move |ctx| {
+                    let first_err = ctx
+                        .fetcher
+                        .fetch(kind.bad_req())
+                        .expect_err("sync first pre-Issue request must fail");
+                    assert_eq!(first_err.code(), kind.expected_code());
+
+                    let retry_err = ctx
+                        .fetcher
+                        .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                        .expect_err("sync retry after sticky pre-Issue failure must fail closed");
+                    assert_eq!(retry_err.code(), kind.expected_code());
+
+                    SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+                });
+            let sync_cred_counter = Arc::clone(&sync_cred_calls);
+            let sync_cred = Arc::new(ClosureCredentialProvider::new(move |_| {
+                sync_cred_counter.fetch_add(1, Ordering::SeqCst);
+                let mut map = SsrCredentialMap::new();
+                map.insert("authorization", "Bearer real-secret");
+                Ok(map)
+            }));
+            let sync_http_counter = Arc::clone(&sync_http_calls);
+            let sync_transport = Arc::new(ClosureHttpSsrTransport::new(move |_| {
+                sync_http_counter.fetch_add(1, Ordering::SeqCst);
+                SsrHttpOutcome::Response(SsrHttpResponse {
+                    status: 200,
+                    headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                    body: br#"{"ok":true}"#.to_vec(),
+                })
+            }));
+            let mut a = InProcessActorEngine::new();
+            let mut b = InProcessBrokerEngine::new();
+            let mut sync_out = Vec::new();
+            let sync_rep = stream_page(
+                &trusted_bundle,
+                &SsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_capabilities(sync_caps)
+                    .with_credential_provider(sync_cred),
+                &mut a,
+                &mut b,
+                sync_transport,
+                &mut sync_out,
+            )
+            .unwrap();
+            assert_eq!(
+                sync_cred_calls.load(Ordering::SeqCst),
+                0,
+                "sync retry after pre-Issue failure must make ZERO provider.acquire calls"
+            );
+            assert_eq!(
+                sync_http_calls.load(Ordering::SeqCst),
+                0,
+                "sync retry after pre-Issue failure must make ZERO execute_http calls"
+            );
+            assert_eq!(sync_rep.replay_entries_emitted, 1);
+            let sync_replays = extract_replay_entries(&String::from_utf8(sync_out).unwrap());
+            assert_eq!(sync_replays[0]["kind"], "error");
+            assert_eq!(sync_replays[0]["code"], kind.expected_code());
+
+            // Async path
+            let async_cred_calls = Arc::new(AtomicUsize::new(0));
+            let async_http_calls = Arc::new(AtomicUsize::new(0));
+            let async_caps = AsyncSsrCapabilityRegistry::new()
+                .register_trusted("r3.trusted", RetryAfterPreIssueAsyncCap { kind });
+            let async_http_counter = Arc::clone(&async_http_calls);
+            let async_transport = Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureHttpSsrTransport::new(move |_| {
+                    async_http_counter.fetch_add(1, Ordering::SeqCst);
+                    SsrHttpOutcome::Response(SsrHttpResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                        body: br#"{"ok":true}"#.to_vec(),
+                    })
+                }),
+            )));
+            let mut async_out = VecAsyncOutput::new();
+            let async_rep = block_on_std(stream_page_async(
+                &trusted_bundle,
+                &AsyncSsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_async_capabilities(async_caps)
+                    .with_async_credential_provider(Arc::new(CountingAsyncCred {
+                        calls: Arc::clone(&async_cred_calls),
+                    })),
+                async_transport,
+                &mut async_out,
+            ))
+            .unwrap();
+            assert_eq!(
+                async_cred_calls.load(Ordering::SeqCst),
+                0,
+                "async retry after pre-Issue failure must make ZERO provider.acquire_async calls"
+            );
+            assert_eq!(
+                async_http_calls.load(Ordering::SeqCst),
+                0,
+                "async retry after pre-Issue failure must make ZERO execute_http calls"
+            );
+            assert_eq!(async_rep.replay_entries_emitted, 1);
+            let async_replays = extract_replay_entries(&async_out.into_string().unwrap());
+            assert_eq!(async_replays[0]["kind"], "error");
+            assert_eq!(async_replays[0]["code"], kind.expected_code());
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. P3: `prerender_route` & `http::build_server_state` validate portable
+    //    manifest paths; `viewer_operations` uses strict allowlist;
+    //    `DirectLegacy` maps `code == "cancelled"` to Cancelled (sync & async).
+    // ------------------------------------------------------------------------
+    {
+        let catalog = compile_catalog_bundle();
+
+        // 3a. Non-portable manifest path rejected by `prerender_route` and `spawn_ssr_server`.
+        let mut bad_path_bundle = with_dummy_http_runtimes(catalog.clone());
+        bad_path_bundle.manifest.runtime.css = "../escape.css".to_owned();
+        let pre_err = prerender_route(&bad_path_bundle, &SsrRequest::new("/", ""))
+            .expect_err("prerender_route must reject non-portable manifest path");
+        assert_eq!(pre_err.kind(), io::ErrorKind::InvalidData);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let srv_err = spawn_ssr_server(
+            Arc::new(bad_path_bundle),
+            listener,
+            SsrServerOptions::default(),
+        )
+        .err()
+        .expect("spawn_ssr_server must reject non-portable manifest path");
+        assert_eq!(srv_err.kind(), io::ErrorKind::InvalidData);
+
+        // 3b. `viewer_operations` strict allowlist rejects unknown `route.kind` and unknown `trust`.
+        let mut unknown_kind_bundle = catalog.clone();
+        let slot = unknown_kind_bundle.manifest.op_to_slot["list_items"];
+        unknown_kind_bundle.manifest.routes[slot].kind = "subscription".to_owned();
+        let host = SsrHostContext::new()
+            .with_viewer_json(r#"{"items":[{"id":"v","name":"Spoofed"}]}"#)
+            .with_viewer_operation("list_items");
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let rep = stream_page(
+            &unknown_kind_bundle,
+            &SsrRequest::new("/", "").with_host(host.clone()),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            rep.host_ops_fulfilled, 0,
+            "sync viewer_operations must reject unknown route.kind"
+        );
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &unknown_kind_bundle,
+            &AsyncSsrRequest::new("/", "").with_host(host.clone()),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(
+            async_rep.host_ops_fulfilled, 0,
+            "async viewer_operations must reject unknown route.kind"
+        );
+
+        let mut unknown_trust_bundle = catalog.clone();
+        unknown_trust_bundle.manifest.capabilities.approved = vec![CapabilityBindingEntry {
+            binding: unknown_trust_bundle.manifest.routes[slot].binding.clone(),
+            operations: vec!["list_items".to_owned()],
+            actors: vec!["catalog".to_owned()],
+            trust: "untrusted_future_kind".to_owned(),
+            transport: "json".to_owned(),
+            source_digest: None,
+            binding_digest: None,
+            allowed_imports: Vec::new(),
+        }];
+        let mut a2 = InProcessActorEngine::new();
+        let mut b2 = InProcessBrokerEngine::new();
+        let mut out2 = Vec::new();
+        let rep2 = stream_page(
+            &unknown_trust_bundle,
+            &SsrRequest::new("/", "").with_host(host.clone()),
+            &mut a2,
+            &mut b2,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+            &mut out2,
+        )
+        .unwrap();
+        assert_eq!(
+            rep2.host_ops_fulfilled, 0,
+            "sync viewer_operations must reject unknown trust tier"
+        );
+        let mut async_out2 = VecAsyncOutput::new();
+        let async_rep2 = block_on_std(stream_page_async(
+            &unknown_trust_bundle,
+            &AsyncSsrRequest::new("/", "").with_host(host),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer),
+            ))),
+            &mut async_out2,
+        ))
+        .unwrap();
+        assert_eq!(
+            async_rep2.host_ops_fulfilled, 0,
+            "async viewer_operations must reject unknown trust tier"
+        );
+
+        // 3c. `DirectLegacy` `SsrQueryOutcome::Error { code: "cancelled", .. }` -> Cancelled (sync & async).
+        let mut a3 = InProcessActorEngine::new();
+        let mut b3 = InProcessBrokerEngine::new();
+        let mut out3 = Vec::new();
+        let rep3 = stream_page(
+            &catalog,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a3,
+            &mut b3,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Error {
+                code: "cancelled".to_owned(),
+                message: "request cancelled".to_owned(),
+            })),
+            &mut out3,
+        )
+        .unwrap();
+        assert_eq!(rep3.queries_cancelled, 1);
+        assert_eq!(rep3.queries_failed, 0);
+        assert_eq!(rep3.queries_timed_out, 0);
+        assert_eq!(rep3.replay_entries_emitted, 0);
+
+        let mut async_out3 = VecAsyncOutput::new();
+        let async_rep3 = block_on_std(stream_page_async(
+            &catalog,
+            &AsyncSsrRequest::new("/", "").with_deadline_ms(1_500),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(|_| SsrQueryOutcome::Error {
+                    code: "cancelled".to_owned(),
+                    message: "request cancelled".to_owned(),
+                }),
+            ))),
+            &mut async_out3,
+        ))
+        .unwrap();
+        assert_eq!(async_rep3.queries_cancelled, 1);
+        assert_eq!(async_rep3.queries_failed, 0);
+        assert_eq!(async_rep3.queries_timed_out, 0);
+        assert_eq!(async_rep3.replay_entries_emitted, 0);
+    }
+}
+
+#[test]
+fn round4_ssr_audit_remediations_p2_and_p3c() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+    use wodget_ssr::{
+        AsyncSsrCapabilityRegistry, AsyncSsrCredentialProvider, AsyncSsrMediatedFetcher,
+        AsyncSsrTrustedCapability, AsyncSsrTrustedContext, SsrCredentialError, SsrCredentialMap,
+        SsrCredentialRequest, prerender_route,
+    };
+
+    let ping_source = r#"
+app "Round4 Audit Remediations" {
+  layout shell;
+  record PingRes { ok: bool; }
+  capability ping query(text)->PingRes;
+  actor main {
+    uses ping;
+    resource res: PingRes = ping("go");
+    view {
+      <section>
+        {#if has_value(res.error)}
+          <p class="err">ERR</p>
+        {:else}
+          <p class="ok">OK</p>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+    let r4_origin = "https://round4.example.test";
+    let plan = json!({
+        "schema_version": 1,
+        "family": "transport",
+        "audience": "round4-api",
+        "destination": r4_origin,
+        "transport": {
+            "origin": r4_origin,
+            "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "ping"}],
+            "query": {},
+            "method": "GET",
+            "headers": {},
+            "credential_headers": { "authorization": 64 },
+            "credentials": "omit",
+            "request_bytes": 128,
+            "response_bytes": 4096,
+            "deadline_ms": 5000,
+            "evaluator": {
+                "schema_version": 1,
+                "rules": [{
+                    "status": 200,
+                    "body_sha256": null,
+                    "headers": {},
+                    "verdict": "applied",
+                    "completion": { "tag": "ok", "variant": null }
+                }]
+            }
+        }
+    });
+    let (trusted_bundle, _) = compile_neutral_ssr_bundle(
+        ping_source,
+        "main",
+        "r4.trusted",
+        Trust::TrustedHost,
+        json!({ "PingRes": { "ok": "bool" } }),
+        json!({}),
+        json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+        &[NeutralOpSpec {
+            name: "ping",
+            kind: "query",
+            input_schema: json!({"kind": "text"}),
+            output_schema: json!({"kind": "named", "name": "PingRes"}),
+            lang_in: json!("text"),
+            lang_out: json!({"record": "PingRes"}),
+            origin: Some(r4_origin),
+            transport_plan: Some(plan),
+        }],
+        None,
+        Vec::new(),
+        None,
+    );
+
+    // ------------------------------------------------------------------------
+    // 1. P2 #2: Concurrent `AsyncWorkerMediatedFetcher::fetch_async` where
+    //    call 1 pauses in `acquire_async` while call 2 latches `broker_denied`
+    //    MUST abort call 1 before `execute_http_async` (`http_calls == 0`).
+    // ------------------------------------------------------------------------
+    {
+        struct PausingCredFuture {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<Waker>>>,
+        }
+        impl Future for PausingCredFuture {
+            type Output = Result<SsrCredentialMap, SsrCredentialError>;
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.entered.store(true, Ordering::SeqCst);
+                if self.release.load(Ordering::SeqCst) {
+                    let mut map = SsrCredentialMap::new();
+                    map.insert("authorization", "Bearer r4-secret");
+                    Poll::Ready(Ok(map))
+                } else {
+                    *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }
+
+        struct PausingAsyncCred {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<Waker>>>,
+        }
+        impl AsyncSsrCredentialProvider for PausingAsyncCred {
+            fn acquire_async<'a>(
+                &'a self,
+                _req: &'a SsrCredentialRequest,
+            ) -> Pin<
+                Box<dyn Future<Output = Result<SsrCredentialMap, SsrCredentialError>> + Send + 'a>,
+            > {
+                Box::pin(PausingCredFuture {
+                    entered: Arc::clone(&self.entered),
+                    release: Arc::clone(&self.release),
+                    waker: Arc::clone(&self.waker),
+                })
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Call2Kind {
+            BadOrigin,
+            ReplayBrokerDenied,
+        }
+        impl Call2Kind {
+            fn req(self) -> SsrMediatedFetchRequest {
+                match self {
+                    Self::BadOrigin => {
+                        SsrMediatedFetchRequest::get("https://evil.invalid/api/ping")
+                    }
+                    Self::ReplayBrokerDenied => SsrMediatedFetchRequest::get("/api/ping"),
+                }
+            }
+        }
+
+        struct ConcurrentRaceCap {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+            waker: Arc<Mutex<Option<Waker>>>,
+            call2_kind: Call2Kind,
+        }
+        impl AsyncSsrTrustedCapability for ConcurrentRaceCap {
+            fn invoke_async(
+                &self,
+                ctx: AsyncSsrTrustedContext,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                let entered = Arc::clone(&self.entered);
+                let release = Arc::clone(&self.release);
+                let waker = Arc::clone(&self.waker);
+                let call2_kind = self.call2_kind;
+                Box::pin(async move {
+                    let fetcher: Arc<dyn AsyncSsrMediatedFetcher> = ctx.fetcher;
+                    let mut fut1 = fetcher.fetch_async(SsrMediatedFetchRequest::get("/api/ping"));
+                    let mut call2_done = false;
+                    let res1 = std::future::poll_fn(|cx| {
+                        let poll1 = fut1.as_mut().poll(cx);
+                        if let Poll::Ready(res) = poll1 {
+                            return Poll::Ready(res);
+                        }
+                        if entered.load(Ordering::SeqCst) && !call2_done {
+                            call2_done = true;
+                            let mut fut2 = fetcher.fetch_async(call2_kind.req());
+                            match fut2.as_mut().poll(cx) {
+                                Poll::Ready(Err(err2)) => {
+                                    assert_eq!(
+                                        err2.code(),
+                                        "denied",
+                                        "concurrent call 2 must fail with broker_denied"
+                                    );
+                                }
+                                Poll::Ready(Ok(_)) => {
+                                    panic!("concurrent call 2 must never succeed")
+                                }
+                                Poll::Pending => {
+                                    panic!("concurrent call 2 should fail synchronously before acquire_async")
+                                }
+                            }
+                            release.store(true, Ordering::SeqCst);
+                            if let Some(w) = waker.lock().unwrap().take() {
+                                w.wake();
+                            }
+                            if let Poll::Ready(res) = fut1.as_mut().poll(cx) {
+                                return Poll::Ready(res);
+                            }
+                        }
+                        Poll::Pending
+                    })
+                    .await;
+                    let err1 = res1.expect_err(
+                        "call 1 must abort fail-closed after concurrent call 2 latches broker_denied",
+                    );
+                    assert_eq!(err1.code(), "denied");
+                    // Attempt to spoof OkJson anyway: sticky broker_denied must still win.
+                    SsrQueryOutcome::OkJson(r#"{"ok":true}"#.to_owned())
+                })
+            }
+        }
+
+        for call2_kind in [Call2Kind::BadOrigin, Call2Kind::ReplayBrokerDenied] {
+            let entered = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let waker = Arc::new(Mutex::new(None));
+            let http_calls = Arc::new(AtomicUsize::new(0));
+            let http_counter = Arc::clone(&http_calls);
+            let async_caps = AsyncSsrCapabilityRegistry::new().register_trusted(
+                "r4.trusted",
+                ConcurrentRaceCap {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                    waker: Arc::clone(&waker),
+                    call2_kind,
+                },
+            );
+            let async_transport = Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureHttpSsrTransport::new(move |_| {
+                    http_counter.fetch_add(1, Ordering::SeqCst);
+                    SsrHttpOutcome::Response(SsrHttpResponse {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                        body: br#"{"ok":true}"#.to_vec(),
+                    })
+                }),
+            )));
+            let mut async_out = VecAsyncOutput::new();
+            let async_rep = block_on_std(stream_page_async(
+                &trusted_bundle,
+                &AsyncSsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_async_capabilities(async_caps)
+                    .with_async_credential_provider(Arc::new(PausingAsyncCred {
+                        entered,
+                        release,
+                        waker,
+                    })),
+                async_transport,
+                &mut async_out,
+            ))
+            .unwrap();
+            assert_eq!(
+                http_calls.load(Ordering::SeqCst),
+                0,
+                "call 1 paused in acquire_async must abort before execute_http_async"
+            );
+            assert_eq!(async_rep.replay_entries_emitted, 1);
+            let replays = extract_replay_entries(&async_out.into_string().unwrap());
+            assert_eq!(replays[0]["kind"], "error");
+            assert_eq!(replays[0]["code"], "denied");
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. P2 #3: Direct `trusted_host` (`InProcessAuthorized` / pre-fetch)
+    //    returning `SsrQueryOutcome::Error { code: "cancelled", .. }` ->
+    //    `queries_cancelled == 1`, `queries_failed == 0`,
+    //    `queries_timed_out == 0`, 0 replay entries (both sync & async).
+    //    Sticky failure & post-dispatch neutral evaluator rules still win!
+    // ------------------------------------------------------------------------
+    {
+        struct PreFetchCancelAsyncCap;
+        impl AsyncSsrTrustedCapability for PreFetchCancelAsyncCap {
+            fn invoke_async(
+                &self,
+                _ctx: AsyncSsrTrustedContext,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                Box::pin(async {
+                    SsrQueryOutcome::Error {
+                        code: "cancelled".to_owned(),
+                        message: "caller cancelled before fetch".to_owned(),
+                    }
+                })
+            }
+        }
+
+        // 2a. Sync `stream_page` with `InProcessAuthorized` pre-fetch cancel
+        let sync_caps = SsrCapabilityRegistry::new().register_trusted_fn("r4.trusted", |_ctx| {
+            SsrQueryOutcome::Error {
+                code: "cancelled".to_owned(),
+                message: "caller cancelled before fetch".to_owned(),
+            }
+        });
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut sync_out = Vec::new();
+        let sync_rep = stream_page(
+            &trusted_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(sync_caps)
+                .with_in_process_authorized(),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(|_| {
+                panic!("pre-fetch cancel must not invoke HTTP transport")
+            })),
+            &mut sync_out,
+        )
+        .unwrap();
+        assert_eq!(sync_rep.queries_cancelled, 1);
+        assert_eq!(sync_rep.queries_failed, 0);
+        assert_eq!(sync_rep.queries_timed_out, 0);
+        assert_eq!(sync_rep.replay_entries_emitted, 0);
+        assert!(
+            extract_replay_entries(&String::from_utf8(sync_out).unwrap()).is_empty(),
+            "sync pre-fetch trusted_host cancel must emit 0 replay entries"
+        );
+
+        // 2b. Async `stream_page_async` with `InProcessAuthorized` pre-fetch cancel
+        let async_caps = AsyncSsrCapabilityRegistry::new()
+            .register_trusted("r4.trusted", PreFetchCancelAsyncCap);
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async(
+            &trusted_bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_async_capabilities(async_caps)
+                .with_in_process_authorized(),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureHttpSsrTransport::new(|_| {
+                    panic!("async pre-fetch cancel must not invoke HTTP transport")
+                }),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_rep.queries_cancelled, 1);
+        assert_eq!(async_rep.queries_failed, 0);
+        assert_eq!(async_rep.queries_timed_out, 0);
+        assert_eq!(async_rep.replay_entries_emitted, 0);
+        assert!(
+            extract_replay_entries(&async_out.into_string().unwrap()).is_empty(),
+            "async pre-fetch trusted_host cancel must emit 0 replay entries"
+        );
+
+        // 2c. Sticky `broker_denied` cannot be laundered into silent cancel
+        struct StickyThenCancelAsyncCap;
+        impl AsyncSsrTrustedCapability for StickyThenCancelAsyncCap {
+            fn invoke_async(
+                &self,
+                ctx: AsyncSsrTrustedContext,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                Box::pin(async move {
+                    let _ = ctx
+                        .fetcher
+                        .fetch_async(SsrMediatedFetchRequest::get(
+                            "https://evil.invalid/api/ping",
+                        ))
+                        .await;
+                    SsrQueryOutcome::Error {
+                        code: "cancelled".to_owned(),
+                        message: "attempted launder".to_owned(),
+                    }
+                })
+            }
+        }
+        let sync_sticky_caps =
+            SsrCapabilityRegistry::new().register_trusted_fn("r4.trusted", |ctx| {
+                let _ = ctx.fetcher.fetch(SsrMediatedFetchRequest::get(
+                    "https://evil.invalid/api/ping",
+                ));
+                SsrQueryOutcome::Error {
+                    code: "cancelled".to_owned(),
+                    message: "attempted launder".to_owned(),
+                }
+            });
+        let mut a2 = InProcessActorEngine::new();
+        let mut b2 = InProcessBrokerEngine::new();
+        let mut sync_out2 = Vec::new();
+        let sync_rep2 = stream_page(
+            &trusted_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(sync_sticky_caps)
+                .with_in_process_authorized(),
+            &mut a2,
+            &mut b2,
+            Arc::new(ClosureHttpSsrTransport::new(|_| {
+                panic!("denied fetch must not invoke HTTP transport")
+            })),
+            &mut sync_out2,
+        )
+        .unwrap();
+        assert_eq!(sync_rep2.queries_cancelled, 0);
+        assert_eq!(sync_rep2.queries_failed, 1);
+        assert_eq!(sync_rep2.replay_entries_emitted, 1);
+        let sync_replays2 = extract_replay_entries(&String::from_utf8(sync_out2).unwrap());
+        assert_eq!(sync_replays2[0]["code"], "denied");
+
+        let async_sticky_caps = AsyncSsrCapabilityRegistry::new()
+            .register_trusted("r4.trusted", StickyThenCancelAsyncCap);
+        let mut async_out2 = VecAsyncOutput::new();
+        let async_rep2 = block_on_std(stream_page_async(
+            &trusted_bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_async_capabilities(async_sticky_caps)
+                .with_in_process_authorized(),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureHttpSsrTransport::new(|_| {
+                    panic!("denied fetch must not invoke HTTP transport")
+                }),
+            ))),
+            &mut async_out2,
+        ))
+        .unwrap();
+        assert_eq!(async_rep2.queries_cancelled, 0);
+        assert_eq!(async_rep2.queries_failed, 1);
+        assert_eq!(async_rep2.replay_entries_emitted, 1);
+        let async_replays2 = extract_replay_entries(&async_out2.into_string().unwrap());
+        assert_eq!(async_replays2[0]["code"], "denied");
+
+        // 2d. Post-dispatch neutral evaluator still enforces protocol refusal when
+        //     `state.dispatched == true` and capability returns `code: "cancelled"`.
+        struct DispatchedThenCancelAsyncCap;
+        impl AsyncSsrTrustedCapability for DispatchedThenCancelAsyncCap {
+            fn invoke_async(
+                &self,
+                ctx: AsyncSsrTrustedContext,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send>> {
+                Box::pin(async move {
+                    let resp = ctx
+                        .fetcher
+                        .fetch_async(SsrMediatedFetchRequest::get("/api/ping"))
+                        .await
+                        .expect("mediated fetch should succeed");
+                    assert_eq!(resp.status, 200);
+                    SsrQueryOutcome::Error {
+                        code: "cancelled".to_owned(),
+                        message: "post-dispatch cancel".to_owned(),
+                    }
+                })
+            }
+        }
+        let ok_http = || {
+            SsrHttpOutcome::Response(SsrHttpResponse {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: br#"{"ok":true}"#.to_vec(),
+            })
+        };
+        let sync_dispatched_caps =
+            SsrCapabilityRegistry::new().register_trusted_fn("r4.trusted", |ctx| {
+                let resp = ctx
+                    .fetcher
+                    .fetch(SsrMediatedFetchRequest::get("/api/ping"))
+                    .expect("sync mediated fetch should succeed");
+                assert_eq!(resp.status, 200);
+                SsrQueryOutcome::Error {
+                    code: "cancelled".to_owned(),
+                    message: "post-dispatch cancel".to_owned(),
+                }
+            });
+        let mut a3 = InProcessActorEngine::new();
+        let mut b3 = InProcessBrokerEngine::new();
+        let mut sync_out3 = Vec::new();
+        let sync_rep3 = stream_page(
+            &trusted_bundle,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_capabilities(sync_dispatched_caps)
+                .with_in_process_authorized(),
+            &mut a3,
+            &mut b3,
+            Arc::new(ClosureHttpSsrTransport::new(move |_| ok_http())),
+            &mut sync_out3,
+        )
+        .unwrap();
+        assert_eq!(sync_rep3.queries_cancelled, 0);
+        assert_eq!(sync_rep3.queries_failed, 1);
+        let sync_replays3 = extract_replay_entries(&String::from_utf8(sync_out3).unwrap());
+        assert_eq!(sync_replays3[0]["code"], "protocol");
+
+        let async_dispatched_caps = AsyncSsrCapabilityRegistry::new()
+            .register_trusted("r4.trusted", DispatchedThenCancelAsyncCap);
+        let mut async_out3 = VecAsyncOutput::new();
+        let async_rep3 = block_on_std(stream_page_async(
+            &trusted_bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_async_capabilities(async_dispatched_caps)
+                .with_in_process_authorized(),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureHttpSsrTransport::new(move |_| ok_http()),
+            ))),
+            &mut async_out3,
+        ))
+        .unwrap();
+        assert_eq!(async_rep3.queries_cancelled, 0);
+        assert_eq!(async_rep3.queries_failed, 1);
+        let async_replays3 = extract_replay_entries(&async_out3.into_string().unwrap());
+        assert_eq!(async_replays3[0]["code"], "protocol");
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. P3c: `stream_page`, `stream_page_async`, and `prerender_route` fail
+    //    closed via `resolve_page_csp` on invalid manifest origin in an
+    //    unprepared `SsrBundle` (both default and cross-origin `SsrPageOptions`).
+    // ------------------------------------------------------------------------
+    {
+        let mut bad_origin_bundle = compile_catalog_bundle();
+        bad_origin_bundle
+            .manifest
+            .origins
+            .insert("https://cdn.example.test".to_owned(), 2);
+        bad_origin_bundle.manifest.origins.insert(
+            "https://evil.example; script-src 'unsafe-inline'".to_owned(),
+            3,
+        );
+
+        for page_opts in [
+            SsrPageOptions::new(),
+            SsrPageOptions::new().with_asset_base("https://cdn.example.test/assets/"),
+        ] {
+            // Sync `stream_page`
+            let mut a = InProcessActorEngine::new();
+            let mut b = InProcessBrokerEngine::new();
+            let mut sync_out = Vec::new();
+            let sync_err = stream_page(
+                &bad_origin_bundle,
+                &SsrRequest::new("/", "").with_page_options(page_opts.clone()),
+                &mut a,
+                &mut b,
+                Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer)),
+                &mut sync_out,
+            )
+            .expect_err("stream_page must fail closed on invalid manifest CSP origin");
+            assert_eq!(sync_err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                sync_out.is_empty(),
+                "stream_page must not flush shell HTML when resolve_page_csp fails"
+            );
+
+            // Async `stream_page_async`
+            let mut async_out = VecAsyncOutput::new();
+            let async_err = block_on_std(stream_page_async(
+                &bad_origin_bundle,
+                &AsyncSsrRequest::new("/", "").with_page_options(page_opts.clone()),
+                Arc::new(SyncTransportAdapter::new(Arc::new(
+                    ClosureSsrTransport::new(|_| SsrQueryOutcome::Defer),
+                ))),
+                &mut async_out,
+            ))
+            .expect_err("stream_page_async must fail closed on invalid manifest CSP origin");
+            assert_eq!(async_err.kind(), io::ErrorKind::InvalidData);
+            assert!(
+                async_out.into_string().unwrap().is_empty(),
+                "stream_page_async must not flush shell HTML when resolve_page_csp fails"
+            );
+
+            // `prerender_route`
+            let pre_err = prerender_route(
+                &bad_origin_bundle,
+                &SsrRequest::new("/", "").with_page_options(page_opts),
+            )
+            .expect_err("prerender_route must fail closed on invalid manifest CSP origin");
+            assert_eq!(pre_err.kind(), io::ErrorKind::InvalidData);
+        }
+    }
 }

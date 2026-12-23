@@ -2408,12 +2408,12 @@ app "WIR v5 TypeSpec & AssetBase" {
     assert!(shell_code.contains("recordError('actor_deliver_error'"));
     assert!(
         shell_code.contains(
-            "resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase)"
+            "resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)"
         )
     );
-    assert!(shell_code.contains("resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase)"));
-    assert!(shell_code.contains("resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase)"));
-    assert!(shell_code.contains("resolveResourceUrl(capUrl, assetBase)"));
+    assert!(shell_code.contains("resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase, allowedAssetOrigins)"));
+    assert!(shell_code.contains("resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins)"));
+    assert!(shell_code.contains("resolveResourceUrl(capUrl, assetBase, allowedAssetOrigins)"));
 }
 
 // ============================================================================
@@ -16783,4 +16783,874 @@ fn sec7_sec8_custom_bootstrap_single_mount_validate_context_and_dual_bases() {
 
     // 5. stream-swap.mjs supports custom SSR root ids (not only #app) while keeping pre-hydration journal intact.
     assert!(swap.contains("[data-wodget-ssr=\"true\"]:not([data-wodget-dom-prefix])"));
+
+    // 6. P2 #1 / P2 #9: hasUnsafeBasePath rejects malformed % escapes, traversal (%2e/%2f/%5c),
+    //    double-encoding (%25), encoded query/fragment (%3f/%23), and encoded controls/spaces (%00-%20, %7f).
+    assert!(
+        shell.contains("/%(?![0-9a-fA-F]{2})/.test(raw)")
+            && shell.contains("/%(?:[01][0-9a-f]|20|23|25|2e|2f|3f|5c|7f)/i.test(raw)"),
+        "applicationBase / assetBase validation must reject malformed % escapes, traversal, double-encoding, encoded ?/#, and encoded controls/spaces"
+    );
+
+    // 7. P1 #5 / P2 #7: runWasmCapability stages normalized response headers (excluding set-cookie) via
+    //    cap_set_response_headers right before cap_on_response, checking max_response_headers and
+    //    distinguishing ERR_LIMIT_EXCEEDED (-6) / budget errors from protocol errors.
+    let stage_fn_pos = shell
+        .find("function stageCapResponseHeaders(capEx, resp, route = null)")
+        .expect("stageCapResponseHeaders helper");
+    let stage_fn_end = shell[stage_fn_pos..]
+        .find("async function runWasmCapability(")
+        .expect("end of stageCapResponseHeaders");
+    let stage_fn = &shell[stage_fn_pos..stage_fn_pos + stage_fn_end];
+    assert!(stage_fn.contains("typeof capEx.cap_set_response_headers !== 'function'"));
+    assert!(stage_fn.contains("normalizeResponseHeaders(resp.headers, true)"));
+    assert!(stage_fn.contains("getRouteMaxResponseHeaders(route)"));
+    assert!(
+        stage_fn.contains(
+            "callWasm(capEx, 'cap', 'cap_set_response_headers', enc.encode(headersJson))"
+        )
+    );
+    assert!(stage_fn.contains("hdrRes.rc === ERR_LIMIT_EXCEEDED"));
+    assert!(stage_fn.contains("code: isBudget ? 'budget' : 'protocol'"));
+
+    let wasm_start = shell
+        .find("async function runWasmCapability(")
+        .expect("runWasmCapability");
+    let wasm_end = shell[wasm_start..]
+        .find("function brokerCheckData(")
+        .expect("end of runWasmCapability");
+    let wasm_body = &shell[wasm_start..wasm_start + wasm_end];
+    let hdr_stage_pos = wasm_body
+        .find("const hdrStage = stageCapResponseHeaders(capEx, resp, route);")
+        .expect("stageCapResponseHeaders before buffered cap_on_response");
+    let cap_resp_pos = wasm_body[hdr_stage_pos..]
+        .find("const onResp = callCapWasm2(capEx, 'cap_on_response', resp.status, rawBuf);")
+        .expect("cap_on_response after stageCapResponseHeaders");
+    assert!(cap_resp_pos > 0);
+    assert!(
+        wasm_body.contains("const errHdrStage = stageCapResponseHeaders(capEx, resp, route);"),
+        "non-2xx stream neutral receipt path must also stage response headers before cap_on_response"
+    );
+}
+
+#[test]
+fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_and_hydration() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
+
+    // Emit minified too to ensure Oxc parses and minifies every edited chunk with zero errors.
+    let minified = wodget::backends::wasm::dom_shell::emit_all();
+    assert!(!minified.is_empty());
+
+    // 1. P1 #3: runEffect checks actorAllowedHostOps(ef.actor) before calling runHostOp.
+    let run_eff_start = shell
+        .find("async function runEffect(ef, triggerEvent = null)")
+        .expect("runEffect");
+    let run_eff_end = shell[run_eff_start..]
+        .find("function runAmbient()")
+        .expect("end of runEffect");
+    let run_eff = &shell[run_eff_start..run_eff_start + run_eff_end];
+    let check_pos = run_eff
+        .find("actorAllowedHostOps(ef.actor).includes(ef.op)")
+        .expect("runEffect must check actorAllowedHostOps(ef.actor)");
+    let denied_pos = run_eff
+        .find("deliverError(ef.id, 'denied', 'host operation denied for actor')")
+        .expect("runEffect must fail closed with denied on unauthorized host op");
+    let dispatch_pos = run_eff
+        .find("await runHostOp(ef, hostOp, triggerEvent);")
+        .expect("runHostOp dispatch");
+    assert!(check_pos < denied_pos && denied_pos < dispatch_pos);
+    assert!(run_eff.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"));
+
+    // 2. P1 #5 & P1 #6: input_ptr budget errors propagate as 'budget' (not 'protocol'/'unavailable').
+    assert!(shell.contains("const ERR_LIMIT_EXCEEDED = -6;"));
+    assert!(shell.contains(
+        "new Error(`CAP_INPUT_BUDGET_EXCEEDED: ${pre}_input_ptr(${payload.length}) failed`)"
+    ));
+    assert!(shell.contains("new Error(`CAP_INPUT_BUDGET_EXCEEDED: cap_input_ptr(${len}) failed`)"));
+    assert!(shell.contains("err.code = 'budget';"));
+    let wasm_start = shell
+        .find("async function runWasmCapability(")
+        .expect("runWasmCapability");
+    let wasm_end = shell[wasm_start..]
+        .find("function brokerCheckData(")
+        .expect("end of runWasmCapability");
+    let wasm_body = &shell[wasm_start..wasm_start + wasm_end];
+    assert!(wasm_body.contains("msg.includes('CAP_INPUT_BUDGET_EXCEEDED')"));
+    assert!(wasm_body.contains("(err && err.code === 'budget')"));
+    assert!(
+        wasm_body.contains("isMutation ? 'unknown_completion' : (hdrStage.code || 'protocol')")
+    );
+    assert!(
+        wasm_body.contains("isMutation ? 'unknown_completion' : (errHdrStage.code || 'protocol')")
+    );
+
+    // 3. P2 #1 & P2 #4: img_origins separated from allowedAssetOrigins; resolveResourceUrl validates
+    //    path safety and origin allowlist for wir, actor_wasm, broker_wasm, and capUrl.
+    let asset_orig_start = shell
+        .find("function collectAllowedAssetOrigins(hostEnv, config)")
+        .expect("collectAllowedAssetOrigins");
+    let asset_orig_end = shell[asset_orig_start..]
+        .find("function collectAllowedImageOrigins(")
+        .expect("collectAllowedImageOrigins");
+    let asset_orig_fn = &shell[asset_orig_start..asset_orig_start + asset_orig_end];
+    assert!(
+        !asset_orig_fn.contains("img_origins"),
+        "collectAllowedAssetOrigins must NOT merge config.img_origins into executable asset origins"
+    );
+    assert!(shell.contains(
+        "const allowedImageOrigins = collectAllowedImageOrigins(allowedAssetOrigins, config);"
+    ));
+    assert!(shell.contains(
+        "if (allowedImageOrigins && !allowedImageOrigins.has(resolved.origin)) return null;"
+    ));
+
+    let res_url_start = shell
+        .find("function resolveResourceUrl(src, base, allowedOrigins = null)")
+        .expect("resolveResourceUrl");
+    let res_url_end = shell[res_url_start..]
+        .find("function hasUnsafeBasePath(raw)")
+        .expect("end of resolveResourceUrl");
+    let res_url_fn = &shell[res_url_start..res_url_start + res_url_end];
+    assert!(res_url_fn.contains("hasUnsafeBasePath(checkPath)"));
+    assert!(res_url_fn.contains("INVALID_RESOURCE_URL"));
+    assert!(res_url_fn.contains("!allowedOrigins.has(parsed.origin)"));
+
+    // 4. P2 #5: credential_headers enforces RFC 7230 lowercase ASCII tokens, strict number integer > 0,
+    //    and canonical https:// or loopback http://localhost / http://127.0.0.1 origin before acquisition.
+    assert!(shell.contains("const RFC7230_HEADER_TOKEN_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+$/;"));
+    assert!(shell.contains("!RFC7230_HEADER_TOKEN_RE.test(rawKey)"));
+    assert!(shell.contains("typeof maxBytes !== 'number'"));
+    assert!(shell.contains("function isAllowedCredentialOrigin(parsedUrl)"));
+    assert!(
+        shell.contains("parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1'")
+    );
+    let cred_start = shell
+        .find("async function resolveAndInjectCredentialHeaders(")
+        .expect("resolveAndInjectCredentialHeaders");
+    let cred_end = shell[cred_start..]
+        .find("async function readBoundedStreamBytes(")
+        .expect("end of resolveAndInjectCredentialHeaders");
+    let cred_fn = &shell[cred_start..cred_start + cred_end];
+    let origin_check_pos = cred_fn
+        .find("!isAllowedCredentialOrigin(parsedUrl)")
+        .expect("canonical origin check");
+    let get_creds_pos = cred_fn
+        .find("hostGetCredentials(credReq)")
+        .expect("credential acquisition");
+    assert!(
+        origin_check_pos < get_creds_pos,
+        "canonical origin check must execute before credential acquisition"
+    );
+
+    // 5. P2 #11: fatal UTF-8 decoding across WASM cap, strict failure, JS cap, and direct fetch,
+    //    plus JS cap catch block failing closed with protocol/unknown_completion after neutral HTTP response.
+    assert!(shell.contains("const decFatal = new TextDecoder('utf-8', { fatal: true });"));
+    assert!(shell.contains("function decodeUtf8Strict(bytes, label = 'response')"));
+    assert!(wasm_body.contains("decodeUtf8Strict(startRes.out"));
+    assert!(wasm_body.contains("decodeUtf8Strict(onResp.out"));
+    assert!(wasm_body.contains("decodeUtf8Strict(res.out"));
+
+    let fail_dec_start = shell
+        .find("function decodeStrictCapFailure(outBytes)")
+        .expect("decodeStrictCapFailure");
+    let fail_dec_end = shell[fail_dec_start..]
+        .find("function checkRequestByteBudget(")
+        .expect("end of decodeStrictCapFailure");
+    let fail_dec_fn = &shell[fail_dec_start..fail_dec_start + fail_dec_end];
+    assert!(fail_dec_fn.contains("decFatal.decode(outBytes)"));
+
+    let js_start = shell
+        .find("async function runJsCapability(")
+        .expect("runJsCapability");
+    let js_end = shell[js_start..]
+        .find("async function runHostOp(")
+        .expect("end of runJsCapability");
+    let js_body = &shell[js_start..js_start + js_end];
+    assert!(js_body.contains("decodedText = decodeUtf8Strict(rawU8);"));
+    assert!(js_body.contains("let protocolFailure = null;"));
+    assert!(js_body.contains("if (lastNeutralEval) {"));
+    assert!(
+        js_body.contains(
+            "JS capability threw after neutral HTTP response without matching failed rule"
+        )
+    );
+
+    let direct_start = shell
+        .find("async function runDirectBrokerFetch(")
+        .expect("runDirectBrokerFetch");
+    let direct_end = shell[direct_start..]
+        .find("const preloadedWasmCaps = new Map();")
+        .expect("end of runDirectBrokerFetch");
+    let direct_body = &shell[direct_start..direct_start + direct_end];
+    assert!(direct_body.contains("rawText = decFatal.decode(rawBytes);"));
+    assert!(direct_body.contains("new TextDecoder('utf-8', { fatal: true })"));
+    assert!(direct_body.contains("decodeUtf8Strict(rawBytes, 'response body')"));
+
+    // 6. P3 polish: strict validateContext === true & rootEl.replaceChildren() on stale abort,
+    //    getRouteResponseLimit wire fallback/min, and Fetch-parity header normalization.
+    let ctx_start = shell
+        .find("async function runPreHydrationContextCheck(domPrefix)")
+        .expect("runPreHydrationContextCheck");
+    let ctx_end = shell[ctx_start..]
+        .find("if (rootEl.dataset.wodgetSsr === 'true')")
+        .expect("end of runPreHydrationContextCheck");
+    let ctx_fn = &shell[ctx_start..ctx_start + ctx_end];
+    assert!(ctx_fn.contains("valid = verdict === true;"));
+    let fallback_pos = ctx_fn
+        .find("if (hostEnv.onStaleContext === 'csr_fallback')")
+        .expect("csr_fallback branch");
+    let stale_throw_section = &ctx_fn[fallback_pos..];
+    let replace_count = stale_throw_section
+        .matches("rootEl.replaceChildren();")
+        .count();
+    assert_eq!(
+        replace_count, 2,
+        "both csr_fallback and non-fallback stale-context abort must clear rootEl.replaceChildren()"
+    );
+
+    let limit_start = shell
+        .find("function getRouteResponseLimit(route)")
+        .expect("getRouteResponseLimit");
+    let limit_end = shell[limit_start..]
+        .find("function getRouteMaxResponseHeaders(")
+        .expect("end of getRouteResponseLimit");
+    let limit_fn = &shell[limit_start..limit_start + limit_end];
+    assert!(limit_fn.contains("Math.min(route.response_bytes, wireLimit)"));
+    assert!(limit_fn.contains("if (wireLimit !== null)"));
+
+    assert!(shell.contains("function trimHttpWhitespace(value)"));
+    assert!(
+        shell.contains("function normalizeResponseHeaders(rawHeaders, excludeSetCookie = false)")
+    );
+    assert!(shell.contains("map.set(k, `${map.get(k)}, ${v}`);"));
+    let measure_start = shell
+        .find("function measureResponseHeaders(resp, route, maxRespBytes = getRouteResponseLimit(route))")
+        .expect("measureResponseHeaders");
+    let measure_end = shell[measure_start..]
+        .find("function decodeStrictCapFailure(")
+        .expect("end of measureResponseHeaders");
+    let measure_fn = &shell[measure_start..measure_start + measure_end];
+    assert!(measure_fn.contains("const seen = new Set();"));
+    assert!(measure_fn.contains("trimHttpWhitespace(rawV)"));
+    assert!(measure_fn.contains("headerBytes += 2 + enc.encode(v).byteLength;"));
+}
+
+#[test]
+fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_and_routes() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
+
+    // Emit minified too so Oxc parses & minifies every Round-2 edit with zero errors.
+    let minified = wodget::backends::wasm::dom_shell::emit_all();
+    assert!(!minified.is_empty());
+
+    // 1. P1-2: hydration replay historyWatchers registration requires entry.kind === 'ok',
+    //    own-property lookup on config.host_ops, and actorAllowedHostOps(ef.actor).
+    let hydrate_start = shell
+        .find("async function hydrateSsr()")
+        .expect("hydrateSsr");
+    let hydrate_end = shell[hydrate_start..]
+        .find("function mountCsrFallback(")
+        .expect("end of hydrateSsr");
+    let hydrate_body = &shell[hydrate_start..hydrate_start + hydrate_end];
+    assert!(
+        hydrate_body.contains("Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)"),
+        "hydration replay must use own-property lookup on config.host_ops"
+    );
+    assert!(
+        hydrate_body.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "hydration replay must gate historyWatchers on actor_host_ops / explicit grants"
+    );
+    assert!(
+        hydrate_body.contains("actorAllowedHostOps(ef.actor).includes(ef.op)"),
+        "hydration replay must check actorAllowedHostOps(ef.actor) before registering historyWatchers"
+    );
+    assert!(
+        hydrate_body.contains(
+            "if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed)"
+        ),
+        "hydration replay must only register historyWatchers when entry.kind === 'ok' and op is allowed"
+    );
+
+    // 2. P2-2: runJsCapability sticky brokerDenied and requestBudgetDenied flags enforced before rawResult.
+    let js_start = shell
+        .find("async function runJsCapability(")
+        .expect("runJsCapability");
+    let js_end = shell[js_start..]
+        .find("async function runHostOp(")
+        .expect("end of runJsCapability");
+    let js_body = &shell[js_start..js_start + js_end];
+    assert!(js_body.contains("let brokerDenied = null;"));
+    assert!(js_body.contains("let requestBudgetDenied = null;"));
+    assert!(
+        js_body.matches("brokerDenied = {").count() >= 3,
+        "brokerDenied must be recorded for local_only, canonical.invalidReason, and !issued.ok"
+    );
+    assert!(js_body.contains("requestBudgetDenied = { code: 'budget', message: msg };"));
+    let invoke_pos = js_body
+        .find("const rawResult = await inst.invoke(frozenArg);")
+        .expect("inst.invoke");
+    let broker_check_pos = js_body[invoke_pos..]
+        .find("if (brokerDenied) {")
+        .expect("sticky brokerDenied check after invoke");
+    let req_budget_check_pos = js_body[invoke_pos..]
+        .find("if (requestBudgetDenied) {")
+        .expect("sticky requestBudgetDenied check after invoke");
+    let snapshot_pos = js_body[invoke_pos..]
+        .find("const result = checkedDataSnapshot(")
+        .expect("checkedDataSnapshot");
+    assert!(
+        broker_check_pos < snapshot_pos && req_budget_check_pos < snapshot_pos,
+        "brokerDenied and requestBudgetDenied MUST be enforced before accepting rawResult"
+    );
+    assert!(
+        js_body[invoke_pos + broker_check_pos..invoke_pos + snapshot_pos].contains(
+            "isMutation && dispatched && !refused ? 'unknown_completion' : brokerDenied.code"
+        ),
+        "brokerDenied must map dispatched mutations to unknown_completion"
+    );
+    assert!(
+        js_body[invoke_pos + req_budget_check_pos..invoke_pos + snapshot_pos].contains(
+            "isMutation && dispatched && !refused ? 'unknown_completion' : requestBudgetDenied.code"
+        ),
+        "requestBudgetDenied must map dispatched mutations to unknown_completion"
+    );
+
+    // 3. P2-3: rawConfigSrc validated unconditionally via resolveResourceUrl even without assetBase,
+    //    and URL userinfo rejected in resolveResourceUrl and validateAssetBase.
+    let res_url_start = shell
+        .find("function resolveResourceUrl(src, base, allowedOrigins = null)")
+        .expect("resolveResourceUrl");
+    let res_url_end = shell[res_url_start..]
+        .find("function hasUnsafeBasePath(raw)")
+        .expect("end of resolveResourceUrl");
+    let res_url_fn = &shell[res_url_start..res_url_start + res_url_end];
+    assert!(
+        res_url_fn.contains("if (parsed.username || parsed.password)"),
+        "resolveResourceUrl must reject URL userinfo"
+    );
+
+    let asset_base_start = shell
+        .find("function validateAssetBase(raw, allowedOrigins)")
+        .expect("validateAssetBase");
+    let asset_base_end = shell[asset_base_start..]
+        .find("async function loadBinaryResource(")
+        .expect("end of validateAssetBase");
+    let asset_base_fn = &shell[asset_base_start..asset_base_start + asset_base_end];
+    assert!(
+        asset_base_fn.contains("if (parsed.username || parsed.password)"),
+        "validateAssetBase must reject URL userinfo"
+    );
+
+    let mount_start = shell
+        .find("export async function mount(rootEl, hostEnv = {})")
+        .expect("mount");
+    let load_cfg_pos = shell[mount_start..]
+        .find("const config = await loadConfig(configSrc,")
+        .expect("loadConfig call");
+    let mount_pre_config = &shell[mount_start..mount_start + load_cfg_pos];
+    assert!(
+        mount_pre_config.contains(
+            "resolveResourceUrl(rawConfigSrc, initialAssetBase || defaultConfigBase, preAllowedAssetOrigins)"
+        ),
+        "rawConfigSrc must be validated via resolveResourceUrl BEFORE loadConfig even when initialAssetBase is null"
+    );
+
+    // 4. P2-4: runWasmCapability startRes.rc === 3 uses decodeStrictCapFailure and fails closed with 'protocol'.
+    let wasm_start = shell
+        .find("async function runWasmCapability(")
+        .expect("runWasmCapability");
+    let wasm_end = shell[wasm_start..]
+        .find("function brokerCheckData(")
+        .expect("end of runWasmCapability");
+    let wasm_body = &shell[wasm_start..wasm_start + wasm_end];
+    let rc3_pos = wasm_body
+        .find("if (startRes.rc === 3) {")
+        .expect("startRes.rc === 3");
+    let rc1_pos = wasm_body[rc3_pos..]
+        .find("if (startRes.rc !== 1) {")
+        .expect("startRes.rc !== 1");
+    let start_rc3_block = &wasm_body[rc3_pos..rc3_pos + rc1_pos];
+    assert!(
+        start_rc3_block.contains("const decoded = decodeStrictCapFailure(startRes.out);"),
+        "startRes.rc === 3 must use decodeStrictCapFailure"
+    );
+    assert!(
+        start_rc3_block
+            .contains("deliverError(ef.id, 'protocol', 'malformed capability failure payload');"),
+        "startRes.rc === 3 must fail closed with 'protocol' on malformed failure payload"
+    );
+    assert!(
+        !start_rc3_block.contains("unavailable"),
+        "startRes.rc === 3 must not swallow malformed failure payloads into 'unavailable'"
+    );
+
+    // 5. P2-5: neutralHeadersMatch rejects set-cookie across all branches and passes excludeSetCookie = true.
+    let nhm_start = shell
+        .find("function neutralHeadersMatch(ruleHeaders, respHeaders)")
+        .expect("neutralHeadersMatch");
+    let nhm_end = shell[nhm_start..]
+        .find("async function evaluateNeutralResponse(")
+        .expect("end of neutralHeadersMatch");
+    let nhm_fn = &shell[nhm_start..nhm_start + nhm_end];
+    assert!(
+        nhm_fn.contains("if (String(hk).toLowerCase() === 'set-cookie') return false;"),
+        "neutralHeadersMatch must reject set-cookie rules across all branches"
+    );
+    assert!(
+        nhm_fn.contains("normalizeResponseHeaders(respHeaders, true)"),
+        "neutralHeadersMatch must pass excludeSetCookie = true to normalizeResponseHeaders"
+    );
+    assert!(
+        !nhm_fn.contains("normalizeResponseHeaders(respHeaders, false)"),
+        "neutralHeadersMatch must never pass excludeSetCookie = false"
+    );
+
+    // 6. P3: uppercase credential_headers rejected, direct ERR_LIMIT_EXCEEDED mapped to 'budget',
+    //    capReq JSON.parse wrapped with 'protocol', and syncRouteHref checks own-property + actor grants.
+    let decl_cred_start = shell
+        .find("function getDeclaredCredentialHeaders(route)")
+        .expect("getDeclaredCredentialHeaders");
+    let decl_cred_end = shell[decl_cred_start..]
+        .find("function getFixedRouteHeaderNames(")
+        .expect("end of getDeclaredCredentialHeaders");
+    let decl_cred_fn = &shell[decl_cred_start..decl_cred_start + decl_cred_end];
+    assert!(
+        decl_cred_fn.contains("!RFC7230_HEADER_TOKEN_RE.test(rawKey)"),
+        "getDeclaredCredentialHeaders must test rawKey against lowercase RFC7230 regex before lowercasing"
+    );
+    assert!(
+        !decl_cred_fn.contains("toLowerCase()"),
+        "getDeclaredCredentialHeaders must not lowercase declared keys before validation"
+    );
+
+    assert!(
+        wasm_body.contains("initRes.rc === ERR_LIMIT_EXCEEDED ? 'budget' : 'protocol'"),
+        "cap_init_plan ERR_LIMIT_EXCEEDED must map to 'budget'"
+    );
+    assert!(
+        wasm_body.contains("startRes.rc === ERR_LIMIT_EXCEEDED ? 'budget' : 'protocol'"),
+        "cap_start ERR_LIMIT_EXCEEDED must map to 'budget'"
+    );
+    assert!(
+        wasm_body.contains("onErrResp.rc === ERR_LIMIT_EXCEEDED ? 'budget' : 'protocol'"),
+        "stream non-2xx cap_on_response ERR_LIMIT_EXCEEDED must map to 'budget'"
+    );
+    assert!(
+        wasm_body
+            .matches("res.rc === ERR_LIMIT_EXCEEDED ? 'budget' : 'protocol'")
+            .count()
+            >= 2,
+        "both cap_on_chunk loops must map ERR_LIMIT_EXCEEDED to 'budget'"
+    );
+    assert!(
+        wasm_body.contains("onResp.rc === ERR_LIMIT_EXCEEDED ? 'budget' : 'protocol'"),
+        "buffered cap_on_response ERR_LIMIT_EXCEEDED must map to 'budget'"
+    );
+    assert!(
+        wasm_body.contains("malformed WASM capability request JSON:"),
+        "JSON.parse of startRes.out must deliver 'protocol' on SyntaxError"
+    );
+
+    let route_href_start = shell
+        .find("function syncRouteHref(el)")
+        .expect("syncRouteHref");
+    let route_href_end = shell[route_href_start..]
+        .find("let activePendingDomSync = null;")
+        .expect("end of syncRouteHref");
+    let route_href_fn = &shell[route_href_start..route_href_start + route_href_end];
+    assert!(
+        route_href_fn
+            .matches("Object.prototype.hasOwnProperty.call(config.host_ops,")
+            .count()
+            >= 2,
+        "syncRouteHref must use own-property host_ops checks on both href sync and click"
+    );
+    assert!(
+        route_href_fn
+            .matches("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)")
+            .count()
+            >= 2,
+        "syncRouteHref must gate on actor_host_ops / explicit grants on both href sync and click"
+    );
+    assert!(
+        route_href_fn.contains("actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp)"),
+        "syncRouteHref click handler must check actorAllowedHostOps"
+    );
+    assert!(
+        route_href_fn.contains("actorAllowedHostOps(actorIdx).includes(op)"),
+        "syncRouteHref href sync must check actorAllowedHostOps"
+    );
+    assert!(
+        route_href_fn.contains("activePendingDomSync.set(el, syncRouteHref)"),
+        "syncRouteHref must defer detached nodes via activePendingDomSync until attached to actor root"
+    );
+}
+
+#[test]
+fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origins_host_views() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
+
+    // Emit minified too so Oxc parses & minifies every Round-3 edit with zero errors.
+    let minified = wodget::backends::wasm::dom_shell::emit_all();
+    assert!(!minified.is_empty());
+
+    // 1. P2 #1: runJsCapability's mediatedFetch evaluates neutral responses on rawU8 FIRST
+    //    (without eager decFatal.decode(rawU8)), sets refused on not_applied, and decodes
+    //    UTF-8 lazily via decodeUtf8Strict(rawU8) only inside text()/json() while keeping
+    //    arrayBuffer() usable on binary payloads.
+    let js_start = shell
+        .find("async function runJsCapability(")
+        .expect("runJsCapability");
+    let js_end = shell[js_start..]
+        .find("async function runHostOp(")
+        .expect("end of runJsCapability");
+    let js_body = &shell[js_start..js_start + js_end];
+
+    let mf_start = js_body
+        .find("const mediatedFetch = async (reqOrUrl, maybeInit) => {")
+        .expect("mediatedFetch");
+    let mf_end = js_body[mf_start..]
+        .find("const ctx = Object.freeze({")
+        .expect("end of mediatedFetch");
+    let mf_body = &js_body[mf_start..mf_start + mf_end];
+
+    assert!(
+        !mf_body.contains("decFatal.decode(rawU8)"),
+        "mediatedFetch must NOT eagerly call decFatal.decode(rawU8) before evaluateNeutralResponse"
+    );
+    let eval_pos = mf_body
+        .find("lastNeutralEval = await evaluateNeutralResponse(route, resp, rawU8);")
+        .expect("evaluateNeutralResponse on rawU8");
+    let lazy_dec_pos = mf_body
+        .find("decodedText = decodeUtf8Strict(rawU8);")
+        .expect("lazy decodeUtf8Strict(rawU8)");
+    assert!(
+        eval_pos < lazy_dec_pos,
+        "evaluateNeutralResponse must run on rawU8 before lazy UTF-8 decoding"
+    );
+    assert!(
+        mf_body.contains("if (lastNeutralEval.rule.verdict === 'not_applied')"),
+        "mediatedFetch must mark refused on matched neutral not_applied verdict"
+    );
+    assert!(
+        mf_body.contains("text: async () => decodeTextLazy(),"),
+        "resp.text() must decode UTF-8 lazily"
+    );
+    assert!(
+        mf_body.contains("json: async () => JSON.parse(decodeTextLazy()),"),
+        "resp.json() must decode UTF-8 lazily"
+    );
+    assert!(
+        mf_body.contains("arrayBuffer: async () => rawU8.buffer.slice(rawU8.byteOffset, rawU8.byteOffset + rawU8.byteLength),"),
+        "resp.arrayBuffer() must return raw bytes without UTF-8 decoding"
+    );
+
+    // 2. P2 #2: buildCanonicalFetchRequest rejects URL userinfo (raw authority '@' AND parsed.username/password).
+    let canon_start = shell
+        .find("function buildCanonicalFetchRequest(")
+        .expect("buildCanonicalFetchRequest");
+    let canon_end = shell[canon_start..]
+        .find("function buildWireReq(")
+        .expect("end of buildCanonicalFetchRequest");
+    let canon_body = &shell[canon_start..canon_start + canon_end];
+    assert!(
+        canon_body.contains("if (rawAuthority.includes('@'))"),
+        "buildCanonicalFetchRequest must reject '@' in raw URL authority segment (catches empty userinfo like https://@host)"
+    );
+    assert!(
+        canon_body
+            .contains("if (!invalidReason && parsed && (parsed.username || parsed.password))"),
+        "buildCanonicalFetchRequest must reject parsed.username || parsed.password"
+    );
+    assert_eq!(
+        canon_body
+            .matches("invalidReason = 'userinfo not permitted in fetch URL';")
+            .count(),
+        2,
+        "both raw authority '@' and parsed userinfo checks must set the canonical userinfo invalidReason"
+    );
+
+    // 3. P2 #4: mediatedFetch short-circuits immediately on any sticky denial BEFORE brokerIssue,
+    //    resolveAndInjectCredentialHeaders, or baseFetch, and guards credFailure with first-error-wins.
+    let prior_check_pos = mf_body
+        .find("const priorFailure = brokerDenied")
+        .expect("sticky priorFailure check at start of mediatedFetch");
+    let broker_issue_pos = mf_body
+        .find("const issued = brokerIssue(opened, canonical.wireReq);")
+        .expect("brokerIssue");
+    let cred_inject_pos = mf_body
+        .find("const credInjected = await resolveAndInjectCredentialHeaders(")
+        .expect("resolveAndInjectCredentialHeaders");
+    let base_fetch_pos = mf_body
+        .find("const resp = await baseFetch(canonical.url, outboundInit);")
+        .expect("baseFetch");
+    assert!(
+        prior_check_pos < broker_issue_pos
+            && broker_issue_pos < cred_inject_pos
+            && cred_inject_pos < base_fetch_pos,
+        "sticky denial guard must execute at start of mediatedFetch before brokerIssue, credential injection, and baseFetch"
+    );
+    for flag in [
+        "brokerDenied",
+        "requestBudgetDenied",
+        "credFailure",
+        "budgetFailure",
+        "protocolFailure",
+        "evalFailure",
+    ] {
+        assert!(
+            mf_body[prior_check_pos..broker_issue_pos].contains(flag),
+            "priorFailure guard must include sticky flag `{flag}`"
+        );
+    }
+    assert_eq!(
+        mf_body.matches("if (!credFailure) {").count(),
+        2,
+        "both credFailure assignments (override and injection failure) must use first-error-wins guard"
+    );
+    assert!(
+        mf_body[cred_inject_pos..base_fetch_pos].contains("const stickyAfterCred = brokerDenied"),
+        "mediatedFetch must re-check sticky denial flags after async credential acquisition before baseFetch"
+    );
+
+    // 4. P3: Fail closed on empty allowedOrigins / allowedImageOrigins Sets, keep non-browser
+    //    localhost fallback strictly gated on typeof location === 'undefined', and gate syncHostView
+    //    on own-property host_ops + actorAllowedHostOps + detached deferral.
+    let res_url_start = shell
+        .find("function resolveResourceUrl(src, base, allowedOrigins = null)")
+        .expect("resolveResourceUrl");
+    let res_url_end = shell[res_url_start..]
+        .find("function hasUnsafeBasePath(raw)")
+        .expect("end of resolveResourceUrl");
+    let res_url_fn = &shell[res_url_start..res_url_start + res_url_end];
+    assert!(
+        res_url_fn.contains("if (allowedOrigins && !allowedOrigins.has(parsed.origin))"),
+        "resolveResourceUrl must fail closed when allowedOrigins is an empty Set"
+    );
+    assert!(
+        !res_url_fn.contains("allowedOrigins.size > 0"),
+        "resolveResourceUrl must not bypass allowlist when Set is empty"
+    );
+
+    let collect_start = shell
+        .find("function collectAllowedAssetOrigins(hostEnv, config)")
+        .expect("collectAllowedAssetOrigins");
+    let collect_end = shell[collect_start..]
+        .find("function collectAllowedImageOrigins(")
+        .expect("end of collectAllowedAssetOrigins");
+    let collect_fn = &shell[collect_start..collect_start + collect_end];
+    assert!(
+        collect_fn.contains(
+            "if (typeof location === 'undefined') {\n    allowed.add('http://localhost');"
+        ),
+        "collectAllowedAssetOrigins must add http://localhost only when typeof location === 'undefined'"
+    );
+    assert!(
+        collect_fn.contains("else if (location.origin && location.origin !== 'null') {\n    allowed.add(location.origin);"),
+        "collectAllowedAssetOrigins must exclude opaque 'null' origins"
+    );
+
+    let asset_base_start = shell
+        .find("function validateAssetBase(raw, allowedOrigins)")
+        .expect("validateAssetBase");
+    let asset_base_end = shell[asset_base_start..]
+        .find("async function loadBinaryResource(")
+        .expect("end of validateAssetBase");
+    let asset_base_fn = &shell[asset_base_start..asset_base_start + asset_base_end];
+    assert!(
+        asset_base_fn.contains("if (allowedOrigins && !allowedOrigins.has(parsed.origin))"),
+        "validateAssetBase must fail closed when allowedOrigins is an empty Set"
+    );
+    assert!(
+        !asset_base_fn.contains("allowedOrigins.size > 0"),
+        "validateAssetBase must not bypass allowlist when Set is empty"
+    );
+
+    let asset_url_start = shell
+        .find("function resolveAssetUrl(symbol)")
+        .expect("resolveAssetUrl");
+    let asset_url_end = shell[asset_url_start..]
+        .find("function applyInlineStyle(")
+        .expect("end of resolveAssetUrl");
+    let asset_url_fn = &shell[asset_url_start..asset_url_start + asset_url_end];
+    assert!(
+        asset_url_fn.contains(
+            "if (allowedImageOrigins && !allowedImageOrigins.has(resolved.origin)) return null;"
+        ),
+        "resolveAssetUrl must fail closed when allowedImageOrigins is an empty Set"
+    );
+    assert!(
+        !asset_url_fn.contains("allowedImageOrigins.size > 0"),
+        "resolveAssetUrl must not bypass allowlist when Set is empty"
+    );
+
+    let sync_hv_start = shell
+        .find("function syncHostView(nodeId, op, lid, argJson)")
+        .expect("syncHostView");
+    let sync_hv_end = shell[sync_hv_start..]
+        .find("function encodeDomEvent(")
+        .expect("end of syncHostView");
+    let sync_hv_fn = &shell[sync_hv_start..sync_hv_start + sync_hv_end];
+    assert!(
+        sync_hv_fn.contains("const actorIdx = nodeActorIdx(el);"),
+        "syncHostView must resolve the node's owning actorIdx"
+    );
+    assert!(
+        sync_hv_fn.contains("if (actorIdx < 0) {")
+            && sync_hv_fn.contains(
+                "activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson));"
+            ),
+        "syncHostView must defer detached nodes via activePendingDomSync until attached to actor root"
+    );
+    assert!(
+        sync_hv_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "syncHostView must gate on actor_host_ops / explicit grants"
+    );
+    assert!(
+        sync_hv_fn.contains("actorAllowedHostOps(actorIdx).includes(op)"),
+        "syncHostView must check actorAllowedHostOps(actorIdx).includes(op)"
+    );
+    assert!(
+        sync_hv_fn.contains("Object.prototype.hasOwnProperty.call(config.host_ops, op)"),
+        "syncHostView must use own-property lookup on config.host_ops"
+    );
+    assert!(
+        !sync_hv_fn.contains("hostOp ? hostOp.adapter : op"),
+        "syncHostView must NOT fall back to raw op string as adapter name"
+    );
+}
+
+#[test]
+fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_and_swap_cleanup() {
+    let shell = strip_js_comments(&wodget::backends::wasm::dom_shell::emit_all_unminified());
+
+    // Emit minified too so Oxc parses & minifies every Round-4 edit with zero errors.
+    let minified = wodget::backends::wasm::dom_shell::emit_all();
+    assert!(!minified.is_empty());
+
+    // 1. P1 #1: buildCanonicalFetchRequest rejects '%' in path segments (parity with
+    //    is_safe_wire_path_segment) AND checks parsedSegs for empty/dot segments and
+    //    exact segment-by-segment equality so WHATWG normalization (e.g. /v1/%2e -> /v1/)
+    //    cannot smuggle past a GET /v1/{id} broker rule.
+    let canon_start = shell
+        .find("function buildCanonicalFetchRequest(")
+        .expect("buildCanonicalFetchRequest");
+    let canon_end = shell[canon_start..]
+        .find("function buildWireReq(")
+        .expect("end of buildCanonicalFetchRequest");
+    let canon_body = &shell[canon_start..canon_start + canon_end];
+    assert!(
+        canon_body.contains(
+            "s === '' || s === '.' || s === '..' || s.includes('\\\\') || s.includes('%')"
+        ),
+        "buildCanonicalFetchRequest must reject empty, dot, backslash, and '%' path segments"
+    );
+    assert!(
+        canon_body.contains("parsedSegs.length !== segs.length"),
+        "buildCanonicalFetchRequest must compare parsedSegs.length against segs.length"
+    );
+    assert!(
+        canon_body
+            .contains("parsedSegs.some((s, i) => !s || s === '.' || s === '..' || s !== segs[i])"),
+        "buildCanonicalFetchRequest must reject empty/dot segments and any segment-by-segment divergence in parsedSegs"
+    );
+
+    // 2. P2 #1: syncExternalLink aligns both click and sync call sites with syncHostView,
+    //    syncRouteHref, runEffect, and hydrate.rs (explicit grants + own-property lookup).
+    let ext_start = shell
+        .find("function syncExternalLink(el)")
+        .expect("syncExternalLink");
+    let ext_end = shell[ext_start..]
+        .find("let dragSession = null;")
+        .expect("end of syncExternalLink");
+    let ext_fn = &shell[ext_start..ext_start + ext_end];
+    assert_eq!(
+        ext_fn
+            .matches("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op)")
+            .count(),
+        2,
+        "syncExternalLink must gate both click and sync paths on (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op)"
+    );
+    assert_eq!(
+        ext_fn
+            .matches("Object.prototype.hasOwnProperty.call(config.host_ops, op)")
+            .count(),
+        2,
+        "syncExternalLink must use own-property lookup on config.host_ops in both click and sync paths"
+    );
+
+    // 3. P3a: validateApplicationBase rejects absolute URLs when location.origin === 'null'
+    //    (opaque-origin iframe).
+    let app_base_start = shell
+        .find("function validateApplicationBase(raw)")
+        .expect("validateApplicationBase");
+    let app_base_end = shell[app_base_start..]
+        .find("function validateAssetBase(raw, allowedOrigins)")
+        .expect("end of validateApplicationBase");
+    let app_base_fn = &shell[app_base_start..app_base_start + app_base_end];
+    assert!(
+        app_base_fn.contains(
+            "typeof location !== 'undefined' && location.origin === 'null' && /^[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\//.test(raw)"
+        ),
+        "validateApplicationBase must reject absolute URLs under opaque 'null' location.origin"
+    );
+
+    // 4. P3b: hasUnsafeBasePath inspects raw authority between schemeMatch[0].length and first '/'
+    //    and rejects '@' (catching empty userinfo like https://@host/... that new URL strips).
+    let unsafe_base_start = shell
+        .find("function hasUnsafeBasePath(raw)")
+        .expect("hasUnsafeBasePath");
+    let unsafe_base_end = shell[unsafe_base_start..]
+        .find("function collectAllowedAssetOrigins(")
+        .expect("end of hasUnsafeBasePath");
+    let unsafe_base_fn = &shell[unsafe_base_start..unsafe_base_start + unsafe_base_end];
+    assert!(
+        unsafe_base_fn.contains("const rawAuthority = slashIdx === -1")
+            && unsafe_base_fn.contains("if (rawAuthority.includes('@')) return true;"),
+        "hasUnsafeBasePath must reject '@' in raw URL authority (catches empty userinfo like https://@host/...)"
+    );
+
+    // 5. P3d: runPreHydrationContextCheck clears matching template[data-wodget-swap] and
+    //    meta[data-wodget-swap-end] elements alongside clearReplayScripts on stale context.
+    let clear_swap_start = shell
+        .find("function clearSwapTemplates(domPrefix)")
+        .expect("clearSwapTemplates");
+    let clear_swap_end = shell[clear_swap_start..]
+        .find("function collectReplayEntries(domPrefix)")
+        .expect("end of clearSwapTemplates");
+    let clear_swap_fn = &shell[clear_swap_start..clear_swap_start + clear_swap_end];
+    assert!(
+        clear_swap_fn.contains(
+            "document.querySelectorAll('template[data-wodget-swap], meta[data-wodget-swap-end]')"
+        ),
+        "clearSwapTemplates must query both template[data-wodget-swap] and meta[data-wodget-swap-end]"
+    );
+    assert!(
+        clear_swap_fn.contains("if (p) return Boolean(domPrefix) && p === domPrefix;")
+            && clear_swap_fn
+                .contains("return !domPrefix || rootEl === document.getElementById('app');"),
+        "clearSwapTemplates must scope removal to matching domPrefix or unscoped templates when !domPrefix"
+    );
+    assert!(
+        clear_swap_fn.contains("if (matchesPrefix(el)) el.remove();"),
+        "clearSwapTemplates must remove matching swap templates and sentinels"
+    );
+
+    let ctx_start = shell
+        .find("async function runPreHydrationContextCheck(domPrefix)")
+        .expect("runPreHydrationContextCheck");
+    let ctx_end = shell[ctx_start..]
+        .find("if (rootEl.dataset.wodgetSsr === 'true')")
+        .expect("end of runPreHydrationContextCheck");
+    let ctx_fn = &shell[ctx_start..ctx_start + ctx_end];
+    let replay_pos = ctx_fn
+        .find("clearReplayScripts(domPrefix);")
+        .expect("clearReplayScripts in runPreHydrationContextCheck");
+    let swap_pos = ctx_fn
+        .find("clearSwapTemplates(domPrefix);")
+        .expect("clearSwapTemplates in runPreHydrationContextCheck");
+    assert!(
+        swap_pos > replay_pos,
+        "runPreHydrationContextCheck must call clearSwapTemplates(domPrefix) alongside clearReplayScripts(domPrefix)"
+    );
 }

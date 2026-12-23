@@ -201,7 +201,7 @@ pub fn join_base_path(base_path: &str, rel_path: &str) -> String {
     while let Some(stripped) = rel.strip_prefix("./") {
         rel = stripped;
     }
-    let rel = rel.trim_start_matches('/');
+    let rel = rel.trim_start_matches(['/', '\\']);
     if rel.is_empty() {
         if trim_base.is_empty() {
             "/".to_owned()
@@ -666,7 +666,15 @@ fn write_node(
                     get_attr_ci(attrs, "data-route-op"),
                     get_attr_ci(attrs, "data-route-arg"),
                 ) {
-                    ctx.route_ops
+                    let route_ops = if !ctx.actor_route_ops.is_empty() {
+                        ctx.actor_route_ops
+                            .get(actor_idx)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[])
+                    } else {
+                        ctx.route_ops.as_slice()
+                    };
+                    route_ops
                         .iter()
                         .find(|op| op.op_name == route_op_name)
                         .and_then(|op| format_route_url(&ctx.base_path, &op.cfg_json, route_arg))
@@ -716,8 +724,15 @@ fn write_node(
                 }
                 if !*is_svg && tag.eq_ignore_ascii_case("img") && name.eq_ignore_ascii_case("src") {
                     if let Some((_, asset_path)) = ctx.assets.iter().find(|(sym, _)| sym == value) {
-                        let resolved = join_base_path(&ctx.base_path, asset_path);
-                        w.write_attr("src", &resolved);
+                        if asset_path.starts_with('/')
+                            && !asset_path.starts_with("//")
+                            && !asset_path.starts_with("/\\")
+                        {
+                            w.write_attr("src", asset_path);
+                        } else {
+                            let resolved = join_base_path(&ctx.base_path, asset_path);
+                            w.write_attr("src", &resolved);
+                        }
                     } else {
                         w.write_attr("src", value);
                     }
@@ -918,5 +933,165 @@ fn write_node(
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::FlatMap;
+
+    fn img_node(node_id: u32, src: &str, alt: &str) -> LiveNode {
+        LiveNode::Element {
+            node_id,
+            tag: "img".to_owned(),
+            is_svg: false,
+            control_id: None,
+            attrs: FlatMap::from_unsorted(vec![
+                ("src".to_owned(), src.to_owned()),
+                ("alt".to_owned(), alt.to_owned()),
+            ]),
+            props: FlatMap::new(),
+            listeners: FlatMap::new(),
+            dialog_open: None,
+            popover_open: None,
+            observe_snapshot: None,
+            host: None,
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn img_src_resolves_relative_and_preserves_explicit_root_relative_asset_urls() {
+        let ctx = SsrContext {
+            base_path: "/app".to_owned(),
+            profile: "web-uix-1".to_owned(),
+            assets: vec![
+                ("rel_logo".to_owned(), "assets/logo.png".to_owned()),
+                (
+                    "root_rel_logo".to_owned(),
+                    "/static/v1/assets/logo.png".to_owned(),
+                ),
+                (
+                    "proto_rel_logo".to_owned(),
+                    "//cdn.example.invalid/logo.png".to_owned(),
+                ),
+                (
+                    "backslash_proto_rel_logo".to_owned(),
+                    r"/\evil.test/x.png".to_owned(),
+                ),
+            ],
+            ..SsrContext::default()
+        };
+
+        let nodes = vec![
+            img_node(1, "rel_logo", "Relative"),
+            img_node(2, "root_rel_logo", "RootRelative"),
+            img_node(3, "proto_rel_logo", "ProtoRelative"),
+            img_node(4, "backslash_proto_rel_logo", "BackslashProtoRelative"),
+        ];
+
+        let html = render_live_nodes(&nodes, 0, &ctx).expect("render img nodes");
+        assert_eq!(
+            html,
+            concat!(
+                r#"<img alt="Relative" src="/app/assets/logo.png">"#,
+                r#"<img alt="RootRelative" src="/static/v1/assets/logo.png">"#,
+                r#"<img alt="ProtoRelative" src="/app/cdn.example.invalid/logo.png">"#,
+                r#"<img alt="BackslashProtoRelative" src="/app/evil.test/x.png">"#,
+            )
+        );
+
+        let root_ctx = SsrContext {
+            base_path: "/".to_owned(),
+            ..ctx
+        };
+        let root_html = render_live_nodes(
+            &[img_node(5, "backslash_proto_rel_logo", "RootBackslash")],
+            0,
+            &root_ctx,
+        )
+        .expect("render root base backslash img");
+        assert_eq!(
+            root_html,
+            r#"<img alt="RootBackslash" src="/evil.test/x.png">"#,
+        );
+    }
+
+    #[test]
+    fn actor_route_ops_are_strictly_scoped_per_actor_without_global_fallback() {
+        use crate::ir_bin::{SsrRouteOp, decode_ssr_context, encode_ssr_context};
+
+        let link = LiveNode::Element {
+            node_id: 1,
+            tag: "a".to_owned(),
+            is_svg: false,
+            control_id: None,
+            attrs: FlatMap::from_unsorted(vec![
+                ("data-route-op".to_owned(), "push_route".to_owned()),
+                (
+                    "data-route-arg".to_owned(),
+                    r#"{"tag":"Detail","value":{"id":"42"}}"#.to_owned(),
+                ),
+            ]),
+            props: FlatMap::new(),
+            listeners: FlatMap::new(),
+            dialog_open: None,
+            popover_open: None,
+            observe_snapshot: None,
+            host: None,
+            children: Vec::new(),
+        };
+        let route_op = SsrRouteOp {
+            op_name: "push_route".to_owned(),
+            cfg_json: r#"{"routes":{"Detail":{"path":"/items/:id"}}}"#.to_owned(),
+        };
+
+        // When `actor_route_ops` is populated, lookup is strictly per-actor and
+        // MUST NOT fall back to `ctx.route_ops` even if `ctx.route_ops` is non-empty.
+        let scoped_ctx = SsrContext {
+            base_path: "/app".to_owned(),
+            profile: "web-uix-1".to_owned(),
+            route_ops: vec![route_op.clone()],
+            actor_route_ops: vec![vec![route_op.clone()], Vec::new()],
+            ..SsrContext::default()
+        };
+        let encoded = encode_ssr_context(&scoped_ctx);
+        assert_eq!(decode_ssr_context(&encoded), Ok(scoped_ctx.clone()));
+
+        let actor0_html = render_live_nodes(std::slice::from_ref(&link), 0, &scoped_ctx).unwrap();
+        assert!(
+            actor0_html.contains(r#"href="/app/items/42""#),
+            "authorized actor 0 should get formatted href, got: {actor0_html}"
+        );
+        let actor1_html = render_live_nodes(std::slice::from_ref(&link), 1, &scoped_ctx).unwrap();
+        assert!(
+            !actor1_html.contains("href="),
+            "unauthorized actor 1 must NOT get href or fall back to route_ops, got: {actor1_html}"
+        );
+        let actor2_html = render_live_nodes(std::slice::from_ref(&link), 2, &scoped_ctx).unwrap();
+        assert!(
+            !actor2_html.contains("href="),
+            "out-of-range actor 2 must NOT fall back to route_ops, got: {actor2_html}"
+        );
+
+        // Legacy callers with empty `actor_route_ops` still resolve via `ctx.route_ops`,
+        // and legacy 5-field wire payloads decode cleanly with empty `actor_route_ops`.
+        let legacy_ctx = SsrContext {
+            base_path: "/app".to_owned(),
+            profile: "web-uix-1".to_owned(),
+            route_ops: vec![route_op],
+            actor_route_ops: Vec::new(),
+            ..SsrContext::default()
+        };
+        let legacy_encoded = encode_ssr_context(&legacy_ctx);
+        // Strip the trailing 4-byte empty `actor_route_ops` count to simulate a v1 5-field buffer.
+        let legacy_v1_bytes = &legacy_encoded[..legacy_encoded.len() - 4];
+        assert_eq!(decode_ssr_context(legacy_v1_bytes), Ok(legacy_ctx.clone()));
+        let legacy_html = render_live_nodes(std::slice::from_ref(&link), 1, &legacy_ctx).unwrap();
+        assert!(
+            legacy_html.contains(r#"href="/app/items/42""#),
+            "legacy empty actor_route_ops should fall back to route_ops, got: {legacy_html}"
+        );
     }
 }

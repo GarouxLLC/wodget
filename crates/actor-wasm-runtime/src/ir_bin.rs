@@ -780,6 +780,7 @@ pub struct SsrContext {
     pub assets: Vec<(String, String)>,
     pub route_ops: Vec<SsrRouteOp>,
     pub actor_external_ops: Vec<Vec<SsrActorExternalOp>>,
+    pub actor_route_ops: Vec<Vec<SsrRouteOp>>,
 }
 
 impl SsrContext {
@@ -790,6 +791,7 @@ impl SsrContext {
             assets: Vec::new(),
             route_ops: Vec::new(),
             actor_external_ops: Vec::new(),
+            actor_route_ops: Vec::new(),
         }
     }
 }
@@ -2133,6 +2135,18 @@ pub fn decode_ssr_context(bytes: &[u8]) -> Result<SsrContext, i32> {
             })
         })
     })?;
+    let actor_route_ops = if d.remaining() > 0 {
+        d.read_vec(MAX_VEC_LEN, |d| {
+            d.read_vec(MAX_VEC_LEN, |d2| {
+                Ok(SsrRouteOp {
+                    op_name: d2.read_str()?,
+                    cfg_json: d2.read_str()?,
+                })
+            })
+        })?
+    } else {
+        Vec::new()
+    };
     d.finish()?;
     Ok(SsrContext {
         base_path,
@@ -2140,6 +2154,7 @@ pub fn decode_ssr_context(bytes: &[u8]) -> Result<SsrContext, i32> {
         assets,
         route_ops,
         actor_external_ops,
+        actor_route_ops,
     })
 }
 
@@ -3337,6 +3352,12 @@ pub mod encode {
             e.write_vec(actor_ops, |e2, op| {
                 e2.write_str(&op.op_name);
                 e2.write_vec(&op.allowed_hosts, |e3, host| e3.write_str(host));
+            });
+        });
+        e.write_vec(&ctx.actor_route_ops, |e, actor_ops| {
+            e.write_vec(actor_ops, |e2, op| {
+                e2.write_str(&op.op_name);
+                e2.write_str(&op.cfg_json);
             });
         });
         e.into_bytes()

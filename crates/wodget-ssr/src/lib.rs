@@ -48,8 +48,9 @@ pub use engine::{ActorEngine, BrokerEngine, InProcessActorEngine, InProcessBroke
 pub use host::{
     AsyncSsrCredentialMode, AsyncSsrCredentialProvider, ClosureCredentialProvider,
     ResourceAdmissionHook, SsrCredentialError, SsrCredentialMap, SsrCredentialMode,
-    SsrCredentialProvider, SsrCredentialRequest, SsrHostContext, SsrPageOptions,
-    SsrResourceAdmission, SsrResourceAdmissionRequest, SyncCredentialProviderAdapter,
+    SsrCredentialModeKind, SsrCredentialProvider, SsrCredentialRequest, SsrHostContext,
+    SsrPageOptions, SsrResourceAdmission, SsrResourceAdmissionRequest,
+    SyncCredentialProviderAdapter,
 };
 pub use http::{
     ApiResponse, ChunkedWriter, FixtureApiHandler, HostContextFactory, HttpApiHandler,
@@ -58,8 +59,9 @@ pub use http::{
 };
 pub use stream::{
     PreparedBundle, PrerenderedPage, ServedAsset, SsrBundle, SsrContextValidator, SsrRequest,
-    SsrStreamReport, build_ssr_context, build_wasm_csp, is_valid_csp_origin, next_dom_prefix,
-    parse_route_url, prerender_route, safe_root_wasm_filename, stream_page, stream_page_prepared,
+    SsrStreamReport, build_ssr_context, build_wasm_csp, build_wasm_csp_with_asset_origins,
+    is_valid_csp_origin, next_dom_prefix, parse_route_url, prerender_route,
+    safe_root_wasm_filename, stream_page, stream_page_prepared,
 };
 pub use transport::{
     ClosureHttpSsrTransport, ClosureSsrTransport, DeferringSsrTransport, FixtureSsrTransport,

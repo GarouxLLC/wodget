@@ -1,16 +1,18 @@
 //! Executor-agnostic asynchronous embedded streaming SSR (`stream_page_async`
 //! and `stream_page_prepared_async`).
 //!
-//! Zero mandatory Tokio/Axum dependencies: built exclusively on `std::future::Future`,
-//! `std::pin::Pin`, and `std::task` so Tokio, Axum, async-std, smol, or minimal
-//! single-threaded test executors can `.await` it natively.
+//! Zero mandatory async-runtime or web-framework dependencies: built exclusively
+//! on `std::future::Future`, `std::pin::Pin`, and `std::task` so any async
+//! runtime, HTTP server framework, or minimal single-threaded test executor can
+//! `.await` it natively.
 //!
 //! Enforces every SSR security and determinism invariant:
 //! - Fresh per-request isolated actor and broker state.
 //! - Immediate Chunk 1 HTML shell flush before awaiting queries.
 //! - Concurrent polling of active queries with per-render and process-wide
 //!   non-blocking [`SsrConcurrencyLimiter`] permits.
-//! - Bounded output backpressure via [`AsyncSsrOutput`] and [`BoundedChunkChannel`].
+//! - Bounded output backpressure via [`AsyncSsrOutput`],
+//!   [`bounded_chunk_channel`], and [`BoundedChunkSender`].
 //! - Wakeable [`SsrCancellationToken`] propagation on disconnect, render timeout,
 //!   actor cancel intent, or host context invalidation.
 //! - Post-broker host credential injection ([`AsyncSsrCredentialMode`]),
@@ -31,18 +33,21 @@ use crate::{
     },
     engine::{ActorEngine, BrokerEngine, InProcessActorEngine, InProcessBrokerEngine},
     host::{
-        AsyncSsrCredentialMode, AsyncSsrCredentialProvider, SsrCredentialMode,
+        AsyncSsrCredentialMode, AsyncSsrCredentialProvider, SsrCredentialModeKind,
         SsrCredentialRequest, SsrHostContext, SsrPageOptions, SsrResourceAdmission,
-        SsrResourceAdmissionRequest, validate_and_prepare_credential_headers,
+        SsrResourceAdmissionRequest, prevalidate_credential_route,
+        validate_and_prepare_credential_headers,
     },
     stream::{
         MAX_SSR_DEADLINE_MS, MAX_SSR_REPLAY_STEPS_CRATE, OpenedBrokerCall, PreparedBundle,
-        ReplayEntry, SsrBundle, SsrRequest, SsrStreamReport, build_canonical_query_request,
-        build_ssr_context_for_bases, clamp_remaining_budget, finalize_trusted_host_outcome,
+        ReplayEntry, SsrBundle, SsrRequest, SsrStreamReport, admit_error_replay,
+        build_canonical_query_request, build_ssr_context_for_bases, clamp_remaining_budget,
+        deliver_denied_effect, deliver_error_effect, finalize_trusted_host_outcome,
         find_actor_grant, find_approved_cap, find_approved_trust, format_final_chunk,
         format_shell_chunk, format_update_chunk_string, is_actor_host_op_authorized,
         is_safe_dom_prefix, is_ssr_deferred_host_adapter, parse_route_url, resolve_actor_name,
-        resolve_binding_name, route_response_limit, validate_wir_header,
+        resolve_binding_name, resolve_page_csp, route_response_limit,
+        serialized_replay_entries_bytes, validate_wir_header,
     },
     transport::{
         SsrHttpOutcome, SsrHttpRequest, SsrHttpResponse, SsrQueryOutcome, SsrQueryRequest,
@@ -90,13 +95,15 @@ const DEFAULT_MAX_ASYNC_CONCURRENCY: usize = 16;
 
 struct TimerEntry {
     deadline: Instant,
-    id: u64,
-    waker: Waker,
+    slot_id: u64,
+    generation: u64,
 }
 
 impl PartialEq for TimerEntry {
     fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.id == other.id
+        self.deadline == other.deadline
+            && self.slot_id == other.slot_id
+            && self.generation == other.generation
     }
 }
 
@@ -112,95 +119,195 @@ impl Ord for TimerEntry {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.deadline
             .cmp(&other.deadline)
-            .then_with(|| self.id.cmp(&other.id))
+            .then_with(|| self.slot_id.cmp(&other.slot_id))
+            .then_with(|| self.generation.cmp(&other.generation))
     }
 }
 
+struct TimerWheelState {
+    heap: BinaryHeap<Reverse<TimerEntry>>,
+    active_slots: BTreeMap<u64, (Instant, u64, Waker)>,
+}
+
 struct TimerWheel {
-    heap: Mutex<BinaryHeap<Reverse<TimerEntry>>>,
+    state: Mutex<TimerWheelState>,
     cv: Condvar,
-    next_id: AtomicU64,
+    next_slot_id: AtomicU64,
+    next_generation: AtomicU64,
+    thread_started: AtomicBool,
+}
+
+fn prune_stale_heap_entries(state: &mut TimerWheelState) {
+    let threshold = state
+        .active_slots
+        .len()
+        .saturating_mul(2)
+        .saturating_add(64);
+    if state.heap.len() > threshold {
+        let active = &state.active_slots;
+        state.heap.retain(|Reverse(entry)| {
+            active
+                .get(&entry.slot_id)
+                .is_some_and(|(_, active_gen, _)| *active_gen == entry.generation)
+        });
+    }
+}
+
+fn ensure_timer_thread_running(wheel: &'static TimerWheel) -> bool {
+    if wheel.thread_started.load(Ordering::Acquire) {
+        return true;
+    }
+    let _spawn_guard = match wheel.state.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    if wheel.thread_started.load(Ordering::Acquire) {
+        return true;
+    }
+    let spawned = thread::Builder::new()
+        .name("wodget-ssr-timer".to_owned())
+        .spawn(move || {
+            let w = global_timer_wheel();
+            let mut guard = match w.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            loop {
+                let now = Instant::now();
+                let mut due = Vec::new();
+                while let Some(Reverse(top)) = guard.heap.peek() {
+                    if top.deadline <= now {
+                        if let Some(Reverse(entry)) = guard.heap.pop()
+                            && guard
+                                .active_slots
+                                .get(&entry.slot_id)
+                                .is_some_and(|(_, active_gen, _)| *active_gen == entry.generation)
+                            && let Some((_, _, waker)) = guard.active_slots.remove(&entry.slot_id)
+                        {
+                            due.push(waker);
+                        }
+                    } else {
+                        // Discard superseded/cancelled entries sitting at the top of the heap.
+                        let is_active = guard
+                            .active_slots
+                            .get(&top.slot_id)
+                            .is_some_and(|(_, active_gen, _)| *active_gen == top.generation);
+                        if !is_active {
+                            let _ = guard.heap.pop();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                prune_stale_heap_entries(&mut guard);
+                if !due.is_empty() {
+                    drop(guard);
+                    for waker in due {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                            waker.wake();
+                        }));
+                    }
+                    guard = match w.state.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    continue;
+                }
+                let next_wait = guard
+                    .heap
+                    .peek()
+                    .map(|Reverse(top)| top.deadline.saturating_duration_since(Instant::now()));
+                guard = match next_wait {
+                    Some(dur) if !dur.is_zero() => match w.cv.wait_timeout(guard, dur) {
+                        Ok((g, _)) => g,
+                        Err(e) => e.into_inner().0,
+                    },
+                    Some(_) => guard,
+                    None => match w.cv.wait(guard) {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    },
+                };
+            }
+        });
+    if spawned.is_err() {
+        return false;
+    }
+    wheel.thread_started.store(true, Ordering::Release);
+    true
 }
 
 fn global_timer_wheel() -> &'static TimerWheel {
     static WHEEL: OnceLock<TimerWheel> = OnceLock::new();
-    WHEEL.get_or_init(|| {
-        let wheel = TimerWheel {
-            heap: Mutex::new(BinaryHeap::new()),
-            cv: Condvar::new(),
-            next_id: AtomicU64::new(1),
-        };
-        let _ = thread::Builder::new()
-            .name("wodget-ssr-timer".to_owned())
-            .spawn(move || {
-                let w = global_timer_wheel();
-                let mut guard = match w.heap.lock() {
-                    Ok(g) => g,
-                    Err(e) => e.into_inner(),
-                };
-                loop {
-                    let now = Instant::now();
-                    let mut due = Vec::new();
-                    while let Some(Reverse(top)) = guard.peek() {
-                        if top.deadline <= now {
-                            if let Some(Reverse(entry)) = guard.pop() {
-                                due.push(entry.waker);
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    if !due.is_empty() {
-                        drop(guard);
-                        for waker in due {
-                            waker.wake();
-                        }
-                        guard = match w.heap.lock() {
-                            Ok(g) => g,
-                            Err(e) => e.into_inner(),
-                        };
-                        continue;
-                    }
-                    let next_wait = guard.peek().map(|Reverse(top)| {
-                        top.deadline.saturating_duration_since(Instant::now())
-                    });
-                    guard = match next_wait {
-                        Some(dur) if !dur.is_zero() => match w.cv.wait_timeout(guard, dur) {
-                            Ok((g, _)) => g,
-                            Err(e) => e.into_inner().0,
-                        },
-                        Some(_) => guard,
-                        None => match w.cv.wait(guard) {
-                            Ok(g) => g,
-                            Err(e) => e.into_inner(),
-                        },
-                    };
-                }
-            });
-        wheel
-    })
+    let wheel = WHEEL.get_or_init(|| TimerWheel {
+        state: Mutex::new(TimerWheelState {
+            heap: BinaryHeap::new(),
+            active_slots: BTreeMap::new(),
+        }),
+        cv: Condvar::new(),
+        next_slot_id: AtomicU64::new(1),
+        next_generation: AtomicU64::new(1),
+        thread_started: AtomicBool::new(false),
+    });
+    let _ = ensure_timer_thread_running(wheel);
+    wheel
 }
 
-fn schedule_deadline_wake(deadline: Instant, waker: &Waker) {
+fn allocate_timer_slot() -> u64 {
+    global_timer_wheel()
+        .next_slot_id
+        .fetch_add(1, Ordering::Relaxed)
+}
+
+fn cancel_timer_slot(slot_id: u64) {
+    let wheel = global_timer_wheel();
+    let mut guard = match wheel.state.lock() {
+        Ok(g) => g,
+        Err(e) => e.into_inner(),
+    };
+    guard.active_slots.remove(&slot_id);
+    prune_stale_heap_entries(&mut guard);
+}
+
+fn schedule_deadline_wake_slot(slot_id: u64, deadline: Instant, waker: &Waker) {
     let now = Instant::now();
     if deadline <= now {
+        cancel_timer_slot(slot_id);
         waker.wake_by_ref();
         return;
     }
     let wheel = global_timer_wheel();
-    let id = wheel.next_id.fetch_add(1, Ordering::Relaxed);
-    let mut guard = match wheel.heap.lock() {
+    if !ensure_timer_thread_running(wheel) {
+        // Fallback if OS thread creation failed: never panic or hang silently.
+        waker.wake_by_ref();
+        return;
+    }
+    let mut guard = match wheel.state.lock() {
         Ok(g) => g,
         Err(e) => e.into_inner(),
     };
+    if let Some((existing_deadline, _, existing_waker)) = guard.active_slots.get_mut(&slot_id)
+        && *existing_deadline == deadline
+    {
+        if !existing_waker.will_wake(waker) {
+            *existing_waker = waker.clone();
+        }
+        return;
+    }
+    let generation = wheel.next_generation.fetch_add(1, Ordering::Relaxed);
     let should_notify = guard
+        .heap
         .peek()
         .is_none_or(|Reverse(top)| deadline < top.deadline);
-    guard.push(Reverse(TimerEntry {
+    guard
+        .active_slots
+        .insert(slot_id, (deadline, generation, waker.clone()));
+    guard.heap.push(Reverse(TimerEntry {
         deadline,
-        id,
-        waker: waker.clone(),
+        slot_id,
+        generation,
     }));
+    prune_stale_heap_entries(&mut guard);
     if should_notify {
         wheel.cv.notify_one();
     }
@@ -212,7 +319,8 @@ fn schedule_deadline_wake(deadline: Instant, waker: &Waker) {
 
 struct CancellationInner {
     cancelled: AtomicBool,
-    wakers: Mutex<Vec<Waker>>,
+    next_id: AtomicU64,
+    wakers: Mutex<BTreeMap<u64, Waker>>,
 }
 
 /// Cloneable, wakeable cancellation token propagated to async transports,
@@ -242,7 +350,8 @@ impl SsrCancellationToken {
         Self {
             inner: Arc::new(CancellationInner {
                 cancelled: AtomicBool::new(false),
-                wakers: Mutex::new(Vec::new()),
+                next_id: AtomicU64::new(1),
+                wakers: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -257,8 +366,10 @@ impl SsrCancellationToken {
                 };
                 std::mem::take(&mut *guard)
             };
-            for waker in wakers {
-                waker.wake();
+            for (_, waker) in wakers {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    waker.wake();
+                }));
             }
         }
     }
@@ -283,15 +394,68 @@ impl SsrCancellationToken {
             waker.wake_by_ref();
             return;
         }
-        if !guard.iter().any(|w| w.will_wake(waker)) {
-            guard.push(waker.clone());
+        if !guard.values().any(|w| w.will_wake(waker)) {
+            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+            guard.insert(id, waker.clone());
         }
+    }
+
+    /// Registers or updates `waker` under a monotonic handle ID so callers can
+    /// remove it via [`Self::unregister_waker`] on drop without leaking wakers
+    /// on long-lived shared tokens.
+    pub fn register_waker_id(&self, existing_id: Option<u64>, waker: &Waker) -> Option<u64> {
+        if self.is_cancelled() {
+            waker.wake_by_ref();
+            return None;
+        }
+        let mut guard = match self.inner.wakers.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if self.is_cancelled() {
+            drop(guard);
+            waker.wake_by_ref();
+            return None;
+        }
+        if let Some(id) = existing_id {
+            if let Some(slot) = guard.get_mut(&id) {
+                if !slot.will_wake(waker) {
+                    *slot = waker.clone();
+                }
+            } else {
+                guard.insert(id, waker.clone());
+            }
+            Some(id)
+        } else {
+            let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+            guard.insert(id, waker.clone());
+            Some(id)
+        }
+    }
+
+    /// Removes a previously registered waker handle returned by [`Self::register_waker_id`].
+    pub fn unregister_waker(&self, id: u64) {
+        let mut guard = match self.inner.wakers.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.remove(&id);
+    }
+
+    /// Returns the number of currently registered wakers (for diagnostics and tests).
+    pub fn registered_waker_count(&self) -> usize {
+        let guard = match self.inner.wakers.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.len()
     }
 
     /// Returns a future that resolves once [`Self::cancel`] has been called.
     pub fn cancelled(&self) -> CancelledFuture {
         CancelledFuture {
             token: self.clone(),
+            waker_id: None,
         }
     }
 }
@@ -299,20 +463,36 @@ impl SsrCancellationToken {
 /// Future returned by [`SsrCancellationToken::cancelled`].
 pub struct CancelledFuture {
     token: SsrCancellationToken,
+    waker_id: Option<u64>,
 }
 
 impl Future for CancelledFuture {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        if self.token.is_cancelled() {
+        let this = self.get_mut();
+        if this.token.is_cancelled() {
+            if let Some(id) = this.waker_id.take() {
+                this.token.unregister_waker(id);
+            }
             return Poll::Ready(());
         }
-        self.token.register_waker(cx.waker());
-        if self.token.is_cancelled() {
+        this.waker_id = this.token.register_waker_id(this.waker_id, cx.waker());
+        if this.token.is_cancelled() {
+            if let Some(id) = this.waker_id.take() {
+                this.token.unregister_waker(id);
+            }
             Poll::Ready(())
         } else {
             Poll::Pending
+        }
+    }
+}
+
+impl Drop for CancelledFuture {
+    fn drop(&mut self) {
+        if let Some(id) = self.waker_id.take() {
+            self.token.unregister_waker(id);
         }
     }
 }
@@ -399,14 +579,12 @@ impl SsrConcurrencyLimiter {
 
     /// Asynchronously awaits a concurrency permit, returning `None` immediately
     /// if `cancel` is triggered while waiting.
-    pub fn acquire_async(
-        self: &Arc<Self>,
-        cancel: SsrCancellationToken,
-    ) -> AcquirePermitFuture {
+    pub fn acquire_async(self: &Arc<Self>, cancel: SsrCancellationToken) -> AcquirePermitFuture {
         AcquirePermitFuture {
             limiter: Arc::clone(self),
             cancel,
             waiter_id: None,
+            cancel_waker_id: None,
         }
     }
 
@@ -421,7 +599,34 @@ impl SsrConcurrencyLimiter {
             guard.waiters.pop_front().map(|(_, w)| w)
         };
         if let Some(waker) = next_waker {
-            waker.wake();
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                waker.wake();
+            }));
+        }
+    }
+
+    fn cancel_waiter(&self, id: u64) {
+        let next_waker = {
+            let mut guard = match self.state.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            let before = guard.waiters.len();
+            guard.waiters.retain(|(wid, _)| *wid != id);
+            let was_still_queued = guard.waiters.len() < before;
+            // If `release()` already popped this waiter and woke it, and this
+            // waiter was cancelled or dropped before polling again to claim the
+            // permit, forward the wakeup to the next waiter so no permit is lost!
+            if !was_still_queued && guard.available > 0 {
+                guard.waiters.pop_front().map(|(_, w)| w)
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = next_waker {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                waker.wake();
+            }));
         }
     }
 }
@@ -431,6 +636,7 @@ pub struct AcquirePermitFuture {
     limiter: Arc<SsrConcurrencyLimiter>,
     cancel: SsrCancellationToken,
     waiter_id: Option<u64>,
+    cancel_waker_id: Option<u64>,
 }
 
 impl Future for AcquirePermitFuture {
@@ -439,6 +645,12 @@ impl Future for AcquirePermitFuture {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.cancel.is_cancelled() {
+            if let Some(cid) = this.cancel_waker_id.take() {
+                this.cancel.unregister_waker(cid);
+            }
+            if let Some(id) = this.waiter_id.take() {
+                this.limiter.cancel_waiter(id);
+            }
             return Poll::Ready(None);
         }
         let mut guard = match this.limiter.state.lock() {
@@ -451,26 +663,46 @@ impl Future for AcquirePermitFuture {
                 guard.waiters.retain(|(wid, _)| *wid != id);
             }
             this.limiter.in_use.fetch_add(1, Ordering::AcqRel);
+            drop(guard);
+            if let Some(cid) = this.cancel_waker_id.take() {
+                this.cancel.unregister_waker(cid);
+            }
             return Poll::Ready(Some(SsrConcurrencyPermit {
                 limiter: Arc::clone(&this.limiter),
             }));
         }
-        let wid = match this.waiter_id {
+        match this.waiter_id {
             Some(id) => {
-                guard.waiters.retain(|(existing, _)| *existing != id);
-                id
+                if let Some((_, existing_waker)) =
+                    guard.waiters.iter_mut().find(|(wid, _)| *wid == id)
+                {
+                    if !existing_waker.will_wake(cx.waker()) {
+                        *existing_waker = cx.waker().clone();
+                    }
+                } else {
+                    // Preserve FIFO head priority if `release()` already popped this waiter
+                    // while another task grabbed the permit before we polled.
+                    guard.waiters.push_front((id, cx.waker().clone()));
+                }
             }
             None => {
                 let id = guard.next_id;
                 guard.next_id = guard.next_id.wrapping_add(1);
                 this.waiter_id = Some(id);
-                id
+                guard.waiters.push_back((id, cx.waker().clone()));
             }
-        };
-        guard.waiters.push_back((wid, cx.waker().clone()));
+        }
         drop(guard);
-        this.cancel.register_waker(cx.waker());
+        this.cancel_waker_id = this
+            .cancel
+            .register_waker_id(this.cancel_waker_id, cx.waker());
         if this.cancel.is_cancelled() {
+            if let Some(cid) = this.cancel_waker_id.take() {
+                this.cancel.unregister_waker(cid);
+            }
+            if let Some(id) = this.waiter_id.take() {
+                this.limiter.cancel_waiter(id);
+            }
             Poll::Ready(None)
         } else {
             Poll::Pending
@@ -480,12 +712,11 @@ impl Future for AcquirePermitFuture {
 
 impl Drop for AcquirePermitFuture {
     fn drop(&mut self) {
+        if let Some(cid) = self.cancel_waker_id.take() {
+            self.cancel.unregister_waker(cid);
+        }
         if let Some(id) = self.waiter_id.take() {
-            let mut guard = match self.limiter.state.lock() {
-                Ok(g) => g,
-                Err(e) => e.into_inner(),
-            };
-            guard.waiters.retain(|(wid, _)| *wid != id);
+            self.limiter.cancel_waiter(id);
         }
     }
 }
@@ -592,6 +823,14 @@ pub fn bounded_chunk_channel(capacity: usize) -> (BoundedChunkSender, BoundedChu
     )
 }
 
+fn wake_all_safely(wakers: Vec<Waker>) {
+    for w in wakers {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            w.wake();
+        }));
+    }
+}
+
 impl Drop for BoundedChunkSender {
     fn drop(&mut self) {
         let rx_wakers = {
@@ -602,9 +841,7 @@ impl Drop for BoundedChunkSender {
             guard.closed_tx = true;
             std::mem::take(&mut guard.rx_wakers)
         };
-        for w in rx_wakers {
-            w.wake();
-        }
+        wake_all_safely(rx_wakers);
     }
 }
 
@@ -625,9 +862,7 @@ impl BoundedChunkReceiver {
             guard.closed_rx = true;
             std::mem::take(&mut guard.tx_wakers)
         };
-        for w in tx_wakers {
-            w.wake();
-        }
+        wake_all_safely(tx_wakers);
     }
 
     /// Attempts to pop one chunk immediately without suspending.
@@ -645,9 +880,7 @@ impl BoundedChunkReceiver {
             };
             (chunk, wakers)
         };
-        for w in tx_wakers {
-            w.wake();
-        }
+        wake_all_safely(tx_wakers);
         chunk
     }
 
@@ -681,9 +914,7 @@ impl BoundedChunkReceiver {
                     (Poll::Pending, Vec::new())
                 }
             };
-            for w in tx_wakers {
-                w.wake();
-            }
+            wake_all_safely(tx_wakers);
             result
         })
         .await
@@ -724,9 +955,7 @@ impl AsyncSsrOutput for BoundedChunkSender {
                     (Poll::Pending, Vec::new())
                 }
             };
-            for w in rx_wakers {
-                w.wake();
-            }
+            wake_all_safely(rx_wakers);
             result
         }))
     }
@@ -868,7 +1097,7 @@ pub struct AsyncSsrTrustedContext {
     pub host_context: Option<SsrHostContext>,
     pub remaining_deadline: Duration,
     pub cancel: SsrCancellationToken,
-    pub credential_mode: AsyncSsrCredentialMode,
+    pub credential_mode: SsrCredentialModeKind,
     pub fetcher: Arc<dyn AsyncSsrMediatedFetcher>,
 }
 
@@ -895,23 +1124,13 @@ impl AsyncSsrTrustedCapability for SyncTrustedCapabilityAdapter {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             let cancel_flag = Arc::new(AtomicBool::new(ctx.cancel.is_cancelled()));
-            let cred_mode = match &ctx.credential_mode {
-                AsyncSsrCredentialMode::None => SsrCredentialMode::None,
-                AsyncSsrCredentialMode::InProcessAuthorized => {
-                    SsrCredentialMode::InProcessAuthorized
-                }
-                AsyncSsrCredentialMode::HttpHeaders(_) => SsrCredentialMode::None,
-            };
             let mut no_sync_fetch = |_req: SsrMediatedFetchRequest| {
                 Err(SsrMediatedFetchError::Denied(
                     "sync trusted capability cannot perform mediated fetch inside async SSR without AsyncSsrTrustedCapability"
                         .to_owned(),
                 ))
             };
-            let deadline_ms = ctx
-                .remaining_deadline
-                .as_millis()
-                .min(u128::from(u64::MAX)) as u64;
+            let deadline_ms = ctx.remaining_deadline.as_millis().min(u128::from(u64::MAX)) as u64;
             let mut sync_ctx = SsrTrustedContext {
                 operation: &ctx.operation,
                 binding: &ctx.binding,
@@ -929,7 +1148,7 @@ impl AsyncSsrTrustedCapability for SyncTrustedCapabilityAdapter {
                 remaining_deadline: ctx.remaining_deadline,
                 deadline_ms,
                 cancelled: cancel_flag,
-                credential_mode: &cred_mode,
+                credential_mode: ctx.credential_mode,
                 fetcher: &mut no_sync_fetch,
             };
             inner.invoke(&mut sync_ctx)
@@ -1485,6 +1704,11 @@ async fn inject_async_credentials(
     if route.credential_headers.is_empty() {
         return Ok(());
     }
+    let existing_pairs: Vec<(String, String)> = query_req
+        .headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     match credential_mode {
         AsyncSsrCredentialMode::None => Err((
             "auth_required",
@@ -1492,6 +1716,8 @@ async fn inject_async_credentials(
         )),
         AsyncSsrCredentialMode::InProcessAuthorized => {
             if allow_in_process_authorized {
+                prevalidate_credential_route(route, &query_req.url, &existing_pairs)
+                    .map_err(|err| (err.code(), err.to_string()))?;
                 Ok(())
             } else {
                 Err((
@@ -1501,6 +1727,8 @@ async fn inject_async_credentials(
             }
         }
         AsyncSsrCredentialMode::HttpHeaders(provider) => {
+            prevalidate_credential_route(route, &query_req.url, &existing_pairs)
+                .map_err(|err| (err.code(), err.to_string()))?;
             let cred_req = SsrCredentialRequest {
                 plan_digest: route.plan_digest.clone(),
                 operation: operation.to_owned(),
@@ -1514,7 +1742,7 @@ async fn inject_async_credentials(
             let creds = provider
                 .acquire_async(&cred_req)
                 .await
-                .map_err(|err| (err.code(), err.to_string()))?;
+                .map_err(|err| (err.code(), err.safe_message().to_owned()))?;
             let validated = validate_and_prepare_credential_headers(
                 route,
                 &creds,
@@ -1522,7 +1750,6 @@ async fn inject_async_credentials(
                 &query_req.url,
                 query_req.body.as_deref().map_or(0, <[u8]>::len),
                 query_req.origin.as_deref(),
-                route.destination.as_deref(),
             )?;
             for (k, v) in validated {
                 query_req.headers.insert(k, v);
@@ -1532,7 +1759,10 @@ async fn inject_async_credentials(
     }
 }
 
-struct AsyncWorkerMediatedFetcher<B: BrokerEngine + Send + 'static, T: AsyncSsrTransport + ?Sized + 'static> {
+struct AsyncWorkerMediatedFetcher<
+    B: BrokerEngine + Send + 'static,
+    T: AsyncSsrTransport + ?Sized + 'static,
+> {
     effect_id: u32,
     operation: String,
     binding: String,
@@ -1558,34 +1788,30 @@ impl<B: BrokerEngine + Send + 'static, T: AsyncSsrTransport + ?Sized + 'static>
     ) -> Pin<Box<dyn Future<Output = Result<SsrHttpResponse, SsrMediatedFetchError>> + Send + 'a>>
     {
         Box::pin(async move {
-            if self.cancel.is_cancelled() {
-                if let Ok(mut st) = self.state.lock() {
-                    st.cancelled = true;
-                }
-                return Err(SsrMediatedFetchError::Cancelled);
-            }
-            if self.route.local_only {
-                if let Ok(mut st) = self.state.lock() {
-                    st.broker_denied = true;
-                }
-                return Err(SsrMediatedFetchError::Denied(
-                    "WASM_BROKER_DENIED: local-only capability has no transport authority"
-                        .to_owned(),
-                ));
-            }
             {
-                let mut st = self
-                    .state
-                    .lock()
-                    .map_err(|_| SsrMediatedFetchError::Unavailable("state lock poisoned".to_owned()))?;
+                let mut st = self.state.lock().map_err(|_| {
+                    SsrMediatedFetchError::Unavailable("state lock poisoned".to_owned())
+                })?;
+                if self.route.local_only {
+                    st.broker_denied = true;
+                    return Err(SsrMediatedFetchError::Denied(
+                        "WASM_BROKER_DENIED: local-only capability has no transport authority"
+                            .to_owned(),
+                    ));
+                }
                 if st.dispatched {
                     st.broker_denied = true;
                     return Err(SsrMediatedFetchError::Denied(
                         "WASM_BROKER_DENIED: unauthorized or replayed fetch".to_owned(),
                     ));
                 }
-                st.broker_denied = false;
-                st.request_budget_denied = false;
+                if let Some(err) = st.sticky_failure() {
+                    return Err(err);
+                }
+                if self.cancel.is_cancelled() {
+                    st.cancelled = true;
+                    return Err(SsrMediatedFetchError::Cancelled);
+                }
             }
 
             let mut canonical = build_canonical_fetch_request(
@@ -1630,12 +1856,14 @@ impl<B: BrokerEngine + Send + 'static, T: AsyncSsrTransport + ?Sized + 'static>
             }
 
             let issued = {
-                let mut b = self
-                    .broker
-                    .lock()
-                    .map_err(|_| SsrMediatedFetchError::Unavailable("broker lock poisoned".to_owned()))?;
-                b.issue(&self.opened, canonical.wire_req)
-                    .map_err(|e| SsrMediatedFetchError::Denied(e.to_string()))?
+                let mut b = self.broker.lock().map_err(|_| {
+                    SsrMediatedFetchError::Unavailable("broker lock poisoned".to_owned())
+                })?;
+                b.issue(&self.opened, canonical.wire_req).map_err(|e| {
+                    let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    st.broker_denied = true;
+                    SsrMediatedFetchError::Denied(e.to_string())
+                })?
             };
             if !issued {
                 if let Ok(mut st) = self.state.lock() {
@@ -1671,7 +1899,8 @@ impl<B: BrokerEngine + Send + 'static, T: AsyncSsrTransport + ?Sized + 'static>
             )
             .await
             {
-                if let Ok(mut st) = self.state.lock() {
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     match code {
                         "auth_required" => st.auth_required_failure = Some(msg.clone()),
                         "budget" => {
@@ -1680,7 +1909,7 @@ impl<B: BrokerEngine + Send + 'static, T: AsyncSsrTransport + ?Sized + 'static>
                         }
                         "cancelled" => st.cancelled = true,
                         "denied" => st.broker_denied = true,
-                        _ => {}
+                        _ => st.credential_unavailable = Some(msg.clone()),
                     }
                 }
                 return Err(match code {
@@ -1692,14 +1921,44 @@ impl<B: BrokerEngine + Send + 'static, T: AsyncSsrTransport + ?Sized + 'static>
                 });
             }
 
-            if self.transport.defers_all_queries() {
+            // Recompute remaining transport deadline after credential acquisition so
+            // credential latency is deducted from the budget handed to `execute_http_async`.
+            if self.cancel.is_cancelled() {
                 if let Ok(mut st) = self.state.lock() {
-                    st.deferred = true;
+                    st.cancelled = true;
                 }
-                return Err(SsrMediatedFetchError::Deferred);
+                return Err(SsrMediatedFetchError::Cancelled);
             }
+            let Some(post_cred_rem) = self
+                .deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                if let Ok(mut st) = self.state.lock() {
+                    st.cancelled = true;
+                }
+                return Err(SsrMediatedFetchError::Cancelled);
+            };
+            let (_, post_cred_ms) = clamp_remaining_budget(post_cred_rem, self.route.deadline_ms);
+            canonical.query_req.deadline_ms = post_cred_ms;
 
-            if let Ok(mut st) = self.state.lock() {
+            {
+                let mut st = self.state.lock().map_err(|_| {
+                    SsrMediatedFetchError::Unavailable("state lock poisoned".to_owned())
+                })?;
+                if st.dispatched {
+                    st.broker_denied = true;
+                    return Err(SsrMediatedFetchError::Denied(
+                        "WASM_BROKER_DENIED: unauthorized or replayed fetch".to_owned(),
+                    ));
+                }
+                if let Some(err) = st.sticky_failure() {
+                    return Err(err);
+                }
+                if self.transport.defers_all_queries() {
+                    st.deferred = true;
+                    return Err(SsrMediatedFetchError::Deferred);
+                }
                 st.dispatched = true;
             }
 
@@ -1920,14 +2179,30 @@ where
                     message,
                 });
             }
+            if cancel.is_cancelled() {
+                return AsyncQueryOutcome::Cancelled;
+            }
+            let Some(post_cred_rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return AsyncQueryOutcome::TimedOut;
+            };
+            let (_, post_cred_ms) = clamp_remaining_budget(post_cred_rem, route.deadline_ms);
+            query_req.deadline_ms = post_cred_ms;
             if transport.defers_all_queries() {
                 return AsyncQueryOutcome::Outcome(SsrQueryOutcome::Defer);
             }
-            let outcome = transport.execute_query_async(query_req, cancel.clone()).await;
+            let outcome = transport
+                .execute_query_async(query_req, cancel.clone())
+                .await;
             if cancel.is_cancelled() {
                 return AsyncQueryOutcome::Cancelled;
             }
             match &outcome {
+                SsrQueryOutcome::Error { code, .. } if code == "cancelled" => {
+                    AsyncQueryOutcome::Cancelled
+                }
                 SsrQueryOutcome::OkJson(s)
                     if resource_admission.response_exceeds_ssr_limit(s.len()) =>
                 {
@@ -1967,10 +2242,24 @@ where
                     message,
                 });
             }
+            if cancel.is_cancelled() {
+                return AsyncQueryOutcome::Cancelled;
+            }
+            let Some(post_cred_rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                return AsyncQueryOutcome::TimedOut;
+            };
+            let (_, post_cred_ms) = clamp_remaining_budget(post_cred_rem, route.deadline_ms);
+            query_req.deadline_ms = post_cred_ms;
             if transport.defers_all_queries() {
                 return AsyncQueryOutcome::Outcome(SsrQueryOutcome::Defer);
             }
-            let resp = match transport.execute_http_async(query_req, cancel.clone()).await {
+            let resp = match transport
+                .execute_http_async(query_req, cancel.clone())
+                .await
+            {
                 SsrHttpOutcome::Response(resp) => resp,
                 SsrHttpOutcome::Defer => {
                     return AsyncQueryOutcome::Outcome(SsrQueryOutcome::Defer);
@@ -2084,21 +2373,34 @@ where
                 host_context: host,
                 remaining_deadline: deadline_dur,
                 cancel: cancel.clone(),
-                credential_mode,
+                credential_mode: credential_mode.kind(),
                 fetcher,
             };
             let raw_outcome = capability.invoke_async(ctx).await;
             if cancel.is_cancelled() {
                 return AsyncQueryOutcome::Cancelled;
             }
-            let final_state = match state.lock() {
-                Ok(mut guard) => std::mem::take(&mut *guard),
-                Err(_) => crate::stream::MediatedFetchState::default(),
+            let final_state = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
             };
-            match finalize_trusted_host_outcome(&route, final_state, raw_outcome, &resource_admission)
-            {
+            let pre_fetch_cancelled = !final_state.cancelled
+                && !final_state.dispatched
+                && matches!(&raw_outcome, SsrQueryOutcome::Error { code, .. } if code == "cancelled");
+            match finalize_trusted_host_outcome(
+                &route,
+                final_state,
+                raw_outcome,
+                &resource_admission,
+            ) {
                 Some(resolved) => AsyncQueryOutcome::Outcome(resolved),
-                None => AsyncQueryOutcome::TimedOut,
+                None => {
+                    if pre_fetch_cancelled || cancel.is_cancelled() || Instant::now() < deadline {
+                        AsyncQueryOutcome::Cancelled
+                    } else {
+                        AsyncQueryOutcome::TimedOut
+                    }
+                }
             }
         }),
         AsyncQueryWork::ConfinedWasm {
@@ -2275,6 +2577,19 @@ where
                         });
                     }
 
+                    if cancel.is_cancelled() {
+                        return AsyncQueryOutcome::Cancelled;
+                    }
+                    let Some(post_cred_rem) = deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return AsyncQueryOutcome::TimedOut;
+                    };
+                    let (_, post_cred_ms) =
+                        clamp_remaining_budget(post_cred_rem, route.deadline_ms);
+                    canonical.query_req.deadline_ms = post_cred_ms;
+
                     if transport.defers_all_queries() {
                         return AsyncQueryOutcome::Outcome(SsrQueryOutcome::Defer);
                     }
@@ -2330,9 +2645,15 @@ where
                     }
 
                     let neutral_eval = has_neutral_evaluator(&route);
+                    let filtered_headers: Vec<(String, String)> = resp
+                        .headers
+                        .iter()
+                        .filter(|(k, _)| !k.eq_ignore_ascii_case("set-cookie"))
+                        .cloned()
+                        .collect();
                     let on_resp_rc = inst.on_response_with_headers(
                         u32::from(resp.status),
-                        &resp.headers,
+                        &filtered_headers,
                         &resp.body,
                     );
                     match on_resp_rc {
@@ -2363,10 +2684,12 @@ where
                                         }
                                     }
                                     NeutralEvalResult::ProtocolError { reason, .. } => {
-                                        return AsyncQueryOutcome::Outcome(SsrQueryOutcome::Error {
-                                            code: "protocol".to_owned(),
-                                            message: reason,
-                                        });
+                                        return AsyncQueryOutcome::Outcome(
+                                            SsrQueryOutcome::Error {
+                                                code: "protocol".to_owned(),
+                                                message: reason,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -2527,12 +2850,114 @@ where
     .await
 }
 
+struct ActorDisposeGuard<A: ActorEngine + Send> {
+    actor: A,
+    disposed: bool,
+}
+
+impl<A: ActorEngine + Send> ActorDisposeGuard<A> {
+    fn new(actor: A) -> Self {
+        Self {
+            actor,
+            disposed: false,
+        }
+    }
+
+    fn dispose_now(&mut self) {
+        if !self.disposed {
+            self.disposed = true;
+            let _ = self.actor.dispose();
+        }
+    }
+}
+
+impl<A: ActorEngine + Send> std::ops::Deref for ActorDisposeGuard<A> {
+    type Target = A;
+    fn deref(&self) -> &Self::Target {
+        &self.actor
+    }
+}
+
+impl<A: ActorEngine + Send> std::ops::DerefMut for ActorDisposeGuard<A> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.actor
+    }
+}
+
+impl<A: ActorEngine + Send> Drop for ActorDisposeGuard<A> {
+    fn drop(&mut self) {
+        self.dispose_now();
+    }
+}
+
+struct AsyncLoopGuard<B: BrokerEngine + Send + 'static> {
+    broker: Arc<Mutex<OwnedBrokerSession<B>>>,
+    active_queries: Vec<ActiveAsyncQuery>,
+    queued_queries: VecDeque<QueuedAsyncQuery>,
+    timer_slot_id: u64,
+    cancel_token: SsrCancellationToken,
+    cancel_waker_id: Option<u64>,
+    disposed: bool,
+}
+
+impl<B: BrokerEngine + Send + 'static> AsyncLoopGuard<B> {
+    fn new(broker: Arc<Mutex<OwnedBrokerSession<B>>>, cancel_token: SsrCancellationToken) -> Self {
+        Self {
+            broker,
+            active_queries: Vec::new(),
+            queued_queries: VecDeque::new(),
+            timer_slot_id: allocate_timer_slot(),
+            cancel_token,
+            cancel_waker_id: None,
+            disposed: false,
+        }
+    }
+
+    fn cancel_all(&mut self) -> usize {
+        let mut count = 0usize;
+        for q in self.active_queries.drain(..) {
+            q.cancel.cancel();
+            if let Ok(mut b) = self.broker.lock() {
+                let _ = b.cancel(&q.opened);
+            }
+            count += 1;
+        }
+        while let Some(q) = self.queued_queries.pop_front() {
+            if let Ok(mut b) = self.broker.lock() {
+                let _ = b.cancel(&q.opened);
+            }
+            count += 1;
+        }
+        count
+    }
+
+    fn dispose_now(&mut self) {
+        if !self.disposed {
+            self.disposed = true;
+            let _ = self.cancel_all();
+            if let Some(waker_id) = self.cancel_waker_id.take() {
+                self.cancel_token.unregister_waker(waker_id);
+            }
+            cancel_timer_slot(self.timer_slot_id);
+            if let Ok(mut b) = self.broker.lock() {
+                let _ = b.dispose();
+            }
+        }
+    }
+}
+
+impl<B: BrokerEngine + Send + 'static> Drop for AsyncLoopGuard<B> {
+    fn drop(&mut self) {
+        self.dispose_now();
+    }
+}
+
 /// Streams a complete progressive HTML5 document asynchronously using explicit
 /// [`ActorEngine`] and [`BrokerEngine`] instances.
 pub async fn stream_page_async_with_engines<O, A, B, T>(
     prepared: &PreparedBundle,
     req: &AsyncSsrRequest,
-    mut actor: A,
+    actor: A,
     broker: B,
     transport: Arc<T>,
     output: &mut O,
@@ -2546,10 +2971,10 @@ where
     let render_start = Instant::now();
     let bundle = prepared.bundle();
     let base_req = &req.base;
+    let mut actor = ActorDisposeGuard::new(actor);
 
     let cap_flags = actor.capabilities_flags();
     if (cap_flags & CAP_SSR_HTML) == 0 {
-        let _ = actor.dispose();
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "actor engine does not advertise CAP_SSR_HTML",
@@ -2557,7 +2982,6 @@ where
     }
 
     if !is_safe_dom_prefix(&base_req.dom_prefix) {
-        let _ = actor.dispose();
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid SSR dom_prefix `{}`", base_req.dom_prefix),
@@ -2567,9 +2991,9 @@ where
     let resolved_page = base_req
         .page_options
         .resolve(&bundle.manifest.base_path, &bundle.manifest.origins)?;
+    let resolved_csp = resolve_page_csp(bundle, &resolved_page)?;
 
     if req.cancellation.is_cancelled() {
-        let _ = actor.dispose();
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "SSR request cancelled before render start",
@@ -2578,31 +3002,24 @@ where
     if let Some(validator) = &base_req.context_validator
         && !validator()
     {
-        let _ = actor.dispose();
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
             "SSR host context invalidated before render start",
         ));
     }
 
-    // 1. Initialize fresh per-request broker session.
-    let owned_broker = match OwnedBrokerSession::initialize_from_encoded(
+    // 1. Initialize fresh per-request broker session under an RAII drop guard.
+    let owned_broker = Arc::new(Mutex::new(OwnedBrokerSession::initialize_from_encoded(
         broker,
         prepared.broker_init_bytes(),
         prepared.broker_check_plan_bytes(),
         bundle.manifest.actor_count,
-    ) {
-        Ok(sess) => Arc::new(Mutex::new(sess)),
-        Err(err) => {
-            let _ = actor.dispose();
-            return Err(err);
-        }
-    };
+    )?));
+    let mut loop_guard = AsyncLoopGuard::new(Arc::clone(&owned_broker), req.cancellation.clone());
 
     // 2. Load WIR only when CAP_NEEDS_WIR is set.
     if (cap_flags & CAP_NEEDS_WIR) != 0 {
         let Some(wir) = bundle.wir_bytes.as_deref() else {
-            let _ = actor.dispose();
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "actor engine requires app.wir (CAP_NEEDS_WIR) but bundle has no wir bytes",
@@ -2611,7 +3028,6 @@ where
         validate_wir_header(wir, bundle.manifest.value_profile)?;
         let rc = actor.load_program(wir);
         if rc < 0 {
-            let _ = actor.dispose();
             return Err(io::Error::other(format!(
                 "actor_load_program failed with rc={rc}"
             )));
@@ -2621,7 +3037,6 @@ where
     // 3. Configure per-request DOM prefix and SSR context.
     let prefix_rc = actor.set_dom_prefix(&base_req.dom_prefix);
     if prefix_rc < 0 {
-        let _ = actor.dispose();
         return Err(io::Error::other(format!(
             "actor_set_dom_prefix failed with rc={prefix_rc}"
         )));
@@ -2630,11 +3045,11 @@ where
         &bundle.manifest,
         &resolved_page.application_base,
         &resolved_page.asset_base,
+        bundle.has_explicit_grants,
     );
     let ctx_bytes = encode_ssr_context(&ssr_ctx);
     let ctx_rc = actor.set_ssr_context(&ctx_bytes);
     if ctx_rc < 0 {
-        let _ = actor.dispose();
         return Err(io::Error::other(format!(
             "actor_set_ssr_context failed with rc={ctx_rc}"
         )));
@@ -2644,44 +3059,30 @@ where
     let runtime_profile: RuntimeValueProfile = prepared.runtime_profile();
     let (mount_rc, mount_bytes) = actor.mount_ssr();
     if mount_rc != 0 {
-        let _ = actor.dispose();
         return Err(io::Error::other(format!(
             "actor_mount_ssr failed with rc={mount_rc}"
         )));
     }
     let mount_frame: SsrResponseFrame =
-        decode_ssr_frame_with_profile(&mount_bytes, runtime_profile).map_err(|e| {
-            let _ = actor.dispose();
-            io::Error::other(format!("decode mount WSRM frame failed with rc={e}"))
-        })?;
+        decode_ssr_frame_with_profile(&mount_bytes, runtime_profile)
+            .map_err(|e| io::Error::other(format!("decode mount WSRM frame failed with rc={e}")))?;
 
     let mut report = SsrStreamReport::default();
 
     // 5. Flush Chunk 1 immediately BEFORE awaiting any query I/O!
-    let shell_html = format_shell_chunk(bundle, base_req, &resolved_page, &mount_frame.chunks);
+    let shell_html = format_shell_chunk(
+        bundle,
+        base_req,
+        &resolved_page,
+        &resolved_csp,
+        &mount_frame.chunks,
+    );
     let shell_len = shell_html.len();
-    report.shell_prep_us = render_start
-        .elapsed()
-        .as_micros()
-        .min(u128::from(u64::MAX)) as u64;
-    if let Err(err) = output.write_chunk(shell_html.into_bytes()).await {
-        let _ = actor.dispose();
-        if let Ok(mut b) = owned_broker.lock() {
-            let _ = b.dispose();
-        }
-        return Err(err);
-    }
-    if let Err(err) = output.flush().await {
-        let _ = actor.dispose();
-        if let Ok(mut b) = owned_broker.lock() {
-            let _ = b.dispose();
-        }
-        return Err(err);
-    }
-    report.time_to_first_flush_us = render_start
-        .elapsed()
-        .as_micros()
-        .min(u128::from(u64::MAX)) as u64;
+    report.shell_prep_us = render_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    output.write_chunk(shell_html.into_bytes()).await?;
+    output.flush().await?;
+    report.time_to_first_flush_us =
+        render_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     report.chunks_flushed += 1;
     report.chunks_streamed += 1;
     report.total_output_bytes = report.total_output_bytes.saturating_add(shell_len);
@@ -2694,34 +3095,11 @@ where
 
     let max_concurrency = req.max_concurrency.max(1);
     let mut pending_effects: VecDeque<EffectIntent> = mount_frame.effects.into();
-    let mut queued_queries: VecDeque<QueuedAsyncQuery> = VecDeque::new();
-    let mut active_queries: Vec<ActiveAsyncQuery> = Vec::new();
     let mut seen_effects: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut replay_steps: usize = 0;
     let mut emitted_replay_bytes: usize = 0;
     let mut pending_permit: Option<SsrConcurrencyPermit> = None;
     let mut io_aborted: Option<io::Error> = None;
-
-    let cancel_all = |active: &mut Vec<ActiveAsyncQuery>,
-                      queued: &mut VecDeque<QueuedAsyncQuery>,
-                      broker_arc: &Arc<Mutex<OwnedBrokerSession<B>>>|
-     -> usize {
-        let mut count = 0usize;
-        for q in active.drain(..) {
-            q.cancel.cancel();
-            if let Ok(mut b) = broker_arc.lock() {
-                let _ = b.cancel(&q.opened);
-            }
-            count += 1;
-        }
-        while let Some(q) = queued.pop_front() {
-            if let Ok(mut b) = broker_arc.lock() {
-                let _ = b.cancel(&q.opened);
-            }
-            count += 1;
-        }
-        count
-    };
 
     let context_valid = || {
         base_req
@@ -2732,8 +3110,7 @@ where
 
     loop {
         if req.cancellation.is_cancelled() || !context_valid() {
-            report.queries_cancelled +=
-                cancel_all(&mut active_queries, &mut queued_queries, &owned_broker);
+            report.queries_cancelled += loop_guard.cancel_all();
             break;
         }
 
@@ -2744,17 +3121,23 @@ where
         while let Some(effect) = pending_effects.pop_front() {
             match effect {
                 EffectIntent::Cancel { effect_id } => {
-                    if let Some(pos) = active_queries.iter().position(|q| q.effect_id == effect_id)
+                    if let Some(pos) = loop_guard
+                        .active_queries
+                        .iter()
+                        .position(|q| q.effect_id == effect_id)
                     {
-                        let q = active_queries.remove(pos);
+                        let q = loop_guard.active_queries.remove(pos);
                         q.cancel.cancel();
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&q.opened);
                         }
                         report.queries_cancelled += 1;
                     }
-                    if let Some(pos) = queued_queries.iter().position(|q| q.effect_id == effect_id)
-                        && let Some(q) = queued_queries.remove(pos)
+                    if let Some(pos) = loop_guard
+                        .queued_queries
+                        .iter()
+                        .position(|q| q.effect_id == effect_id)
+                        && let Some(q) = loop_guard.queued_queries.remove(pos)
                     {
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&q.opened);
@@ -2777,12 +3160,24 @@ where
                     }
                     if let Some(host_op) = bundle.manifest.host_ops.get(&operation) {
                         if host_op.adapter == "history_watch" {
-                            if op_kind == OP_MUTATION {
-                                report.mutations_deferred += 1;
-                                continue;
-                            }
-                            if !is_actor_host_op_authorized(bundle, actor_idx, &operation) {
+                            if !matches!(op_kind, OP_STREAM | OP_QUERY)
+                                || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
+                            {
+                                seen_effects.insert(effect_id);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "unauthorized or invalid history_watch host operation",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             }
                             let cfg = host_op
@@ -2824,14 +3219,24 @@ where
                             continue;
                         }
                         if host_op.adapter == "session_info" {
-                            if op_kind == OP_MUTATION {
-                                report.mutations_deferred += 1;
-                                continue;
-                            }
                             if op_kind != OP_QUERY
                                 || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
                             {
+                                seen_effects.insert(effect_id);
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "unauthorized or invalid session_info host operation",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             }
                             let viewer = base_req
@@ -2893,14 +3298,13 @@ where
                                     && route.slot == route_slot
                                     && grant.kind == 0
                                     && grant.actor == actor_id
-                                    && route.kind != "mutation"
-                                    && route.kind != "stream";
+                                    && route.kind == "query";
                                 if !valid {
                                     return None;
                                 }
-                                if matches!(
+                                if !matches!(
                                     find_approved_trust(&bundle.manifest, route, &operation),
-                                    Some("confined_adapter")
+                                    None | Some("direct_broker" | "trusted_host" | "confined_wasm")
                                 ) {
                                     return None;
                                 }
@@ -2956,7 +3360,21 @@ where
                         continue;
                     }
                     if op_kind != OP_QUERY {
+                        seen_effects.insert(effect_id);
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            &mut *actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "unsupported effect op_kind denied during SSR",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     }
                     if !seen_effects.insert(effect_id) {
@@ -2969,10 +3387,36 @@ where
                         find_actor_grant(bundle, actor_id, &operation)
                     else {
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            &mut *actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "missing actor grant for SSR query",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     };
                     let Some(route) = bundle.manifest.routes.get(route_slot) else {
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            &mut *actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "missing manifest route for SSR query",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     };
                     if route.kind == "mutation" {
@@ -2989,6 +3433,19 @@ where
                         || grant.kind != 0
                     {
                         report.queries_denied += 1;
+                        deliver_denied_effect(
+                            &mut *actor,
+                            runtime_profile,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            "invalid query route or grant metadata",
+                            &mut replay_steps,
+                            &mut sync_chunks,
+                            &mut sync_replays,
+                            &mut pending_effects,
+                        )?;
                         continue;
                     }
 
@@ -2996,8 +3453,38 @@ where
                     let approved_trust = approved_cap.map(|c| c.trust.as_str());
                     match approved_trust {
                         Some("direct_broker" | "trusted_host" | "confined_wasm") | None => {}
+                        Some("confined_adapter") => {
+                            report.queries_denied += 1;
+                            deliver_denied_effect(
+                                &mut *actor,
+                                runtime_profile,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "confined_adapter trust is not supported on WASM/SSR",
+                                &mut replay_steps,
+                                &mut sync_chunks,
+                                &mut sync_replays,
+                                &mut pending_effects,
+                            )?;
+                            continue;
+                        }
                         Some(_) => {
                             report.queries_denied += 1;
+                            deliver_denied_effect(
+                                &mut *actor,
+                                runtime_profile,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "unsupported capability trust mode denied",
+                                &mut replay_steps,
+                                &mut sync_chunks,
+                                &mut sync_replays,
+                                &mut pending_effects,
+                            )?;
                             continue;
                         }
                     }
@@ -3016,18 +3503,10 @@ where
                         binding: binding_name.clone(),
                         route_response_bytes: route_response_limit(route),
                         current_replay_bytes: emitted_replay_bytes,
-                        active_queries: active_queries.len() + queued_queries.len(),
+                        active_queries: loop_guard.active_queries.len()
+                            + loop_guard.queued_queries.len(),
                     };
                     if !base_req.resource_admission.admits_operation(&admission_req) {
-                        report.queries_deferred += 1;
-                        continue;
-                    }
-
-                    if Instant::now() >= render_deadline {
-                        report.queries_timed_out += 1;
-                        continue;
-                    }
-                    if active_queries.len() + queued_queries.len() >= MAX_SSR_REPLAY_STEPS_CRATE {
                         report.queries_deferred += 1;
                         continue;
                     }
@@ -3059,22 +3538,42 @@ where
                                 report.queries_deferred += 1;
                                 continue;
                             };
+                            if Instant::now() >= render_deadline {
+                                report.queries_timed_out += 1;
+                                continue;
+                            }
+                            if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
+                                >= MAX_SSR_REPLAY_STEPS_CRATE
+                            {
+                                report.queries_deferred += 1;
+                                continue;
+                            }
                             let opened = match owned_broker.lock() {
-                                Ok(mut b) => b.open_call(
-                                    actor_id,
-                                    grant,
-                                    declared_slot,
-                                    approved_slot,
-                                )?,
+                                Ok(mut b) => {
+                                    b.open_call(actor_id, grant, declared_slot, approved_slot)?
+                                }
                                 Err(_) => None,
                             };
                             let Some(opened) = opened else {
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied trusted_host capability call",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
                             let actor_name =
                                 resolve_actor_name(bundle, actor_idx, &operation, approved_cap);
-                            queued_queries.push_back(QueuedAsyncQuery {
+                            loop_guard.queued_queries.push_back(QueuedAsyncQuery {
                                 effect_id,
                                 actor_idx,
                                 operation: operation.clone(),
@@ -3098,42 +3597,89 @@ where
                             });
                         }
                         Some("confined_wasm") => {
-                            let factory_opt = req
-                                .async_capabilities
-                                .as_ref()
-                                .and_then(|reg| reg.lookup_wasm(binding_opt, &operation))
-                                .or_else(|| {
-                                    base_req
-                                        .capabilities
-                                        .as_ref()
-                                        .and_then(|reg| reg.lookup_wasm(binding_opt, &operation))
-                                });
+                            let factory_opt =
+                                req.async_capabilities
+                                    .as_ref()
+                                    .and_then(|reg| reg.lookup_wasm(binding_opt, &operation))
+                                    .or_else(|| {
+                                        base_req.capabilities.as_ref().and_then(|reg| {
+                                            reg.lookup_wasm(binding_opt, &operation)
+                                        })
+                                    });
                             let Some(factory) = factory_opt else {
                                 report.queries_deferred += 1;
                                 continue;
                             };
                             let Some(cap_entry) = approved_cap else {
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "missing approved manifest capability entry for confined_wasm",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
-                            if validate_wasm_cap_pins(cap_entry, factory.as_ref()).is_err() {
+                            if let Err(pin_err) =
+                                validate_wasm_cap_pins(cap_entry, factory.as_ref())
+                            {
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    &pin_err,
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
+                                continue;
+                            }
+                            if Instant::now() >= render_deadline {
+                                report.queries_timed_out += 1;
+                                continue;
+                            }
+                            if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
+                                >= MAX_SSR_REPLAY_STEPS_CRATE
+                            {
+                                report.queries_deferred += 1;
                                 continue;
                             }
                             let opened = match owned_broker.lock() {
-                                Ok(mut b) => b.open_call(
-                                    actor_id,
-                                    grant,
-                                    declared_slot,
-                                    approved_slot,
-                                )?,
+                                Ok(mut b) => {
+                                    b.open_call(actor_id, grant, declared_slot, approved_slot)?
+                                }
                                 Err(_) => None,
                             };
                             let Some(opened) = opened else {
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied confined_wasm capability call",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
-                            queued_queries.push_back(QueuedAsyncQuery {
+                            loop_guard.queued_queries.push_back(QueuedAsyncQuery {
                                 effect_id,
                                 actor_idx,
                                 operation: operation.clone(),
@@ -3154,23 +3700,42 @@ where
                                 report.queries_deferred += 1;
                                 continue;
                             }
-                            if route.credential_headers.is_empty()
-                                && transport.defers_all_queries()
+                            if route.credential_headers.is_empty() && transport.defers_all_queries()
+                            {
+                                report.queries_deferred += 1;
+                                continue;
+                            }
+                            if Instant::now() >= render_deadline {
+                                report.queries_timed_out += 1;
+                                continue;
+                            }
+                            if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
+                                >= MAX_SSR_REPLAY_STEPS_CRATE
                             {
                                 report.queries_deferred += 1;
                                 continue;
                             }
                             let opened = match owned_broker.lock() {
-                                Ok(mut b) => b.open_call(
-                                    actor_id,
-                                    grant,
-                                    declared_slot,
-                                    approved_slot,
-                                )?,
+                                Ok(mut b) => {
+                                    b.open_call(actor_id, grant, declared_slot, approved_slot)?
+                                }
                                 Err(_) => None,
                             };
                             let Some(opened) = opened else {
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied query open_call",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             };
                             let built = match build_canonical_query_request(
@@ -3181,11 +3746,29 @@ where
                                 base_req.host.as_ref(),
                             ) {
                                 Ok(b) => b,
-                                Err(_) => {
+                                Err((err_code, err_msg)) => {
                                     if let Ok(mut b) = owned_broker.lock() {
                                         let _ = b.cancel(&opened);
                                     }
-                                    report.queries_denied += 1;
+                                    if err_code == "denied" {
+                                        report.queries_denied += 1;
+                                    } else {
+                                        report.queries_failed += 1;
+                                    }
+                                    deliver_error_effect(
+                                        &mut *actor,
+                                        runtime_profile,
+                                        effect_id,
+                                        actor_idx,
+                                        operation,
+                                        body_json,
+                                        err_code,
+                                        &err_msg,
+                                        &mut replay_steps,
+                                        &mut sync_chunks,
+                                        &mut sync_replays,
+                                        &mut pending_effects,
+                                    )?;
                                     continue;
                                 }
                             };
@@ -3198,6 +3781,19 @@ where
                                     let _ = b.cancel(&opened);
                                 }
                                 report.queries_denied += 1;
+                                deliver_denied_effect(
+                                    &mut *actor,
+                                    runtime_profile,
+                                    effect_id,
+                                    actor_idx,
+                                    operation,
+                                    body_json,
+                                    "broker denied query issue",
+                                    &mut replay_steps,
+                                    &mut sync_chunks,
+                                    &mut sync_replays,
+                                    &mut pending_effects,
+                                )?;
                                 continue;
                             }
                             let work = if route.transport.as_deref() == Some("neutral") {
@@ -3213,7 +3809,7 @@ where
                                     binding: binding_name,
                                 }
                             };
-                            queued_queries.push_back(QueuedAsyncQuery {
+                            loop_guard.queued_queries.push_back(QueuedAsyncQuery {
                                 effect_id,
                                 actor_idx,
                                 operation,
@@ -3244,8 +3840,7 @@ where
                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rbytes);
                 }
                 Err(err) => {
-                    report.queries_cancelled +=
-                        cancel_all(&mut active_queries, &mut queued_queries, &owned_broker);
+                    report.queries_cancelled += loop_guard.cancel_all();
                     io_aborted = Some(err);
                     break;
                 }
@@ -3253,14 +3848,13 @@ where
         }
 
         if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
-            report.queries_cancelled +=
-                cancel_all(&mut active_queries, &mut queued_queries, &owned_broker);
+            report.queries_cancelled += loop_guard.cancel_all();
             break;
         }
 
         // 6b. Launch queued queries up to per-render and process-wide concurrency limits.
-        while active_queries.len() < max_concurrency {
-            let Some(q) = queued_queries.pop_front() else {
+        while loop_guard.active_queries.len() < max_concurrency {
+            let Some(q) = loop_guard.queued_queries.pop_front() else {
                 break;
             };
             let Some(rem) = render_deadline
@@ -3280,7 +3874,7 @@ where
                 match limiter.try_acquire() {
                     Some(p) => Some(p),
                     None => {
-                        queued_queries.push_front(q);
+                        loop_guard.queued_queries.push_front(q);
                         break;
                     }
                 }
@@ -3309,7 +3903,7 @@ where
                 worker_ms,
                 query_cancel.clone(),
             );
-            active_queries.push(ActiveAsyncQuery {
+            loop_guard.active_queries.push(ActiveAsyncQuery {
                 effect_id: q.effect_id,
                 actor_idx: q.actor_idx,
                 operation: q.operation,
@@ -3323,17 +3917,18 @@ where
                 fut,
             });
             report.queries_dispatched += 1;
-            report.max_observed_concurrency =
-                report.max_observed_concurrency.max(active_queries.len());
+            report.max_observed_concurrency = report
+                .max_observed_concurrency
+                .max(loop_guard.active_queries.len());
         }
 
-        if active_queries.is_empty() && queued_queries.is_empty() {
+        if loop_guard.active_queries.is_empty() && loop_guard.queued_queries.is_empty() {
             break;
         }
 
         // 6c. Poll all active query futures concurrently + global permit waiter + deadlines + cancellation.
-        let need_global_permit = active_queries.len() < max_concurrency
-            && !queued_queries.is_empty()
+        let need_global_permit = loop_guard.active_queries.len() < max_concurrency
+            && !loop_guard.queued_queries.is_empty()
             && pending_permit.is_none()
             && req.global_limiter.is_some();
         let mut permit_fut = need_global_permit
@@ -3344,6 +3939,7 @@ where
             })
             .flatten();
 
+        let timer_slot_id = loop_guard.timer_slot_id;
         let event = poll_fn(|cx| {
             if req.cancellation.is_cancelled() {
                 return Poll::Ready(DriverEvent::Cancelled);
@@ -3358,7 +3954,7 @@ where
 
             // Check per-query deadlines first.
             let mut nearest_deadline = render_deadline;
-            for (idx, q) in active_queries.iter().enumerate() {
+            for (idx, q) in loop_guard.active_queries.iter().enumerate() {
                 if now >= q.deadline {
                     return Poll::Ready(DriverEvent::QueryTimedOut(idx));
                 }
@@ -3368,7 +3964,7 @@ where
             }
 
             // Poll every active query future so all in-flight queries progress concurrently!
-            for (idx, q) in active_queries.iter_mut().enumerate() {
+            for (idx, q) in loop_guard.active_queries.iter_mut().enumerate() {
                 if let Poll::Ready(outcome) = q.fut.as_mut().poll(cx) {
                     return Poll::Ready(DriverEvent::QueryCompleted(idx, outcome));
                 }
@@ -3384,12 +3980,20 @@ where
                 };
             }
 
-            // Register wakeups for cancellation and the nearest deadline.
-            req.cancellation.register_waker(cx.waker());
-            schedule_deadline_wake(nearest_deadline, cx.waker());
+            // Register wakeups for cancellation (tracked by ID for cleanup on drop)
+            // and the nearest deadline (deduplicated per render slot).
+            loop_guard.cancel_waker_id = req
+                .cancellation
+                .register_waker_id(loop_guard.cancel_waker_id, cx.waker());
+            schedule_deadline_wake_slot(timer_slot_id, nearest_deadline, cx.waker());
             Poll::Pending
         })
         .await;
+        // Deregister any pending global-limiter waiter BEFORE `match event`
+        // releases `_permit` so `SsrConcurrencyLimiter::release()` wakes a
+        // waiting peer render immediately instead of stranding the permit on
+        // this render while it suspends on bounded output backpressure.
+        drop(permit_fut);
 
         match event {
             DriverEvent::PermitAvailable(permit) => {
@@ -3397,17 +4001,15 @@ where
                 continue;
             }
             DriverEvent::Cancelled | DriverEvent::ContextInvalidated => {
-                report.queries_cancelled +=
-                    cancel_all(&mut active_queries, &mut queued_queries, &owned_broker);
+                report.queries_cancelled += loop_guard.cancel_all();
                 break;
             }
             DriverEvent::RenderDeadlineExpired => {
-                report.queries_timed_out +=
-                    cancel_all(&mut active_queries, &mut queued_queries, &owned_broker);
+                report.queries_timed_out += loop_guard.cancel_all();
                 break;
             }
             DriverEvent::QueryTimedOut(idx) => {
-                let entry = active_queries.remove(idx);
+                let entry = loop_guard.active_queries.remove(idx);
                 entry.cancel.cancel();
                 if let Ok(mut b) = owned_broker.lock() {
                     let _ = b.cancel(&entry.opened);
@@ -3415,42 +4017,74 @@ where
                 report.queries_timed_out += 1;
             }
             DriverEvent::QueryCompleted(idx, outcome) => {
-                let entry = active_queries.remove(idx);
-                let effect_id = entry.effect_id;
+                // Release concurrency permit and drop the completed query future
+                // immediately BEFORE any potentially backpressured client flush.
+                let ActiveAsyncQuery {
+                    effect_id,
+                    actor_idx,
+                    operation,
+                    body_json,
+                    max_response_bytes,
+                    raw_response_budget_enforced,
+                    deadline: _,
+                    opened,
+                    cancel: _,
+                    _permit,
+                    fut,
+                } = loop_guard.active_queries.remove(idx);
+                drop(_permit);
+                drop(fut);
                 match outcome {
                     AsyncQueryOutcome::TimedOut => {
                         if let Ok(mut b) = owned_broker.lock() {
-                            let _ = b.cancel(&entry.opened);
+                            let _ = b.cancel(&opened);
                         }
                         report.queries_timed_out += 1;
                     }
                     AsyncQueryOutcome::Cancelled => {
                         if let Ok(mut b) = owned_broker.lock() {
-                            let _ = b.cancel(&entry.opened);
+                            let _ = b.cancel(&opened);
                         }
                         report.queries_cancelled += 1;
                     }
                     AsyncQueryOutcome::Outcome(SsrQueryOutcome::Defer) => {
                         if let Ok(mut b) = owned_broker.lock() {
-                            let _ = b.cancel(&entry.opened);
+                            let _ = b.cancel(&opened);
                         }
                         report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
                         report.queries_deferred += 1;
                     }
                     AsyncQueryOutcome::Outcome(SsrQueryOutcome::OkJson(json_payload)) => {
-                        if !entry.raw_response_budget_enforced
-                            && let Some(limit) = entry.max_response_bytes
+                        if !raw_response_budget_enforced
+                            && let Some(limit) = max_response_bytes
                             && json_payload.len() > limit
                         {
                             if let Ok(mut b) = owned_broker.lock() {
-                                let _ = b.cancel(&entry.opened);
+                                let _ = b.cancel(&opened);
                             }
                             let err_msg = format!(
                                 "RESPONSE_BUDGET_EXCEEDED: response ({} bytes) exceeded {} bytes",
                                 json_payload.len(),
                                 limit
                             );
-                            let err_bytes = encode_deliver_error(effect_id, "budget", &err_msg);
+                            let Some((replay, delivered_msg)) = admit_error_replay(
+                                &base_req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "budget".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "budget", &delivered_msg);
                             let (erc, eout) = actor.deliver_error(&err_bytes);
                             if erc == 0 {
                                 let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
@@ -3462,17 +4096,6 @@ where
                                 replay_steps += 1;
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
-                                let replay = ReplayEntry {
-                                    effect_id,
-                                    actor: entry.actor_idx,
-                                    op: entry.operation,
-                                    body: entry.body_json,
-                                    kind: "error",
-                                    variant: None,
-                                    payload: None,
-                                    code: Some("budget".to_owned()),
-                                    message: Some(err_msg),
-                                };
                                 match flush_async_update_chunk(
                                     output,
                                     &base_req.dom_prefix,
@@ -3487,11 +4110,7 @@ where
                                             emitted_replay_bytes.saturating_add(rb);
                                     }
                                     Err(err) => {
-                                        report.queries_cancelled += cancel_all(
-                                            &mut active_queries,
-                                            &mut queued_queries,
-                                            &owned_broker,
-                                        );
+                                        report.queries_cancelled += loop_guard.cancel_all();
                                         io_aborted = Some(err);
                                         break;
                                     }
@@ -3502,32 +4121,79 @@ where
                             }
                             continue;
                         }
+                        let replay = ReplayEntry {
+                            effect_id,
+                            actor: actor_idx,
+                            op: operation,
+                            body: body_json,
+                            kind: "ok",
+                            variant: None,
+                            payload: Some(json_payload),
+                            code: None,
+                            message: None,
+                        };
+                        let exact_replay_bytes =
+                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let raw_payload = replay.payload.as_deref().unwrap_or("");
                         if base_req
                             .resource_admission
-                            .response_exceeds_ssr_limit(json_payload.len())
+                            .response_exceeds_ssr_limit(raw_payload.len())
                             || base_req
                                 .resource_admission
-                                .replay_would_exceed_limit(emitted_replay_bytes, json_payload.len())
+                                .replay_would_exceed_limit(emitted_replay_bytes, exact_replay_bytes)
                         {
                             if let Ok(mut b) = owned_broker.lock() {
-                                let _ = b.cancel(&entry.opened);
+                                let _ = b.cancel(&opened);
                             }
                             report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
                             report.queries_deferred += 1;
                             continue;
                         }
                         let returned = match owned_broker.lock() {
-                            Ok(mut b) => b.complete_return(&entry.opened)?,
+                            Ok(mut b) => b.complete_return(&opened)?,
                             Err(_) => false,
                         };
                         if !returned {
                             if let Ok(mut b) = owned_broker.lock() {
-                                let _ = b.cancel(&entry.opened);
+                                let _ = b.cancel(&opened);
                             }
                             report.queries_denied += 1;
+                            let mut denied_chunks = Vec::new();
+                            let mut denied_replays = Vec::new();
+                            deliver_denied_effect(
+                                &mut *actor,
+                                runtime_profile,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "broker denied query return",
+                                &mut replay_steps,
+                                &mut denied_chunks,
+                                &mut denied_replays,
+                                &mut pending_effects,
+                            )?;
+                            match flush_async_update_chunk(
+                                output,
+                                &base_req.dom_prefix,
+                                &denied_chunks,
+                                &denied_replays,
+                                &mut report,
+                            )
+                            .await
+                            {
+                                Ok(rb) => {
+                                    emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
+                                }
+                                Err(err) => {
+                                    report.queries_cancelled += loop_guard.cancel_all();
+                                    io_aborted = Some(err);
+                                    break;
+                                }
+                            }
                             continue;
                         }
-                        let encoded = encode_deliver_response(effect_id, &json_payload);
+                        let encoded = encode_deliver_response(effect_id, raw_payload);
                         let (rc, out) = actor.deliver_response(&encoded);
                         if rc == 0 {
                             let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
@@ -3538,17 +4204,6 @@ where
                                 })?;
                             replay_steps += 1;
                             report.queries_completed += 1;
-                            let replay = ReplayEntry {
-                                effect_id,
-                                actor: entry.actor_idx,
-                                op: entry.operation,
-                                body: entry.body_json,
-                                kind: "ok",
-                                variant: None,
-                                payload: Some(json_payload),
-                                code: None,
-                                message: None,
-                            };
                             match flush_async_update_chunk(
                                 output,
                                 &base_req.dom_prefix,
@@ -3562,11 +4217,7 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += cancel_all(
-                                        &mut active_queries,
-                                        &mut queued_queries,
-                                        &owned_broker,
-                                    );
+                                    report.queries_cancelled += loop_guard.cancel_all();
                                     io_aborted = Some(err);
                                     break;
                                 }
@@ -3574,7 +4225,24 @@ where
                             pending_effects.extend(frame.effects);
                         } else if rc != ERR_RUNTIME {
                             let err_msg = format!("actor_deliver_response failed (rc={rc})");
-                            let err_bytes = encode_deliver_error(effect_id, "protocol", &err_msg);
+                            let Some((err_replay, delivered_msg)) = admit_error_replay(
+                                &base_req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "protocol".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "protocol", &delivered_msg);
                             let (erc, eout) = actor.deliver_error(&err_bytes);
                             if erc == 0 {
                                 let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
@@ -3586,22 +4254,11 @@ where
                                 replay_steps += 1;
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
-                                let replay = ReplayEntry {
-                                    effect_id,
-                                    actor: entry.actor_idx,
-                                    op: entry.operation,
-                                    body: entry.body_json,
-                                    kind: "error",
-                                    variant: None,
-                                    payload: None,
-                                    code: Some("protocol".to_owned()),
-                                    message: Some(err_msg),
-                                };
                                 match flush_async_update_chunk(
                                     output,
                                     &base_req.dom_prefix,
                                     &frame.chunks,
-                                    &[replay],
+                                    &[err_replay],
                                     &mut report,
                                 )
                                 .await
@@ -3611,11 +4268,7 @@ where
                                             emitted_replay_bytes.saturating_add(rb);
                                     }
                                     Err(err) => {
-                                        report.queries_cancelled += cancel_all(
-                                            &mut active_queries,
-                                            &mut queued_queries,
-                                            &owned_broker,
-                                        );
+                                        report.queries_cancelled += loop_guard.cancel_all();
                                         io_aborted = Some(err);
                                         break;
                                     }
@@ -3629,33 +4282,149 @@ where
                         }
                     }
                     AsyncQueryOutcome::Outcome(SsrQueryOutcome::Tagged { variant, raw_json }) => {
-                        if base_req
-                            .resource_admission
-                            .response_exceeds_ssr_limit(raw_json.len())
-                            || base_req
-                                .resource_admission
-                                .replay_would_exceed_limit(emitted_replay_bytes, raw_json.len())
+                        if !raw_response_budget_enforced
+                            && let Some(limit) = max_response_bytes
+                            && raw_json.len() > limit
                         {
                             if let Ok(mut b) = owned_broker.lock() {
-                                let _ = b.cancel(&entry.opened);
+                                let _ = b.cancel(&opened);
+                            }
+                            let err_msg = format!(
+                                "RESPONSE_BUDGET_EXCEEDED: response ({} bytes) exceeded {} bytes",
+                                raw_json.len(),
+                                limit
+                            );
+                            let Some((replay, delivered_msg)) = admit_error_replay(
+                                &base_req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "budget".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "budget", &delivered_msg);
+                            let (erc, eout) = actor.deliver_error(&err_bytes);
+                            if erc == 0 {
+                                let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
+                                    .map_err(|decode_rc| {
+                                    io::Error::other(format!(
+                                        "decode budget-error WSRM frame failed with rc={decode_rc}"
+                                    ))
+                                })?;
+                                replay_steps += 1;
+                                report.queries_completed += 1;
+                                report.queries_failed += 1;
+                                match flush_async_update_chunk(
+                                    output,
+                                    &base_req.dom_prefix,
+                                    &frame.chunks,
+                                    &[replay],
+                                    &mut report,
+                                )
+                                .await
+                                {
+                                    Ok(rb) => {
+                                        emitted_replay_bytes =
+                                            emitted_replay_bytes.saturating_add(rb);
+                                    }
+                                    Err(err) => {
+                                        report.queries_cancelled += loop_guard.cancel_all();
+                                        io_aborted = Some(err);
+                                        break;
+                                    }
+                                }
+                                pending_effects.extend(frame.effects);
+                            } else {
+                                report.queries_failed += 1;
+                            }
+                            continue;
+                        }
+                        let replay = ReplayEntry {
+                            effect_id,
+                            actor: actor_idx,
+                            op: operation,
+                            body: body_json,
+                            kind: "tagged",
+                            variant: Some(variant),
+                            payload: Some(raw_json),
+                            code: None,
+                            message: None,
+                        };
+                        let exact_replay_bytes =
+                            serialized_replay_entries_bytes(std::slice::from_ref(&replay))?;
+                        let raw_payload = replay.payload.as_deref().unwrap_or("");
+                        if base_req
+                            .resource_admission
+                            .response_exceeds_ssr_limit(raw_payload.len())
+                            || base_req
+                                .resource_admission
+                                .replay_would_exceed_limit(emitted_replay_bytes, exact_replay_bytes)
+                        {
+                            if let Ok(mut b) = owned_broker.lock() {
+                                let _ = b.cancel(&opened);
                             }
                             report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
                             report.queries_deferred += 1;
                             continue;
                         }
                         let returned = match owned_broker.lock() {
-                            Ok(mut b) => b.complete_return(&entry.opened)?,
+                            Ok(mut b) => b.complete_return(&opened)?,
                             Err(_) => false,
                         };
                         if !returned {
                             if let Ok(mut b) = owned_broker.lock() {
-                                let _ = b.cancel(&entry.opened);
+                                let _ = b.cancel(&opened);
                             }
                             report.queries_denied += 1;
+                            let mut denied_chunks = Vec::new();
+                            let mut denied_replays = Vec::new();
+                            deliver_denied_effect(
+                                &mut *actor,
+                                runtime_profile,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "broker denied tagged query return",
+                                &mut replay_steps,
+                                &mut denied_chunks,
+                                &mut denied_replays,
+                                &mut pending_effects,
+                            )?;
+                            match flush_async_update_chunk(
+                                output,
+                                &base_req.dom_prefix,
+                                &denied_chunks,
+                                &denied_replays,
+                                &mut report,
+                            )
+                            .await
+                            {
+                                Ok(rb) => {
+                                    emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
+                                }
+                                Err(err) => {
+                                    report.queries_cancelled += loop_guard.cancel_all();
+                                    io_aborted = Some(err);
+                                    break;
+                                }
+                            }
                             continue;
                         }
-                        let encoded =
-                            encode_deliver_tagged_response(effect_id, &variant, &raw_json);
+                        let encoded = encode_deliver_tagged_response(
+                            effect_id,
+                            replay.variant.as_deref().unwrap_or(""),
+                            raw_payload,
+                        );
                         let (rc, out) = actor.deliver_tagged_response(&encoded);
                         if rc == 0 {
                             let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
@@ -3666,17 +4435,6 @@ where
                                 })?;
                             replay_steps += 1;
                             report.queries_completed += 1;
-                            let replay = ReplayEntry {
-                                effect_id,
-                                actor: entry.actor_idx,
-                                op: entry.operation,
-                                body: entry.body_json,
-                                kind: "tagged",
-                                variant: Some(variant),
-                                payload: Some(raw_json),
-                                code: None,
-                                message: None,
-                            };
                             match flush_async_update_chunk(
                                 output,
                                 &base_req.dom_prefix,
@@ -3690,25 +4448,90 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += cancel_all(
-                                        &mut active_queries,
-                                        &mut queued_queries,
-                                        &owned_broker,
-                                    );
+                                    report.queries_cancelled += loop_guard.cancel_all();
                                     io_aborted = Some(err);
                                     break;
                                 }
                             }
                             pending_effects.extend(frame.effects);
+                        } else if rc != ERR_RUNTIME {
+                            let err_msg = format!("actor_deliver_tagged_response failed (rc={rc})");
+                            let Some((err_replay, delivered_msg)) = admit_error_replay(
+                                &base_req.resource_admission,
+                                emitted_replay_bytes,
+                                effect_id,
+                                replay.actor,
+                                replay.op,
+                                replay.body,
+                                "protocol".to_owned(),
+                                err_msg,
+                            )?
+                            else {
+                                report.queries_dispatched =
+                                    report.queries_dispatched.saturating_sub(1);
+                                report.queries_deferred += 1;
+                                continue;
+                            };
+                            let err_bytes =
+                                encode_deliver_error(effect_id, "protocol", &delivered_msg);
+                            let (erc, eout) = actor.deliver_error(&err_bytes);
+                            if erc == 0 {
+                                let frame = decode_ssr_frame_with_profile(&eout, runtime_profile)
+                                    .map_err(|decode_rc| {
+                                    io::Error::other(format!(
+                                        "decode protocol-error WSRM frame failed with rc={decode_rc}"
+                                    ))
+                                })?;
+                                replay_steps += 1;
+                                report.queries_completed += 1;
+                                report.queries_failed += 1;
+                                match flush_async_update_chunk(
+                                    output,
+                                    &base_req.dom_prefix,
+                                    &frame.chunks,
+                                    &[err_replay],
+                                    &mut report,
+                                )
+                                .await
+                                {
+                                    Ok(rb) => {
+                                        emitted_replay_bytes =
+                                            emitted_replay_bytes.saturating_add(rb);
+                                    }
+                                    Err(err) => {
+                                        report.queries_cancelled += loop_guard.cancel_all();
+                                        io_aborted = Some(err);
+                                        break;
+                                    }
+                                }
+                                pending_effects.extend(frame.effects);
+                            } else {
+                                report.queries_failed += 1;
+                            }
                         } else {
                             report.queries_failed += 1;
                         }
                     }
                     AsyncQueryOutcome::Outcome(SsrQueryOutcome::Error { code, message }) => {
                         if let Ok(mut b) = owned_broker.lock() {
-                            let _ = b.cancel(&entry.opened);
+                            let _ = b.cancel(&opened);
                         }
-                        let encoded = encode_deliver_error(effect_id, &code, &message);
+                        let Some((replay, delivered_msg)) = admit_error_replay(
+                            &base_req.resource_admission,
+                            emitted_replay_bytes,
+                            effect_id,
+                            actor_idx,
+                            operation,
+                            body_json,
+                            code.clone(),
+                            message,
+                        )?
+                        else {
+                            report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
+                            report.queries_deferred += 1;
+                            continue;
+                        };
+                        let encoded = encode_deliver_error(effect_id, &code, &delivered_msg);
                         let (rc, out) = actor.deliver_error(&encoded);
                         if rc == 0 {
                             let frame = decode_ssr_frame_with_profile(&out, runtime_profile)
@@ -3720,17 +4543,6 @@ where
                             replay_steps += 1;
                             report.queries_completed += 1;
                             report.queries_failed += 1;
-                            let replay = ReplayEntry {
-                                effect_id,
-                                actor: entry.actor_idx,
-                                op: entry.operation,
-                                body: entry.body_json,
-                                kind: "error",
-                                variant: None,
-                                payload: None,
-                                code: Some(code),
-                                message: Some(message),
-                            };
                             match flush_async_update_chunk(
                                 output,
                                 &base_req.dom_prefix,
@@ -3744,11 +4556,7 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += cancel_all(
-                                        &mut active_queries,
-                                        &mut queued_queries,
-                                        &owned_broker,
-                                    );
+                                    report.queries_cancelled += loop_guard.cancel_all();
                                     io_aborted = Some(err);
                                     break;
                                 }
@@ -3763,12 +4571,13 @@ where
         }
     }
 
-    // 7. Dispose actor & broker cleanly; flush final closing chunk if output did not fail.
+    // 7. Release any unused concurrency permit BEFORE awaiting final chunk I/O,
+    //    then dispose actor & broker cleanly.
+    drop(pending_permit.take());
+
     if let Some(err) = io_aborted {
-        let _ = actor.dispose();
-        if let Ok(mut b) = owned_broker.lock() {
-            let _ = b.dispose();
-        }
+        loop_guard.dispose_now();
+        actor.dispose_now();
         return Err(err);
     }
 
@@ -3780,13 +4589,595 @@ where
     report.chunks_streamed += 1;
     report.total_output_bytes = report.total_output_bytes.saturating_add(final_len);
 
-    let _ = actor.dispose();
-    if let Ok(mut b) = owned_broker.lock() {
-        let _ = b.dispose();
-    }
-    report.total_render_us = render_start
-        .elapsed()
-        .as_micros()
-        .min(u128::from(u64::MAX)) as u64;
+    loop_guard.dispose_now();
+    actor.dispose_now();
+    report.total_render_us = render_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::task::{Context, Wake};
+
+    struct FlagWaker {
+        woken: AtomicBool,
+    }
+    impl Wake for FlagWaker {
+        fn wake(self: Arc<Self>) {
+            self.woken.store(true, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn concurrency_limiter_hands_off_wakeup_when_woken_waiter_is_dropped() {
+        let limiter = SsrConcurrencyLimiter::new(1);
+        let held = limiter.try_acquire().expect("initial permit");
+
+        let w1_flag = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let w2_flag = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let w1 = Waker::from(Arc::clone(&w1_flag));
+        let w2 = Waker::from(Arc::clone(&w2_flag));
+        let mut cx1 = Context::from_waker(&w1);
+        let mut cx2 = Context::from_waker(&w2);
+
+        let mut fut1 = Box::pin(limiter.acquire_async(SsrCancellationToken::new()));
+        let mut fut2 = Box::pin(limiter.acquire_async(SsrCancellationToken::new()));
+
+        assert!(fut1.as_mut().poll(&mut cx1).is_pending());
+        assert!(fut2.as_mut().poll(&mut cx2).is_pending());
+
+        // Release pops and wakes waiter 1; waiter 2 is still queued.
+        drop(held);
+        assert!(w1_flag.woken.load(Ordering::SeqCst));
+        assert!(!w2_flag.woken.load(Ordering::SeqCst));
+
+        // Dropping woken waiter 1 BEFORE polling it again MUST forward the wakeup
+        // to waiter 2 so waiter 2 never stalls!
+        drop(fut1);
+        assert!(
+            w2_flag.woken.load(Ordering::SeqCst),
+            "dropping woken AcquirePermitFuture must wake next waiter"
+        );
+        match fut2.as_mut().poll(&mut cx2) {
+            Poll::Ready(Some(_permit)) => {}
+            other => panic!(
+                "expected waiter 2 to acquire permit, got {:?}",
+                other.is_ready()
+            ),
+        }
+    }
+
+    #[test]
+    fn timer_wheel_deduplicates_repeated_same_deadline_polls() {
+        let slot = allocate_timer_slot();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let waker = Waker::from(Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        }));
+
+        let wheel = global_timer_wheel();
+        for _ in 0..50 {
+            schedule_deadline_wake_slot(slot, deadline, &waker);
+        }
+        let slot_entries = wheel
+            .state
+            .lock()
+            .unwrap()
+            .heap
+            .iter()
+            .filter(|Reverse(entry)| entry.slot_id == slot)
+            .count();
+        assert_eq!(
+            slot_entries, 1,
+            "repeated same-deadline polls must not push duplicate TimerEntry items for slot"
+        );
+        assert!(wheel.state.lock().unwrap().active_slots.contains_key(&slot));
+
+        cancel_timer_slot(slot);
+        assert!(!wheel.state.lock().unwrap().active_slots.contains_key(&slot));
+    }
+
+    #[test]
+    fn cancellation_token_unregisters_wakers_when_futures_drop() {
+        let token = SsrCancellationToken::new();
+        let waker = Waker::from(Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        }));
+        let mut cx = Context::from_waker(&waker);
+
+        {
+            let mut fut = Box::pin(token.cancelled());
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(token.registered_waker_count(), 1);
+        }
+        assert_eq!(
+            token.registered_waker_count(),
+            0,
+            "dropping CancelledFuture must unregister its waker from shared token"
+        );
+
+        let limiter = SsrConcurrencyLimiter::new(1);
+        let _held = limiter.try_acquire().expect("hold permit");
+        {
+            let mut pf = Box::pin(limiter.acquire_async(token.clone()));
+            assert!(pf.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(token.registered_waker_count(), 1);
+        }
+        assert_eq!(
+            token.registered_waker_count(),
+            0,
+            "dropping AcquirePermitFuture must unregister its waker from shared token"
+        );
+    }
+
+    #[test]
+    fn concurrency_limiter_preserves_fifo_order_on_repoll() {
+        let limiter = SsrConcurrencyLimiter::new(1);
+        let held = limiter.try_acquire().expect("initial permit");
+
+        let f1a = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let f1b = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let f2 = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let f3 = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let w1a = Waker::from(Arc::clone(&f1a));
+        let w1b = Waker::from(Arc::clone(&f1b));
+        let w2 = Waker::from(Arc::clone(&f2));
+        let w3 = Waker::from(Arc::clone(&f3));
+
+        let mut fut1 = Box::pin(limiter.acquire_async(SsrCancellationToken::new()));
+        let mut fut2 = Box::pin(limiter.acquire_async(SsrCancellationToken::new()));
+        let mut fut3 = Box::pin(limiter.acquire_async(SsrCancellationToken::new()));
+
+        assert!(
+            fut1.as_mut()
+                .poll(&mut Context::from_waker(&w1a))
+                .is_pending()
+        );
+        assert!(
+            fut2.as_mut()
+                .poll(&mut Context::from_waker(&w2))
+                .is_pending()
+        );
+        assert!(
+            fut3.as_mut()
+                .poll(&mut Context::from_waker(&w3))
+                .is_pending()
+        );
+
+        // Spurious re-poll of waiter 1 with a new waker must update in place
+        // and MUST NOT move waiter 1 behind waiters 2 and 3.
+        assert!(
+            fut1.as_mut()
+                .poll(&mut Context::from_waker(&w1b))
+                .is_pending()
+        );
+
+        drop(held);
+        assert!(
+            f1b.woken.load(Ordering::SeqCst),
+            "waiter 1's updated waker must be woken first (FIFO preserved)"
+        );
+        assert!(
+            !f2.woken.load(Ordering::SeqCst) && !f3.woken.load(Ordering::SeqCst),
+            "later waiters must not jump ahead of waiter 1"
+        );
+        let p1 = match fut1.as_mut().poll(&mut Context::from_waker(&w1b)) {
+            Poll::Ready(Some(p)) => p,
+            _ => panic!("waiter 1 must acquire permit first"),
+        };
+        drop(p1);
+        assert!(f2.woken.load(Ordering::SeqCst));
+        assert!(!f3.woken.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn timer_wheel_prunes_stale_entries_and_survives_panicking_waker() {
+        struct PanicWaker;
+        impl Wake for PanicWaker {
+            fn wake(self: Arc<Self>) {
+                panic!("simulated panicking waker");
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                panic!("simulated panicking waker");
+            }
+        }
+
+        // 1. Lazy pruning bounds stale heap entries after cancelling many timers.
+        let far = Instant::now() + Duration::from_secs(60);
+        let benign = Waker::from(Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        }));
+        for _ in 0..120 {
+            let slot = allocate_timer_slot();
+            schedule_deadline_wake_slot(slot, far, &benign);
+            cancel_timer_slot(slot);
+        }
+        {
+            let wheel = global_timer_wheel();
+            let guard = wheel.state.lock().unwrap();
+            let cap = guard
+                .active_slots
+                .len()
+                .saturating_mul(2)
+                .saturating_add(64);
+            assert!(
+                guard.heap.len() <= cap,
+                "stale timer heap entries must be lazily pruned (heap={}, cap={cap})",
+                guard.heap.len()
+            );
+        }
+
+        // 2. A panicking waker must NOT kill the global timer thread.
+        let panic_slot = allocate_timer_slot();
+        let panic_waker = Waker::from(Arc::new(PanicWaker));
+        schedule_deadline_wake_slot(
+            panic_slot,
+            Instant::now() + Duration::from_millis(10),
+            &panic_waker,
+        );
+
+        let ok_flag = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let ok_waker = Waker::from(Arc::clone(&ok_flag));
+        let ok_slot = allocate_timer_slot();
+        schedule_deadline_wake_slot(
+            ok_slot,
+            Instant::now() + Duration::from_millis(35),
+            &ok_waker,
+        );
+
+        let start = Instant::now();
+        while !ok_flag.woken.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            ok_flag.woken.load(Ordering::SeqCst),
+            "timer wheel thread must keep waking later timers after a panicking waker"
+        );
+        cancel_timer_slot(panic_slot);
+        cancel_timer_slot(ok_slot);
+    }
+
+    #[test]
+    fn backpressured_render_releases_global_permit_to_peer_immediately() {
+        const TWO_QUERY_SRC: &str = r#"
+app "Backpressure Permit Handoff" {
+  layout main;
+
+  record Req { tag: text; }
+  record Res { val: text; }
+
+  capability q_one query(Req)->Res;
+  capability q_two query(Req)->Res;
+
+  actor dash {
+    uses q_one, q_two;
+    resource first: Res = q_one(Req { tag: "a" });
+    resource second: Res = q_two(Req { tag: "b" });
+    view {
+      <section>
+        <p>{#if has_value(first.data)}{value_or(first.data, Res { val: "" }).val}{:else}loading-1{/if}</p>
+        <p>{#if has_value(second.data)}{value_or(second.data, Res { val: "" }).val}{:else}loading-2{/if}</p>
+      </section>
+    }
+  }
+}
+"#;
+        const TWO_QUERY_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Req": { "tag": "text" },
+    "Res": { "val": "text" }
+  },
+  "providers": {
+    "p_one": { "transport": "json", "path": "/api/one" },
+    "p_two": { "transport": "json", "path": "/api/two" }
+  },
+  "operations": {
+    "q_one": { "kind": "query", "input": { "record": "Req" }, "output": { "record": "Res" }, "binding": "p_one" },
+    "q_two": { "kind": "query", "input": { "record": "Req" }, "output": { "record": "Res" }, "binding": "p_two" }
+  },
+  "actors": {
+    "dash": { "reads": [], "uses": ["q_one", "q_two"] }
+  }
+}"#;
+        let policy: wodget::check::Policy = serde_json::from_str(TWO_QUERY_POLICY).unwrap();
+        let wasm_bundle = wodget::wasm::compile_wasm(
+            TWO_QUERY_SRC,
+            &policy,
+            wodget::web::profile::Profile::Uix1,
+            &wodget::wasm::WasmEmitOptions {
+                enable_ssr: true,
+                ..Default::default()
+            },
+        )
+        .expect("compile 2-query SSR app");
+        let ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("SsrBundle");
+        let prepared = PreparedBundle::from_bundle(ssr_bundle).expect("PreparedBundle");
+
+        struct GateState {
+            ready: bool,
+            waker: Option<Waker>,
+        }
+        struct GatedFirstQueryTransport {
+            gate: Arc<Mutex<GateState>>,
+            q1_calls: AtomicUsize,
+            q2_calls: AtomicUsize,
+        }
+        impl AsyncSsrTransport for GatedFirstQueryTransport {
+            fn execute_query_async<'a>(
+                &'a self,
+                req: SsrQueryRequest,
+                _cancel: SsrCancellationToken,
+            ) -> Pin<Box<dyn Future<Output = SsrQueryOutcome> + Send + 'a>> {
+                if req.path == "/api/one" {
+                    let call_idx = self.q1_calls.fetch_add(1, Ordering::SeqCst);
+                    if call_idx == 0 {
+                        let gate = Arc::clone(&self.gate);
+                        return Box::pin(poll_fn(move |cx| {
+                            let mut st = gate.lock().unwrap();
+                            if st.ready {
+                                Poll::Ready(SsrQueryOutcome::OkJson(
+                                    r#"{"val":"first-a"}"#.to_owned(),
+                                ))
+                            } else {
+                                st.waker = Some(cx.waker().clone());
+                                Poll::Pending
+                            }
+                        }));
+                    }
+                    Box::pin(async { SsrQueryOutcome::OkJson(r#"{"val":"first-b"}"#.to_owned()) })
+                } else {
+                    self.q2_calls.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { SsrQueryOutcome::OkJson(r#"{"val":"second"}"#.to_owned()) })
+                }
+            }
+
+            fn execute_http_async<'a>(
+                &'a self,
+                _req: SsrHttpRequest,
+                _cancel: SsrCancellationToken,
+            ) -> Pin<Box<dyn Future<Output = SsrHttpOutcome> + Send + 'a>> {
+                Box::pin(async { SsrHttpOutcome::Defer })
+            }
+        }
+
+        let gate = Arc::new(Mutex::new(GateState {
+            ready: false,
+            waker: None,
+        }));
+        let transport = Arc::new(GatedFirstQueryTransport {
+            gate: Arc::clone(&gate),
+            q1_calls: AtomicUsize::new(0),
+            q2_calls: AtomicUsize::new(0),
+        });
+        let global_limiter = SsrConcurrencyLimiter::new(1);
+
+        let (mut tx_a, rx_a) = bounded_chunk_channel(1);
+        let req_a = AsyncSsrRequest::new("/", "")
+            .with_deadline_ms(5_000)
+            .with_max_concurrency(2)
+            .with_global_limiter(Arc::clone(&global_limiter));
+        let mut fut_a = Box::pin(stream_page_prepared_async(
+            &prepared,
+            &req_a,
+            Arc::clone(&transport),
+            &mut tx_a,
+        ));
+
+        let waker_a_flag = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let waker_a = Waker::from(Arc::clone(&waker_a_flag));
+        let mut cx_a = Context::from_waker(&waker_a);
+
+        // 1. Poll Render A: flushes Chunk 1 into capacity-1 `tx_a` (now FULL),
+        //    acquires the sole global permit for `q_one`, queues `q_two`, and
+        //    registers Render A's `permit_fut` on `global_limiter`.
+        assert!(fut_a.as_mut().poll(&mut cx_a).is_pending());
+        assert_eq!(
+            rx_a.buffered_len(),
+            1,
+            "Chunk 1 must fill BoundedChunkSender(1)"
+        );
+        assert_eq!(
+            global_limiter.in_use(),
+            1,
+            "Render A holds the sole global permit"
+        );
+        assert_eq!(transport.q1_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Start Peer Render B sharing `global_limiter(1)` with an unblocked sink.
+        let mut out_b = VecAsyncOutput::new();
+        let req_b = AsyncSsrRequest::new("/", "")
+            .with_deadline_ms(5_000)
+            .with_max_concurrency(2)
+            .with_global_limiter(Arc::clone(&global_limiter));
+        let mut fut_b = Box::pin(stream_page_prepared_async(
+            &prepared,
+            &req_b,
+            Arc::clone(&transport),
+            &mut out_b,
+        ));
+        let waker_b_flag = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let waker_b = Waker::from(Arc::clone(&waker_b_flag));
+        let mut cx_b = Context::from_waker(&waker_b);
+
+        // Poll Peer Render B: flushes Chunk 1, then parks waiting on `global_limiter`.
+        assert!(fut_b.as_mut().poll(&mut cx_b).is_pending());
+        assert!(!waker_b_flag.woken.load(Ordering::SeqCst));
+        assert_eq!(
+            transport.q1_calls.load(Ordering::SeqCst),
+            1,
+            "Peer Render B must not dispatch while Render A holds the permit"
+        );
+
+        // 3. Complete Render A's active query `q_one` while `rx_a` is STILL full!
+        {
+            let mut st = gate.lock().unwrap();
+            st.ready = true;
+            if let Some(w) = st.waker.take() {
+                w.wake();
+            }
+        }
+        // Poll Render A: processes `QueryCompleted`, drops `permit_fut` BEFORE
+        // dropping `_permit`, wakes Peer Render B, then suspends on backpressured `tx_a`!
+        assert!(
+            fut_a.as_mut().poll(&mut cx_a).is_pending(),
+            "Render A must suspend on full BoundedChunkSender(1)"
+        );
+        assert_eq!(
+            rx_a.buffered_len(),
+            1,
+            "Render A is still blocked on backpressure"
+        );
+        assert_eq!(
+            global_limiter.in_use(),
+            0,
+            "Render A must have released the global permit before suspending on backpressure"
+        );
+        assert!(
+            waker_b_flag.woken.load(Ordering::SeqCst),
+            "releasing Render A's permit must IMMEDIATELY wake Peer Render B (not Render A's dropped permit_fut)"
+        );
+
+        // 4. While Render A is STILL suspended on backpressure, Peer Render B
+        //    acquires the permit immediately and runs to full completion!
+        let mut peer_b_report = None;
+        for _ in 0..32 {
+            if let Poll::Ready(res) = fut_b.as_mut().poll(&mut cx_b) {
+                peer_b_report = Some(res.expect("Peer Render B succeeds"));
+                break;
+            }
+        }
+        let rep_b = peer_b_report.expect(
+            "Peer Render B must complete immediately while Render A is still backpressured",
+        );
+        assert_eq!(rep_b.queries_completed, 2);
+        assert_eq!(
+            rx_a.buffered_len(),
+            1,
+            "Render A remained blocked throughout Peer B"
+        );
+
+        // 5. Now drain `rx_a` and drive Render A to completion cleanly.
+        let mut chunks_a = Vec::new();
+        let mut render_a_report = None;
+        for _ in 0..64 {
+            while let Some(chunk) = rx_a.try_recv() {
+                chunks_a.push(chunk);
+            }
+            if let Poll::Ready(res) = fut_a.as_mut().poll(&mut cx_a) {
+                render_a_report = Some(res.expect("Render A succeeds once drained"));
+                break;
+            }
+        }
+        while let Some(chunk) = rx_a.try_recv() {
+            chunks_a.push(chunk);
+        }
+        let rep_a = render_a_report.expect("Render A completes after consumer drains");
+        assert_eq!(rep_a.queries_completed, 2);
+        assert_eq!(global_limiter.in_use(), 0);
+        assert!(chunks_a.len() >= 3);
+    }
+
+    #[test]
+    fn bounded_chunk_channel_survives_panicking_wakers() {
+        struct PanicWaker;
+        impl Wake for PanicWaker {
+            fn wake(self: Arc<Self>) {
+                panic!("simulated channel waker panic");
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                panic!("simulated channel waker panic");
+            }
+        }
+
+        let (mut tx, mut rx) = bounded_chunk_channel(1);
+        let panic_waker = Waker::from(Arc::new(PanicWaker));
+        let ok_flag = Arc::new(FlagWaker {
+            woken: AtomicBool::new(false),
+        });
+        let ok_waker = Waker::from(Arc::clone(&ok_flag));
+
+        // Register a panicking rx waker and a benign rx waker, then write a chunk.
+        {
+            let mut r1 = Box::pin(rx.recv());
+            assert!(
+                r1.as_mut()
+                    .poll(&mut Context::from_waker(&panic_waker))
+                    .is_pending()
+            );
+            assert!(
+                r1.as_mut()
+                    .poll(&mut Context::from_waker(&ok_waker))
+                    .is_pending()
+            );
+        }
+        {
+            let mut w1 = tx.write_chunk(b"chunk-1".to_vec());
+            assert!(matches!(
+                w1.as_mut().poll(&mut Context::from_waker(&ok_waker)),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        assert!(
+            ok_flag.woken.load(Ordering::SeqCst),
+            "benign rx waker must still be woken after an earlier rx waker panics"
+        );
+
+        // Fill channel and register panicking + benign tx wakers, then drain via try_recv.
+        ok_flag.woken.store(false, Ordering::SeqCst);
+        {
+            let mut w2 = tx.write_chunk(b"chunk-2".to_vec());
+            assert!(
+                w2.as_mut()
+                    .poll(&mut Context::from_waker(&panic_waker))
+                    .is_pending()
+            );
+            assert!(
+                w2.as_mut()
+                    .poll(&mut Context::from_waker(&ok_waker))
+                    .is_pending()
+            );
+            assert_eq!(rx.try_recv().as_deref(), Some(b"chunk-1".as_slice()));
+            assert!(
+                ok_flag.woken.load(Ordering::SeqCst),
+                "benign tx waker must still be woken after an earlier tx waker panics"
+            );
+        }
+
+        // Dropping tx/rx with panicking wakers must not abort/unwind.
+        {
+            let mut r2 = Box::pin(rx.recv());
+            assert!(
+                r2.as_mut()
+                    .poll(&mut Context::from_waker(&panic_waker))
+                    .is_pending()
+            );
+        }
+        drop(tx);
+        drop(rx);
+    }
 }

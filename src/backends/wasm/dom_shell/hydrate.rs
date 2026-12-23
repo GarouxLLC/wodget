@@ -224,6 +224,18 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     }
   }
 
+  function clearSwapTemplates(domPrefix) {
+    if (typeof document === 'undefined') return;
+    const matchesPrefix = (el) => {
+      const p = el.getAttribute('data-wodget-prefix') || '';
+      if (p) return Boolean(domPrefix) && p === domPrefix;
+      return !domPrefix || rootEl === document.getElementById('app');
+    };
+    for (const el of document.querySelectorAll('template[data-wodget-swap], meta[data-wodget-swap-end]')) {
+      if (matchesPrefix(el)) el.remove();
+    }
+  }
+
   function collectReplayEntries(domPrefix) {
     const entries = [];
     if (typeof document === 'undefined') return entries;
@@ -367,8 +379,12 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
         activeEffects.delete(ef.id);
 "#;
 
-pub(super) const MOUNT_HYDRATE_REPLAY_HISTORY_HOOK: &str = r#"        const replayHostOp = config.host_ops && config.host_ops[ef.op];
-        if (replayHostOp && replayHostOp.adapter === 'history_watch') {
+pub(super) const MOUNT_HYDRATE_REPLAY_HISTORY_HOOK: &str = r#"        const replayHostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
+          ? config.host_ops[ef.op]
+          : null;
+        const replayHostOpAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
+          || actorAllowedHostOps(ef.actor).includes(ef.op);
+        if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed) {
           historyWatchers.set(ef.id, { op: ef.op, cfg: replayHostOp.configuration || {} });
         }
 "#;
@@ -478,7 +494,7 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
     let reason = 'pre-hydration context validation rejected stale SSR context';
     try {
       const verdict = await hostEnv.validateContext(contextInfo);
-      valid = verdict !== false;
+      valid = verdict === true;
     } catch (err) {
       valid = false;
       reason = String(err && err.message || err);
@@ -487,6 +503,7 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
     stats.staleContext = true;
     recordError('stale_context', reason);
     clearReplayScripts(domPrefix);
+    clearSwapTemplates(domPrefix);
     if (rootEl.dataset) rootEl.dataset.wodgetHydrated = 'true';
     if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_STOP_STREAM_SWAP__ === 'function') {
       globalThis.__WODGET_STOP_STREAM_SWAP__(rootEl);
@@ -498,6 +515,7 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
       mountCsrFresh();
       return false;
     }
+    rootEl.replaceChildren();
     const staleErr = new Error(`STALE_CONTEXT: ${reason}`);
     staleErr.code = 'STALE_CONTEXT';
     throw staleErr;

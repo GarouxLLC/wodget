@@ -17,8 +17,8 @@ use crate::{
     engine::{InProcessActorEngine, InProcessBrokerEngine},
     host::{SsrCredentialMode, SsrHostContext, SsrPageOptions, SsrResourceAdmission},
     stream::{
-        MAX_SSR_DEADLINE_MS, SsrBundle, SsrRequest, clean_rel_ref, safe_root_wasm_filename,
-        stream_page,
+        MAX_SSR_DEADLINE_MS, SsrBundle, SsrRequest, clean_rel_ref, resolve_page_csp,
+        safe_root_wasm_filename, stream_page, validate_manifest_portable_paths,
     },
     transport::{DeferringSsrTransport, FixtureSsrTransport, SsrTransport},
 };
@@ -295,7 +295,7 @@ impl HttpApiHandler for FixtureApiHandler {
 /// Optional per-request host context builder invoked on document requests.
 pub type HostContextFactory = Arc<dyn Fn(&str, &str) -> Option<SsrHostContext> + Send + Sync>;
 
-/// Configuration for [`SsrServer`].
+/// Configuration for [`spawn_ssr_server`] / [`RunningSsrServer`].
 pub struct SsrServerOptions {
     /// Wall-clock SSR query deadline in milliseconds (default `250`).
     pub deadline_ms: u64,
@@ -463,6 +463,8 @@ struct ServerState {
     bundle: Arc<SsrBundle>,
     base: ApplicationBase,
     asset_base: Option<ApplicationBase>,
+    serve_statics_under_base: bool,
+    resolved_csp: String,
     port: u16,
     deadline_ms: u64,
     transport: Arc<dyn SsrTransport>,
@@ -514,13 +516,14 @@ fn build_server_state(
     config: SsrHttpServerConfig,
 ) -> io::Result<Arc<ServerState>> {
     bundle.validate_http_runnable()?;
+    validate_manifest_portable_paths(&bundle.manifest)?;
     let resolved_page = config
         .page_options
         .resolve(&bundle.manifest.base_path, &bundle.manifest.origins)?;
+    let resolved_csp = resolve_page_csp(&bundle, &resolved_page)?;
     let base = ApplicationBase::parse(&resolved_page.application_base).map_err(io::Error::other)?;
-    let asset_base = if resolved_page.asset_base != resolved_page.application_base
-        && resolved_page.asset_base.starts_with('/')
-    {
+    let serve_statics_under_base = resolved_page.asset_base == resolved_page.application_base;
+    let asset_base = if !serve_statics_under_base && resolved_page.asset_base.starts_with('/') {
         Some(ApplicationBase::parse(&resolved_page.asset_base).map_err(io::Error::other)?)
     } else {
         None
@@ -529,6 +532,8 @@ fn build_server_state(
         bundle,
         base,
         asset_base,
+        serve_statics_under_base,
+        resolved_csp,
         port,
         deadline_ms: config.server.deadline_ms,
         transport: config.server.transport,
@@ -866,7 +871,7 @@ fn handle_http_io<R: Read, W: Write>(
         );
     }
 
-    let csp = Some(state.bundle.csp.as_str());
+    let csp = Some(state.resolved_csp.as_str());
 
     // Helper to serve static bundle assets under a stripped relative path.
     let try_serve_static = |rel_path: &str, writer: &mut W| -> io::Result<bool> {
@@ -1058,8 +1063,9 @@ fn handle_http_io<R: Read, W: Write>(
         );
     };
 
-    // When `asset_base` is NOT separated from `application_base`, serve static assets under `base`.
-    if state.asset_base.is_none() && try_serve_static(rel_path, writer)? {
+    // Only serve static bundle files under `application_base` when `asset_base`
+    // is NOT separated (neither a separate local path nor a cross-origin URL).
+    if state.serve_statics_under_base && try_serve_static(rel_path, writer)? {
         return Ok(());
     }
 
@@ -1091,7 +1097,7 @@ fn handle_http_io<R: Read, W: Write>(
 
         let mut actor = InProcessActorEngine::new();
         let mut broker = InProcessBrokerEngine::new();
-        let mut lazy = LazyChunkedWriter::new(writer, &state.bundle.csp);
+        let mut lazy = LazyChunkedWriter::new(writer, &state.resolved_csp);
         let res = stream_page(
             &state.bundle,
             &req,

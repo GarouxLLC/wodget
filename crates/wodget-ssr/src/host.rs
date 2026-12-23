@@ -362,7 +362,7 @@ impl SsrCredentialMap {
     }
 
     /// Returns the raw `(name, value)` entries for internal post-broker injection.
-    pub fn entries(&self) -> &[(String, String)] {
+    pub(crate) fn entries(&self) -> &[(String, String)] {
         &self.entries
     }
 
@@ -381,6 +381,8 @@ pub enum SsrCredentialError {
     AuthRequired(String),
     /// Credential acquisition or policy check was denied.
     Denied(String),
+    /// Credential header value exceeded its declared `max_bytes` budget.
+    BudgetExceeded(String),
     /// Credential source is temporarily unavailable.
     Unavailable(String),
     /// Acquisition cancelled due to SSR deadline or host cancellation.
@@ -393,8 +395,22 @@ impl SsrCredentialError {
         match self {
             Self::AuthRequired(_) => "auth_required",
             Self::Denied(_) => "denied",
+            Self::BudgetExceeded(_) => "budget",
             Self::Unavailable(_) => "unavailable",
             Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Returns a fixed, non-sensitive static diagnostic message suitable for
+    /// actor error delivery and hydration replay without leaking raw provider
+    /// error strings.
+    pub const fn safe_message(&self) -> &'static str {
+        match self {
+            Self::AuthRequired(_) => "host credential authentication required",
+            Self::Denied(_) => "host credential acquisition denied",
+            Self::BudgetExceeded(_) => "host credential exceeded declared byte budget",
+            Self::Unavailable(_) => "host credential provider unavailable",
+            Self::Cancelled => "host credential acquisition cancelled",
         }
     }
 }
@@ -404,6 +420,7 @@ impl fmt::Display for SsrCredentialError {
         match self {
             Self::AuthRequired(msg) => write!(f, "auth_required: {msg}"),
             Self::Denied(msg) => write!(f, "denied: {msg}"),
+            Self::BudgetExceeded(msg) => write!(f, "budget: {msg}"),
             Self::Unavailable(msg) => write!(f, "unavailable: {msg}"),
             Self::Cancelled => write!(f, "cancelled"),
         }
@@ -420,8 +437,9 @@ pub trait SsrCredentialProvider: Send + Sync {
     fn acquire(&self, req: &SsrCredentialRequest) -> Result<SsrCredentialMap, SsrCredentialError>;
 }
 
-type SyncCredentialClosure =
-    Box<dyn Fn(&SsrCredentialRequest) -> Result<SsrCredentialMap, SsrCredentialError> + Send + Sync>;
+type SyncCredentialClosure = Box<
+    dyn Fn(&SsrCredentialRequest) -> Result<SsrCredentialMap, SsrCredentialError> + Send + Sync,
+>;
 
 /// Closure adapter implementing [`SsrCredentialProvider`].
 pub struct ClosureCredentialProvider {
@@ -483,6 +501,20 @@ impl AsyncSsrCredentialProvider for SyncCredentialProviderAdapter {
     }
 }
 
+/// Non-sensitive summary of the active SSR credential authorization mode
+/// exposed to `trusted_host` capability contexts without handing out a live
+/// credential provider handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SsrCredentialModeKind {
+    /// No host credential provider configured (fail-closed for routes declaring
+    /// `credential_headers`).
+    None,
+    /// Host injects declared HTTP credential headers post-broker via a provider.
+    HttpHeaders,
+    /// Explicit opt-in trusted-host in-process authorization mode.
+    InProcessAuthorized,
+}
+
 /// Credential authorization mode for synchronous SSR streaming.
 #[derive(Clone, Default)]
 pub enum SsrCredentialMode {
@@ -500,6 +532,18 @@ pub enum SsrCredentialMode {
     /// mediation, deadlines, and cancellation; never permits uncredentialed
     /// `direct_broker` or `confined_wasm` routes with required credential headers.
     InProcessAuthorized,
+}
+
+impl SsrCredentialMode {
+    /// Returns the non-sensitive credential mode kind without exposing any
+    /// underlying [`SsrCredentialProvider`] handle.
+    pub const fn kind(&self) -> SsrCredentialModeKind {
+        match self {
+            Self::None => SsrCredentialModeKind::None,
+            Self::HttpHeaders(_) => SsrCredentialModeKind::HttpHeaders,
+            Self::InProcessAuthorized => SsrCredentialModeKind::InProcessAuthorized,
+        }
+    }
 }
 
 impl fmt::Debug for SsrCredentialMode {
@@ -526,6 +570,18 @@ pub enum AsyncSsrCredentialMode {
     InProcessAuthorized,
 }
 
+impl AsyncSsrCredentialMode {
+    /// Returns the non-sensitive credential mode kind without exposing any
+    /// underlying [`AsyncSsrCredentialProvider`] handle.
+    pub const fn kind(&self) -> SsrCredentialModeKind {
+        match self {
+            Self::None => SsrCredentialModeKind::None,
+            Self::HttpHeaders(_) => SsrCredentialModeKind::HttpHeaders,
+            Self::InProcessAuthorized => SsrCredentialModeKind::InProcessAuthorized,
+        }
+    }
+}
+
 impl fmt::Debug for AsyncSsrCredentialMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -548,9 +604,120 @@ impl From<SsrCredentialMode> for AsyncSsrCredentialMode {
     }
 }
 
+/// Extracts and validates the `http(s)://<host>[:<port>]` origin from an
+/// absolute URL. Returns `None` for relative URLs or malformed origins.
+pub(crate) fn extract_url_origin(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let scheme_len = url.len() - rest.len();
+    let end = rest
+        .find(['/', '?', '#'])
+        .map_or(url.len(), |idx| scheme_len + idx);
+    let origin = &url[..end];
+    if crate::stream::is_valid_csp_origin(origin) {
+        Some(origin)
+    } else {
+        None
+    }
+}
+
+/// Pre-validates a route's credential binding metadata and outbound URL/headers
+/// BEFORE invoking [`SsrCredentialProvider::acquire`] /
+/// [`AsyncSsrCredentialProvider::acquire_async`] and unconditionally in
+/// `InProcessAuthorized` mode.
+///
+/// Enforces:
+/// - `route.origin` is a valid canonical HTTPS or loopback HTTP origin,
+/// - `route.destination == route.origin`,
+/// - `route.plan_digest` is non-empty,
+/// - `extract_url_origin(request_url) == Some(route.origin)`,
+/// - every `route.credential_headers` entry has a valid lowercase RFC 7230
+///   header name and `max_bytes > 0` (with no case-conflicting duplicates),
+/// - no header in `existing_headers` collides (case-insensitively) with any
+///   declared `route.credential_headers` entry.
+pub(crate) fn prevalidate_credential_route(
+    route: &RouteRule,
+    request_url: &str,
+    existing_headers: &[(String, String)],
+) -> Result<(), SsrCredentialError> {
+    let Some(route_origin) = route
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && crate::stream::is_valid_csp_origin(s))
+    else {
+        return Err(SsrCredentialError::Denied(
+            "credential injection rejected: route is missing a valid approved origin".to_owned(),
+        ));
+    };
+    let Some(route_destination) = route
+        .destination
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(SsrCredentialError::Denied(
+            "credential injection rejected: route is missing an approved destination".to_owned(),
+        ));
+    };
+    if route_origin != route_destination {
+        return Err(SsrCredentialError::Denied(
+            "credential injection rejected: approved origin and destination do not match"
+                .to_owned(),
+        ));
+    }
+    let has_plan_digest = route
+        .plan_digest
+        .as_deref()
+        .is_some_and(|d| !d.trim().is_empty());
+    if !has_plan_digest {
+        return Err(SsrCredentialError::Denied(
+            "credential injection rejected: route is missing an approved plan digest".to_owned(),
+        ));
+    }
+    if extract_url_origin(request_url) != Some(route_origin) {
+        return Err(SsrCredentialError::Denied(
+            "credential injection rejected: outbound request URL origin does not match approved origin/destination"
+                .to_owned(),
+        ));
+    }
+
+    let mut declared_names: BTreeSet<String> = BTreeSet::new();
+    for (raw_name, &max_bytes) in &route.credential_headers {
+        if !is_valid_http_header_name(raw_name) || raw_name.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err(SsrCredentialError::Denied(format!(
+                "credential injection rejected: invalid or non-lowercase declared header name {raw_name:?}"
+            )));
+        }
+        if max_bytes == 0 {
+            return Err(SsrCredentialError::Denied(format!(
+                "credential injection rejected: declared header {raw_name:?} has zero max_bytes"
+            )));
+        }
+        if !declared_names.insert(raw_name.clone()) {
+            return Err(SsrCredentialError::Denied(format!(
+                "credential injection rejected: duplicate declared header {raw_name:?}"
+            )));
+        }
+        if existing_headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(raw_name))
+        {
+            return Err(SsrCredentialError::Denied(format!(
+                "credential injection rejected: header {raw_name:?} conflicts with fixed/provider header"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 /// Validates host-supplied credential headers against `route.credential_headers`,
-/// approved `origin` / `destination`, existing headers, printable-ASCII value
-/// rules, declared `max_bytes`, and bounded `route.request_bytes`.
+/// approved `origin` / `destination` / `plan_digest`, outbound `request_url`
+/// origin, existing headers, printable-ASCII value rules, declared `max_bytes > 0`,
+/// and bounded `route.request_bytes`.
 ///
 /// Returns lowercase `(header_name, header_value)` pairs ready to inject into
 /// outbound `SsrHttpRequest.headers` ONLY *after* broker `Issue` authorization.
@@ -563,40 +730,23 @@ pub(crate) fn validate_and_prepare_credential_headers(
     request_url: &str,
     request_body_len: usize,
     expected_origin: Option<&str>,
-    expected_destination: Option<&str>,
 ) -> Result<Vec<(String, String)>, (&'static str, String)> {
-    if route.origin.as_deref() != expected_origin {
+    let existing_pairs: Vec<(String, String)> = existing_headers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    prevalidate_credential_route(route, request_url, &existing_pairs)
+        .map_err(|err| (err.code(), err.to_string()))?;
+
+    let route_origin = route.origin.as_deref().map(str::trim);
+    if expected_origin != route_origin {
         return Err((
             "denied",
             "credential injection rejected: approved origin mismatch".to_owned(),
         ));
     }
-    if route.destination.as_deref() != expected_destination {
-        return Err((
-            "denied",
-            "credential injection rejected: approved destination mismatch".to_owned(),
-        ));
-    }
 
-    // Build canonical lowercase declared credential header map.
-    let mut declared: BTreeMap<String, usize> = BTreeMap::new();
-    for (raw_name, &max_bytes) in &route.credential_headers {
-        let lower = raw_name.to_ascii_lowercase();
-        if !is_valid_http_header_name(&lower) {
-            return Err((
-                "denied",
-                format!("credential injection rejected: invalid declared header name {raw_name:?}"),
-            ));
-        }
-        if declared.insert(lower.clone(), max_bytes).is_some() {
-            return Err((
-                "denied",
-                format!(
-                    "credential injection rejected: duplicate case-conflicting declared header {lower:?}"
-                ),
-            ));
-        }
-    }
+    let declared: &BTreeMap<String, usize> = &route.credential_headers;
 
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut validated: Vec<(String, String)> = Vec::with_capacity(declared.len());
@@ -644,12 +794,10 @@ pub(crate) fn validate_and_prepare_credential_headers(
             ));
         }
         if value.len() > max_bytes {
-            return Err((
-                "denied",
-                format!(
-                    "credential injection rejected: header {lower:?} exceeded declared {max_bytes} byte limit"
-                ),
+            let err = SsrCredentialError::BudgetExceeded(format!(
+                "REQUEST_BUDGET_EXCEEDED: credential header {lower:?} exceeded declared {max_bytes} byte limit"
             ));
+            return Err((err.code(), err.to_string()));
         }
         injected_bytes = injected_bytes
             .saturating_add(lower.len())
@@ -666,13 +814,13 @@ pub(crate) fn validate_and_prepare_credential_headers(
         }
     }
 
-    // Charge injected credential header bytes against `route.request_bytes` when bounded,
-    // preserving Complete-profile `request_bytes == 0`.
+    // Charge injected credential header bytes against `route.request_bytes` whenever
+    // the route is NOT an unbounded Complete-profile buffered neutral route.
     let is_unbounded_complete_neutral = route.transport.as_deref() == Some("neutral")
         && !route.local_only
         && route.stream_limits.is_none()
         && route.request_bytes == 0;
-    if !is_unbounded_complete_neutral && route.request_bytes > 0 {
+    if !is_unbounded_complete_neutral {
         let existing_hdr_bytes: usize = existing_headers.iter().fold(0usize, |acc, (k, v)| {
             acc.saturating_add(k.len()).saturating_add(v.len())
         });
@@ -750,8 +898,10 @@ impl SsrPageOptions {
         self
     }
 
-    /// Sets an external ES bootstrap module path/URL.
+    /// Sets an external ES bootstrap module path/URL and disables `autostart`
+    /// so `dom-shell.mjs` does not race with the custom bootstrap module.
     pub fn with_bootstrap_module(mut self, module: impl Into<String>) -> Self {
+        self.autostart = false;
         self.bootstrap_module = Some(module.into());
         self
     }
@@ -797,15 +947,92 @@ pub(crate) struct ResolvedPageOptions {
     pub stylesheets: Vec<String>,
 }
 
+impl ResolvedPageOptions {
+    /// Collects any validated cross-origin `http(s)://...` origins configured via
+    /// `asset_base` or `bootstrap_module` so emitted CSP headers and `<meta>` tags
+    /// allow loading those authorized script/bundle deployment assets.
+    pub(crate) fn extra_asset_origins(&self) -> BTreeSet<String> {
+        let mut origins = BTreeSet::new();
+        if let Some(orig) = extract_url_origin(&self.asset_base) {
+            origins.insert(orig.to_owned());
+        }
+        if let Some(orig) = self
+            .bootstrap_module
+            .as_deref()
+            .and_then(extract_url_origin)
+        {
+            origins.insert(orig.to_owned());
+        }
+        origins
+    }
+
+    /// Collects any validated cross-origin `http(s)://...` origins configured ONLY
+    /// via `stylesheets` (not already present in [`Self::extra_asset_origins`]),
+    /// so stylesheet-only origins widen ONLY `style-src` and never `script-src`
+    /// or `connect-src`.
+    pub(crate) fn extra_style_origins(&self) -> BTreeSet<String> {
+        let asset_origins = self.extra_asset_origins();
+        let mut origins = BTreeSet::new();
+        for css in &self.stylesheets {
+            if let Some(orig) = extract_url_origin(css)
+                && !asset_origins.contains(orig)
+            {
+                origins.insert(orig.to_owned());
+            }
+        }
+        origins
+    }
+}
+
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn has_forbidden_percent_escape(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return true;
+            }
+            let Some(hi) = decode_hex_nibble(bytes[i + 1]) else {
+                return true;
+            };
+            let Some(lo) = decode_hex_nibble(bytes[i + 2]) else {
+                return true;
+            };
+            let decoded = (hi << 4) | lo;
+            if matches!(decoded, b'.' | b'/' | b'\\' | b'%' | b'?' | b'#')
+                || decoded <= 0x20
+                || decoded >= 0x7f
+            {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn has_forbidden_url_chars(s: &str) -> bool {
     s.is_empty()
         || s.bytes().any(|b| {
             b <= 0x20 || b >= 0x7f || matches!(b, b'\\' | b'<' | b'>' | b'"' | b'\'' | b'`')
         })
+        || has_forbidden_percent_escape(s)
 }
 
 fn validate_path_segments_safe(path: &str) -> bool {
-    if !path.starts_with('/') || path.starts_with("//") || path.contains('?') || path.contains('#') {
+    if !path.starts_with('/') || path.starts_with("//") || path.contains('?') || path.contains('#')
+    {
         return false;
     }
     if path == "/" {
@@ -899,7 +1126,10 @@ pub(crate) fn resolve_page_asset_ref(
     asset_base: &str,
     allowed_origins: &BTreeMap<String, usize>,
 ) -> io::Result<String> {
-    if has_forbidden_url_chars(raw) || raw.starts_with("//") || raw.contains('?') || raw.contains('#')
+    if has_forbidden_url_chars(raw)
+        || raw.starts_with("//")
+        || raw.contains('?')
+        || raw.contains('#')
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -974,6 +1204,12 @@ impl SsrPageOptions {
         manifest_base_path: &str,
         allowed_origins: &BTreeMap<String, usize>,
     ) -> io::Result<ResolvedPageOptions> {
+        if self.autostart && self.bootstrap_module.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "SsrPageOptions cannot enable autostart together with bootstrap_module (set autostart = false)",
+            ));
+        }
         let default_base = if manifest_base_path.is_empty() {
             "/"
         } else {
@@ -1089,9 +1325,7 @@ impl SsrResourceAdmission {
 
     /// Evaluates the admission hook if installed.
     pub(crate) fn admits_operation(&self, req: &SsrResourceAdmissionRequest) -> bool {
-        self.allow_operation
-            .as_ref()
-            .is_none_or(|hook| hook(req))
+        self.allow_operation.as_ref().is_none_or(|hook| hook(req))
     }
 
     /// Returns `true` when `response_bytes` exceeds the host SSR deferral ceiling.
