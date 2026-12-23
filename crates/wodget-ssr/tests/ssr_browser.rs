@@ -153,11 +153,47 @@ const E2E_APP_POLICY: &str = r#"{
   }
 }"#;
 
+struct SyncGate {
+    released: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+impl SyncGate {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            released: Mutex::new(false),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let mut g = self.released.lock().unwrap();
+        let deadline = Instant::now() + timeout;
+        while !*g {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = self.cv.wait_timeout(g, rem).unwrap();
+            g = next;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut g = self.released.lock().unwrap();
+        *g = true;
+        self.cv.notify_all();
+    }
+}
+
 struct SharedStationBackend {
     items: Mutex<Vec<Value>>,
     list_hits: AtomicUsize,
     add_hits: AtomicUsize,
     delay_ms: u64,
+    list_gate: Option<Arc<SyncGate>>,
 }
 
 impl SharedStationBackend {
@@ -170,11 +206,20 @@ impl SharedStationBackend {
             list_hits: AtomicUsize::new(0),
             add_hits: AtomicUsize::new(0),
             delay_ms,
+            list_gate: None,
         }
     }
 
+    fn with_gate(gate: Arc<SyncGate>) -> Self {
+        let mut b = Self::new(0);
+        b.list_gate = Some(gate);
+        b
+    }
+
     fn list_json(&self) -> String {
-        if self.delay_ms > 0 {
+        if let Some(gate) = &self.list_gate {
+            gate.wait(Duration::from_secs(10));
+        } else if self.delay_ms > 0 {
             thread::sleep(Duration::from_millis(self.delay_ms));
         }
         self.list_hits.fetch_add(1, Ordering::SeqCst);
@@ -1711,12 +1756,13 @@ fn real_chromium_ssr_preserves_input_across_swap_skips_untouched_select_and_repl
     .unwrap();
     attach_wasm(&mut wasm1);
     let bundle1 = Arc::new(SsrBundle::from_wasm_bundle(&wasm1).unwrap());
-    let backend1 = Arc::new(SharedStationBackend::new(450));
+    let gate1 = SyncGate::new();
+    let backend1 = Arc::new(SharedStationBackend::with_gate(Arc::clone(&gate1)));
     let srv1 = spawn_ssr_server(
         bundle1,
         TcpListener::bind(("127.0.0.1", 0)).unwrap(),
         SsrServerOptions {
-            deadline_ms: 2_000,
+            deadline_ms: 8_000,
             transport: Arc::new(BackendTransport(Arc::clone(&backend1))),
             api_handler: Some(Arc::new(BackendApi(Arc::clone(&backend1)))),
             host_context_factory: None,
@@ -1982,6 +2028,7 @@ app "Concurrent Out-Of-Order Replay" {
             Value::Bool(true),
             "expected typing to finish while SSR query was still pending: {mid_state}"
         );
+        gate1.release();
 
         // Wait for Chunk 2 swap + full hydration
         wait_until(
@@ -2077,6 +2124,7 @@ app "Concurrent Out-Of-Order Replay" {
         Ok(())
     })();
 
+    gate1.release();
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_dir_all(&work_dir);
@@ -2133,12 +2181,10 @@ fn real_chromium_ssr_hardening_cid_select_range_table_and_radio() {
     )
     .unwrap();
 
-    struct DelayedPingTransport(u64);
-    impl SsrTransport for DelayedPingTransport {
+    struct GatedPingTransport(Arc<SyncGate>);
+    impl SsrTransport for GatedPingTransport {
         fn execute_query(&self, _req: &SsrQueryRequest) -> SsrQueryOutcome {
-            if self.0 > 0 {
-                thread::sleep(Duration::from_millis(self.0));
-            }
+            self.0.wait(Duration::from_secs(10));
             SsrQueryOutcome::OkJson(json!({ "ready": true }).to_string())
         }
     }
@@ -2202,12 +2248,13 @@ app "Hardening Swap Controls" {
     )
     .unwrap();
     attach_wasm(&mut wasm_swap);
+    let gate_swap = SyncGate::new();
     let srv_swap = spawn_ssr_server(
         Arc::new(SsrBundle::from_wasm_bundle(&wasm_swap).unwrap()),
         TcpListener::bind(("127.0.0.1", 0)).unwrap(),
         SsrServerOptions {
-            deadline_ms: 2_000,
-            transport: Arc::new(DelayedPingTransport(450)),
+            deadline_ms: 8_000,
+            transport: Arc::new(GatedPingTransport(Arc::clone(&gate_swap))),
             api_handler: None,
             host_context_factory: None,
             capabilities: None,
@@ -2345,6 +2392,7 @@ app "Hardening Range and Table" {
             Value::Bool(true),
             "expected pre-hydration edits to complete before Chunk 2 swap"
         );
+        gate_swap.release();
 
         wait_until(
             &mut cdp,
@@ -2429,6 +2477,7 @@ app "Hardening Range and Table" {
         Ok(())
     })();
 
+    gate_swap.release();
     let _ = child.kill();
     let _ = child.wait();
     let _ = fs::remove_dir_all(&work_dir);
@@ -2511,7 +2560,7 @@ fn spawn_delayed_swap_script_server(
                             let mut chunked = wodget_ssr::ChunkedWriter::new(&mut stream);
                             let mut actor = InProcessActorEngine::new();
                             let mut broker = InProcessBrokerEngine::new();
-                            let req = SsrRequest::new("/", "").with_deadline_ms(2_000);
+                            let req = SsrRequest::new("/", "").with_deadline_ms(8_000);
                             let _ = stream_page(
                                 &bundle_c,
                                 &req,
@@ -2528,7 +2577,7 @@ fn spawn_delayed_swap_script_server(
                             bundle_c,
                             port,
                             SsrServerOptions {
-                                deadline_ms: 2_000,
+                                deadline_ms: 8_000,
                                 transport: Arc::new(BackendTransport(Arc::clone(&backend_c))),
                                 api_handler: Some(Arc::new(BackendApi(backend_c))),
                                 host_context_factory: None,
@@ -2586,7 +2635,8 @@ fn real_chromium_ssr_delayed_swap_script_and_keyed_each_radio_group() {
     .unwrap();
     attach_wasm(&mut wasm1);
     let bundle1 = Arc::new(SsrBundle::from_wasm_bundle(&wasm1).unwrap());
-    let backend1 = Arc::new(SharedStationBackend::new(550));
+    let gate1 = SyncGate::new();
+    let backend1 = Arc::new(SharedStationBackend::with_gate(Arc::clone(&gate1)));
     let (delayed_port, stop_delayed) =
         spawn_delayed_swap_script_server(bundle1, Arc::clone(&backend1), 250);
 
@@ -2677,10 +2727,11 @@ app "Keyed Each Radio Exclusion" {
     )
     .unwrap();
     attach_wasm(&mut wasm2);
-    struct DelayedRadioTransport;
-    impl SsrTransport for DelayedRadioTransport {
+    let gate_radio = SyncGate::new();
+    struct GatedRadioTransport(Arc<SyncGate>);
+    impl SsrTransport for GatedRadioTransport {
         fn execute_query(&self, _req: &SsrQueryRequest) -> SsrQueryOutcome {
-            thread::sleep(Duration::from_millis(450));
+            self.0.wait(Duration::from_secs(10));
             SsrQueryOutcome::OkJson(json!({ "ready": true }).to_string())
         }
     }
@@ -2688,8 +2739,8 @@ app "Keyed Each Radio Exclusion" {
         Arc::new(SsrBundle::from_wasm_bundle(&wasm2).unwrap()),
         TcpListener::bind(("127.0.0.1", 0)).unwrap(),
         SsrServerOptions {
-            deadline_ms: 2_000,
-            transport: Arc::new(DelayedRadioTransport),
+            deadline_ms: 8_000,
+            transport: Arc::new(GatedRadioTransport(Arc::clone(&gate_radio))),
             api_handler: None,
             host_context_factory: None,
             capabilities: None,
@@ -2761,6 +2812,7 @@ app "Keyed Each Radio Exclusion" {
         cdp.eval_json("document.querySelector('.draft-input').blur()")?;
         let still_loading = cdp.eval_json("Boolean(document.querySelector('.loading'))")?;
         assert_eq!(still_loading, Value::Bool(true));
+        gate1.release();
 
         wait_until(
             &mut cdp,
@@ -2817,6 +2869,7 @@ app "Keyed Each Radio Exclusion" {
         );
         assert_eq!(pre_hyd["basicChecked"], Value::Bool(true));
         assert_eq!(pre_hyd["loading"], Value::Bool(true));
+        gate_radio.release();
 
         wait_until(
             &mut cdp,
@@ -2840,6 +2893,8 @@ app "Keyed Each Radio Exclusion" {
         Ok(())
     })();
 
+    gate1.release();
+    gate_radio.release();
     stop_delayed.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", delayed_port));
     let _ = child.kill();

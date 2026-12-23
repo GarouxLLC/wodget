@@ -62,7 +62,14 @@ fn same_dependencies(base: &Value, runner: &Value, on: bool) -> Result<(), Error
             .ok_or("evidence package resolution")?;
         let mut expected = original_node.clone();
         if original["name"] == "wodget" && on {
-            expected["features"] = json!(["release-evidence"]);
+            let mut features: BTreeSet<String> = original_node["features"]
+                .as_array()
+                .ok_or("ordinary wodget features")?
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or("non-string feature"))
+                .collect::<Result<_, _>>()?;
+            features.insert("release-evidence".to_owned());
+            expected["features"] = json!(features.into_iter().collect::<Vec<_>>());
         }
         if *node != expected {
             return Err(format!(
