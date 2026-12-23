@@ -316,9 +316,9 @@ fn build_wasm_artifact(crate_rel: &str, artifact_name: &str, extra_args: &[&str]
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    let wasm_path = root
-        .join(crate_rel)
-        .join("target")
+    let wasm_path = env::var_os("CARGO_TARGET_DIR")
+        .map(|path| root.join(path))
+        .unwrap_or_else(|| root.join(crate_rel).join("target"))
         .join("wasm32-unknown-unknown")
         .join("release")
         .join(artifact_name);
@@ -4231,9 +4231,16 @@ const capResp = await fetch(new URL('./gateway_capability_wasm.wasm', import.met
 const capBytes = new Uint8Array(await capResp.arrayBuffer());
 const root = document.getElementById('app');
 
+let confirmations = 0;
 const handle = await mount(root, {{
   config: './manifest.json',
   disableAmbientFetch: true,
+  confirmReplay(receipt) {{
+    if (++confirmations !== 1 || receipt.version !== 1 || !Object.isFrozen(receipt.consumed)
+      || !receipt.consumed.length || receipt.prefix !== root.dataset.wodgetDomPrefix)
+      throw Error('missing actor replay evidence');
+    return true;
+  }},
   capabilities: {{
     'notes.gateway': {{
       kind: 'wasm',
@@ -4265,6 +4272,7 @@ const handle = await mount(root, {{
     }},
   }},
 }});
+if (confirmations !== 1) throw Error('missing replay confirmation');
 document.documentElement.dataset.ready = 'true';
 globalThis.__WODGET_WASM__ = handle;
 "#,

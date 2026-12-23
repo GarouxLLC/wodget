@@ -2917,6 +2917,7 @@ pub(crate) fn format_update_chunk_string(
     dom_prefix: &str,
     chunks: &[SsrChunk],
     replay_entries: &[ReplayEntry],
+    observe: impl FnOnce(&str) -> io::Result<()>,
 ) -> io::Result<(String, usize)> {
     let escaped_prefix = escape_attr(dom_prefix);
     let mut out = String::with_capacity(512);
@@ -2939,6 +2940,7 @@ pub(crate) fn format_update_chunk_string(
         let raw_json = serde_json::to_string(replay_entries)
             .map_err(|e| io::Error::other(format!("replay JSON serialization failed: {e}")))?;
         let escaped_json = escape_json_for_html_script(&raw_json);
+        observe(&escaped_json)?;
         replay_bytes = escaped_json.len();
         out.push_str("<script type=\"application/json\" data-wodget-replay=\"");
         out.push_str(&escaped_prefix);
@@ -2959,7 +2961,8 @@ fn flush_update_chunk<W: Write>(
     if chunks.is_empty() && replay_entries.is_empty() {
         return Ok(0);
     }
-    let (out, replay_bytes) = format_update_chunk_string(dom_prefix, chunks, replay_entries)?;
+    let (out, replay_bytes) =
+        format_update_chunk_string(dom_prefix, chunks, replay_entries, |_| Ok(()))?;
     writer.write_all(out.as_bytes())?;
     writer.flush()?;
     report.replay_entries_emitted += replay_entries.len();

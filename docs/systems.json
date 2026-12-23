@@ -15,6 +15,7 @@
                             "id":  "LAB-050",
                             "level":  "C1",
                             "paths":  [
+                                          "src/backends/wasm/dom_shell/receipt_tests.rs",
                                           "docs/contracts.md",
                                           "docs/wasm-target.md",
                                           "src/main.rs",

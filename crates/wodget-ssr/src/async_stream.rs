@@ -727,6 +727,13 @@ impl Drop for AcquirePermitFuture {
 
 /// Executor-agnostic asynchronous output sink for chunked SSR streaming.
 pub trait AsyncSsrOutput: Send {
+    /// Observe the exact escaped JSON text before writing a replay batch.
+    /// Discard observations on failure. Only a successful terminal report
+    /// establishes completion. Never share replay contents across documents.
+    fn replay_batch(&mut self, _dom_prefix: &str, _json: &str) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Writes one framed HTML/template/replay chunk with async backpressure.
     fn write_chunk<'a>(
         &'a mut self,
@@ -2797,7 +2804,10 @@ async fn flush_async_update_chunk<O: AsyncSsrOutput + ?Sized>(
     if chunks.is_empty() && replay_entries.is_empty() {
         return Ok(0);
     }
-    let (out, replay_bytes) = format_update_chunk_string(dom_prefix, chunks, replay_entries)?;
+    let (out, replay_bytes) =
+        format_update_chunk_string(dom_prefix, chunks, replay_entries, |json| {
+            output.replay_batch(dom_prefix, json)
+        })?;
     let out_len = out.len();
     output.write_chunk(out.into_bytes()).await?;
     output.flush().await?;
