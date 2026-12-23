@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "family": "flow-kernel",
+  "package_name": "flow-kernel-checked",
+  "crate_name": "flow_kernel_checked",
+  "crate_dir": "crates/flow-kernel-checked",
+  "root_dependency": true,
+  "report_status": "verified_graph_core_with_compiler_application_evidence",
+  "function_inventory": "verification/flow-kernel/function-inventory.json",
+  "theorems": "verification/flow-kernel/theorems.json",
+  "trusted_assumptions": "verification/flow-kernel/trusted-assumptions.json",
+  "correspondence_suite": "flow-evidence",
+  "required_functions": [
+    "check",
+    "check_slice",
+    "check_solution",
+    "excludes",
+    "check_witness",
+    "transfer",
+    "compatible",
+    "slice_preserves_path",
+    "certificate_coverage",
+    "graph_exclusion"
+  ],
+  "negative_mutations": [
+    {
+      "name": "control-transfer",
+      "file": "transfer.rs",
+      "needle": "control: true",
+      "replacement": "control: false"
+    }
+  ]
+}

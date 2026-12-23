@@ -6,13 +6,13 @@
     "F-A1": {
       "statement": "The pinned SES runtime and lockdown/endowment configuration confine actor and adapter authority, including globals, prototypes, constructors and evaluators.",
       "implementation": ["vendor/ses-2.3.0.umd.min.js", "src/runtime/provider.rs", "src/backends/web/embed.rs"],
-      "identity": "The complete compiler source inventory includes SES bytes and license; the emitted profile binds ses.js and app.mjs.",
+      "identity": "The scoped fetch and WASM confinement source inventory includes SES bytes and license; the emitted profile binds ses.js and app.mjs.",
       "limitation": "SES and JavaScript authority semantics are not re-proved. Escape tests are evidence, not a proof of every escape path."
     },
     "F-A2": {
       "statement": "Source-to-effect-plan conversion, generated actor/adapter code and helpers implement every admitted effect without introducing ambient authority or omitting effects.",
       "implementation": ["src/providers/neutral/admission.rs", "src/providers/neutral/fetch_effects.rs", "src/backends/web/embed.rs", "src/runtime/provider.rs"],
-      "identity": "Both checked crates and every production Rust source are compiled-input pins. The production call to effect_plan::check_plan is unconditional.",
+      "identity": "Both checked crates and all scoped fetch/WASM confinement Rust sources are compiled-input pins. The production call to effect_plan::check_plan is unconditional.",
       "limitation": "The verified validator checks the effects supplied to it. Collection, conversion, printing and completeness remain C1."
     },
     "F-A3": {
@@ -40,6 +40,12 @@
       "implementation": ["verification/actor-fetch/runtime-mapping.md", "src/providers/neutral/fetch_profile.rs", "src/providers/neutral/fetch_profile/sources.rs"],
       "identity": "The closed profile classification and source inventory reject unknown or changed candidate inputs. Static/trusted/mixed modes are outside the claim.",
       "limitation": "Source inventory and browser observations do not prove semantic completeness. CSS/image/font loads, navigation, WebSocket, beacon and other non-Fetch networking are outside this theorem; native fetch caused by their host implementations is not automatically exempt."
+    }
+  },
+  "related_assumption_sets": {
+    "wasm_confinement": {
+      "file": "verification/actor-isolation/trusted-assumptions.json",
+      "premises": ["W-A1", "W-A2", "W-A3", "W-A4", "W-A5"]
     }
   }
 }

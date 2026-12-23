@@ -44,9 +44,13 @@ jobs:
       - name: Format and lint public compiler/tooling
         run: |
           $ErrorActionPreference = 'Stop'
-          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
+          $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')
           foreach ($manifest in $manifests) {
-            cargo fmt --check --manifest-path $manifest
+            if ($manifest -eq 'crates/layout-capabilities/Cargo.toml') {
+              cargo fmt --all --check --manifest-path $manifest
+            } else {
+              cargo fmt --check --manifest-path $manifest
+            }
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             if ($manifest -eq 'harnesses/flow-evidence/Cargo.toml') {
               cargo clippy --locked --features evidence --all-targets --manifest-path $manifest -- -D warnings
@@ -60,7 +64,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           cargo test --locked --lib --tests
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
+          foreach ($manifest in @('crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'harnesses/release-hardening/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml')) {
             cargo test --locked --manifest-path $manifest
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
@@ -69,6 +73,8 @@ jobs:
           cargo test --locked --features release-evidence --test flow_contract_analysis
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo run --locked -- registry-check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- ledger-check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Browser compiler and website build with link check (not published)
         run: |
@@ -175,13 +181,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
   formal:
-    name: Formal / ${{ matrix.os }}
+    name: Formal / ${{ matrix.os }} / ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
+        target: [flow-kernel, actor-fetch]
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, resolved 2026-11-17
@@ -191,28 +198,21 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           formal: 'true'
-      - name: Both proofs, mutations, production builds and compiler parity
+      - name: Proof, mutations, production build, and compiler parity (${{ matrix.target }})
         run: |
-          foreach ($suite in @('formal', 'fetch-formal')) {
-            cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- $suite . "$env:VERUS_BIN" "target/ci-$suite"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
+          $ErrorActionPreference = 'Stop'
+          cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target ${{ matrix.target }} . "$env:VERUS_BIN" "target/ci-formal-${{ matrix.target }}"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: formal-${{ matrix.os }}-${{ github.sha }}
+          name: formal-${{ matrix.os }}-${{ matrix.target }}-${{ github.sha }}
           path: |
-            target/ci-formal/*.json
-            target/ci-formal/*.stdout
-            target/ci-formal/*.stderr
-            target/ci-formal/production/
-            target/ci-formal/off-cases/
-            target/ci-formal/on-cases/
-            target/ci-fetch-formal/*.json
-            target/ci-fetch-formal/*.stdout
-            target/ci-fetch-formal/*.stderr
-            target/ci-fetch-formal/production/
-            target/ci-fetch-formal/off-cases/
-            target/ci-fetch-formal/on-cases/
+            target/ci-formal-${{ matrix.target }}/*.json
+            target/ci-formal-${{ matrix.target }}/*.stdout
+            target/ci-formal-${{ matrix.target }}/*.stderr
+            target/ci-formal-${{ matrix.target }}/production/
+            target/ci-formal-${{ matrix.target }}/off-cases/
+            target/ci-formal-${{ matrix.target }}/on-cases/
           if-no-files-found: error
           retention-days: 14

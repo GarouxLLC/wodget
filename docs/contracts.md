@@ -1,11 +1,14 @@
 # Wodget Boundary Contracts
 
 This document records the standalone C1 compiler and runtime boundaries for
-Wodget `0.1.0`. Outside the scoped Verus models in
-`crates/flow-kernel-checked/` and `crates/fetch-boundary-checked/`
-(`FG-01..04`, `FM-01..03`, and conditional `FM-JS` under unproved premises
-`F-A1..F-A6`), repository contracts are C1 test evidence only and carry no
-whole-compiler proof or noninterference claim.
+Wodget `0.1.0`. Outside the scoped Verus authorization in `AGENTS.md`
+(`FG-01..04` verified in `crates/flow-kernel-checked/`, `FM-01..03` verified in
+`crates/fetch-boundary-checked/`, `FG-05..07`, `FM-04..08`, `AI-02..06`,
+`FL-01..03`, and `FS-01` prospectively registered `pending`, conditional `FM-JS`
+under unproved premises `F-A1..F-A6`, and WASM/isolation/flow guarantees
+conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
+evidence only and carry no whole-browser, whole-compiler, or noninterference
+claim.
 
 ## Core compiler and policy boundary
 
@@ -745,3 +748,37 @@ If publication fails after tagging, re-run the original run. Only that
 run may resume at the same commit while it remains reachable from main.
 GitHub enforces job permissions and tag protection. A release does not
 update Platform dependencies or deploy images.
+
+## STAGE-0-HARDENING
+
+Stage 0 verification infrastructure hardening and governance (C1 test evidence
+only; does not execute Verus proofs or upgrade any `pending` obligation):
+
+- **Declarative per-family formal gates:** `harnesses/release-hardening/` reads
+  `verification/<family>/gate.json` (`flow-kernel`, `actor-fetch`, and future
+  Stage 0 families) instead of hardcoding two checked crates, supports
+  `release-hardening formal --target <family>` alongside backwards-compatible
+  `formal` and `fetch-formal` subcommands, and shards `.github/workflows/ci.yml`
+  into a per-target `formal` matrix (`matrix.target: [flow-kernel, actor-fetch]`).
+- **Fast non-Verus `ledger-check`:** `release-hardening ledger-check` validates
+  every `verification/<family>/` JSON ledger (`theorems.json`,
+  `trusted-assumptions.json`, and `gate.json` / `function-inventory.json` when a
+  checked crate exists), cross-checks obligation IDs, statuses, and verified
+  counts against `verification/README.md`, and verifies `.github/workflows/ci.yml`
+  and `.github/actions/setup/action.yml` cover every crate manifest under
+  `crates/`.
+- **Scoped fail-closed confinement source pinning:** `fetch-inventory` and
+  `src/providers/neutral/fetch_profile.rs` pin the security-critical fetch and
+  WASM confinement surface (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
+  `vendor/ses-2.3.0.umd.min.js`, `vendor/SES-LICENSE`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/**`,
+  `src/providers/neutral/**`, `src/boundary/**`,
+  `src/runtime/{provider*,authority.rs,broker.rs}`, `src/backends/web/embed.rs`,
+  `src/backends/wasm/**`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`)
+  while failing closed if any file is added or modified inside those scoped
+  roots without re-pinning.
+- **Prospective Stage 0 governance:** `AGENTS.md`, `verification/README.md`,
+  `verification/production-applicability.md`, and the four `verification/*/`
+  assumption/theorem ledgers prospectively register `FG-05..07`, `FM-04..08`,
+  `AI-02..06`, `FL-01..03`, and `FS-01` as `pending` alongside explicit unproved
+  premises `W-A1..W-A5` and `F-A1..F-A6`.

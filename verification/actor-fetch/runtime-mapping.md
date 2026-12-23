@@ -91,7 +91,7 @@ Reentrant JS activity during inspection must map before the dispatch step; the
 actual broker's post-inspection live check is essential. Stream deliveries keep
 the invocation live but pass the same data-only boundary as terminal returns.
 
-The final audited gates verify 46 obligations on Windows/Linux, reject thirteen
+The final audited gates verify 56 obligations on Windows/Linux, reject thirteen
 negative controls each, and build the ordinary compiler plus sixteen paired graph
 cases from matching snapshots (327 source identities). Twelve native model tests
 on each target include 512 combinations in an independently computed dispatch truth

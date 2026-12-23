@@ -569,14 +569,29 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut paths = BTreeSet::new();
         for directory in [
-            "src",
             "crates/flow-kernel-checked/src",
             "crates/fetch-boundary-checked/src",
             "crates/actor-wasm-runtime/src",
             "crates/fetch-broker-wasm/src",
             "crates/gateway-capability-wasm/src",
+            "src/providers/neutral",
+            "src/boundary",
+            "src/backends/wasm",
         ] {
             walk(root, directory, &mut paths);
+        }
+        let mut runtime_paths = BTreeSet::new();
+        walk(root, "src/runtime", &mut runtime_paths);
+        for rel in runtime_paths {
+            let file_name = std::path::Path::new(&rel)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap();
+            if file_name.starts_with("provider")
+                || matches!(file_name, "authority.rs" | "broker.rs")
+            {
+                paths.insert(rel);
+            }
         }
         paths.extend(
             [
@@ -595,6 +610,9 @@ mod tests {
                 "crates/gateway-capability-wasm/Cargo.lock",
                 "vendor/ses-2.3.0.umd.min.js",
                 "vendor/SES-LICENSE",
+                "src/backends/web/embed.rs",
+                "src/flow_contract/verified_bridge.rs",
+                "src/flow_contract/kernel.rs",
             ]
             .map(str::to_owned),
         );
@@ -604,6 +622,10 @@ mod tests {
             actual.len(),
             sources::SOURCES.len(),
             "no duplicate inventory entries"
+        );
+        assert!(
+            !actual.contains_key("src/language/parser.rs"),
+            "unrelated compiler sources must stay outside the scoped confinement pin inventory"
         );
         assert!(
             pinned(

@@ -1,17 +1,20 @@
-//! Formal-gate driver. Other release-plan commands are still pending.
+//! Formal-gate and ledger-check driver.
 mod audit;
 mod browser;
 mod build;
 mod correspondence;
 mod gate;
 mod inventory;
+mod ledger;
 mod process;
 mod release;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
-    env, fs,
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsString,
+    fs,
     path::{Path, PathBuf},
     thread,
 };
@@ -38,8 +41,45 @@ fn sources(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+fn parse_formal_args(args: &[OsString]) -> Option<(String, PathBuf, PathBuf, PathBuf)> {
+    if args.len() == 6 && args[0] == "formal" && args[1] == "--target" {
+        let family = args[2].to_str()?.to_owned();
+        return Some((
+            family,
+            PathBuf::from(&args[3]),
+            PathBuf::from(&args[4]),
+            PathBuf::from(&args[5]),
+        ));
+    }
+    if args.len() == 4 && args[0] == "formal" {
+        return Some((
+            "flow-kernel".to_owned(),
+            PathBuf::from(&args[1]),
+            PathBuf::from(&args[2]),
+            PathBuf::from(&args[3]),
+        ));
+    }
+    if args.len() == 4 && args[0] == "fetch-formal" {
+        return Some((
+            "actor-fetch".to_owned(),
+            PathBuf::from(&args[1]),
+            PathBuf::from(&args[2]),
+            PathBuf::from(&args[3]),
+        ));
+    }
+    None
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if (args.len() == 1 || args.len() == 2) && args[0] == "ledger-check" {
+        let root = if args.len() == 2 {
+            PathBuf::from(&args[1])
+        } else {
+            PathBuf::from(".")
+        };
+        return ledger::check(&root);
+    }
     if args.len() == 3 && args[0] == "release-browser" {
         return browser::release(Path::new(&args[1]), Path::new(&args[2]));
     }
@@ -57,6 +97,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() == 2 && args[0] == "verify-package" {
         return release::verify(Path::new(&args[1]));
     }
+    if args.len() == 1 && args[0] == "fetch-inventory" {
+        return inventory::run_in_place(Path::new("."));
+    }
+    if args.len() == 2 && args[0] == "fetch-inventory" {
+        return inventory::run_in_place(Path::new(&args[1]));
+    }
     if args.len() == 3 && args[0] == "fetch-inventory" {
         return inventory::run(Path::new(&args[1]), Path::new(&args[2]));
     }
@@ -67,23 +113,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             args[0] == "fetch-browser",
         );
     }
-    if args.len() != 4 || (args[0] != "formal" && args[0] != "fetch-formal") {
-        return Err("usage: release-hardening {formal|fetch-formal} ROOT VERUS OUTPUT | {browser|fetch-browser|release-browser} ROOT OUTPUT | package ROOT BINARY OUTPUT [--candidate] | verify-package DIRECTORY".into());
-    }
-    let target = if args[0] == "formal" {
-        gate::Target::Graph
-    } else {
-        gate::Target::Fetch
+    let Some((family, root_arg, verus_arg, out_arg)) = parse_formal_args(&args) else {
+        return Err("usage: release-hardening formal [--target FAMILY] ROOT VERUS OUTPUT | fetch-formal ROOT VERUS OUTPUT | ledger-check [ROOT] | fetch-inventory [ROOT [OUTPUT]] | {browser|fetch-browser|release-browser} ROOT OUTPUT | package ROOT BINARY OUTPUT [--candidate] | verify-package DIRECTORY".into());
     };
-    let root = PathBuf::from(&args[1]).canonicalize()?;
-    let verus = PathBuf::from(&args[2]).canonicalize()?;
-    let out = PathBuf::from(&args[3]);
+    let root = root_arg.canonicalize()?;
+    let verus = verus_arg.canonicalize()?;
+    let out = out_arg;
     if out.exists() {
         return Err("formal output must be a new directory".into());
     }
+    let target = gate::GateConfig::load(&root, &family)?;
+    let checked_crates = gate::GateConfig::discover_all(&root)?;
     fs::create_dir_all(&out)?;
     let out = out.canonicalize()?;
-    let crate_dir = root.join("crates").join(target.directory());
+    let crate_dir = root.join(&target.crate_dir);
     let tool_identity = gate::tools(&root, &verus)?;
     let rust_identity = gate::rust(&out)?;
     if crate_dir.join("build.rs").exists() {
@@ -112,7 +155,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         &root.join("harnesses/release-hardening/src"),
         &mut supporting_sources,
     )?;
-    sources(&crate_dir.join("tests"), &mut supporting_sources)?;
+    if crate_dir.join("tests").is_dir() {
+        sources(&crate_dir.join("tests"), &mut supporting_sources)?;
+    }
     for path in supporting_sources {
         source_identity.insert(
             path.strip_prefix(&root)?
@@ -121,34 +166,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             digest(&fs::read(path)?),
         );
     }
-    for name in target.required() {
-        if !audit.functions.contains(*name) {
+    for name in &target.required_functions {
+        if !audit.functions.contains(name) {
             return Err(format!("missing required target {name}").into());
         }
     }
-    for relative in [
+    let mut pinned_files: BTreeSet<String> = [
         "Cargo.toml",
         "Cargo.lock",
         "rust-toolchain.toml",
-        "crates/flow-kernel-checked/Cargo.toml",
-        "crates/flow-kernel-checked/Cargo.lock",
-        "crates/fetch-boundary-checked/Cargo.toml",
-        "crates/fetch-boundary-checked/Cargo.lock",
         "verification/flow-kernel/toolchain.json",
         "verification/flow-kernel/tool-files.json",
-        target.inventory(),
         "harnesses/release-hardening/Cargo.toml",
         "harnesses/release-hardening/Cargo.lock",
-    ] {
-        source_identity.insert(relative.to_owned(), digest(&fs::read(root.join(relative))?));
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    pinned_files.insert(target.gate_path());
+    pinned_files.insert(target.function_inventory.clone());
+    pinned_files.insert(target.theorems.clone());
+    pinned_files.insert(target.trusted_assumptions.clone());
+    for checked in &checked_crates {
+        pinned_files.insert(checked.crate_manifest());
+        pinned_files.insert(checked.crate_lock());
+    }
+    for relative in pinned_files {
+        source_identity.insert(relative.clone(), digest(&fs::read(root.join(&relative))?));
     }
     let snapshot = out.join("production");
-    build::snapshot(&root, &snapshot, &mut source_identity)?;
-    let core_source = snapshot
-        .join("crates")
-        .join(target.directory())
-        .join("src/lib.rs");
-    let (success, result) = gate::verify(target, &verus, &core_source, &out, "verifier")?;
+    build::snapshot(&root, &snapshot, &mut source_identity, &checked_crates)?;
+    let core_source = snapshot.join(&target.crate_dir).join("src/lib.rs");
+    let (success, result) = gate::verify(&target, &verus, &core_source, &out, "verifier")?;
     let checks = &result["verification-results"];
     if !success
         || checks["success"] != true
@@ -168,21 +217,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("verifier identity mismatch".into());
     }
-    gate::inventory(target, &root, &result)?;
+    gate::inventory(&target, &root, &result)?;
     let functions = result["func-details"]
         .as_object()
         .ok_or("missing function inventory")?;
     for name in &audit.functions {
         if !functions.keys().any(|qualified| {
-            qualified.starts_with(&format!("{}::", target.crate_name()))
+            qualified.starts_with(&format!("{}::", target.crate_name))
                 && qualified.ends_with(&format!("::{name}"))
         }) {
             return Err(format!("audited function not present in verifier target: {name}").into());
         }
     }
-    let controls = gate::negative_controls(target, &verus, &out, &core_source)?;
-    let build_identity = build::attest(&snapshot, &out)?;
-    let correspondence = correspondence::run(&snapshot, &out, &source_identity)?;
+    let controls = gate::negative_controls(&target, &verus, &out, &core_source)?;
+    let build_identity = build::attest(&snapshot, &out, &checked_crates)?;
+    let correspondence = match target.correspondence_suite.as_deref() {
+        Some("flow-evidence") => {
+            correspondence::run(&snapshot, &out, &source_identity, &checked_crates)?
+        }
+        None => Value::Null,
+        Some(other) => return Err(format!("unknown correspondence suite `{other}`").into()),
+    };
     for (path, hash) in &source_identity {
         if digest(&fs::read(root.join(path))?) != *hash {
             return Err(format!("source changed during verification: {path}").into());
@@ -193,11 +248,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     gate::tools(&root, &verus)?;
-    let status = match target {
-        gate::Target::Graph => "verified_graph_core_with_compiler_application_evidence",
-        gate::Target::Fetch => "verified_fetch_reference_model_with_production_plan_checker",
-    };
-    let report = json!({"schema_version":1,"status":status,"target":target.crate_name(),
+    let report = json!({"schema_version":1,"status":target.report_status,"family":target.family,"target":target.crate_name,
         "sources":source_identity,"functions":audit.functions,"verifier":result["verus"],"results":checks,
         "tool_files":tool_identity,"rustc":rust_identity,"negative_controls":controls,
         "ordinary_build":build_identity,
@@ -206,7 +257,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "verifier_executable_sha256":digest(&fs::read(&verus)?),
         "limitations":["Not a release acceptance report","Compiler conversion/lowering and JavaScript remain unproved","Only effect_plan::check_plan is production-executed from the fetch model; dispatch/authority/trace are reference semantics","Browser correspondence and remaining release gates are separate requirements"]});
     fs::write(out.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
-    println!("{} verified: {} obligations; negative controls; same-snapshot release compiler and 16-case graph feature parity passed; remaining release gates are separate", target.crate_name(), checks["verified"]);
+    println!("{} ({}) verified: {} obligations; negative controls; same-snapshot release compiler checks passed; remaining release gates are separate", target.crate_name, target.family, checks["verified"]);
     Ok(())
 }
 
@@ -227,5 +278,37 @@ fn main() {
     if let Err(error) = result {
         eprintln!("formal gate: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formal_cli_supports_target_flag_and_legacy_aliases() {
+        let to_os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+
+        let (family, root, verus, out) = parse_formal_args(&to_os(&[
+            "formal",
+            "--target",
+            "actor-fetch",
+            ".",
+            "v",
+            "o",
+        ]))
+        .unwrap();
+        assert_eq!(family, "actor-fetch");
+        assert_eq!(root, PathBuf::from("."));
+        assert_eq!(verus, PathBuf::from("v"));
+        assert_eq!(out, PathBuf::from("o"));
+
+        let (family, ..) = parse_formal_args(&to_os(&["formal", ".", "v", "o"])).unwrap();
+        assert_eq!(family, "flow-kernel");
+
+        let (family, ..) = parse_formal_args(&to_os(&["fetch-formal", ".", "v", "o"])).unwrap();
+        assert_eq!(family, "actor-fetch");
+
+        assert!(parse_formal_args(&to_os(&["formal", "--target", "flow-kernel"])).is_none());
     }
 }

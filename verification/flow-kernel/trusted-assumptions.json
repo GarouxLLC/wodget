@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "status": "explicit_unproved_premises_not_acceptance",
+  "scope": "flow-kernel-checked.v1",
+  "premises": {
+    "G-A1": {
+      "statement": "The pinned Verus translator/driver, Rust compiler, proc-macro erasure, vstd library/axioms, and Z3 SMT solver satisfy their specified behavior.",
+      "implementation": [
+        "verification/flow-kernel/toolchain.json",
+        "verification/flow-kernel/tool-files.json",
+        "Cargo.lock",
+        "crates/flow-kernel-checked/Cargo.lock"
+      ],
+      "identity": "The audited formal gate pins supported-target tool files, Rust toolchain identity, exact verifier function inventory, and dependency/feature selection.",
+      "limitation": "These tools are trusted. Verus verification is not independent proof-kernel replay or verified machine-code compilation."
+    },
+    "G-A2": {
+      "statement": "The Rust adapter in src/flow_contract/verified_bridge.rs and src/flow_contract/kernel.rs preserves edge order, symbol interning, seed/probe bounds, and checker rejection semantics without bypassing flow-kernel-checked.",
+      "implementation": [
+        "src/flow_contract/verified_bridge.rs",
+        "src/flow_contract/kernel.rs"
+      ],
+      "identity": "Included in the scoped runtime/confinement source pin inventory and RH-05 correspondence corpus.",
+      "limitation": "The adapter is reviewed and tested C1 Rust, not formally verified."
+    },
+    "G-A3": {
+      "statement": "Source-to-graph lowering and endpoint selection accurately encode all relevant program dependencies into the input graph supplied to flow-kernel-checked.",
+      "implementation": [
+        "src/flow_contract/lower.rs",
+        "src/flow_contract/sites.rs",
+        "src/flow_contract/analysis.rs"
+      ],
+      "identity": "Tested by compiler flow-contract suites and RH-05 application corpus; future formal lowering obligations FL-01..03 and FS-01 are prospectively registered pending under verification/flow-lower/.",
+      "limitation": "A sound graph checker cannot detect an edge omitted from its input graph; lowering remains C1 until FL-01..03 and FS-01 are verified."
+    }
+  },
+  "related_assumption_sets": {
+    "wasm_confinement": {
+      "file": "verification/actor-isolation/trusted-assumptions.json",
+      "premises": ["W-A1", "W-A2", "W-A3", "W-A4", "W-A5"]
+    }
+  }
+}

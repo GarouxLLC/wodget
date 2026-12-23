@@ -1,66 +1,220 @@
 use crate::{audit, digest, process};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, fs, path::Path, process::Command, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 type Error = Box<dyn std::error::Error>;
 
-#[derive(Clone, Copy)]
-pub enum Target {
-    Graph,
-    Fetch,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mutation {
+    pub name: String,
+    pub file: String,
+    pub needle: String,
+    pub replacement: String,
 }
-impl Target {
-    pub fn crate_name(self) -> &'static str {
-        match self {
-            Self::Graph => "flow_kernel_checked",
-            Self::Fetch => "fetch_boundary_checked",
-        }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateConfig {
+    pub family: String,
+    pub package_name: String,
+    pub crate_name: String,
+    pub crate_dir: String,
+    pub root_dependency: bool,
+    pub report_status: String,
+    pub function_inventory: String,
+    pub theorems: String,
+    pub trusted_assumptions: String,
+    pub correspondence_suite: Option<String>,
+    pub required_functions: Vec<String>,
+    pub negative_mutations: Vec<Mutation>,
+}
+
+fn required_string(object: &serde_json::Map<String, Value>, key: &str) -> Result<String, Error> {
+    let value = object
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("gate.json missing string field `{key}`"))?;
+    if value.trim().is_empty() {
+        return Err(format!("gate.json field `{key}` must be non-empty").into());
     }
-    pub fn directory(self) -> &'static str {
-        match self {
-            Self::Graph => "flow-kernel-checked",
-            Self::Fetch => "fetch-boundary-checked",
+    Ok(value.to_owned())
+}
+
+fn required_string_list(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Vec<String>, Error> {
+    let items = object
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("gate.json missing array field `{key}`"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let value = item
+            .as_str()
+            .ok_or_else(|| format!("gate.json `{key}` contains non-string entry"))?;
+        if value.trim().is_empty() {
+            return Err(format!("gate.json `{key}` contains empty entry").into());
         }
+        out.push(value.to_owned());
     }
-    pub fn inventory(self) -> &'static str {
-        match self {
-            Self::Graph => "verification/flow-kernel/function-inventory.json",
-            Self::Fetch => "verification/actor-fetch/function-inventory.json",
-        }
+    Ok(out)
+}
+
+impl GateConfig {
+    pub fn gate_path(&self) -> String {
+        format!("verification/{}/gate.json", self.family)
     }
-    pub fn required(self) -> &'static [&'static str] {
-        match self {
-            Self::Graph => &[
-                "check",
-                "check_slice",
-                "check_solution",
-                "excludes",
-                "check_witness",
-                "transfer",
-                "compatible",
-                "slice_preserves_path",
-                "certificate_coverage",
-                "graph_exclusion",
-            ],
-            Self::Fetch => &[
-                "check_plan",
-                "check_grant",
-                "check_owned",
-                "check_value",
-                "check_data",
-                "confined_has_no_ambient",
-                "closure_preserves_authority",
-                "check_request",
-                "admit_dispatch",
-                "execute",
-                "finite_trace_mediation",
-                "finite_trace_transfer",
-            ],
+
+    pub fn parse(raw: &[u8], expected_family: &str) -> Result<Self, Error> {
+        let value: Value = serde_json::from_slice(raw)?;
+        let object = value
+            .as_object()
+            .ok_or("gate.json top-level value must be an object")?;
+        if object.get("schema_version").and_then(Value::as_u64) != Some(1) {
+            return Err("gate.json schema_version must be 1".into());
         }
+        let family = required_string(object, "family")?;
+        if family != expected_family {
+            return Err(format!(
+                "gate.json family `{family}` does not match directory `{expected_family}`"
+            )
+            .into());
+        }
+        let package_name = required_string(object, "package_name")?;
+        let crate_name = required_string(object, "crate_name")?;
+        let crate_dir = required_string(object, "crate_dir")?;
+        let root_dependency = object
+            .get("root_dependency")
+            .and_then(Value::as_bool)
+            .ok_or("gate.json missing boolean field `root_dependency`")?;
+        let report_status = required_string(object, "report_status")?;
+        let function_inventory = required_string(object, "function_inventory")?;
+        let theorems = required_string(object, "theorems")?;
+        let trusted_assumptions = required_string(object, "trusted_assumptions")?;
+        let correspondence_suite = match object.get("correspondence_suite") {
+            Some(Value::Null) => None,
+            Some(Value::String(suite)) if suite == "flow-evidence" => Some(suite.clone()),
+            _ => {
+                return Err(
+                    "gate.json `correspondence_suite` must be \"flow-evidence\" or null".into(),
+                );
+            }
+        };
+        let required_functions = required_string_list(object, "required_functions")?;
+        if required_functions.is_empty() {
+            return Err("gate.json `required_functions` must be non-empty".into());
+        }
+        let raw_mutations = object
+            .get("negative_mutations")
+            .and_then(Value::as_array)
+            .ok_or("gate.json missing array field `negative_mutations`")?;
+        if raw_mutations.is_empty() {
+            return Err("gate.json `negative_mutations` must be non-empty".into());
+        }
+        let mut seen_names = BTreeSet::new();
+        let mut negative_mutations = Vec::with_capacity(raw_mutations.len());
+        for entry in raw_mutations {
+            let entry = entry
+                .as_object()
+                .ok_or("gate.json negative_mutations entry must be an object")?;
+            let name = required_string(entry, "name")?;
+            if !seen_names.insert(name.clone()) {
+                return Err(format!("duplicate negative mutation `{name}`").into());
+            }
+            let file = required_string(entry, "file")?;
+            let needle = required_string(entry, "needle")?;
+            let replacement = required_string(entry, "replacement")?;
+            if needle == replacement {
+                return Err(
+                    format!("negative mutation `{name}` has identical needle/replacement").into(),
+                );
+            }
+            negative_mutations.push(Mutation {
+                name,
+                file,
+                needle,
+                replacement,
+            });
+        }
+        Ok(Self {
+            family,
+            package_name,
+            crate_name,
+            crate_dir,
+            root_dependency,
+            report_status,
+            function_inventory,
+            theorems,
+            trusted_assumptions,
+            correspondence_suite,
+            required_functions,
+            negative_mutations,
+        })
+    }
+
+    pub fn load(root: &Path, family: &str) -> Result<Self, Error> {
+        if family.is_empty()
+            || family.contains(['/', '\\', '.'])
+            || !family
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(format!("invalid verification target family `{family}`").into());
+        }
+        let path = root.join("verification").join(family).join("gate.json");
+        ordinary_file(&path)?;
+        Self::parse(&fs::read(&path)?, family)
+    }
+
+    pub fn discover_all(root: &Path) -> Result<Vec<Self>, Error> {
+        let verification_dir = root.join("verification");
+        ordinary_file(&verification_dir)?;
+        let mut families = Vec::new();
+        for entry in fs::read_dir(&verification_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF8 verification family directory")?;
+            if name.starts_with('.') {
+                continue;
+            }
+            if path.join("gate.json").exists() {
+                families.push(name);
+            }
+        }
+        families.sort();
+        let mut configs = Vec::with_capacity(families.len());
+        for family in families {
+            configs.push(Self::load(root, &family)?);
+        }
+        Ok(configs)
+    }
+
+    pub fn crate_manifest(&self) -> String {
+        format!("{}/Cargo.toml", self.crate_dir)
+    }
+
+    pub fn crate_lock(&self) -> String {
+        format!("{}/Cargo.lock", self.crate_dir)
+    }
+
+    pub fn crate_src(&self) -> PathBuf {
+        PathBuf::from(&self.crate_dir).join("src")
     }
 }
 
 pub fn verify(
-    target: Target,
+    target: &GateConfig,
     verus: &Path,
     source: &Path,
     out: &Path,
@@ -70,7 +224,7 @@ pub fn verify(
     let solver = tool_root.join(if cfg!(windows) { "z3.exe" } else { "z3" });
     let mut command = Command::new(verus);
     command
-        .args(["--crate-type", "lib", "--crate-name", target.crate_name()])
+        .args(["--crate-type", "lib", "--crate-name", &target.crate_name])
         .arg(source)
         .args([
             "--no-cheating",
@@ -142,8 +296,9 @@ pub fn rust(out: &Path) -> Result<String, Error> {
     Ok(version)
 }
 
-pub fn inventory(target: Target, root: &Path, result: &Value) -> Result<(), Error> {
-    let inventory: Value = serde_json::from_slice(&fs::read(root.join(target.inventory()))?)?;
+pub fn inventory(target: &GateConfig, root: &Path, result: &Value) -> Result<(), Error> {
+    let inventory: Value =
+        serde_json::from_slice(&fs::read(root.join(&target.function_inventory))?)?;
     let expected: BTreeSet<&str> = ["project_functions", "imported_functions"]
         .into_iter()
         .flat_map(|kind| inventory[kind].as_array().into_iter().flatten())
@@ -169,7 +324,7 @@ pub fn inventory(target: Target, root: &Path, result: &Value) -> Result<(), Erro
 }
 
 pub fn negative_controls(
-    target: Target,
+    target: &GateConfig,
     verus: &Path,
     out: &Path,
     source: &Path,
@@ -199,31 +354,30 @@ pub fn negative_controls(
         return Err("no-cheating negative control did not reject assumption".into());
     }
     // Mutate the actual executable implementation, not a separate toy function.
-    let mutations: &[(&str, &str, &str, &str)] = match target {
-        Target::Graph => &[("control-transfer", "transfer.rs", "control: true", "control: false")],
-        Target::Fetch => &[
-            ("actor-identity", "effect_plan.rs", "a.actor == b.actor &&", "true &&"),
-            ("independent-approval", "effect_plan.rs", "&& grant_equal(policy.approved[approved_slot], grant)", "&& true"),
-            ("retired-invocation", "dispatch.rs", "if !current.alive || !call.live ||", "if !current.alive || false ||"),
-            ("ambient-authority", "authority.rs", "&& crate::effect_plan::check_grant(policy, grant, declared_slot, approved_slot),\n        _ => false,", "&& crate::effect_plan::check_grant(policy, grant, declared_slot, approved_slot),\n        _ => true,"),
-            ("cancel-state", "mediation.rs", "state.calls.set(*invocation, Invocation { live:false, ..call });\n            Observation::Cancelled", "state.calls.set(*invocation, Invocation { live:true, ..call });\n            Observation::Cancelled"),
-            ("return-state", "mediation.rs", "state.calls.set(*invocation, Invocation { live:false, ..call });\n                Observation::Returned", "state.calls.set(*invocation, Invocation { live:true, ..call });\n                Observation::Returned"),
-            ("dispose-state", "mediation.rs", "state.alive = false; Observation::Disposed", "state.alive = true; Observation::Disposed"),
-            ("generation-state", "mediation.rs", "state.generation += 1; Observation::Replaced", "state.generation += 0; Observation::Replaced"),
-            ("issued-state", "mediation.rs", "state.calls.set(*invocation, Invocation { issued:true, ..call });", "state.calls.set(*invocation, Invocation { issued:false, ..call });"),
-            ("returned-authority", "mediation.rs", "if !authority::check_data(value, usize::MAX) {", "if false {"),
-        ],
-    };
     let mut mutation_results = serde_json::Map::new();
-    for (name, file, needle, replacement) in mutations {
-        let path = source.parent().ok_or("source directory")?.join(file);
+    for mutation in &target.negative_mutations {
+        let path = source
+            .parent()
+            .ok_or("source directory")?
+            .join(&mutation.file);
         let original = fs::read_to_string(&path)?;
         let normalized = original.replace("\r\n", "\n");
-        if normalized.matches(needle).count() != 1 {
-            return Err(format!("{name} mutation no longer matches exactly once").into());
+        if normalized.matches(&mutation.needle).count() != 1 {
+            return Err(
+                format!("{} mutation no longer matches exactly once", mutation.name).into(),
+            );
         }
-        fs::write(&path, normalized.replace(needle, replacement))?;
-        let verified = verify(target, verus, source, out, &format!("negative-{name}"));
+        fs::write(
+            &path,
+            normalized.replace(&mutation.needle, &mutation.replacement),
+        )?;
+        let verified = verify(
+            target,
+            verus,
+            source,
+            out,
+            &format!("negative-{}", mutation.name),
+        );
         fs::write(&path, original)?;
         let (success, result) = verified?;
         if success
@@ -232,9 +386,13 @@ pub fn negative_controls(
                 .unwrap_or(0)
                 == 0
         {
-            return Err(format!("checked executable mutation {name} escaped verification").into());
+            return Err(format!(
+                "checked executable mutation {} escaped verification",
+                mutation.name
+            )
+            .into());
         }
-        mutation_results.insert((*name).into(), "rejected".into());
+        mutation_results.insert(mutation.name.clone(), "rejected".into());
     }
     // Demonstrate the precise verifier/Cargo split that this audit rejects.
     let divergence = "use vstd::prelude::*; verus! { pub fn divergent() -> (answer: bool) ensures answer, { matches!(cfg!(verus_keep_ghost), true) } }";
@@ -283,4 +441,69 @@ pub fn negative_controls(
     Ok(
         json!({"false_postcondition":"rejected", "project_assumption":"rejected_by_audit_and_verifier", "checked_executable_mutations":mutation_results, "nested_configuration":"audit_rejected_verifier_true_cargo_false"}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
+    #[test]
+    fn discovers_and_loads_declarative_gate_configs() {
+        let root = repo_root();
+        let all = GateConfig::discover_all(&root).unwrap();
+        let families: Vec<&str> = all.iter().map(|g| g.family.as_str()).collect();
+        assert_eq!(families, vec!["actor-fetch", "flow-kernel"]);
+
+        let graph = GateConfig::load(&root, "flow-kernel").unwrap();
+        assert_eq!(graph.crate_name, "flow_kernel_checked");
+        assert_eq!(graph.package_name, "flow-kernel-checked");
+        assert_eq!(graph.correspondence_suite.as_deref(), Some("flow-evidence"));
+        assert_eq!(graph.negative_mutations.len(), 1);
+
+        let fetch = GateConfig::load(&root, "actor-fetch").unwrap();
+        assert_eq!(fetch.crate_name, "fetch_boundary_checked");
+        assert_eq!(fetch.package_name, "fetch-boundary-checked");
+        assert_eq!(fetch.negative_mutations.len(), 10);
+    }
+
+    #[test]
+    fn gate_config_rejects_invalid_schema_and_unknown_suite() {
+        let valid = json!({
+            "schema_version": 1,
+            "family": "sample",
+            "package_name": "sample-checked",
+            "crate_name": "sample_checked",
+            "crate_dir": "crates/sample-checked",
+            "root_dependency": false,
+            "report_status": "verified",
+            "function_inventory": "verification/sample/function-inventory.json",
+            "theorems": "verification/sample/theorems.json",
+            "trusted_assumptions": "verification/sample/trusted-assumptions.json",
+            "correspondence_suite": null,
+            "required_functions": ["check"],
+            "negative_mutations": [
+                {"name": "m1", "file": "lib.rs", "needle": "true", "replacement": "false"}
+            ]
+        });
+        assert!(GateConfig::parse(&serde_json::to_vec(&valid).unwrap(), "sample").is_ok());
+
+        let mut bad_ver = valid.clone();
+        bad_ver["schema_version"] = json!(2);
+        assert!(GateConfig::parse(&serde_json::to_vec(&bad_ver).unwrap(), "sample").is_err());
+
+        let mut bad_suite = valid.clone();
+        bad_suite["correspondence_suite"] = json!("unknown-suite");
+        assert!(GateConfig::parse(&serde_json::to_vec(&bad_suite).unwrap(), "sample").is_err());
+
+        assert!(GateConfig::parse(&serde_json::to_vec(&valid).unwrap(), "other").is_err());
+    }
 }

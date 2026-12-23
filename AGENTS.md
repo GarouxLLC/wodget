@@ -11,19 +11,25 @@ noninterference, or imply production acceptance. Tests are test evidence. Keep
 sample data synthetic and local-only. Any real backend or provider retains
 server-side authorization.
 
-## Scoped formal-work exception (owner authorized 2026-11-17)
+## Scoped formal-work exception (owner authorized 2026-11-17; extended 2026-12-23)
 
 Proof development and verification tooling are authorized only for
-`crates/flow-kernel-checked/`, `crates/fetch-boundary-checked/`,
-`verification/flow-kernel/`, and `verification/actor-fetch/`, plus their Rust
-integration, evidence harness, and CI gates. The targets are `FG-01..04` and
-`FM-01..03`. `FM-JS` remains conditional on the explicit, unproved `F-A1..F-A6`
-runtime/host premises. Register targets prospectively and report pending,
-failed, and verified obligations accurately. No whole-compiler, graph-lowering,
-JavaScript-refinement, noninterference, or production-security claim follows
-from this exception. The C1-only rule continues everywhere else. Use the same
-executable checker source in verification and ordinary Cargo builds; do not
-introduce project-owned assumptions or bypasses to discharge obligations.
+`crates/flow-kernel-checked/` (`FG-01..07`),
+`crates/fetch-boundary-checked/` (`FM-01..05`),
+`crates/actor-broker-checked/` (`FM-06..08`, `AI-02..06`),
+`crates/flow-lower-checked/` (`FL-01..03`, `FS-01`), and
+`verification/{flow-kernel,actor-fetch,actor-isolation,flow-lower}/`, plus
+their Rust integration, evidence harness, and CI gates. `FM-JS` remains
+conditional on the explicit, unproved `F-A1..F-A6` runtime/host premises, and
+WASM/isolation/flow guarantees remain conditional on the explicit, unproved
+`W-A1..W-A5` premises (browser, WASM engine, thin app shell, host/CSP/server
+authorization, and unmodeled browser side channels). Register targets
+prospectively and report pending, failed, and verified obligations accurately.
+No whole-browser, whole-compiler, JavaScript-refinement, noninterference, or
+production-security claim follows from this exception. The C1-only rule
+continues everywhere else. Use the same executable checker source in
+verification and ordinary Cargo builds; do not introduce project-owned
+assumptions or bypasses to discharge obligations.
 
 Use focused Rust tests and the explicit real-browser suite when changing emitted
 behavior. Run `cargo fmt --check`, strict `cargo clippy --locked --all-targets -- -D warnings`,
