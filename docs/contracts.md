@@ -732,3 +732,16 @@ admission, including denying `print_page`):
   [flow-contract analysis](flow-contract-analysis.md), and
   [the release ledger](releases/README.md) for detailed limits and verification
   scope.
+
+## WODGET-STABLE-RELEASE
+
+Run **Release Wodget** on main with a new stable version such as v1.2.3.
+The v is optional. Prerelease suffixes and build metadata are rejected.
+Dry run checks availability and runs compiler CI with read-only access.
+Only a successful live run may create a protected annotated version tag
+at the tested commit and publish generated GitHub release notes. The
+workflow rechecks main before tagging. It never moves or deletes tags.
+If publication fails after tagging, re-run the original run. Only that
+run may resume at the same commit while it remains reachable from main.
+GitHub enforces job permissions and tag protection. A release does not
+update Platform dependencies or deploy images.
