@@ -20,7 +20,16 @@
     "compatible",
     "slice_preserves_path",
     "certificate_coverage",
-    "graph_exclusion"
+    "graph_exclusion",
+    "decide",
+    "decide_rules",
+    "push_step",
+    "compact",
+    "control_is_sticky",
+    "transfer_compose",
+    "wrap_widening_subsumes",
+    "check_byte_table_injective",
+    "admits"
   ],
   "limitations": [
     "Not a release acceptance report",
@@ -34,6 +43,36 @@
       "file": "transfer.rs",
       "needle": "control: true",
       "replacement": "control: false"
+    },
+    {
+      "name": "decide-skip-compatible",
+      "file": "decide.rs",
+      "needle": "if !compatible(&claim.witness.fact.path, &q.probe) { return false; }",
+      "replacement": "if false && !compatible(&claim.witness.fact.path, &q.probe) { return false; }"
+    },
+    {
+      "name": "decide-skip-root-check",
+      "file": "decide.rs",
+      "needle": "|| !contains_node(&run.roots, q.node)",
+      "replacement": "|| false"
+    },
+    {
+      "name": "compact-drop-whole",
+      "file": "transfer.rs",
+      "needle": "matches!(last, Step::Flatten | Step::Wrap(_))",
+      "replacement": "matches!(last, Step::Flatten | Step::Wrap(_) | Step::Whole)"
+    },
+    {
+      "name": "interning-allow-equal-bytes",
+      "file": "interning.rs",
+      "needle": "if !bytes_less(a, b) { return Check::Rejected; }",
+      "replacement": "if bytes_less(b, a) { return Check::Rejected; }"
+    },
+    {
+      "name": "budget-skip-seed-charge",
+      "file": "budget.rs",
+      "needle": "if !charge_seeds(&mut left, seeds)",
+      "replacement": "if false"
     }
   ]
 }

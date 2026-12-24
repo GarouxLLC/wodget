@@ -50,7 +50,8 @@ fn parallel_edge_lookup_tables_exhaust_capture_before_any_run_is_retained() {
     )
     .unwrap();
     assert_eq!(solution.facts.iter().map(|row| row.len()).sum::<usize>(), 2);
-    let verified = verified_bridge::certify(&graph, &seeds, &[true, true], &solution).unwrap();
+    let verified =
+        verified_bridge::certify(&graph, &[1], &seeds, &[true, true], &solution).unwrap();
     assert!(
         verified
             .capture(&capture, &[1], &seeds, &solution)
