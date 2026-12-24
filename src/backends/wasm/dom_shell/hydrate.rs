@@ -27,7 +27,7 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`cross-actor BindRoot denied for actor ${actorIdx}`);
         }
-        if (nodes.has(rid) || actorRoots.has(actorIdx)) {
+        if (nodes.has(rid) || hasActorRoot(actorIdx)) {
           stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`duplicate BindRoot denied for node ${rid} / actor ${actorIdx}`);
         }
@@ -52,7 +52,7 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         el._actorIdx = actorIdx;
         el._isActorRoot = true;
         nodes.set(rid, el);
-        actorRoots.set(actorIdx, el);
+        addActorRoot(actorIdx, el);
       } else if (op === 15) {
         const id = r.u32(), parentId = r.u32(), childIndex = r.u32(), kind = r.u8v(), tagOrText = r.str(), expectedChildren = r.u32();
         if (nodes.has(id)) {
@@ -71,8 +71,7 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`cross-actor BindNode denied for node ${id} under parent ${parentId}`);
         }
-        const ownerRoot = actorRoots.get(parentActor);
-        if (!ownerRoot || !rootEl.contains(ownerRoot) || !ownerRoot.contains(parent)) {
+        if (!isWithinActorRoots(parentActor, parent)) {
           stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`parent ${parentId} outside actor root for node ${id}`);
         }
@@ -153,6 +152,56 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         } else {
           throw new HydrationMismatchError(`unknown bind kind ${kind} for node ${id}`);
         }
+      } else if (op === 17) {
+        const rid = r.u32(), actorIdx = r.u32(), slotId = r.str(), name = r.str(), expectedChildren = r.u32();
+        if (expectedActorIdx !== null && actorIdx !== expectedActorIdx) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`cross-actor BindSlotRoot denied for actor ${actorIdx}`);
+        }
+        if (!SLOT_ID_RE.test(slotId)) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`invalid slot id in BindSlotRoot: ${slotId}`);
+        }
+        if (slotOwners.size > 0 && slotOwners.get(slotId) !== actorIdx) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`cross-actor BindSlotRoot owner mismatch for slot ${slotId}`);
+        }
+        if (nodes.has(rid)) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`duplicate BindSlotRoot denied for node ${rid}`);
+        }
+        let el = null;
+        if (hostSurfaceSlots.size > 0) {
+          el = hostSurfaceSlots.get(slotId) || null;
+        } else if (rootEl && typeof rootEl.querySelectorAll === 'function') {
+          for (const cand of rootEl.querySelectorAll(`[data-wodget-slot="${slotId}"]`)) {
+            if (cand._isActorRoot || typeof cand._actorIdx === 'number' || nodeActorIdx(cand) >= 0) continue;
+            if (nestsWithOtherActorRoot(actorIdx, cand)) continue;
+            el = cand;
+            break;
+          }
+        }
+        if (!el) {
+          throw new HydrationMismatchError(`missing pre-rendered slot root ${slotId} (${name})`);
+        }
+        if (el.dataset && el.dataset.actorRoot && el.dataset.actorRoot !== name) {
+          throw new HydrationMismatchError(`mismatched slot root ${slotId} (${name}): found ${el.dataset.actorRoot}`);
+        }
+        if (el._isActorRoot || typeof el._actorIdx === 'number' || nestsWithOtherActorRoot(actorIdx, el)) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`cross-actor BindSlotRoot collision on slot ${slotId} (${name})`);
+        }
+        if (el.childNodes.length !== expectedChildren) {
+          throw new HydrationMismatchError(`slot root ${slotId} (${name}) child count mismatch: expected ${expectedChildren}, got ${el.childNodes.length}`);
+        }
+        el._actorIdx = actorIdx;
+        el._isActorRoot = true;
+        el._slotId = slotId;
+        el.dataset.actorRoot = name;
+        el.dataset.compartment = name;
+        if (config.profile === 'web-uix-1') el.dataset.ifcActor = name;
+        nodes.set(rid, el);
+        addActorRoot(actorIdx, el);
 "#;
 
 pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
@@ -240,7 +289,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
           }
         }
         if (!allowUnsentineled && !sentinel) continue;
-        const slot = rootEl.querySelector(`[data-wodget-slot="${slotId}"]`);
+        const slot = hostSurfaceSlots.get(slotId) || rootEl.querySelector(`[data-wodget-slot="${slotId}"]`);
         if (slot) {
           preHydrateJournal.swapSlot(rootEl, slot, tpl.content);
           tpl.remove();
@@ -465,6 +514,10 @@ pub(super) const MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP: &str = r#"      history
 "#;
 
 pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
+      for (const sEl of hostSurfaceElements) {
+        try { sEl.replaceChildren(); delete sEl._actorIdx; delete sEl._isActorRoot; delete sEl._slotId; } catch {}
+      }
+      layoutSlots.clear();
       await resetActorInstance();
       stats.hydrationFallback = true;
       mountCsrFallback(domPrefix, savedFocus);
@@ -472,6 +525,7 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
   }
 
   function mountCsrFallback(domPrefix, savedFocus) {
+    mountLayoutSkeletonIfNeeded();
     loadActorProgramIfNeeded();
     setActorDomPrefix(domPrefix || null);
     const hasPendingEdits = preHydrateJournal.hasEdits(rootEl);

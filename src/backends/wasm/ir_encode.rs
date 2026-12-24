@@ -24,6 +24,7 @@ pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
 pub const WIR_CONV_VERSION: u32 = 9;
 pub const WIR_CAP_TABLE_VERSION: u32 = 10;
+pub const WIR_LAYOUT_VERSION: u32 = 11;
 
 /// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
@@ -226,11 +227,15 @@ impl BinWriter {
         profile: super::ValueProfile,
         needs_v9: bool,
         needs_v10: bool,
+        needs_v11: bool,
     ) -> Result<Vec<u8>, Diagnostic> {
         let table_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
         let mut out = Vec::with_capacity(13 + table_bytes + self.buf.len());
         out.extend_from_slice(WIR_MAGIC);
-        if needs_v10 {
+        if needs_v11 {
+            out.extend_from_slice(&WIR_LAYOUT_VERSION.to_le_bytes());
+            out.push(u8::from(profile == super::ValueProfile::Complete));
+        } else if needs_v10 {
             out.extend_from_slice(&WIR_CAP_TABLE_VERSION.to_le_bytes());
             out.push(u8::from(profile == super::ValueProfile::Complete));
         } else if needs_v9 {
@@ -1218,6 +1223,15 @@ fn collect_conversion_builtin_scalars<'a>(
             collect_stmt_conversion_scalars(&act.body, program, ir_program, &mut out, &mut visited);
         }
         collect_node_conversion_scalars(&actor.view, program, ir_program, &mut out, &mut visited);
+        for surface in &actor.surfaces {
+            collect_node_conversion_scalars(
+                &surface.view,
+                program,
+                ir_program,
+                &mut out,
+                &mut visited,
+            );
+        }
     }
     out
 }
@@ -2204,8 +2218,36 @@ fn encode_wir_inner<'a>(
         w.f64(max)?;
     }
 
+    let needs_v11 = !program.layout_nodes.is_empty()
+        || ir_program
+            .actors
+            .iter()
+            .any(|a| a.headless || !a.surfaces.is_empty());
+    // Stage section 10 (actor headless flags + named surfaces) BEFORE writing sections 7–9
+    // so string interning, `type_table` references, and `uses_zone_tables` inside
+    // `actor.surfaces` are captured in sections 7–8.
+    let layout_section_bytes = if needs_v11 {
+        let saved = std::mem::take(&mut w.buf);
+        let res = (|| -> Result<(), Diagnostic> {
+            w.usize_u32(ir_program.actors.len())?;
+            for actor in &ir_program.actors {
+                w.bool(actor.headless);
+                w.slice(&actor.surfaces, |w, surf| {
+                    w.str(&surf.slot)?;
+                    w.slice(&surf.view, |w, n| encode_node(w, &ctx, n))
+                })?;
+            }
+            Ok(())
+        })();
+        let bytes = std::mem::replace(&mut w.buf, saved);
+        res?;
+        Some(bytes)
+    } else {
+        None
+    };
+
     let include_zones = w.uses_zone_tables && tables.is_some_and(|t| !t.zones.is_empty());
-    let needs_v10 = !program.capabilities.is_empty();
+    let needs_v10 = needs_v11 || !program.capabilities.is_empty();
     let needs_v9 = needs_v10 || !w.type_table.is_empty() || include_zones;
     if needs_v9 {
         // 7. type_table: Vec<TypeSpec> (WIR v9 deduplicated conversion schemas)
@@ -2242,8 +2284,12 @@ fn encode_wir_inner<'a>(
             w.str(&cap.field)
         })?;
     }
+    if let Some(layout_bytes) = layout_section_bytes {
+        // 10. actor_layouts: Vec<(headless, Vec<(slot_name, Vec<Node>)>)> (WIR v11)
+        w.buf.extend_from_slice(&layout_bytes);
+    }
 
-    w.finish(profile, needs_v9, needs_v10)
+    w.finish(profile, needs_v9, needs_v10, needs_v11)
 }
 
 /// Encodes directly from typed `crate::ir::Program`, `crate::ast::Program`, and

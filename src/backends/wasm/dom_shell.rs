@@ -128,6 +128,9 @@ impl DomShellFeatures {
                 features.has_drag = true;
             }
             scan_nodes(&actor.view, &mut features);
+            for surface in &actor.surfaces {
+                scan_nodes(&surface.view, &mut features);
+            }
         }
 
         for cap in derived

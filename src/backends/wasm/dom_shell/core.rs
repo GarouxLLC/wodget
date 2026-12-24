@@ -24,6 +24,8 @@ function decodeUtf8Strict(bytes, label = 'response') {
   }
 }
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const SLOT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const UNSAFE_LAYOUT_TAGS = new Set(['script', 'style', 'iframe', 'object', 'embed', 'base', 'link', 'meta', 'template', 'noscript']);
 const ORIGIN_NONE = 0;
 const ORIGIN_SAME = 1;
 const ACTOR_ID = 1;
@@ -514,13 +516,27 @@ export async function mount(rootEl, hostEnv = {}) {
       : validateAssetBase(applicationBase, allowedAssetOrigins));
   const valueProfile = config.value_profile ?? 'bounded';
   const runtimeRefs = config.runtime || {};
+  const actorModuleRefs = (!hostEnv.actorWasm && Array.isArray(runtimeRefs.actor_modules) && runtimeRefs.actor_modules.length > 0)
+    ? runtimeRefs.actor_modules
+    : null;
+  const primaryActorModRef = actorModuleRefs ? actorModuleRefs[0] : null;
   const hasWirRef = hostEnv.wir !== undefined
     ? hostEnv.wir != null
-    : runtimeRefs.wir != null;
+    : (primaryActorModRef
+      ? Boolean(primaryActorModRef.needs_wir && (primaryActorModRef.wir || runtimeRefs.wir))
+      : runtimeRefs.wir != null);
   const wirSrc = hasWirRef
-    ? resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)
+    ? (primaryActorModRef && !hostEnv.wir && primaryActorModRef.wir
+      ? resolveResourceUrl(primaryActorModRef.wir, assetBase, allowedAssetOrigins)
+      : resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins))
     : null;
-  const actorSrc = resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase, allowedAssetOrigins);
+  const actorWasmRef = hostEnv.actorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
+  const actorSrc = (primaryActorModRef && !hostEnv.actorWasm && primaryActorModRef.wasm)
+    ? resolveResourceUrl(primaryActorModRef.wasm, assetBase, allowedAssetOrigins)
+    : resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase, allowedAssetOrigins);
+  const extraActorModuleRefs = actorModuleRefs && actorModuleRefs.length > 1
+    ? actorModuleRefs.slice(1)
+    : [];
   const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
   const artifactBytesHint = (ref) => {
     if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return 0;
@@ -533,10 +549,21 @@ export async function mount(rootEl, hostEnv = {}) {
   };
   const wirCacheMode = baseFetch === snapshottedFetch ? 'default' : 'no-store';
 
-  const [wirBytes, actorLoaded, brokerLoaded] = await Promise.all([
+  const [wirBytes, actorLoaded, brokerLoaded, extraActorLoaded] = await Promise.all([
     wirSrc != null ? loadBinaryResource(wirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
-    loadWasmModule(actorSrc, baseFetch, artifactBytesHint(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm')),
+    loadWasmModule(actorSrc, baseFetch, artifactBytesHint(actorWasmRef)),
     loadWasmModule(brokerSrc, baseFetch, artifactBytesHint(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm')),
+    Promise.all(extraActorModuleRefs.map(async (modRef) => {
+      const modUrl = resolveResourceUrl(modRef.wasm, assetBase, allowedAssetOrigins);
+      const modWirSrc = modRef.needs_wir && (modRef.wir || runtimeRefs.wir)
+        ? resolveResourceUrl(modRef.wir || runtimeRefs.wir, assetBase, allowedAssetOrigins)
+        : null;
+      const [loadedMod, modWirBytes] = await Promise.all([
+        loadWasmModule(modUrl, baseFetch, artifactBytesHint(modRef.wasm)),
+        modWirSrc != null ? loadBinaryResource(modWirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
+      ]);
+      return { modRef, loadedMod, modWirBytes };
+    })),
   ]);
 
   if (wirBytes) {
@@ -546,7 +573,7 @@ export async function mount(rootEl, hostEnv = {}) {
     }
     const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
     const wirVersion = wirHeader.getUint32(4, true);
-    const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9;
+    const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9 || wirVersion >= 10;
     if (hasProfileByte && wirBytes.byteLength < 9) {
       throw new Error(`WIR v${wirVersion} profile header truncated`);
     }
@@ -563,9 +590,30 @@ export async function mount(rootEl, hostEnv = {}) {
 
   let aMem = null;
   let bMem = null;
-  const [aInst, bInst] = await Promise.all([
+  const [aInst, bInst, extraActorRuntimes] = await Promise.all([
     WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null)),
     WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
+    Promise.all(extraActorLoaded.map(async (item) => {
+      let mem = null;
+      const inst = await WebAssembly.instantiate(item.loadedMod.mod, makeWasiImports(() => mem, null));
+      const ex = inst.exports;
+      mem = ex.memory;
+      if ((ex.actor_abi_version() >>> 0) !== 1) {
+        throw new Error(`WASM actor module ABI version mismatch for ${item.modRef.actor_name}`);
+      }
+      const flags = typeof ex.actor_capabilities_flags === 'function'
+        ? (ex.actor_capabilities_flags() >>> 0)
+        : 1;
+      return {
+        actorIdx: item.modRef.actor_idx,
+        actorName: item.modRef.actor_name,
+        headless: Boolean(item.modRef.headless),
+        ex,
+        mem,
+        capFlags: flags,
+        wirBytes: item.modWirBytes,
+      };
+    })),
   ]);
   let actorEx = aInst.exports;
   aMem = actorEx.memory;
@@ -619,6 +667,10 @@ export async function mount(rootEl, hostEnv = {}) {
 
   const nodes = new Map();
   const actorRoots = new Map();
+  const layoutSlots = new Map();
+  const hostSurfaceSlots = new Map();
+  const hostSurfaceElements = new Set();
+  const slotOwners = new Map();
   const listeners = new Map();
   const inFlightCtrl = new Map();
   const timers = new Map();
@@ -977,13 +1029,168 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     }
   }
 
+  function isActiveActorRoot(r) {
+    if (!r) return false;
+    if (rootEl.contains(r)) return true;
+    return hostSurfaceElements.has(r) && (!rootEl.isConnected || r.isConnected);
+  }
+
+  function addActorRoot(actorIdx, el) {
+    let set = actorRoots.get(actorIdx);
+    if (!set) {
+      set = new Set();
+      actorRoots.set(actorIdx, set);
+    }
+    set.add(el);
+  }
+
+  function hasActorRoot(actorIdx, el = null) {
+    const set = actorRoots.get(actorIdx);
+    if (!set || set.size === 0) return false;
+    return el === null ? true : set.has(el);
+  }
+
+  function findContainingActorRoot(actorIdx, el) {
+    if (!el) return null;
+    const set = actorRoots.get(actorIdx);
+    if (!set) return null;
+    for (const r of set) {
+      if (isActiveActorRoot(r) && r.contains(el)) return r;
+    }
+    return null;
+  }
+
+  function isWithinActorRoots(actorIdx, el) {
+    return findContainingActorRoot(actorIdx, el) !== null;
+  }
+
+  function isWithinAnyMountedRoot(el) {
+    if (!el) return false;
+    if (rootEl.contains(el)) return true;
+    for (const r of hostSurfaceElements) {
+      if (isActiveActorRoot(r) && r.contains(el)) return true;
+    }
+    return false;
+  }
+
+  function nestsWithOtherActorRoot(actorIdx, candidateEl) {
+    if (!candidateEl) return false;
+    for (const [otherIdx, set] of actorRoots.entries()) {
+      if (otherIdx === actorIdx) continue;
+      for (const otherRoot of set) {
+        if (otherRoot === candidateEl || otherRoot.contains(candidateEl) || candidateEl.contains(otherRoot)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function buildLayoutSkeleton(layoutTree) {
+    layoutSlots.clear();
+    const buildNodes = (list) => {
+      const frag = document.createDocumentFragment();
+      if (!Array.isArray(list)) return frag;
+      for (const node of list) {
+        if (!node || typeof node !== 'object') continue;
+        if (node.kind === 'text') {
+          frag.appendChild(document.createTextNode(String(node.text ?? '')));
+        } else if (node.kind === 'slot') {
+          const slotId = typeof node.slot_id === 'string' ? node.slot_id : '';
+          if (!SLOT_ID_RE.test(slotId) || layoutSlots.has(slotId)) continue;
+          const slotEl = document.createElement('div');
+          slotEl.setAttribute('data-wodget-slot', slotId);
+          layoutSlots.set(slotId, slotEl);
+          frag.appendChild(slotEl);
+        } else if (node.kind === 'element') {
+          const tag = typeof node.tag === 'string' ? node.tag.toLowerCase() : '';
+          if (!tag || !/^[a-z][a-z0-9-]{0,31}$/.test(tag) || UNSAFE_LAYOUT_TAGS.has(tag)) continue;
+          const el = document.createElement(tag);
+          if (Array.isArray(node.attrs)) {
+            for (const pair of node.attrs) {
+              if (!Array.isArray(pair) || pair.length < 2) continue;
+              const k = String(pair[0] || '').toLowerCase();
+              const v = String(pair[1] ?? '');
+              if (!k || k.length > 64 || !/^[a-z0-9_-]+$/.test(k) || k.startsWith('on') || k === 'style' || k === 'srcdoc') continue;
+              el.setAttribute(k, v);
+            }
+          }
+          if (Array.isArray(node.children) && node.children.length > 0) {
+            el.appendChild(buildNodes(node.children));
+          }
+          frag.appendChild(el);
+        }
+      }
+      return frag;
+    };
+    return buildNodes(layoutTree);
+  }
+
+  function initDeclaredSurfaces() {
+    slotOwners.clear();
+    hostSurfaceSlots.clear();
+    hostSurfaceElements.clear();
+    const declaredSurfaces = Array.isArray(config.surfaces) ? config.surfaces : [];
+    for (const s of declaredSurfaces) {
+      if (s && typeof s.slot_id === 'string' && SLOT_ID_RE.test(s.slot_id) && Number.isInteger(s.actor_idx) && s.actor_idx >= 0) {
+        slotOwners.set(s.slot_id, s.actor_idx);
+      }
+    }
+    if (hostEnv.surfaces === undefined || hostEnv.surfaces === null) return;
+    if (typeof hostEnv.surfaces !== 'object' || Array.isArray(hostEnv.surfaces)) {
+      const err = new Error('SURFACE_MISSING: hostEnv.surfaces must be an object mapping slot IDs to DOM elements');
+      err.code = 'SURFACE_MISSING';
+      throw err;
+    }
+    const bound = [];
+    for (const s of declaredSurfaces) {
+      const slotId = s && typeof s.slot_id === 'string' ? s.slot_id : '';
+      if (!slotId || !Object.prototype.hasOwnProperty.call(hostEnv.surfaces, slotId)) {
+        const err = new Error(`SURFACE_MISSING: missing hostEnv.surfaces entry for slot "${slotId}"`);
+        err.code = 'SURFACE_MISSING';
+        throw err;
+      }
+      const el = hostEnv.surfaces[slotId];
+      const isDomEl = Boolean(el && typeof el === 'object' && el.nodeType === 1 && typeof el.contains === 'function' && typeof el.setAttribute === 'function');
+      if (!isDomEl) {
+        const err = new Error(`SURFACE_MISSING: hostEnv.surfaces["${slotId}"] is not a valid DOM Element`);
+        err.code = 'SURFACE_MISSING';
+        throw err;
+      }
+      if (hostSurfaceElements.has(el)) {
+        const err = new Error(`SURFACE_CONFLICT: duplicate DOM element supplied for slot "${slotId}"`);
+        err.code = 'SURFACE_CONFLICT';
+        throw err;
+      }
+      hostSurfaceSlots.set(slotId, el);
+      hostSurfaceElements.add(el);
+      bound.push({ slotId, actorIdx: s.actor_idx, el });
+    }
+    for (let i = 0; i < bound.length; i++) {
+      for (let j = i + 1; j < bound.length; j++) {
+        const a = bound[i];
+        const b = bound[j];
+        if (a.el === b.el) {
+          const err = new Error(`SURFACE_CONFLICT: slots "${a.slotId}" and "${b.slotId}" share the same DOM element`);
+          err.code = 'SURFACE_CONFLICT';
+          throw err;
+        }
+        if (a.actorIdx !== b.actorIdx && (a.el.contains(b.el) || b.el.contains(a.el))) {
+          const err = new Error(`SURFACE_NESTED: surfaces "${a.slotId}" (actor ${a.actorIdx}) and "${b.slotId}" (actor ${b.actorIdx}) must not nest`);
+          err.code = 'SURFACE_NESTED';
+          throw err;
+        }
+      }
+    }
+  }
+
   function canMutateActorNode(el, expectedActor = null) {
     if (!el) return false;
     const ownerActor = nodeActorIdx(el);
     if (ownerActor < 0) return false;
     if (expectedActor !== null && ownerActor !== expectedActor) return false;
-    const ownerRoot = actorRoots.get(ownerActor);
-    if (!ownerRoot || !rootEl.contains(ownerRoot) || !ownerRoot.contains(el)) return false;
+    const ownerRoot = findContainingActorRoot(ownerActor, el);
+    if (!ownerRoot) return false;
     if (typeof el._actorIdx === 'number' && el._actorIdx !== ownerActor) return false;
     if (el !== ownerRoot) {
       let cur = el.parentNode;
@@ -997,7 +1204,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
 
   function canMutatePatchNode(el, expectedActor = null) {
     if (!el || el._isActorRoot) return false;
-    if (rootEl.contains(el)) {
+    if (isWithinAnyMountedRoot(el)) {
       return canMutateActorNode(el, expectedActor);
     }
     if (el.isConnected) return false;
@@ -1013,15 +1220,18 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
 
   function findActorElementById(actorIdx, id) {
     if (typeof id !== 'string' || !id || !Number.isInteger(actorIdx) || actorIdx < 0) return null;
-    const actorRoot = actorRoots.get(actorIdx);
-    if (!actorRoot || !rootEl.contains(actorRoot)) return null;
+    const roots = actorRoots.get(actorIdx);
+    if (!roots || roots.size === 0) return null;
     const fast = typeof document !== 'undefined' && typeof document.getElementById === 'function'
       ? document.getElementById(id)
       : null;
-    if (fast && actorRoot.contains(fast) && nodeActorIdx(fast) === actorIdx) return fast;
-    if (typeof actorRoot.querySelectorAll === 'function') {
-      for (const cand of actorRoot.querySelectorAll('[id]')) {
-        if (cand.id === id && nodeActorIdx(cand) === actorIdx) return cand;
+    if (fast && isWithinActorRoots(actorIdx, fast) && nodeActorIdx(fast) === actorIdx) return fast;
+    for (const actorRoot of roots) {
+      if (!isActiveActorRoot(actorRoot)) continue;
+      if (typeof actorRoot.querySelectorAll === 'function') {
+        for (const cand of actorRoot.querySelectorAll('[id]')) {
+          if (cand.id === id && nodeActorIdx(cand) === actorIdx) return cand;
+        }
       }
     }
     return null;
@@ -1029,11 +1239,10 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
 
   function resolveActorTargetElement(actorIdx, t) {
     if (!Number.isInteger(actorIdx) || actorIdx < 0) return null;
-    const actorRoot = actorRoots.get(actorIdx);
-    if (!actorRoot || !rootEl.contains(actorRoot)) return null;
+    if (!hasActorRoot(actorIdx)) return null;
     if (typeof t === 'number') {
       const el = nodes.get(t);
-      return (el && actorRoot.contains(el) && nodeActorIdx(el) === actorIdx) ? el : null;
+      return (el && isWithinActorRoots(actorIdx, el) && nodeActorIdx(el) === actorIdx) ? el : null;
     }
     const id = typeof t === 'string' ? t : (t && typeof t.id === 'string' ? t.id : null);
     if (!id) return null;
@@ -1222,7 +1431,7 @@ pub(super) const MOUNT_HOST_VIEW_CLOSE: &str = r#"
       return;
     }
     if (!canMutateActorNode(el, expectedActorIdx)) {
-      if (!rootEl.contains(el) && !el.isConnected && activePendingDomSync && (expectedActorIdx === null || actorIdx === expectedActorIdx)) {
+      if (!isWithinAnyMountedRoot(el) && !el.isConnected && activePendingDomSync && (expectedActorIdx === null || actorIdx === expectedActorIdx)) {
         activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson, expectedActorIdx));
         return;
       }
@@ -1361,11 +1570,11 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
       const op = r.u8v();
       if (op === 0) {
         const rid = r.u32(); const actorIdx = r.u32(); const name = r.str();
-        const existingRoot = actorRoots.get(actorIdx);
+        const existingNode = nodes.get(rid);
         if (expectedActorIdx !== null && actorIdx !== expectedActorIdx) {
           stats.blockedAttacks += 1;
           recordError('denied', 'cross-actor MountRoot denied');
-        } else if (!nodes.has(rid) && !existingRoot) {
+        } else if (!nodes.has(rid) && !hasActorRoot(actorIdx)) {
           const d = document.createElement('div');
           d._actorIdx = actorIdx;
           d._isActorRoot = true;
@@ -1374,8 +1583,8 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
           if (config.profile === 'web-uix-1') d.dataset.ifcActor = name;
           rootEl.appendChild(d);
           nodes.set(rid, d);
-          actorRoots.set(actorIdx, d);
-        } else if (!(existingRoot && nodes.get(rid) === existingRoot)) {
+          addActorRoot(actorIdx, d);
+        } else if (!(existingNode && hasActorRoot(actorIdx, existingNode))) {
           stats.blockedAttacks += 1;
           recordError('denied', 'cross-actor MountRoot denied');
         }
@@ -1608,12 +1817,11 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
         if (n) {
           const nActor = nodeActorIdx(n);
           const pActor = n.parentNode ? nodeActorIdx(n.parentNode) : -1;
-          const ownerRoot = nActor >= 0 ? actorRoots.get(nActor) : null;
           const crossActor = Boolean(
             n._isActorRoot
             || (expectedActorIdx !== null && nActor !== expectedActorIdx)
-            || (n.parentNode && (!rootEl.contains(n) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
-            || (nActor >= 0 && n.parentNode && (!ownerRoot || !ownerRoot.contains(n)))
+            || (n.parentNode && (!isWithinAnyMountedRoot(n) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
+            || (nActor >= 0 && n.parentNode && !isWithinActorRoots(nActor, n))
           );
           if (crossActor) {
             stats.blockedAttacks += 1;
@@ -1638,7 +1846,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
               try { open ? (modal ? el.showModal() : el.show()) : el.close(); } catch {}
             }
           };
-          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
+          if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
           else applyDialog();
         }
       } else if (op === 11) {
@@ -1668,7 +1876,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
               }
             } catch {}
           };
-          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
+          if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
           else applyPopover();
         }
       } else if (op === 12) {
@@ -1682,11 +1890,60 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             }
             el.focus({ preventScroll: ps });
           };
-          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
+          if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
           else applyFocus();
         }
       } else if (op === 13) {
         pendingHostViews.push([r.u32(), r.str(), r.u32(), r.str()]);
+      } else if (op === 16) {
+        const rid = r.u32(), actorIdx = r.u32(), slotId = r.str(), name = r.str();
+        const existingNode = nodes.get(rid);
+        if (
+          (expectedActorIdx !== null && actorIdx !== expectedActorIdx)
+          || !SLOT_ID_RE.test(slotId)
+          || (slotOwners.size > 0 && slotOwners.get(slotId) !== actorIdx)
+        ) {
+          stats.blockedAttacks += 1;
+          recordError('denied', 'cross-actor MountSlotRoot denied');
+        } else if (existingNode) {
+          if (!(hasActorRoot(actorIdx, existingNode) && existingNode._slotId === slotId)) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'cross-actor MountSlotRoot denied');
+          }
+        } else {
+          let slotEl = hostSurfaceSlots.get(slotId) || layoutSlots.get(slotId) || null;
+          if (!slotEl) {
+            if (hostSurfaceSlots.size > 0) {
+              stats.blockedAttacks += 1;
+              recordError('denied', `SURFACE_MISSING: undeclared slot ${slotId}`);
+            } else {
+              slotEl = document.createElement('div');
+              slotEl.setAttribute('data-wodget-slot', slotId);
+              rootEl.appendChild(slotEl);
+              layoutSlots.set(slotId, slotEl);
+            }
+          }
+          if (slotEl) {
+            if (
+              slotEl._isActorRoot
+              || (typeof slotEl._actorIdx === 'number' && slotEl._actorIdx !== actorIdx)
+              || nestsWithOtherActorRoot(actorIdx, slotEl)
+            ) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'cross-actor MountSlotRoot denied');
+            } else {
+              slotEl._actorIdx = actorIdx;
+              slotEl._isActorRoot = true;
+              slotEl._slotId = slotId;
+              slotEl.dataset.actorRoot = name;
+              slotEl.dataset.compartment = name;
+              slotEl.setAttribute('data-wodget-slot', slotId);
+              if (config.profile === 'web-uix-1') slotEl.dataset.ifcActor = name;
+              nodes.set(rid, slotEl);
+              addActorRoot(actorIdx, slotEl);
+            }
+          }
+        }
 "#;
 
 pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
@@ -1981,30 +2238,60 @@ pub(super) const MOUNT_BOOT_HELPERS: &str = r#"
         throw new Error('actor_load_program failed');
       }
     }
-  }
-
-  function setActorDomPrefix(preferredPrefix) {
-    if (typeof actorEx.actor_set_dom_prefix === 'function') {
-      const domPrefix = (typeof preferredPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(preferredPrefix))
-        ? preferredPrefix
-        : (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
-          ? hostEnv.domPrefix
-          : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? `wm-${crypto.randomUUID()}`
-            : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
-      if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', enc.encode(domPrefix)).rc < 0) {
-        throw new Error('actor_set_dom_prefix failed');
+    for (const rt of extraActorRuntimes) {
+      if ((rt.capFlags & 1) !== 0) {
+        if (!rt.wirBytes) throw new Error(`actor module ${rt.actorName} requires wir (CAP_NEEDS_WIR)`);
+        if (callWasm(rt.ex, 'actor', 'actor_load_program', rt.wirBytes).rc < 0) {
+          throw new Error(`actor_load_program failed for ${rt.actorName}`);
+        }
       }
     }
   }
 
+  function setActorDomPrefix(preferredPrefix) {
+    const domPrefix = (typeof preferredPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(preferredPrefix))
+      ? preferredPrefix
+      : (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
+        ? hostEnv.domPrefix
+        : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `wm-${crypto.randomUUID()}`
+          : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
+    const prefixBytes = enc.encode(domPrefix);
+    if (typeof actorEx.actor_set_dom_prefix === 'function') {
+      if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', prefixBytes).rc < 0) {
+        throw new Error('actor_set_dom_prefix failed');
+      }
+    }
+    for (const rt of extraActorRuntimes) {
+      if (typeof rt.ex.actor_set_dom_prefix === 'function') {
+        if (callWasm(rt.ex, 'actor', 'actor_set_dom_prefix', prefixBytes).rc < 0) {
+          throw new Error(`actor_set_dom_prefix failed for ${rt.actorName}`);
+        }
+      }
+    }
+  }
+
+  function mountLayoutSkeletonIfNeeded() {
+    if (!hostSurfaceSlots.size && Array.isArray(config.layout_tree) && config.layout_tree.length > 0) {
+      rootEl.replaceChildren(buildLayoutSkeleton(config.layout_tree));
+    }
+  }
+
   function mountCsrFresh() {
+    mountLayoutSkeletonIfNeeded();
     loadActorProgramIfNeeded();
     setActorDomPrefix(null);
     const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
     if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
-    applyFrame(mountRes.out);
+    applyFrame(mountRes.out, null, false, primaryActorModRef ? primaryActorModRef.actor_idx : null);
+    for (const rt of extraActorRuntimes) {
+      const rtMount = callWasm(rt.ex, 'actor', 'actor_mount', null);
+      if (rtMount.rc !== 0) throw new Error(`actor_mount failed for ${rt.actorName} rc=${rtMount.rc}`);
+      applyFrame(rtMount.out, null, false, rt.actorIdx);
+    }
   }
+
+  initDeclaredSurfaces();
 "#;
 
 pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
@@ -2018,6 +2305,9 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
     hostViews.clear();
     if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}
     try { brokerDispose(); } catch {}
+    for (const rt of extraActorRuntimes) {
+      if (rt.ex && typeof rt.ex.actor_dispose === 'function') try { rt.ex.actor_dispose(); } catch {}
+    }
     actorApiSlots.clear();
 "#;
 
@@ -2026,8 +2316,15 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
     for (const t of timers.values()) { try { clearTimeout(t); } catch {} }
     timers.clear();
     try { rootEl.replaceChildren(); } catch {}
+    for (const sEl of hostSurfaceElements) {
+      try { sEl.replaceChildren(); delete sEl._actorIdx; delete sEl._isActorRoot; delete sEl._slotId; } catch {}
+    }
     nodes.clear();
     actorRoots.clear();
+    layoutSlots.clear();
+    hostSurfaceSlots.clear();
+    hostSurfaceElements.clear();
+    slotOwners.clear();
     listeners.clear();
     mountedRoots.delete(rootEl);
   }

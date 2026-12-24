@@ -2,8 +2,9 @@
 //! pre-hydration edit journal for Wodget HTML streaming.
 //!
 //! Zero inline scripts, zero `eval`/`Function`, zero `innerHTML`/`outerHTML`.
-//! Watches the streaming HTML document for closing `<meta data-wodget-swap-end="a{idx}">`
-//! sentinels (emitted right after `</template>`) so partial `<template>` nodes
+//! Watches the streaming HTML document for closing `<meta data-wodget-swap-end="<slot_id>">`
+//! sentinels (emitted right after `</template>` for both legacy `a{idx}` and
+//! named layout surface slots) so partial `<template>` nodes
 //! split across TCP chunks are never swapped early, scopes swaps per
 //! `data-wodget-prefix` / `data-wodget-dom-prefix` for multi-root isolation,
 //! and preserves genuine user edits + focus strictly by Rust-emitted
@@ -386,7 +387,7 @@ function ensurePreHydrateJournal() {
 const STREAM_SWAP_MJS_BODY: &str = r#"// Wodget HTML Streaming — CSP-Safe Swapper (ES Module).
 // ZERO inline scripts, ZERO eval/Function, ZERO innerHTML.
 
-const SLOT_ID_RE = /^[A-Za-z0-9_-]+$/;
+const SLOT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const preHydrateJournal = ensurePreHydrateJournal();
 
 function resolveTargetRoot(prefix, rootEl) {
