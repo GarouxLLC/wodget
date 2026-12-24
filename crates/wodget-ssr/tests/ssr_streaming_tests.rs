@@ -11726,6 +11726,8 @@ app "Round3 Route Scoping" {
             interactions: Vec::new(),
             actions: Vec::new(),
             view,
+            headless: false,
+            surfaces: Vec::new(),
         };
         let crafted_program = WirProgram {
             actors: vec![
