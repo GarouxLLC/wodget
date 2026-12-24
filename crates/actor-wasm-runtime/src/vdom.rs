@@ -253,17 +253,25 @@ impl VdomEngine {
         self.last_error = Some(err);
     }
 
-    fn alloc_node_id(&mut self) -> u32 {
+    fn alloc_node_id(&mut self) -> Result<u32, String> {
         let id = self.next_node_id;
-        self.next_node_id = self.next_node_id.wrapping_add(1).max(FIRST_VDOM_NODE_ID);
+        let next = self
+            .next_node_id
+            .checked_add(1)
+            .ok_or_else(|| "COUNTER_OVERFLOW".to_owned())?;
+        self.next_node_id = next;
         self.live_node_count = self.live_node_count.saturating_add(1);
-        id
+        Ok(id)
     }
 
-    fn alloc_listener_id(&mut self) -> u32 {
+    fn alloc_listener_id(&mut self) -> Result<u32, String> {
         let id = self.next_listener_id;
-        self.next_listener_id = self.next_listener_id.wrapping_add(1).max(1);
-        id
+        let next = self
+            .next_listener_id
+            .checked_add(1)
+            .ok_or_else(|| "COUNTER_OVERFLOW".to_owned())?;
+        self.next_listener_id = next;
+        Ok(id)
     }
 
     pub fn mount_all(&mut self, vm: &mut Vm) -> Vec<PatchOp> {
@@ -291,7 +299,10 @@ impl VdomEngine {
                 actor_idx: actor_idx as u32,
                 actor_name,
             });
-            self.commit_staged_actor(vm, item, &mut patches);
+            if let Err(err) = self.commit_staged_actor(vm, item, &mut patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
             if let Some(err) = vm.take_last_error() {
                 self.last_error = Some(err.clone());
                 return Err(err);
@@ -322,7 +333,10 @@ impl VdomEngine {
         };
         let mut discard_patches = Vec::new();
         for item in staged {
-            self.commit_staged_actor(vm, item, &mut discard_patches);
+            if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
             discard_patches.clear();
             if let Some(err) = vm.take_last_error() {
                 self.last_error = Some(err.clone());
@@ -379,7 +393,10 @@ impl VdomEngine {
             for item in staged {
                 let actor_idx = item.actor_idx;
                 updated[actor_idx] = true;
-                self.commit_staged_actor(vm, item, &mut discard_patches);
+                if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
                 discard_patches.clear();
                 if let Some(err) = vm.take_last_error() {
                     self.last_error = Some(err.clone());
@@ -426,7 +443,10 @@ impl VdomEngine {
         };
         let mut discard_patches = Vec::new();
         for item in staged {
-            self.commit_staged_actor(vm, item, &mut discard_patches);
+            if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
             discard_patches.clear();
             if let Some(err) = vm.take_last_error() {
                 self.last_error = Some(err.clone());
@@ -462,7 +482,10 @@ impl VdomEngine {
                 }
             };
             for item in staged {
-                self.commit_staged_actor(vm, item, &mut discard_patches);
+                if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
                 discard_patches.clear();
                 if let Some(err) = vm.take_last_error() {
                     self.last_error = Some(err.clone());
@@ -525,13 +548,19 @@ impl VdomEngine {
 
             let mut child_index: u32 = 0;
             let mut prev_was_nonempty_text = false;
-            let live_tree = self.hydrate_children(
+            let live_tree = match self.hydrate_children(
                 root_id,
                 item.desired,
                 &mut child_index,
                 &mut prev_was_nonempty_text,
                 &mut patches,
-            );
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
+            };
             if let PatchOp::BindRoot {
                 expected_child_count,
                 ..
@@ -579,7 +608,10 @@ impl VdomEngine {
                 if let Some(flag) = updated.get_mut(actor_idx) {
                     *flag = true;
                 }
-                self.commit_staged_actor(vm, item, &mut discard_patches);
+                if let Err(err) = self.commit_staged_actor(vm, item, &mut discard_patches) {
+                    self.pending_observations.clear();
+                    return Err(err);
+                }
                 discard_patches.clear();
                 if let Some(err) = vm.take_last_error() {
                     self.pending_observations.clear();
@@ -613,7 +645,10 @@ impl VdomEngine {
                 }
             };
             for item in staged {
-                self.commit_staged_actor(vm, item, &mut patches);
+                if let Err(err) = self.commit_staged_actor(vm, item, &mut patches) {
+                    self.last_error = Some(err.clone());
+                    return Err(err);
+                }
                 if let Some(err) = vm.take_last_error() {
                     self.last_error = Some(err.clone());
                     return Err(err);
@@ -658,7 +693,10 @@ impl VdomEngine {
             }
             let staged = self.stage_actors_batch(vm, &dirty_actors)?;
             for item in staged {
-                self.commit_staged_actor(vm, item, patches);
+                if let Err(err) = self.commit_staged_actor(vm, item, patches) {
+                    self.pending_observations.clear();
+                    return Err(err);
+                }
                 if let Some(err) = vm.take_last_error() {
                     self.pending_observations.clear();
                     return Err(err);
@@ -746,7 +784,7 @@ impl VdomEngine {
         vm: &mut Vm,
         staged: StagedActorRender,
         patches: &mut Vec<PatchOp>,
-    ) {
+    ) -> Result<(), String> {
         let actor_idx = staged.actor_idx;
         self.renders_total = self.renders_total.saturating_add(1);
         vm.actors[actor_idx].dirty = false;
@@ -758,8 +796,9 @@ impl VdomEngine {
 
         let root_id = (actor_idx as u32) + 1;
         let old_tree = std::mem::take(&mut self.actor_trees[actor_idx]);
-        let new_tree = self.diff_children(root_id, old_tree, staged.desired, 0, patches);
+        let new_tree = self.diff_children(root_id, old_tree, staged.desired, 0, patches)?;
         self.actor_trees[actor_idx] = new_tree;
+        Ok(())
     }
 
     pub fn dispatch_event(
@@ -921,10 +960,10 @@ impl VdomEngine {
         desired: DesiredNode,
         before_id: u32,
         patches: &mut Vec<PatchOp>,
-    ) -> LiveNode {
+    ) -> Result<LiveNode, String> {
         match desired {
             DesiredNode::Text { text } => {
-                let node_id = self.alloc_node_id();
+                let node_id = self.alloc_node_id()?;
                 patches.push(PatchOp::CreateText {
                     node_id,
                     text: text.clone(),
@@ -934,7 +973,7 @@ impl VdomEngine {
                     child_id: node_id,
                     before_id,
                 });
-                LiveNode::Text { node_id, text }
+                Ok(LiveNode::Text { node_id, text })
             }
             DesiredNode::Element(el) => {
                 let DesiredElement {
@@ -952,7 +991,7 @@ impl VdomEngine {
                     drag,
                     children,
                 } = *el;
-                let node_id = self.alloc_node_id();
+                let node_id = self.alloc_node_id()?;
                 patches.push(PatchOp::CreateElement {
                     node_id,
                     tag: tag.clone(),
@@ -982,7 +1021,7 @@ impl VdomEngine {
                 }
                 let mut live_listeners = FlatMap::new();
                 for pl in listeners {
-                    let lid = self.alloc_listener_id();
+                    let lid = self.alloc_listener_id()?;
                     self.listeners.insert(lid, pl.kind);
                     patches.push(PatchOp::SetEventListener {
                         node_id,
@@ -1000,7 +1039,7 @@ impl VdomEngine {
                         self.drag_targets.insert(node_id, tgt);
                     }
                 }
-                let live_children = self.mount_children(node_id, children, 0, patches);
+                let live_children = self.mount_children(node_id, children, 0, patches)?;
                 patches.push(PatchOp::InsertChild {
                     parent_id,
                     child_id: node_id,
@@ -1023,7 +1062,7 @@ impl VdomEngine {
                     });
                 }
                 let live_host = if let Some(h) = host {
-                    let lid = self.alloc_listener_id();
+                    let lid = self.alloc_listener_id()?;
                     self.listeners.insert(lid, h.event);
                     patches.push(PatchOp::SyncHost {
                         node_id,
@@ -1042,7 +1081,7 @@ impl VdomEngine {
                 } else {
                     None
                 };
-                LiveNode::Element {
+                Ok(LiveNode::Element {
                     node_id,
                     tag,
                     is_svg,
@@ -1055,28 +1094,28 @@ impl VdomEngine {
                     observe_snapshot,
                     host: live_host,
                     children: live_children,
-                }
+                })
             }
             DesiredNode::If { taken, children } => {
-                let live_children = self.mount_children(parent_id, children, before_id, patches);
-                LiveNode::If {
+                let live_children = self.mount_children(parent_id, children, before_id, patches)?;
+                Ok(LiveNode::If {
                     taken,
                     children: live_children,
-                }
+                })
             }
             DesiredNode::Group { children } => {
-                let live_children = self.mount_children(parent_id, children, before_id, patches);
-                LiveNode::Group {
+                let live_children = self.mount_children(parent_id, children, before_id, patches)?;
+                Ok(LiveNode::Group {
                     children: live_children,
-                }
+                })
             }
             DesiredNode::Each { rows } => {
                 let mut live_rows = Vec::with_capacity(rows.len());
                 for (key, nodes) in rows {
-                    let live = self.mount_children(parent_id, nodes, before_id, patches);
+                    let live = self.mount_children(parent_id, nodes, before_id, patches)?;
                     live_rows.push((key, live));
                 }
-                LiveNode::Each { rows: live_rows }
+                Ok(LiveNode::Each { rows: live_rows })
             }
         }
     }
@@ -1087,13 +1126,13 @@ impl VdomEngine {
         desired: Vec<DesiredNode>,
         after_id: u32,
         patches: &mut Vec<PatchOp>,
-    ) -> Vec<LiveNode> {
+    ) -> Result<Vec<LiveNode>, String> {
         let mut live_nodes = Vec::with_capacity(desired.len());
         for node in desired {
-            let live = self.mount_node(parent_id, node, after_id, patches);
+            let live = self.mount_node(parent_id, node, after_id, patches)?;
             live_nodes.push(live);
         }
-        live_nodes
+        Ok(live_nodes)
     }
 
     fn hydrate_children(
@@ -1103,7 +1142,7 @@ impl VdomEngine {
         child_index: &mut u32,
         prev_was_nonempty_text: &mut bool,
         patches: &mut Vec<PatchOp>,
-    ) -> Vec<LiveNode> {
+    ) -> Result<Vec<LiveNode>, String> {
         let mut live_nodes = Vec::with_capacity(desired.len());
         for node in desired {
             let live = self.hydrate_node(
@@ -1112,10 +1151,10 @@ impl VdomEngine {
                 child_index,
                 prev_was_nonempty_text,
                 patches,
-            );
+            )?;
             live_nodes.push(live);
         }
-        live_nodes
+        Ok(live_nodes)
     }
 
     fn hydrate_node(
@@ -1125,10 +1164,10 @@ impl VdomEngine {
         child_index: &mut u32,
         prev_was_nonempty_text: &mut bool,
         patches: &mut Vec<PatchOp>,
-    ) -> LiveNode {
+    ) -> Result<LiveNode, String> {
         match desired {
             DesiredNode::Text { text } => {
-                let node_id = self.alloc_node_id();
+                let node_id = self.alloc_node_id()?;
                 if text.is_empty() {
                     patches.push(PatchOp::BindNode {
                         node_id,
@@ -1161,7 +1200,7 @@ impl VdomEngine {
                     *child_index = child_index.saturating_add(1);
                     *prev_was_nonempty_text = true;
                 }
-                LiveNode::Text { node_id, text }
+                Ok(LiveNode::Text { node_id, text })
             }
             DesiredNode::Element(el) => {
                 let DesiredElement {
@@ -1179,7 +1218,7 @@ impl VdomEngine {
                     drag,
                     children,
                 } = *el;
-                let node_id = self.alloc_node_id();
+                let node_id = self.alloc_node_id()?;
                 let is_textarea = !is_svg && tag.eq_ignore_ascii_case("textarea");
                 let is_void = !is_svg && crate::ssr::is_void_element(&tag);
                 let bind_node_pos = patches.len();
@@ -1221,7 +1260,7 @@ impl VdomEngine {
 
                 let mut live_listeners = FlatMap::new();
                 for pl in listeners {
-                    let lid = self.alloc_listener_id();
+                    let lid = self.alloc_listener_id()?;
                     self.listeners.insert(lid, pl.kind);
                     patches.push(PatchOp::SetEventListener {
                         node_id,
@@ -1263,7 +1302,7 @@ impl VdomEngine {
                         &mut inner_idx,
                         &mut inner_prev_text,
                         patches,
-                    );
+                    )?;
                     if let PatchOp::BindNode {
                         expected_child_count,
                         ..
@@ -1301,7 +1340,7 @@ impl VdomEngine {
                     });
                 }
                 let live_host = if let Some(h) = host {
-                    let lid = self.alloc_listener_id();
+                    let lid = self.alloc_listener_id()?;
                     self.listeners.insert(lid, h.event);
                     patches.push(PatchOp::SyncHost {
                         node_id,
@@ -1315,7 +1354,7 @@ impl VdomEngine {
                 };
                 let observe_snapshot = observe.map(|obs| obs.snapshot);
 
-                LiveNode::Element {
+                Ok(LiveNode::Element {
                     node_id,
                     tag,
                     is_svg,
@@ -1328,7 +1367,7 @@ impl VdomEngine {
                     observe_snapshot,
                     host: live_host,
                     children: live_children,
-                }
+                })
             }
             DesiredNode::If { taken, children } => {
                 let live_children = self.hydrate_children(
@@ -1337,11 +1376,11 @@ impl VdomEngine {
                     child_index,
                     prev_was_nonempty_text,
                     patches,
-                );
-                LiveNode::If {
+                )?;
+                Ok(LiveNode::If {
                     taken,
                     children: live_children,
-                }
+                })
             }
             DesiredNode::Group { children } => {
                 let live_children = self.hydrate_children(
@@ -1350,10 +1389,10 @@ impl VdomEngine {
                     child_index,
                     prev_was_nonempty_text,
                     patches,
-                );
-                LiveNode::Group {
+                )?;
+                Ok(LiveNode::Group {
                     children: live_children,
-                }
+                })
             }
             DesiredNode::Each { rows } => {
                 let mut live_rows = Vec::with_capacity(rows.len());
@@ -1364,10 +1403,10 @@ impl VdomEngine {
                         child_index,
                         prev_was_nonempty_text,
                         patches,
-                    );
+                    )?;
                     live_rows.push((key, live));
                 }
-                LiveNode::Each { rows: live_rows }
+                Ok(LiveNode::Each { rows: live_rows })
             }
         }
     }
@@ -1456,7 +1495,7 @@ impl VdomEngine {
         new_nodes: Vec<DesiredNode>,
         after_id: u32,
         patches: &mut Vec<PatchOp>,
-    ) -> Vec<LiveNode> {
+    ) -> Result<Vec<LiveNode>, String> {
         let old_len = old_nodes.len();
         let new_len = new_nodes.len();
         let common = old_len.min(new_len);
@@ -1471,13 +1510,13 @@ impl VdomEngine {
         let new_common: Vec<DesiredNode> = new_iter.by_ref().take(common).collect();
         let new_tail: Vec<DesiredNode> = new_iter.collect();
 
-        let live_tail = self.mount_children(parent_id, new_tail, after_id, patches);
+        let live_tail = self.mount_children(parent_id, new_tail, after_id, patches)?;
         let mut anchor = first_dom_id_slice(&live_tail).unwrap_or(after_id);
 
         let mut rev_head = Vec::with_capacity(common);
         for new_node in new_common.into_iter().rev() {
             let old_node = old_common.pop().expect("common len matches");
-            let live = self.diff_node(parent_id, old_node, new_node, anchor, patches);
+            let live = self.diff_node(parent_id, old_node, new_node, anchor, patches)?;
             if let Some(first) = live.first_dom_id() {
                 anchor = first;
             }
@@ -1485,7 +1524,7 @@ impl VdomEngine {
         }
         rev_head.reverse();
         rev_head.extend(live_tail);
-        rev_head
+        Ok(rev_head)
     }
 
     fn diff_node(
@@ -1495,7 +1534,7 @@ impl VdomEngine {
         new: DesiredNode,
         after_id: u32,
         patches: &mut Vec<PatchOp>,
-    ) -> LiveNode {
+    ) -> Result<LiveNode, String> {
         match (old, new) {
             (
                 LiveNode::Text {
@@ -1510,10 +1549,10 @@ impl VdomEngine {
                         text: new_text.clone(),
                     });
                 }
-                LiveNode::Text {
+                Ok(LiveNode::Text {
                     node_id,
                     text: new_text,
-                }
+                })
             }
             (
                 LiveNode::Element {
@@ -1610,7 +1649,7 @@ impl VdomEngine {
                         }
                         live_listeners.insert(pl.event_name, (lid, pl.policy_flags));
                     } else {
-                        let lid = self.alloc_listener_id();
+                        let lid = self.alloc_listener_id()?;
                         self.listeners.insert(lid, pl.kind);
                         patches.push(PatchOp::SetEventListener {
                             node_id,
@@ -1645,7 +1684,7 @@ impl VdomEngine {
 
                 // Diff children inside this element.
                 let live_children =
-                    self.diff_children(node_id, old_children, new_children, 0, patches);
+                    self.diff_children(node_id, old_children, new_children, 0, patches)?;
 
                 if new_dialog != old_dialog
                     && let Some(open) = new_dialog
@@ -1676,7 +1715,7 @@ impl VdomEngine {
                         Some((nh.operation, lid, nh.arg_json))
                     }
                     (None, Some(nh)) => {
-                        let lid = self.alloc_listener_id();
+                        let lid = self.alloc_listener_id()?;
                         self.listeners.insert(lid, nh.event);
                         patches.push(PatchOp::SyncHost {
                             node_id,
@@ -1703,7 +1742,7 @@ impl VdomEngine {
                     None
                 };
 
-                LiveNode::Element {
+                Ok(LiveNode::Element {
                     node_id,
                     tag: new_tag,
                     is_svg: new_svg,
@@ -1716,7 +1755,7 @@ impl VdomEngine {
                     observe_snapshot,
                     host: live_host,
                     children: live_children,
-                }
+                })
             }
             (
                 LiveNode::If {
@@ -1729,17 +1768,17 @@ impl VdomEngine {
                 },
             ) => {
                 let live_children = if old_taken == new_taken {
-                    self.diff_children(parent_id, old_children, new_children, after_id, patches)
+                    self.diff_children(parent_id, old_children, new_children, after_id, patches)?
                 } else {
                     for c in old_children {
                         self.remove_node(c, patches);
                     }
-                    self.mount_children(parent_id, new_children, after_id, patches)
+                    self.mount_children(parent_id, new_children, after_id, patches)?
                 };
-                LiveNode::If {
+                Ok(LiveNode::If {
                     taken: new_taken,
                     children: live_children,
-                }
+                })
             }
             (
                 LiveNode::Group {
@@ -1750,10 +1789,10 @@ impl VdomEngine {
                 },
             ) => {
                 let live_children =
-                    self.diff_children(parent_id, old_children, new_children, after_id, patches);
-                LiveNode::Group {
+                    self.diff_children(parent_id, old_children, new_children, after_id, patches)?;
+                Ok(LiveNode::Group {
                     children: live_children,
-                }
+                })
             }
             (LiveNode::Each { rows: old_rows }, DesiredNode::Each { rows: new_rows }) => {
                 // Keyed list diff (O(n log n) via FlatSet/FlatMap::from_unsorted + Option::take)!
@@ -1783,7 +1822,7 @@ impl VdomEngine {
                         old_map.get_mut(key.as_str()).and_then(Option::take)
                     {
                         let patched =
-                            self.diff_children(parent_id, old_row, desired_row, anchor, patches);
+                            self.diff_children(parent_id, old_row, desired_row, anchor, patches)?;
                         if old_idx > min_old_idx_right {
                             // Row moved relative to its right neighbor: relocate top-level DOM nodes!
                             let mut dom_ids = Vec::new();
@@ -1802,7 +1841,7 @@ impl VdomEngine {
                         }
                         patched
                     } else {
-                        self.mount_children(parent_id, desired_row, anchor, patches)
+                        self.mount_children(parent_id, desired_row, anchor, patches)?
                     };
                     if let Some(first) = first_dom_id_slice(&live_row) {
                         anchor = first;
@@ -1810,9 +1849,9 @@ impl VdomEngine {
                     rev_live_rows.push((key, live_row));
                 }
                 rev_live_rows.reverse();
-                LiveNode::Each {
+                Ok(LiveNode::Each {
                     rows: rev_live_rows,
-                }
+                })
             }
             (old_other, new_other) => {
                 self.remove_node(old_other, patches);
@@ -3809,4 +3848,90 @@ fn is_valid_svg_viewbox(s: &str) -> bool {
         return false;
     };
     nums.len() == 4 && nums[2] >= 0.0 && nums[3] >= 0.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir_bin::{Actor, EventBinding, Expr, Node, Program};
+    use crate::value::Value;
+
+    fn button_program() -> Program {
+        Program {
+            actors: vec![Actor {
+                name: "main".into(),
+                reads: vec![],
+                uses: vec![],
+                state: vec![],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![],
+                resource_order: vec![],
+                interactions: vec![],
+                actions: vec![],
+                view: vec![Node::Element {
+                    tag: "button".into(),
+                    attributes: vec![],
+                    binding: None,
+                    events: vec![(
+                        "click".into(),
+                        EventBinding {
+                            action: "noop".into(),
+                            arguments: vec![],
+                            policy: None,
+                            activation: None,
+                        },
+                    )],
+                    dynamic: vec![],
+                    children: vec![Node::Text {
+                        value: Expr::Literal(Value::Text("go".into())),
+                    }],
+                }],
+            }],
+            ..Program::default()
+        }
+    }
+
+    #[test]
+    fn vdom_node_and_listener_id_overflow_fail_closed() {
+        // 1. Node ID overflow during try_mount_all.
+        let mut vm = Vm::new(button_program());
+        let mut vdom = VdomEngine::new(1);
+        vdom.next_node_id = u32::MAX;
+        assert_eq!(
+            vdom.try_mount_all(&mut vm),
+            Err("COUNTER_OVERFLOW".to_owned())
+        );
+        assert_eq!(vdom.last_error(), Some("COUNTER_OVERFLOW"));
+
+        // 2. Listener ID overflow during try_mount_all.
+        let mut vm2 = Vm::new(button_program());
+        let mut vdom2 = VdomEngine::new(1);
+        vdom2.next_listener_id = u32::MAX;
+        assert_eq!(
+            vdom2.try_mount_all(&mut vm2),
+            Err("COUNTER_OVERFLOW".to_owned())
+        );
+        assert_eq!(vdom2.last_error(), Some("COUNTER_OVERFLOW"));
+
+        // 3. Node ID overflow during try_render_dirty.
+        let mut vm3 = Vm::new(button_program());
+        let mut vdom3 = VdomEngine::new(1);
+        vdom3.next_node_id = u32::MAX;
+        assert_eq!(
+            vdom3.try_render_dirty(&mut vm3),
+            Err("COUNTER_OVERFLOW".to_owned())
+        );
+        assert_eq!(vdom3.last_error(), Some("COUNTER_OVERFLOW"));
+
+        // 4. Node ID overflow during try_hydrate_all (via hydrate_prepare).
+        let mut vm4 = Vm::new(button_program());
+        let mut vdom4 = VdomEngine::new(1);
+        vdom4.next_node_id = u32::MAX;
+        assert_eq!(
+            vdom4.try_hydrate_all(&mut vm4),
+            Err("COUNTER_OVERFLOW".to_owned())
+        );
+        assert_eq!(vdom4.last_error(), Some("COUNTER_OVERFLOW"));
+    }
 }

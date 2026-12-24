@@ -175,6 +175,7 @@ fn doc_call_parse_export_and_handle_roundtrip() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 
@@ -263,6 +264,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 
@@ -358,6 +360,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         &mut rt,
         &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
             (
                 "command".into(),
@@ -445,6 +448,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         &mut rt,
         &Value::record(vec![
             ("op".into(), Value::Text("editor_selection".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
             (
                 "selection".into(),
@@ -544,6 +548,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         &mut rt,
         &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
             (
                 "command".into(),
@@ -654,6 +659,7 @@ fn editor_full_lifecycle_commands_undo_session_ack_dedup_and_export() {
         &mut rt,
         &Value::record(vec![
             ("op".into(), Value::Text("editor_dispose".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("wref-0--0".into())),
         ]),
     );
@@ -817,6 +823,7 @@ fn reader_v2_outline_range_valid_decorations_and_events_on_real_wire_doc() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let (mut rt, mount) = load_and_mount(&prog);
 
@@ -1039,6 +1046,7 @@ fn wir_v3_activation_effect_and_v2_backwards_compat() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let encoded = encode_program(&prog);
     assert_eq!(decode_program(&encoded).expect("decode v3"), prog);
@@ -1243,6 +1251,7 @@ fn ndjson_stream_incremental_items_and_clean_eof() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let (mut rt, mount) = load_and_mount(&prog);
     let stream_eff = mount
@@ -1308,6 +1317,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 
@@ -1368,6 +1378,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
         &mut rt,
         &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("ed-1".into())),
             (
                 "command".into(),
@@ -1380,6 +1391,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
         &mut rt,
         &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("ed-1".into())),
             (
                 "command".into(),
@@ -1527,6 +1539,7 @@ fn editor_tables_containers_pending_marks_links_conflicts_and_readonly() {
         &mut rt,
         &Value::record(vec![
             ("op".into(), Value::Text("editor_input".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
             ("editor_id".into(), Value::Text("ed-1".into())),
             (
                 "command".into(),
@@ -1597,6 +1610,7 @@ fn doc_engine_enforces_actor_ownership_fail_closed_across_all_paths() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let (mut rt, _) = load_and_mount(&prog);
 
@@ -1820,7 +1834,7 @@ fn doc_engine_enforces_actor_ownership_fail_closed_across_all_paths() {
     assert_eq!(sync_hijack.get_field("ok"), Some(&Value::Bool(false)));
     assert_eq!(
         sync_hijack.get_field("error"),
-        Some(&Value::Text("stale_owner".into()))
+        Some(&Value::Text("invalid_document".into()))
     );
 
     let dispose_hijack = doc_call(
@@ -1988,4 +2002,232 @@ fn doc_engine_enforces_actor_ownership_fail_closed_across_all_paths() {
     // And Actor 0 still cannot read Actor 1's handles!
     assert!(engine.get_doc_by_handle(0, b_doc_id).is_none());
     assert!(engine.get_text_by_handle(0, b_text_id).is_none());
+}
+
+#[test]
+fn doc_engine_editor_ops_require_actor_idx_and_isolate_identical_editor_ids() {
+    let prog = Program {
+        actors: vec![empty_actor("alpha"), empty_actor("beta")],
+        ..Program::default()
+    };
+    let mut rt = Runtime::new();
+    let wir = encode_program(&prog);
+    let len = rt.set_input_bytes(&wir).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 2);
+    assert_eq!(rt.mount(), 0);
+
+    let parse_for = |rt: &mut Runtime, actor_idx: f64, src: &str| {
+        doc_call(
+            rt,
+            &Value::record(vec![
+                ("op".into(), Value::Text("document_parse".into())),
+                ("actor_idx".into(), Value::Num(actor_idx)),
+                ("source".into(), Value::Text(src.into())),
+                ("format".into(), Value::Text("markdown".into())),
+            ]),
+        )
+        .get_field("reply")
+        .unwrap()
+        .get_field("value")
+        .unwrap()
+        .get_field("document")
+        .unwrap()
+        .clone()
+    };
+    let doc_a = parse_for(&mut rt, 0.0, "Alpha text");
+    let doc_b = parse_for(&mut rt, 1.0, "Beta text");
+
+    // Both Actor 0 and Actor 1 mount editors using the EXACT SAME editor_id `"shared-ed"`.
+    let sync_actor = |rt: &mut Runtime, actor_idx: f64, doc: Value, sess: &str, nid: f64| {
+        let resp = doc_call(
+            rt,
+            &Value::record(vec![
+                ("op".into(), Value::Text("editor_sync".into())),
+                ("actor_idx".into(), Value::Num(actor_idx)),
+                ("editor_id".into(), Value::Text("shared-ed".into())),
+                ("node_id".into(), Value::Num(nid)),
+                (
+                    "input".into(),
+                    Value::record(vec![
+                        ("session_id".into(), Value::Text(sess.into())),
+                        ("revision".into(), Value::Text("1".into())),
+                        ("ack_sequence".into(), Value::Null),
+                        ("ack_incarnation".into(), Value::Null),
+                        ("document".into(), doc),
+                        ("editable".into(), Value::Bool(true)),
+                        ("reset_epoch".into(), Value::Text("0".into())),
+                    ]),
+                ),
+            ]),
+        );
+        assert_eq!(resp.get_field("ok"), Some(&Value::Bool(true)));
+        resp
+    };
+    let sync_a = sync_actor(&mut rt, 0.0, doc_a, "sess-a", 100.0);
+    let sync_b = sync_actor(&mut rt, 1.0, doc_b, "sess-b", 200.0);
+    let sel_a = sync_a.get_field("selection").unwrap().clone();
+    let sel_b = sync_b.get_field("selection").unwrap().clone();
+
+    // Missing or null actor_idx MUST fail closed for editor_input, editor_selection,
+    // editor_flush, and editor_dispose.
+    for actor_field in [None, Some(Value::Null)] {
+        let with_actor = |mut fields: Vec<(String, Value)>| {
+            if let Some(v) = &actor_field {
+                fields.push(("actor_idx".into(), v.clone()));
+            }
+            Value::record(fields)
+        };
+        let inp = doc_call(
+            &mut rt,
+            &with_actor(vec![
+                ("op".into(), Value::Text("editor_input".into())),
+                ("editor_id".into(), Value::Text("shared-ed".into())),
+                (
+                    "command".into(),
+                    Value::variant(
+                        "insert_text",
+                        Value::record(vec![("text".into(), Value::Text("X".into()))]),
+                    ),
+                ),
+                ("selection".into(), sel_a.clone()),
+            ]),
+        );
+        assert_eq!(inp.get_field("ok"), Some(&Value::Bool(false)));
+
+        let sel_res = doc_call(
+            &mut rt,
+            &with_actor(vec![
+                ("op".into(), Value::Text("editor_selection".into())),
+                ("editor_id".into(), Value::Text("shared-ed".into())),
+                ("selection".into(), sel_a.clone()),
+            ]),
+        );
+        assert_eq!(sel_res.get_field("ok"), Some(&Value::Bool(false)));
+
+        let flush_res = doc_call(
+            &mut rt,
+            &with_actor(vec![
+                ("op".into(), Value::Text("editor_flush".into())),
+                ("editor_id".into(), Value::Text("shared-ed".into())),
+            ]),
+        );
+        assert_eq!(flush_res.get_field("ok"), Some(&Value::Bool(false)));
+
+        let disp_res = doc_call(
+            &mut rt,
+            &with_actor(vec![
+                ("op".into(), Value::Text("editor_dispose".into())),
+                ("editor_id".into(), Value::Text("shared-ed".into())),
+            ]),
+        );
+        assert_eq!(disp_res.get_field("ok"), Some(&Value::Bool(false)));
+    }
+
+    // Actor 0 edits its `"shared-ed"`; Actor 1's `"shared-ed"` must remain unaffected.
+    let edit_a = doc_call(
+        &mut rt,
+        &Value::record(vec![
+            ("op".into(), Value::Text("editor_input".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
+            ("editor_id".into(), Value::Text("shared-ed".into())),
+            (
+                "command".into(),
+                Value::variant(
+                    "insert_text",
+                    Value::record(vec![("text".into(), Value::Text("!".into()))]),
+                ),
+            ),
+            ("selection".into(), sel_a),
+        ]),
+    );
+    assert_eq!(edit_a.get_field("ok"), Some(&Value::Bool(true)));
+    assert_eq!(edit_a.get_field("changed"), Some(&Value::Bool(true)));
+
+    // Actor 1 cannot select/flush Actor 0's editor and sees its own untouched sequence == "0".
+    let sel_b_res = doc_call(
+        &mut rt,
+        &Value::record(vec![
+            ("op".into(), Value::Text("editor_selection".into())),
+            ("actor_idx".into(), Value::Num(1.0)),
+            ("editor_id".into(), Value::Text("shared-ed".into())),
+            ("selection".into(), sel_b),
+        ]),
+    );
+    assert_eq!(sel_b_res.get_field("ok"), Some(&Value::Bool(true)));
+    let flush_b = doc_call(
+        &mut rt,
+        &Value::record(vec![
+            ("op".into(), Value::Text("editor_flush".into())),
+            ("actor_idx".into(), Value::Num(1.0)),
+            ("editor_id".into(), Value::Text("shared-ed".into())),
+        ]),
+    );
+    assert_eq!(flush_b.get_field("ok"), Some(&Value::Bool(true)));
+    assert_eq!(
+        flush_b
+            .get_field("events")
+            .and_then(Value::as_list)
+            .map(<[_]>::len),
+        Some(0),
+        "Actor 1 flush must not observe Actor 0's editor"
+    );
+    let st_b = doc_call(
+        &mut rt,
+        &Value::record(vec![
+            ("op".into(), Value::Text("editor_state".into())),
+            ("actor_idx".into(), Value::Num(1.0)),
+            (
+                "arg".into(),
+                Value::record(vec![
+                    ("target".into(), Value::Text("shared-ed".into())),
+                    ("session_id".into(), Value::Text("sess-b".into())),
+                ]),
+            ),
+        ]),
+    );
+    assert_eq!(
+        st_b.get_field("reply")
+            .and_then(|r| r.get_field("value"))
+            .and_then(|v| v.get_field("state"))
+            .and_then(|s| s.get_field("sequence")),
+        Some(&Value::Text("0".into()))
+    );
+
+    // Actor 1 disposing `"shared-ed"` MUST NOT dispose Actor 0's `"shared-ed"`.
+    let disp_b = doc_call(
+        &mut rt,
+        &Value::record(vec![
+            ("op".into(), Value::Text("editor_dispose".into())),
+            ("actor_idx".into(), Value::Num(1.0)),
+            ("editor_id".into(), Value::Text("shared-ed".into())),
+        ]),
+    );
+    assert_eq!(disp_b.get_field("ok"), Some(&Value::Bool(true)));
+
+    let st_a = doc_call(
+        &mut rt,
+        &Value::record(vec![
+            ("op".into(), Value::Text("editor_state".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
+            (
+                "arg".into(),
+                Value::record(vec![
+                    ("target".into(), Value::Text("shared-ed".into())),
+                    ("session_id".into(), Value::Text("sess-a".into())),
+                ]),
+            ),
+        ]),
+    );
+    assert_eq!(
+        st_a.get_field("reply").and_then(|r| r.get_field("tag")),
+        Some(&Value::Text("Ok".into())),
+        "Actor 0's editor must remain alive after Actor 1 disposes its same-named editor"
+    );
+    assert_eq!(
+        st_a.get_field("reply")
+            .and_then(|r| r.get_field("value"))
+            .and_then(|v| v.get_field("state"))
+            .and_then(|s| s.get_field("sequence")),
+        Some(&Value::Text("1".into()))
+    );
 }

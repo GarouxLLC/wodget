@@ -174,6 +174,7 @@ fn wir_roundtrip_and_malformed_rejection() {
         }],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let encoded = encode_program(&program);
@@ -364,6 +365,7 @@ fn expressions_functions_transforms_fold_and_changes() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (_rt, frame) = load_and_mount(&program);
@@ -521,6 +523,7 @@ fn resumable_await_continuation_and_concurrency_drop() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -807,6 +810,7 @@ fn resource_family_cursor_append_parent_when_and_invalidate() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1060,6 +1064,7 @@ fn keyed_each_reorder_bind_value_scope_emit_and_drag_drop() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1295,6 +1300,7 @@ fn for_loop_with_await_and_scoped_component_references() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1401,6 +1407,7 @@ fn c_abi_exports_smoke() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let bytes = encode_program(&program);
     let ptr = actor_wasm_runtime::actor_input_ptr(bytes.len() as u32);
@@ -1543,6 +1550,7 @@ fn multi_actor_shared_store_cross_actor_invalidation_and_persistent_streams() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![("set_theme".into(), "workspace".into(), "theme".into())],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1692,6 +1700,7 @@ fn host_view_canvas_points_sync_diff_and_json_event_dispatch() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -1939,6 +1948,7 @@ fn dynamic_textkeydown_policy_observe_loop_and_ref_alias_resolution() {
         }],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -2195,6 +2205,7 @@ fn form_transitions_substring_count_pair_transform_and_formatting() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount_frame) = load_and_mount(&program);
@@ -2524,6 +2535,7 @@ fn doc_text_handle_views_builtins_and_anchors_without_text_copy() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -2723,6 +2735,7 @@ fn visibility_host_view_and_sync_clipboard_activation() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -2915,6 +2928,7 @@ fn drag_drop_supports_dual_source_target_nodes_for_pointer_and_keyboard() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -3111,6 +3125,7 @@ fn keyed_each_1000_row_reorder_and_update_scales_linearly() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let t_mount = Instant::now();
@@ -3252,6 +3267,7 @@ fn wir_v4_string_table_roundtrip_shrinks_and_rejects_oob_index() {
         }],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let v3_bytes = encode_program_v3(&program);
@@ -3397,6 +3413,7 @@ fn cross_commit_derived_memoization_and_revision_invalidation() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![("cap".to_owned(), "shared".to_owned(), "bonus".to_owned())],
     };
 
     let mut vm = Vm::new(program);
@@ -3492,6 +3509,7 @@ fn core_profile_doc_call_returns_clean_disabled_error() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let (mut rt, _mount) = load_and_mount(&program);
     let req = br#"{"op":"document_parse","text":"hi","format":"plain"}"#;
@@ -3562,6 +3580,7 @@ fn wir_v5_typespec_roundtrip_and_v4_backwards_compatibility() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     // WIR1 v5 round-trip preserves both output_type and item_type identically.
@@ -3748,6 +3767,7 @@ fn malformed_json_and_schema_mismatch_settle_cleanly_without_stranding() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4006,6 +4026,7 @@ fn dispatched_mutation_unknown_completion_settles_unknown_not_safe_retry() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4263,6 +4284,7 @@ fn scope_unmount_and_remount_cancels_pending_effects_and_blocks_late_responses()
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -4811,6 +4833,7 @@ fn mutation_malformed_or_wrong_schema_response_settles_unknown_while_query_settl
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -5200,6 +5223,7 @@ fn deliver_tagged_response_preserves_exact_int64_and_rejects_dup_keys_trailing_g
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let (mut rt, mount) = load_and_mount(&program);
@@ -5332,6 +5356,7 @@ fn wir_profile_is_validated_and_scoped_to_each_loaded_program() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let mut runtime = Runtime::new();
     let mut encoded = encode_program(&p);
@@ -5387,6 +5412,7 @@ fn b06_unauthorized_src_data_and_invoke_fail_closed_and_dirtying_is_scoped() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let bytes = encode_program(&prog_view);
     let mut rt = Runtime::new();
@@ -5485,6 +5511,7 @@ fn b06_unauthorized_src_data_and_invoke_fail_closed_and_dirtying_is_scoped() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![("write_secret".into(), "secret".into(), "token".into())],
     };
 
     let mut vm = Vm::new(prog);
@@ -5655,6 +5682,7 @@ fn b07_stmt_invalidate_is_actor_scoped_and_never_reads_other_actors_queries() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
 
     let mut vm = Vm::new(prog);
@@ -5808,6 +5836,7 @@ fn monotonic_counters_fail_closed_on_overflow_without_wrapping() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![("set_store".into(), "shared".into(), "v".into())],
     };
 
     // 1. next_effect_id overflow on Stmt::Await fails closed without wrapping or emitting Fetch.
@@ -5899,6 +5928,7 @@ fn expr_let_uses_parallel_outer_env_semantics_and_preserves_letlazy() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let mut vm = Vm::new(prog);
 
@@ -5962,5 +5992,573 @@ fn expr_let_uses_parallel_outer_env_semantics_and_preserves_letlazy() {
     assert_eq!(
         vm.eval_expr_fresh(0, &lazy_taken, &[], None, ""),
         Err("division error".to_owned())
+    );
+}
+
+#[test]
+fn capability_binding_enforces_exact_store_and_field_on_invoke_and_invoke_update() {
+    let mut actor = empty_actor("writer");
+    actor.uses.push("write_a".into());
+    actor.actions = vec![
+        Action {
+            name: "valid_invoke".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Invoke {
+                capability: "write_a".into(),
+                store: "store_a".into(),
+                field: "f1".into(),
+                argument: lit_str("ok-invoke"),
+            }],
+        },
+        Action {
+            name: "valid_invoke_update".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::InvokeUpdate {
+                capability: "write_a".into(),
+                store: "store_a".into(),
+                field: "f1".into(),
+                binding: "cur".into(),
+                current: lit_str("ignored"),
+                value: lit_str("ok-update"),
+            }],
+        },
+        Action {
+            name: "bad_store_invoke".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Invoke {
+                capability: "write_a".into(),
+                store: "store_b".into(),
+                field: "f2".into(),
+                argument: lit_str("pwned"),
+            }],
+        },
+        Action {
+            name: "bad_field_invoke".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::Invoke {
+                capability: "write_a".into(),
+                store: "store_a".into(),
+                field: "f2".into(),
+                argument: lit_str("pwned"),
+            }],
+        },
+        Action {
+            name: "bad_store_invoke_update".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::InvokeUpdate {
+                capability: "write_a".into(),
+                store: "store_b".into(),
+                field: "f2".into(),
+                binding: "cur".into(),
+                current: lit_str("ignored"),
+                value: lit_str("pwned"),
+            }],
+        },
+        Action {
+            name: "bad_field_invoke_update".into(),
+            scope: None,
+            concurrency: CONC_DROP,
+            lifetime: LIFE_ACTOR,
+            params: vec![],
+            body: vec![Stmt::InvokeUpdate {
+                capability: "write_a".into(),
+                store: "store_a".into(),
+                field: "f2".into(),
+                binding: "cur".into(),
+                current: lit_str("ignored"),
+                value: lit_str("pwned"),
+            }],
+        },
+    ];
+
+    let prog = Program {
+        data_stores: vec![
+            DataStore {
+                name: "store_a".into(),
+                fields: vec![
+                    ("f1".into(), Value::Text("init-a1".into())),
+                    ("f2".into(), Value::Text("init-a2".into())),
+                ],
+            },
+            DataStore {
+                name: "store_b".into(),
+                fields: vec![("f2".into(), Value::Text("init-b2".into()))],
+            },
+        ],
+        actors: vec![actor],
+        capabilities: vec![("write_a".into(), "store_a".into(), "f1".into())],
+        ..Program::default()
+    };
+
+    // WIR1 v10 round-trip preserves capability bindings; empty capabilities stays v7.
+    let bytes_v10 = encode_program(&prog);
+    assert_eq!(
+        u32::from_le_bytes(bytes_v10[4..8].try_into().unwrap()),
+        actor_wasm_runtime::ir_bin::WIR_CAP_TABLE_VERSION
+    );
+    let decoded = decode_program(&bytes_v10).expect("decode v10");
+    assert_eq!(decoded, prog);
+
+    let bytes_v7 = encode_program(&Program {
+        actors: vec![empty_actor("plain")],
+        ..Program::default()
+    });
+    assert_eq!(
+        u32::from_le_bytes(bytes_v7[4..8].try_into().unwrap()),
+        actor_wasm_runtime::ir_bin::WIR_VERSION
+    );
+
+    let mut vm = actor_wasm_runtime::vm::Vm::new(decoded);
+    for bad in [
+        "bad_store_invoke",
+        "bad_field_invoke",
+        "bad_store_invoke_update",
+        "bad_field_invoke_update",
+    ] {
+        vm.dispatch_action(0, bad, vec![]);
+        assert_eq!(
+            vm.take_last_error().as_deref(),
+            Some("CAP_DENIED"),
+            "{bad} must fail closed with CAP_DENIED"
+        );
+    }
+    assert_eq!(
+        vm.data_stores.get("store_a").and_then(|s| s.get("f2")),
+        Some(&Value::Text("init-a2".into()))
+    );
+    assert_eq!(
+        vm.data_stores.get("store_b").and_then(|s| s.get("f2")),
+        Some(&Value::Text("init-b2".into()))
+    );
+
+    // Authorized (store_a, f1) works for both Invoke and InvokeUpdate.
+    vm.dispatch_action(0, "valid_invoke", vec![]);
+    assert!(vm.take_last_error().is_none());
+    assert_eq!(
+        vm.data_stores.get("store_a").and_then(|s| s.get("f1")),
+        Some(&Value::Text("ok-invoke".into()))
+    );
+    vm.dispatch_action(0, "valid_invoke_update", vec![]);
+    assert!(vm.take_last_error().is_none());
+    assert_eq!(
+        vm.data_stores.get("store_a").and_then(|s| s.get("f1")),
+        Some(&Value::Text("ok-update".into()))
+    );
+}
+
+#[test]
+fn letlazy_untaken_branch_burns_zero_eval_budget_and_taken_branch_memoizes() {
+    let mut actor = empty_actor("main");
+    actor
+        .derived
+        .push(("expensive_derived".into(), lit_num(999.0)));
+
+    let prog = Program {
+        functions: vec![Function {
+            name: "spin".into(),
+            params: vec!["n".into()],
+            body: Expr::If {
+                cond: Box::new(Expr::Binary {
+                    op: BinaryOp::Lte,
+                    lhs: Box::new(local("n")),
+                    rhs: Box::new(lit_num(0.0)),
+                }),
+                yes: Box::new(lit_num(10.0)),
+                no: Box::new(Expr::UserCall {
+                    name: "spin".into(),
+                    args: vec![Expr::Binary {
+                        op: BinaryOp::Sub,
+                        lhs: Box::new(local("n")),
+                        rhs: Box::new(lit_num(1.0)),
+                    }],
+                }),
+            },
+        }],
+        actors: vec![actor],
+        ..Program::default()
+    };
+
+    let vm = actor_wasm_runtime::vm::Vm::new(prog);
+
+    // 1. Untaken $letlazy bindings (recursive function exceeding MAX_FN_STEPS, Fold, Derived)
+    //    burn ZERO EvalBudget and never touch derived_cache!
+    let untaken_expr = Expr::Let {
+        bindings: vec![
+            (
+                "$letlazy_spin".into(),
+                Expr::UserCall {
+                    name: "spin".into(),
+                    args: vec![lit_num(100_000.0)],
+                },
+            ),
+            (
+                "$letlazy_fold".into(),
+                Expr::Fold {
+                    items: Box::new(Expr::List(vec![lit_num(1.0), lit_num(2.0), lit_num(3.0)])),
+                    initial: Box::new(lit_num(0.0)),
+                    accumulator: "acc".into(),
+                    binding: "x".into(),
+                    body: Box::new(Expr::Binary {
+                        op: BinaryOp::Add,
+                        lhs: Box::new(local("acc")),
+                        rhs: Box::new(local("x")),
+                    }),
+                },
+            ),
+            (
+                "$letlazy_derived".into(),
+                Expr::Derived {
+                    index: 0,
+                    name: "expensive_derived".into(),
+                },
+            ),
+        ],
+        body: Box::new(Expr::If {
+            cond: Box::new(lit_bool(false)),
+            yes: Box::new(Expr::Binary {
+                op: BinaryOp::Add,
+                lhs: Box::new(local("$letlazy_spin")),
+                rhs: Box::new(Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(local("$letlazy_fold")),
+                    rhs: Box::new(local("$letlazy_derived")),
+                }),
+            }),
+            no: Box::new(lit_num(77.0)),
+        }),
+    };
+
+    let mut derived_cache = vec![None];
+    let mut derived_visiting = vec![false];
+    let mut budget = actor_wasm_runtime::vm::EvalBudget::default();
+    let val = vm
+        .eval_expr(
+            0,
+            &untaken_expr,
+            &[],
+            None,
+            "",
+            &mut derived_cache,
+            &mut derived_visiting,
+            &mut budget,
+            0,
+        )
+        .expect("untaken $letlazy must succeed");
+    assert_eq!(val, Value::Num(77.0));
+    assert_eq!(budget.fn_steps, 0, "untaken $letlazy must burn 0 fn_steps");
+    assert_eq!(
+        budget.fold_steps, 0,
+        "untaken $letlazy must burn 0 fold_steps"
+    );
+    assert_eq!(
+        budget.derived_evals, 0,
+        "untaken $letlazy must burn 0 derived_evals"
+    );
+    assert!(
+        derived_cache[0].is_none(),
+        "untaken $letlazy must not touch derived_cache"
+    );
+
+    // 2. Taken $letlazy read twice evaluates only once (memoized per Let frame).
+    let memo_expr = Expr::Let {
+        bindings: vec![(
+            "$letlazy_once".into(),
+            Expr::UserCall {
+                name: "spin".into(),
+                args: vec![lit_num(4.0)],
+            },
+        )],
+        body: Box::new(Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(local("$letlazy_once")),
+            rhs: Box::new(local("$letlazy_once")),
+        }),
+    };
+    let mut budget2 = actor_wasm_runtime::vm::EvalBudget::default();
+    let val2 = vm
+        .eval_expr(
+            0,
+            &memo_expr,
+            &[],
+            None,
+            "",
+            &mut derived_cache,
+            &mut derived_visiting,
+            &mut budget2,
+            0,
+        )
+        .expect("taken $letlazy must succeed");
+    assert_eq!(val2, Value::Num(20.0));
+    assert_eq!(
+        budget2.fn_steps, 5,
+        "memoized $letlazy must evaluate spin(4) once (5 steps), not twice (10 steps)"
+    );
+}
+
+#[test]
+fn counter_overflow_prechecks_prevent_partial_mutation_and_noop_invalidate_stays_clean() {
+    // 1. ensure_scope_initialized leaves scope_generations & next_scope_gen untouched on overflow.
+    let mut form_actor = empty_actor("forms");
+    form_actor.scope_fields.push((
+        1,
+        vec![(
+            "f".into(),
+            Value::record(vec![
+                ("draft".into(), Value::record(vec![])),
+                ("baseline".into(), Value::record(vec![])),
+                ("dirty_fields".into(), Value::record(vec![])),
+                ("versions".into(), Value::record(vec![])),
+            ]),
+        )],
+    ));
+    let mut vm = actor_wasm_runtime::vm::Vm::new(Program {
+        actors: vec![form_actor],
+        ..Program::default()
+    });
+    vm.next_form_owner = u32::MAX;
+    vm.ensure_scope_initialized(0, 1, "s/1");
+    assert_eq!(vm.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert!(
+        vm.actors[0].scope_generations.is_empty(),
+        "scope_generations must remain unmutated on ensure_scope_initialized overflow"
+    );
+    assert_eq!(vm.actors[0].next_scope_gen, 1);
+
+    // 2. prune_dead_scopes leaves scope_state & scope_generations untouched on actor.revision overflow.
+    let mut vm2 = actor_wasm_runtime::vm::Vm::new(Program {
+        actors: vec![empty_actor("scopes")],
+        ..Program::default()
+    });
+    vm2.ensure_scope_mounted(0, "dead/1");
+    vm2.actors[0].revision = u64::MAX;
+    vm2.prune_dead_scopes(0, &actor_wasm_runtime::value::IndexedSet::new());
+    assert_eq!(vm2.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    assert!(
+        vm2.actors[0].scope_generations.contains_key("dead/1"),
+        "dead scope must not be partially pruned when revision overflows"
+    );
+
+    // 3. Family append_resource pre-checks rt.root.revision before mutating member or emitting Fetch.
+    let mut fam_actor = empty_actor("fam");
+    fam_actor.resources.push(Resource {
+        name: "feed".into(),
+        operation: "list_feed".into(),
+        op_kind: OP_QUERY,
+        query: Some("list_feed".into()),
+        argument: Expr::List(vec![Expr::Record(vec![("id".into(), lit_str("a"))])]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: Some(FamilyOptions {
+            key: "id".into(),
+            max_instances: 4,
+        }),
+        cursor: Some(CursorOptions {
+            revision: None,
+            input: "cursor".into(),
+            items: "items".into(),
+            key: "id".into(),
+            next: "next".into(),
+            more: "more".into(),
+            max_pages: 5,
+            max_items: 50,
+            max_bytes: 10_000,
+        }),
+        cache: None,
+        data_parents: vec![],
+    });
+    fam_actor.resource_order.push("feed".into());
+    fam_actor.actions.push(Action {
+        name: "load_more".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::ResourceCommand {
+            command: "append".into(),
+            name: "feed".into(),
+            key: Some(lit_str("a")),
+        }],
+    });
+    fam_actor.actions.push(Action {
+        name: "noop_invalidate".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Invalidate {
+            query: "list_feed".into(),
+            input: "inp".into(),
+            result: "res".into(),
+            predicate: lit_bool(false),
+            targets: vec![],
+        }],
+    });
+    let mut vm3 = actor_wasm_runtime::vm::Vm::new(Program {
+        actors: vec![fam_actor],
+        ..Program::default()
+    });
+    vm3.flush_all_resources();
+    let effs = vm3.take_effects();
+    assert_eq!(effs.len(), 1);
+    let eff_id = match effs.into_iter().next().unwrap() {
+        EffectIntent::Fetch { effect_id, .. } => effect_id,
+        other => panic!("expected Fetch, got {other:?}"),
+    };
+    vm3.deliver_response(eff_id, r#"{"items":[{"id":"1"}],"next":"c2","more":true}"#)
+        .expect("deliver page 1");
+    let _ = vm3.take_effects();
+
+    // P2-3: Stmt::Invalidate matching zero cells must NOT bump actor.revision.
+    let rev_before_noop = vm3.actors[0].revision;
+    vm3.dispatch_action(0, "noop_invalidate", vec![]);
+    assert!(vm3.take_last_error().is_none());
+    assert_eq!(
+        vm3.actors[0].revision, rev_before_noop,
+        "no-op Stmt::Invalidate must not bump actor.revision"
+    );
+
+    // Overflow rt.root.revision during family append_resource -> zero mutation!
+    vm3.actors[0]
+        .resources
+        .get_mut("feed")
+        .unwrap()
+        .root
+        .revision = u32::MAX;
+    let gen_before = vm3.actors[0]
+        .resources
+        .get("feed")
+        .unwrap()
+        .members
+        .get("a")
+        .unwrap()
+        .generation;
+    let eff_id_before = vm3.next_effect_id;
+    vm3.dispatch_action(0, "load_more", vec![]);
+    assert_eq!(vm3.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    let member_a = vm3.actors[0]
+        .resources
+        .get("feed")
+        .unwrap()
+        .members
+        .get("a")
+        .unwrap();
+    assert_eq!(
+        member_a.generation, gen_before,
+        "family member generation must remain unmutated on root.revision overflow"
+    );
+    assert!(
+        !member_a.pending,
+        "family member must not become pending on root.revision overflow"
+    );
+    assert_eq!(vm3.next_effect_id, eff_id_before);
+    assert!(vm3.take_effects().is_empty());
+
+    // 4. trigger_op_invalidations across 2 actors leaves actor 0 untouched if actor 1 overflows
+    //    AND deliver_response short-circuits without resuming the suspended action!
+    let mut a0 = empty_actor("a0");
+    a0.resources.push(Resource {
+        name: "r0".into(),
+        operation: "q".into(),
+        op_kind: OP_QUERY,
+        query: Some("q".into()),
+        argument: Expr::Record(vec![]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+    a0.resource_order.push("r0".into());
+    a0.state.push(("resumed".into(), Value::Bool(false)));
+    a0.actions.push(Action {
+        name: "mutate".into(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![
+            Stmt::Await {
+                settled: false,
+                effect: OP_MUTATION,
+                name: None,
+                operation: "m".into(),
+                argument: Expr::Record(vec![]),
+            },
+            Stmt::Set {
+                scope: None,
+                path: vec!["resumed".into()],
+                value: lit_bool(true),
+            },
+        ],
+    });
+
+    let mut a1 = empty_actor("a1");
+    a1.resources.push(Resource {
+        name: "r1".into(),
+        operation: "q".into(),
+        op_kind: OP_QUERY,
+        query: Some("q".into()),
+        argument: Expr::Record(vec![]),
+        when: None,
+        watch: None,
+        ready: None,
+        family: None,
+        cursor: None,
+        cache: None,
+        data_parents: vec![],
+    });
+    a1.resource_order.push("r1".into());
+
+    let mut vm4 = actor_wasm_runtime::vm::Vm::new(Program {
+        operations: vec![OperationSpec {
+            name: "m".into(),
+            kind: OP_MUTATION,
+            invalidates: vec![(vec!["q".into()], None)],
+            output_type: None,
+            item_type: None,
+        }],
+        actors: vec![a0, a1],
+        ..Program::default()
+    });
+    vm4.dispatch_action(0, "mutate", vec![]);
+    let mut_eff = vm4.take_effects();
+    let mut_id = match mut_eff.into_iter().next().unwrap() {
+        EffectIntent::Fetch { effect_id, .. } => effect_id,
+        other => panic!("expected Fetch, got {other:?}"),
+    };
+    vm4.actors[1].resources.get_mut("r1").unwrap().invalidation = u32::MAX;
+    vm4.deliver_response(mut_id, "null").expect("deliver");
+    assert_eq!(vm4.take_last_error().as_deref(), Some("COUNTER_OVERFLOW"));
+    let r0 = vm4.actors[0].resources.get("r0").unwrap();
+    assert_eq!(
+        r0.invalidation, 0,
+        "actor 0 resource invalidation must remain unmutated when actor 1 overflows"
+    );
+    assert!(
+        !r0.force,
+        "actor 0 resource force flag must remain false when actor 1 overflows"
+    );
+    assert_eq!(
+        vm4.actors[0].state[0],
+        Value::Bool(false),
+        "suspended action must NOT resume after trigger_op_invalidations overflow"
     );
 }
