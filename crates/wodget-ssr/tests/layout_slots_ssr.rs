@@ -267,11 +267,13 @@ fn extract_final_slot_html(html: &str, slot_id: &str) -> String {
     if let Some(swapped) = last_swap {
         return swapped;
     }
-    let slot_open = format!("<div data-wodget-slot=\"{slot_id}\">");
+    let slot_open = format!("<div data-wodget-slot=\"{slot_id}\"");
     let pos = html
         .find(&slot_open)
         .unwrap_or_else(|| panic!("missing slot `{slot_id}` in HTML"));
-    let body = &html[pos + slot_open.len()..];
+    let after_open = &html[pos + slot_open.len()..];
+    let gt = after_open.find('>').expect("slot opening >");
+    let body = &after_open[gt + 1..];
     // Find matching closing </div> using simple depth counting.
     let mut depth = 1usize;
     let mut idx = 0usize;
@@ -577,10 +579,10 @@ fn static_layout_multi_surface_progressive_streaming_and_hydration_sync_and_asyn
     assert!(chunk1.contains("<div class=\"app-shell\" data-layout=\"stage1\">"));
     assert!(chunk1.contains("<h1>Workspace &amp; Ops</h1>"));
     assert!(chunk1.contains(
-        "<div data-wodget-slot=\"topbar\"><div class=\"topbar-inner\"><span class=\"top-loading\">Loading topbar...</span></div></div>"
+        "<div data-wodget-slot=\"topbar\" data-compartment=\"chrome\"><div class=\"topbar-inner\"><span class=\"top-loading\">Loading topbar...</span></div></div>"
     ));
     assert!(chunk1.contains(
-        "<div data-wodget-slot=\"sidebar\"><nav class=\"sidebar-inner\"><p class=\"side-loading\">Loading sidebar...</p></nav></div>"
+        "<div data-wodget-slot=\"sidebar\" data-compartment=\"chrome\"><nav class=\"sidebar-inner\"><p class=\"side-loading\">Loading sidebar...</p></nav></div>"
     ));
     assert!(
         !chunk1.contains("Ops Live"),
@@ -638,8 +640,10 @@ fn static_layout_multi_surface_progressive_streaming_and_hydration_sync_and_asyn
     assert_eq!(async_report.queries_completed, 1);
     assert!(out.chunks().len() >= 3);
     let async_chunk1 = String::from_utf8(out.chunks()[0].1.clone()).expect("utf8 chunk1");
-    assert!(async_chunk1.contains("<div data-wodget-slot=\"topbar\">"));
-    assert!(async_chunk1.contains("<div data-wodget-slot=\"sidebar\">"));
+    assert!(async_chunk1.contains("<div data-wodget-slot=\"topbar\" data-compartment=\"chrome\">"));
+    assert!(
+        async_chunk1.contains("<div data-wodget-slot=\"sidebar\" data-compartment=\"chrome\">")
+    );
     let full_async = out.into_string().expect("utf8 async html");
     assert!(
         full_async
@@ -668,12 +672,12 @@ fn static_layout_multi_surface_progressive_streaming_and_hydration_sync_and_asyn
     assert!(
         prerendered
             .root_html
-            .contains("<div data-wodget-slot=\"topbar\">")
+            .contains("<div data-wodget-slot=\"topbar\" data-compartment=\"chrome\">")
     );
     assert!(
         prerendered
             .root_html
-            .contains("<div data-wodget-slot=\"sidebar\">")
+            .contains("<div data-wodget-slot=\"sidebar\" data-compartment=\"chrome\">")
     );
 }
 
@@ -730,11 +734,15 @@ app "SurfacesOnlySSR" {
 
     let html = rec.full_html();
     assert!(
-        html.contains("<div data-wodget-slot=\"host_top\"><header>Ready</header></div>"),
+        html.contains(
+            "<div data-wodget-slot=\"host_top\" data-compartment=\"panel\"><header>Ready</header></div>"
+        ),
         "unexpected html: {html}"
     );
     assert!(
-        html.contains("<div data-wodget-slot=\"host_side\"><aside>Ready</aside></div>"),
+        html.contains(
+            "<div data-wodget-slot=\"host_side\" data-compartment=\"panel\"><aside>Ready</aside></div>"
+        ),
         "unexpected html: {html}"
     );
     verify_hydration_bind_slot_roots(
@@ -1050,9 +1058,9 @@ fn headless_actor_ssr_query_updates_shared_store_for_visible_peer_sync_and_async
     // Chunk 1 has initial shared store value ("booting") in peer slots and ZERO slot for headless actor 0!
     let chunk1 = &rec.chunks[0].1;
     assert!(chunk1.contains(
-        "<div data-wodget-slot=\"status_bar\"><span class=\"badge\">booting</span></div>"
+        "<div data-wodget-slot=\"status_bar\" data-compartment=\"dashboard\"><span class=\"badge\">booting</span></div>"
     ));
-    assert!(chunk1.contains("<div data-wodget-slot=\"detail_pane\"><p class=\"detail\">Cluster: <!--wt-->booting</p></div>"));
+    assert!(chunk1.contains("<div data-wodget-slot=\"detail_pane\" data-compartment=\"dashboard\"><p class=\"detail\">Cluster: <!--wt-->booting</p></div>"));
     assert!(!chunk1.contains("data-wodget-slot=\"a0\""));
     assert!(!chunk1.contains("data-actor-root=\"coordinator\""));
 
@@ -1447,4 +1455,567 @@ fn p8_actor_modules_validation_and_http_allowlist() {
     let fallback_prepared =
         PreparedBundle::from_bundle(base).expect("None actor_modules falls back seamlessly");
     assert!(fallback_prepared.manifest().runtime.actor_modules.is_none());
+}
+
+// ============================================================================
+// Test 5: Stage 1 Remediation Round 1 Regression Tests (P0-3, P1-1, P1-4, P2-2, P3-1)
+// ============================================================================
+
+#[test]
+fn p0_3_layout_tree_closed_allowlist_and_bounds_fail_closed() {
+    let base = compile_multi_surface_bundle();
+
+    // 1. Disallowed HTML tags (`a`, `form`, `input`, `button`, `img`, `svg`) fail closed.
+    for bad_tag in ["a", "form", "input", "button", "img", "svg", "iframe", "A"] {
+        let mut bad = base.clone();
+        bad.manifest.layout_tree = vec![LayoutManifestNode::Element {
+            tag: bad_tag.to_owned(),
+            attrs: vec![],
+            children: vec![
+                LayoutManifestNode::Slot {
+                    slot_id: "topbar".to_owned(),
+                },
+                LayoutManifestNode::Slot {
+                    slot_id: "sidebar".to_owned(),
+                },
+            ],
+        }];
+        bad.manifest.layout_html = None;
+        let err = PreparedBundle::from_bundle(bad).expect_err(&format!(
+            "disallowed layout tag `<{bad_tag}>` must fail closed"
+        ));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("unsafe or invalid tag"),
+            "unexpected error for `<{bad_tag}>`: {err}"
+        );
+    }
+
+    // 2. Disallowed & reserved attributes fail closed.
+    for (attr_name, attr_val) in [
+        ("href", "https://evil.example"),
+        ("action", "/hijack"),
+        ("tabindex", "0"),
+        ("data-wodget", "1"),
+        ("data-wodget-slot", "topbar"),
+        ("data-wodget-prefix", "wm"),
+        ("DATA-WODGET-SWAP", "topbar"),
+        ("data-actor-root", "chrome"),
+        ("data-compartment", "chrome"),
+        ("data-ifc-actor", "chrome"),
+        ("aria-", "empty"),
+        ("data-", "empty"),
+        ("aria-bad_underscore", "1"),
+    ] {
+        let mut bad = base.clone();
+        bad.manifest.layout_tree = vec![LayoutManifestNode::Element {
+            tag: "div".to_owned(),
+            attrs: vec![(attr_name.to_owned(), attr_val.to_owned())],
+            children: vec![
+                LayoutManifestNode::Slot {
+                    slot_id: "topbar".to_owned(),
+                },
+                LayoutManifestNode::Slot {
+                    slot_id: "sidebar".to_owned(),
+                },
+            ],
+        }];
+        bad.manifest.layout_html = None;
+        let err = PreparedBundle::from_bundle(bad).expect_err(&format!(
+            "disallowed layout attr `{attr_name}` must fail closed"
+        ));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("unsafe or invalid attribute"),
+            "unexpected error for `{attr_name}`: {err}"
+        );
+    }
+
+    // 3. Allowed structural tags + allowed attributes (`class`, `id`, `role`, `aria-*`, `data-*`) pass.
+    let mut allowed = base.clone();
+    allowed.manifest.layout_tree = vec![LayoutManifestNode::Element {
+        tag: "section".to_owned(),
+        attrs: vec![
+            ("class".to_owned(), "shell".to_owned()),
+            ("id".to_owned(), "root-shell".to_owned()),
+            ("role".to_owned(), "region".to_owned()),
+            ("aria-label".to_owned(), "Workspace".to_owned()),
+            ("data-theme_id".to_owned(), "light-1".to_owned()),
+        ],
+        children: vec![
+            LayoutManifestNode::Slot {
+                slot_id: "topbar".to_owned(),
+            },
+            LayoutManifestNode::Slot {
+                slot_id: "sidebar".to_owned(),
+            },
+        ],
+    }];
+    allowed.manifest.layout_html = None;
+    PreparedBundle::from_bundle(allowed).expect("valid closed-allowlist layout tree must pass");
+
+    // 4. Depth > 32 fails closed.
+    let mut deep_node = LayoutManifestNode::Element {
+        tag: "div".to_owned(),
+        attrs: vec![],
+        children: vec![
+            LayoutManifestNode::Slot {
+                slot_id: "topbar".to_owned(),
+            },
+            LayoutManifestNode::Slot {
+                slot_id: "sidebar".to_owned(),
+            },
+        ],
+    };
+    for _ in 0..33 {
+        deep_node = LayoutManifestNode::Element {
+            tag: "div".to_owned(),
+            attrs: vec![],
+            children: vec![deep_node],
+        };
+    }
+    let mut too_deep = base.clone();
+    too_deep.manifest.layout_tree = vec![deep_node];
+    too_deep.manifest.layout_html = None;
+    let err =
+        PreparedBundle::from_bundle(too_deep).expect_err("layout_tree depth > 32 must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("maximum nesting depth"));
+
+    // 5. Node count > 512 fails closed.
+    let mut children: Vec<LayoutManifestNode> = (0..512)
+        .map(|i| LayoutManifestNode::Text {
+            text: format!("t{i}"),
+        })
+        .collect();
+    children.push(LayoutManifestNode::Slot {
+        slot_id: "topbar".to_owned(),
+    });
+    children.push(LayoutManifestNode::Slot {
+        slot_id: "sidebar".to_owned(),
+    });
+    let mut too_many_nodes = base.clone();
+    too_many_nodes.manifest.layout_tree = vec![LayoutManifestNode::Element {
+        tag: "div".to_owned(),
+        attrs: vec![],
+        children,
+    }];
+    too_many_nodes.manifest.layout_html = None;
+    let err = PreparedBundle::from_bundle(too_many_nodes)
+        .expect_err("layout_tree nodes > 512 must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("maximum node count"));
+
+    // 6. Slot count > 64 fails closed.
+    let mut too_many_slots = base.clone();
+    too_many_slots.manifest.surfaces.clear();
+    let mut slot_nodes = Vec::new();
+    for i in 0..65 {
+        let slot_id = format!("slot_{i}");
+        too_many_slots
+            .manifest
+            .surfaces
+            .push(wodget::wasm::SurfaceManifestEntry {
+                slot_id: slot_id.clone(),
+                actor_idx: 0,
+                actor_name: "chrome".to_owned(),
+            });
+        slot_nodes.push(LayoutManifestNode::Slot { slot_id });
+    }
+    too_many_slots.manifest.layout_tree = slot_nodes;
+    too_many_slots.manifest.layout_html = None;
+    let err = PreparedBundle::from_bundle(too_many_slots)
+        .expect_err("more than 64 slots must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("maximum slot count"));
+
+    // 7. Strict slot_id syntax (`[A-Za-z_][A-Za-z0-9_-]*`, <= 64 bytes) fails closed.
+    let overlong = "a".repeat(65);
+    for bad_slot_id in [
+        "1leading_digit",
+        "-leading-dash",
+        "has space",
+        overlong.as_str(),
+    ] {
+        let mut bad = base.clone();
+        bad.manifest.surfaces[0].slot_id = bad_slot_id.to_owned();
+        bad.manifest.layout_tree = vec![
+            LayoutManifestNode::Slot {
+                slot_id: bad_slot_id.to_owned(),
+            },
+            LayoutManifestNode::Slot {
+                slot_id: "sidebar".to_owned(),
+            },
+        ];
+        bad.manifest.layout_html = None;
+        let err = PreparedBundle::from_bundle(bad)
+            .expect_err(&format!("invalid slot_id `{bad_slot_id}` must fail closed"));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn p2_2_layout_tree_and_surfaces_must_be_exact_bijection() {
+    let base = compile_multi_surface_bundle();
+
+    // 1. `layout_tree` missing a slot declared in `surfaces` (`sidebar` omitted) -> fail closed.
+    let mut missing_in_layout = base.clone();
+    missing_in_layout.manifest.layout_tree = vec![LayoutManifestNode::Element {
+        tag: "div".to_owned(),
+        attrs: vec![],
+        children: vec![LayoutManifestNode::Slot {
+            slot_id: "topbar".to_owned(),
+        }],
+    }];
+    missing_in_layout.manifest.layout_html = None;
+    let err = PreparedBundle::from_bundle(missing_in_layout)
+        .expect_err("layout_tree missing declared surface must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("must exactly match manifest.surfaces")
+    );
+
+    // 2. `layout_tree` declaring an extra slot not in `surfaces` -> fail closed.
+    let mut extra_in_layout = base.clone();
+    extra_in_layout.manifest.layout_tree = vec![LayoutManifestNode::Element {
+        tag: "div".to_owned(),
+        attrs: vec![],
+        children: vec![
+            LayoutManifestNode::Slot {
+                slot_id: "topbar".to_owned(),
+            },
+            LayoutManifestNode::Slot {
+                slot_id: "sidebar".to_owned(),
+            },
+            LayoutManifestNode::Slot {
+                slot_id: "ghost_slot".to_owned(),
+            },
+        ],
+    }];
+    extra_in_layout.manifest.layout_html = None;
+    let err = PreparedBundle::from_bundle(extra_in_layout)
+        .expect_err("layout_tree with extra undeclared slot must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("must exactly match manifest.surfaces")
+    );
+
+    // 3. `layout_tree` non-empty while `surfaces` is empty -> fail closed.
+    let mut no_surfaces = base.clone();
+    no_surfaces.manifest.surfaces.clear();
+    no_surfaces.manifest.layout_html = None;
+    let err = PreparedBundle::from_bundle(no_surfaces)
+        .expect_err("non-empty layout_tree with empty surfaces must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .contains("must exactly match manifest.surfaces")
+    );
+}
+
+#[test]
+fn p1_1_legacy_cross_actor_slot_overwrite_and_zero_actor_count_blocked() {
+    let source = r#"
+app "LegacyTwoActorSSR" {
+  layout workspace;
+  actor first {
+    state msg: text = "first-ok";
+    view { <p>{msg}</p> }
+  }
+  actor second {
+    state msg: text = "second-ok";
+    view { <p>{msg}</p> }
+  }
+}
+"#;
+    let policy = WodgetPolicy::from_json(
+        r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{"first":{"reads":[],"uses":[]},"second":{"reads":[],"uses":[]}}}"#,
+    )
+    .expect("parse legacy policy");
+    let wasm = compile_wasm(
+        source,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile legacy two-actor bundle");
+    let legacy_bundle = SsrBundle::from_wasm_bundle(&wasm).expect("SsrBundle");
+    assert!(legacy_bundle.manifest.surfaces.is_empty());
+    assert!(legacy_bundle.manifest.layout_tree.is_empty());
+    assert_eq!(legacy_bundle.manifest.actor_count, 2);
+
+    // 1. Actor 0 attempting to overwrite actor 1's slot (`a1`) on a legacy bundle MUST fail closed!
+    let mut rogue_cross = RogueSlotActorEngine {
+        bad_slot: "a1".to_owned(),
+        actor_idx: 0,
+    };
+    let mut broker = InProcessBrokerEngine::new();
+    let mut rec = ChunkRecorder::new(None);
+    let err = stream_page(
+        &legacy_bundle,
+        &SsrRequest::new("/", ""),
+        &mut rogue_cross,
+        &mut broker,
+        Arc::new(wodget_ssr::DeferringSsrTransport),
+        &mut rec,
+    )
+    .expect_err("cross-actor slot overwrite `a1` by actor 0 must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(rec.chunks.is_empty());
+
+    // 2. Actor 0 emitting its own slot (`a0`) succeeds.
+    let mut honest = RogueSlotActorEngine {
+        bad_slot: "a0".to_owned(),
+        actor_idx: 0,
+    };
+    let mut broker_ok = InProcessBrokerEngine::new();
+    let mut rec_ok = ChunkRecorder::new(None);
+    stream_page(
+        &legacy_bundle,
+        &SsrRequest::new("/", ""),
+        &mut honest,
+        &mut broker_ok,
+        Arc::new(wodget_ssr::DeferringSsrTransport),
+        &mut rec_ok,
+    )
+    .expect("actor 0 emitting its own `a0` slot must succeed");
+    assert!(rec_ok.full_html().contains("data-wodget-slot=\"a0\""));
+
+    // 3. `actor_count == 0` with any emitted SSR chunk MUST fail closed unconditionally!
+    let mut zero_actors = legacy_bundle.clone();
+    zero_actors.manifest.actor_count = 0;
+    let mut actor0 = RogueSlotActorEngine {
+        bad_slot: "a0".to_owned(),
+        actor_idx: 0,
+    };
+    let mut broker_zero = InProcessBrokerEngine::new();
+    let mut rec_zero = ChunkRecorder::new(None);
+    let err = stream_page(
+        &zero_actors,
+        &SsrRequest::new("/", ""),
+        &mut actor0,
+        &mut broker_zero,
+        Arc::new(wodget_ssr::DeferringSsrTransport),
+        &mut rec_zero,
+    )
+    .expect_err("SSR chunk with actor_count == 0 must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(rec_zero.chunks.is_empty());
+}
+
+#[test]
+fn p1_4_actor_modules_zero_actor_count_wir_suffix_header_and_digest_checks() {
+    let policy = WodgetPolicy::from_json(MULTI_SURFACE_APP_POLICY).expect("parse policy");
+    let fake_actor_wasm = b"\0asm\x01\0\0\0chrome-actor-p1-4".to_vec();
+    let fake_actor_sha = sha256_hex(&fake_actor_wasm);
+    let fake_broker_wasm = b"\0asm\x01\0\0\0broker-p1-4".to_vec();
+
+    let make_valid_wasm = || {
+        let mut wasm = compile_wasm(
+            MULTI_SURFACE_APP_SOURCE,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile multi-surface Stage 1 app");
+        let valid_wir = wasm.app_wir.clone();
+        let valid_wir_sha = sha256_hex(&valid_wir);
+        wasm.manifest.runtime.actor_modules = Some(vec![ActorModuleRef {
+            actor_idx: 0,
+            actor_name: "chrome".to_owned(),
+            wasm: "./actors/chrome.wasm".to_owned(),
+            sha256: fake_actor_sha.clone(),
+            needs_wir: true,
+            wir: Some("./actors/chrome.wir".to_owned()),
+            headless: false,
+        }]);
+        wasm.manifest.artifacts.insert(
+            "actors/chrome.wasm".to_owned(),
+            ArtifactDigest {
+                bytes: fake_actor_wasm.len(),
+                sha256: fake_actor_sha.clone(),
+            },
+        );
+        wasm.manifest.artifacts.insert(
+            "actors/chrome.wir".to_owned(),
+            ArtifactDigest {
+                bytes: valid_wir.len(),
+                sha256: valid_wir_sha,
+            },
+        );
+        wasm.binary_files
+            .insert("actors/chrome.wasm".to_owned(), fake_actor_wasm.clone());
+        wasm.binary_files
+            .insert("actors/chrome.wir".to_owned(), valid_wir);
+        wasm.binary_files.insert(
+            "fetch_broker_wasm.wasm".to_owned(),
+            fake_broker_wasm.clone(),
+        );
+        wasm
+    };
+
+    let valid_wasm = make_valid_wasm();
+    let valid_wir = valid_wasm.app_wir.clone();
+
+    // 1. Valid per-actor `.wir` succeeds in `from_wasm_bundle` and HTTP allowlist serves it.
+    let ssr_valid = SsrBundle::from_wasm_bundle(&valid_wasm)
+        .expect("valid per-actor .wir in from_wasm_bundle must succeed");
+    let raw_req = b"GET /actors/chrome.wir HTTP/1.1\r\nHost: 127.0.0.1:4101\r\n\r\n";
+    let mut reader = Cursor::new(&raw_req[..]);
+    let mut resp = Vec::new();
+    handle_http_bytes(
+        Arc::new(ssr_valid),
+        4101,
+        SsrServerOptions::static_only(250),
+        &mut reader,
+        &mut resp,
+    )
+    .expect("serve valid per-actor .wir");
+    let hdr_end = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let hdr_str = std::str::from_utf8(&resp[..hdr_end]).unwrap();
+    assert!(hdr_str.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert_eq!(&resp[hdr_end + 4..], valid_wir.as_slice());
+
+    // 2. `actor_count == 0` with `actor_modules` rejected fail-closed!
+    let mut zero_actors = make_valid_wasm();
+    zero_actors.manifest.surfaces.clear();
+    zero_actors.manifest.layout_tree.clear();
+    zero_actors.manifest.layout_html = None;
+    zero_actors.manifest.actor_count = 0;
+    let err = SsrBundle::from_wasm_bundle(&zero_actors)
+        .expect_err("actor_modules with actor_count == 0 must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("out of range"));
+
+    // 3. Non-`.wir` suffix on `m.wir` rejected fail-closed!
+    for bad_wir_path in [
+        "./actors/chrome.js",
+        "./actors/chrome.html",
+        "./actors/chrome",
+    ] {
+        let mut bad = make_valid_wasm();
+        bad.manifest.runtime.actor_modules.as_mut().unwrap()[0].wir = Some(bad_wir_path.to_owned());
+        let err = SsrBundle::from_wasm_bundle(&bad)
+            .expect_err(&format!("non-.wir path `{bad_wir_path}` must fail closed"));
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("must end with .wir"));
+    }
+
+    // 4. Tampered / invalid WIR header in `from_wasm_bundle` rejected fail-closed!
+    let mut bad_hdr = make_valid_wasm();
+    let bogus_bytes = b"NOT_A_WIR_FILE_HEADER".to_vec();
+    bad_hdr.manifest.artifacts.insert(
+        "actors/chrome.wir".to_owned(),
+        ArtifactDigest {
+            bytes: bogus_bytes.len(),
+            sha256: sha256_hex(&bogus_bytes),
+        },
+    );
+    bad_hdr
+        .binary_files
+        .insert("actors/chrome.wir".to_owned(), bogus_bytes);
+    let err = SsrBundle::from_wasm_bundle(&bad_hdr)
+        .expect_err("invalid WIR header on m.wir in from_wasm_bundle must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("WIR magic mismatch"));
+
+    // 5. Valid WIR header on `m.wir` whose SHA-256 disagrees with `manifest.artifacts` rejected in `from_wasm_bundle`!
+    let mut digest_mismatch = make_valid_wasm();
+    digest_mismatch
+        .manifest
+        .artifacts
+        .get_mut("actors/chrome.wir")
+        .unwrap()
+        .sha256 = "e".repeat(64);
+    let err = SsrBundle::from_wasm_bundle(&digest_mismatch)
+        .expect_err("m.wir SHA-256 mismatch against manifest.artifacts must fail closed");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+
+    // 6. Verify BOTH valid and tampered `m.wir` via `SsrBundle::load_from_dir` on disk!
+    let tmp_base = std::env::temp_dir().join(format!(
+        "wodget_ssr_p1_4_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_base);
+    std::fs::create_dir_all(tmp_base.join("actors")).expect("mkdir actors");
+    let manifest_json =
+        serde_json::to_string_pretty(&valid_wasm.manifest).expect("serialize manifest");
+    std::fs::write(tmp_base.join("manifest.json"), &manifest_json).unwrap();
+    std::fs::write(tmp_base.join("app.wir"), &valid_wir).unwrap();
+    std::fs::write(tmp_base.join("app.css"), &valid_wasm.app_css).unwrap();
+    std::fs::write(tmp_base.join("dom-shell.mjs"), &valid_wasm.dom_shell_mjs).unwrap();
+    if let Some((_, swap)) = valid_wasm
+        .extra_text_files
+        .iter()
+        .find(|(rel, _)| rel.trim_start_matches("./") == "stream-swap.mjs")
+    {
+        std::fs::write(tmp_base.join("stream-swap.mjs"), swap).unwrap();
+    }
+    std::fs::write(tmp_base.join("actors/chrome.wasm"), &fake_actor_wasm).unwrap();
+    std::fs::write(tmp_base.join("actors/chrome.wir"), &valid_wir).unwrap();
+    std::fs::write(tmp_base.join("fetch_broker_wasm.wasm"), &fake_broker_wasm).unwrap();
+
+    // Valid on-disk bundle loads cleanly.
+    SsrBundle::load_from_dir(&tmp_base).expect("load_from_dir with valid m.wir must succeed");
+
+    // Tampered m.wir on disk (invalid WIR header) rejected fail-closed.
+    std::fs::write(tmp_base.join("actors/chrome.wir"), b"BAD_WIR_ON_DISK").unwrap();
+    let err = SsrBundle::load_from_dir(&tmp_base)
+        .expect_err("load_from_dir must reject invalid WIR header on m.wir");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("WIR magic mismatch"));
+
+    // Tampered m.wir on disk (valid WIR header, trailing byte invalidates SHA-256 against manifest.artifacts).
+    let mut tampered_wir = valid_wir;
+    tampered_wir.push(0x00);
+    std::fs::write(tmp_base.join("actors/chrome.wir"), &tampered_wir).unwrap();
+    let err = SsrBundle::load_from_dir(&tmp_base)
+        .expect_err("load_from_dir must reject m.wir digest mismatch against manifest.artifacts");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+
+    let _ = std::fs::remove_dir_all(&tmp_base);
+}
+
+#[test]
+fn p3_1_stage1_ssr_slots_emit_escaped_data_compartment() {
+    let mut bundle = compile_multi_surface_bundle();
+    // Verify HTML attribute escaping of `data-compartment` when actor_name contains special chars.
+    bundle.manifest.surfaces[0].actor_name = "chrome&\"<x>".to_owned();
+    let mut actor = InProcessActorEngine::new();
+    let mut broker = InProcessBrokerEngine::new();
+    let mut rec = ChunkRecorder::new(None);
+    stream_page(
+        &bundle,
+        &SsrRequest::new("/", "").with_dom_prefix("wm-p3-1"),
+        &mut actor,
+        &mut broker,
+        Arc::new(wodget_ssr::DeferringSsrTransport),
+        &mut rec,
+    )
+    .expect("stream_page with escaped data-compartment");
+    let chunk1 = &rec.chunks[0].1;
+    assert!(
+        chunk1.contains(
+            "<div data-wodget-slot=\"topbar\" data-compartment=\"chrome&amp;&quot;&lt;x&gt;\">"
+        ),
+        "expected escaped data-compartment in Chunk 1, got: {chunk1}"
+    );
+    assert!(
+        chunk1.contains("<div data-wodget-slot=\"sidebar\" data-compartment=\"chrome\">"),
+        "expected data-compartment on sidebar slot, got: {chunk1}"
+    );
 }

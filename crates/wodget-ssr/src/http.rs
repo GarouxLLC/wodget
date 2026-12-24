@@ -886,7 +886,7 @@ fn handle_http_io<R: Read, W: Write>(
         {
             for m in modules {
                 let clean_wasm = clean_rel_ref(&m.wasm);
-                if rel_no_slash == clean_wasm {
+                if clean_wasm.ends_with(".wasm") && rel_no_slash == clean_wasm {
                     let bytes_opt = state
                         .bundle
                         .wasm_files
@@ -924,6 +924,7 @@ fn handle_http_io<R: Read, W: Write>(
                 }
                 if let Some(wir_rel) = m.wir.as_deref().map(clean_rel_ref)
                     && !wir_rel.is_empty()
+                    && wir_rel.ends_with(".wir")
                     && rel_no_slash == wir_rel
                 {
                     let bytes_opt = state

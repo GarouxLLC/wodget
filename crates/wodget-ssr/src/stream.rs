@@ -1040,10 +1040,20 @@ pub(crate) fn validate_manifest_portable_paths(manifest: &WasmManifest) -> io::R
     Ok(())
 }
 
-const MAX_LAYOUT_TREE_DEPTH: usize = 128;
+const MAX_LAYOUT_TREE_DEPTH: usize = 32;
+const MAX_LAYOUT_TREE_NODES: usize = 512;
+const MAX_LAYOUT_TREE_SLOTS: usize = 64;
+const MAX_LAYOUT_SLOT_ID_BYTES: usize = 64;
 
 pub(crate) fn is_safe_slot_id(s: &str) -> bool {
-    is_valid_slot_name(s)
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_LAYOUT_SLOT_ID_BYTES
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        && is_valid_slot_name(s)
 }
 
 fn is_strict_sha256_hex(s: &str) -> bool {
@@ -1051,72 +1061,89 @@ fn is_strict_sha256_hex(s: &str) -> bool {
 }
 
 fn is_safe_layout_tag(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 32
-        && bytes[0].is_ascii_alphabetic()
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-        && !matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "script"
-                | "style"
-                | "iframe"
-                | "object"
-                | "embed"
-                | "base"
-                | "link"
-                | "meta"
-                | "template"
-                | "noscript"
-        )
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "div"
+            | "section"
+            | "main"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "article"
+            | "span"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "figure"
+            | "figcaption"
+    )
 }
 
 fn is_safe_layout_attr(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    !lower.is_empty()
-        && lower.len() <= 64
-        && lower
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && !lower.starts_with("on")
-        && lower != "style"
-        && lower != "srcdoc"
-        && lower != "data-wodget-slot"
-}
-
-fn is_html_void_tag(tag: &str) -> bool {
-    matches!(
-        tag.to_ascii_lowercase().as_str(),
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    if lower.is_empty() || lower.len() > 64 {
+        return false;
+    }
+    if matches!(lower.as_str(), "class" | "id" | "role") {
+        return true;
+    }
+    if let Some(suffix) = lower.strip_prefix("aria-") {
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if let Some(suffix) = lower.strip_prefix("data-") {
+        if lower == "data-wodget"
+            || lower.starts_with("data-wodget-")
+            || matches!(
+                lower.as_str(),
+                "data-actor-root" | "data-compartment" | "data-ifc-actor"
+            )
+        {
+            return false;
+        }
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    }
+    false
 }
 
 fn validate_layout_nodes<'a>(
     nodes: &'a [LayoutManifestNode],
     depth: usize,
+    node_count: &mut usize,
     seen_slots: &mut BTreeSet<&'a str>,
 ) -> io::Result<()> {
+    if nodes.is_empty() {
+        return Ok(());
+    }
     if depth > MAX_LAYOUT_TREE_DEPTH {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "manifest.layout_tree exceeds maximum nesting depth",
+            format!("manifest.layout_tree exceeds maximum nesting depth ({MAX_LAYOUT_TREE_DEPTH})"),
         ));
     }
     for node in nodes {
+        *node_count += 1;
+        if *node_count > MAX_LAYOUT_TREE_NODES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest.layout_tree exceeds maximum node count ({MAX_LAYOUT_TREE_NODES})"
+                ),
+            ));
+        }
         match node {
             LayoutManifestNode::Text { .. } => {}
             LayoutManifestNode::Slot { slot_id } => {
@@ -1130,6 +1157,14 @@ fn validate_layout_nodes<'a>(
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("duplicate slot_id `{slot_id}` in manifest.layout_tree"),
+                    ));
+                }
+                if seen_slots.len() > MAX_LAYOUT_TREE_SLOTS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "manifest.layout_tree exceeds maximum slot count ({MAX_LAYOUT_TREE_SLOTS})"
+                        ),
                     ));
                 }
             }
@@ -1152,7 +1187,7 @@ fn validate_layout_nodes<'a>(
                         ));
                     }
                 }
-                validate_layout_nodes(children, depth + 1, seen_slots)?;
+                validate_layout_nodes(children, depth + 1, node_count, seen_slots)?;
             }
         }
     }
@@ -1177,6 +1212,12 @@ pub(crate) fn validate_manifest_layout_and_surfaces(manifest: &WasmManifest) -> 
                 format!("duplicate surface slot_id `{}` in manifest", surf.slot_id),
             ));
         }
+        if seen_surfaces.len() > MAX_LAYOUT_TREE_SLOTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("manifest.surfaces exceeds maximum slot count ({MAX_LAYOUT_TREE_SLOTS})"),
+            ));
+        }
         if manifest.actor_count == 0 || surf.actor_idx >= manifest.actor_count {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1199,7 +1240,19 @@ pub(crate) fn validate_manifest_layout_and_surfaces(manifest: &WasmManifest) -> 
     }
 
     let mut seen_layout_slots: BTreeSet<&str> = BTreeSet::new();
-    validate_layout_nodes(&manifest.layout_tree, 0, &mut seen_layout_slots)?;
+    let mut node_count: usize = 0;
+    validate_layout_nodes(
+        &manifest.layout_tree,
+        0,
+        &mut node_count,
+        &mut seen_layout_slots,
+    )?;
+    if seen_layout_slots != seen_surfaces {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "manifest.layout_tree slots must exactly match manifest.surfaces",
+        ));
+    }
     let expected_html = render_layout_html(&manifest.layout_tree);
     if let Some(actual_html) = manifest.layout_html.as_deref()
         && actual_html != expected_html
@@ -1235,6 +1288,25 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
         }
         if let Some(wir_rel) = m.wir.as_deref() {
             validate_portable_manifest_path("runtime.actor_modules.wir", wir_rel)?;
+            let clean_wir = clean_rel_ref(wir_rel);
+            if !clean_wir.ends_with(".wir") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest.runtime.actor_modules wir path `{wir_rel}` must end with .wir"
+                    ),
+                ));
+            }
+            if let Some(art) = manifest.artifacts.get(clean_wir)
+                && !is_strict_sha256_hex(&art.sha256)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "manifest.artifacts entry for actor_modules wir `{clean_wir}` has invalid SHA-256 digest"
+                    ),
+                ));
+            }
         }
         if !is_strict_sha256_hex(&m.sha256) {
             return Err(io::Error::new(
@@ -1254,7 +1326,7 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
                 ),
             ));
         }
-        if manifest.actor_count > 0 && m.actor_idx >= manifest.actor_count {
+        if manifest.actor_count == 0 || m.actor_idx >= manifest.actor_count {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1298,7 +1370,8 @@ pub(crate) fn validate_manifest_actor_modules(manifest: &WasmManifest) -> io::Re
 }
 
 /// Verifies that any loaded binary bytes matching a `manifest.runtime.actor_modules`
-/// entry match that entry's pinned SHA-256 digest.
+/// entry match that entry's pinned SHA-256 digest (and that any per-actor `.wir`
+/// bytes pass `validate_wir_header` and match `manifest.artifacts` when present).
 pub(crate) fn validate_bundle_actor_module_binaries(bundle: &SsrBundle) -> io::Result<()> {
     let Some(modules) = bundle.manifest.runtime.actor_modules.as_deref() else {
         return Ok(());
@@ -1320,6 +1393,37 @@ pub(crate) fn validate_bundle_actor_module_binaries(bundle: &SsrBundle) -> io::R
                         m.sha256
                     ),
                 ));
+            }
+        }
+        if let Some(wir_rel) = m.wir.as_deref() {
+            let clean_wir = clean_rel_ref(wir_rel);
+            let wir_bytes_opt = bundle
+                .assets
+                .get(clean_wir)
+                .map(|a| a.bytes.as_slice())
+                .or_else(|| {
+                    bundle
+                        .manifest
+                        .runtime
+                        .wir
+                        .as_deref()
+                        .filter(|w| clean_rel_ref(w) == clean_wir)
+                        .and(bundle.wir_bytes.as_deref())
+                });
+            if let Some(bytes) = wir_bytes_opt {
+                validate_wir_header(bytes, bundle.manifest.value_profile)?;
+                if let Some(art) = bundle.manifest.artifacts.get(clean_wir) {
+                    let actual = sha256_hex(bytes);
+                    if actual != art.sha256 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "actor_modules wir `{clean_wir}` SHA-256 mismatch against manifest.artifacts (expected {}, got {actual})",
+                                art.sha256
+                            ),
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1344,7 +1448,7 @@ pub(crate) fn validate_ssr_chunks(manifest: &WasmManifest, chunks: &[SsrChunk]) 
             ));
         }
         let aidx = chunk.actor_idx as usize;
-        if manifest.actor_count > 0 && aidx >= manifest.actor_count {
+        if manifest.actor_count == 0 || aidx >= manifest.actor_count {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1381,14 +1485,42 @@ pub(crate) fn validate_ssr_chunks(manifest: &WasmManifest, chunks: &[SsrChunk]) 
                     ),
                 ));
             }
+        } else if chunk.slot_id != format!("a{aidx}") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SSR chunk for actor {} must use slot_id `a{}`, got `{}`",
+                    aidx, aidx, chunk.slot_id
+                ),
+            ));
         }
     }
     Ok(())
 }
 
+fn surface_compartment_map(manifest: &WasmManifest) -> BTreeMap<&str, &str> {
+    let mut map: BTreeMap<&str, &str> = BTreeMap::new();
+    for surf in &manifest.surfaces {
+        let owner = if !surf.actor_name.is_empty() {
+            Some(surf.actor_name.as_str())
+        } else {
+            manifest
+                .actor_names
+                .get(surf.actor_idx)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(actor_name) = owner {
+            map.insert(surf.slot_id.as_str(), actor_name);
+        }
+    }
+    map
+}
+
 fn write_layout_tree_with_chunks(
     nodes: &[LayoutManifestNode],
     chunks_by_slot: &BTreeMap<&str, &SsrChunk>,
+    slot_compartments: &BTreeMap<&str, &str>,
     out: &mut String,
 ) {
     for node in nodes {
@@ -1399,7 +1531,13 @@ fn write_layout_tree_with_chunks(
             LayoutManifestNode::Slot { slot_id } => {
                 out.push_str("<div data-wodget-slot=\"");
                 out.push_str(&escape_attr(slot_id));
-                out.push_str("\">");
+                out.push('"');
+                if let Some(&actor_name) = slot_compartments.get(slot_id.as_str()) {
+                    out.push_str(" data-compartment=\"");
+                    out.push_str(&escape_attr(actor_name));
+                    out.push('"');
+                }
+                out.push('>');
                 if let Some(chunk) = chunks_by_slot.get(slot_id.as_str()) {
                     out.push_str(&chunk.html);
                 }
@@ -1421,12 +1559,10 @@ fn write_layout_tree_with_chunks(
                     out.push('"');
                 }
                 out.push('>');
-                if !is_html_void_tag(&lower_tag) {
-                    write_layout_tree_with_chunks(children, chunks_by_slot, out);
-                    out.push_str("</");
-                    out.push_str(&lower_tag);
-                    out.push('>');
-                }
+                write_layout_tree_with_chunks(children, chunks_by_slot, slot_compartments, out);
+                out.push_str("</");
+                out.push_str(&lower_tag);
+                out.push('>');
             }
         }
     }
@@ -1700,7 +1836,7 @@ impl SsrBundle {
                     );
                 }
                 if let Some(wir_rel) = m.wir.as_deref() {
-                    let clean_wir = wir_rel.trim_start_matches("./");
+                    let clean_wir = clean_rel_ref(wir_rel);
                     if !assets.contains_key(clean_wir)
                         && is_regular_non_symlink(&root.join(clean_wir))
                     {
@@ -3421,12 +3557,18 @@ pub(crate) fn format_shell_chunk(
     out.push_str(&escape_attr(&req.dom_prefix));
     out.push_str("\">");
 
+    let slot_compartments = surface_compartment_map(manifest);
     if !manifest.layout_tree.is_empty() {
         let mut chunks_by_slot: BTreeMap<&str, &SsrChunk> = BTreeMap::new();
         for chunk in chunks {
             chunks_by_slot.insert(chunk.slot_id.as_str(), chunk);
         }
-        write_layout_tree_with_chunks(&manifest.layout_tree, &chunks_by_slot, &mut out);
+        write_layout_tree_with_chunks(
+            &manifest.layout_tree,
+            &chunks_by_slot,
+            &slot_compartments,
+            &mut out,
+        );
     } else if !manifest.surfaces.is_empty() {
         let mut chunks_by_slot: BTreeMap<&str, &SsrChunk> = BTreeMap::new();
         for chunk in chunks {
@@ -3437,7 +3579,13 @@ pub(crate) fn format_shell_chunk(
             emitted_slots.insert(surf.slot_id.as_str());
             out.push_str("<div data-wodget-slot=\"");
             out.push_str(&escape_attr(&surf.slot_id));
-            out.push_str("\">");
+            out.push('"');
+            if let Some(&actor_name) = slot_compartments.get(surf.slot_id.as_str()) {
+                out.push_str(" data-compartment=\"");
+                out.push_str(&escape_attr(actor_name));
+                out.push('"');
+            }
+            out.push('>');
             if let Some(chunk) = chunks_by_slot.get(surf.slot_id.as_str()) {
                 out.push_str(&chunk.html);
             }
@@ -7098,17 +7246,29 @@ pub fn prerender_route(bundle: &SsrBundle, req: &SsrRequest) -> io::Result<Prere
 
     let mut root_html = String::new();
     let manifest = &bundle.manifest;
+    let slot_compartments = surface_compartment_map(manifest);
     if !manifest.layout_tree.is_empty() {
         let chunks_by_slot: BTreeMap<&str, &SsrChunk> =
             slots.iter().map(|(k, v)| (k.as_str(), v)).collect();
-        write_layout_tree_with_chunks(&manifest.layout_tree, &chunks_by_slot, &mut root_html);
+        write_layout_tree_with_chunks(
+            &manifest.layout_tree,
+            &chunks_by_slot,
+            &slot_compartments,
+            &mut root_html,
+        );
     } else if !manifest.surfaces.is_empty() {
         let mut emitted: BTreeSet<&str> = BTreeSet::new();
         for surf in &manifest.surfaces {
             emitted.insert(surf.slot_id.as_str());
             root_html.push_str("<div data-wodget-slot=\"");
             root_html.push_str(&escape_attr(&surf.slot_id));
-            root_html.push_str("\">");
+            root_html.push('"');
+            if let Some(&actor_name) = slot_compartments.get(surf.slot_id.as_str()) {
+                root_html.push_str(" data-compartment=\"");
+                root_html.push_str(&escape_attr(actor_name));
+                root_html.push('"');
+            }
+            root_html.push('>');
             if let Some(chunk) = slots.get(&surf.slot_id) {
                 root_html.push_str(&chunk.html);
             }
