@@ -773,36 +773,54 @@ only; does not execute Verus proofs or upgrade any `pending` obligation):
   and `.github/actions/setup/action.yml` cover every crate manifest under
   `crates/`.
 - **Scoped fail-closed confinement source pinning:** `fetch-inventory` and
-  `src/providers/neutral/fetch_profile.rs` pin the security-critical fetch and
-  WASM confinement surface (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`,
-  `vendor/ses-2.3.0.umd.min.js`, `vendor/SES-LICENSE`,
-  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/**`,
-  `src/providers/neutral/**`, `src/boundary/**`,
-  `src/runtime/{provider*,authority.rs,broker.rs}`, `src/backends/web/embed.rs`,
+  `src/providers/neutral/fetch_profile.rs` pin the security-critical fetch,
+  SES `FM-JS`, WASM, admission, and SSR confinement surface (`Cargo.toml`,
+  `Cargo.lock`, `rust-toolchain.toml`, `vendor/ses-2.3.0.umd.min.js`,
+  `vendor/SES-LICENSE`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/{Cargo.toml,Cargo.lock,src/**}`,
+  `src/runtime/**`, `src/providers/{mod,host,wire}.rs`, `src/providers/neutral/**`,
+  `src/boundary/**`, `src/limits.rs`, `src/language/{check,authority}.rs`,
+  `src/server.rs`, `src/main.rs`,
+  `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
   `src/backends/wasm/**`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`)
   while failing closed if any file is added or modified inside those scoped
   roots without re-pinning.
 - **WASM actor-runtime, broker wire, and DOM shell isolation hardening (C1):**
-  - `crates/actor-wasm-runtime/src/{vm.rs,vdom.rs,runtime.rs,doc_engine.rs}`:
-    enforces `actor_def.reads` on `Expr::SrcData` (`READ_DENIED`) and
-    `actor_def.uses` on `Stmt::Invoke`/`InvokeUpdate` (`CAP_DENIED`); dirties
-    only actors explicitly reading a written store; restricts `Stmt::Invalidate`
-    strictly to the calling actor (zero cross-actor private query reads);
-    enforces `owner == caller_actor` and per-actor `DOC_MAX_RETAINED_HANDLES`
-    FIFO eviction in `DocEngine`; replaces wrapping generation/effect-ID
-    counters with fail-closed checked increments (`COUNTER_OVERFLOW`); and
-    aligns `Expr::Let` to parallel outer-scope evaluation while preserving
-    `$letlazy` error deferral.
+  - `crates/actor-wasm-runtime/src/{ir_bin.rs,vm.rs,vdom.rs,runtime.rs,doc_engine.rs}`
+    & `src/backends/wasm/ir_encode.rs`:
+    encodes store capability `(name, store, field)` bindings in backwards-compatible
+    `WIR1` v10 (`WIR_CAP_TABLE_VERSION = 10`, emitted when store capabilities
+    are present while retaining v1..v9 decode compatibility); enforces
+    `actor_def.reads` on `Expr::SrcData` (`READ_DENIED`) and both
+    `actor_def.uses` and `(capability, store, field)` binding on
+    `Stmt::Invoke`/`InvokeUpdate` (`CAP_DENIED`); dirties only actors
+    explicitly reading a written store; restricts `Stmt::Invalidate` strictly
+    to the calling actor (zero cross-actor private query reads, gating
+    mutation marks on actual invalidation); mandates `actor_idx` on all
+    `DocEngine` operations, keys `DocEngine.editors` by `(actor_idx, editor_id)`,
+    and partitions `DOC_MAX_RETAINED_HANDLES` FIFO eviction per actor; replaces
+    wrapping/saturating counters across `Vm`, `VdomEngine`, and `DocEngine`
+    with pre-checked fail-closed `COUNTER_OVERFLOW` increments and `init_error`
+    propagation; and aligns `Expr::Let` to parallel outer-scope evaluation with
+    true lazy per-frame memoized `$letlazy` thunks.
   - `crates/fetch-broker-wasm/src/{wire.rs,broker.rs}`: replaces silent `u32`
-    saturation in wire encoding with fallible `ERR_LIMIT_EXCEEDED` errors and
-    rollback-safe `try_encode_*` paths.
-  - `src/backends/wasm/dom_shell/{core.rs,services.rs,history.rs,hydrate.rs}`:
+    saturation in wire encoding with fallible `ERR_LIMIT_EXCEEDED` errors,
+    rollback-safe `try_encode_*` paths, and pre-checked 64-bit `step_bytes`
+    atomicity.
+  - `src/backends/wasm/dom_shell.rs` &
+    `src/backends/wasm/dom_shell/{core.rs,documents.rs,drag.rs,services.rs,history.rs,hydrate.rs}`:
     enforces `nodeActorIdx(el) === ef.actor` and actor-root containment on
-    `focus`, `scroll_to`, and anchored popover/fallback resolution; invokes
-    `actor_dispose()` on `unmount()`; removes all permissive legacy
-    `actor_host_ops` fallbacks so missing/non-array `actor_host_ops` always
-    fails closed; and enforces per-actor DOM node ownership guards in the
-    `WFRM` patcher without changing the `WFRM` binary format (`tests/wasm_actor_isolation.rs`).
+    `focus`, `scroll_to`, `drag.rs` surfaces/visuals, and anchored
+    popover/fallback resolution; passes mandatory `actor_idx` on every
+    `callDocEngine` call and deactivates `stale_owner` editors; deduplicates
+    `window` `popstate` listeners and disposes `hostViews` before
+    `actor_dispose()` with `try/catch`-guarded teardown reused by
+    `disposeOnMountError`; removes all permissive legacy `actor_host_ops`
+    fallbacks so missing/non-array `actor_host_ops` always fails closed; and
+    enforces per-actor `expectedActorIdx` / DOM ownership guards across all
+    `WFRM` ops `0..15` (including direct-child `OP_BIND_ROOT` and duplicate-ID
+    rejection in `OP_BIND_NODE`) without changing the `WFRM` binary format
+    (`tests/wasm_actor_isolation.rs`).
 - **Prospective Stage 0 governance:** `AGENTS.md`, `verification/README.md`,
   `verification/production-applicability.md`, and the four `verification/*/`
   assumption/theorem ledgers prospectively register `FG-05..07`, `FM-04..08`,

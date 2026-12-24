@@ -302,10 +302,19 @@ const DRAG_BOARD_POLICY: &str = r#"{
 #[test]
 fn wasm_cli_value_profile_is_explicit_and_versioned() {
     let out = unique_temp_dir("value-profile");
+    // examples/hello-world declares a store capability (`capability post writes board.message`),
+    // so it emits WIR v10 carrying the capability table plus the explicit value-profile byte.
+    let cap_v = wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION;
     for (flags, expected) in [
-        (vec![], Some(("bounded", 7))),
-        (vec!["--value-profile=bounded"], Some(("bounded", 7))),
-        (vec!["--value-profile=complete"], Some(("complete", 8))),
+        (vec![], Some(("bounded", cap_v, 0u8))),
+        (
+            vec!["--value-profile=bounded"],
+            Some(("bounded", cap_v, 0u8)),
+        ),
+        (
+            vec!["--value-profile=complete"],
+            Some(("complete", cap_v, 1u8)),
+        ),
         (vec!["--value-profile=other"], None),
         (
             vec!["--value-profile=complete", "--value-profile=bounded"],
@@ -328,16 +337,14 @@ fn wasm_cli_value_profile_is_explicit_and_versioned() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        if let Some((profile, version)) = expected {
+        if let Some((profile, version, profile_byte)) = expected {
             let manifest: Value =
                 serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
             let wir = fs::read(out.join("app.wir")).unwrap();
             assert_eq!(manifest["value_profile"], profile);
             assert_eq!(manifest["wir_version"], version);
             assert_eq!(u32::from_le_bytes(wir[4..8].try_into().unwrap()), version);
-            if version == 8 {
-                assert_eq!(wir[8], 1);
-            }
+            assert_eq!(wir[8], profile_byte);
         }
     }
     let wrong_target = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
@@ -421,14 +428,18 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             "{name}: ses.js must not be emitted"
         );
 
-        // Valid WIR1 v4 binary IR.
+        // Valid WIR1 binary IR (v7 without store capabilities, v10 with store capability table).
         let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
         assert!(wir.len() > 32, "{name}: app.wir too small");
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
-        assert_eq!(
-            u32::from_le_bytes(wir[4..8].try_into().unwrap()),
-            WIR_VERSION,
-            "{name}: expected WIR v{WIR_VERSION}"
+        let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+        assert!(
+            matches!(
+                wir_ver,
+                WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+            ),
+            "{name}: expected WIR v{WIR_VERSION} or v{}, got v{wir_ver}",
+            wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
         );
 
         // Compiled CSS present.
@@ -442,7 +453,7 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             serde_json::from_str(&manifest_text).expect("valid WasmManifest");
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.target, "wasm-standalone");
-        assert_eq!(manifest.wir_version, WIR_VERSION);
+        assert_eq!(manifest.wir_version, wir_ver);
         assert!(!manifest.ses_required);
 
         // Clean ES module dom-shell.mjs without eval/Function/innerHTML/SES.
@@ -630,12 +641,17 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         ("plan-review", &pr_wir),
     ] {
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
-        assert_eq!(
-            u32::from_le_bytes(wir[4..8].try_into().unwrap()),
-            WIR_VERSION,
-            "{name}: expected WIR1 v{WIR_VERSION}"
+        let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+        assert!(
+            matches!(
+                wir_ver,
+                WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+            ),
+            "{name}: expected WIR1 v{WIR_VERSION} or v{}, got v{wir_ver}",
+            wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
         );
-        let str_count = u32::from_le_bytes(wir[8..12].try_into().unwrap());
+        let str_offset = if wir_ver >= 8 { 9 } else { 8 };
+        let str_count = u32::from_le_bytes(wir[str_offset..str_offset + 4].try_into().unwrap());
         assert!(str_count > 0, "{name}: expected non-empty StringTable");
     }
     // WIR1 v3 baseline for crm was 380,758 B; v4 StringTable interning cuts it dramatically.
