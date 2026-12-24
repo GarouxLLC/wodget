@@ -22,7 +22,7 @@ pub(crate) fn present(nodes: &[Node]) -> bool {
 }
 
 pub(crate) fn runtime(program: &Program, mut source: String) -> String {
-    if !program.actors.iter().any(|a| present(&a.view)) {
+    if !program.actors.iter().any(|a| a.all_views().any(present)) {
         return source;
     }
     assert_eq!(

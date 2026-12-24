@@ -101,7 +101,7 @@ fn merge(a: &mut ir::Expr, b: &ir::Expr, control: bool) {
 }
 pub(crate) fn compile(
     r: &mut ir::Resolver<'_>,
-    view: &[ir::Node],
+    views: &[&[ir::Node]],
 ) -> Result<Vec<ir::Interaction>, Diagnostic> {
     crate::check::unique(
         r.actor.interactions.iter().map(|d| d.name.as_str()),
@@ -259,7 +259,9 @@ pub(crate) fn compile(
             }
             Ok(())
         }
-        visit(view, &d.name, None, &empty, &mut values)?;
+        for view in views {
+            visit(view, &d.name, None, &empty, &mut values)?;
+        }
         let mut args = vec![];
         if let (Some(source), Some(target)) = (values.get("drag:source"), values.get("drag:target"))
         {

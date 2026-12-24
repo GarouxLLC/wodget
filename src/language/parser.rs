@@ -631,6 +631,7 @@ impl Parser {
             unions: vec![],
             title,
             layout: String::new(),
+            layout_nodes: vec![],
             queries: vec![],
             styles: vec![],
             data: vec![],
@@ -1031,7 +1032,12 @@ impl Parser {
                         return Err(self.error("duplicate layout"));
                     }
                     p.layout = self.ident()?;
-                    self.symbol(';')?;
+                    if matches!(self.peek(), Kind::Block(_)) {
+                        let (source, line, column, offset) = self.block()?;
+                        p.layout_nodes = parse_layout_nodes(&source, line, column, offset)?;
+                    } else {
+                        self.symbol(';')?;
+                    }
                 }
                 "style" => {
                     let (source, line, column, offset) = self.block()?;
@@ -1191,6 +1197,12 @@ impl Parser {
                         store,
                         field,
                     });
+                }
+                "headless" => {
+                    self.keyword("actor")?;
+                    let name = self.ident()?;
+                    let a = self.actor_body(name, None, declaration_span, true)?;
+                    p.actors.push(a);
                 }
                 "actor" => {
                     let a = self.actor()?;
@@ -1494,7 +1506,7 @@ impl Parser {
     fn actor(&mut self) -> Result<Actor, Diagnostic> {
         let span = self.previous_span();
         let name = self.ident()?;
-        self.actor_body(name, None, span)
+        self.actor_body(name, None, span, false)
     }
     fn behavior(&mut self) -> Result<Behavior, Diagnostic> {
         let t = &self.tokens[self.at];
@@ -1522,7 +1534,7 @@ impl Parser {
             body: Actor::default(),
             span,
         };
-        b.body = self.actor_body(name, Some(&mut b), span)?;
+        b.body = self.actor_body(name, Some(&mut b), span, false)?;
         b.span = span.through(self.end());
         Ok(b)
     }
@@ -1586,6 +1598,7 @@ impl Parser {
         name: String,
         mut behavior: Option<&mut Behavior>,
         span: Span,
+        headless: bool,
     ) -> Result<Actor, Diagnostic> {
         self.symbol('{')?;
         let mut a = Actor {
@@ -1602,14 +1615,32 @@ impl Parser {
             actions: vec![],
             resources: vec![],
             view: vec![],
+            headless,
+            surfaces: vec![],
         };
         let mut seen_view = false;
         while !self.eat('}') {
             let member_span = self.span();
             match self.ident()?.as_str() {
-                "ref" if behavior.is_none() => a.references.push(self.reference(false)?),
-                "refs" if behavior.is_none() => a.references.push(self.reference(true)?),
-                "use" if behavior.is_none() => a.behavior_uses.push(self.behavior_use()?),
+                "ref" if behavior.is_none() => {
+                    if headless {
+                        return Err(self.error("headless actor cannot declare references"));
+                    }
+                    a.references.push(self.reference(false)?);
+                }
+                "refs" if behavior.is_none() => {
+                    if headless {
+                        return Err(self.error("headless actor cannot declare references"));
+                    }
+                    a.references.push(self.reference(true)?);
+                }
+                "use" if behavior.is_none() => {
+                    let u = self.behavior_use()?;
+                    if headless && u.view_owned {
+                        return Err(self.error("headless actor cannot use view-owned behaviors"));
+                    }
+                    a.behavior_uses.push(u);
+                }
                 "requires" if behavior.is_some() => {
                     let name = self.ident()?;
                     self.symbol(':')?;
@@ -1830,27 +1861,82 @@ impl Parser {
                     });
                 }
                 "action" => a.actions.push(self.action()?),
-                "interaction" => a.interactions.push(self.interaction()?),
-                "view" => {
-                    if seen_view {
-                        return Err(self.error("duplicate view"));
+                "interaction" => {
+                    if headless {
+                        return Err(self.error("headless actor cannot declare interactions"));
                     }
-                    seen_view = true;
-                    let (source, line, column, offset) = self.block()?;
-                    a.view = crate::template::parse_at(&source, line, column, offset)?;
+                    a.interactions.push(self.interaction()?);
+                }
+                "view" => {
+                    if headless {
+                        return Err(self.error("headless actor cannot declare a view"));
+                    }
+                    if self.peek() == &Kind::Ident("in".into()) {
+                        if behavior.is_some() {
+                            return Err(self.error(
+                                "behaviors cannot declare views, authority or interactions",
+                            ));
+                        }
+                        if seen_view {
+                            return Err(
+                                self.error("cannot mix bare view and named view in the same actor")
+                            );
+                        }
+                        self.take();
+                        let slot_span = self.span();
+                        let slot = self.ident()?;
+                        if !is_valid_slot_name(&slot) {
+                            return Err(Diagnostic::new(
+                                "PARSE",
+                                "invalid actor slot name; expected [A-Za-z_][A-Za-z0-9_-]* (1..=64 chars)",
+                                slot_span.line,
+                                slot_span.column,
+                            )
+                            .at_span(slot_span));
+                        }
+                        if a.surfaces.iter().any(|s| s.slot == slot) {
+                            return Err(Diagnostic::new(
+                                "DUPLICATE_SLOT",
+                                format!("duplicate view in slot `{slot}`"),
+                                slot_span.line,
+                                slot_span.column,
+                            )
+                            .at_span(slot_span));
+                        }
+                        let (source, line, column, offset) = self.block()?;
+                        let view = crate::template::parse_at(&source, line, column, offset)?;
+                        a.surfaces.push(SurfaceView {
+                            span: member_span.through(self.end()),
+                            slot,
+                            view,
+                        });
+                    } else {
+                        if !a.surfaces.is_empty() {
+                            return Err(
+                                self.error("cannot mix bare view and named view in the same actor")
+                            );
+                        }
+                        if seen_view {
+                            return Err(self.error("duplicate view"));
+                        }
+                        seen_view = true;
+                        let (source, line, column, offset) = self.block()?;
+                        a.view = crate::template::parse_at(&source, line, column, offset)?;
+                    }
                 }
                 _ => return Err(self.error("expected reads, uses, state, derive, action or view")),
             }
         }
         if behavior.is_some()
             && (seen_view
+                || !a.surfaces.is_empty()
                 || !a.reads.is_empty()
                 || !a.uses.is_empty()
                 || !a.interactions.is_empty())
         {
             return Err(self.error("behaviors cannot declare views, authority or interactions"));
         }
-        if !seen_view && behavior.is_none() {
+        if !headless && !seen_view && a.surfaces.is_empty() && behavior.is_none() {
             return Err(self.error("actor requires a view"));
         }
         a.span = span.through(self.end());
@@ -2771,4 +2857,383 @@ pub(crate) fn each_expression(
         return Err(p.error("unexpected each header content"));
     }
     Ok((items, name, key))
+}
+
+const MAX_LAYOUT_SLOTS: usize = 64;
+const MAX_LAYOUT_DEPTH: usize = 32;
+const MAX_LAYOUT_NODES: usize = 512;
+
+pub(crate) fn is_valid_slot_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+fn is_allowed_layout_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div"
+            | "section"
+            | "main"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "article"
+            | "span"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "figure"
+            | "figcaption"
+            | "actor-slot"
+    )
+}
+
+fn is_allowed_layout_attr(name: &str) -> bool {
+    if matches!(name, "class" | "id" | "role") {
+        return true;
+    }
+    if let Some(suffix) = name.strip_prefix("aria-") {
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if let Some(suffix) = name.strip_prefix("data-") {
+        if name == "data-wodget"
+            || name.starts_with("data-wodget-")
+            || matches!(
+                name,
+                "data-actor-root" | "data-compartment" | "data-ifc-actor"
+            )
+        {
+            return false;
+        }
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    }
+    false
+}
+
+fn decode_layout_entities(source: &str) -> Result<String, &'static str> {
+    let mut out = String::new();
+    let mut rest = source;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i + 1..];
+        let end = rest
+            .find(';')
+            .ok_or("entity requires a semicolon (use &amp; for &)")?;
+        let name = &rest[..end];
+        let c = match name {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            "nbsp" => '\u{a0}',
+            _ => {
+                let n = if let Some(hex) = name.strip_prefix("#x") {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    name.strip_prefix('#').and_then(|n| n.parse::<u32>().ok())
+                };
+                n.and_then(char::from_u32)
+                    .filter(|c| !c.is_control())
+                    .ok_or("unsupported HTML entity")?
+            }
+        };
+        out.push(c);
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn parse_layout_nodes(
+    source: &str,
+    line: usize,
+    column: usize,
+    offset: usize,
+) -> Result<Vec<LayoutNode>, Diagnostic> {
+    struct LayoutParser<'a> {
+        source: &'a str,
+        offset: usize,
+        at: usize,
+        line: usize,
+        column: usize,
+        nodes: usize,
+        slots: usize,
+    }
+    impl LayoutParser<'_> {
+        fn rest(&self) -> &str {
+            &self.source[self.at..]
+        }
+        fn span(&self) -> Span {
+            Span::parsed(
+                self.line,
+                self.column,
+                self.offset + self.at,
+                self.offset + self.at,
+            )
+        }
+        fn error(&self, text: &str) -> Diagnostic {
+            Diagnostic::new("PARSE", text, self.line, self.column).at_span(self.span().through(
+                self.offset + self.at + self.rest().chars().next().map_or(0, char::len_utf8),
+            ))
+        }
+        fn advance(&mut self, bytes: usize) {
+            for c in self.source[self.at..self.at + bytes].chars() {
+                if c == '\n' {
+                    self.line += 1;
+                    self.column = 1;
+                } else {
+                    self.column += 1;
+                }
+            }
+            self.at += bytes;
+        }
+        fn eat(&mut self, text: &str) -> bool {
+            if self.rest().starts_with(text) {
+                self.advance(text.len());
+                true
+            } else {
+                false
+            }
+        }
+        fn expect(&mut self, text: &str) -> Result<(), Diagnostic> {
+            if self.eat(text) {
+                Ok(())
+            } else {
+                Err(self.error(&format!("expected {text}")))
+            }
+        }
+        fn space(&mut self) {
+            let bytes = self
+                .rest()
+                .chars()
+                .take_while(|c| c.is_whitespace())
+                .map(char::len_utf8)
+                .sum();
+            self.advance(bytes);
+        }
+        fn name(&mut self) -> Result<String, Diagnostic> {
+            let bytes = self
+                .rest()
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+                .count();
+            if bytes == 0 {
+                return Err(self.error("expected element or attribute name in static layout"));
+            }
+            let name = self.rest()[..bytes].to_owned();
+            self.advance(bytes);
+            Ok(name)
+        }
+        fn charge_node(&mut self) -> Result<(), Diagnostic> {
+            self.nodes += 1;
+            if self.nodes > MAX_LAYOUT_NODES {
+                return Err(self.error("static layout exceeds maximum of 512 nodes"));
+            }
+            Ok(())
+        }
+        fn parse_list(
+            &mut self,
+            parent: Option<&str>,
+            depth: usize,
+        ) -> Result<Vec<LayoutNode>, Diagnostic> {
+            let mut out = Vec::new();
+            while !self.rest().is_empty() {
+                if self.rest().starts_with('{') || self.rest().starts_with('}') {
+                    return Err(self
+                        .error("expressions and control blocks are not allowed in static layout"));
+                }
+                if self.eat("</") {
+                    let closing = self.name()?;
+                    self.space();
+                    self.expect(">")?;
+                    if parent != Some(closing.as_str()) {
+                        return Err(self.error("mismatched closing tag in static layout"));
+                    }
+                    return Ok(out);
+                }
+                if self.eat("<") {
+                    let start_span = Span::parsed(
+                        self.line,
+                        self.column - 1,
+                        self.offset + self.at - 1,
+                        self.offset + self.at,
+                    );
+                    let elem_depth = depth + 1;
+                    if elem_depth > MAX_LAYOUT_DEPTH {
+                        return Err(self.error("static layout exceeds maximum nesting depth of 32"));
+                    }
+                    let tag = self.name()?;
+                    if !is_allowed_layout_tag(&tag) {
+                        return Err(self.error(&format!("disallowed tag `{tag}` in static layout")));
+                    }
+                    let mut attrs: Vec<(String, String)> = Vec::new();
+                    let mut seen_attrs = std::collections::BTreeSet::new();
+                    let mut self_closing = false;
+                    loop {
+                        let before = self.at;
+                        self.space();
+                        if self.eat("/>") {
+                            self_closing = true;
+                            break;
+                        }
+                        if self.eat(">") {
+                            break;
+                        }
+                        if self.at == before {
+                            return Err(self.error(
+                                "attributes in static layout require whitespace separation",
+                            ));
+                        }
+                        if attrs.len() >= crate::limits::element_attributes() {
+                            return Err(self.error("too many attributes in static layout"));
+                        }
+                        let attr_name = self.name()?;
+                        if self.rest().starts_with(':') {
+                            return Err(self.error(
+                                "directives (on:*, bind:*, etc.) are not allowed in static layout",
+                            ));
+                        }
+                        self.space();
+                        self.expect("=")?;
+                        self.space();
+                        if self.rest().starts_with('{') {
+                            return Err(self.error(
+                                "dynamic attribute expressions are not allowed in static layout",
+                            ));
+                        }
+                        if !self.eat("\"") {
+                            return Err(self.error(
+                                "static layout attributes must be double-quoted string literals",
+                            ));
+                        }
+                        let end = self
+                            .rest()
+                            .find('"')
+                            .ok_or_else(|| self.error("unterminated attribute in static layout"))?;
+                        let raw_val = &self.rest()[..end];
+                        let value =
+                            decode_layout_entities(raw_val).map_err(|msg| self.error(msg))?;
+                        self.advance(end + 1);
+                        if !seen_attrs.insert(attr_name.clone()) {
+                            return Err(self.error(&format!(
+                                "duplicate attribute `{attr_name}` in static layout"
+                            )));
+                        }
+                        if tag == "actor-slot" {
+                            if attr_name != "name" {
+                                return Err(
+                                    self.error("actor-slot only permits the `name` attribute")
+                                );
+                            }
+                        } else if !is_allowed_layout_attr(&attr_name) {
+                            return Err(self.error(&format!(
+                                "disallowed attribute `{attr_name}` in static layout"
+                            )));
+                        }
+                        attrs.push((attr_name, value));
+                    }
+                    self.charge_node()?;
+                    if tag == "actor-slot" {
+                        let name = attrs
+                            .into_iter()
+                            .find(|(k, _)| k == "name")
+                            .map(|(_, v)| v)
+                            .ok_or_else(|| self.error("actor-slot requires a `name` attribute"))?;
+                        if !is_valid_slot_name(&name) {
+                            return Err(self.error(
+                                "invalid actor-slot name; expected [A-Za-z_][A-Za-z0-9_-]* (1..=64 chars)",
+                            ));
+                        }
+                        if !self_closing {
+                            self.space();
+                            if !self.eat("</actor-slot") {
+                                return Err(self.error("actor-slot cannot have children"));
+                            }
+                            self.space();
+                            self.expect(">")?;
+                        }
+                        self.slots += 1;
+                        if self.slots > MAX_LAYOUT_SLOTS {
+                            return Err(
+                                self.error("static layout exceeds maximum of 64 actor slots")
+                            );
+                        }
+                        out.push(LayoutNode::ActorSlot {
+                            name,
+                            span: start_span.through(self.offset + self.at),
+                        });
+                    } else {
+                        let children = if self_closing {
+                            Vec::new()
+                        } else {
+                            self.parse_list(Some(&tag), elem_depth)?
+                        };
+                        out.push(LayoutNode::Element {
+                            tag,
+                            attributes: attrs,
+                            children,
+                            span: start_span.through(self.offset + self.at),
+                        });
+                    }
+                } else {
+                    let end = self
+                        .rest()
+                        .find(['<', '{', '}'])
+                        .unwrap_or(self.rest().len());
+                    let text_span = self.span().through(self.offset + self.at + end);
+                    let decoded = {
+                        let raw = &self.rest()[..end];
+                        if raw.trim().is_empty() {
+                            None
+                        } else {
+                            Some(decode_layout_entities(raw).map_err(|msg| self.error(msg))?)
+                        }
+                    };
+                    self.advance(end);
+                    if let Some(value) = decoded {
+                        self.charge_node()?;
+                        out.push(LayoutNode::Text {
+                            value,
+                            span: text_span,
+                        });
+                    }
+                }
+            }
+            if parent.is_some() {
+                Err(self.error("missing closing tag in static layout"))
+            } else {
+                Ok(out)
+            }
+        }
+    }
+    let mut parser = LayoutParser {
+        source,
+        offset,
+        at: 0,
+        line,
+        column,
+        nodes: 0,
+        slots: 0,
+    };
+    parser.parse_list(None, 0)
 }

@@ -73,6 +73,22 @@ pub(super) fn lower(nodes: &[Node]) -> LoweredTemplate {
     result.events = events;
     result
 }
+pub(super) fn lower_surfaces(
+    surfaces: &[crate::ir::SurfaceView],
+) -> (Vec<(String, LoweredTemplate)>, Vec<EventCode>) {
+    let mut events = vec![];
+    let mut fragments = 0;
+    let lowered = surfaces
+        .iter()
+        .map(|s| {
+            (
+                s.slot.clone(),
+                lower_with(&s.view, &mut events, &mut fragments),
+            )
+        })
+        .collect();
+    (lowered, events)
+}
 fn lower_with(
     nodes: &[Node],
     events: &mut Vec<EventCode>,

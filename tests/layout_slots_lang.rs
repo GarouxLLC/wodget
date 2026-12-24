@@ -1,0 +1,616 @@
+use wodget::{
+    ast::LayoutNode,
+    check::{self, Policy},
+    ir::{LAYOUT_SCHEMA_VERSION, PN_LAYOUT_SCHEMA_VERSION, SCHEMA_VERSION},
+    parser, web,
+};
+
+fn policy_for(actors: &[&str]) -> Policy {
+    let mut actor_map = serde_json::Map::new();
+    for name in actors {
+        actor_map.insert(
+            (*name).to_owned(),
+            serde_json::json!({"reads": [], "uses": []}),
+        );
+    }
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "actors": actor_map,
+    }))
+    .expect("valid policy")
+}
+
+fn ir_json(artifacts: &wodget::artifacts::Artifacts) -> serde_json::Value {
+    serde_json::from_str(&artifacts.files["ir.json"]).expect("valid ir.json")
+}
+
+#[test]
+fn legacy_layout_and_bare_view_stay_backwards_compatible() {
+    let source = r#"
+app "Legacy" {
+  layout workspace;
+  actor main {
+    state count: number = 1;
+    view { <p>{count}</p> }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse legacy");
+    assert!(program.layout_nodes.is_empty());
+    assert!(!program.actors[0].headless);
+    assert!(program.actors[0].surfaces.is_empty());
+
+    let policy = policy_for(&["main"]);
+    let checked = check::check(&program, &policy).expect("check legacy");
+    let artifacts = web::emit(&checked);
+    let ir = ir_json(&artifacts);
+    assert_eq!(ir["schema_version"], serde_json::json!(SCHEMA_VERSION));
+    assert!(ir.get("layout_nodes").is_none());
+    assert!(ir["actors"][0].get("headless").is_none());
+    assert!(ir["actors"][0].get("surfaces").is_none());
+
+    let app_js = &artifacts.files["app.js"];
+    assert!(!app_js.contains("\"layout_nodes\""));
+    assert!(!app_js.contains("\"headless\""));
+    assert!(!app_js.contains("\"surfaces\""));
+    assert!(!app_js.contains("buildLayoutTree"));
+    assert!(!app_js.contains("initLayoutSlots"));
+}
+
+#[test]
+fn bare_actor_without_view_still_fails_with_original_message() {
+    let source = r#"
+app "MissingView" {
+  layout workspace;
+  actor main {
+    state count: number = 0;
+  }
+}
+"#;
+    let err = parser::parse(source).expect_err("bare actor without view must fail");
+    assert!(
+        err.message.contains("actor requires a view"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn static_layout_multi_surface_and_headless_actor_compile_and_emit() {
+    let source = r#"
+app "LayoutShell" {
+  layout workspace {
+    <div class="shell" id="root-shell" role="application" aria-label="Workspace" data-theme="light">
+      <header class="top">
+        <h1>Dashboard &amp; Tools</h1>
+        <actor-slot name="top_bar" />
+      </header>
+      <main class="body">
+        <aside class="nav-pane"><actor-slot name="sidebar"></actor-slot></aside>
+        <section class="content"><actor-slot name="main_panel" /></section>
+      </main>
+    </div>
+  }
+
+  component Badge {
+    prop label: text;
+    view { <span class="badge">{label}</span> }
+  }
+
+  fn double_num(x: number) -> number = x * 2;
+
+  headless actor coordinator {
+    state ticks: number = 0;
+    derive doubled: number = double_num(ticks);
+    action tick() {
+      set ticks = ticks + 1;
+    }
+  }
+
+  actor chrome {
+    state title: text = "Home";
+    state nav_open: bool = true;
+    action toggle() {
+      set nav_open = !nav_open;
+    }
+    view in top_bar {
+      <div>
+        <Badge label={title}></Badge>
+        <button on:click={toggle()}>Toggle</button>
+      </div>
+    }
+    view in sidebar {
+      <nav>
+        {#if nav_open}<p>{title}</p>{/if}
+      </nav>
+    }
+  }
+
+  actor editor {
+    state content: text = "Ready";
+    view in main_panel {
+      <article><p>{content}</p></article>
+    }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse static layout app");
+    assert_eq!(program.layout, "workspace");
+    assert_eq!(program.layout_nodes.len(), 1);
+    let LayoutNode::Element {
+        tag,
+        attributes,
+        children,
+        ..
+    } = &program.layout_nodes[0]
+    else {
+        panic!("expected root layout element");
+    };
+    assert_eq!(tag, "div");
+    assert!(attributes.contains(&("class".to_owned(), "shell".to_owned())));
+    assert!(attributes.contains(&("aria-label".to_owned(), "Workspace".to_owned())));
+    assert!(attributes.contains(&("data-theme".to_owned(), "light".to_owned())));
+    assert_eq!(children.len(), 2);
+
+    assert!(program.actors[0].headless);
+    assert!(program.actors[0].view.is_empty());
+    assert!(program.actors[0].surfaces.is_empty());
+    assert_eq!(program.actors[1].surfaces.len(), 2);
+    assert_eq!(program.actors[1].surfaces[0].slot, "top_bar");
+    assert_eq!(program.actors[1].surfaces[1].slot, "sidebar");
+    assert_eq!(program.actors[2].surfaces.len(), 1);
+    assert_eq!(program.actors[2].surfaces[0].slot, "main_panel");
+
+    let policy = policy_for(&["coordinator", "chrome", "editor"]);
+    let checked = check::check(&program, &policy).expect("check static layout app");
+    let artifacts = web::emit(&checked);
+    let ir = ir_json(&artifacts);
+    assert_eq!(
+        ir["schema_version"],
+        serde_json::json!(LAYOUT_SCHEMA_VERSION)
+    );
+    assert_eq!(ir["layout_nodes"].as_array().unwrap().len(), 1);
+    assert_eq!(ir["actors"][0]["headless"], serde_json::json!(true));
+    assert_eq!(ir["actors"][1]["surfaces"].as_array().unwrap().len(), 2);
+    // Reactivity must collect reads from BOTH surfaces of `chrome`.
+    let view_deps: Vec<&str> = ir["actors"][1]["reactivity"]["view"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(view_deps.contains(&"state:title"));
+    assert!(view_deps.contains(&"state:nav_open"));
+
+    let app_js = &artifacts.files["app.js"];
+    assert!(app_js.contains("\"layout_nodes\""));
+    assert!(app_js.contains("\"headless\":true"));
+    assert!(app_js.contains("\"surfaces\":["));
+    assert!(app_js.contains("buildLayoutTree"));
+    assert!(app_js.contains("data-wodget-slot"));
+    assert!(app_js.contains("refreshSurfaces"));
+    assert!(!app_js.contains("innerHTML"));
+}
+
+#[test]
+fn named_surfaces_without_layout_nodes_allowed_for_embed_hosts() {
+    let source = r#"
+app "EmbedSlots" {
+  layout workspace;
+  headless actor sync {
+    state active: bool = true;
+  }
+  actor panel {
+    state label: text = "Panel";
+    view in host_slot_a { <p>{label}</p> }
+    view in host_slot_b { <span>{label}</span> }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse embed slots");
+    let policy = policy_for(&["sync", "panel"]);
+    let checked = check::check(&program, &policy).expect("check embed slots");
+    let artifacts = web::emit(&checked);
+    let ir = ir_json(&artifacts);
+    assert_eq!(
+        ir["schema_version"],
+        serde_json::json!(LAYOUT_SCHEMA_VERSION)
+    );
+    assert!(ir.get("layout_nodes").is_none());
+    assert_eq!(ir["actors"][0]["headless"], serde_json::json!(true));
+    assert_eq!(ir["actors"][1]["surfaces"].as_array().unwrap().len(), 2);
+
+    let app_js = &artifacts.files["app.js"];
+    assert!(!app_js.contains("\"layout_nodes\""));
+    assert!(app_js.contains("\"headless\":true"));
+    assert!(app_js.contains("\"surfaces\":["));
+    assert!(app_js.contains("SURFACE_MISSING"));
+}
+
+#[test]
+fn slot_admission_rejects_duplicate_unknown_and_unbound_slots() {
+    // 1. Duplicate actor-slot in layout
+    let dup_layout = r#"
+app "DupLayout" {
+  layout workspace {
+    <div><actor-slot name="a" /><actor-slot name="a" /></div>
+  }
+  actor main { view in a { <p>ok</p> } }
+}
+"#;
+    let p = parser::parse(dup_layout).expect("parse dup layout");
+    let err = check::check(&p, &policy_for(&["main"]))
+        .err()
+        .expect("duplicate layout slot");
+    assert_eq!(err.code, "DUPLICATE_SLOT");
+
+    // 2. Duplicate view in same slot on same actor (caught at parse)
+    let dup_same_actor = r#"
+app "DupSame" {
+  layout workspace;
+  actor main {
+    view in a { <p>1</p> }
+    view in a { <p>2</p> }
+  }
+}
+"#;
+    let err = parser::parse(dup_same_actor).expect_err("duplicate slot on same actor");
+    assert_eq!(err.code, "DUPLICATE_SLOT");
+
+    // 3. Duplicate view in same slot across two actors (both with and without layout_nodes)
+    let dup_two_actors = r#"
+app "DupTwo" {
+  layout workspace;
+  actor a1 { view in shared_slot { <p>1</p> } }
+  actor a2 { view in shared_slot { <p>2</p> } }
+}
+"#;
+    let p = parser::parse(dup_two_actors).expect("parse dup two");
+    let err = check::check(&p, &policy_for(&["a1", "a2"]))
+        .err()
+        .expect("duplicate across actors");
+    assert_eq!(err.code, "DUPLICATE_SLOT");
+
+    // 4. Unknown slot bound by actor
+    let unknown_slot = r#"
+app "UnknownSlot" {
+  layout workspace {
+    <div><actor-slot name="header" /></div>
+  }
+  actor main {
+    view in header { <p>ok</p> }
+    view in ghost { <p>nope</p> }
+  }
+}
+"#;
+    let p = parser::parse(unknown_slot).expect("parse unknown slot");
+    let err = check::check(&p, &policy_for(&["main"]))
+        .err()
+        .expect("unknown slot");
+    assert_eq!(err.code, "UNKNOWN_SLOT");
+
+    // 5. Unbound slot declared in layout
+    let unbound_slot = r#"
+app "UnboundSlot" {
+  layout workspace {
+    <div><actor-slot name="header" /><actor-slot name="footer" /></div>
+  }
+  actor main {
+    view in header { <p>ok</p> }
+  }
+}
+"#;
+    let p = parser::parse(unbound_slot).expect("parse unbound slot");
+    let err = check::check(&p, &policy_for(&["main"]))
+        .err()
+        .expect("unbound slot");
+    assert_eq!(err.code, "UNBOUND_SLOT");
+
+    // 6. Bare view actor in app with static layout skeleton
+    let bare_in_layout = r#"
+app "BareInLayout" {
+  layout workspace {
+    <div><actor-slot name="header" /></div>
+  }
+  actor a1 { view in header { <p>ok</p> } }
+  actor a2 { view { <p>bare</p> } }
+}
+"#;
+    let p = parser::parse(bare_in_layout).expect("parse bare in layout");
+    let err = check::check(&p, &policy_for(&["a1", "a2"]))
+        .err()
+        .expect("bare view in static layout");
+    assert_eq!(err.code, "UNBOUND_SLOT");
+}
+
+#[test]
+fn static_layout_rejects_forbidden_tags_attrs_expressions_and_bounds() {
+    let bad_cases = [
+        ("expr in text", r#"<div>{x}</div>"#),
+        ("if block", r#"<div>{#if true}<p>a</p>{/if}</div>"#),
+        (
+            "each block",
+            r#"<div>{#each xs as x key x}<p>a</p>{/each}</div>"#,
+        ),
+        ("match block", r#"<div>{#match x}</div>"#),
+        ("on directive", r#"<div on:click={go()}></div>"#),
+        ("bind directive", r#"<div bind:value={x}></div>"#),
+        ("dynamic attr", r#"<div class={cls}></div>"#),
+        ("style attr", r#"<div style="color:red"></div>"#),
+        (
+            "reserved data-wodget-*",
+            r#"<div data-wodget-slot="a"></div>"#,
+        ),
+        (
+            "reserved data-actor-root",
+            r#"<div data-actor-root="a"></div>"#,
+        ),
+        (
+            "reserved data-compartment",
+            r#"<div data-compartment="a"></div>"#,
+        ),
+        (
+            "reserved data-ifc-actor",
+            r#"<div data-ifc-actor="a"></div>"#,
+        ),
+        ("script tag", r#"<script>alert(1)</script>"#),
+        ("foreignObject tag", r#"<foreignObject></foreignObject>"#),
+        ("slot tag", r#"<slot></slot>"#),
+        ("unknown tag", r#"<iframe class="x"></iframe>"#),
+        (
+            "actor-slot children",
+            r#"<actor-slot name="a"><span>bad</span></actor-slot>"#,
+        ),
+        (
+            "actor-slot text child",
+            r#"<actor-slot name="a">bad</actor-slot>"#,
+        ),
+        ("actor-slot missing name", r#"<actor-slot />"#),
+        ("actor-slot invalid name", r#"<actor-slot name="9bad" />"#),
+        (
+            "actor-slot overlong name",
+            r#"<actor-slot name="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" />"#,
+        ),
+        (
+            "actor-slot extra attr",
+            r#"<actor-slot name="a" class="x" />"#,
+        ),
+    ];
+
+    for (label, body) in bad_cases {
+        let source = format!(
+            r#"app "Bad" {{ layout workspace {{ {body} }} headless actor h {{ state x: number = 0; }} }}"#
+        );
+        assert!(
+            parser::parse(&source).is_err(),
+            "expected layout parse error for case `{label}`"
+        );
+    }
+
+    // Bound: >64 actor slots
+    let mut many_slots = String::from("<div>");
+    for i in 0..65 {
+        many_slots.push_str(&format!(r#"<actor-slot name="s{i}" />"#));
+    }
+    many_slots.push_str("</div>");
+    let source = format!(
+        r#"app "TooManySlots" {{ layout workspace {{ {many_slots} }} headless actor h {{ state x: number = 0; }} }}"#
+    );
+    assert!(
+        parser::parse(&source).is_err(),
+        "must reject >64 actor slots"
+    );
+
+    // Bound: depth >32
+    let mut deep = String::new();
+    for _ in 0..33 {
+        deep.push_str("<div>");
+    }
+    for _ in 0..33 {
+        deep.push_str("</div>");
+    }
+    let source = format!(
+        r#"app "TooDeep" {{ layout workspace {{ {deep} }} headless actor h {{ state x: number = 0; }} }}"#
+    );
+    assert!(parser::parse(&source).is_err(), "must reject depth >32");
+
+    // Bound: >512 static nodes
+    let mut many_nodes = String::from("<div>");
+    for _ in 0..512 {
+        many_nodes.push_str("<span></span>");
+    }
+    many_nodes.push_str("</div>");
+    let source = format!(
+        r#"app "TooManyNodes" {{ layout workspace {{ {many_nodes} }} headless actor h {{ state x: number = 0; }} }}"#
+    );
+    assert!(
+        parser::parse(&source).is_err(),
+        "must reject >512 static nodes"
+    );
+}
+
+#[test]
+fn headless_and_mixed_view_restrictions_fail_closed() {
+    let cases = [
+        (
+            "view in headless",
+            r#"app "H1" { layout workspace; headless actor h { view { <p>no</p> } } }"#,
+        ),
+        (
+            "named view in headless",
+            r#"app "H2" { layout workspace; headless actor h { view in a { <p>no</p> } } }"#,
+        ),
+        (
+            "ref in headless",
+            r#"app "H3" { layout workspace; headless actor h { ref r: element_ref<button>; } }"#,
+        ),
+        (
+            "refs in headless",
+            r#"app "H4" { layout workspace; headless actor h { refs r: element_ref<button> keyed text; } }"#,
+        ),
+        (
+            "interaction in headless",
+            r#"app "H5" { layout workspace; headless actor h { action drop_it(a: text, b: text) {} interaction d { source text; target text; drop drop_it; } } }"#,
+        ),
+        (
+            "mix bare then named",
+            r#"app "M1" { layout workspace; actor a { view { <p>1</p> } view in s { <p>2</p> } } }"#,
+        ),
+        (
+            "mix named then bare",
+            r#"app "M2" { layout workspace; actor a { view in s { <p>1</p> } view { <p>2</p> } } }"#,
+        ),
+    ];
+    for (label, source) in cases {
+        assert!(
+            parser::parse(source).is_err(),
+            "expected parse error for case `{label}`"
+        );
+    }
+}
+
+#[test]
+fn flow_contract_traverses_named_surface_views() {
+    let source = r#"
+app "SurfaceFlow" {
+  layout workspace {
+    <div>
+      <actor-slot name="input_slot" />
+      <actor-slot name="action_slot" />
+    </div>
+  }
+  capability send_out mutation (text) -> text;
+  actor multi {
+    uses send_out;
+    state draft: text = "";
+    action submit() {
+      await send_out(draft);
+    }
+    view in input_slot {
+      <input type="text" input="user_entry" bind:value={draft}>
+    }
+    view in action_slot {
+      <button on:click={submit()}>Send</button>
+    }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse flow surface app");
+    let policy: Policy = serde_json::from_value(serde_json::json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "providers": {
+            "send_out": { "transport": "json", "path": "/demo-api/send_out" }
+        },
+        "operations": {
+            "send_out": { "kind": "mutation", "input": "text", "output": "text", "binding": "send_out" }
+        },
+        "actors": { "multi": { "reads": [], "uses": ["send_out"] } }
+    }))
+    .expect("valid policy");
+
+    let contract_json = serde_json::json!({
+        "schema_version": 1,
+        "nodes": [
+            {
+                "id": "src",
+                "kind": "source",
+                "endpoint": { "kind": "user_input", "input": "actor:multi/user_entry", "field_path": [] }
+            },
+            {
+                "id": "sink",
+                "kind": "sink",
+                "endpoint": { "kind": "capability_argument", "capability": "send_out", "field_path": [] }
+            }
+        ],
+        "edges": [
+            { "id": "forbid_leak", "from": "src", "to": "sink", "label": "forbid" }
+        ]
+    })
+    .to_string();
+    let contract =
+        wodget::flow_contract::Contract::from_boundary(Some(&contract_json)).expect("contract");
+
+    let failure = check::check_profile_with_contract(
+        &program,
+        &policy,
+        web::profile::Profile::Uix1,
+        check::ContractOptions {
+            contract: &contract,
+            limits: wodget::flow_contract::analysis::Limits::default(),
+        },
+    )
+    .err()
+    .expect("flow contract must detect forbidden flow from input site in named surface");
+    assert_eq!(failure.diagnostic.code, "FLOW_CONTRACT_VIOLATION");
+    let report = failure
+        .report
+        .expect("contract violation report should be present");
+    assert!(report.status.is_none());
+    assert!(
+        report.rules.iter().any(|r| {
+            r.id == "forbid_leak" && r.status == wodget::flow_contract::RuleStatus::Violated
+        }),
+        "expected forbid_leak rule to be violated across named surfaces, got: {:?}",
+        report.rules
+    );
+}
+
+#[test]
+fn pn_layout_schema_version_constant_and_headless_with_named_surface_work() {
+    assert_eq!(LAYOUT_SCHEMA_VERSION, 60);
+    assert_eq!(PN_LAYOUT_SCHEMA_VERSION, 61);
+
+    let source = r#"
+app "PnLayout" {
+  layout workspace;
+  capability fetch_item query (text) -> text;
+  headless actor worker {
+    state count: number = 0;
+  }
+  actor viewer {
+    uses fetch_item;
+    resource item: text = fetch_item("k");
+    view in slot_main {
+      <p>{value_or(item.data, "")}</p>
+    }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse pn layout");
+    let policy: Policy = serde_json::from_value(serde_json::json!({
+        "schema_version": 3,
+        "data": {},
+        "capabilities": {},
+        "providers": {
+            "p": { "transport": "json", "path": "/demo-api/items" }
+        },
+        "operations": {
+            "fetch_item": { "kind": "query", "input": "text", "output": "text", "binding": "p" }
+        },
+        "actors": {
+            "worker": { "reads": [], "uses": [] },
+            "viewer": { "reads": [], "uses": ["fetch_item"] }
+        }
+    }))
+    .expect("valid pn policy");
+    let checked = check::check(&program, &policy).expect("check layout program");
+    let artifacts = web::emit(&checked);
+    let ir = ir_json(&artifacts);
+    assert_eq!(
+        ir["schema_version"],
+        serde_json::json!(LAYOUT_SCHEMA_VERSION)
+    );
+    assert_eq!(ir["actors"][0]["headless"], serde_json::json!(true));
+    assert_eq!(ir["actors"][1]["surfaces"][0]["slot"], "slot_main");
+
+    let static_artifacts =
+        web::static_execution::emit(&checked, None).expect("static execution emit");
+    let static_js = &static_artifacts.files["app.js"];
+    assert!(static_js.contains("staticActors"));
+    assert!(static_js.contains("buildLayoutTree"));
+    assert!(static_js.contains("refreshSurfaces"));
+    assert!(!static_js.contains("new Compartment("));
+}
