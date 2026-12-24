@@ -1035,6 +1035,14 @@ impl Parser {
                     if matches!(self.peek(), Kind::Block(_)) {
                         let (source, line, column, offset) = self.block()?;
                         p.layout_nodes = parse_layout_nodes(&source, line, column, offset)?;
+                        if p.layout_nodes.is_empty() {
+                            return Err(Diagnostic::new(
+                                "PARSE",
+                                "static layout block cannot be empty; use `layout <name>;` instead",
+                                line,
+                                column,
+                            ));
+                        }
                     } else {
                         self.symbol(';')?;
                     }
@@ -3131,8 +3139,18 @@ fn parse_layout_nodes(
                             .find('"')
                             .ok_or_else(|| self.error("unterminated attribute in static layout"))?;
                         let raw_val = &self.rest()[..end];
+                        if raw_val.bytes().any(|b| b.is_ascii_control()) {
+                            return Err(self.error(
+                                "control characters are not allowed in static layout attributes",
+                            ));
+                        }
                         let value =
                             decode_layout_entities(raw_val).map_err(|msg| self.error(msg))?;
+                        if value.len() > crate::limits::attribute_bytes() {
+                            return Err(
+                                self.error("static layout attribute exceeds maximum byte length")
+                            );
+                        }
                         self.advance(end + 1);
                         if !seen_attrs.insert(attr_name.clone()) {
                             return Err(self.error(&format!(
@@ -3203,6 +3221,14 @@ fn parse_layout_nodes(
                     let text_span = self.span().through(self.offset + self.at + end);
                     let decoded = {
                         let raw = &self.rest()[..end];
+                        if raw
+                            .bytes()
+                            .any(|b| b.is_ascii_control() && !matches!(b, b'\t' | b'\n' | b'\r'))
+                        {
+                            return Err(self.error(
+                                "control characters are not allowed in static layout text",
+                            ));
+                        }
                         if raw.trim().is_empty() {
                             None
                         } else {

@@ -1574,6 +1574,9 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             surfaces: Vec::new(),
         })
     })?;
+    if actors.len() >= crate::vdom::FIRST_VDOM_NODE_ID as usize {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
     let style_params = if version >= WIR_VERSION {
         d.read_vec(MAX_VEC_LEN, |d2| {
             let name = d2.read_str()?;
@@ -1678,10 +1681,17 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
                 let nodes = d2.read_vec(MAX_VEC_LEN, |d3| d3.read_node(0, version))?;
                 Ok((slot_name, nodes))
             })?;
-            if headless && (!actor.view.is_empty() || !surfaces.is_empty()) {
+            if headless
+                && (!actor.view.is_empty()
+                    || !surfaces.is_empty()
+                    || !actor.interactions.is_empty())
+            {
                 return Err(ERR_INVALID_TAG);
             }
             if !actor.view.is_empty() && !surfaces.is_empty() {
+                return Err(ERR_INVALID_TAG);
+            }
+            if !headless && surfaces.is_empty() && !seen_slots.insert(format!("a{actor_idx}")) {
                 return Err(ERR_INVALID_TAG);
             }
             for (slot_name, _) in &surfaces {

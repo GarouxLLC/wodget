@@ -1503,7 +1503,11 @@ fn actor_code_template(
             surface_list
                 .iter()
                 .enumerate()
-                .map(|(i, (_, s))| slot_program(&s.values, &format!("s{i}/")))
+                .map(|(i, (_, s))| format!(
+                    "((locals)=>{})({{...locals,$path:{}}})",
+                    slot_program(&s.values, &format!("s{i}/")),
+                    js(&format!("/s{i}"))
+                ))
                 .collect::<Vec<_>>()
                 .join(",")
         )
@@ -2026,7 +2030,12 @@ fn emit_environment_scoped(
         runtime
     };
     let runtime = if has_layout_features {
-        layout_runtime(runtime, embedded.is_some())
+        layout_runtime(
+            runtime,
+            embedded.is_some(),
+            super::assets::enabled(checked),
+            has_feature("UIX-02.refs.anchors"),
+        )
     } else {
         runtime
     };
@@ -2090,7 +2099,12 @@ fn layout_embed_admission(mut source: String) -> String {
     source
 }
 
-fn layout_runtime(mut source: String, embedded: bool) -> String {
+fn layout_runtime(
+    mut source: String,
+    embedded: bool,
+    has_assets: bool,
+    has_anchors: bool,
+) -> String {
     let replace_once = |src: &mut String, old: &str, new: &str| {
         assert_eq!(
             src.matches(old).count(),
@@ -2100,6 +2114,19 @@ fn layout_runtime(mut source: String, embedded: bool) -> String {
         *src = src.replacen(old, new, 1);
     };
 
+    if embedded {
+        replace_once(
+            &mut source,
+            "let pnRetired=false,pnSessionSubscription=null;",
+            "const pnMountedSurfaces=[];let pnRetired=false,pnSessionSubscription=null;",
+        );
+        replace_once(
+            &mut source,
+            "if(pnMountedRoots.get(root)===reservation)pnMountedRoots.delete(root);",
+            "for(const el of pnMountedSurfaces){el.replaceChildren();if(pnMountedRoots.get(el)===reservation)pnMountedRoots.delete(el);}pnMountedSurfaces.length=0;\n if(pnMountedRoots.get(root)===reservation)pnMountedRoots.delete(root);",
+        );
+    }
+
     replace_once(
         &mut source,
         "function render(a){\n if(!a.live)return;\n",
@@ -2108,12 +2135,7 @@ fn layout_runtime(mut source: String, embedded: bool) -> String {
     replace_once(
         &mut source,
         "function setStatus(a,m){a.message=m;if(uix&&a.degraded)return;for(const el of a.root.querySelectorAll('[data-runtime-status]'))el.textContent=m;}",
-        "function setStatus(a,m){a.message=m;if(a.config.headless||!a.root||uix&&a.degraded)return;const roots=a.roots?[...a.roots.values()]:[a.root];for(const r of roots)for(const el of r.querySelectorAll('[data-runtime-status]'))el.textContent=m;}",
-    );
-    replace_once(
-        &mut source,
-        "delete a.root.dataset.runtimeError;delete a.root.dataset.recoveryBinding;\n delete a.root.dataset.recoveryDiagnostic;",
-        "if(a.root){delete a.root.dataset.runtimeError;delete a.root.dataset.recoveryBinding;\n delete a.root.dataset.recoveryDiagnostic;}",
+        "function setStatus(a,m){a.message=m;if(a.config.headless||!a.root||uix&&a.degraded)return;for(const r of actorRoots(a))for(const el of r.querySelectorAll('[data-runtime-status]'))el.textContent=m;}",
     );
     replace_once(
         &mut source,
@@ -2122,120 +2144,131 @@ fn layout_runtime(mut source: String, embedded: bool) -> String {
     );
     replace_once(
         &mut source,
-        "for(const actor of actors.values())recoveryResize.observe(actor.root);",
-        "for(const actor of actors.values())if(actor.root)recoveryResize.observe(actor.root);",
-    );
-    replace_once(
-        &mut source,
         "owned:a.root.contains(element)",
-        "owned:a.roots?[...a.roots.values()].some(r=>r.contains(element)):!!a.root?.contains(element)",
+        "owned:actorOwns(a,element)",
+    );
+    let activate_images = if has_assets { "activateImages();" } else { "" };
+    let resolve_anchors = if has_anchors {
+        "queueMicrotask(()=>{for(const r of anchorRecords)if(r.serviceActor===a&&r.live&&r.el.isConnected){anchorResolve(r);anchorRetry(r);}anchorSchedule();});"
+    } else {
+        ""
+    };
+    let recover_view_new = format!(
+        r#"function recoverView(a,focus){{
+ if(a.config.headless)return;
+ if(a.config.surfaces&&a.config.surfaces.length){{
+  a.viewLifetime.dispose();for(const r of a.roots.values())r.replaceChildren();a.trees=[];a.tree=[];a.mounted=false;
+  a.viewLifetime=lifetime(a.lifetime);
+  if(!a.accepted){{referenceDropAttachments(a);return;}}
+  a.preparation={{fresh:[],recovering:true}};
+  try{{
+   referenceBegin(a);
+   const trees=a.config.surfaces.map((s,i)=>s.template.map(n=>mount(a,n,a.accepted[i],'s'+i)));
+   const references=referenceWebPrepare(a);
+   a.config.surfaces.forEach((s,i)=>{{a.roots.get(s.slot).append(...flat(trees[i]));}});
+   a.trees=trees;a.tree=trees.flat();a.mounted=true;referenceWebApply(a,references);
+   nativeSync(a);if(!focusManaged(a))for(const r of a.roots.values())restoreFocus(focus,r);
+   activateHosts();{activate_images}syncDialogs();syncViewServices();referenceWebPresent(a,references);publishDrags(a);
+   if(references)referencePublish(a,references.candidate);
+   {resolve_anchors}
+   for(const r of references?.records||[])r.focusMounted=true;
+  }}catch(e){{referenceDropAttachments(a);a.viewLifetime.dispose();for(const r of a.roots.values())r.replaceChildren();a.trees=[];a.tree=[];a.viewLifetime=lifetime(a.lifetime);throw e;}}
+  finally{{a.preparation=null;}}
+  return;
+ }}"#
     );
     replace_once(
         &mut source,
         "function recoverView(a,focus){",
-        r#"function recoverView(a,focus){
- if(a.config.headless)return;
- if(a.config.surfaces&&a.config.surfaces.length){
-  a.viewLifetime.dispose();for(const r of a.roots.values())r.replaceChildren();a.trees=[];a.tree=[];a.mounted=false;
-  a.viewLifetime=lifetime(a.lifetime);
-  if(!a.accepted){referenceDropAttachments(a);return;}
-  a.preparation={fresh:[],recovering:true};
-  try{
-   referenceBegin(a);
-   const trees=a.config.surfaces.map((s,i)=>s.template.map(n=>mount(a,n,a.accepted[i],'s'+i)));
-   const references=referenceWebPrepare(a);
-   a.config.surfaces.forEach((s,i)=>{a.roots.get(s.slot).append(...flat(trees[i]));});
-   a.trees=trees;a.tree=trees.flat();a.mounted=true;referenceWebApply(a,references);
-   nativeSync(a);if(!focusManaged(a))for(const r of a.roots.values())restoreFocus(focus,r);
-   activateHosts();syncDialogs();syncViewServices();referenceWebPresent(a,references);publishDrags(a);
-   if(references)referencePublish(a,references.candidate);
-   for(const r of references?.records||[])r.focusMounted=true;
-  }catch(e){referenceDropAttachments(a);a.viewLifetime.dispose();for(const r of a.roots.values())r.replaceChildren();a.trees=[];a.tree=[];a.viewLifetime=lifetime(a.lifetime);throw e;}
-  finally{a.preparation=null;}
-  return;
- }"#,
+        &recover_view_new,
     );
-    replace_once(
-        &mut source,
-        "function refresh(a){",
-        r#"function refreshSurfaces(a){
+    let refresh_surfaces_new = format!(
+        r#"function refreshSurfaces(a){{
  a.rendering=true;const previous=a.instances,accepted=a.accepted,focus=focusSnapshot(a),motion=snapshotDragMotion(a),focusBoundaries=[];let committing=false;
- if(uix){const visit=records=>{for(const r of records||[]){if(r.focusCommitExit&&(r.el.contains(focus.element)||r.focusPending()))focusBoundaries.push({r,internal:r.focusPending()});visit(r.children);}};visit(a.tree);}
- const preparation={fresh:[]};a.preparation=preparation;
+ if(uix){{const visit=records=>{{for(const r of records||[]){{if(r.focusCommitExit&&(r.el.contains(focus.element)||r.focusPending()))focusBoundaries.push({{r,internal:r.focusPending()}});visit(r.children);}}}};visit(a.tree);}}
+ const preparation={{fresh:[]}};a.preparation=preparation;
  nativeFocusDepth++;
- try{
+ try{{
   referenceBegin(a);
   a.nextInstances=new Map();
   const rawSurfaces=a.instance.view();
-  const vs=a.config.surfaces.map((s,i)=>values(rawSurfaces[i],s.descriptors,{n:0,actor:a},a.nextInstances));
+  const vs=a.config.surfaces.map((s,i)=>values(rawSurfaces[i],s.descriptors,{{n:0,actor:a}},a.nextInstances));
   const instances=a.nextInstances;
   preparation.instances=instances;
-  for(let i=0;i<a.config.surfaces.length;i++){
+  for(let i=0;i<a.config.surfaces.length;i++){{
    const s=a.config.surfaces[i],v=vs[i];
    contentRetain(a,preparation,v);
    nativePlan(s.template,v);validateDragPlan(a,s.template,v);validateDocumentReaders(a,s.template,v);validateDocumentEditors(a,s.template,v);
-  }
+  }}
   let commit;
-  if(a.mounted){
+  if(a.mounted){{
    const commits=[];
-   a.config.surfaces.forEach((s,i)=>{
+   a.config.surfaces.forEach((s,i)=>{{
     shape(a.roots.get(s.slot),a.trees[i]);
     for(const r of a.trees[i])commits.push(prepareUpdate(a,r,vs[i]));
-   });
+   }});
    commit=()=>commits.forEach(apply=>apply());
-  }else{
+  }}else{{
    const trees=a.config.surfaces.map((s,i)=>s.template.map(n=>mount(a,n,vs[i],'s'+i)));
-   commit=()=>{
-    a.config.surfaces.forEach((s,i)=>{a.roots.get(s.slot).replaceChildren(...flat(trees[i]));});
+   commit=()=>{{
+    a.config.surfaces.forEach((s,i)=>{{a.roots.get(s.slot).replaceChildren(...flat(trees[i]));}});
     a.trees=trees;a.tree=trees.flat();a.mounted=true;
-   };
-  }
+   }};
+  }}
   const references=referenceWebPrepare(a);
   committing=true;commit();a.instances=instances;referenceWebApply(a,references);
   nativeSync(a);if(!focusManaged(a))for(const r of a.roots.values())restoreFocus(focus,r);
-  activateHosts();syncDialogs();syncViewServices();referenceWebPresent(a,references);publishDrags(a);animateDragMotion(a,motion);
+  activateHosts();{activate_images}syncDialogs();syncViewServices();referenceWebPresent(a,references);publishDrags(a);animateDragMotion(a,motion);
   const observationPlans=prepareObservations(a);
   if(references)referencePublish(a,references.candidate);
-  referenceCommitAllocation(a);referenceRetireScopes(a);a.accepted=vs;
+  referenceCommitAllocation(a);referenceRetireScopes(a);a.accepted=vs;{resolve_anchors}
   if(focusManaged(a))focusRestore(a,focus,references);
   publishObservations(a,observationPlans);
-  for(const {r,internal} of focusBoundaries)if(r.live){if(internal)r.focusDeferExit();else queueMicrotask(()=>{if(a.live&&r.live&&r.lifetime.live&&r.el.isConnected)r.focusCommitExit();});}
+  for(const {{r,internal}} of focusBoundaries)if(r.live){{if(internal)r.focusDeferExit();else queueMicrotask(()=>{{if(a.live&&r.live&&r.lifetime.live&&r.el.isConnected)r.focusCommitExit();}});}}
   contentTransfer(a,preparation,a);contentDisposeScopes(a,previous,instances);
   for(const [path,cell]of previous)if(!instances.has(path))for(const name of Object.keys(cell.state))a.versions.delete('scope:'+path+':'+name);
- }catch(e){
+ }}catch(e){{
   a.focusRecovering=true;
   referenceAbortAllocation(preparation.references);
   a.nextInstances=null;a.preparation=null;
   for(const owner of preparation.fresh)owner.dispose();
   contentDisposeScopes(a,preparation.instances,previous);a.accepted=accepted;
-  if(committing){a.instances=previous;try{recoverView(a,focus);}catch{if(a.root)a.root.dataset.recoveryError='VIEW_RECOVERY_FAILED';}}
+  if(committing){{a.instances=previous;try{{recoverView(a,focus);}}catch{{if(a.root)a.root.dataset.recoveryError='VIEW_RECOVERY_FAILED';}}}}
   throw e;
- }finally{contentRelease(a,preparation);nativeFocusDepth--;a.rendering=false;a.nextInstances=null;a.preparation=null;a.focusRecovering=false;}
-}
-function refresh(a){
+ }}finally{{contentRelease(a,preparation);nativeFocusDepth--;a.rendering=false;a.nextInstances=null;a.preparation=null;a.focusRecovering=false;}}
+}}
+function refresh(a){{
  if(a.config.headless)return;
- if(a.config.surfaces&&a.config.surfaces.length){return refreshSurfaces(a);}"#,
+ if(a.config.surfaces&&a.config.surfaces.length){{return refreshSurfaces(a);}}"#
     );
+    replace_once(&mut source, "function refresh(a){", &refresh_surfaces_new);
 
     let embed_surfaces_init = if embedded {
         r#"
  if(admitted?.surfaces){
   const bound=[];
+  const usesRoot=(Array.isArray(program.layout_nodes)&&program.layout_nodes.length>0)||program.actors.some(cfg=>!cfg.headless&&!(cfg.surfaces&&cfg.surfaces.length));
   for(const cfg of program.actors){
    for(const s of cfg.surfaces||[]){
     if(!Object.hasOwn(admitted.surfaces,s.slot))fail('SURFACE_MISSING');
     const el=admitted.surfaces[s.slot];
-    if(!(el instanceof Element))fail('SURFACE_MISSING');
+    if(!(el instanceof HTMLElement)||!el.isConnected||el.childNodes.length)fail('PN_ROOT');
     bound.push({actor:cfg.name,slot:s.slot,el});
    }
   }
-  for(let i=0;i<bound.length;i++){
-   for(let j=i+1;j<bound.length;j++){
-    const aEl=bound[i].el,bEl=bound[j].el;
+  const containers=usesRoot?[...bound.map(b=>b.el),root]:bound.map(b=>b.el);
+  for(let i=0;i<containers.length;i++){
+   for(let j=i+1;j<containers.length;j++){
+    const aEl=containers[i],bEl=containers[j];
     if(aEl===bEl||aEl.contains(bEl)||bEl.contains(aEl))fail('SURFACE_NESTING');
    }
   }
-  for(const entry of bound)layoutSlots.set(entry.slot,entry.el);
+  for(const entry of bound){
+   if(pnMountedRoots.has(entry.el))fail('PN_ROOT');
+  }
+  for(const entry of bound){
+   pnMountedRoots.set(entry.el,reservation);pnMountedSurfaces.push(entry.el);layoutSlots.set(entry.slot,entry.el);
+  }
  }"#
     } else {
         ""
@@ -2247,7 +2280,7 @@ function refresh(a){
  const container=document.createElement('div');container.dataset.compartment=config.name;
  const owner=lifetime();const a={config,initialConfig,instances:new Map(),nextInstances:null,lifetime:owner,viewLifetime:lifetime(owner),root:container,live:true,dirtyView:false,dirtyResources:new Set(Object.keys(config.resources)),rendering:false,versions:new Map(),executions:owner.executions,message:'Ready.',resources:{},actions:{},mounted:false};
  initBehaviorScopes(a);
- for(const name of Object.keys(config.resources))a.resources[name]=queryCell(a);owner.cleanup.add(()=>{for(const r of Object.values(a.resources))queryRetire(r,true);clearRecovery(a);});
+ for(const name of Object.keys(config.resources))a.resources[name]=queryCell(a);owner.cleanup.add(()=>{for(const r of Object.values(a.resources))queryRetire(r,true);a.errorElement?.remove();a.errorElement=null;clearRecovery(a);});
  for(const name of Object.keys(config.actions))a.actions[name]={pending:false,error:null,active:new Set(),queue:[],generation:0};
  actors.set(config.name,a);const api=apiFor(a);const compartment=new Compartment({api});a.instance=compartment.evaluate(config.code);
  if(Object.values(a.instance.probe()).some(v=>v!=='undefined'))fail('SES_AMBIENT_AUTHORITY');
@@ -2296,7 +2329,7 @@ function startActor(initialConfig,existingFrame=null){{
  if(container)container.dataset.compartment=config.name;
  const a={{config,initialConfig,instances:new Map(),nextInstances:null,lifetime:owner,viewLifetime:lifetime(owner),root:container,roots:hasSurfaces?new Map():null,frames:hasSurfaces?new Map():null,trees:hasSurfaces?[]:null,live:true,dirtyView:false,dirtyResources:new Set(Object.keys(config.resources)),rendering:false,versions:new Map(),executions:owner.executions,message:'Ready.',resources:{{}},actions:{{}},mounted:false}};
  initBehaviorScopes(a);
- for(const name of Object.keys(config.resources))a.resources[name]=queryCell(a);owner.cleanup.add(()=>{{for(const r of Object.values(a.resources))queryRetire(r,true);clearRecovery(a);}});
+ for(const name of Object.keys(config.resources))a.resources[name]=queryCell(a);owner.cleanup.add(()=>{{for(const r of Object.values(a.resources))queryRetire(r,true);a.errorElement?.remove();a.errorElement=null;clearRecovery(a);}});
  for(const name of Object.keys(config.actions))a.actions[name]={{pending:false,error:null,active:new Set(),queue:[],generation:0}};
  actors.set(config.name,a);const api=apiFor(a);const compartment=new Compartment({{api}});a.instance=compartment.evaluate(config.code);
  if(Object.values(a.instance.probe()).some(v=>v!=='undefined'))fail('SES_AMBIENT_AUTHORITY');
@@ -2307,10 +2340,11 @@ function startActor(initialConfig,existingFrame=null){{
   for(const s of config.surfaces){{
    const slotEl=layoutSlots.get(s.slot);if(!slotEl)fail('SURFACE_MISSING');
    const sc=document.createElement('div');sc.dataset.compartment=config.name;sc.dataset.wodgetSurface=s.slot;
-   const frame=existingFrame?.get?.(s.slot)||(uix?document.createElement('div'):sc);
+   const reused=existingFrame?.get?.(s.slot)||null;
+   const frame=reused||(uix?document.createElement('div'):sc);
    if(uix){{frame.dataset.ifcActor=config.name;frame.style.display='contents';frame.actorOwner=owner;frame.append(sc);owner.cleanup.add(()=>{{if(frame.actorOwner===owner)frame.remove();}});}}
    else{{owner.cleanup.add(()=>{{sc.remove();}});}}
-   if(!existingFrame)slotEl.append(frame);
+   if(!reused)slotEl.append(frame);
    a.roots.set(s.slot,sc);a.frames.set(s.slot,frame);
   }}
   a.root=a.roots.get(config.surfaces[0].slot);a.frame=a.frames.get(config.surfaces[0].slot);

@@ -614,3 +614,320 @@ app "PnLayout" {
     assert!(static_js.contains("refreshSurfaces"));
     assert!(!static_js.contains("new Compartment("));
 }
+
+#[test]
+fn formatter_roundtrips_static_layout_and_named_surface_views() {
+    let source = r#"app "FmtLayout" {
+  layout workspace {
+    <div class="shell"><header><actor-slot name="top_bar" /></header><main><actor-slot name="style" /></main></div>
+  }
+  style {
+    .shell { display: grid; }
+  }
+  actor chrome {
+    state label: text = "Hi";
+    view in top_bar { <header><p>{label}</p></header> }
+    view in style { <section><span>{label}</span></section> }
+  }
+}"#;
+    let formatted = wodget::language::formatter::format(source).expect("format layout/surface app");
+    assert!(formatted.contains("layout workspace {"));
+    assert!(formatted.contains(r#"<actor-slot name="top_bar" />"#));
+    assert!(formatted.contains("view in top_bar {"));
+    assert!(formatted.contains("view in style {"));
+    assert!(formatted.contains(".shell {\n"));
+    let second =
+        wodget::language::formatter::format(&formatted).expect("idempotent second format pass");
+    assert_eq!(formatted, second);
+
+    // Also verify `layout style { ... }` is routed to template::format, not style::format.
+    let layout_named_style = r#"app "FmtStyleLayout" {
+  layout style { <div><actor-slot name="main" /></div> }
+  actor a { view in main { <p>ok</p> } }
+}"#;
+    let fmt2 =
+        wodget::language::formatter::format(layout_named_style).expect("format layout named style");
+    assert_eq!(
+        fmt2,
+        wodget::language::formatter::format(&fmt2).expect("idempotent layout style")
+    );
+}
+
+#[test]
+fn check_ids_scoped_per_surface_allows_same_id_across_surfaces_and_rejects_within_surface() {
+    let across_surfaces = r#"
+app "PerSurfaceIds" {
+  layout workspace {
+    <div><actor-slot name="left" /><actor-slot name="right" /></div>
+  }
+  actor panel {
+    view in left { <div id="box"><p>L</p></div> }
+    view in right { <div id="box"><p>R</p></div> }
+  }
+}
+"#;
+    let program = parser::parse(across_surfaces).expect("parse across surfaces");
+    let panel_policy = policy_for(&["panel"]);
+    let checked = check::check(&program, &panel_policy)
+        .expect("same id in distinct surfaces must be allowed");
+    let artifacts = web::emit(&checked);
+    assert!(artifacts.files["app.js"].contains("refreshSurfaces"));
+
+    let dup_in_same_surface = r#"
+app "DupSameSurfaceId" {
+  layout workspace {
+    <div><actor-slot name="left" /></div>
+  }
+  actor panel {
+    view in left { <div id="dup">1</div><div id="dup">2</div> }
+  }
+}
+"#;
+    let program = parser::parse(dup_in_same_surface).expect("parse dup same surface");
+    let err = check::check(&program, &policy_for(&["panel"]))
+        .err()
+        .expect("duplicate id within same surface must fail");
+    assert!(
+        err.code.contains("ID") || err.message.contains("duplicate"),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn validate_layout_enforces_surface_bounds_and_synthetic_slot_collision() {
+    // 1. >64 surfaces on a single actor rejected at check time.
+    let mut surfaces_src = String::new();
+    for i in 0..65 {
+        surfaces_src.push_str(&format!("    view in s_{i} {{ <p>{i}</p> }}\n"));
+    }
+    let too_many_surfaces = format!(
+        "app \"TooMany\" {{\n  layout workspace;\n  actor big {{\n{surfaces_src}  }}\n}}\n"
+    );
+    let program = parser::parse(&too_many_surfaces).expect("parse 65 surfaces");
+    let err = check::check(&program, &policy_for(&["big"]))
+        .err()
+        .expect(">64 surfaces on one actor must be rejected");
+    assert_eq!(err.code, "LAYOUT_LIMIT");
+
+    // 2. Bare-view actor 0 synthetic slot `a0` collides with named surface `view in a0`.
+    let collide_a0 = r#"
+app "CollideA0" {
+  layout workspace;
+  actor bare_first { view { <p>bare</p> } }
+  actor named_second { view in a0 { <p>collision</p> } }
+}
+"#;
+    let p = parser::parse(collide_a0).expect("parse collide a0");
+    let err = check::check(&p, &policy_for(&["bare_first", "named_second"]))
+        .err()
+        .expect("a0 collision must be rejected");
+    assert_eq!(err.code, "DUPLICATE_SLOT");
+
+    // 3. Reverse order: named surface `view in a1` before bare-view actor 1.
+    let collide_a1 = r#"
+app "CollideA1" {
+  layout workspace;
+  actor named_first { view in a1 { <p>collision</p> } }
+  actor bare_second { view { <p>bare</p> } }
+}
+"#;
+    let p = parser::parse(collide_a1).expect("parse collide a1");
+    let err = check::check(&p, &policy_for(&["named_first", "bare_second"]))
+        .err()
+        .expect("reverse-order a1 collision must be rejected");
+    assert_eq!(err.code, "DUPLICATE_SLOT");
+}
+
+#[test]
+fn cross_surface_anchor_cycle_is_rejected_statically() {
+    let source = r#"
+app "CrossSurfaceCycle" {
+  layout workspace {
+    <div><actor-slot name="left" /><actor-slot name="right" /></div>
+  }
+  actor main {
+    state open: bool = true;
+    ref r1: element_ref<element>;
+    ref r2: element_ref<element>;
+    view in left {
+      <div anchor={r2} popover={open}><span ref={r1}>A</span></div>
+    }
+    view in right {
+      <div anchor={r1} popover={open}><span ref={r2}>B</span></div>
+    }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse cross-surface anchor cycle");
+    let err = check::check_profile(
+        &program,
+        &policy_for(&["main"]),
+        web::profile::Profile::Uix1,
+    )
+    .err()
+    .expect("cross-surface anchor cycle must fail check");
+    assert!(
+        err.message.contains("anchor relationship cycle"),
+        "expected anchor cycle diagnostic, got: {err:?}"
+    );
+}
+
+#[test]
+fn static_layout_rejects_empty_block_overlong_attrs_and_control_chars() {
+    // 1. Empty `layout workspace {}` and whitespace-only block.
+    for empty in [
+        r#"app "E1" { layout workspace {} headless actor h { state x: number = 0; } }"#,
+        r#"app "E2" { layout workspace {   } headless actor h { state x: number = 0; } }"#,
+    ] {
+        let err = parser::parse(empty).expect_err("empty layout block must be rejected");
+        assert_eq!(err.code, "PARSE");
+    }
+
+    // 2. Attribute exceeding `limits::attribute_bytes()`.
+    let big = "a".repeat(wodget::limits::attribute_bytes() + 1);
+    let big_attr = format!(
+        r#"app "BigAttr" {{ layout workspace {{ <div class="{big}"><actor-slot name="s" /></div> }} actor a {{ view in s {{ <p>ok</p> }} }} }}"#
+    );
+    assert!(
+        parser::parse(&big_attr).is_err(),
+        "overlong layout attribute must be rejected"
+    );
+
+    // 3. Raw ASCII control character in layout attribute and in layout text.
+    let ctrl_attr = "app \"CtrlA\" { layout workspace { <div class=\"ok\x07\"><actor-slot name=\"s\" /></div> } actor a { view in s { <p>ok</p> } } }";
+    assert!(
+        parser::parse(ctrl_attr).is_err(),
+        "control char in layout attribute must be rejected"
+    );
+    let ctrl_text = "app \"CtrlT\" { layout workspace { <div>hi\x07<actor-slot name=\"s\" /></div> } actor a { view in s { <p>ok</p> } } }";
+    assert!(
+        parser::parse(ctrl_text).is_err(),
+        "control char in layout text must be rejected"
+    );
+}
+
+#[test]
+fn classic_web_multi_surface_runtime_emits_parity_hooks_and_per_surface_paths() {
+    let source = r#"
+app "ClassicMultiParity" {
+  layout workspace {
+    <div><actor-slot name="left" /><actor-slot name="right" /></div>
+  }
+  actor main {
+    state open: bool = false;
+    state pick: option<text> = null;
+    ref anchor_btn: element_ref<focusable>;
+    view in left {
+      <div>
+        <button ref={anchor_btn}>Trigger</button>
+        <input type="radio" group="g" option={"a"} bind:selected={pick}>
+      </div>
+    }
+    view in right {
+      <div anchor={anchor_btn} popover={open}><p>{value_or(pick, "")}</p></div>
+    }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse multi-surface anchor app");
+    let main_policy = policy_for(&["main"]);
+    let checked = check::check_profile(&program, &main_policy, web::profile::Profile::Uix1)
+        .expect("check uix1 multi-surface app");
+    let artifacts = web::emit(&checked);
+    let app_js = &artifacts.files["app.js"];
+
+    // Per-surface `$path` initialization in `$slots` (JSON-escaped inside actor `code`).
+    assert!(app_js.contains(r#"$path:\"/s0\""#));
+    assert!(app_js.contains(r#"$path:\"/s1\""#));
+
+    // Shared `actorRoots`/`actorOwns` helpers and multi-surface recovery/reference/native hooks.
+    assert!(app_js.contains("function actorRoots(a)"));
+    assert!(app_js.contains("function actorOwns(a,el)"));
+    assert!(app_js.contains("function surfaceTarget(a,r)"));
+    assert!(app_js.contains("const existing=a.frames||a.frame"));
+    assert!(app_js.contains("const scopePrefix=a.roots?'s'+si+'-':''"));
+    assert!(app_js.contains("a.errorElement?.remove()"));
+
+    // Anchor post-commit resolution runs inside `refreshSurfaces` as well as `refresh`.
+    let rs_start = app_js
+        .find("function refreshSurfaces(a)")
+        .expect("refreshSurfaces");
+    let rs_end = app_js[rs_start..]
+        .find("\nfunction refresh(a){")
+        .expect("end of refreshSurfaces");
+    let rs_body = &app_js[rs_start..rs_start + rs_end];
+    assert!(
+        rs_body.contains("anchorResolve(r);anchorRetry(r);"),
+        "refreshSurfaces must run post-commit anchor resolution"
+    );
+
+    // Embedded mode checks HTMLElement + isConnected + childNodes.length + pnMountedRoots + SURFACE_NESTING with root.
+    let embed_source = r#"
+app "EmbedParity" {
+  layout workspace;
+  actor bare { view { <p>bare</p> } }
+  actor multi {
+    view in slot_x { <p>x</p> }
+    view in slot_y { <p>y</p> }
+  }
+}
+"#;
+    let ep = parser::parse(embed_source).expect("parse embed parity");
+    let embed_policy = policy_for(&["bare", "multi"]);
+    let inputs = wodget::providers::neutral::admission::Inputs::parse(
+        r#"{"schema_version":1,"contracts":{},"bindings":{}}"#,
+    )
+    .expect("empty pn inputs");
+    let approval = wodget::providers::neutral::admission::parse_policy(
+        r#"{"schema_version":2,"bindings":{},"actors":{}}"#,
+    )
+    .expect("empty pn approval");
+    let ec = wodget::providers::neutral::admission::check(
+        &ep,
+        &embed_policy,
+        web::profile::Profile::Uix1,
+        &inputs,
+        &approval,
+    )
+    .expect("check embed parity");
+    let embed_artifacts = web::embed::emit(&ec).expect("emit embed bundle");
+    let app_mjs = &embed_artifacts.files["app.mjs"];
+    assert!(app_mjs.contains("const pnMountedSurfaces=[]"));
+    assert!(app_mjs.contains("pnMountedRoots.set(entry.el,reservation)"));
+    assert!(app_mjs.contains(
+        "if(!(el instanceof HTMLElement)||!el.isConnected||el.childNodes.length)fail('PN_ROOT')"
+    ));
+    assert!(
+        app_mjs
+            .contains("const containers=usesRoot?[...bound.map(b=>b.el),root]:bound.map(b=>b.el)")
+    );
+}
+
+#[test]
+fn migration_source_rewrite_traverses_named_surface_views() {
+    let source = r#"
+app "MigrateSurface" {
+  layout workspace {
+    <div><actor-slot name="nav" /></div>
+  }
+  capability go_ext mutation (text) -> text;
+  actor main {
+    uses go_ext;
+    state note: text private = "";
+    view in nav {
+      <a external:go_ext={"https://example.com"}>Docs</a>
+    }
+  }
+}
+"#;
+    let outcome = wodget::migration::source(source).expect("rewrite surface source");
+    assert!(
+        outcome
+            .report
+            .former_gates
+            .iter()
+            .any(|g| g.name == "go_ext" && g.effect == Some("external_open")),
+        "expected external_open gate from named surface, got: {:?}",
+        outcome.report.former_gates
+    );
+}

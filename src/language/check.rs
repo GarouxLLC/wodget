@@ -1347,12 +1347,10 @@ fn check_target<'a>(
             if actor.surfaces.is_empty() {
                 (target.check_ids)(&actor.view)?;
             } else {
-                let combined_ast_views: Vec<Node> = actor
-                    .surfaces
-                    .iter()
-                    .flat_map(|s| s.view.iter().cloned())
-                    .collect();
-                (target.check_ids)(&combined_ast_views)?;
+                for surface in &actor.surfaces {
+                    (target.check_ids)(&surface.view)
+                        .map_err(|error| error.with_fallback_span(surface.span))?;
+                }
             }
             crate::backends::web::admission::check_svg_structure(&view)?;
             resolution_work.retain(&resolver)?;
@@ -1596,8 +1594,8 @@ fn check_target<'a>(
         })
         .collect();
     for actor in &typed_actors {
+        super::anchors::validate_cycles(actor.all_views())?;
         for view in actor.all_views() {
-            super::anchors::validate_cycles(view)?;
             host_reference_feature |=
                 host_references(view, &editor_operations, &reader_operations)?;
         }
@@ -5006,8 +5004,13 @@ fn validate_layout_and_slots(program: &Program) -> Result<(), Diagnostic> {
     let mut declared_slots = BTreeMap::new();
     collect_layout_slots(&program.layout_nodes, &mut declared_slots)?;
 
+    const MAX_ACTOR_SURFACES: usize = 64;
+    const MAX_TOTAL_SURFACES: usize = 1024;
     let mut bound_slots: BTreeMap<&str, Span> = BTreeMap::new();
-    for actor in &program.actors {
+    let mut seen_slots: BTreeSet<String> = BTreeSet::new();
+    let mut total_surfaces: usize = 0;
+    let mut total_roots: usize = 0;
+    for (actor_idx, actor) in program.actors.iter().enumerate() {
         if actor.headless
             && (!actor.view.is_empty()
                 || !actor.surfaces.is_empty()
@@ -5037,6 +5040,51 @@ fn validate_layout_and_slots(program: &Program) -> Result<(), Diagnostic> {
             )
             .at_span(actor.span));
         }
+        if actor.surfaces.len() > MAX_ACTOR_SURFACES {
+            return Err(Diagnostic::new(
+                "LAYOUT_LIMIT",
+                format!(
+                    "actor `{}` exceeds maximum of {MAX_ACTOR_SURFACES} surfaces",
+                    actor.name
+                ),
+                actor.span.line,
+                actor.span.column,
+            )
+            .at_span(actor.span));
+        }
+        total_surfaces = total_surfaces.saturating_add(actor.surfaces.len());
+        if !actor.headless {
+            if actor.surfaces.is_empty() {
+                total_roots = total_roots.saturating_add(1);
+                let synthetic = format!("a{actor_idx}");
+                if !seen_slots.insert(synthetic.clone()) {
+                    return Err(Diagnostic::new(
+                        "DUPLICATE_SLOT",
+                        format!(
+                            "actor `{}` bare view collides with reserved slot `{synthetic}`",
+                            actor.name
+                        ),
+                        actor.span.line,
+                        actor.span.column,
+                    )
+                    .at_span(actor.span));
+                }
+            } else {
+                total_roots = total_roots.saturating_add(actor.surfaces.len());
+            }
+        }
+        if total_surfaces >= MAX_TOTAL_SURFACES || total_roots >= MAX_TOTAL_SURFACES {
+            return Err(Diagnostic::new(
+                "LAYOUT_LIMIT",
+                format!(
+                    "program exceeds maximum of {} surfaces",
+                    MAX_TOTAL_SURFACES - 1
+                ),
+                actor.span.line,
+                actor.span.column,
+            )
+            .at_span(actor.span));
+        }
         for surface in &actor.surfaces {
             if !super::parser::is_valid_slot_name(&surface.slot) {
                 return Err(Diagnostic::new(
@@ -5050,6 +5098,7 @@ fn validate_layout_and_slots(program: &Program) -> Result<(), Diagnostic> {
             if bound_slots
                 .insert(surface.slot.as_str(), surface.span)
                 .is_some()
+                || !seen_slots.insert(surface.slot.clone())
             {
                 return Err(Diagnostic::new(
                     "DUPLICATE_SLOT",

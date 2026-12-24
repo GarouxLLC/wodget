@@ -5,11 +5,11 @@ use actor_wasm_runtime::{
         Action, Actor, BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, BinaryOp, CAP_HYDRATE,
         CAP_NEEDS_WIR, CAP_SSR_HTML, CONC_DROP, DataStore, ERR_BAD_MAGIC, ERR_INVALID_TAG,
         ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED, EffectIntent, EventBinding,
-        EventInput, EventPayload, Expr, LIFE_ACTOR, MAX_ACTOR_SURFACES, Node, OP_BIND_ROOT,
-        OP_BIND_SLOT_ROOT, OP_MOUNT_ROOT, OP_MOUNT_SLOT_ROOT, OP_QUERY, OperationSpec, PatchOp,
-        Program, Resource, ResponseFrame, SsrContext, Stmt, TelemetryStats, WIR_CAP_TABLE_VERSION,
-        WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, decode_program, decode_response_frame,
-        decode_ssr_frame,
+        EventInput, EventPayload, Expr, Interaction, LIFE_ACTOR, MAX_ACTOR_SURFACES, Node,
+        OP_BIND_ROOT, OP_BIND_SLOT_ROOT, OP_MOUNT_ROOT, OP_MOUNT_SLOT_ROOT, OP_QUERY,
+        OperationSpec, PatchOp, Program, Resource, ResponseFrame, SsrContext, Stmt, TelemetryStats,
+        WIR_CAP_TABLE_VERSION, WIR_LAYOUT_VERSION, WIR_MAGIC, WIR_VERSION, decode_program,
+        decode_response_frame, decode_ssr_frame,
         encode::{
             encode_deliver_response, encode_event_input, encode_program, encode_program_v3,
             encode_program_v4, encode_program_v5, encode_program_v11, encode_response_frame,
@@ -1255,4 +1255,118 @@ fn c_abi_exports_work_with_v11_multi_surface_and_headless_program() {
     assert_eq!(bind_slots, vec!["top", "bottom"]);
 
     assert_eq!(actor_dispose(), 0);
+}
+
+#[test]
+fn ssr_strips_reserved_framework_attrs_while_preserving_controlled_cid() {
+    let mut actor = empty_actor("spoof");
+    actor.view = vec![Node::Element {
+        tag: "div".into(),
+        attributes: vec![
+            ("class".into(), "safe".into()),
+            ("data-wodget-slot".into(), "hijack".into()),
+            ("DATA-WODGET-CUSTOM".into(), "1".into()),
+            ("data-wodget".into(), "1".into()),
+            ("data-actor-root".into(), "0".into()),
+            ("data-compartment".into(), "other".into()),
+            ("data-ifc-actor".into(), "other".into()),
+            ("data-user-ok".into(), "yes".into()),
+        ],
+        binding: None,
+        events: vec![],
+        dynamic: vec![],
+        children: vec![Node::Element {
+            tag: "input".into(),
+            attributes: vec![
+                ("type".into(), "text".into()),
+                ("data-wodget-cid".into(), "spoofed-cid".into()),
+                ("data-wodget-slot".into(), "bad".into()),
+            ],
+            binding: None,
+            events: vec![],
+            dynamic: vec![],
+            children: vec![],
+        }],
+    }];
+    let prog = Program {
+        actors: vec![actor],
+        ..Program::default()
+    };
+    let mut rt = load_runtime(&prog);
+    assert_eq!(rt.set_ssr_context(SsrContext::default()), 0);
+    assert_eq!(rt.mount_ssr(), 0);
+    let frame = decode_ssr_frame(rt.output()).expect("decode ssr frame");
+    assert_eq!(frame.chunks.len(), 1);
+    let html = &frame.chunks[0].html;
+    assert!(html.contains(r#"class="safe""#), "html={html}");
+    assert!(html.contains(r#"data-user-ok="yes""#), "html={html}");
+    assert!(!html.contains("data-wodget-slot"), "html={html}");
+    assert!(!html.contains("DATA-WODGET-CUSTOM"), "html={html}");
+    assert!(!html.contains("data-wodget=\"1\""), "html={html}");
+    assert!(!html.contains("data-actor-root"), "html={html}");
+    assert!(!html.contains("data-compartment"), "html={html}");
+    assert!(!html.contains("data-ifc-actor"), "html={html}");
+    assert!(!html.contains("spoofed-cid"), "html={html}");
+    assert!(
+        html.contains(r#"data-wodget-cid="a0/n0/n0|t=text""#),
+        "controlled data-wodget-cid must still be emitted: html={html}"
+    );
+}
+
+#[test]
+fn wir_v11_rejects_a0_collision_headless_interactions_and_actor_overflow() {
+    // 1. Bare-view actor 0 (`a0`) colliding with named surface slot `a0`.
+    let mut bare = empty_actor("bare");
+    bare.view = vec![elem("p", vec![text_node(lit_str("hi"))])];
+    let mut named = empty_actor("named");
+    named.surfaces = vec![("a0".into(), vec![elem("p", vec![text_node(lit_str("x"))])])];
+    assert_eq!(
+        decode_program(&encode_program_v11(&Program {
+            actors: vec![bare.clone(), named],
+            ..Program::default()
+        })),
+        Err(ERR_INVALID_TAG)
+    );
+
+    // 2. Reverse order: named surface `a1` before bare-view actor 1.
+    let mut named_first = empty_actor("named_first");
+    named_first.surfaces = vec![("a1".into(), vec![elem("p", vec![text_node(lit_str("x"))])])];
+    assert_eq!(
+        decode_program(&encode_program_v11(&Program {
+            actors: vec![named_first, bare],
+            ..Program::default()
+        })),
+        Err(ERR_INVALID_TAG)
+    );
+
+    // 3. Headless actor with non-empty `interactions` rejected.
+    let mut bad_headless = empty_actor("bad_headless_inter");
+    bad_headless.headless = true;
+    bad_headless.interactions.push(Interaction {
+        name: "dnd".into(),
+        action: "drop".into(),
+        accept: Expr::Literal(Value::Bool(true)),
+    });
+    assert_eq!(
+        decode_program(&encode_program_v11(&Program {
+            actors: vec![bad_headless],
+            ..Program::default()
+        })),
+        Err(ERR_INVALID_TAG)
+    );
+
+    // 4. `actors.len() >= FIRST_VDOM_NODE_ID` (1024 actors) rejected.
+    let mut many_actors = Vec::with_capacity(FIRST_VDOM_NODE_ID as usize);
+    for i in 0..FIRST_VDOM_NODE_ID {
+        let mut a = empty_actor(&format!("h{i}"));
+        a.headless = true;
+        many_actors.push(a);
+    }
+    assert_eq!(
+        decode_program(&encode_program_v11(&Program {
+            actors: many_actors,
+            ..Program::default()
+        })),
+        Err(ERR_LIMIT_EXCEEDED)
+    );
 }
