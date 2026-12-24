@@ -323,13 +323,14 @@ fn append(policy: &Policy, state: &mut State, out: Observation) -> (result: Obse
 
 // Keep the explicit Vec::new/push contracts in the audited executable path.
 #[allow(clippy::vec_init_then_push)]
-fn step(policy: &Policy, plans: &Vec<Plan>, state: &mut State, frame: &Frame, work: &mut usize)
-    -> (out: Observation)
+fn step(policy: &Policy, plans: &Vec<Plan>, state: &mut State, frame: &Frame, work: &mut usize,
+    query_only: bool) -> (out: Observation)
     requires state_safe(policy, old(state)), old(state).step_count < usize::MAX,
     ensures state_safe(policy, final(state)),
         final(state).history@ == old(state).history@.push(out),
         final(state).step_count == old(state).step_count + 1,
         mediated(policy, plans, frame, out, old(state).history@),
+        query_only ==> query_dispatch(out),
         *final(work) <= *old(work),
 {
     if !spend(work, 1) { return append(policy, state, Observation::Incomplete); }
@@ -418,10 +419,11 @@ fn step(policy: &Policy, plans: &Vec<Plan>, state: &mut State, frame: &Frame, wo
                 }
                 field += 1;
             }
-            if !dispatch::admit_dispatch(policy, call,
+            if !dispatch::admit_dispatch_with_mode(policy, call,
                 dispatch::Current { instance:state.instance, generation:state.generation, alive:state.alive },
                 &plans[call.grant.plan], request,
-                dispatch::Lookup { declared_slot:*declared_slot, approved_slot:*approved_slot }, allowance) {
+                dispatch::Lookup { declared_slot:*declared_slot, approved_slot:*approved_slot }, allowance,
+                query_only) {
                 return append(policy, state, Observation::Denied);
             }
             state.calls.set(*invocation, Invocation { issued:true, ..call });
@@ -493,6 +495,14 @@ pub open spec fn adapter_spec(call: Invocation) -> Owner {
         generation:call.generation, invocation:call.invocation }
 }
 
+/// SSR `query_only` observation predicate: a dispatch carries a query grant.
+pub open spec fn query_dispatch(observation: Observation) -> bool {
+    match observation {
+        Observation::Dispatch { call, .. } => call.grant.kind == 0,
+        _ => true,
+    }
+}
+
 /// Incremental `O(1)` verified mediation machine. Fields remain private so
 /// callers cannot forge authority, bypass policy, or fabricate ghost history.
 /// History and prior frames live strictly in `Ghost<Seq<...>>` with zero
@@ -502,6 +512,7 @@ pub struct Machine {
     plans: Vec<Plan>,
     state: State,
     halted: bool,
+    query_only: bool,
     frames: Ghost<Seq<Frame>>,
 }
 
@@ -512,6 +523,7 @@ impl Machine {
     pub closed spec fn frames(&self) -> Seq<Frame> { self.frames@ }
     pub closed spec fn slots(&self) -> Seq<Slot> { self.state.slots@ }
     pub closed spec fn halted(&self) -> bool { self.halted }
+    pub closed spec fn query_only(&self) -> bool { self.query_only }
     pub closed spec fn state_inv(&self) -> bool { state_safe(&self.policy, &self.state) }
 
     pub open spec fn safe(&self) -> bool {
@@ -525,6 +537,8 @@ impl Machine {
             #[trigger] self.history()[j] == Observation::Incomplete)
         && (forall|i: int| #![trigger self.slots()[i]] 0 <= i < self.slots().len() ==>
             authority::confined(&self.policy(), self.slots()[i].owner, self.slots()[i].atoms@))
+        && (self.query_only() ==> forall|i: int| 0 <= i < self.history().len() ==>
+            query_dispatch(#[trigger] self.history()[i]))
     }
 
     pub fn new(policy: Policy, plans: Vec<Plan>, instance: usize, generation: usize) -> (machine: Self)
@@ -534,6 +548,22 @@ impl Machine {
             machine.history() == Seq::<Observation>::empty(),
             machine.frames() == Seq::<Frame>::empty(),
             !machine.halted(),
+            !machine.query_only(),
+    {
+        Self::new_with_mode(policy, plans, instance, generation, false)
+    }
+
+    /// SSR mode constructor: with `query_only`, every dispatch this machine
+    /// ever emits carries a query (kind 0) grant.
+    pub fn new_with_mode(policy: Policy, plans: Vec<Plan>, instance: usize, generation: usize,
+        query_only: bool) -> (machine: Self)
+        ensures machine.safe(),
+            machine.policy() == policy,
+            machine.plans() == plans,
+            machine.history() == Seq::<Observation>::empty(),
+            machine.frames() == Seq::<Frame>::empty(),
+            !machine.halted(),
+            machine.query_only() == query_only,
     {
         let state = State {
             instance,
@@ -549,6 +579,7 @@ impl Machine {
             plans,
             state,
             halted: false,
+            query_only,
             frames: Ghost(Seq::empty()),
         }
     }
@@ -560,6 +591,7 @@ impl Machine {
             final(self).history() == Seq::<Observation>::empty(),
             final(self).frames() == Seq::<Frame>::empty(),
             !final(self).halted(),
+            final(self).query_only() == old(self).query_only(),
     {
         self.state = State {
             instance,
@@ -587,6 +619,12 @@ impl Machine {
         self.halted
     }
 
+    pub fn is_query_only(&self) -> (query_only: bool)
+        ensures query_only == self.query_only(),
+    {
+        self.query_only
+    }
+
     pub fn policy_ref(&self) -> (policy: &Policy)
         ensures *policy == self.policy(),
     {
@@ -611,6 +649,8 @@ impl Machine {
             final(self).frames() == old(self).frames().push(*frame),
             mediated(&final(self).policy(), &final(self).plans(), frame, out, old(self).history()),
             old(self).halted() ==> out == Observation::Incomplete && final(self).halted(),
+            final(self).query_only() == old(self).query_only(),
+            old(self).query_only() ==> query_dispatch(out),
     {
         let ghost before = self.state.history@;
         let ghost prev_frames = self.frames@;
@@ -618,7 +658,8 @@ impl Machine {
             append(&self.policy, &mut self.state, Observation::Incomplete)
         } else {
             let mut work = limit;
-            let result = step(&self.policy, &self.plans, &mut self.state, frame, &mut work);
+            let result = step(&self.policy, &self.plans, &mut self.state, frame, &mut work,
+                self.query_only);
             if matches!(result, Observation::Incomplete) {
                 self.halted = true;
             }
@@ -637,6 +678,12 @@ impl Machine {
                 } else {
                     assert(self.state.history@.take(i) =~= before);
                     assert(self.frames@[i] == *frame);
+                }
+            }
+            if self.query_only {
+                assert forall|i: int| 0 <= i < self.state.history@.len() implies
+                    query_dispatch(#[trigger] self.state.history@[i]) by {
+                    if i < before.len() { assert(self.state.history@[i] == before[i]); }
                 }
             }
         }
@@ -665,7 +712,7 @@ pub fn execute(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: 
     {
         let index = observations.len();
         let ghost before = state.history@;
-        let result = step(policy, plans, &mut state, &frames[index], &mut work);
+        let result = step(policy, plans, &mut state, &frames[index], &mut work, false);
         observations.push(result);
         proof {
             assert(observations@ =~= state.history@);

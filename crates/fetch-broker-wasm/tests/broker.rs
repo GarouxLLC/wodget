@@ -1976,3 +1976,94 @@ fn wire_try_encode_rejects_u32_overflow_instead_of_saturating() {
         Err(wire::ERR_LIMIT_EXCEEDED)
     );
 }
+
+#[test]
+fn fm04_broker_rejects_channel_three_and_path_query_fragment_space_delimiters() {
+    let g = grant(0);
+    // Plan attempting to allow channel 3 is never admitted.
+    let mut bad_plan = get_plan();
+    bad_plan.fields[0].channel = 3;
+    let mut broker = init_broker(g, &[bad_plan], 1_000_000);
+    step_frame(&mut broker, &enter(1));
+    step_frame(&mut broker, &call(g, 1, 0));
+    let mut req = get_request();
+    req.fields[0].channel = 3;
+    assert_eq!(
+        step_frame(&mut broker, &issue_req(g, 1, 0, 1, req)).1,
+        Observation::Denied
+    );
+
+    // Path segment delimiters `?`, `#`, and space are rejected through broker_step.
+    let mut broker2 = init_broker(g, &[get_plan()], 1_000_000);
+    step_frame(&mut broker2, &enter(1));
+    step_frame(&mut broker2, &call(g, 1, 0));
+    for bad in [&b"a?x=1"[..], &b"a#frag"[..], &b"a b"[..]] {
+        let mut r = get_request();
+        r.fields[0].value = bad.to_vec();
+        assert_eq!(
+            step_frame(&mut broker2, &issue_req(g, 1, 0, 1, r)).1,
+            Observation::Denied,
+            "expected broker denial for path segment {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn fm04_broker_query_only_mode_blocks_mutations_and_streams() {
+    let g_query = grant(0);
+    let g_mut = Grant {
+        export: 41,
+        kind: 1,
+        ..g_query
+    };
+    let g_stream = Grant {
+        export: 42,
+        kind: 2,
+        ..g_query
+    };
+    let pol = Policy {
+        declared: vec![g_query, g_mut, g_stream],
+        approved: vec![g_query, g_mut, g_stream],
+    };
+    let init = wire::encode_init(1, 1, 1_000_000, &pol, &[get_plan()]);
+    let mut broker = Broker::new();
+    assert_eq!(broker.init_bytes_with_mode(&init, true), 0);
+    step_frame(&mut broker, &enter(1));
+
+    for (idx, g) in [g_query, g_mut, g_stream].into_iter().enumerate() {
+        let (_, opened) = step_frame(
+            &mut broker,
+            &frame(
+                actor(1),
+                Command::Call {
+                    api: 0,
+                    grant: g,
+                    declared_slot: idx,
+                    approved_slot: idx,
+                    arguments: vec![Atom::Data],
+                },
+            ),
+        );
+        let Observation::Opened { call: inv, slot } = opened else {
+            panic!("expected Opened");
+        };
+        let (_, obs) = step_frame(
+            &mut broker,
+            &frame(
+                adapter(g, 1, inv.invocation),
+                Command::Issue {
+                    handle: slot,
+                    invocation: inv.invocation,
+                    declared_slot: idx,
+                    approved_slot: idx,
+                    request: get_request(),
+                },
+            ),
+        );
+        if g.kind == 0 {
+            assert!(matches!(obs, Observation::Dispatch { .. }));
+        } else {
+            assert_eq!(obs, Observation::Denied);
+        }
+    }
+}

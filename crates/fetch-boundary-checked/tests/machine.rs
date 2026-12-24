@@ -722,3 +722,314 @@ fn incremental_machine_latches_exhaustion_and_blocks_later_dispatches() {
     assert!(machine.is_halted());
     assert_eq!(machine.step_count(), 4);
 }
+
+#[test]
+fn fm04_channel_three_and_path_query_fragment_space_delimiters_reject() {
+    // Channel 3 (host credential) is rejected even when both plan and request declare channel 3.
+    let mut cred_plan = plan();
+    cred_plan.fields[1].channel = 3;
+    let mut cred_req = request();
+    cred_req.fields[1].channel = 3;
+    assert!(
+        !dispatch::check_request(&cred_plan, &cred_req, 10_000),
+        "broker must never admit channel 3 (host credential)"
+    );
+
+    // Path segment delimiters `?`, `#`, and ASCII space must be rejected on channel 0.
+    for bad_seg in [
+        &b"a?b"[..],
+        &b"a#b"[..],
+        &b"a b"[..],
+        &b"?"[..],
+        &b"#"[..],
+        &b" "[..],
+        &b"."[..],
+        &b".."[..],
+        &b"a/b"[..],
+        &b"a\\b"[..],
+        &b"%2f"[..],
+        &b""[..],
+    ] {
+        let mut r = request();
+        r.fields[0].value = bad_seg.to_vec();
+        assert!(
+            !dispatch::check_request(&plan(), &r, 10_000),
+            "expected path rejection for {bad_seg:?}"
+        );
+    }
+
+    // Query (channel 1) and header (channel 2) still allow `?`, `#`, and space.
+    let mut qh_plan = plan();
+    qh_plan.fields = vec![
+        FieldRule {
+            name: 1,
+            channel: 1,
+            max_bytes: 32,
+            fixed: None,
+        },
+        FieldRule {
+            name: 2,
+            channel: 2,
+            max_bytes: 32,
+            fixed: None,
+        },
+    ];
+    let mut qh_req = request();
+    qh_req.fields = vec![
+        Field {
+            name: 1,
+            channel: 1,
+            value: b"a?b#c d".to_vec(),
+        },
+        Field {
+            name: 2,
+            channel: 2,
+            value: b"text/plain; a=b".to_vec(),
+        },
+    ];
+    assert!(dispatch::check_request(&qh_plan, &qh_req, 10_000));
+}
+
+#[test]
+fn fm04_stream_submachine_enforces_budgets_and_genuine_browser_eof() {
+    use fetch_boundary_checked::stream::{StreamPhase, StreamState, StreamVerdict};
+
+    // Happy path: bounded chunks + genuine browser_eof == true -> StreamSealed.
+    let mut s = StreamState::new(2, 10);
+    assert_eq!(s.phase(), StreamPhase::Open);
+    assert_eq!(
+        s.chunk(4),
+        StreamVerdict::StreamAccepted {
+            chunks: 1,
+            bytes: 4
+        }
+    );
+    assert_eq!(
+        s.chunk(6),
+        StreamVerdict::StreamAccepted {
+            chunks: 2,
+            bytes: 10
+        }
+    );
+    assert_eq!(
+        s.eof(true),
+        StreamVerdict::StreamSealed {
+            chunks: 2,
+            bytes: 10
+        }
+    );
+    assert_eq!(s.phase(), StreamPhase::Sealed);
+    // Further chunks or EOF after sealing are rejected without altering phase/counters.
+    assert_eq!(s.chunk(1), StreamVerdict::StreamRejected);
+    assert_eq!(s.eof(true), StreamVerdict::StreamRejected);
+    assert_eq!(s.phase(), StreamPhase::Sealed);
+    assert_eq!(s.chunks(), 2);
+    assert_eq!(s.bytes(), 10);
+
+    // Non-genuine EOF (browser_eof == false) fails the stream and cannot later seal.
+    let mut aborted = StreamState::new(4, 64);
+    assert!(matches!(
+        aborted.chunk(5),
+        StreamVerdict::StreamAccepted { .. }
+    ));
+    assert_eq!(aborted.eof(false), StreamVerdict::StreamRejected);
+    assert_eq!(aborted.phase(), StreamPhase::Failed);
+    assert_eq!(aborted.eof(true), StreamVerdict::StreamRejected);
+    assert_eq!(aborted.phase(), StreamPhase::Failed);
+
+    // Chunk-count budget exceeded -> Failed; subsequent browser_eof cannot seal.
+    let mut over_chunks = StreamState::new(1, 100);
+    assert!(matches!(
+        over_chunks.chunk(1),
+        StreamVerdict::StreamAccepted { .. }
+    ));
+    assert_eq!(over_chunks.chunk(1), StreamVerdict::StreamRejected);
+    assert_eq!(over_chunks.phase(), StreamPhase::Failed);
+    assert_eq!(over_chunks.eof(true), StreamVerdict::StreamRejected);
+
+    // Byte budget exceeded -> Failed.
+    let mut over_bytes = StreamState::new(10, 5);
+    assert_eq!(over_bytes.chunk(6), StreamVerdict::StreamRejected);
+    assert_eq!(over_bytes.phase(), StreamPhase::Failed);
+
+    // Uncapped (`0`) still prevents usize::MAX overflow.
+    let mut uncapped = StreamState::new(0, 0);
+    assert!(matches!(
+        uncapped.chunk(usize::MAX),
+        StreamVerdict::StreamAccepted { .. }
+    ));
+    assert_eq!(uncapped.chunk(1), StreamVerdict::StreamRejected);
+    assert_eq!(uncapped.phase(), StreamPhase::Failed);
+}
+
+#[test]
+fn fm04_query_only_ssr_mode_and_wasm_trust_admission() {
+    // query_only mode admits kind=0 (query) and rejects kind=1 (mutation) and kind=2 (stream).
+    for kind in 0..=2 {
+        let g = grant(kind);
+        let mut m = Machine::new_with_mode(policy(g), vec![plan()], 1, 1, true);
+        assert!(m.is_query_only());
+        assert_eq!(m.step(&enter(1), 100_000), Observation::Value { slot: 0 });
+        assert!(matches!(
+            m.step(&call(g, 1, 0), 100_000),
+            Observation::Opened { slot: 1, .. }
+        ));
+        let obs = m.step(&issue(g, 1, 0, 1), 100_000);
+        if kind == 0 {
+            assert!(matches!(obs, Observation::Dispatch { .. }));
+        } else {
+            assert_eq!(obs, Observation::Denied);
+        }
+    }
+
+    // Trust admission: TRUST_CONFINED_ADAPTER is denied in WASM mode; unknown trust fails closed.
+    assert!(dispatch::check_trust_mode(
+        dispatch::TRUST_TRUSTED_HOST,
+        false
+    ));
+    assert!(dispatch::check_trust_mode(
+        dispatch::TRUST_TRUSTED_HOST,
+        true
+    ));
+    assert!(dispatch::check_trust_mode(
+        dispatch::TRUST_CONFINED_WASM,
+        false
+    ));
+    assert!(dispatch::check_trust_mode(
+        dispatch::TRUST_CONFINED_WASM,
+        true
+    ));
+    assert!(dispatch::check_trust_mode(
+        dispatch::TRUST_CONFINED_ADAPTER,
+        false
+    ));
+    assert!(!dispatch::check_trust_mode(
+        dispatch::TRUST_CONFINED_ADAPTER,
+        true
+    ));
+    for unknown in [3u8, 4, 128, 255] {
+        assert!(!dispatch::check_trust_mode(unknown, false));
+        assert!(!dispatch::check_trust_mode(unknown, true));
+    }
+}
+
+#[test]
+fn fm05_verified_wire_codec_roundtrip_trailing_bytes_opt_query_and_unissuable_plan() {
+    use fetch_boundary_checked::{wire_core, wire_frame};
+
+    // Grant round-trip + trailing byte rejection.
+    let g = grant(0);
+    let mut g_buf = Vec::new();
+    wire_core::write_grant(&mut g_buf, g).unwrap();
+    assert_eq!(wire_core::decode_grant(&g_buf), Ok(g));
+    g_buf.push(0);
+    assert_eq!(
+        wire_core::decode_grant(&g_buf),
+        Err(wire_core::ERR_TRAILING_BYTES)
+    );
+
+    // Field / Request / Plan / Observation round-trips + trailing bytes.
+    let f = Field {
+        name: 7,
+        channel: 1,
+        value: b"hello".to_vec(),
+    };
+    let mut f_buf = Vec::new();
+    wire_core::write_field(&mut f_buf, &f).unwrap();
+    let f2 = wire_core::decode_field(&f_buf).unwrap();
+    assert_eq!(
+        (f2.name, f2.channel, f2.value),
+        (f.name, f.channel, f.value)
+    );
+    f_buf.push(99);
+    assert_eq!(
+        wire_core::decode_field(&f_buf).err(),
+        Some(wire_core::ERR_TRAILING_BYTES)
+    );
+
+    let r = request();
+    let mut r_buf = Vec::new();
+    wire_core::write_request(&mut r_buf, &r).unwrap();
+    let r2 = wire_core::decode_request(&r_buf).unwrap();
+    assert_eq!(r2.origin, r.origin);
+    assert_eq!(r2.fields.len(), r.fields.len());
+    assert_eq!(r2.body, r.body);
+    r_buf.push(1);
+    assert_eq!(
+        wire_core::decode_request(&r_buf).err(),
+        Some(wire_core::ERR_TRAILING_BYTES)
+    );
+
+    let p = plan();
+    let mut p_buf = Vec::new();
+    wire_core::write_plan(&mut p_buf, &p).unwrap();
+    let p2 = wire_core::decode_plan(&p_buf).unwrap();
+    assert_eq!(p2.origin, p.origin);
+    assert_eq!(p2.fields.len(), p.fields.len());
+    p_buf.push(2);
+    assert_eq!(
+        wire_core::decode_plan(&p_buf).err(),
+        Some(wire_core::ERR_TRAILING_BYTES)
+    );
+
+    let obs = Observation::Dispatch {
+        call: Invocation {
+            grant: g,
+            instance: 1,
+            generation: 2,
+            invocation: 3,
+            created_step: 4,
+            live: true,
+            issued: false,
+        },
+        instance: 1,
+        generation: 2,
+        alive: true,
+    };
+    let mut o_buf = Vec::new();
+    wire_core::write_observation(&mut o_buf, obs).unwrap();
+    assert_eq!(wire_core::decode_observation(&o_buf), Ok(obs));
+    o_buf.push(0);
+    assert_eq!(
+        wire_core::decode_observation(&o_buf),
+        Err(wire_core::ERR_TRAILING_BYTES)
+    );
+
+    // Optional query injectivity: None != Some(b"") != Some(b"-") != Some(b"=").
+    let encoded = [
+        wire_core::encode_opt_query(None),
+        wire_core::encode_opt_query(Some(b"")),
+        wire_core::encode_opt_query(Some(b"-")),
+        wire_core::encode_opt_query(Some(b"=")),
+        wire_core::encode_opt_query(Some(b"abc")),
+    ];
+    for i in 0..encoded.len() {
+        for j in (i + 1)..encoded.len() {
+            assert_ne!(encoded[i], encoded[j]);
+        }
+    }
+
+    // Unissuable local plan rejects even a request copying its sentinels.
+    let unissuable = wire_core::unissuable_local_plan();
+    let sentinel_req = Request {
+        origin: wire_core::ORIGIN_NONE,
+        method: wire_core::METHOD_NONE,
+        credentials: wire_core::CREDENTIALS_NONE,
+        fields: Vec::new(),
+        has_body: false,
+        body: Vec::new(),
+    };
+    assert!(!dispatch::check_request(&unissuable, &sentinel_req, 10_000));
+
+    // Codec-to-Machine::step (`step_wire`) trace preservation.
+    let mut machine = Machine::new(policy(g), vec![plan()], 1, 1);
+    for frame in [enter(1), call(g, 1, 0), issue(g, 1, 0, 1)] {
+        let mut fbuf = Vec::new();
+        wire_frame::write_frame(&mut fbuf, &frame).unwrap();
+        let mut obuf = Vec::new();
+        let (o_opt, status) = wire_frame::step_wire(&mut machine, &fbuf, 100_000, false, &mut obuf);
+        assert_eq!(status, Ok(()));
+        assert_eq!(wire_core::decode_observation(&obuf), Ok(o_opt.unwrap()));
+    }
+    assert_eq!(machine.step_count(), 3);
+}

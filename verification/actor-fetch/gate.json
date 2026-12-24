@@ -20,9 +20,32 @@
     "closure_preserves_authority",
     "check_request",
     "admit_dispatch",
+    "admit_dispatch_with_mode",
+    "check_trust_mode",
     "execute",
     "finite_trace_mediation",
-    "finite_trace_transfer"
+    "finite_trace_transfer",
+    "chunk",
+    "eof",
+    "sealed_stream_is_genuine",
+    "decode_grant",
+    "decode_field",
+    "decode_request",
+    "decode_plan",
+    "decode_observation",
+    "grant_roundtrip",
+    "field_roundtrip",
+    "request_roundtrip",
+    "plan_roundtrip",
+    "observation_roundtrip",
+    "observation_trailing_rejected",
+    "encode_opt_query",
+    "opt_query_injective",
+    "opt_query_field_bytes",
+    "unissuable_local_plan",
+    "unissuable_plan_unsatisfiable",
+    "decode_frame",
+    "step_wire"
   ],
   "limitations": [
     "Not a release acceptance report",
@@ -90,6 +113,54 @@
       "file": "mediation.rs",
       "needle": "if !authority::check_data(value, usize::MAX) {",
       "replacement": "if false {"
+    },
+    {
+      "name": "channel-three-rejected",
+      "file": "dispatch.rs",
+      "needle": "|| field.channel > CHANNEL_MAX_UNTRUSTED",
+      "replacement": "|| field.channel > 3"
+    },
+    {
+      "name": "path-space-delimiter",
+      "file": "dispatch.rs",
+      "needle": "if field.channel == 0 && (b == 32 || b == 47 || b == 92 || b == 37) { return false; }",
+      "replacement": "if field.channel == 0 && (b == 47 || b == 92 || b == 37) { return false; }"
+    },
+    {
+      "name": "path-query-fragment-delimiter",
+      "file": "dispatch.rs",
+      "needle": "if field.channel == 0 && (b == 63 || b == 35) { return false; }",
+      "replacement": "if false { return false; }"
+    },
+    {
+      "name": "ssr-query-only",
+      "file": "dispatch.rs",
+      "needle": "if query_only && call.grant.kind != 0 { return false; }",
+      "replacement": "if false { return false; }"
+    },
+    {
+      "name": "trust-wasm-adapter",
+      "file": "dispatch.rs",
+      "needle": "if wasm_mode && trust == TRUST_CONFINED_ADAPTER { return false; }",
+      "replacement": "if false { return false; }"
+    },
+    {
+      "name": "stream-browser-eof",
+      "file": "stream.rs",
+      "needle": "if !browser_eof {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "stream-byte-budget",
+      "file": "stream.rs",
+      "needle": "if self.max_bytes != 0 && self.bytes + len > self.max_bytes {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "wire-trailing-bytes",
+      "file": "wire_core.rs",
+      "needle": "if end != len { return Err(ERR_TRAILING_BYTES); }",
+      "replacement": "if false { return Err(ERR_TRAILING_BYTES); }"
     }
   ]
 }

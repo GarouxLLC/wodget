@@ -1,9 +1,9 @@
 //! Stateful session broker executing unmodified `fetch-boundary-checked` functions.
 
 use fetch_boundary_checked::{
-    authority::{self, Owner},
-    dispatch, effect_plan,
-    mediation::{self, Command, Machine, Observation},
+    authority, dispatch, effect_plan,
+    mediation::{self, Machine, Observation},
+    wire_frame,
 };
 
 use crate::wire::{
@@ -74,16 +74,21 @@ impl Broker {
     }
 
     pub fn init_bytes(&mut self, bytes: &[u8]) -> i32 {
+        self.init_bytes_with_mode(bytes, false)
+    }
+
+    pub fn init_bytes_with_mode(&mut self, bytes: &[u8], query_only: bool) -> i32 {
         self.output.clear();
         let config = match wire::decode_init(bytes) {
             Ok(c) => c,
             Err(code) => return code,
         };
-        let machine = Machine::new(
+        let machine = Machine::new_with_mode(
             config.policy,
             config.plans,
             config.instance,
             config.generation,
+            query_only,
         );
         self.session = Some(Session {
             instance: config.instance,
@@ -123,24 +128,25 @@ impl Broker {
         {
             return ERR_LIMIT_EXCEEDED;
         }
-        let frame = match wire::decode_frame(bytes) {
-            Ok(f) => f,
-            Err(code) => return code,
-        };
         // Pre-check generation u32 wire representability before mutating `session.machine`:
         // on 64-bit hosts, a `ReplaceGeneration` at `current_generation == u32::MAX` would
         // advance `machine` past `u32::MAX`, leaving subsequent `Dispatch` observations
         // unencodable in the u32 wire ABI.
-        if matches!(frame.command, Command::ReplaceGeneration)
-            && matches!(frame.caller, Owner::Host)
-            && session.alive
+        let refuse_replace_generation = session.alive
             && !session.machine.is_halted()
             && session.work_limit > 0
-            && session.current_generation >= (u32::MAX as usize)
-        {
-            return ERR_LIMIT_EXCEEDED;
-        }
-        let obs = session.machine.step(&frame, session.work_limit);
+            && session.current_generation >= (u32::MAX as usize);
+        let (obs_opt, status) = wire_frame::step_wire(
+            &mut session.machine,
+            bytes,
+            session.work_limit,
+            refuse_replace_generation,
+            &mut self.output,
+        );
+        let Some(obs) = obs_opt else {
+            self.output.clear();
+            return status.err().unwrap_or(ERR_LIMIT_EXCEEDED);
+        };
         match obs {
             Observation::Replaced => {
                 session.current_generation = session.current_generation.saturating_add(1);
@@ -150,7 +156,7 @@ impl Broker {
             }
             _ => {}
         }
-        if let Err(code) = wire::try_encode_observation(&mut self.output, obs) {
+        if let Err(code) = status {
             self.output.clear();
             return code;
         }
@@ -182,7 +188,7 @@ impl Broker {
             self.output.push(0);
             return 0;
         };
-        let ok = dispatch::admit_dispatch(
+        let ok = dispatch::admit_dispatch_with_mode(
             session.machine.policy_ref(),
             input.call,
             input.current,
@@ -190,6 +196,7 @@ impl Broker {
             &input.request,
             input.lookup,
             input.work_limit,
+            session.machine.is_query_only(),
         );
         self.output.push(u8::from(ok));
         i32::from(ok)
@@ -299,8 +306,9 @@ impl Broker {
 mod tests {
     use super::*;
     use fetch_boundary_checked::{
+        authority::Owner,
         effect_plan::{Grant, Policy},
-        mediation::Frame,
+        mediation::{Command, Frame},
     };
 
     #[test]

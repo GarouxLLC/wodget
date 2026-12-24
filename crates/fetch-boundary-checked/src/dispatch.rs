@@ -6,9 +6,19 @@ use vstd::prelude::*;
 
 verus! {
 
+/// Untrusted provider/broker fields may only use channels 0=path, 1=query and
+/// 2=header. Host credentials (channel 3) are injected by the host strictly
+/// after an admitted `Issue`; they are never admissible as broker request fields.
+pub const CHANNEL_MAX_UNTRUSTED: u8 = 2;
+
+/// Trust levels for a broker session. Unknown values fail closed.
+pub const TRUST_TRUSTED_HOST: u8 = 0;
+pub const TRUST_CONFINED_WASM: u8 = 1;
+pub const TRUST_CONFINED_ADAPTER: u8 = 2;
+
 /// Rule order is canonical and includes the channel in the identity. Channel
-/// 0=path, 1=query, 2=header, 3=host credential. Encoding and host custody remain
-/// explicit runtime premises; a provider cannot supply channel 3 in the broker.
+/// 0=path, 1=query, 2=header. Encoding and host custody remain explicit runtime
+/// premises; channel 3 (host credential) is rejected for every broker field.
 pub struct FieldRule {
     pub name: usize,
     pub channel: u8,
@@ -40,14 +50,21 @@ pub struct Request {
 
 pub open spec fn bytes_equal(left: &Vec<u8>, right: &Vec<u8>) -> bool { left@ == right@ }
 
+/// Bytes a single path segment may never contain: ASCII space, `/`, `\`, `%`,
+/// `?` and `#` (segment, escape, query and fragment delimiters).
+pub open spec fn path_delimiter(b: u8) -> bool {
+    b == 32 || b == 47 || b == 92 || b == 37 || b == 63 || b == 35
+}
+
 /// A field cannot introduce a delimiter/control byte. This is a deliberately
 /// weaker overapproximation of the browser's Unicode and header validation;
 /// UTF-8 decoding and URL construction are not claimed verified by this model.
+/// Only untrusted channels 0..=2 are admissible.
 pub open spec fn field_bytes(channel: u8, bytes: Seq<u8>) -> bool {
-    channel <= 3 && (channel != 0 || bytes.len() > 0)
+    channel <= CHANNEL_MAX_UNTRUSTED && (channel != 0 || bytes.len() > 0)
     && (forall|i: int| 0 <= i < bytes.len() ==> {
         let b = #[trigger] bytes[i];
-        b >= 32 && b != 127 && (channel != 0 || (b != 47 && b != 92 && b != 37))
+        b >= 32 && b != 127 && (channel != 0 || !path_delimiter(b))
     })
     && (channel != 0 || (bytes != seq![46u8] && bytes != seq![46u8, 46u8]))
 }
@@ -100,7 +117,8 @@ fn equal_bytes(left: &Vec<u8>, right: &Vec<u8>) -> (equal: bool)
 fn check_field(rule: &FieldRule, field: &Field) -> (ok: bool)
     ensures ok ==> field_allowed(rule, field),
 {
-    if field.name != rule.name || field.channel != rule.channel || field.channel > 3
+    if field.name != rule.name || field.channel != rule.channel
+        || field.channel > CHANNEL_MAX_UNTRUSTED
         || field.value.len() > rule.max_bytes { return false; }
     let value = &field.value;
     if field.channel == 0 && (value.is_empty()
@@ -111,14 +129,14 @@ fn check_field(rule: &FieldRule, field: &Field) -> (ok: bool)
         invariant i <= value.len(),
             forall|j: int| 0 <= j < i ==> {
                 let b = #[trigger] value@[j];
-                b >= 32 && b != 127 && (field.channel != 0 || (b != 47 && b != 92 && b != 37))
+                b >= 32 && b != 127 && (field.channel != 0 || !path_delimiter(b))
             },
         decreases value.len() - i,
     {
         let b = value[i];
-        if b < 32 || b == 127 || field.channel == 0 && (b == 47 || b == 92 || b == 37) {
-            return false;
-        }
+        if b < 32 || b == 127 { return false; }
+        if field.channel == 0 && (b == 32 || b == 47 || b == 92 || b == 37) { return false; }
+        if field.channel == 0 && (b == 63 || b == 35) { return false; }
         i += 1;
     }
     match &rule.fixed { None => true, Some(bytes) => equal_bytes(bytes, value) }
@@ -200,6 +218,40 @@ pub fn admit_dispatch(policy: &Policy, call: Invocation, current: Current,
         || call.generation != current.generation { return false; }
     check_grant(policy, call.grant, lookup.declared_slot, lookup.approved_slot)
         && check_request(plan, request, work_limit)
+}
+
+/// SSR `query_only` mode admits only query (kind 0) grants.
+pub open spec fn mode_allowed(query_only: bool, call: Invocation) -> bool {
+    !query_only || call.grant.kind == 0
+}
+
+/// `admit_dispatch` plus the SSR mode restriction. With `query_only == false`
+/// this admits exactly what `admit_dispatch` admits.
+#[allow(clippy::too_many_arguments)]
+pub fn admit_dispatch_with_mode(policy: &Policy, call: Invocation, current: Current,
+    plan: &Plan, request: &Request, lookup: Lookup,
+    work_limit: usize, query_only: bool) -> (ok: bool)
+    ensures ok ==> dispatch_allowed(policy, call, current.instance, current.generation, current.alive, plan, request)
+            && mode_allowed(query_only, call),
+{
+    if query_only && call.grant.kind != 0 { return false; }
+    admit_dispatch(policy, call, current, plan, request, lookup, work_limit)
+}
+
+/// Trust admission: only the three known trust levels are admitted, and a
+/// WASM-mode session can never run at `TRUST_CONFINED_ADAPTER`.
+pub open spec fn trust_admitted(trust: u8, wasm_mode: bool) -> bool {
+    trust <= TRUST_CONFINED_ADAPTER && (!wasm_mode || trust != TRUST_CONFINED_ADAPTER)
+}
+
+pub fn check_trust_mode(trust: u8, wasm_mode: bool) -> (ok: bool)
+    ensures ok == trust_admitted(trust, wasm_mode),
+        ok && wasm_mode ==> trust != TRUST_CONFINED_ADAPTER,
+        trust > TRUST_CONFINED_ADAPTER ==> !ok,
+{
+    if trust > TRUST_CONFINED_ADAPTER { return false; }
+    if wasm_mode && trust == TRUST_CONFINED_ADAPTER { return false; }
+    true
 }
 
 }
