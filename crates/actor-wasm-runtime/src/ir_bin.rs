@@ -18,6 +18,7 @@ pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
 pub const WIR_CONV_VERSION: u32 = 9;
 pub const WIR_CAP_TABLE_VERSION: u32 = 10;
+pub const WIR_LAYOUT_VERSION: u32 = 11;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 pub const SSR_FRAME_MAGIC: u32 = 0x5753_524D; // "WSRM"
 
@@ -38,6 +39,8 @@ pub const MAX_STRING_TABLE_LEN: usize = 131_072;
 pub const MAX_STR_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_AST_DEPTH: usize = 128;
 pub const MAX_TOTAL_ZONE_TRANSITIONS: usize = 262_144;
+pub const MAX_ACTOR_SURFACES: usize = 64;
+pub const MAX_SLOT_NAME_BYTES: usize = 64;
 
 // Error status codes (< 0).
 pub const ERR_UNINITIALIZED: i32 = -1;
@@ -92,6 +95,8 @@ pub const OP_FOCUS_NODE: u8 = 0x0C;
 pub const OP_SYNC_HOST: u8 = 0x0D;
 pub const OP_BIND_ROOT: u8 = 0x0E;
 pub const OP_BIND_NODE: u8 = 0x0F;
+pub const OP_MOUNT_SLOT_ROOT: u8 = 0x10;
+pub const OP_BIND_SLOT_ROOT: u8 = 0x11;
 
 // Effect intent opcodes.
 pub const EFFECT_FETCH: u8 = 0x01;
@@ -205,6 +210,8 @@ pub struct Actor {
     pub interactions: Vec<Interaction>,
     pub actions: Vec<Action>,
     pub view: Vec<Node>,
+    pub headless: bool,
+    pub surfaces: Vec<(String, Vec<Node>)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -708,6 +715,19 @@ pub enum PatchOp {
         child_index: u32,
         kind: u8,
         tag: String,
+        expected_child_count: u32,
+    },
+    MountSlotRoot {
+        root_id: u32,
+        actor_idx: u32,
+        slot_id: String,
+        actor_name: String,
+    },
+    BindSlotRoot {
+        root_id: u32,
+        actor_idx: u32,
+        slot_id: String,
+        actor_name: String,
         expected_child_count: u32,
     },
 }
@@ -1404,7 +1424,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if !(WIR_VERSION_V1..=WIR_CAP_TABLE_VERSION).contains(&version) {
+    if !(WIR_VERSION_V1..=WIR_LAYOUT_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
     let value_profile = if version == WIR_VERSION_V6
@@ -1469,7 +1489,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             body: d.read_expr(0)?,
         })
     })?;
-    let actors = d.read_vec(MAX_VEC_LEN, |d| {
+    let mut actors = d.read_vec(MAX_VEC_LEN, |d| {
         let name = d.read_str()?;
         let reads = d.read_vec(MAX_VEC_LEN, Decoder::read_str)?;
         let uses = d.read_vec(MAX_VEC_LEN, Decoder::read_str)?;
@@ -1550,6 +1570,8 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
             interactions,
             actions,
             view,
+            headless: false,
+            surfaces: Vec::new(),
         })
     })?;
     let style_params = if version >= WIR_VERSION {
@@ -1639,6 +1661,59 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
     } else {
         Vec::new()
     };
+
+    if version >= WIR_LAYOUT_VERSION {
+        let layout_len = d.read_count(MAX_VEC_LEN)?;
+        if layout_len != actors.len() {
+            return Err(ERR_INVALID_TAG);
+        }
+        let mut seen_slots = std::collections::BTreeSet::new();
+        let mut total_surfaces: usize = 0;
+        let mut total_roots: usize = 0;
+        let max_roots = crate::vdom::FIRST_VDOM_NODE_ID as usize;
+        for (actor_idx, actor) in actors.iter_mut().enumerate() {
+            let headless = d.read_bool()?;
+            let surfaces = d.read_vec(MAX_ACTOR_SURFACES, |d2| {
+                let slot_name = d2.read_str()?;
+                let nodes = d2.read_vec(MAX_VEC_LEN, |d3| d3.read_node(0, version))?;
+                Ok((slot_name, nodes))
+            })?;
+            if headless && (!actor.view.is_empty() || !surfaces.is_empty()) {
+                return Err(ERR_INVALID_TAG);
+            }
+            if !actor.view.is_empty() && !surfaces.is_empty() {
+                return Err(ERR_INVALID_TAG);
+            }
+            for (slot_name, _) in &surfaces {
+                if !is_valid_slot_name(slot_name) || !seen_slots.insert(slot_name.clone()) {
+                    return Err(ERR_INVALID_TAG);
+                }
+            }
+            total_surfaces = total_surfaces
+                .checked_add(surfaces.len())
+                .ok_or(ERR_LIMIT_EXCEEDED)?;
+            if total_surfaces >= max_roots {
+                return Err(ERR_LIMIT_EXCEEDED);
+            }
+            if !headless {
+                if surfaces.is_empty() {
+                    if actor_idx.saturating_add(1) >= max_roots {
+                        return Err(ERR_LIMIT_EXCEEDED);
+                    }
+                    total_roots = total_roots.checked_add(1).ok_or(ERR_LIMIT_EXCEEDED)?;
+                } else {
+                    total_roots = total_roots
+                        .checked_add(surfaces.len())
+                        .ok_or(ERR_LIMIT_EXCEEDED)?;
+                }
+                if total_roots >= max_roots {
+                    return Err(ERR_LIMIT_EXCEEDED);
+                }
+            }
+            actor.headless = headless;
+            actor.surfaces = surfaces;
+        }
+    }
 
     validate_all_type_refs(&operations, &type_table)?;
 
@@ -1796,6 +1871,19 @@ fn validate_root_type_refs(
         }
     }
     Ok(())
+}
+
+pub fn is_valid_slot_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SLOT_NAME_BYTES {
+        return false;
+    }
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
 fn validate_style_param(name: &str, unit: &str, min: f64, max: f64) -> Result<(), i32> {
@@ -2046,6 +2134,19 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
                 expected_child_count,
             })
         }
+        OP_MOUNT_SLOT_ROOT => Ok(PatchOp::MountSlotRoot {
+            root_id: d.read_u32()?,
+            actor_idx: d.read_u32()?,
+            slot_id: d.read_str()?,
+            actor_name: d.read_str()?,
+        }),
+        OP_BIND_SLOT_ROOT => Ok(PatchOp::BindSlotRoot {
+            root_id: d.read_u32()?,
+            actor_idx: d.read_u32()?,
+            slot_id: d.read_str()?,
+            actor_name: d.read_str()?,
+            expected_child_count: d.read_u32()?,
+        }),
         _ => Err(ERR_INVALID_TAG),
     })?;
     let effects = decode_effects_and_telemetry(&mut d)?;
@@ -2814,6 +2915,7 @@ pub mod encode {
         include_v7_style_bounds: bool,
         include_v9_conv_tables: bool,
         include_v10_capabilities: bool,
+        include_v11_layout: bool,
     ) {
         e.write_vec(&program.scalars, |e, (k, s)| {
             e.write_str(k);
@@ -2942,19 +3044,37 @@ pub mod encode {
                 e2.write_str(field);
             });
         }
+        if include_v11_layout {
+            e.write_vec(&program.actors, |e2, actor| {
+                e2.write_bool(actor.headless);
+                e2.write_vec(&actor.surfaces, |e3, (slot_name, nodes)| {
+                    e3.write_str(slot_name);
+                    e3.write_vec(nodes, Encoder::write_node);
+                });
+            });
+        }
     }
 
     pub fn encode_program(program: &Program) -> Vec<u8> {
-        let needs_v10 = !program.capabilities.is_empty();
+        let needs_v11 = program
+            .actors
+            .iter()
+            .any(|a| a.headless || !a.surfaces.is_empty());
+        let needs_v10 = needs_v11 || !program.capabilities.is_empty();
         let needs_v9 =
             needs_v10 || !program.type_table.is_empty() || !program.zone_tables.is_empty();
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, true, needs_v9, needs_v10);
+        write_program_body(
+            &mut body, program, true, true, needs_v9, needs_v10, needs_v11,
+        );
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
         out.buf.extend_from_slice(&WIR_MAGIC);
-        if needs_v10 {
+        if needs_v11 {
+            out.write_u32(WIR_LAYOUT_VERSION);
+            out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
+        } else if needs_v10 {
             out.write_u32(WIR_CAP_TABLE_VERSION);
             out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
         } else if needs_v9 {
@@ -2971,9 +3091,23 @@ pub mod encode {
         out.into_bytes()
     }
 
+    pub fn encode_program_v11(program: &Program) -> Vec<u8> {
+        let mut body = Encoder::with_string_table();
+        write_program_body(&mut body, program, true, true, true, true, true);
+        let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
+
+        let mut out = Encoder::new();
+        out.buf.extend_from_slice(&WIR_MAGIC);
+        out.write_u32(WIR_LAYOUT_VERSION);
+        out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
+        out.write_vec(&table, |e, s| e.write_inline_str(s));
+        out.buf.extend_from_slice(&body.buf);
+        out.into_bytes()
+    }
+
     pub fn encode_program_v5(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, false, false, false);
+        write_program_body(&mut body, program, true, false, false, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2986,7 +3120,7 @@ pub mod encode {
 
     pub fn encode_program_v4(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, false, false, false, false);
+        write_program_body(&mut body, program, false, false, false, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -3001,7 +3135,7 @@ pub mod encode {
         let mut e = Encoder::new();
         e.buf.extend_from_slice(&WIR_MAGIC);
         e.write_u32(WIR_VERSION_V3);
-        write_program_body(&mut e, program, false, false, false, false);
+        write_program_body(&mut e, program, false, false, false, false, false);
         e.into_bytes()
     }
 
@@ -3294,6 +3428,32 @@ pub mod encode {
                 e.write_u32(*child_index);
                 e.write_u8(*kind);
                 e.write_str(tag);
+                e.write_u32(*expected_child_count);
+            }
+            PatchOp::MountSlotRoot {
+                root_id,
+                actor_idx,
+                slot_id,
+                actor_name,
+            } => {
+                e.write_u8(OP_MOUNT_SLOT_ROOT);
+                e.write_u32(*root_id);
+                e.write_u32(*actor_idx);
+                e.write_str(slot_id);
+                e.write_str(actor_name);
+            }
+            PatchOp::BindSlotRoot {
+                root_id,
+                actor_idx,
+                slot_id,
+                actor_name,
+                expected_child_count,
+            } => {
+                e.write_u8(OP_BIND_SLOT_ROOT);
+                e.write_u32(*root_id);
+                e.write_u32(*actor_idx);
+                e.write_str(slot_id);
+                e.write_str(actor_name);
                 e.write_u32(*expected_child_count);
             }
         });

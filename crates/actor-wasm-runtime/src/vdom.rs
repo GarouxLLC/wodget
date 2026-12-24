@@ -5,8 +5,8 @@ use crate::{
     ir_bin::{
         BIND_ELEMENT, BIND_EMPTY_TEXT, BIND_SVG, BIND_TEXT, ERR_RUNTIME, EventBinding, EventInput,
         EventPayload, Expr, FieldBinding, Node, POLICY_ACTIVATION, POLICY_INPUT_BINDING,
-        POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, PropValue, SsrChunk,
-        SsrContext,
+        POLICY_PREVENT_DEFAULT, POLICY_SUBMIT, POLICY_TEXTKEYDOWN, PatchOp, Program, PropValue,
+        SsrChunk, SsrContext,
     },
     value::{FlatMap, FlatSet, IndexedMap, IndexedSet, Value, format_js_number, push_u64},
     vm::{EvalBudget, Vm, event_value},
@@ -185,9 +185,19 @@ fn first_dom_id_slice(nodes: &[LiveNode]) -> Option<u32> {
     nodes.iter().find_map(LiveNode::first_dom_id)
 }
 
+#[derive(Clone, Debug)]
+struct SurfaceTree {
+    root_id: u32,
+    /// `None` for legacy bare-`view` actors (emits `MountRoot`/`BindRoot` and
+    /// SSR `slot_id = format!("a{actor_idx}")`); `Some(slot_name)` for named
+    /// surfaces (emits `MountSlotRoot`/`BindSlotRoot` and SSR `slot_id = slot_name`).
+    slot_id: Option<String>,
+    nodes: Vec<LiveNode>,
+}
+
 #[derive(Clone)]
 pub struct VdomEngine {
-    actor_trees: Vec<Vec<LiveNode>>,
+    actor_trees: Vec<Vec<SurfaceTree>>,
     next_node_id: u32,
     next_listener_id: u32,
     pub live_node_count: u32,
@@ -204,7 +214,7 @@ pub struct VdomEngine {
 
 struct StagedActorRender {
     actor_idx: usize,
-    desired: Vec<DesiredNode>,
+    surfaces: Vec<Vec<DesiredNode>>,
     live_scopes: IndexedSet<String>,
     ref_aliases: IndexedMap<String, String>,
     derived_evals: u64,
@@ -212,8 +222,74 @@ struct StagedActorRender {
 
 impl VdomEngine {
     pub fn new(actor_count: usize) -> Self {
+        let actor_trees = (0..actor_count)
+            .map(|actor_idx| {
+                vec![SurfaceTree {
+                    root_id: (actor_idx as u32) + 1,
+                    slot_id: None,
+                    nodes: Vec::new(),
+                }]
+            })
+            .collect();
         Self {
-            actor_trees: vec![Vec::new(); actor_count],
+            actor_trees,
+            next_node_id: FIRST_VDOM_NODE_ID,
+            next_listener_id: 1,
+            live_node_count: 0,
+            renders_total: 0,
+            listeners: IndexedMap::new(),
+            drag_sources: IndexedMap::new(),
+            drag_targets: IndexedMap::new(),
+            pending_observations: Vec::new(),
+            hydrate_prepared: false,
+            emit_control_ids_remaining: 0,
+            dom_prefix: String::new(),
+            last_error: None,
+        }
+    }
+
+    pub fn new_for_program(program: &Program) -> Self {
+        let mut reserved = vec![false; FIRST_VDOM_NODE_ID as usize];
+        for (actor_idx, actor) in program.actors.iter().enumerate() {
+            if !actor.headless && actor.surfaces.is_empty() {
+                let root_id = actor_idx.saturating_add(1);
+                if root_id < reserved.len() {
+                    reserved[root_id] = true;
+                }
+            }
+        }
+        let mut next_surface_root_id: u32 = 1;
+        let mut actor_trees = Vec::with_capacity(program.actors.len());
+        for (actor_idx, actor) in program.actors.iter().enumerate() {
+            if actor.headless {
+                actor_trees.push(Vec::new());
+            } else if actor.surfaces.is_empty() {
+                actor_trees.push(vec![SurfaceTree {
+                    root_id: (actor_idx as u32) + 1,
+                    slot_id: None,
+                    nodes: Vec::new(),
+                }]);
+            } else {
+                let mut surfaces = Vec::with_capacity(actor.surfaces.len());
+                for (slot_name, _) in &actor.surfaces {
+                    while (next_surface_root_id as usize) < reserved.len()
+                        && reserved[next_surface_root_id as usize]
+                    {
+                        next_surface_root_id = next_surface_root_id.saturating_add(1);
+                    }
+                    let root_id = next_surface_root_id;
+                    next_surface_root_id = next_surface_root_id.saturating_add(1);
+                    surfaces.push(SurfaceTree {
+                        root_id,
+                        slot_id: Some(slot_name.clone()),
+                        nodes: Vec::new(),
+                    });
+                }
+                actor_trees.push(surfaces);
+            }
+        }
+        Self {
+            actor_trees,
             next_node_id: FIRST_VDOM_NODE_ID,
             next_listener_id: 1,
             live_node_count: 0,
@@ -291,15 +367,7 @@ impl VdomEngine {
         };
         let mut patches = Vec::new();
         for item in staged {
-            let actor_idx = item.actor_idx;
-            let root_id = (actor_idx as u32) + 1;
-            let actor_name = vm.program.actors[actor_idx].name.clone();
-            patches.push(PatchOp::MountRoot {
-                root_id,
-                actor_idx: actor_idx as u32,
-                actor_name,
-            });
-            if let Err(err) = self.commit_staged_actor(vm, item, &mut patches) {
+            if let Err(err) = self.commit_staged_actor_inner(vm, item, true, &mut patches) {
                 self.last_error = Some(err.clone());
                 return Err(err);
             }
@@ -348,22 +416,27 @@ impl VdomEngine {
             self.last_error = Some(err.clone());
             return Err(err);
         }
-        let mut chunks = Vec::with_capacity(vm.actors.len());
+        let mut chunks = Vec::new();
         for actor_idx in 0..vm.actors.len() {
-            let html =
-                match crate::ssr::render_live_nodes(&self.actor_trees[actor_idx], actor_idx, ctx) {
+            for surf in &self.actor_trees[actor_idx] {
+                let html = match crate::ssr::render_live_nodes(&surf.nodes, actor_idx, ctx) {
                     Ok(h) => h,
                     Err(err) => {
                         self.last_error = Some(err.clone());
                         return Err(err);
                     }
                 };
-            chunks.push(SsrChunk {
-                actor_idx: actor_idx as u32,
-                slot_id: format!("a{actor_idx}"),
-                actor_name: vm.program.actors[actor_idx].name.clone(),
-                html,
-            });
+                let slot_id = surf
+                    .slot_id
+                    .clone()
+                    .unwrap_or_else(|| format!("a{actor_idx}"));
+                chunks.push(SsrChunk {
+                    actor_idx: actor_idx as u32,
+                    slot_id,
+                    actor_name: vm.program.actors[actor_idx].name.clone(),
+                    html,
+                });
+            }
         }
         Ok(chunks)
     }
@@ -413,20 +486,25 @@ impl VdomEngine {
             if !was_updated {
                 continue;
             }
-            let html =
-                match crate::ssr::render_live_nodes(&self.actor_trees[actor_idx], actor_idx, ctx) {
+            for surf in &self.actor_trees[actor_idx] {
+                let html = match crate::ssr::render_live_nodes(&surf.nodes, actor_idx, ctx) {
                     Ok(h) => h,
                     Err(err) => {
                         self.last_error = Some(err.clone());
                         return Err(err);
                     }
                 };
-            chunks.push(SsrChunk {
-                actor_idx: actor_idx as u32,
-                slot_id: format!("a{actor_idx}"),
-                actor_name: vm.program.actors[actor_idx].name.clone(),
-                html,
-            });
+                let slot_id = surf
+                    .slot_id
+                    .clone()
+                    .unwrap_or_else(|| format!("a{actor_idx}"));
+                chunks.push(SsrChunk {
+                    actor_idx: actor_idx as u32,
+                    slot_id,
+                    actor_name: vm.program.actors[actor_idx].name.clone(),
+                    html,
+                });
+            }
         }
         Ok(chunks)
     }
@@ -516,9 +594,11 @@ impl VdomEngine {
             }
         };
         for actor_idx in 0..self.actor_trees.len() {
-            let old_tree = std::mem::take(&mut self.actor_trees[actor_idx]);
-            if !old_tree.is_empty() {
-                self.cleanup_subtree_metadata(&old_tree);
+            for surf_idx in 0..self.actor_trees[actor_idx].len() {
+                let old_tree = std::mem::take(&mut self.actor_trees[actor_idx][surf_idx].nodes);
+                if !old_tree.is_empty() {
+                    self.cleanup_subtree_metadata(&old_tree);
+                }
             }
         }
         self.next_node_id = FIRST_VDOM_NODE_ID;
@@ -529,16 +609,11 @@ impl VdomEngine {
         let mut patches = Vec::new();
         for item in staged {
             let actor_idx = item.actor_idx;
-            let root_id = (actor_idx as u32) + 1;
-            let actor_name = vm.program.actors[actor_idx].name.clone();
-            let bind_root_pos = patches.len();
-            patches.push(PatchOp::BindRoot {
-                root_id,
-                actor_idx: actor_idx as u32,
-                actor_name,
-                expected_child_count: 0,
-            });
-            self.renders_total = self.renders_total.saturating_add(1);
+            if self.actor_trees[actor_idx].len() != item.surfaces.len() {
+                let err = "LAYOUT_MISMATCH".to_owned();
+                self.last_error = Some(err.clone());
+                return Err(err);
+            }
             vm.actors[actor_idx].dirty = false;
             vm.actors[actor_idx].derived_evals_total = vm.actors[actor_idx]
                 .derived_evals_total
@@ -546,29 +621,70 @@ impl VdomEngine {
             vm.prune_dead_scopes(actor_idx, &item.live_scopes);
             vm.actors[actor_idx].ref_aliases = item.ref_aliases;
 
-            let mut child_index: u32 = 0;
-            let mut prev_was_nonempty_text = false;
-            let live_tree = match self.hydrate_children(
-                root_id,
-                item.desired,
-                &mut child_index,
-                &mut prev_was_nonempty_text,
-                &mut patches,
-            ) {
-                Ok(t) => t,
-                Err(err) => {
+            if item.surfaces.is_empty() {
+                if let Some(err) = vm.take_last_error() {
                     self.last_error = Some(err.clone());
                     return Err(err);
                 }
-            };
-            if let PatchOp::BindRoot {
-                expected_child_count,
-                ..
-            } = &mut patches[bind_root_pos]
-            {
-                *expected_child_count = child_index;
+                continue;
             }
-            self.actor_trees[actor_idx] = live_tree;
+
+            self.renders_total = self.renders_total.saturating_add(1);
+            let actor_name = vm.program.actors[actor_idx].name.clone();
+            for (surf_idx, desired_nodes) in item.surfaces.into_iter().enumerate() {
+                let root_id = self.actor_trees[actor_idx][surf_idx].root_id;
+                let slot_id = self.actor_trees[actor_idx][surf_idx].slot_id.clone();
+                let bind_root_pos = patches.len();
+                match slot_id {
+                    None => {
+                        patches.push(PatchOp::BindRoot {
+                            root_id,
+                            actor_idx: actor_idx as u32,
+                            actor_name: actor_name.clone(),
+                            expected_child_count: 0,
+                        });
+                    }
+                    Some(slot_name) => {
+                        patches.push(PatchOp::BindSlotRoot {
+                            root_id,
+                            actor_idx: actor_idx as u32,
+                            slot_id: slot_name,
+                            actor_name: actor_name.clone(),
+                            expected_child_count: 0,
+                        });
+                    }
+                }
+
+                let mut child_index: u32 = 0;
+                let mut prev_was_nonempty_text = false;
+                let live_tree = match self.hydrate_children(
+                    root_id,
+                    desired_nodes,
+                    &mut child_index,
+                    &mut prev_was_nonempty_text,
+                    &mut patches,
+                ) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        self.last_error = Some(err.clone());
+                        return Err(err);
+                    }
+                };
+                match &mut patches[bind_root_pos] {
+                    PatchOp::BindRoot {
+                        expected_child_count,
+                        ..
+                    }
+                    | PatchOp::BindSlotRoot {
+                        expected_child_count,
+                        ..
+                    } => {
+                        *expected_child_count = child_index;
+                    }
+                    _ => {}
+                }
+                self.actor_trees[actor_idx][surf_idx].nodes = live_tree;
+            }
             if let Some(err) = vm.take_last_error() {
                 self.last_error = Some(err.clone());
                 return Err(err);
@@ -738,41 +854,94 @@ impl VdomEngine {
         actor_idx: usize,
     ) -> Result<StagedActorRender, String> {
         let program = Arc::clone(&vm.program);
-        let view_nodes = &program.actors[actor_idx].view;
+        let actor = &program.actors[actor_idx];
+        if actor.headless {
+            return Ok(StagedActorRender {
+                actor_idx,
+                surfaces: Vec::new(),
+                live_scopes: IndexedSet::new(),
+                ref_aliases: IndexedMap::new(),
+                derived_evals: 0,
+            });
+        }
         let (mut derived_cache, mut derived_visiting) = vm.take_derived_cache(actor_idx);
         let mut budget = EvalBudget::default();
         let mut live_scopes = IndexedSet::new();
         let mut ref_aliases = IndexedMap::new();
-        let mut locals = vec![("$path".to_owned(), Value::Text(String::new()))];
-        let mut locals_snap: Option<Arc<[(String, Value)]>> = None;
 
-        let desired_res = eval_nodes(
-            vm,
-            &self.dom_prefix,
-            actor_idx,
-            view_nodes,
-            &mut locals,
-            &mut locals_snap,
-            "",
-            "",
-            "",
-            "",
-            false,
-            false,
-            &mut derived_cache,
-            &mut derived_visiting,
-            &mut budget,
-            &mut live_scopes,
-            &mut ref_aliases,
-        );
+        let surfaces_res: Result<Vec<Vec<DesiredNode>>, String> = if actor.surfaces.is_empty() {
+            let mut locals = vec![("$path".to_owned(), Value::Text(String::new()))];
+            let mut locals_snap: Option<Arc<[(String, Value)]>> = None;
+            eval_nodes(
+                vm,
+                &self.dom_prefix,
+                actor_idx,
+                &actor.view,
+                &mut locals,
+                &mut locals_snap,
+                "",
+                "",
+                "",
+                "",
+                false,
+                false,
+                &mut derived_cache,
+                &mut derived_visiting,
+                &mut budget,
+                &mut live_scopes,
+                &mut ref_aliases,
+            )
+            .map(|desired| vec![desired])
+        } else {
+            let mut desired_surfaces = Vec::with_capacity(actor.surfaces.len());
+            let mut res = Ok(());
+            for (surf_idx, (_slot_name, surface_nodes)) in actor.surfaces.iter().enumerate() {
+                let mut surf_id_scope = String::with_capacity(8);
+                surf_id_scope.push('s');
+                push_u64(&mut surf_id_scope, surf_idx as u64);
+                let mut surf_path = String::with_capacity(surf_id_scope.len() + 1);
+                surf_path.push('/');
+                surf_path.push_str(&surf_id_scope);
+                let mut locals = vec![("$path".to_owned(), Value::Text(surf_path))];
+                let mut locals_snap: Option<Arc<[(String, Value)]>> = None;
+                match eval_nodes(
+                    vm,
+                    &self.dom_prefix,
+                    actor_idx,
+                    surface_nodes,
+                    &mut locals,
+                    &mut locals_snap,
+                    "",
+                    &surf_id_scope,
+                    &surf_id_scope,
+                    &surf_id_scope,
+                    false,
+                    false,
+                    &mut derived_cache,
+                    &mut derived_visiting,
+                    &mut budget,
+                    &mut live_scopes,
+                    &mut ref_aliases,
+                ) {
+                    Ok(desired) => desired_surfaces.push(desired),
+                    Err(err) => {
+                        res = Err(err);
+                        break;
+                    }
+                }
+            }
+            res.map(|()| desired_surfaces)
+        };
         vm.restore_derived_cache(actor_idx, derived_cache, derived_visiting);
-        let mut desired = desired_res?;
+        let mut surfaces = surfaces_res?;
         if !ref_aliases.is_empty() {
-            apply_ref_aliases(&mut desired, &ref_aliases);
+            for desired in &mut surfaces {
+                apply_ref_aliases(desired, &ref_aliases);
+            }
         }
         Ok(StagedActorRender {
             actor_idx,
-            desired,
+            surfaces,
             live_scopes,
             ref_aliases,
             derived_evals: budget.derived_evals,
@@ -785,8 +954,20 @@ impl VdomEngine {
         staged: StagedActorRender,
         patches: &mut Vec<PatchOp>,
     ) -> Result<(), String> {
+        self.commit_staged_actor_inner(vm, staged, false, patches)
+    }
+
+    fn commit_staged_actor_inner(
+        &mut self,
+        vm: &mut Vm,
+        staged: StagedActorRender,
+        emit_mount_roots: bool,
+        patches: &mut Vec<PatchOp>,
+    ) -> Result<(), String> {
         let actor_idx = staged.actor_idx;
-        self.renders_total = self.renders_total.saturating_add(1);
+        if self.actor_trees[actor_idx].len() != staged.surfaces.len() {
+            return Err("LAYOUT_MISMATCH".to_owned());
+        }
         vm.actors[actor_idx].dirty = false;
         vm.actors[actor_idx].derived_evals_total = vm.actors[actor_idx]
             .derived_evals_total
@@ -794,10 +975,41 @@ impl VdomEngine {
         vm.prune_dead_scopes(actor_idx, &staged.live_scopes);
         vm.actors[actor_idx].ref_aliases = staged.ref_aliases;
 
-        let root_id = (actor_idx as u32) + 1;
-        let old_tree = std::mem::take(&mut self.actor_trees[actor_idx]);
-        let new_tree = self.diff_children(root_id, old_tree, staged.desired, 0, patches)?;
-        self.actor_trees[actor_idx] = new_tree;
+        if staged.surfaces.is_empty() {
+            return Ok(());
+        }
+
+        self.renders_total = self.renders_total.saturating_add(1);
+        let actor_name = if emit_mount_roots {
+            vm.program.actors[actor_idx].name.clone()
+        } else {
+            String::new()
+        };
+        for (surf_idx, desired) in staged.surfaces.into_iter().enumerate() {
+            let root_id = self.actor_trees[actor_idx][surf_idx].root_id;
+            if emit_mount_roots {
+                match &self.actor_trees[actor_idx][surf_idx].slot_id {
+                    None => {
+                        patches.push(PatchOp::MountRoot {
+                            root_id,
+                            actor_idx: actor_idx as u32,
+                            actor_name: actor_name.clone(),
+                        });
+                    }
+                    Some(slot_id) => {
+                        patches.push(PatchOp::MountSlotRoot {
+                            root_id,
+                            actor_idx: actor_idx as u32,
+                            slot_id: slot_id.clone(),
+                            actor_name: actor_name.clone(),
+                        });
+                    }
+                }
+            }
+            let old_tree = std::mem::take(&mut self.actor_trees[actor_idx][surf_idx].nodes);
+            let new_tree = self.diff_children(root_id, old_tree, desired, 0, patches)?;
+            self.actor_trees[actor_idx][surf_idx].nodes = new_tree;
+        }
         Ok(())
     }
 
@@ -3887,6 +4099,8 @@ mod tests {
                         value: Expr::Literal(Value::Text("go".into())),
                     }],
                 }],
+                headless: false,
+                surfaces: vec![],
             }],
             ..Program::default()
         }
