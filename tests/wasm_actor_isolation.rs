@@ -188,32 +188,42 @@ fn popover_anchor_and_focus_fallback_are_scoped_to_owning_actor() {
 }
 
 #[test]
-fn unmount_and_mount_error_invoke_actor_dispose() {
+fn unmount_and_mount_error_invoke_full_teardown_in_safe_order() {
     let shell = dom_shell::emit_all_unminified();
 
+    // P2-2: Only one window popstate listener is installed (no duplicate onHistoryPopState).
+    assert!(
+        !shell.contains("onHistoryPopState"),
+        "duplicate onHistoryPopState listener must be removed"
+    );
+    assert_eq!(
+        shell.matches("window.addEventListener('popstate'").count(),
+        1,
+        "emitted dom-shell.mjs must install exactly one window popstate listener"
+    );
+    assert_eq!(
+        shell
+            .matches("window.removeEventListener('popstate', onPopState)")
+            .count(),
+        1,
+        "unmount() must remove the single window popstate listener"
+    );
+
+    // P2-2: disposeOnMountError reuses the full unmount() teardown helper.
     let dispose_on_err = slice_between(
         &shell,
-        "disposeOnMountError = () => {",
+        "disposeOnMountError = () =>",
         "function deliverJson(id, val)",
     );
     assert!(
-        dispose_on_err.contains("if (actorEx && typeof actorEx.actor_dispose === 'function')"),
-        "disposeOnMountError must guard actor_dispose export check"
-    );
-    assert!(
-        dispose_on_err.contains("actorEx.actor_dispose();"),
-        "disposeOnMountError must invoke actorEx.actor_dispose()"
-    );
-    assert!(
-        dispose_on_err.contains("brokerDispose();"),
-        "disposeOnMountError must still invoke brokerDispose()"
+        dispose_on_err.contains("unmount()"),
+        "disposeOnMountError must reuse the full unmount() teardown helper"
     );
 
     let unmount_fn = slice_between(&shell, "function unmount() {", "mountCommitted = true;");
-    assert!(
-        unmount_fn.contains("if (actorEx && typeof actorEx.actor_dispose === 'function')"),
-        "unmount() must guard actor_dispose export check"
-    );
+    let hv_dispose_pos = unmount_fn
+        .find("hv.inst.dispose();")
+        .expect("unmount() must dispose hostViews");
     let actor_dispose_pos = unmount_fn
         .find("actorEx.actor_dispose();")
         .expect("unmount() must call actorEx.actor_dispose()");
@@ -221,13 +231,34 @@ fn unmount_and_mount_error_invoke_actor_dispose() {
         .find("brokerDispose();")
         .expect("unmount() must call brokerDispose()");
     assert!(
+        hv_dispose_pos < actor_dispose_pos,
+        "unmount() must dispose hostViews BEFORE calling actorEx.actor_dispose()"
+    );
+    assert!(
         actor_dispose_pos < broker_dispose_pos,
         "unmount() should dispose actor runtime cleanly alongside brokerDispose()"
     );
-    assert!(
-        unmount_fn.contains("actorRoots.clear();"),
-        "unmount() must clear actorRoots registry"
-    );
+    for required in [
+        "try { cancelBrokerEffect(effectId); } catch {}",
+        "try { hv.inst.dispose(); } catch {}",
+        "if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}",
+        "try { brokerDispose(); } catch {}",
+        "try { endFallbackRecovery(); } catch {}",
+        "try { cancelDragSession(); } catch {}",
+        "try { window.removeEventListener('popstate', onPopState); } catch {}",
+        "try { c.abort(); } catch {}",
+        "try { clearTimeout(t); } catch {}",
+        "try { rootEl.replaceChildren(); } catch {}",
+        "nodes.clear();",
+        "actorRoots.clear();",
+        "listeners.clear();",
+        "mountedRoots.delete(rootEl);",
+    ] {
+        assert!(
+            unmount_fn.contains(required),
+            "unmount() missing fault-isolated teardown step: {required}"
+        );
+    }
 }
 
 #[test]
@@ -256,12 +287,18 @@ fn actor_host_ops_fails_closed_without_permissive_legacy_fallback() {
 
     let sync_hv = slice_between(
         &shell,
-        "function syncHostView(nodeId, op, lid, argJson)",
+        "function syncHostView(nodeId, op, lid, argJson, expectedActorIdx = null)",
         "function encodeDomEvent(",
     );
     assert!(
-        sync_hv.contains("const opAllowed = actorAllowedHostOps(actorIdx).includes(op);"),
-        "syncHostView must gate strictly on actorAllowedHostOps(actorIdx)"
+        sync_hv.contains(
+            "const authActorIdx = expectedActorIdx !== null ? expectedActorIdx : actorIdx;"
+        ),
+        "syncHostView must derive authoritative actor index from expectedActorIdx when supplied"
+    );
+    assert!(
+        sync_hv.contains("const opAllowed = actorAllowedHostOps(authActorIdx).includes(op);"),
+        "syncHostView must gate strictly on actorAllowedHostOps(authActorIdx)"
     );
 
     let run_effect = slice_between(
@@ -324,26 +361,96 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
         "function buildCanonicalFetchRequest(",
     );
 
-    // MountRoot registers actor root and guards against cross-actor root collision.
+    // MountRoot registers actor root and guards against cross-actor / duplicate root collisions.
     let op_mount_root = slice_between(apply_frame, "if (op === 0) {", "} else if (op === 1) {");
+    assert!(
+        op_mount_root.contains("if (expectedActorIdx !== null && actorIdx !== expectedActorIdx)")
+    );
     assert!(op_mount_root.contains("d._actorIdx = actorIdx;"));
     assert!(op_mount_root.contains("d._isActorRoot = true;"));
     assert!(op_mount_root.contains("actorRoots.set(actorIdx, d);"));
+    assert!(
+        op_mount_root.contains("} else if (!(existingRoot && nodes.get(rid) === existingRoot)) {")
+    );
     assert!(op_mount_root.contains("cross-actor MountRoot denied"));
 
-    // CreateElement and CreateText reject node id collisions.
+    // CreateElement and CreateText reject node id collisions and stamp expectedActorIdx.
     let op_create_el = slice_between(
         apply_frame,
         "} else if (op === 1) {",
         "} else if (op === 2) {",
     );
     assert!(op_create_el.contains("if (nodes.has(id))"));
+    assert!(
+        op_create_el.contains("if (expectedActorIdx !== null) el._actorIdx = expectedActorIdx;")
+    );
     let op_create_txt = slice_between(
         apply_frame,
         "} else if (op === 2) {",
         "} else if (op === 3) {",
     );
     assert!(op_create_txt.contains("if (nodes.has(id))"));
+    assert!(
+        op_create_txt.contains("if (expectedActorIdx !== null) tn._actorIdx = expectedActorIdx;")
+    );
+
+    // SetText, SetAttr, RemoveAttr, SetProp, SetEventListener enforce canMutatePatchNode.
+    let patch_guard = slice_between(
+        &shell,
+        "function canMutatePatchNode(el, expectedActor = null)",
+        "function findActorElementById(",
+    );
+    assert!(patch_guard.contains("if (!el || el._isActorRoot) return false;"));
+    assert!(patch_guard.contains(
+        "if (rootEl.contains(el)) {\n      return canMutateActorNode(el, expectedActor);"
+    ));
+    assert!(patch_guard.contains("if (el.isConnected) return false;"));
+
+    let op_set_text = slice_between(
+        apply_frame,
+        "} else if (op === 3) {",
+        "} else if (op === 4) {",
+    );
+    assert!(op_set_text.contains("if (!canMutatePatchNode(n, expectedActorIdx))"));
+    assert!(op_set_text.contains("cross-actor SetText denied"));
+
+    let op_set_attr = slice_between(
+        apply_frame,
+        "} else if (op === 4) {",
+        "} else if (op === 5) {",
+    );
+    assert!(op_set_attr.contains("if (!canMutatePatchNode(el, expectedActorIdx))"));
+    assert!(op_set_attr.contains("cross-actor SetAttr denied"));
+
+    let op_rem_attr = slice_between(
+        apply_frame,
+        "} else if (op === 5) {",
+        "} else if (op === 6) {",
+    );
+    assert!(op_rem_attr.contains("if (!canMutatePatchNode(el, expectedActorIdx))"));
+    assert!(op_rem_attr.contains("cross-actor RemoveAttr denied"));
+
+    let op_set_prop = slice_between(
+        apply_frame,
+        "} else if (op === 6) {",
+        "} else if (op === 7) {",
+    );
+    assert_eq!(
+        op_set_prop
+            .matches("if (!canMutatePatchNode(el, expectedActorIdx))")
+            .count(),
+        2,
+        "SetProp must enforce canMutatePatchNode on both value and boolean branches"
+    );
+    assert!(op_set_prop.contains("cross-actor SetProp denied"));
+
+    let op_set_ev = slice_between(
+        apply_frame,
+        "} else if (op === 7) {",
+        "} else if (op === 8) {",
+    );
+    assert!(op_set_ev.contains("if (el && !canMutatePatchNode(el, expectedActorIdx))"));
+    assert!(op_set_ev.contains("cross-actor SetEventListener denied"));
 
     // InsertChild prevents cross-actor reparenting, moving actor roots, and foreign beforeNode;
     // stamps subtree _actorIdx on mount into owned parent.
@@ -402,12 +509,41 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
         "applyFrame must flush deferred bottom-up actor DOM operations after InsertChild/SyncHost"
     );
 
-    // Hydration BindRoot and BindNode track actorRoots and stamp _actorIdx on bound nodes.
+    // SyncHost checks canMutateActorNode and forwards authoritative actor index to syncHostView.
+    let host_flush = slice_between(
+        apply_frame,
+        "for (const [hid, hop, hlid, harg] of pendingHostViews)",
+        "for (const runOp of pendingActorOps)",
+    );
+    assert!(
+        host_flush.contains(
+            "if (hEl && (hEl._isActorRoot || !canMutateActorNode(hEl, expectedActorIdx)))"
+        )
+    );
+    assert!(host_flush.contains("cross-actor SyncHost denied"));
+    assert!(
+        host_flush.contains(
+            "syncHostView(hid, hop, hlid, harg, hActor >= 0 ? hActor : expectedActorIdx);"
+        )
+    );
+
+    // Hydration BindRoot and BindNode track actorRoots, restrict BindRoot to direct children,
+    // reject duplicates/cross-actor collisions, and stamp _actorIdx on bound nodes.
     let op_bind_root = slice_between(
         apply_frame,
         "} else if (op === 14) {",
         "} else if (op === 15) {",
     );
+    assert!(
+        !op_bind_root.contains("rootEl.querySelector("),
+        "OP_BIND_ROOT must never use rootEl.querySelector matching nested descendants"
+    );
+    assert!(op_bind_root.contains("for (const cand of rootEl.children)"));
+    assert!(
+        op_bind_root.contains("if (expectedActorIdx !== null && actorIdx !== expectedActorIdx)")
+    );
+    assert!(op_bind_root.contains("if (nodes.has(rid) || actorRoots.has(actorIdx))"));
+    assert!(op_bind_root.contains("el.parentNode !== rootEl"));
     assert!(op_bind_root.contains("el._actorIdx = actorIdx;"));
     assert!(op_bind_root.contains("el._isActorRoot = true;"));
     assert!(op_bind_root.contains("actorRoots.set(actorIdx, el);"));
@@ -417,10 +553,107 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
         "} else if (op === 15) {",
         "activePendingDomSync = prevPendingDomSync;",
     );
+    assert!(op_bind_node.contains("if (nodes.has(id))"));
     assert!(op_bind_node.contains("const parentActor = nodeActorIdx(parent);"));
+    assert!(
+        op_bind_node.contains("if (expectedActorIdx !== null && parentActor !== expectedActorIdx)")
+    );
+    assert!(
+        op_bind_node.contains(
+            "if (!ownerRoot || !rootEl.contains(ownerRoot) || !ownerRoot.contains(parent))"
+        )
+    );
+    assert!(op_bind_node.contains("child._isActorRoot || (typeof child._actorIdx === 'number' && child._actorIdx !== parentActor)"));
     assert!(op_bind_node.contains("cross-actor bind conflict on node"));
     assert!(op_bind_node.contains("tn._actorIdx = parentActor;"));
     assert!(op_bind_node.contains("child._actorIdx = parentActor;"));
+}
+
+#[test]
+fn document_editor_calls_pass_actor_idx_and_deactivate_on_stale_owner() {
+    let shell = dom_shell::emit_all_unminified();
+
+    // Every single callDocEngine({...}) invocation in the emitted shell must supply actor_idx.
+    let mut call_sites = 0usize;
+    let mut rest = shell.as_str();
+    while let Some(idx) = rest.find("callDocEngine({") {
+        call_sites += 1;
+        let after = &rest[idx + "callDocEngine({".len()..];
+        let close = after
+            .find("});")
+            .or_else(|| after.find("})"))
+            .expect("closing brace for callDocEngine");
+        let payload = &after[..close];
+        assert!(
+            payload.contains("actor_idx:"),
+            "callDocEngine call #{call_sites} omits mandatory actor_idx: {payload}"
+        );
+        rest = &after[close..];
+    }
+    assert!(
+        call_sites >= 12,
+        "expected at least 12 callDocEngine call sites across reader/editor/host ops, found {call_sites}"
+    );
+
+    let editor_block = slice_between(
+        &shell,
+        "if (adapter === 'document_editor') {",
+        "return { update() {}, dispose() {} };",
+    );
+    assert!(editor_block.contains("const ownerActor = nodeActorIdx(el);"));
+    assert!(editor_block.contains("const deactivateEditor = () => {"));
+    assert!(editor_block.contains("res.error === 'stale_owner'"));
+    assert!(editor_block.contains("if (!live || !owned || ownerActor < 0 || !editable) return;"));
+    assert!(editor_block.contains("if (!live || !owned || ownerActor < 0 || composition) return;"));
+    assert!(editor_block.contains("const shouldDisposeEngine = live && owned && ownerActor >= 0;"));
+    assert!(editor_block.contains("if (shouldDisposeEngine) {"));
+    assert!(
+        editor_block.contains("op: 'editor_dispose', actor_idx: ownerActor, editor_id: editorId")
+    );
+}
+
+#[test]
+fn drag_adapter_scopes_surfaces_targets_and_visual_cleanup_to_source_actor() {
+    let shell = dom_shell::emit_all_unminified();
+
+    let drag_block = slice_between(
+        &shell,
+        "let dragSession = null;",
+        "// ---- Closed Host View Adapters",
+    );
+    assert!(
+        !drag_block.contains("|| rootEl"),
+        "drag adapter must never fall back to rootEl when [data-drag-surface] is missing"
+    );
+    assert!(
+        drag_block.contains("function resolveDragSurface(el)"),
+        "drag adapter must resolve drag surface strictly within source actor root"
+    );
+    assert!(
+        drag_block.contains("const actorRoot = actorRoots.get(sourceActor);"),
+        "resolveDragSurface must fall back to actorRoots.get(sourceActor)"
+    );
+    assert!(
+        drag_block.contains("const surface = session.surfaceEl || actorRoots.get(sourceActor);"),
+        "hitTestDragTarget must fall back to actorRoots.get(sourceActor)"
+    );
+    assert!(
+        drag_block.contains("if (nodeActorIdx(el) !== sourceActor) return false;"),
+        "hitTestDragTarget isEligible must require nodeActorIdx(el) === sourceActor"
+    );
+    assert!(
+        drag_block.contains("nodeActorIdx(n) === sourceActor"),
+        "keyboard drag allTargets and clearDragVisuals must filter strictly on sourceActor"
+    );
+    let clear_fn = slice_between(
+        drag_block,
+        "function clearDragVisuals(sourceActor)",
+        "function setDragTargetOver(",
+    );
+    assert!(
+        clear_fn.contains("if (n.nodeType === 1 && nodeActorIdx(n) === sourceActor)"),
+        "clearDragVisuals must scope attribute removal strictly to sourceActor"
+    );
 }
 
 #[test]

@@ -107,14 +107,11 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
       deliverJson(id, parseRouteUrl(watcher.cfg, loc.pathname, loc.search));
     }
   }
-  const onHistoryPopState = () => {
-    if (stats.disposed) {
-      window.removeEventListener('popstate', onHistoryPopState);
-      return;
-    }
+  const onPopState = () => {
+    if (stats.disposed) return;
     notifyHistoryWatchers();
   };
-  window.addEventListener('popstate', onHistoryPopState);
+  window.addEventListener('popstate', onPopState);
 
   async function allowNavigation() {
     for (const g of Array.from(navGuards)) {

@@ -17485,7 +17485,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
     );
 
     let sync_hv_start = shell
-        .find("function syncHostView(nodeId, op, lid, argJson)")
+        .find("function syncHostView(nodeId, op, lid, argJson, expectedActorIdx = null)")
         .expect("syncHostView");
     let sync_hv_end = shell[sync_hv_start..]
         .find("function encodeDomEvent(")
@@ -17498,7 +17498,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
     assert!(
         sync_hv_fn.contains("if (actorIdx < 0) {")
             && sync_hv_fn.contains(
-                "activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson));"
+                "activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson, expectedActorIdx));"
             ),
         "syncHostView must defer detached nodes via activePendingDomSync until attached to actor root"
     );
@@ -17507,8 +17507,8 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "syncHostView must fail closed when actor_host_ops is absent"
     );
     assert!(
-        sync_hv_fn.contains("actorAllowedHostOps(actorIdx).includes(op)"),
-        "syncHostView must check actorAllowedHostOps(actorIdx).includes(op)"
+        sync_hv_fn.contains("actorAllowedHostOps(authActorIdx).includes(op)"),
+        "syncHostView must check actorAllowedHostOps(authActorIdx).includes(op)"
     );
     assert!(
         sync_hv_fn.contains("Object.prototype.hasOwnProperty.call(config.host_ops, op)"),

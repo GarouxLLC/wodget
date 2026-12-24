@@ -23,9 +23,28 @@ if (
 
 pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         const rid = r.u32(), actorIdx = r.u32(), name = r.str(), expectedChildren = r.u32();
-        const el = rootEl.querySelector(`[data-wodget-slot="a${actorIdx}"]`);
-        if (!el || el.dataset.actorRoot !== name) {
+        if (expectedActorIdx !== null && actorIdx !== expectedActorIdx) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`cross-actor BindRoot denied for actor ${actorIdx}`);
+        }
+        if (nodes.has(rid) || actorRoots.has(actorIdx)) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`duplicate BindRoot denied for node ${rid} / actor ${actorIdx}`);
+        }
+        const slotName = `a${actorIdx}`;
+        let el = null;
+        for (const cand of rootEl.children) {
+          if (cand.getAttribute && cand.getAttribute('data-wodget-slot') === slotName) {
+            el = cand;
+            break;
+          }
+        }
+        if (!el || el.parentNode !== rootEl || el.dataset.actorRoot !== name) {
           throw new HydrationMismatchError(`missing or mismatched actor root a${actorIdx} (${name})`);
+        }
+        if (el._isActorRoot || typeof el._actorIdx === 'number') {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`cross-actor BindRoot collision on actor root a${actorIdx} (${name})`);
         }
         if (el.childNodes.length !== expectedChildren) {
           throw new HydrationMismatchError(`actor root a${actorIdx} (${name}) child count mismatch: expected ${expectedChildren}, got ${el.childNodes.length}`);
@@ -36,6 +55,10 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         actorRoots.set(actorIdx, el);
       } else if (op === 15) {
         const id = r.u32(), parentId = r.u32(), childIndex = r.u32(), kind = r.u8v(), tagOrText = r.str(), expectedChildren = r.u32();
+        if (nodes.has(id)) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`duplicate node id ${id} in BindNode`);
+        }
         const parent = nodes.get(parentId);
         if (!parent) {
           throw new HydrationMismatchError(`missing parent ${parentId} for node ${id}`);
@@ -43,6 +66,15 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         const parentActor = nodeActorIdx(parent);
         if (parentActor < 0) {
           throw new HydrationMismatchError(`unowned parent ${parentId} for node ${id}`);
+        }
+        if (expectedActorIdx !== null && parentActor !== expectedActorIdx) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`cross-actor BindNode denied for node ${id} under parent ${parentId}`);
+        }
+        const ownerRoot = actorRoots.get(parentActor);
+        if (!ownerRoot || !rootEl.contains(ownerRoot) || !ownerRoot.contains(parent)) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`parent ${parentId} outside actor root for node ${id}`);
         }
         const ltag = (kind === 0 || kind === 1) ? tagOrText.toLowerCase() : '';
         // Unwrap HTML5-parser-inserted implicit <tbody> directly into <table> so
@@ -66,7 +98,8 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         if (!child) {
           throw new HydrationMismatchError(`missing child[${childIndex}] under parent ${parentId} for node ${id}`);
         }
-        if (typeof child._actorIdx === 'number' && child._actorIdx !== parentActor) {
+        if (child._isActorRoot || (typeof child._actorIdx === 'number' && child._actorIdx !== parentActor)) {
+          stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`cross-actor bind conflict on node ${id} under parent ${parentId}`);
         }
         if (kind === 3) {
@@ -420,7 +453,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
       if (!(err instanceof HydrationMismatchError)) throw err;
       stats.patchTotal = prevPatchTotal;
       recordError('hydration_fallback', String(err && err.message || err));
-      for (const hv of hostViews.values()) hv.inst.dispose();
+      for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }
       hostViews.clear();
       nodes.clear();
       actorRoots.clear();
