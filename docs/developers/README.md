@@ -120,6 +120,7 @@ Start from these checked samples:
 | Sample | What to learn |
 | --- | --- |
 | [Hello World](../../examples/hello-world/app.wodget) | Local typed state, bindings, actions, conditional views, one capability and a flow contract. |
+| [Layout slots workspace](../../examples/layout-slots/README.md) | Static layout skeleton (`<actor-slot>`), multi-surface `view in <slot>` actors, `headless actor`, least-privilege policy and a flow contract. |
 | [Notebook and noticeboard](../../examples/developer-guide/app.wodget) | Shared stores, explicit writes, policy, modules and a flow contract. |
 | [Portable notes](../../examples/provider-neutral/README.md) | Your own typed provider, runtime injection, bundling and a local Rust service. |
 | [Library demo](../../examples/modules/app.wodget) | Imports, exports, lexical scope and independent component instances. |

@@ -43,6 +43,7 @@ const DECLARATIONS: &[&str] = &[
     "derive",
     "event",
     "fn",
+    "headless",
     "prop",
     "querydef",
     "record",
