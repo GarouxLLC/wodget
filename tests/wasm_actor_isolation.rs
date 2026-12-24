@@ -799,3 +799,76 @@ app "Actor Isolation Scoped Host Ops" {
             .contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)")
     );
 }
+
+#[test]
+fn slot_root_ops_and_set_attr_enforce_stage1_actor_isolation_guards() {
+    let shell = dom_shell::emit_all_unminified();
+    let apply_frame = slice_between(
+        &shell,
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function buildCanonicalFetchRequest(",
+    );
+
+    // P0-1: SetAttr rejects reserved shell attributes while preserving controlled data-wodget-cid.
+    let op_set_attr = slice_between(
+        apply_frame,
+        "} else if (op === 4) {",
+        "} else if (op === 5) {",
+    );
+    assert!(
+        op_set_attr.contains("} else if (isReservedShellAttr(k, true)) {"),
+        "op 4 SetAttr must block reserved shell attributes"
+    );
+    assert!(
+        op_set_attr.contains("reserved attribute SetAttr denied"),
+        "op 4 SetAttr must record denial for reserved shell attributes"
+    );
+
+    // P0-2 & P1-2: op 16 MountSlotRoot fails closed unconditionally on slotOwners, actor_names, and nestsWithAnyActorRoot.
+    let op_mount_slot = slice_between(
+        apply_frame,
+        "} else if (op === 16) {",
+        "} else if (op === 14) {",
+    );
+    assert!(!op_mount_slot.contains("slotOwners.size > 0"));
+    assert!(op_mount_slot.contains("slotOwners.get(slotId) !== actorIdx"));
+    assert!(op_mount_slot.contains("!actorNameMatchesManifest(actorIdx, name)"));
+    assert!(op_mount_slot.contains("nestsWithAnyActorRoot(slotEl)"));
+
+    // P0-1, P0-2 & P1-2: op 17 BindSlotRoot fails closed unconditionally, rejects nested slot decoys,
+    // verifies actor_names, and checks nestsWithAnyActorRoot.
+    let op_bind_slot = slice_between(
+        apply_frame,
+        "} else if (op === 17) {",
+        "      }\n    }\n    } finally {",
+    );
+    assert!(!op_bind_slot.contains("slotOwners.size > 0"));
+    assert!(op_bind_slot.contains("if (slotOwners.get(slotId) !== actorIdx)"));
+    assert!(op_bind_slot.contains("if (!actorNameMatchesManifest(actorIdx, name))"));
+    assert!(op_bind_slot.contains("if (hasSlotAncestorWithin(cand, rootEl)) continue;"));
+    assert!(op_bind_slot.contains("if (nestsWithAnyActorRoot(cand)) continue;"));
+    assert!(op_bind_slot.contains("nestsWithAnyActorRoot(el)"));
+
+    // P1-3: All 4 hydration fallback/error paths clear hostSurfaceElements.
+    let hydrate_catch = slice_between(
+        &shell,
+        "if (!(err instanceof HydrationMismatchError)) throw err;",
+        "function mountCsrFallback(",
+    );
+    assert!(hydrate_catch.contains("clearHostSurfaceElements(false);"));
+
+    let stale_check = slice_between(
+        &shell,
+        "if (hostEnv.onStaleContext === 'csr_fallback') {",
+        "if (rootEl.dataset.wodgetSsr === 'true') {",
+    );
+    assert!(stale_check.contains("clearHostSurfaceElements(false);"));
+    assert!(stale_check.contains("clearHostSurfaceElements(true);"));
+
+    let cap_hydrate_fallback = slice_between(
+        &shell,
+        "if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {",
+        "} else {\n    mountCsrFresh();",
+    );
+    assert!(cap_hydrate_fallback.contains("clearHostSurfaceElements(false);"));
+}

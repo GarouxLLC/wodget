@@ -494,13 +494,24 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
     let back: RuntimeRefs = serde_json::from_str(&json).expect("deserialize RuntimeRefs");
     assert_eq!(back, refs);
 
-    // 2. render_layout_html escapes HTML and strips unsafe tags/attributes defensively.
+    // 2. render_layout_html enforces the exact 21-tag structural allowlist,
+    // closed attribute allowlist, strict slot IDs, deduplication, and bounds.
     let tree = vec![LayoutManifestNode::Element {
         tag: "div".to_owned(),
         attrs: vec![
             ("class".to_owned(), "a\"b<c>".to_owned()),
+            ("id".to_owned(), "shell-id".to_owned()),
+            ("role".to_owned(), "region".to_owned()),
+            ("aria-label".to_owned(), "Main".to_owned()),
+            ("data-theme".to_owned(), "dark".to_owned()),
             ("style".to_owned(), "color:red".to_owned()),
             ("onclick".to_owned(), "alert(1)".to_owned()),
+            ("href".to_owned(), "javascript:alert(1)".to_owned()),
+            ("data-wodget-slot".to_owned(), "spoof".to_owned()),
+            ("data-wodget".to_owned(), "1".to_owned()),
+            ("data-actor-root".to_owned(), "spoof".to_owned()),
+            ("data-compartment".to_owned(), "spoof".to_owned()),
+            ("data-ifc-actor".to_owned(), "spoof".to_owned()),
         ],
         children: vec![
             LayoutManifestNode::Element {
@@ -510,32 +521,265 @@ fn p8_actor_modules_manifest_and_layout_html_sanitization_behave_deterministical
                     text: "alert(1)".to_owned(),
                 }],
             },
-            LayoutManifestNode::Text {
-                text: "Safe <text> & \"quotes\"".to_owned(),
+            LayoutManifestNode::Element {
+                tag: "a".to_owned(),
+                attrs: vec![("class".to_owned(), "bad-link".to_owned())],
+                children: vec![LayoutManifestNode::Text {
+                    text: "nope".to_owned(),
+                }],
+            },
+            LayoutManifestNode::Element {
+                tag: "form".to_owned(),
+                attrs: Vec::new(),
+                children: Vec::new(),
+            },
+            LayoutManifestNode::Element {
+                tag: "input".to_owned(),
+                attrs: Vec::new(),
+                children: Vec::new(),
             },
             LayoutManifestNode::Element {
                 tag: "hr".to_owned(),
                 attrs: Vec::new(),
                 children: Vec::new(),
             },
+            LayoutManifestNode::Text {
+                text: "Safe <text> & \"quotes\"".to_owned(),
+            },
+            LayoutManifestNode::Element {
+                tag: "figcaption".to_owned(),
+                attrs: Vec::new(),
+                children: vec![LayoutManifestNode::Text {
+                    text: "Cap".to_owned(),
+                }],
+            },
             LayoutManifestNode::Slot {
                 slot_id: "main_slot".to_owned(),
+            },
+            // Duplicate slot and invalid slot_id must not be emitted.
+            LayoutManifestNode::Slot {
+                slot_id: "main_slot".to_owned(),
+            },
+            LayoutManifestNode::Slot {
+                slot_id: "9bad".to_owned(),
             },
         ],
     }];
     let html = render_layout_html(&tree);
     assert_eq!(
         html,
-        "<div class=\"a&quot;b&lt;c&gt;\">Safe &lt;text&gt; &amp; &quot;quotes&quot;<hr><div data-wodget-slot=\"main_slot\"></div></div>"
+        "<div class=\"a&quot;b&lt;c&gt;\" id=\"shell-id\" role=\"region\" aria-label=\"Main\" data-theme=\"dark\">Safe &lt;text&gt; &amp; &quot;quotes&quot;<figcaption>Cap</figcaption><div data-wodget-slot=\"main_slot\"></div></div>"
     );
     assert!(!html.contains("<script"));
+    assert!(!html.contains("<a "));
+    assert!(!html.contains("<form"));
+    assert!(!html.contains("<input"));
+    assert!(!html.contains("<hr"));
     assert!(!html.contains("style="));
     assert!(!html.contains("onclick="));
+    assert!(!html.contains("href="));
+    assert!(!html.contains("data-actor-root"));
+    assert!(!html.contains("data-compartment"));
+    assert!(!html.contains("data-ifc-actor"));
+    assert_eq!(html.matches("data-wodget-slot=").count(), 1);
 
-    // 3. CSR dom-shell without hydration still includes op 16 & P8 actor_modules while tree-shaking op 17.
+    // 3. CSR dom-shell without hydration still includes op 16, P8 actor_modules,
+    // and sha256Hex while tree-shaking op 17.
     let csr_shell = dom_shell::emit_for_unminified(dom_shell::DomShellFeatures::default());
     assert!(csr_shell.contains("else if (op === 16)"));
     assert!(!csr_shell.contains("else if (op === 17)"));
     assert!(csr_shell.contains("runtimeRefs.actor_modules"));
+    assert!(
+        csr_shell.contains("async function sha256Hex("),
+        "default CSR dom-shell.mjs must always emit sha256Hex for actor_modules verification"
+    );
     assert_valid_es_module("default CSR dom-shell.mjs", &csr_shell);
+}
+
+#[test]
+fn render_layout_html_enforces_exact_21_tags_and_depth_node_slot_bounds() {
+    let allowed_tags = [
+        "div",
+        "section",
+        "main",
+        "header",
+        "footer",
+        "nav",
+        "aside",
+        "article",
+        "span",
+        "p",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "ul",
+        "ol",
+        "li",
+        "figure",
+        "figcaption",
+    ];
+    assert_eq!(allowed_tags.len(), 21);
+    let nodes: Vec<LayoutManifestNode> = allowed_tags
+        .iter()
+        .map(|t| LayoutManifestNode::Element {
+            tag: (*t).to_owned(),
+            attrs: Vec::new(),
+            children: Vec::new(),
+        })
+        .collect();
+    let html = render_layout_html(&nodes);
+    for t in allowed_tags {
+        assert!(
+            html.contains(&format!("<{t}></{t}>")),
+            "allowed layout tag <{t}> must render"
+        );
+    }
+
+    // Depth bound: 33 nested <div>s must stop at depth 32.
+    let mut deep = LayoutManifestNode::Element {
+        tag: "div".to_owned(),
+        attrs: vec![("id".to_owned(), "d33".to_owned())],
+        children: Vec::new(),
+    };
+    for lvl in (1..=32).rev() {
+        deep = LayoutManifestNode::Element {
+            tag: "div".to_owned(),
+            attrs: vec![("id".to_owned(), format!("d{lvl}"))],
+            children: vec![deep],
+        };
+    }
+    let deep_html = render_layout_html(&[deep]);
+    assert!(deep_html.contains("id=\"d32\""));
+    assert!(!deep_html.contains("id=\"d33\""));
+
+    // Node bound: 520 sibling <span>s must cap at 512 nodes.
+    let many_nodes: Vec<LayoutManifestNode> = (0..520)
+        .map(|i| LayoutManifestNode::Element {
+            tag: "span".to_owned(),
+            attrs: vec![("id".to_owned(), format!("n{i}"))],
+            children: Vec::new(),
+        })
+        .collect();
+    let many_html = render_layout_html(&many_nodes);
+    assert_eq!(many_html.matches("<span ").count(), 512);
+    assert!(many_html.contains("id=\"n511\""));
+    assert!(!many_html.contains("id=\"n512\""));
+
+    // Slot bound: 70 distinct slots must cap at 64 slots.
+    let many_slots: Vec<LayoutManifestNode> = (0..70)
+        .map(|i| LayoutManifestNode::Slot {
+            slot_id: format!("slot_{i}"),
+        })
+        .collect();
+    let slots_html = render_layout_html(&many_slots);
+    assert_eq!(slots_html.matches("data-wodget-slot=").count(), 64);
+    assert!(slots_html.contains("data-wodget-slot=\"slot_63\""));
+    assert!(!slots_html.contains("data-wodget-slot=\"slot_64\""));
+}
+
+#[test]
+fn stage1_remediation_hardens_shell_slots_skeleton_actor_modules_and_surfaces() {
+    let shell = dom_shell::emit_all_unminified();
+    assert_valid_es_module("hardened full dom-shell.mjs", &shell);
+    assert_csp_clean_js("hardened full dom-shell.mjs", &shell);
+
+    let swap_js = dom_shell::emit_stream_swap_mjs_unminified();
+    assert_csp_clean_js("hardened stream-swap.mjs", &swap_js);
+
+    // P0-1: stream-swap.mjs, flushSwaps, and BindSlotRoot reject nested [data-wodget-slot] decoys.
+    assert!(swap_js.contains("function hasSlotAncestorWithin(el, root)"));
+    assert!(swap_js.contains("function findTopLevelSlot(root, slotId)"));
+    assert!(swap_js.contains("const slot = findTopLevelSlot(root, slotId);"));
+    assert!(!swap_js.contains("root.querySelector(`[data-wodget-slot=\"${slotId}\"]`)"));
+
+    assert!(shell.contains("function hasSlotAncestorWithin(el, root)"));
+    assert!(shell.contains("if (hasSlotAncestorWithin(cand, rootEl)) continue;"));
+    assert!(
+        !shell.contains("rootEl.querySelector(`[data-wodget-slot=\"${slotId}\"]`)"),
+        "flushSwaps must not use raw rootEl.querySelector for [data-wodget-slot]"
+    );
+
+    // P0-1: op 4 SetAttr rejects reserved shell attributes (except controlled data-wodget-cid).
+    assert!(shell.contains("function isReservedShellAttr(name, allowWodgetCid = false)"));
+    assert!(shell.contains("} else if (isReservedShellAttr(k, true)) {"));
+    assert!(shell.contains("reserved attribute SetAttr denied"));
+
+    // P0-2: op 16 & op 17 fail closed unconditionally without slotOwners.size > 0 && and verify actor_names.
+    assert!(
+        !shell.contains("slotOwners.size > 0 &&"),
+        "op 16 and op 17 must fail closed unconditionally when slotOwners is empty"
+    );
+    assert!(shell.contains("function actorNameMatchesManifest(actorIdx, name)"));
+    assert!(shell.contains("|| slotOwners.get(slotId) !== actorIdx"));
+    assert!(shell.contains("|| !actorNameMatchesManifest(actorIdx, name)"));
+    assert!(shell.contains("if (slotOwners.get(slotId) !== actorIdx)"));
+    assert!(shell.contains("if (!actorNameMatchesManifest(actorIdx, name))"));
+
+    // P0-3: Closed 21-tag allowlist, closed attr allowlist, bounds, and fail-closed buildLayoutSkeleton.
+    assert!(!shell.contains("UNSAFE_LAYOUT_TAGS"));
+    assert!(shell.contains("const ALLOWED_LAYOUT_TAGS = new Set(["));
+    assert!(shell.contains("const MAX_LAYOUT_DEPTH = 32;"));
+    assert!(shell.contains("const MAX_LAYOUT_NODES = 512;"));
+    assert!(shell.contains("const MAX_LAYOUT_SLOTS = 64;"));
+    assert!(shell.contains("function isAllowedLayoutAttr(name)"));
+    assert!(shell.contains("LAYOUT_INVALID: disallowed layout tag"));
+    assert!(shell.contains("LAYOUT_INVALID: disallowed layout attribute"));
+    assert!(shell.contains("LAYOUT_INVALID: duplicate layout slot_id"));
+    assert!(shell.contains("LAYOUT_INVALID: layout_tree exceeds maximum depth"));
+    assert!(shell.contains("LAYOUT_INVALID: layout_tree exceeds maximum node count"));
+    assert!(shell.contains("LAYOUT_INVALID: layout_tree exceeds maximum slot count"));
+
+    // P0-4: actor_modules validation, sha256 verification before compile, and Stage 1 multi-module fail-closed.
+    assert!(shell.contains("const SHA256_HEX_RE = /^[0-9a-f]{64}$/;"));
+    assert!(shell.contains("async function loadVerifiedWasmModule("));
+    assert!(shell.contains("INVALID_ACTOR_MODULES"));
+    assert!(shell.contains("ACTOR_MODULE_DIGEST_MISMATCH"));
+    assert!(shell.contains("MULTI_ACTOR_WASM_UNSUPPORTED"));
+    assert!(
+        !shell.contains("extraActorRuntimes"),
+        "Stage 1 must fail closed on distinct multi-module actor_modules rather than running colliding extraActorRuntimes"
+    );
+    let verify_pos = shell
+        .find("const actual = await sha256Hex(snapshot);")
+        .expect("loadVerifiedWasmModule must hash snapshot");
+    let compile_pos = shell[verify_pos..]
+        .find("const mod = await WebAssembly.compile(snapshot);")
+        .expect("loadVerifiedWasmModule must compile snapshot after hash check");
+    assert!(
+        shell[verify_pos..verify_pos + compile_pos].contains("ACTOR_MODULE_DIGEST_MISMATCH"),
+        "loadVerifiedWasmModule must reject digest mismatch BEFORE WebAssembly.compile"
+    );
+
+    // P1-2: Unconditional config.surfaces validation, same-actor nesting rejection, root/body/html/detached/mountedRoots checks.
+    assert!(!shell.contains("nestsWithOtherActorRoot"));
+    assert!(shell.contains("function nestsWithAnyActorRoot(candidateEl)"));
+    assert!(
+        !shell
+            .contains("a.actorIdx !== b.actorIdx && (a.el.contains(b.el) || b.el.contains(a.el))"),
+        "initDeclaredSurfaces must reject nesting across ALL surface pairs including same-actor pairs"
+    );
+    assert!(shell.contains("SURFACE_INVALID: manifest.surfaces must be an array"));
+    assert!(shell.contains("SURFACE_CONFLICT: duplicate declared surface slot"));
+    assert!(shell.contains("el === rootEl"));
+    assert!(shell.contains("el.contains(rootEl)"));
+    assert!(shell.contains("el === document.documentElement || el === document.body"));
+    assert!(shell.contains("mountedRoots.has(el) || el._isActorRoot"));
+    assert!(shell.contains("rootEl.isConnected && !el.isConnected"));
+    assert!(shell.contains("mountedRoots.add(item.el);"));
+    assert!(shell.contains("mountedRoots.delete(sEl);"));
+
+    // P1-3: Shared clearHostSurfaceElements helper invoked across unmount + all 4 hydration fallback/error paths.
+    assert!(shell.contains("function clearHostSurfaceElements(releaseMounted = false)"));
+    assert!(
+        shell.matches("clearHostSurfaceElements(").count() >= 6,
+        "clearHostSurfaceElements must be defined once and called in unmount() plus all 4 hydration fallback/error paths"
+    );
+
+    // P2-1: flushSwaps validates both slotId and tplPrefix against /^[A-Za-z0-9_-]{1,64}$/.
+    assert!(shell.contains("const swapTokenRe = /^[A-Za-z0-9_-]{1,64}$/;"));
+    assert!(shell.contains("if (!slotId || !swapTokenRe.test(slotId)) continue;"));
+    assert!(shell.contains("if (tplPrefix && !swapTokenRe.test(tplPrefix)) continue;"));
 }

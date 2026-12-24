@@ -451,6 +451,26 @@ function findTemplateForSentinel(meta, slotId, prefix) {
   return findMatchingTemplate(slotId, prefix);
 }
 
+function hasSlotAncestorWithin(el, root) {
+  let cur = el ? el.parentNode : null;
+  while (cur && cur !== root) {
+    if (cur.nodeType === 1 && cur.hasAttribute && cur.hasAttribute('data-wodget-slot')) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function findTopLevelSlot(root, slotId) {
+  if (!root || typeof root.querySelectorAll !== 'function') return null;
+  for (const cand of root.querySelectorAll(`[data-wodget-slot="${slotId}"]`)) {
+    if (hasSlotAncestorWithin(cand, root)) continue;
+    return cand;
+  }
+  return null;
+}
+
 function applySwap(tpl, rootEl, sentinelMeta = null) {
   const slotId = tpl.getAttribute('data-wodget-swap');
   if (!slotId || !SLOT_ID_RE.test(slotId)) return false;
@@ -464,7 +484,7 @@ function applySwap(tpl, rootEl, sentinelMeta = null) {
     if (meta) meta.remove();
     return false;
   }
-  const slot = root.querySelector(`[data-wodget-slot="${slotId}"]`);
+  const slot = findTopLevelSlot(root, slotId);
   if (!slot) return false;
   preHydrateJournal.swapSlot(root, slot, tpl.content);
   tpl.remove();

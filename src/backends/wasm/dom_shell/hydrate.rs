@@ -162,9 +162,13 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`invalid slot id in BindSlotRoot: ${slotId}`);
         }
-        if (slotOwners.size > 0 && slotOwners.get(slotId) !== actorIdx) {
+        if (slotOwners.get(slotId) !== actorIdx) {
           stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`cross-actor BindSlotRoot owner mismatch for slot ${slotId}`);
+        }
+        if (!actorNameMatchesManifest(actorIdx, name)) {
+          stats.blockedAttacks += 1;
+          throw new HydrationMismatchError(`cross-actor BindSlotRoot actor name mismatch for slot ${slotId} (${name})`);
         }
         if (nodes.has(rid)) {
           stats.blockedAttacks += 1;
@@ -175,8 +179,9 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
           el = hostSurfaceSlots.get(slotId) || null;
         } else if (rootEl && typeof rootEl.querySelectorAll === 'function') {
           for (const cand of rootEl.querySelectorAll(`[data-wodget-slot="${slotId}"]`)) {
+            if (hasSlotAncestorWithin(cand, rootEl)) continue;
             if (cand._isActorRoot || typeof cand._actorIdx === 'number' || nodeActorIdx(cand) >= 0) continue;
-            if (nestsWithOtherActorRoot(actorIdx, cand)) continue;
+            if (nestsWithAnyActorRoot(cand)) continue;
             el = cand;
             break;
           }
@@ -187,7 +192,10 @@ pub(super) const APPLY_BIND_OPS: &str = r#"      } else if (op === 14) {
         if (el.dataset && el.dataset.actorRoot && el.dataset.actorRoot !== name) {
           throw new HydrationMismatchError(`mismatched slot root ${slotId} (${name}): found ${el.dataset.actorRoot}`);
         }
-        if (el._isActorRoot || typeof el._actorIdx === 'number' || nestsWithOtherActorRoot(actorIdx, el)) {
+        if (el.dataset && el.dataset.compartment && el.dataset.compartment !== name) {
+          throw new HydrationMismatchError(`mismatched slot compartment ${slotId} (${name}): found ${el.dataset.compartment}`);
+        }
+        if (el._isActorRoot || typeof el._actorIdx === 'number' || nestsWithAnyActorRoot(el)) {
           stats.blockedAttacks += 1;
           throw new HydrationMismatchError(`cross-actor BindSlotRoot collision on slot ${slotId} (${name})`);
         }
@@ -273,11 +281,13 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
         if (p) return Boolean(domPrefix) && p === domPrefix;
         return !domPrefix || rootEl === document.getElementById('app');
       };
+      const swapTokenRe = /^[A-Za-z0-9_-]{1,64}$/;
       for (const tpl of document.querySelectorAll('template[data-wodget-swap]')) {
         const slotId = tpl.getAttribute('data-wodget-swap');
-        if (!slotId || !/^[A-Za-z0-9_-]+$/.test(slotId)) continue;
+        if (!slotId || !swapTokenRe.test(slotId)) continue;
         if (!matchesPrefix(tpl)) continue;
         const tplPrefix = tpl.getAttribute('data-wodget-prefix') || '';
+        if (tplPrefix && !swapTokenRe.test(tplPrefix)) continue;
         const sentinelSel = tplPrefix
           ? `meta[data-wodget-swap-end="${slotId}"][data-wodget-prefix="${tplPrefix}"]`
           : `meta[data-wodget-swap-end="${slotId}"]`;
@@ -289,7 +299,14 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
           }
         }
         if (!allowUnsentineled && !sentinel) continue;
-        const slot = hostSurfaceSlots.get(slotId) || rootEl.querySelector(`[data-wodget-slot="${slotId}"]`);
+        let slot = hostSurfaceSlots.get(slotId) || null;
+        if (!slot && hostSurfaceSlots.size === 0 && rootEl && typeof rootEl.querySelectorAll === 'function') {
+          for (const cand of rootEl.querySelectorAll(`[data-wodget-slot="${slotId}"]`)) {
+            if (hasSlotAncestorWithin(cand, rootEl)) continue;
+            slot = cand;
+            break;
+          }
+        }
         if (slot) {
           preHydrateJournal.swapSlot(rootEl, slot, tpl.content);
           tpl.remove();
@@ -514,9 +531,7 @@ pub(super) const MOUNT_HYDRATE_FALLBACK_HISTORY_CLEANUP: &str = r#"      history
 "#;
 
 pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
-      for (const sEl of hostSurfaceElements) {
-        try { sEl.replaceChildren(); delete sEl._actorIdx; delete sEl._isActorRoot; delete sEl._slotId; } catch {}
-      }
+      clearHostSurfaceElements(false);
       layoutSlots.clear();
       await resetActorInstance();
       stats.hydrationFallback = true;
@@ -610,11 +625,15 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
     preHydrateJournal.clearRoot(rootEl);
     if (hostEnv.onStaleContext === 'csr_fallback') {
       rootEl.replaceChildren();
+      clearHostSurfaceElements(false);
+      layoutSlots.clear();
       stats.hydrationFallback = true;
       mountCsrFresh();
       return false;
     }
     rootEl.replaceChildren();
+    clearHostSurfaceElements(true);
+    layoutSlots.clear();
     const staleErr = new Error(`STALE_CONTEXT: ${reason}`);
     staleErr.code = 'STALE_CONTEXT';
     throw staleErr;
@@ -631,6 +650,8 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
         const savedFocus = preHydrateJournal.captureFocus(rootEl);
         const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
         rootEl.replaceChildren();
+        clearHostSurfaceElements(false);
+        layoutSlots.clear();
         stats.hydrationFallback = true;
         mountCsrFallback(domPrefix, savedFocus);
       }

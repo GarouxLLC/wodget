@@ -2155,63 +2155,105 @@ fn lower_layout_nodes(nodes: &[crate::ast::LayoutNode]) -> Vec<LayoutManifestNod
         .collect()
 }
 
-fn is_safe_layout_tag(tag: &str) -> bool {
-    !tag.is_empty()
-        && tag.len() <= 32
-        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        && !matches!(
-            tag.to_ascii_lowercase().as_str(),
-            "script"
-                | "style"
-                | "iframe"
-                | "object"
-                | "embed"
-                | "base"
-                | "link"
-                | "meta"
-                | "template"
-                | "noscript"
-        )
+const MAX_LAYOUT_DEPTH: usize = 32;
+const MAX_LAYOUT_NODES: usize = 512;
+const MAX_LAYOUT_SLOTS: usize = 64;
+
+fn is_valid_layout_slot_id(slot_id: &str) -> bool {
+    let bytes = slot_id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
-fn is_safe_layout_attr(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    !lower.is_empty()
-        && lower.len() <= 64
-        && lower
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        && !lower.starts_with("on")
-        && lower != "style"
-        && lower != "srcdoc"
-}
-
-fn is_html_void_tag(tag: &str) -> bool {
+fn is_allowed_layout_tag(tag: &str) -> bool {
     matches!(
         tag.to_ascii_lowercase().as_str(),
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "source"
-            | "track"
-            | "wbr"
+        "div"
+            | "section"
+            | "main"
+            | "header"
+            | "footer"
+            | "nav"
+            | "aside"
+            | "article"
+            | "span"
+            | "p"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "figure"
+            | "figcaption"
     )
 }
 
-fn write_layout_html_nodes(nodes: &[LayoutManifestNode], out: &mut String) {
+fn is_allowed_layout_attr(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.is_empty() || lower.len() > 64 {
+        return false;
+    }
+    if matches!(lower.as_str(), "class" | "id" | "role") {
+        return true;
+    }
+    if let Some(suffix) = lower.strip_prefix("aria-") {
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    }
+    if let Some(suffix) = lower.strip_prefix("data-") {
+        if lower == "data-wodget"
+            || lower.starts_with("data-wodget-")
+            || matches!(
+                lower.as_str(),
+                "data-actor-root" | "data-compartment" | "data-ifc-actor"
+            )
+        {
+            return false;
+        }
+        return !suffix.is_empty()
+            && suffix
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    }
+    false
+}
+
+fn write_layout_html_nodes<'a>(
+    nodes: &'a [LayoutManifestNode],
+    depth: usize,
+    node_count: &mut usize,
+    seen_slots: &mut std::collections::BTreeSet<&'a str>,
+    out: &mut String,
+) {
+    if depth > MAX_LAYOUT_DEPTH {
+        return;
+    }
     for node in nodes {
+        if *node_count >= MAX_LAYOUT_NODES {
+            return;
+        }
+        *node_count += 1;
         match node {
             LayoutManifestNode::Text { text } => {
                 out.push_str(&crate::backends::web::html::escape(text));
             }
             LayoutManifestNode::Slot { slot_id } => {
+                if !is_valid_layout_slot_id(slot_id)
+                    || seen_slots.len() >= MAX_LAYOUT_SLOTS
+                    || !seen_slots.insert(slot_id.as_str())
+                {
+                    continue;
+                }
                 out.push_str("<div data-wodget-slot=\"");
                 out.push_str(&crate::backends::web::html::escape(slot_id));
                 out.push_str("\"></div>");
@@ -2221,14 +2263,14 @@ fn write_layout_html_nodes(nodes: &[LayoutManifestNode], out: &mut String) {
                 attrs,
                 children,
             } => {
-                if !is_safe_layout_tag(tag) {
+                if !is_allowed_layout_tag(tag) || depth + 1 > MAX_LAYOUT_DEPTH {
                     continue;
                 }
                 let lower_tag = tag.to_ascii_lowercase();
                 out.push('<');
                 out.push_str(&lower_tag);
                 for (name, value) in attrs {
-                    if !is_safe_layout_attr(name) {
+                    if !is_allowed_layout_attr(name) {
                         continue;
                     }
                     out.push(' ');
@@ -2238,23 +2280,24 @@ fn write_layout_html_nodes(nodes: &[LayoutManifestNode], out: &mut String) {
                     out.push('"');
                 }
                 out.push('>');
-                if !is_html_void_tag(&lower_tag) {
-                    write_layout_html_nodes(children, out);
-                    out.push_str("</");
-                    out.push_str(&lower_tag);
-                    out.push('>');
-                }
+                write_layout_html_nodes(children, depth + 1, node_count, seen_slots, out);
+                out.push_str("</");
+                out.push_str(&lower_tag);
+                out.push('>');
             }
         }
     }
 }
 
-/// Renders a deterministic, HTML-escaped static layout skeleton string with
-/// `<div data-wodget-slot="<slot_id>"></div>` placeholders and zero `<script>`,
-/// inline `style="..."`, or event handler attributes.
+/// Renders a deterministic, HTML-escaped static layout skeleton string using
+/// only the closed 21-tag structural allowlist, closed attribute allowlist,
+/// strict slot IDs, and bounded depth/node/slot limits, with
+/// `<div data-wodget-slot="<slot_id>"></div>` placeholders.
 pub fn render_layout_html(nodes: &[LayoutManifestNode]) -> String {
     let mut out = String::new();
-    write_layout_html_nodes(nodes, &mut out);
+    let mut node_count = 0usize;
+    let mut seen_slots = std::collections::BTreeSet::new();
+    write_layout_html_nodes(nodes, 0, &mut node_count, &mut seen_slots, &mut out);
     out
 }
 
