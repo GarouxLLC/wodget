@@ -834,74 +834,94 @@ actors, slot-addressed WASM/SSR streaming, and forward-compatible per-actor
 module hooks (**C1 test evidence only**; no formal proof, IR-lowering,
 noninterference, or production-security claim follows from Stage 1):
 
-- **Language & checker (`src/language/{ast,lexer,parser,check,ir,behaviors,drag,generics,references,source_visit}.rs`, `src/language/modules/{asset_names,rename}.rs`, `src/flow_contract/{lower,sites}.rs`, `tests/layout_slots_lang.rs`):**
+- **Language, formatter, migration, & checker (`src/language/{ast,lexer,parser,check,ir,anchors,behaviors,drag,generics,references,source_visit}.rs`, `src/language/formatter/{mod,template}.rs`, `src/language/modules/{asset_names,rename}.rs`, `src/migration/source.rs`, `src/flow_contract/{lower,sites}.rs`, `tests/layout_slots_lang.rs`):**
   - Static layout skeleton syntax `layout <ident> { ... <actor-slot name="<slot>" /> ... }`
-    supports closed-set static HTML structure with strict bounds (at most 64
-    actor slots, nesting depth <= 32, at most 512 static nodes, no executable
-    tags, no `on*` handlers, no inline `style`, and no expressions). Legacy
-    `layout <ident>;` remains 100% backwards-compatible.
+    supports a closed 21-tag structural HTML allowlist with closed attribute
+    rules (`class`, `id`, `role`, `aria-*`, non-reserved `data-*`), strict
+    bounds (non-empty, at most 64 actor slots, nesting depth <= 32, at most 512
+    static nodes, attribute byte limits, no ASCII control characters, no
+    executable tags, no `on*` handlers, no inline `style`, and no expressions).
+    Legacy `layout <ident>;` remains 100% backwards-compatible.
   - Named actor surfaces (`view in <slot> { ... }`) allow one actor to render
-    into multiple disjoint named slots while rejecting mixed bare `view { ... }`
+    into multiple disjoint named slots (<= 64 surfaces per actor, < 1024 total
+    surfaces/roots across the program) while rejecting mixed bare `view { ... }`
     and named `view in <slot>` declarations on the same actor, duplicate slot
-    ownership across actors, or slots missing from a declared static layout.
+    ownership across actors (including collisions with legacy bare-view `a{idx}`
+    slot names), cross-surface anchor cycles, or slots missing from a declared
+    static layout, and checking element IDs per surface scope.
   - `headless actor <name> { ... }` declares zero-DOM actors (rejecting `view`,
     `view in`, `ref`, `refs`, `interaction`, and view-owned behaviors at parse
     and check time) that continue to run `state`, `derive`, `resource`,
     `action`, shared store reads/writes, and capabilities.
-  - Flow-contract lowering traverses every named surface view alongside legacy
-    views, preserving source/sink enforcement across multi-surface actors.
-- **Classic Web parity (`src/backends/web/{javascript,lowering,navigation,patch,runtime_schemas,control_invalid,focus_effects}.rs`):**
+  - Flow-contract lowering, `wodget fmt`, and `migration::source` traverse
+    every named surface view alongside legacy views, preserving source/sink
+    enforcement, template formatting, and source migration across multi-surface
+    actors.
+- **Classic Web parity (`src/backends/web/{bootstrap,dom,javascript,lowering,navigation,patch,references,native_runtime,focus_effects,focus_restoration,focus_runtime,interaction_services,recovery,runtime_schemas,control_invalid}.rs`):**
   - Emits `LAYOUT_SCHEMA_VERSION = 60` (and `PN_LAYOUT_SCHEMA_VERSION = 61`
     with provider-neutral bindings) only when Stage 1 layout/surfaces/headless
     features are used, keeping legacy apps byte-identical on prior schema
     versions.
   - Builds static layout trees without `innerHTML`, mounts multi-surface actor
-    roots into named slots, skips DOM mounting for `headless` actors, and
-    preserves static execution (`--static-execution`) parity.
-- **`WIR1` v11 & `P7` slot-addressed `WFRM`/`WSRM` (`crates/actor-wasm-runtime/src/{ir_bin,runtime,vdom}.rs`, `src/backends/wasm/ir_encode.rs`, `crates/actor-wasm-runtime/tests/layout_surfaces_tests.rs`):**
+    roots into named slots, skips DOM mounting for `headless` actors, scopes
+    references, native controls/radios, focus/scroll, image activation,
+    anchors, embed `environment.surfaces` validation (including non-nesting
+    with `root` and same-actor pairs plus `pnMountedRoots` teardown), and
+    recovery across every actor surface, and preserves static execution
+    (`--static-execution`) parity.
+- **`WIR1` v11, SSR attribute sanitization, & `P7` slot-addressed `WFRM`/`WSRM` (`crates/actor-wasm-runtime/src/{ir_bin,runtime,ssr,vdom}.rs`, `src/backends/wasm/ir_encode.rs`, `crates/actor-wasm-runtime/tests/layout_surfaces_tests.rs`):**
   - `WIR_LAYOUT_VERSION = 11` appends per-actor `headless` flags and named
     `surfaces: Vec<(slot_name, Vec<Node>)>` with strict slot-name grammar
-    (`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`), duplicate/bounds checks, and full
-    v1..v10 backwards-compatible decoding.
+    (`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`), duplicate/bare-view `a{idx}`/bounds and
+    headless interaction checks, and full v1..v10 backwards-compatible decoding.
   - `P7` adds slot-addressed `WFRM` opcodes `OP_MOUNT_SLOT_ROOT` (`0x10` /
     `op 16`) and `OP_BIND_SLOT_ROOT` (`0x11` / `op 17`) while preserving
     `OP_MOUNT_ROOT` (`0x00`) and `OP_BIND_ROOT` (`0x0E`) for legacy bare-view
     actors. Multi-surface actors receive collision-free per-surface local/SVG
-    IDs (`w-{actor}-s{surf}-{id}`), `headless` actors emit 0 mount/bind/SSR
-    chunks while still executing resources and shared-store writes, and `WSRM`
+    IDs (`w-{actor}-s{surf}-{id}`), `ssr.rs` strips reserved host/framework
+    attributes (`data-wodget*`, `data-actor-root`, `data-compartment`,
+    `data-ifc-actor`) on actor-rendered elements while preserving controlled
+    `data-wodget-cid`, `headless` actors emit 0 mount/bind/SSR chunks while
+    still executing resources and shared-store writes, and `WSRM`
     `SsrChunk.slot_id` addresses every named slot directly.
 - **WASM manifest, `P8` `actor_modules`, & `dom-shell.mjs` (`src/backends/wasm/{mod,bundle,manifest,dom_shell}.rs`, `src/backends/wasm/dom_shell/{core,drag,hydrate,stream_swap}.rs`, `tests/wasm_layout_slots.rs`, `tests/wasm_actor_isolation.rs`):**
   - `WasmManifest` adds optional `surfaces: Vec<SurfaceManifestEntry>`,
     `layout_tree: Vec<LayoutManifestNode>`, `layout_html: Option<String>`
-    (rendered via `render_layout_html` with HTML escaping and unsafe tag/attr
-    stripping), and `P8` `runtime.actor_modules: Option<Vec<ActorModuleRef>>`
-    (all omitted from JSON for legacy apps).
+    (rendered via `render_layout_html` under the exact closed 21-tag/attr
+    allowlist and depth/node/slot bounds), and `P8`
+    `runtime.actor_modules: Option<Vec<ActorModuleRef>>` (all omitted from JSON
+    for legacy apps).
   - `dom-shell.mjs` supports multi-root per-actor ownership (`actorRoots` set),
-    safe DOM construction from `layout_tree` (zero `innerHTML`), explicit
-    `hostEnv.surfaces` host-element mounting with fail-closed `SURFACE_MISSING`,
-    `SURFACE_CONFLICT`, and cross-actor `SURFACE_NESTED` non-nesting checks,
-    `op 16` (`MountSlotRoot`) / `op 17` (`BindSlotRoot`) cross-actor ownership
-    and non-nesting guards, `P8` `runtime.actor_modules` loading with seamless
-    fallback to shared `runtime.actor_wasm`, and named-slot swaps in
+    fail-closed DOM construction from `layout_tree` (zero `innerHTML`, exact
+    21-tag/attr allowlist and bounds), blocks reserved host attributes in
+    `op 4` `SetAttr` and rejects nested `[data-wodget-slot]` decoys across
+    `stream-swap.mjs`, `flushSwaps`, and `op 17`, enforces unconditional
+    `slotOwners` + manifest actor-name verification on `op 16` (`MountSlotRoot`)
+    and `op 17` (`BindSlotRoot`), validates `hostEnv.surfaces` fail-closed
+    (`SURFACE_MISSING`, `SURFACE_CONFLICT`, `SURFACE_NESTED` across all pairs
+    and `rootEl`/`mountedRoots`, with cleanup on all hydration fallback paths),
+    verifies `P8` `runtime.actor_modules` SHA-256 digests before
+    `WebAssembly.compile` (failing closed on multi-module Stage 1 bundles until
+    Stage 3 per-actor WASM instantiation), and supports named-slot swaps in
     `stream-swap.mjs`.
 - **Tamper-checked SSR Chunk 1 layout flush, headless streaming, & `P8` validation (`crates/wodget-ssr/src/{stream,async_stream,http}.rs`, `crates/wodget-ssr/tests/layout_slots_ssr.rs`):**
   - Validates `WIR1` v1..v11 headers and profile bytes, `manifest.surfaces`,
-    `manifest.layout_tree` (depth/tag/attr/slot-ID checks), and
-    `manifest.layout_html` fail-closed: Chunk 1 renders directly from
-    `manifest.layout_tree` and fails closed if `manifest.layout_html` is set
-    without a matching `layout_tree` or disagrees with `render_layout_html(&layout_tree)`.
-  - Embeds initial `SsrChunk` HTML into matching `<div data-wodget-slot="<slot_id>">...</div>`
-    placeholders in Chunk 1 (or emits `<div data-wodget-slot="<slot_id>">...</div>`
-    slots for `manifest.surfaces` when `layout_tree` is empty, while keeping
-    legacy `<div data-wodget-slot="a{idx}">...</div>` output byte-identical),
-    validates every streamed `SsrChunk.slot_id` against declared slot ownership
-    across `stream_page`, `stream_page_async`, and `prerender_route`, and
-    executes `headless actor` broker-mediated `OP_QUERY` effects updating peer
-    visible slots with zero slot/swap HTML emitted for headless actors.
+    `manifest.layout_tree` (exact 21-tag/attr allowlist, depth/node/slot bounds,
+    and exact bijection with `manifest.surfaces`), and `manifest.layout_html`
+    fail-closed: Chunk 1 renders directly from `manifest.layout_tree` and fails
+    closed if `manifest.layout_html` is set without a matching `layout_tree` or
+    disagrees with `render_layout_html(&layout_tree)`.
+  - Embeds initial `SsrChunk` HTML into matching `<div data-wodget-slot="<slot_id>" data-compartment="<actor>">...</div>`
+    placeholders in Chunk 1 (keeping legacy `<div data-wodget-slot="a{idx}">...</div>`
+    output byte-identical), unconditionally validates every streamed
+    `SsrChunk.slot_id` against declared or legacy `a{idx}` slot ownership across
+    `stream_page`, `stream_page_async`, and `prerender_route`, and executes
+    `headless actor` broker-mediated `OP_QUERY` effects updating peer visible
+    slots with zero slot/swap HTML emitted for headless actors.
   - Validates optional `P8` `manifest.runtime.actor_modules` fail-closed in
-    `PreparedBundle`, bundle loading, and `http.rs` (portable `.wasm`/`.wir`
-    paths, strict 64-hex lowercase SHA-256 digests, unique in-range `actor_idx`,
-    `manifest.artifacts` and loaded binary digest parity, and allowlisted HTTP
-    serving), falling back seamlessly to shared `manifest.runtime.actor_wasm`
-    when `None`.
+    `PreparedBundle`, `from_wasm_bundle`, `load_from_dir`, and `http.rs`
+    (portable `.wasm`/`.wir` paths, strict 64-hex lowercase SHA-256 digests,
+    unique in-range `actor_idx`, `manifest.artifacts` and loaded `.wasm`/`.wir`
+    header & digest parity, and allowlisted HTTP serving), falling back
+    seamlessly to shared `manifest.runtime.actor_wasm` when `None`.
 
