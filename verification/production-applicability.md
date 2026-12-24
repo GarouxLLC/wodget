@@ -59,21 +59,23 @@ does not substitute for fetch-specific browser correspondence or reviews.
 Provider-neutral emitted bundles include `fetch-mediation.profile.json`. The
 closed report records the execution/profile, approval digest, selected provider
 identities and trust/delivery modes, compiled source fingerprints, bundle entry
-fingerprints and F-A1..F-A6. The surrounding bundle manifest hashes this report too.
+fingerprints and `F-A1..F-A6` (SES) or `W-A1..W-A5` (WASM). The surrounding bundle manifest hashes this report too.
 `applicable_conditional` means the selected shape is a candidate for the conditional
 claim; it does **not** mean all formal gates, reviews or host obligations have passed.
 Unknown source inventory yields `incomplete`; excluded execution modes yield
 `ineligible`. Compiling or running excluded modes remains possible without this claim.
 
 The runtime inventory is compiled into the emitter and compared to reviewed source
-pins over the scoped fetch and WASM confinement surface (root manifests/toolchain,
-pinned SES runtime and license, the five checked/WASM confinement crates,
-`src/providers/neutral/**`, `src/boundary/**`, `src/runtime/{provider*,authority.rs,broker.rs}`,
-`src/backends/web/embed.rs`, `src/backends/wasm/**`, and
-`src/flow_contract/{verified_bridge.rs,kernel.rs}`). A newly added Rust source in
+pins over the scoped fetch, WASM, SSR, and admission confinement surface (root
+manifests/toolchain, pinned SES runtime and license, the six checked/WASM/SSR
+confinement crates including `crates/wodget-ssr/`, `src/runtime/**`,
+`src/providers/{mod,host,wire}.rs`, `src/providers/neutral/**`, `src/boundary/**`,
+`src/backends/wasm/**`, core `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
+`src/limits.rs`, `src/language/{check,authority}.rs`, `src/server.rs`, `src/main.rs`,
+and `src/flow_contract/{verified_bridge.rs,kernel.rs}`). A newly added Rust source in
 any of these security-critical directories must also appear in the inventory; the
 fail-closed completeness test checks this while avoiding churn from unrelated
-compiler passes (parser, formatting, CSS). Regenerating pins creates candidate metadata,
+compiler passes (parser, lexer, formatter, value formatting, CSS/styles, site). Regenerating pins creates candidate metadata,
 not review approval. The strict report reader validates structure and consistency,
 not authenticity or JavaScript refinement. Consumers must join the report's
 identities to a successful gate and to the actual bundle/provider/host they run.

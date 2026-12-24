@@ -24,6 +24,12 @@
     "finite_trace_mediation",
     "finite_trace_transfer"
   ],
+  "limitations": [
+    "Not a release acceptance report",
+    "Compiler conversion/lowering and JavaScript/WASM shell refinement remain unproved",
+    "Only effect_plan::check_plan is production-executed in the compiler and Machine::step is compiled into fetch_broker_wasm.wasm; dispatch/authority/trace remain reference semantics conditional on F-A1..F-A6 or W-A1..W-A5",
+    "Browser correspondence and remaining release gates are separate requirements"
+  ],
   "negative_mutations": [
     {
       "name": "actor-identity",

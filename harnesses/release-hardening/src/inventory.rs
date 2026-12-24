@@ -20,9 +20,11 @@ const SCOPED_SOURCE_DIRS: &[&str] = &[
     "crates/actor-wasm-runtime/src",
     "crates/fetch-broker-wasm/src",
     "crates/gateway-capability-wasm/src",
+    "crates/wodget-ssr/src",
     "src/providers/neutral",
     "src/boundary",
     "src/backends/wasm",
+    "src/runtime",
 ];
 
 /// Explicit pinned files belonging to the scoped fetch & WASM confinement
@@ -43,7 +45,29 @@ const SCOPED_EXPLICIT_FILES: &[&str] = &[
     "crates/fetch-broker-wasm/Cargo.lock",
     "crates/gateway-capability-wasm/Cargo.toml",
     "crates/gateway-capability-wasm/Cargo.lock",
+    "crates/wodget-ssr/Cargo.toml",
+    "crates/wodget-ssr/Cargo.lock",
+    "src/backends/web/mod.rs",
     "src/backends/web/embed.rs",
+    "src/backends/web/javascript.rs",
+    "src/backends/web/bootstrap.rs",
+    "src/backends/web/dom.rs",
+    "src/backends/web/patch.rs",
+    "src/backends/web/host.rs",
+    "src/backends/web/host_adapters.rs",
+    "src/backends/web/services.rs",
+    "src/backends/web/html.rs",
+    "src/backends/web/navigation.rs",
+    "src/backends/web/navigation_runtime.rs",
+    "src/backends/web/static_execution.rs",
+    "src/providers/mod.rs",
+    "src/providers/host.rs",
+    "src/providers/wire.rs",
+    "src/limits.rs",
+    "src/language/check.rs",
+    "src/language/authority.rs",
+    "src/server.rs",
+    "src/main.rs",
     "src/flow_contract/verified_bridge.rs",
     "src/flow_contract/kernel.rs",
 ];
@@ -52,17 +76,6 @@ pub fn collect_scoped_paths(root: &Path) -> Result<Vec<String>, Box<dyn std::err
     let mut files = Vec::new();
     for directory in SCOPED_SOURCE_DIRS {
         sources(&root.join(directory), &mut files)?;
-    }
-    let mut runtime_files = Vec::new();
-    sources(&root.join("src/runtime"), &mut runtime_files)?;
-    for path in runtime_files {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or("non-UTF8 runtime source path")?;
-        if name.starts_with("provider") || matches!(name, "authority.rs" | "broker.rs") {
-            files.push(path);
-        }
     }
     let mut unique = BTreeSet::new();
     for path in files {
@@ -169,7 +182,7 @@ pub fn run_in_place(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::write(root.join(TABLE), generated.table)?;
     fs::write(root.join(PINS_FILE), generated.pins_json)?;
     println!(
-        "Updated {} scoped source pins in {TABLE} and {PINS_FILE}",
+        "Updated {} scoped source pins in {TABLE} and {PINS_FILE}; review before adopting",
         generated.count
     );
     Ok(())
@@ -201,6 +214,12 @@ mod tests {
             "crates/actor-wasm-runtime/src/vm.rs",
             "crates/fetch-broker-wasm/src/wire.rs",
             "crates/gateway-capability-wasm/src/engine.rs",
+            "crates/wodget-ssr/Cargo.toml",
+            "crates/wodget-ssr/Cargo.lock",
+            "crates/wodget-ssr/src/lib.rs",
+            "src/providers/mod.rs",
+            "src/providers/host.rs",
+            "src/providers/wire.rs",
             "src/providers/neutral/fetch_profile.rs",
             "src/providers/neutral/fetch_profile/sources.rs",
             "src/boundary/admission.rs",
@@ -208,8 +227,26 @@ mod tests {
             "src/runtime/broker.rs",
             "src/runtime/provider.rs",
             "src/runtime/provider_transport.rs",
+            "src/runtime/scheduler.rs",
+            "src/backends/web/mod.rs",
             "src/backends/web/embed.rs",
+            "src/backends/web/javascript.rs",
+            "src/backends/web/bootstrap.rs",
+            "src/backends/web/dom.rs",
+            "src/backends/web/patch.rs",
+            "src/backends/web/host.rs",
+            "src/backends/web/host_adapters.rs",
+            "src/backends/web/services.rs",
+            "src/backends/web/html.rs",
+            "src/backends/web/navigation.rs",
+            "src/backends/web/navigation_runtime.rs",
+            "src/backends/web/static_execution.rs",
             "src/backends/wasm/mod.rs",
+            "src/limits.rs",
+            "src/language/check.rs",
+            "src/language/authority.rs",
+            "src/server.rs",
+            "src/main.rs",
             "src/flow_contract/verified_bridge.rs",
             "src/flow_contract/kernel.rs",
         ] {
@@ -217,9 +254,11 @@ mod tests {
         }
         for excluded in [
             "src/language/parser.rs",
+            "src/language/lexer.rs",
+            "src/language/formatter/mod.rs",
             "src/values/formatting/mod.rs",
             "src/backends/web/css.rs",
-            "src/runtime/scheduler.rs",
+            "src/backends/web/styles.rs",
             "src/flow_contract/parse.rs",
         ] {
             assert!(

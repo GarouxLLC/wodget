@@ -306,6 +306,94 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/wodget-ssr/Cargo.lock",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/Cargo.lock"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/Cargo.toml",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/Cargo.toml"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/async_stream.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/async_stream.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/capabilities.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/capabilities.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/engine.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/engine.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/host.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/host.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/http.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/http.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/lib.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/lib.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/main.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/main.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/stream.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/stream.rs"
+        )),
+    ),
+    (
+        "crates/wodget-ssr/src/transport.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/wodget-ssr/src/transport.rs"
+        )),
+    ),
+    (
         "rust-toolchain.toml",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -450,11 +538,107 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/backends/web/bootstrap.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/bootstrap.rs"
+        )),
+    ),
+    (
+        "src/backends/web/dom.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/dom.rs"
+        )),
+    ),
+    (
         "src/backends/web/embed.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/backends/web/embed.rs"
+        )),
+    ),
+    (
+        "src/backends/web/host.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/host.rs"
+        )),
+    ),
+    (
+        "src/backends/web/host_adapters.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/host_adapters.rs"
+        )),
+    ),
+    (
+        "src/backends/web/html.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/html.rs"
+        )),
+    ),
+    (
+        "src/backends/web/javascript.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/javascript.rs"
+        )),
+    ),
+    (
+        "src/backends/web/mod.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/mod.rs"
+        )),
+    ),
+    (
+        "src/backends/web/navigation.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/navigation.rs"
+        )),
+    ),
+    (
+        "src/backends/web/navigation_runtime.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/navigation_runtime.rs"
+        )),
+    ),
+    (
+        "src/backends/web/patch.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/patch.rs"
+        )),
+    ),
+    (
+        "src/backends/web/services.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/services.rs"
+        )),
+    ),
+    (
+        "src/backends/web/static_execution.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/backends/web/static_execution.rs"
         )),
     ),
     (
@@ -511,6 +695,46 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/flow_contract/verified_bridge.rs"
+        )),
+    ),
+    (
+        "src/language/authority.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/language/authority.rs"
+        )),
+    ),
+    (
+        "src/language/check.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/language/check.rs"
+        )),
+    ),
+    (
+        "src/limits.rs",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", "src/limits.rs")),
+    ),
+    (
+        "src/main.rs",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", "src/main.rs")),
+    ),
+    (
+        "src/providers/host.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/providers/host.rs"
+        )),
+    ),
+    (
+        "src/providers/mod.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/providers/mod.rs"
         )),
     ),
     (
@@ -674,6 +898,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "src/providers/wire.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/providers/wire.rs"
+        )),
+    ),
+    (
         "src/runtime/authority.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -687,6 +919,78 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             env!("CARGO_MANIFEST_DIR"),
             "/",
             "src/runtime/broker.rs"
+        )),
+    ),
+    (
+        "src/runtime/document_wire.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/document_wire.rs"
+        )),
+    ),
+    (
+        "src/runtime/documents.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/documents.rs"
+        )),
+    ),
+    (
+        "src/runtime/execution.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/execution.rs"
+        )),
+    ),
+    (
+        "src/runtime/instances.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/instances.rs"
+        )),
+    ),
+    (
+        "src/runtime/invalidation.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/invalidation.rs"
+        )),
+    ),
+    (
+        "src/runtime/lifetime.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/lifetime.rs"
+        )),
+    ),
+    (
+        "src/runtime/mod.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/mod.rs"
+        )),
+    ),
+    (
+        "src/runtime/outcomes.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/outcomes.rs"
+        )),
+    ),
+    (
+        "src/runtime/outputs.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/outputs.rs"
         )),
     ),
     (
@@ -712,6 +1016,74 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
             "/",
             "src/runtime/provider_transport.rs"
         )),
+    ),
+    (
+        "src/runtime/queries.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/queries.rs"
+        )),
+    ),
+    (
+        "src/runtime/reference_registry.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/reference_registry.rs"
+        )),
+    ),
+    (
+        "src/runtime/references.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/references.rs"
+        )),
+    ),
+    (
+        "src/runtime/resource_state.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/resource_state.rs"
+        )),
+    ),
+    (
+        "src/runtime/resources.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/resources.rs"
+        )),
+    ),
+    (
+        "src/runtime/scheduler.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/scheduler.rs"
+        )),
+    ),
+    (
+        "src/runtime/state.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/state.rs"
+        )),
+    ),
+    (
+        "src/runtime/values.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "src/runtime/values.rs"
+        )),
+    ),
+    (
+        "src/server.rs",
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/", "src/server.rs")),
     ),
     (
         "vendor/SES-LICENSE",

@@ -31,6 +31,54 @@ pub struct GateConfig {
     pub correspondence_suite: Option<String>,
     pub required_functions: Vec<String>,
     pub negative_mutations: Vec<Mutation>,
+    pub limitations: Vec<String>,
+}
+
+pub fn validate_confined_relative_path(
+    path: &str,
+    required_prefix: Option<&str>,
+    field: &str,
+) -> Result<(), Error> {
+    if path.is_empty()
+        || path != path.trim()
+        || path.contains('\\')
+        || path.contains(':')
+        || path.contains('\0')
+        || path.starts_with('/')
+        || path.ends_with('/')
+        || path.contains("//")
+    {
+        return Err(format!("invalid relative path for `{field}`: `{path}`").into());
+    }
+    let mut components = Vec::new();
+    for component in Path::new(path).components() {
+        match component {
+            std::path::Component::Normal(part) => components.push(part),
+            _ => {
+                return Err(
+                    format!("non-canonical or escaping path for `{field}`: `{path}`").into(),
+                );
+            }
+        }
+    }
+    if components.is_empty() {
+        return Err(format!("empty path for `{field}`").into());
+    }
+    if let Some(prefix) = required_prefix {
+        if !path.starts_with(prefix) || path.len() <= prefix.len() {
+            return Err(format!("path for `{field}` must stay under `{prefix}`: `{path}`").into());
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_crate_dir(path: &str, field: &str) -> Result<(), Error> {
+    validate_confined_relative_path(path, Some("crates/"), field)?;
+    let count = Path::new(path).components().count();
+    if count != 2 {
+        return Err(format!("crate path for `{field}` must be `crates/<name>`: `{path}`").into());
+    }
+    Ok(())
 }
 
 fn required_string(object: &serde_json::Map<String, Value>, key: &str) -> Result<String, Error> {
@@ -88,14 +136,27 @@ impl GateConfig {
         let package_name = required_string(object, "package_name")?;
         let crate_name = required_string(object, "crate_name")?;
         let crate_dir = required_string(object, "crate_dir")?;
+        validate_crate_dir(&crate_dir, "crate_dir")?;
         let root_dependency = object
             .get("root_dependency")
             .and_then(Value::as_bool)
             .ok_or("gate.json missing boolean field `root_dependency`")?;
         let report_status = required_string(object, "report_status")?;
+        let family_prefix = format!("verification/{expected_family}/");
         let function_inventory = required_string(object, "function_inventory")?;
+        validate_confined_relative_path(
+            &function_inventory,
+            Some(&family_prefix),
+            "function_inventory",
+        )?;
         let theorems = required_string(object, "theorems")?;
+        validate_confined_relative_path(&theorems, Some(&family_prefix), "theorems")?;
         let trusted_assumptions = required_string(object, "trusted_assumptions")?;
+        validate_confined_relative_path(
+            &trusted_assumptions,
+            Some(&family_prefix),
+            "trusted_assumptions",
+        )?;
         let correspondence_suite = match object.get("correspondence_suite") {
             Some(Value::Null) => None,
             Some(Value::String(suite)) if suite == "flow-evidence" => Some(suite.clone()),
@@ -108,6 +169,10 @@ impl GateConfig {
         let required_functions = required_string_list(object, "required_functions")?;
         if required_functions.is_empty() {
             return Err("gate.json `required_functions` must be non-empty".into());
+        }
+        let limitations = required_string_list(object, "limitations")?;
+        if limitations.is_empty() {
+            return Err("gate.json `limitations` must be non-empty".into());
         }
         let raw_mutations = object
             .get("negative_mutations")
@@ -127,6 +192,10 @@ impl GateConfig {
                 return Err(format!("duplicate negative mutation `{name}`").into());
             }
             let file = required_string(entry, "file")?;
+            validate_confined_relative_path(&file, None, "negative_mutations.file")?;
+            if !file.ends_with(".rs") {
+                return Err(format!("negative mutation `{name}` file must end with `.rs`").into());
+            }
             let needle = required_string(entry, "needle")?;
             let replacement = required_string(entry, "replacement")?;
             if needle == replacement {
@@ -154,6 +223,7 @@ impl GateConfig {
             correspondence_suite,
             required_functions,
             negative_mutations,
+            limitations,
         })
     }
 
@@ -419,7 +489,12 @@ pub fn negative_controls(
     if !success || result["verification-results"]["success"] != true {
         return Err("nested configuration control no longer demonstrates verifier side".into());
     }
-    fs::write(control.join("src/lib.rs"), format!("{divergence}\n#[cfg(test)] #[test] fn ordinary_erasure_returns_false() {{ assert!(!divergent()); }}"))?;
+    fs::write(
+        control.join("src/lib.rs"),
+        format!(
+            "{divergence}\n#[cfg(test)] #[test] fn ordinary_erasure_returns_false() {{ assert!(!divergent()); }}"
+        ),
+    )?;
     let mut command = crate::build::cargo(&control)?;
     command
         .args(["test", "--locked", "--offline", "--lib", "--target-dir"])
@@ -468,15 +543,26 @@ mod tests {
         assert_eq!(graph.package_name, "flow-kernel-checked");
         assert_eq!(graph.correspondence_suite.as_deref(), Some("flow-evidence"));
         assert_eq!(graph.negative_mutations.len(), 1);
+        assert!(
+            !graph
+                .limitations
+                .iter()
+                .any(|l| l.contains("effect_plan::check_plan")),
+            "flow-kernel limitations must not contain hardcoded fetch text"
+        );
 
         let fetch = GateConfig::load(&root, "actor-fetch").unwrap();
         assert_eq!(fetch.crate_name, "fetch_boundary_checked");
         assert_eq!(fetch.package_name, "fetch-boundary-checked");
         assert_eq!(fetch.negative_mutations.len(), 10);
+        assert!(fetch
+            .limitations
+            .iter()
+            .any(|l| l.contains("effect_plan::check_plan")));
     }
 
     #[test]
-    fn gate_config_rejects_invalid_schema_and_unknown_suite() {
+    fn gate_config_rejects_invalid_schema_unknown_suite_and_path_escapes() {
         let valid = json!({
             "schema_version": 1,
             "family": "sample",
@@ -490,6 +576,7 @@ mod tests {
             "trusted_assumptions": "verification/sample/trusted-assumptions.json",
             "correspondence_suite": null,
             "required_functions": ["check"],
+            "limitations": ["Not a release acceptance report"],
             "negative_mutations": [
                 {"name": "m1", "file": "lib.rs", "needle": "true", "replacement": "false"}
             ]
@@ -503,6 +590,44 @@ mod tests {
         let mut bad_suite = valid.clone();
         bad_suite["correspondence_suite"] = json!("unknown-suite");
         assert!(GateConfig::parse(&serde_json::to_vec(&bad_suite).unwrap(), "sample").is_err());
+
+        let mut empty_limits = valid.clone();
+        empty_limits["limitations"] = json!([]);
+        assert!(GateConfig::parse(&serde_json::to_vec(&empty_limits).unwrap(), "sample").is_err());
+
+        for (field, bad_value) in [
+            ("crate_dir", "../outside"),
+            ("crate_dir", "crates/../escape"),
+            ("crate_dir", "/abs/crates/sample-checked"),
+            ("crate_dir", "crates/a/b"),
+            ("crate_dir", "src/sample"),
+            (
+                "function_inventory",
+                "verification/other/function-inventory.json",
+            ),
+            (
+                "function_inventory",
+                "verification/sample/../other/function-inventory.json",
+            ),
+            ("theorems", "/etc/passwd"),
+            ("trusted_assumptions", "verification\\sample\\ta.json"),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = json!(bad_value);
+            assert!(
+                GateConfig::parse(&serde_json::to_vec(&bad).unwrap(), "sample").is_err(),
+                "expected rejection for {field}={bad_value}"
+            );
+        }
+
+        for bad_mut_file in ["../lib.rs", "/abs/lib.rs", "sub\\lib.rs", "lib.txt"] {
+            let mut bad = valid.clone();
+            bad["negative_mutations"][0]["file"] = json!(bad_mut_file);
+            assert!(
+                GateConfig::parse(&serde_json::to_vec(&bad).unwrap(), "sample").is_err(),
+                "expected rejection for mutation file={bad_mut_file}"
+            );
+        }
 
         assert!(GateConfig::parse(&serde_json::to_vec(&valid).unwrap(), "other").is_err());
     }

@@ -28,14 +28,17 @@
     },
     "FM-06": {
       "status": "pending",
+      "crate_dir": "crates/actor-broker-checked",
       "statement": "Checked multi-actor broker dispatch isolation and cross-actor grant separation in crates/actor-broker-checked/."
     },
     "FM-07": {
       "status": "pending",
+      "crate_dir": "crates/actor-broker-checked",
       "statement": "Checked broker-enforced cancellation, unmount disposal, and generation-replacement linearization across concurrent actor effects in crates/actor-broker-checked/."
     },
     "FM-08": {
       "status": "pending",
+      "crate_dir": "crates/actor-broker-checked",
       "statement": "Checked end-to-end WASM broker mediation trace invariant linking admitted capability bindings, approved origin plans, and Observation::Dispatch authorization in crates/actor-broker-checked/ (conditional on W-A1..W-A5)."
     },
     "FM-JS": {

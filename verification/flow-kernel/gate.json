@@ -22,6 +22,12 @@
     "certificate_coverage",
     "graph_exclusion"
   ],
+  "limitations": [
+    "Not a release acceptance report",
+    "Source-to-graph lowering and endpoint selection remain unproved (C1)",
+    "JavaScript and WebAssembly runtime refinement and noninterference are not proved",
+    "Browser correspondence and remaining release gates are separate requirements"
+  ],
   "negative_mutations": [
     {
       "name": "control-transfer",

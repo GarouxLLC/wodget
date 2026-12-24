@@ -34,39 +34,39 @@ identity.
 | Family | Crate | Verified Verus obligations | Gate config | Assumptions |
 | --- | --- | --- | --- | --- |
 | `flow-kernel` | `crates/flow-kernel-checked` | 55 | `verification/flow-kernel/gate.json` | `G-A1..G-A3`, `W-A1..W-A5` |
-| `actor-fetch` | `crates/fetch-boundary-checked` | 56 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
+| `actor-fetch` | `crates/fetch-boundary-checked`, `crates/actor-broker-checked` | 56 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
 | `actor-isolation` | `crates/actor-broker-checked` | 0 | Pending (crate not yet added) | `W-A1..W-A5` |
 | `flow-lower` | `crates/flow-lower-checked` | 0 | Pending (crate not yet added) | `L-A1..L-A3`, `W-A1..W-A5`, `F-A1..F-A6` |
 
 ## Registered obligation ledger
 
-| ID | Family | Status | Scope / target |
-| --- | --- | --- | --- |
-| `FG-01` | `flow-kernel` | `verified_shared_core` | Slice backward closure and path preservation (`crates/flow-kernel-checked/`) |
-| `FG-02` | `flow-kernel` | `verified_shared_core` | Certificate closure and reachability coverage (`crates/flow-kernel-checked/`) |
-| `FG-03` | `flow-kernel` | `verified_shared_core` | Exhaustive negative-probe graph exclusion (`crates/flow-kernel-checked/`) |
-| `FG-04` | `flow-kernel` | `verified_shared_core` | Checked witness finite derivation replay (`crates/flow-kernel-checked/`) |
-| `FG-05` | `flow-kernel` | `pending` | Extended dynamic/effectful edge propagation soundness (`crates/flow-kernel-checked/`) |
-| `FG-06` | `flow-kernel` | `pending` | Multi-actor and cross-capability graph flow composition (`crates/flow-kernel-checked/`) |
-| `FG-07` | `flow-kernel` | `pending` | Bounded-budget total-checker determinism for extended certificates (`crates/flow-kernel-checked/`) |
-| `FM-01` | `actor-fetch` | `verified_reference_model` | Authority preservation across aliases, closures, handles, and data-only returns (`crates/fetch-boundary-checked/`) |
-| `FM-02` | `actor-fetch` | `verified_reference_model` | Reference-machine dispatch grant, identity, lifetime, and request policy (`crates/fetch-boundary-checked/`) |
-| `FM-03` | `actor-fetch` | `verified_reference_model` | Finite-trace mediation and transfer across all admitted traces (`crates/fetch-boundary-checked/`) |
-| `FM-04` | `actor-fetch` | `pending` | Checked WASM fetch-broker wire protocol and incremental `Machine::step` budget fidelity (`crates/fetch-boundary-checked/`) |
-| `FM-05` | `actor-fetch` | `pending` | Checked streaming response-budget and credential-header non-override invariants (`crates/fetch-boundary-checked/`) |
-| `FM-06` | `actor-fetch` | `pending` | Multi-actor broker dispatch isolation and cross-actor grant separation (`crates/actor-broker-checked/`) |
-| `FM-07` | `actor-fetch` | `pending` | Concurrent cancellation, disposal, and generation-replacement linearization (`crates/actor-broker-checked/`) |
-| `FM-08` | `actor-fetch` | `pending` | End-to-end WASM broker mediation trace invariant conditional on `W-A1..W-A5` (`crates/actor-broker-checked/`) |
-| `FM-JS` | `actor-fetch` | `conditional_unproved` | Conditional SES embed runtime corollary under explicit unproved premises `F-A1..F-A6` |
-| `AI-02` | `actor-isolation` | `pending` | Per-actor state, scope-generation, and effect-custody isolation (`crates/actor-broker-checked/`) |
-| `AI-03` | `actor-isolation` | `pending` | Per-actor capability and host-operation allowlist enforcement (`crates/actor-broker-checked/`) |
-| `AI-04` | `actor-isolation` | `pending` | Confined WASM capability manifest and import-table admission (`crates/actor-broker-checked/`) |
-| `AI-05` | `actor-isolation` | `pending` | Data-only boundary confinement across actor/capability/broker frames (`crates/actor-broker-checked/`) |
-| `AI-06` | `actor-isolation` | `pending` | Lifecycle teardown and session/mount disposal isolation (`crates/actor-broker-checked/`) |
-| `FL-01` | `flow-lower` | `pending` | Typed-IR expression and control-flow lowering soundness (`crates/flow-lower-checked/`) |
-| `FL-02` | `flow-lower` | `pending` | Actor state, derived value, action, and shared-store lowering soundness (`crates/flow-lower-checked/`) |
-| `FL-03` | `flow-lower` | `pending` | Source and sink endpoint lowering completeness (`crates/flow-lower-checked/`) |
-| `FS-01` | `flow-lower` | `pending` | End-to-end flow-exclusion composition combining `FL-01..03` and `FG-01..07` (`crates/flow-lower-checked/`) |
+| ID | Family | Crate | Status | Scope / target |
+| --- | --- | --- | --- | --- |
+| `FG-01` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Slice backward closure and path preservation |
+| `FG-02` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Certificate closure and reachability coverage |
+| `FG-03` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Exhaustive negative-probe graph exclusion |
+| `FG-04` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Checked witness finite derivation replay |
+| `FG-05` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Extended dynamic/effectful edge propagation soundness |
+| `FG-06` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Multi-actor and cross-capability graph flow composition |
+| `FG-07` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Bounded-budget total-checker determinism for extended certificates |
+| `FM-01` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Authority preservation across aliases, closures, handles, and data-only returns |
+| `FM-02` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Reference-machine dispatch grant, identity, lifetime, and request policy |
+| `FM-03` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Finite-trace mediation and transfer across all admitted traces |
+| `FM-04` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Checked WASM fetch-broker wire protocol and incremental `Machine::step` budget fidelity |
+| `FM-05` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Checked streaming response-budget and credential-header non-override invariants |
+| `FM-06` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Multi-actor broker dispatch isolation and cross-actor grant separation |
+| `FM-07` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Concurrent cancellation, disposal, and generation-replacement linearization |
+| `FM-08` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | End-to-end WASM broker mediation trace invariant conditional on `W-A1..W-A5` |
+| `FM-JS` | `actor-fetch` | `crates/fetch-boundary-checked` | `conditional_unproved` | Conditional SES embed runtime corollary under explicit unproved premises `F-A1..F-A6` |
+| `AI-02` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Per-actor state, scope-generation, and effect-custody isolation |
+| `AI-03` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Per-actor capability and host-operation allowlist enforcement |
+| `AI-04` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Confined WASM capability manifest and import-table admission |
+| `AI-05` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Data-only boundary confinement across actor/capability/broker frames |
+| `AI-06` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Lifecycle teardown and session/mount disposal isolation |
+| `FL-01` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Typed-IR expression and control-flow lowering soundness |
+| `FL-02` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Actor state, derived value, action, and shared-store lowering soundness |
+| `FL-03` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Source and sink endpoint lowering completeness |
+| `FS-01` | `flow-lower` | `crates/flow-lower-checked` | `pending` | End-to-end flow-exclusion composition combining `FL-01..03` and `FG-01..07` |
 
 ## Completion ledger
 

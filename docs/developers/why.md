@@ -60,7 +60,7 @@ dependency graph from source, `app.wir` lowering, the WebAssembly actor VM
 (`actor_wasm_runtime*.wasm`), the tree-shaken DOM shell (`dom-shell.mjs`), the
 legacy JavaScript + SES target, and the browser runtime are tested rather than
 proved. Runtime guarantees remain conditional on explicit, unproved runtime and
-host premises (`W-A1..W-A4` for WebAssembly; `F-A1..F-A6` for legacy JS + SES).
+host premises (`W-A1..W-A5` for WebAssembly; `F-A1..F-A6` for legacy JS + SES).
 No whole-compiler, JavaScript-refinement, noninterference, or production-security
 claim follows from these proofs. The
 [verification ledger](../../verification/README.md) records each proved

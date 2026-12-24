@@ -8,7 +8,7 @@
 > see [wasm-target.md](./wasm-target.md)) with **zero compiler or broker changes**.
 > Layout modules, the actor VM, and `dom-shell.mjs` are backed by C1 test
 > evidence only — not formally proved — and runtime confinement remains
-> conditional on the explicit, unproved **`W-A1..W-A4`** premises. External
+> conditional on the explicit, unproved **`W-A1..W-A5`** premises. External
 > APIs always retain server-side authorization.
 
 ---

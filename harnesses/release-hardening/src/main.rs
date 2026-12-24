@@ -192,7 +192,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         pinned_files.insert(checked.crate_lock());
     }
     for relative in pinned_files {
-        source_identity.insert(relative.clone(), digest(&fs::read(root.join(&relative))?));
+        let full = root.join(&relative);
+        gate::ordinary_file(&full)?;
+        source_identity.insert(relative, digest(&fs::read(full)?));
     }
     let snapshot = out.join("production");
     build::snapshot(&root, &snapshot, &mut source_identity, &checked_crates)?;
@@ -230,7 +232,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let controls = gate::negative_controls(&target, &verus, &out, &core_source)?;
-    let build_identity = build::attest(&snapshot, &out, &checked_crates)?;
+    let build_identity = build::attest(&snapshot, &out, &target, &checked_crates)?;
     let correspondence = match target.correspondence_suite.as_deref() {
         Some("flow-evidence") => {
             correspondence::run(&snapshot, &out, &source_identity, &checked_crates)?
@@ -255,9 +257,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "compiler_correspondence":correspondence,
         "driver_executable_sha256":digest(&fs::read(env::current_exe()?)?),
         "verifier_executable_sha256":digest(&fs::read(&verus)?),
-        "limitations":["Not a release acceptance report","Compiler conversion/lowering and JavaScript remain unproved","Only effect_plan::check_plan is production-executed from the fetch model; dispatch/authority/trace are reference semantics","Browser correspondence and remaining release gates are separate requirements"]});
+        "limitations":target.limitations});
     fs::write(out.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
-    println!("{} ({}) verified: {} obligations; negative controls; same-snapshot release compiler checks passed; remaining release gates are separate", target.crate_name, target.family, checks["verified"]);
+    println!(
+        "{} ({}) verified: {} obligations; negative controls; same-snapshot release compiler checks passed; remaining release gates are separate",
+        target.crate_name, target.family, checks["verified"]
+    );
     Ok(())
 }
 

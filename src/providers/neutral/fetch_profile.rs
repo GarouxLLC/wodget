@@ -19,7 +19,7 @@ pub const FILE: &str = "fetch-mediation.profile.json";
 pub const SCOPE_SES: &str = "pn2.embed.ses.confined.fetch.v1";
 pub const SCOPE_WASM: &str = "pn3.embed.wasm.confined.v1";
 pub const SES_ASSUMPTIONS: &[&str] = &["F-A1", "F-A2", "F-A3", "F-A4", "F-A5", "F-A6"];
-pub const WASM_ASSUMPTIONS: &[&str] = &["W-A1", "W-A2", "W-A3", "W-A4"];
+pub const WASM_ASSUMPTIONS: &[&str] = &["W-A1", "W-A2", "W-A3", "W-A4", "W-A5"];
 const SCOPE: &str = SCOPE_SES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,7 +183,7 @@ fn host_fetch_free(adapter: HostAdapter) -> bool {
 ///   providers) with fetch-free host adapters and no legacy transports ->
 ///   `Status::ApplicableConditional` (zero SES required; isolation via WASM
 ///   linear memory + import-table check; `O(1)` verified `fetch_broker_wasm.wasm`;
-///   conditional on `W-A1..W-A4`).
+///   conditional on `W-A1..W-A5`).
 /// - Mixed `Trust::ConfinedWasm` + `Trust::TrustedHost` (injected JS
 ///   capabilities) -> `Status::Ineligible` with `Reason::TrustedProvider`
 ///   (honest claim hygiene: actor is isolated in WASM, injected JS capabilities
@@ -228,7 +228,7 @@ pub fn classify_wasm_trusts<'a>(
         Status::Ineligible
     };
     let claim_summary = if status == Status::ApplicableConditional {
-        "Actor and all capabilities confined in WebAssembly linear memory with import-table checks and O(1) verified fetch_broker_wasm.wasm; zero SES required; conditional on W-A1..W-A4."
+        "Actor and all capabilities confined in WebAssembly linear memory with import-table checks and O(1) verified fetch_broker_wasm.wasm; zero SES required; conditional on W-A1..W-A5."
     } else if reasons.contains(&Reason::TrustedProvider) {
         "Ineligible for unconditional fetch-impossibility: actor is isolated in WebAssembly, but one or more injected capabilities are host-trusted (trusted_host)."
     } else {
@@ -574,24 +574,13 @@ mod tests {
             "crates/actor-wasm-runtime/src",
             "crates/fetch-broker-wasm/src",
             "crates/gateway-capability-wasm/src",
+            "crates/wodget-ssr/src",
             "src/providers/neutral",
             "src/boundary",
             "src/backends/wasm",
+            "src/runtime",
         ] {
             walk(root, directory, &mut paths);
-        }
-        let mut runtime_paths = BTreeSet::new();
-        walk(root, "src/runtime", &mut runtime_paths);
-        for rel in runtime_paths {
-            let file_name = std::path::Path::new(&rel)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap();
-            if file_name.starts_with("provider")
-                || matches!(file_name, "authority.rs" | "broker.rs")
-            {
-                paths.insert(rel);
-            }
         }
         paths.extend(
             [
@@ -608,9 +597,31 @@ mod tests {
                 "crates/fetch-broker-wasm/Cargo.lock",
                 "crates/gateway-capability-wasm/Cargo.toml",
                 "crates/gateway-capability-wasm/Cargo.lock",
+                "crates/wodget-ssr/Cargo.toml",
+                "crates/wodget-ssr/Cargo.lock",
                 "vendor/ses-2.3.0.umd.min.js",
                 "vendor/SES-LICENSE",
+                "src/backends/web/mod.rs",
                 "src/backends/web/embed.rs",
+                "src/backends/web/javascript.rs",
+                "src/backends/web/bootstrap.rs",
+                "src/backends/web/dom.rs",
+                "src/backends/web/patch.rs",
+                "src/backends/web/host.rs",
+                "src/backends/web/host_adapters.rs",
+                "src/backends/web/services.rs",
+                "src/backends/web/html.rs",
+                "src/backends/web/navigation.rs",
+                "src/backends/web/navigation_runtime.rs",
+                "src/backends/web/static_execution.rs",
+                "src/providers/mod.rs",
+                "src/providers/host.rs",
+                "src/providers/wire.rs",
+                "src/limits.rs",
+                "src/language/check.rs",
+                "src/language/authority.rs",
+                "src/server.rs",
+                "src/main.rs",
                 "src/flow_contract/verified_bridge.rs",
                 "src/flow_contract/kernel.rs",
             ]

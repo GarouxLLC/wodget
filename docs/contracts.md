@@ -427,17 +427,19 @@ admission, including denying `print_page`):
   scoped fail-closed `verification/actor-fetch/runtime-sources.json` inventory
   covering root manifests/toolchain, pinned `vendor/ses-2.3.0.umd.min.js` +
   `vendor/SES-LICENSE`,
-  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm}/**`,
-  `src/providers/neutral/**`, `src/boundary/**`,
-  `src/runtime/{provider*,authority.rs,broker.rs}`, `src/backends/web/embed.rs`,
-  `src/backends/wasm/**`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`
-  (reporting `incomplete` with `source_inventory` when any scoped compiler or
-  WASM runtime crate pin is missing or stale). Pure
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/**`,
+  `src/runtime/**`, `src/providers/{mod,host,wire}.rs`,
+  `src/providers/neutral/**`, `src/boundary/**`, `src/backends/wasm/**`, core
+  `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
+  `src/limits.rs`, `src/language/{check,authority}.rs`, `src/server.rs`,
+  `src/main.rs`, and `src/flow_contract/{verified_bridge.rs,kernel.rs}`
+  (reporting `incomplete` with `source_inventory` when any scoped compiler, SSR,
+  or WASM runtime crate pin is missing or stale). Pure
   `confined_wasm` (or zero-external-provider) WASM bundles with fetch-free host
   adapters, no legacy transports, and current source pins classify as
   `applicable_conditional` under `pn3.embed.wasm.confined.v1`
   (`ses_required: false`), conditional on explicit unproved premises
-  `W-A1..W-A4` (analogous to `F-A1..F-A6` for SES). Mixing `trusted_host` JS
+  `W-A1..W-A5` (analogous to `F-A1..F-A6` for SES). Mixing `trusted_host` JS
   capabilities classifies honestly as `ineligible` (`trusted_provider`) for
   unconditional fetch-impossibility; `confined_adapter` in WASM or
   `confined_wasm` in SES classifies as `ineligible` (`incompatible_trust`). No
