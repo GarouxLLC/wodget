@@ -120,26 +120,6 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
     return true;
   }
 
-  function registerReplayHistoryWatcher(ef, entry) {
-    const replayHostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
-      ? config.host_ops[ef.op]
-      : null;
-    const replayHostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);
-    if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed) {
-      historyWatchers.set(ef.id, { op: ef.op, cfg: replayHostOp.configuration || {} });
-      markShellEffectPersistent(ef.id);
-    }
-  }
-
-  function clearActorHistoryWatchers(actorIdx) {
-    for (const id of Array.from(historyWatchers.keys())) {
-      const meta = shellEffectMeta.get(id);
-      if (meta && meta.actorIdx === actorIdx) {
-        historyWatchers.delete(id);
-      }
-    }
-  }
-
   function syncRouteHref(el) {
     const op = el.dataset.routeOp;
     const arg = el.dataset.routeArg;
@@ -182,6 +162,30 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
       try { el.setAttribute('href', formatRouteUrl(hostOp.configuration, JSON.parse(arg))); } catch {}
     } else {
       el.removeAttribute('href');
+    }
+  }
+"#;
+
+pub(super) const MOUNT_HISTORY_PER_ACTOR_HELPERS: &str = r#"
+  function registerReplayHistoryWatcher(ef, entry) {
+    const replayHostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
+      ? config.host_ops[ef.op]
+      : null;
+    const replayHostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);
+    if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed) {
+      historyWatchers.set(ef.id, { op: ef.op, cfg: replayHostOp.configuration || {} });
+      markShellEffectPersistent(ef.id);
+      return true;
+    }
+    return false;
+  }
+
+  function clearActorHistoryWatchers(actorIdx) {
+    for (const id of Array.from(historyWatchers.keys())) {
+      const meta = shellEffectMeta.get(id);
+      if (meta && meta.actorIdx === actorIdx) {
+        historyWatchers.delete(id);
+      }
     }
   }
 "#;

@@ -2059,9 +2059,61 @@ struct ActorSliceRefs {
     scalars: BTreeSet<String>,
 }
 
+/// Pre-indexed `BTreeMap` lookup tables built once per program to avoid
+/// repeated linear `.iter().find(...)` scans during per-actor WIR slicing.
+pub(crate) struct ProgramIndex<'a> {
+    records: BTreeMap<&'a str, &'a ast::Record>,
+    unions: BTreeMap<&'a str, &'a ast::Union>,
+    functions: BTreeMap<&'a str, (usize, &'a ir::Function)>,
+    data: BTreeMap<&'a str, (usize, &'a ast::DataCompartment)>,
+    capabilities: BTreeMap<&'a str, (usize, &'a ast::Capability)>,
+    operations: BTreeMap<&'a str, &'a ast::Operation>,
+}
+
+impl<'a> ProgramIndex<'a> {
+    pub(crate) fn new(program: &'a ast::Program, ir_program: &'a ir::Program) -> Self {
+        Self {
+            records: program
+                .records
+                .iter()
+                .map(|r| (r.name.as_str(), r))
+                .collect(),
+            unions: program
+                .unions
+                .iter()
+                .map(|u| (u.name.as_str(), u))
+                .collect(),
+            functions: ir_program
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| (f.name.as_str(), (idx, f)))
+                .collect(),
+            data: program
+                .data
+                .iter()
+                .enumerate()
+                .map(|(idx, d)| (d.name.as_str(), (idx, d)))
+                .collect(),
+            capabilities: program
+                .capabilities
+                .iter()
+                .enumerate()
+                .map(|(idx, c)| (c.name.as_str(), (idx, c)))
+                .collect(),
+            operations: program
+                .operations
+                .iter()
+                .map(|o| (o.name.as_str(), o))
+                .collect(),
+        }
+    }
+}
+
 fn collect_ast_type_scalars(
     ty: &ast::Type,
     program: &ast::Program,
+    index: &ProgramIndex<'_>,
     scalars: &mut BTreeSet<String>,
     visited_named: &mut BTreeSet<String>,
 ) {
@@ -2076,20 +2128,26 @@ fn collect_ast_type_scalars(
         | ast::Type::Flags(inner)
         | ast::Type::Snapshot(inner)
         | ast::Type::QueryEntry(inner) => {
-            collect_ast_type_scalars(inner, program, scalars, visited_named);
+            collect_ast_type_scalars(inner, program, index, scalars, visited_named);
         }
         ast::Type::Record(name) => {
             if program.scalars.contains_key(name) {
                 scalars.insert(name.clone());
             } else if visited_named.insert(name.clone()) {
-                if let Some(rec) = program.records.iter().find(|r| r.name == *name) {
+                if let Some(&rec) = index.records.get(name.as_str()) {
                     for f in &rec.fields {
-                        collect_ast_type_scalars(&f.ty, program, scalars, visited_named);
+                        collect_ast_type_scalars(&f.ty, program, index, scalars, visited_named);
                     }
-                } else if let Some(u) = program.unions.iter().find(|u| u.name == *name) {
+                } else if let Some(&u) = index.unions.get(name.as_str()) {
                     for (_, payload) in &u.variants {
                         if let Some(payload) = payload {
-                            collect_ast_type_scalars(payload, program, scalars, visited_named);
+                            collect_ast_type_scalars(
+                                payload,
+                                program,
+                                index,
+                                scalars,
+                                visited_named,
+                            );
                         }
                     }
                 }
@@ -2099,65 +2157,70 @@ fn collect_ast_type_scalars(
     }
 }
 
-fn collect_expr_slice_refs(e: &ir::Expr, program: &ast::Program, refs: &mut ActorSliceRefs) {
+fn collect_expr_slice_refs(
+    e: &ir::Expr,
+    program: &ast::Program,
+    index: &ProgramIndex<'_>,
+    refs: &mut ActorSliceRefs,
+) {
     let mut visited = BTreeSet::new();
-    collect_ast_type_scalars(&e.ty, program, &mut refs.scalars, &mut visited);
+    collect_ast_type_scalars(&e.ty, program, index, &mut refs.scalars, &mut visited);
     match &e.kind {
         ir::ExprKind::Source(ir::SourceRef::Data { store, .. }) => {
             refs.stores.insert(store.clone());
         }
         ir::ExprKind::Binary(_, l, r) => {
-            collect_expr_slice_refs(l, program, refs);
-            collect_expr_slice_refs(r, program, refs);
+            collect_expr_slice_refs(l, program, index, refs);
+            collect_expr_slice_refs(r, program, index, refs);
         }
         ir::ExprKind::Unary(_, a) | ir::ExprKind::Length(a) | ir::ExprKind::Field(a, _) => {
-            collect_expr_slice_refs(a, program, refs);
+            collect_expr_slice_refs(a, program, index, refs);
         }
         ir::ExprKind::If(c, y, n) => {
-            collect_expr_slice_refs(c, program, refs);
-            collect_expr_slice_refs(y, program, refs);
-            collect_expr_slice_refs(n, program, refs);
+            collect_expr_slice_refs(c, program, index, refs);
+            collect_expr_slice_refs(y, program, index, refs);
+            collect_expr_slice_refs(n, program, index, refs);
         }
         ir::ExprKind::Record(fields) => {
             for (_, v) in fields {
-                collect_expr_slice_refs(v, program, refs);
+                collect_expr_slice_refs(v, program, index, refs);
             }
         }
         ir::ExprKind::List(items) | ir::ExprKind::Call(_, items) => {
             for item in items {
-                collect_expr_slice_refs(item, program, refs);
+                collect_expr_slice_refs(item, program, index, refs);
             }
         }
         ir::ExprKind::UserCall { name, arguments } => {
             refs.functions.insert(name.clone());
             for arg in arguments {
-                collect_expr_slice_refs(arg, program, refs);
+                collect_expr_slice_refs(arg, program, index, refs);
             }
         }
         ir::ExprKind::Let { bindings, body } => {
             for (_, v) in bindings {
-                collect_expr_slice_refs(v, program, refs);
+                collect_expr_slice_refs(v, program, index, refs);
             }
-            collect_expr_slice_refs(body, program, refs);
+            collect_expr_slice_refs(body, program, index, refs);
         }
         ir::ExprKind::Match { value, arms } => {
-            collect_expr_slice_refs(value, program, refs);
+            collect_expr_slice_refs(value, program, index, refs);
             for arm in arms {
-                collect_expr_slice_refs(&arm.body, program, refs);
+                collect_expr_slice_refs(&arm.body, program, index, refs);
             }
         }
         ir::ExprKind::Transform { items, body, .. } => {
-            collect_expr_slice_refs(items, program, refs);
-            collect_expr_slice_refs(body, program, refs);
+            collect_expr_slice_refs(items, program, index, refs);
+            collect_expr_slice_refs(body, program, index, refs);
         }
         ir::ExprKind::PairTransform {
             items, other, body, ..
         } => {
-            collect_expr_slice_refs(items, program, refs);
+            collect_expr_slice_refs(items, program, index, refs);
             if let Some(o) = other {
-                collect_expr_slice_refs(o, program, refs);
+                collect_expr_slice_refs(o, program, index, refs);
             }
-            collect_expr_slice_refs(body, program, refs);
+            collect_expr_slice_refs(body, program, index, refs);
         }
         ir::ExprKind::Fold {
             items,
@@ -2165,16 +2228,16 @@ fn collect_expr_slice_refs(e: &ir::Expr, program: &ast::Program, refs: &mut Acto
             body,
             ..
         } => {
-            collect_expr_slice_refs(items, program, refs);
-            collect_expr_slice_refs(initial, program, refs);
-            collect_expr_slice_refs(body, program, refs);
+            collect_expr_slice_refs(items, program, index, refs);
+            collect_expr_slice_refs(initial, program, index, refs);
+            collect_expr_slice_refs(body, program, index, refs);
         }
         ir::ExprKind::Reference { owner, key, .. } => {
             if let Some(o) = owner {
-                collect_expr_slice_refs(o, program, refs);
+                collect_expr_slice_refs(o, program, index, refs);
             }
             if let Some(k) = key {
-                collect_expr_slice_refs(k, program, refs);
+                collect_expr_slice_refs(k, program, index, refs);
             }
         }
         ir::ExprKind::Literal(_) | ir::ExprKind::Source(_) | ir::ExprKind::Derived { .. } => {}
@@ -2184,31 +2247,34 @@ fn collect_expr_slice_refs(e: &ir::Expr, program: &ast::Program, refs: &mut Acto
 fn collect_stmt_slice_refs(
     stmts: &[ir::Statement],
     program: &ast::Program,
+    index: &ProgramIndex<'_>,
     refs: &mut ActorSliceRefs,
 ) {
     for stmt in stmts {
         match stmt {
-            ir::Statement::Set { value, .. } => collect_expr_slice_refs(value, program, refs),
+            ir::Statement::Set { value, .. } => {
+                collect_expr_slice_refs(value, program, index, refs)
+            }
             ir::Statement::Update { current, value, .. } => {
-                collect_expr_slice_refs(current, program, refs);
-                collect_expr_slice_refs(value, program, refs);
+                collect_expr_slice_refs(current, program, index, refs);
+                collect_expr_slice_refs(value, program, index, refs);
             }
             ir::Statement::If {
                 condition, yes, no, ..
             } => {
-                collect_expr_slice_refs(condition, program, refs);
-                collect_stmt_slice_refs(yes, program, refs);
-                collect_stmt_slice_refs(no, program, refs);
+                collect_expr_slice_refs(condition, program, index, refs);
+                collect_stmt_slice_refs(yes, program, index, refs);
+                collect_stmt_slice_refs(no, program, index, refs);
             }
             ir::Statement::Match { value, arms, .. } => {
-                collect_expr_slice_refs(value, program, refs);
+                collect_expr_slice_refs(value, program, index, refs);
                 for arm in arms {
-                    collect_stmt_slice_refs(&arm.body, program, refs);
+                    collect_stmt_slice_refs(&arm.body, program, index, refs);
                 }
             }
             ir::Statement::For { items, body, .. } => {
-                collect_expr_slice_refs(items, program, refs);
-                collect_stmt_slice_refs(body, program, refs);
+                collect_expr_slice_refs(items, program, index, refs);
+                collect_stmt_slice_refs(body, program, index, refs);
             }
             ir::Statement::Await {
                 operation,
@@ -2216,16 +2282,16 @@ fn collect_stmt_slice_refs(
                 ..
             } => {
                 refs.operations.insert(operation.clone());
-                collect_expr_slice_refs(argument, program, refs);
+                collect_expr_slice_refs(argument, program, index, refs);
             }
             ir::Statement::ResourceCommand { key: Some(k), .. } => {
-                collect_expr_slice_refs(k, program, refs);
+                collect_expr_slice_refs(k, program, index, refs);
             }
             ir::Statement::Invalidate {
                 query, predicate, ..
             } => {
                 refs.operations.insert(query.clone());
-                collect_expr_slice_refs(predicate, program, refs);
+                collect_expr_slice_refs(predicate, program, index, refs);
             }
             ir::Statement::Invoke {
                 capability,
@@ -2234,7 +2300,7 @@ fn collect_stmt_slice_refs(
             } => {
                 // Write-only Invoke must NOT pull sibling store fields into the actor's WIR slice.
                 refs.capabilities.insert(capability.name.clone());
-                collect_expr_slice_refs(argument, program, refs);
+                collect_expr_slice_refs(argument, program, index, refs);
             }
             ir::Statement::InvokeUpdate {
                 capability,
@@ -2244,17 +2310,17 @@ fn collect_stmt_slice_refs(
             } => {
                 refs.capabilities.insert(capability.name.clone());
                 refs.stores.insert(capability.store.clone());
-                collect_expr_slice_refs(current, program, refs);
-                collect_expr_slice_refs(value, program, refs);
+                collect_expr_slice_refs(current, program, index, refs);
+                collect_expr_slice_refs(value, program, index, refs);
             }
             ir::Statement::Emit {
                 argument,
                 arguments,
                 ..
             } => {
-                collect_expr_slice_refs(argument, program, refs);
+                collect_expr_slice_refs(argument, program, index, refs);
                 for arg in arguments {
-                    collect_expr_slice_refs(arg, program, refs);
+                    collect_expr_slice_refs(arg, program, index, refs);
                 }
             }
             ir::Statement::ResourceCommand { key: None, .. }
@@ -2265,25 +2331,35 @@ fn collect_stmt_slice_refs(
     }
 }
 
-fn collect_event_slice_refs(ev: &ir::Event, program: &ast::Program, refs: &mut ActorSliceRefs) {
+fn collect_event_slice_refs(
+    ev: &ir::Event,
+    program: &ast::Program,
+    index: &ProgramIndex<'_>,
+    refs: &mut ActorSliceRefs,
+) {
     for arg in &ev.arguments {
-        collect_expr_slice_refs(arg, program, refs);
+        collect_expr_slice_refs(arg, program, index, refs);
     }
     if let Some(policy) = &ev.policy {
         for expr in policy.iter() {
-            collect_expr_slice_refs(expr, program, refs);
+            collect_expr_slice_refs(expr, program, index, refs);
         }
     }
     if let Some(act) = &ev.activation {
         refs.operations.insert(act.operation.clone());
-        collect_expr_slice_refs(&act.argument, program, refs);
+        collect_expr_slice_refs(&act.argument, program, index, refs);
     }
 }
 
-fn collect_node_slice_refs(nodes: &[ir::Node], program: &ast::Program, refs: &mut ActorSliceRefs) {
+fn collect_node_slice_refs(
+    nodes: &[ir::Node],
+    program: &ast::Program,
+    index: &ProgramIndex<'_>,
+    refs: &mut ActorSliceRefs,
+) {
     for node in nodes {
         match node {
-            ir::Node::Text { value } => collect_expr_slice_refs(value, program, refs),
+            ir::Node::Text { value } => collect_expr_slice_refs(value, program, index, refs),
             ir::Node::Element {
                 binding,
                 events,
@@ -2292,22 +2368,22 @@ fn collect_node_slice_refs(nodes: &[ir::Node], program: &ast::Program, refs: &mu
                 ..
             } => {
                 if let Some(b) = binding {
-                    collect_expr_slice_refs(&b.value, program, refs);
+                    collect_expr_slice_refs(&b.value, program, index, refs);
                 }
                 for ev in events.values() {
-                    collect_event_slice_refs(ev, program, refs);
+                    collect_event_slice_refs(ev, program, index, refs);
                 }
                 for expr in dynamic.values() {
-                    collect_expr_slice_refs(expr, program, refs);
+                    collect_expr_slice_refs(expr, program, index, refs);
                 }
-                collect_node_slice_refs(children, program, refs);
+                collect_node_slice_refs(children, program, index, refs);
             }
             ir::Node::If {
                 condition, yes, no, ..
             } => {
-                collect_expr_slice_refs(condition, program, refs);
-                collect_node_slice_refs(yes, program, refs);
-                collect_node_slice_refs(no, program, refs);
+                collect_expr_slice_refs(condition, program, index, refs);
+                collect_node_slice_refs(yes, program, index, refs);
+                collect_node_slice_refs(no, program, index, refs);
             }
             ir::Node::Each {
                 items,
@@ -2315,12 +2391,12 @@ fn collect_node_slice_refs(nodes: &[ir::Node], program: &ast::Program, refs: &mu
                 children,
                 ..
             } => {
-                collect_expr_slice_refs(items, program, refs);
-                collect_expr_slice_refs(key, program, refs);
-                collect_node_slice_refs(children, program, refs);
+                collect_expr_slice_refs(items, program, index, refs);
+                collect_expr_slice_refs(key, program, index, refs);
+                collect_node_slice_refs(children, program, index, refs);
             }
             ir::Node::Fragment { children, .. } => {
-                collect_node_slice_refs(children, program, refs);
+                collect_node_slice_refs(children, program, index, refs);
             }
             ir::Node::Scope {
                 props,
@@ -2329,13 +2405,13 @@ fn collect_node_slice_refs(nodes: &[ir::Node], program: &ast::Program, refs: &mu
                 ..
             } => {
                 for expr in props.values() {
-                    collect_expr_slice_refs(expr, program, refs);
+                    collect_expr_slice_refs(expr, program, index, refs);
                 }
                 for alias in reference_aliases {
-                    collect_expr_slice_refs(&alias.consumer, program, refs);
-                    collect_expr_slice_refs(&alias.exported, program, refs);
+                    collect_expr_slice_refs(&alias.consumer, program, index, refs);
+                    collect_expr_slice_refs(&alias.exported, program, index, refs);
                 }
-                collect_node_slice_refs(children, program, refs);
+                collect_node_slice_refs(children, program, index, refs);
             }
             ir::Node::Slot {
                 arguments,
@@ -2343,9 +2419,9 @@ fn collect_node_slice_refs(nodes: &[ir::Node], program: &ast::Program, refs: &mu
                 ..
             } => {
                 for expr in arguments.values() {
-                    collect_expr_slice_refs(expr, program, refs);
+                    collect_expr_slice_refs(expr, program, index, refs);
                 }
-                collect_node_slice_refs(fallback, program, refs);
+                collect_node_slice_refs(fallback, program, index, refs);
             }
             ir::Node::Host {
                 operation,
@@ -2355,10 +2431,10 @@ fn collect_node_slice_refs(nodes: &[ir::Node], program: &ast::Program, refs: &mu
                 ..
             } => {
                 refs.operations.insert(operation.clone());
-                collect_expr_slice_refs(argument, program, refs);
-                collect_event_slice_refs(event, program, refs);
+                collect_expr_slice_refs(argument, program, index, refs);
+                collect_event_slice_refs(event, program, index, refs);
                 if let Some(r) = reference {
-                    collect_expr_slice_refs(r, program, refs);
+                    collect_expr_slice_refs(r, program, index, refs);
                 }
             }
         }
@@ -2367,82 +2443,97 @@ fn collect_node_slice_refs(nodes: &[ir::Node], program: &ast::Program, refs: &mu
 
 fn collect_actor_slice_refs(
     actor: &ir::Actor,
-    ir_program: &ir::Program,
     program: &ast::Program,
+    index: &ProgramIndex<'_>,
 ) -> ActorSliceRefs {
     let mut refs = ActorSliceRefs::default();
     for store in &actor.reads {
         refs.stores.insert(store.clone());
     }
-    let cap_by_name: BTreeMap<&str, &ast::Capability> = program
-        .capabilities
-        .iter()
-        .map(|cap| (cap.name.as_str(), cap))
-        .collect();
     for used in &actor.uses {
-        if let Some(cap) = cap_by_name.get(used.as_str()) {
+        if let Some(&(_, cap)) = index.capabilities.get(used.as_str()) {
             // Write-only capability grants must NOT include sibling store fields in the slice.
             refs.capabilities.insert(cap.name.clone());
+        } else if let Some(&op) = index.operations.get(used.as_str()) {
+            refs.operations.insert(op.name.clone());
         } else {
             refs.operations.insert(used.clone());
         }
     }
     for st in &actor.state {
         let mut visited = BTreeSet::new();
-        collect_ast_type_scalars(&st.field.ty, program, &mut refs.scalars, &mut visited);
+        collect_ast_type_scalars(
+            &st.field.ty,
+            program,
+            index,
+            &mut refs.scalars,
+            &mut visited,
+        );
     }
     for fields in actor.scope_fields.values() {
         for st in fields {
             let mut visited = BTreeSet::new();
-            collect_ast_type_scalars(&st.field.ty, program, &mut refs.scalars, &mut visited);
+            collect_ast_type_scalars(
+                &st.field.ty,
+                program,
+                index,
+                &mut refs.scalars,
+                &mut visited,
+            );
         }
     }
     for derived in &actor.derived {
-        collect_expr_slice_refs(&derived.value, program, &mut refs);
+        collect_expr_slice_refs(&derived.value, program, index, &mut refs);
     }
     for res in &actor.resources {
         refs.operations.insert(res.operation.clone());
         if let Some(q) = &res.query {
             refs.operations.insert(q.clone());
         }
-        collect_expr_slice_refs(&res.argument, program, &mut refs);
+        collect_expr_slice_refs(&res.argument, program, index, &mut refs);
         if let Some(w) = &res.when {
-            collect_expr_slice_refs(w, program, &mut refs);
+            collect_expr_slice_refs(w, program, index, &mut refs);
         }
         if let Some(w) = &res.watch {
-            collect_expr_slice_refs(w, program, &mut refs);
+            collect_expr_slice_refs(w, program, index, &mut refs);
         }
     }
     for inter in &actor.interactions {
-        collect_expr_slice_refs(&inter.accept, program, &mut refs);
+        collect_expr_slice_refs(&inter.accept, program, index, &mut refs);
         for arg in &inter.arguments {
-            collect_expr_slice_refs(arg, program, &mut refs);
+            collect_expr_slice_refs(arg, program, index, &mut refs);
         }
     }
     for act in &actor.actions {
         for p in &act.parameters {
             let mut visited = BTreeSet::new();
-            collect_ast_type_scalars(&p.ty, program, &mut refs.scalars, &mut visited);
+            collect_ast_type_scalars(&p.ty, program, index, &mut refs.scalars, &mut visited);
         }
-        collect_stmt_slice_refs(&act.body, program, &mut refs);
+        collect_stmt_slice_refs(&act.body, program, index, &mut refs);
     }
-    collect_node_slice_refs(&actor.view, program, &mut refs);
+    collect_node_slice_refs(&actor.view, program, index, &mut refs);
     for surface in &actor.surfaces {
-        collect_node_slice_refs(&surface.view, program, &mut refs);
+        collect_node_slice_refs(&surface.view, program, index, &mut refs);
     }
 
-    // Transitively close reachable user functions.
+    // Transitively close reachable user functions via pre-indexed `BTreeMap`.
     let mut fn_queue: Vec<String> = refs.functions.iter().cloned().collect();
     while let Some(fn_name) = fn_queue.pop() {
-        if let Some(func) = ir_program.functions.iter().find(|f| f.name == fn_name) {
+        if let Some(&(_, func)) = index.functions.get(fn_name.as_str()) {
             let mut inner = ActorSliceRefs::default();
             for p in &func.parameters {
                 let mut visited = BTreeSet::new();
-                collect_ast_type_scalars(&p.ty, program, &mut inner.scalars, &mut visited);
+                collect_ast_type_scalars(&p.ty, program, index, &mut inner.scalars, &mut visited);
             }
             let mut visited = BTreeSet::new();
-            collect_ast_type_scalars(&func.result, program, &mut inner.scalars, &mut visited);
-            collect_expr_slice_refs(&func.body, program, &mut inner);
+            collect_ast_type_scalars(
+                &func.result,
+                program,
+                index,
+                &mut inner.scalars,
+                &mut visited,
+            );
+            collect_expr_slice_refs(&func.body, program, index, &mut inner);
             refs.stores.extend(inner.stores);
             refs.scalars.extend(inner.scalars);
             for next_fn in inner.functions {
@@ -2856,6 +2947,17 @@ pub fn encode_actor_slice(
     value_profile: super::ValueProfile,
     actor_idx: usize,
 ) -> Result<Vec<u8>, Diagnostic> {
+    let index = ProgramIndex::new(&checked.program, &checked.ir);
+    encode_actor_slice_with_index(checked, policy, value_profile, actor_idx, &index)
+}
+
+pub(crate) fn encode_actor_slice_with_index(
+    checked: &Checked<'_>,
+    policy: Option<&Policy>,
+    value_profile: super::ValueProfile,
+    actor_idx: usize,
+    index: &ProgramIndex<'_>,
+) -> Result<Vec<u8>, Diagnostic> {
     let _ = policy;
     let Some(actor) = checked.ir.actors.get(actor_idx) else {
         return Err(wir_err(format!(
@@ -2863,22 +2965,23 @@ pub fn encode_actor_slice(
             checked.ir.actors.len()
         )));
     };
-    let mut refs = collect_actor_slice_refs(actor, &checked.ir, &checked.program);
+    let mut refs = collect_actor_slice_refs(actor, &checked.program, index);
     let local_resource_ops: BTreeSet<&str> = actor
         .resources
         .iter()
         .map(|r| r.operation.as_str())
         .collect();
     let mut filtered_op_invs: Vec<(&str, OperationKind, Vec<Invalidation>, &ast::Type)> =
-        Vec::new();
-    for (name, op) in &checked.authority.operations {
-        if !refs.operations.contains(name.as_str()) {
+        Vec::with_capacity(refs.operations.len());
+    for op_name in &refs.operations {
+        let Some((name, op)) = checked.authority.operations.get_key_value(op_name) else {
             continue;
-        }
+        };
         let mut visited = BTreeSet::new();
         collect_ast_type_scalars(
             &op.output,
             &checked.program,
+            index,
             &mut refs.scalars,
             &mut visited,
         );
@@ -2906,30 +3009,40 @@ pub fn encode_actor_slice(
             .collect();
         filtered_op_invs.push((name.as_str(), op.kind, sliced_invs, &op.output));
     }
-    let filtered_stores: Vec<&ast::DataCompartment> = checked
-        .program
-        .data
+    let mut matched_stores: Vec<(usize, &ast::DataCompartment)> = refs
+        .stores
         .iter()
-        .filter(|store| refs.stores.contains(store.name.as_str()))
+        .filter_map(|name| index.data.get(name.as_str()).copied())
         .collect();
+    matched_stores.sort_by_key(|(decl_idx, _)| *decl_idx);
+    let filtered_stores: Vec<&ast::DataCompartment> =
+        matched_stores.into_iter().map(|(_, s)| s).collect();
     for store in &filtered_stores {
         for f in &store.fields {
             let mut visited = BTreeSet::new();
-            collect_ast_type_scalars(&f.ty, &checked.program, &mut refs.scalars, &mut visited);
+            collect_ast_type_scalars(
+                &f.ty,
+                &checked.program,
+                index,
+                &mut refs.scalars,
+                &mut visited,
+            );
         }
     }
-    let filtered_caps: Vec<&ast::Capability> = checked
-        .program
+    let mut matched_caps: Vec<(usize, &ast::Capability)> = refs
         .capabilities
         .iter()
-        .filter(|cap| refs.capabilities.contains(cap.name.as_str()))
+        .filter_map(|name| index.capabilities.get(name.as_str()).copied())
         .collect();
-    let filtered_fns: Vec<&ir::Function> = checked
-        .ir
+    matched_caps.sort_by_key(|(decl_idx, _)| *decl_idx);
+    let filtered_caps: Vec<&ast::Capability> = matched_caps.into_iter().map(|(_, c)| c).collect();
+    let mut matched_fns: Vec<(usize, &ir::Function)> = refs
         .functions
         .iter()
-        .filter(|f| refs.functions.contains(f.name.as_str()))
+        .filter_map(|name| index.functions.get(name.as_str()).copied())
         .collect();
+    matched_fns.sort_by_key(|(decl_idx, _)| *decl_idx);
+    let filtered_fns: Vec<&ir::Function> = matched_fns.into_iter().map(|(_, f)| f).collect();
     let tables = checked.formatting.as_ref().map(|a| &a.tables).or_else(|| {
         checked
             .program
