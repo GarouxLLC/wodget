@@ -931,3 +931,278 @@ app "MigrateSurface" {
         outcome.report.former_gates
     );
 }
+
+#[test]
+fn classic_web_multi_surface_shares_budgets_and_retains_all_surfaces() {
+    // 1. Multi-surface drag app: shared renderBudget/dragBudget/readerBudget/editorBudget
+    //    and single contentRetain(a,preparation,vs) outside the per-surface loop.
+    let drag_source = r#"
+app "MultiSurfaceBudgets" {
+  layout workspace {
+    <div><actor-slot name="left" /><actor-slot name="right" /></div>
+  }
+  actor main {
+    interaction transfer {
+      source text;
+      target text;
+      placement container;
+      keyboard linear-horizontal;
+      accept(item, destination) = item != destination;
+      drop moved;
+    }
+    action moved(item: text, destination: text) {}
+    view in left {
+      <div drag:surface={transfer}>
+        <section drag:target={transfer} drag:key={"t1"} drag:value={"t1"} drag:label={"Target 1"}>
+          <button drag:source={transfer} drag:key={"s1"} drag:value={"s1"} drag:label={"Source 1"}>Move 1</button>
+        </section>
+      </div>
+    }
+    view in right {
+      <div drag:surface={transfer}>
+        <section drag:target={transfer} drag:key={"t2"} drag:value={"t2"} drag:label={"Target 2"}>
+          <button drag:source={transfer} drag:key={"s2"} drag:value={"s2"} drag:label={"Source 2"}>Move 2</button>
+        </section>
+      </div>
+    }
+  }
+}
+"#;
+    let program = parser::parse(drag_source).expect("parse multi-surface drag app");
+    let main_policy = policy_for(&["main"]);
+    let checked = check::check_profile(&program, &main_policy, web::profile::Profile::Uix1)
+        .expect("check multi-surface drag app");
+    let app_js = web::emit(&checked).files["app.js"].clone();
+
+    // Shared validator signature keeps default budget for legacy single-view refresh(a).
+    assert!(
+        app_js.contains("function validateDragPlan(a,nodes,v,budget={surfaces:0})"),
+        "validateDragPlan must accept optional shared budget"
+    );
+    assert!(
+        app_js.contains("if(++budget.surfaces>"),
+        "validateDragPlan must increment budget.surfaces"
+    );
+
+    let rs_start = app_js
+        .find("function refreshSurfaces(a)")
+        .expect("refreshSurfaces");
+    let rs_end = app_js[rs_start..]
+        .find("\nfunction refresh(a){")
+        .expect("end of refreshSurfaces");
+    let rs_body = &app_js[rs_start..rs_start + rs_end];
+
+    // P1 #2: One shared renderBudget across all surfaces, plus shared drag/reader/editor budgets.
+    assert!(
+        rs_body.contains("const renderBudget={n:0,actor:a};"),
+        "refreshSurfaces must allocate a single renderBudget"
+    );
+    assert!(
+        rs_body.contains(
+            "a.config.surfaces.map((s,i)=>values(rawSurfaces[i],s.descriptors,renderBudget,a.nextInstances))"
+        ),
+        "refreshSurfaces must pass shared renderBudget to values()"
+    );
+    assert!(
+        !rs_body.contains("values(rawSurfaces[i],s.descriptors,{n:0,actor:a}"),
+        "refreshSurfaces must not reset render budget per surface"
+    );
+    assert!(
+        rs_body.contains(
+            "const dragBudget={surfaces:0},readerBudget={count:0,total:0},editorBudget={count:0};"
+        ),
+        "refreshSurfaces must allocate shared drag/reader/editor budgets before surface loop"
+    );
+    assert!(
+        rs_body.contains(
+            "validateDragPlan(a,s.template,v,dragBudget);validateDocumentReaders(a,s.template,v,readerBudget);validateDocumentEditors(a,s.template,v,editorBudget);"
+        ),
+        "refreshSurfaces must pass shared budgets to all per-surface validators"
+    );
+
+    // P1 #3: contentRetain runs ONCE over the full `vs` array outside the surface loop.
+    assert_eq!(
+        rs_body.matches("contentRetain(a,preparation,vs);").count(),
+        1,
+        "refreshSurfaces must retain all surfaces together via contentRetain(a,preparation,vs)"
+    );
+    assert!(
+        !rs_body.contains("contentRetain(a,preparation,v);"),
+        "refreshSurfaces must not overwrite preparation retention per surface"
+    );
+    let retain_pos = rs_body
+        .find("contentRetain(a,preparation,vs);")
+        .expect("contentRetain(a,preparation,vs)");
+    let loop_pos = rs_body
+        .find("for(let i=0;i<a.config.surfaces.length;i++)")
+        .expect("surface validation loop");
+    assert!(
+        retain_pos < loop_pos,
+        "contentRetain(a,preparation,vs) must run before the per-surface loop"
+    );
+
+    // 2. Document editor + reader (v1) + reader v2 shared budget signatures.
+    let editor_src = include_str!("../examples/uix-document-editor.wodget");
+    let editor_policy: Policy =
+        serde_json::from_str(include_str!("../examples/uix-document-editor-policy.json"))
+            .expect("editor policy");
+    let editor_prog = parser::parse(editor_src).expect("parse editor example");
+    let editor_checked =
+        check::check_profile(&editor_prog, &editor_policy, web::profile::Profile::Uix1)
+            .expect("check editor example");
+    let editor_js = &web::emit(&editor_checked).files["app.js"];
+    assert!(
+        editor_js
+            .contains("function validateDocumentReaders(a,nodes,values,budget={count:0,total:0})"),
+        "validateDocumentReaders must accept optional shared budget"
+    );
+    assert!(
+        editor_js.contains("if(++budget.count>")
+            && editor_js.contains("(budget.total+=snapshot.node_count)>"),
+        "validateDocumentReaders must accumulate into budget.count and budget.total"
+    );
+    assert!(
+        editor_js.contains("function validateDocumentEditors(a,nodes,values,budget={count:0})"),
+        "validateDocumentEditors must accept optional shared budget"
+    );
+    assert!(
+        editor_js.contains("if(++budget.count>8)fail('DOCUMENT_EDITOR_LIMIT')"),
+        "validateDocumentEditors must increment budget.count"
+    );
+
+    // 3. Document reader v2 with multi-surface layout shares readerBudget across surfaces.
+    let v2_src = include_str!("../examples/document-interaction.wodget").replacen(
+        "  view {",
+        "  view in doc_slot {",
+        1,
+    );
+    let files = [
+        ("examples/document-interaction.wodget".into(), v2_src),
+        (
+            "libraries/ui/anchored-popover.ifc".into(),
+            include_str!("../libraries/ui/anchored-popover.ifc").into(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let v2_prog = wodget::modules::link("examples/document-interaction.wodget", &files)
+        .expect("link multi-surface v2 reader")
+        .program;
+    let v2_policy: Policy =
+        serde_json::from_str(include_str!("../examples/document-interaction-policy.json"))
+            .expect("v2 policy");
+    let v2_checked = check::check_profile(&v2_prog, &v2_policy, web::profile::Profile::Uix1)
+        .expect("check multi-surface v2 reader");
+    let v2_js = &web::emit(&v2_checked).files["app.js"];
+    assert!(
+        v2_js.contains("validateDocumentReaderV2Plan(a,nodes,values,budget);"),
+        "multi-surface v2 reader must forward shared budget object"
+    );
+    assert!(
+        v2_js.contains(
+            "function validateDocumentReaderV2Plan(actor,nodes,values,budget={count:0,total:0})"
+        ),
+        "multi-surface validateDocumentReaderV2Plan must accept shared budget"
+    );
+    assert!(
+        v2_js.contains("if(++budget.count>")
+            && v2_js.contains("(budget.total+=plan.snapshot.node_count)>"),
+        "multi-surface validateDocumentReaderV2Plan must accumulate into budget.count and budget.total"
+    );
+}
+
+#[test]
+fn classic_web_standalone_and_embed_implicit_slot_mounting_and_fail_closed_guards() {
+    let source = r#"
+app "ImplicitSlots" {
+  layout workspace;
+  actor panel {
+    state label: text = "Ready";
+    view in slot_a { <p>{label}</p> }
+    view in slot_b { <span>{label}</span> }
+  }
+}
+"#;
+    let program = parser::parse(source).expect("parse implicit slots");
+    let policy = policy_for(&["panel"]);
+    let checked = check::check(&program, &policy).expect("check implicit slots");
+
+    // Standalone Classic Web bundle: creates <div data-wodget-slot="..."> in root when !hasLayout,
+    // deduplicates via !layoutSlots.has(s.slot), never references `admitted`, and keeps SURFACE_MISSING.
+    let app_js = &web::emit(&checked).files["app.js"];
+    let init_start = app_js
+        .find("function initLayoutSlots()")
+        .expect("standalone initLayoutSlots");
+    let init_end = app_js[init_start..]
+        .find("\nfunction startActor(")
+        .expect("end of standalone initLayoutSlots");
+    let init_body = &app_js[init_start..init_start + init_end];
+
+    assert!(init_body.contains(
+        "const hasLayout=Array.isArray(program.layout_nodes)&&program.layout_nodes.length>0;"
+    ));
+    assert!(
+        init_body.contains("if(!hasLayout){"),
+        "standalone initLayoutSlots must create implicit slots when layout_nodes is absent"
+    );
+    assert!(
+        !init_body.contains("admitted"),
+        "standalone initLayoutSlots must not reference embed-only `admitted`"
+    );
+    assert!(
+        init_body.contains("if(!layoutSlots.has(s.slot)){"),
+        "standalone implicit slot creation must deduplicate slots"
+    );
+    assert!(
+        init_body.contains("el.setAttribute('data-wodget-slot',s.slot);"),
+        "standalone implicit slots must set data-wodget-slot"
+    );
+    assert!(
+        init_body.contains("root.append(el);") && init_body.contains("layoutSlots.set(s.slot,el);"),
+        "standalone implicit slots must append to root and register in layoutSlots"
+    );
+    assert!(
+        init_body.contains("if(!layoutSlots.has(s.slot))fail('SURFACE_MISSING');"),
+        "initLayoutSlots must still fail closed with SURFACE_MISSING when layout_nodes omits a slot"
+    );
+
+    // Embedded Classic Web bundle: creates implicit slots only when !hasLayout && !admitted?.surfaces,
+    // failing closed with SURFACE_MISSING whenever layout_nodes or admitted.surfaces omits a slot.
+    let inputs = wodget::providers::neutral::admission::Inputs::parse(
+        r#"{"schema_version":1,"contracts":{},"bindings":{}}"#,
+    )
+    .expect("empty pn inputs");
+    let approval = wodget::providers::neutral::admission::parse_policy(
+        r#"{"schema_version":2,"bindings":{},"actors":{}}"#,
+    )
+    .expect("empty pn approval");
+    let ec = wodget::providers::neutral::admission::check(
+        &program,
+        &policy,
+        web::profile::Profile::Uix1,
+        &inputs,
+        &approval,
+    )
+    .expect("check embed implicit slots");
+    let app_mjs = &web::embed::emit(&ec).expect("emit embed bundle").files["app.mjs"];
+    let e_start = app_mjs
+        .find("function initLayoutSlots()")
+        .expect("embed initLayoutSlots");
+    let e_end = app_mjs[e_start..]
+        .find("\nfunction startActor(")
+        .expect("end of embed initLayoutSlots");
+    let e_body = &app_mjs[e_start..e_start + e_end];
+
+    assert!(
+        e_body.contains("if(!hasLayout&&!admitted?.surfaces){"),
+        "embed initLayoutSlots must only create implicit slots when both layout_nodes and admitted.surfaces are absent"
+    );
+    assert!(
+        e_body.contains("if(!Object.hasOwn(admitted.surfaces,s.slot))fail('SURFACE_MISSING');"),
+        "embed initLayoutSlots must fail closed when admitted.surfaces omits a declared slot"
+    );
+    assert!(
+        e_body.contains("if(!layoutSlots.has(s.slot))fail('SURFACE_MISSING');"),
+        "embed initLayoutSlots must fail closed when layout_nodes omits a declared slot"
+    );
+}
