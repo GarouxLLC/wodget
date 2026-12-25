@@ -11,8 +11,9 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ActorModuleRef, ArtifactDigest, RuntimeRefs, WasmManifest, actor_needs_doc_engine,
-                build_manifest_checked, derive_broker_with_neutral, derive_relay_manifest,
+                ActorModuleRef, ArtifactDigest, MAX_RELAY_TABLE_LEN, RuntimeRefs, WasmManifest,
+                actor_needs_doc_engine, build_manifest_checked, derive_broker_with_neutral,
+                derive_relay_manifest, validate_relay_manifest_budget, verify_relay_ai06_coverage,
                 wir_version_from_bytes,
             },
         },
@@ -489,6 +490,7 @@ fn emit_bundle_scoped(
     if options.enable_ssr {
         dom_shell_features.has_hydration = true;
     }
+    dom_shell_features.has_per_actor_isolation = options.per_actor_isolation;
     let profile = options
         .value_profile
         .or_else(|| checked.neutral.as_ref().map(|n| n.value_profile))
@@ -608,9 +610,27 @@ fn emit_bundle_scoped(
     };
 
     let (actor_modules, relays) = if options.per_actor_isolation && !checked.ir.actors.is_empty() {
+        if checked.ir.actors.len() > MAX_RELAY_TABLE_LEN {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_BUDGET",
+                format!(
+                    "program has {} actors, exceeding MAX_RELAY_TABLE_LEN ({MAX_RELAY_TABLE_LEN})",
+                    checked.ir.actors.len()
+                ),
+                0,
+                0,
+            ));
+        }
+        let slice_index = ir_encode::ProgramIndex::new(&checked.program, &checked.ir);
         let mut modules = Vec::with_capacity(checked.ir.actors.len());
         for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
-            let slice_wir = ir_encode::encode_actor_slice(checked, policy, profile, actor_idx)?;
+            let slice_wir = ir_encode::encode_actor_slice_with_index(
+                checked,
+                policy,
+                profile,
+                actor_idx,
+                &slice_index,
+            )?;
             let wir_filename = format!("actor-{actor_idx}.wir");
             artifacts_map.insert(
                 wir_filename.clone(),
@@ -646,7 +666,10 @@ fn emit_bundle_scoped(
                 headless: actor.headless,
             });
         }
-        (Some(modules), Some(derive_relay_manifest(checked, policy)))
+        let relays = derive_relay_manifest(checked, policy);
+        validate_relay_manifest_budget(&relays)?;
+        verify_relay_ai06_coverage(&relays)?;
+        (Some(modules), Some(relays))
     } else {
         (None, None)
     };
@@ -1053,9 +1076,15 @@ app "PerActorIsolationBundle" {
         let checked = check_profile(&program, &policy, Profile::Uix1).expect("check program");
 
         // 1. Default (`per_actor_isolation: false`) leaves actor_modules and relays None and omits JSON keys.
-        let default_opts = WasmEmitOptions::default();
+        let default_opts = WasmEmitOptions {
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        };
         assert!(!default_opts.per_actor_isolation);
         let legacy = emit_bundle(&checked, Some(&policy), &default_opts).expect("emit legacy");
+        assert!(!legacy.manifest.dom_shell_features.has_per_actor_isolation);
+        assert!(!legacy.dom_shell_mjs.contains("drainRelayQueue"));
+        assert!(!legacy.dom_shell_mjs.contains("hydrateSsrPerActor"));
         assert_eq!(legacy.manifest.runtime.actor_modules, None);
         assert_eq!(legacy.manifest.relays, None);
         assert!(!legacy.manifest_json.contains("\"actor_modules\""));
@@ -1068,10 +1097,18 @@ app "PerActorIsolationBundle" {
             Some(&policy),
             &WasmEmitOptions {
                 per_actor_isolation: true,
+                minify_js: false,
                 ..WasmEmitOptions::default()
             },
         )
         .expect("emit isolated");
+        assert!(isolated.manifest.dom_shell_features.has_per_actor_isolation);
+        assert!(isolated.dom_shell_mjs.contains("broker_begin_relay_drain"));
+        assert!(
+            isolated
+                .dom_shell_mjs
+                .contains("actor_deliver_store_update_batch")
+        );
 
         for i in 0..3 {
             let key = format!("actor-{i}.wir");

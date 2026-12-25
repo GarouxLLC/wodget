@@ -270,23 +270,6 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     aMem = actorEx.memory;
   }
 
-  async function resetActorSlot(slot) {
-    slot.mem = null;
-    const freshInst = await WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null));
-    slot.ex = freshInst.exports;
-    slot.mem = slot.ex.memory;
-    slot.faulted = false;
-    slot.hydrating = false;
-    slot.storeRelaySeqOffset = 0;
-    slot.capFlags = typeof slot.ex.actor_capabilities_flags === 'function'
-      ? (slot.ex.actor_capabilities_flags() >>> 0)
-      : 1;
-    if (slot.idx === 0) {
-      actorEx = slot.ex;
-      aMem = slot.mem;
-    }
-  }
-
   function flushSwaps() {
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
     if (typeof globalThis !== 'undefined' && typeof globalThis.__WODGET_FLUSH_SWAPS__ === 'function') {
@@ -398,6 +381,89 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       }
     }
     return entries;
+  }
+
+  function deliverReplayEntryForActor(ex, effectId, entry) {
+    if (entry.kind === 'ok') {
+      const text = typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null);
+      const dw = new BW(text.length + 16);
+      dw.u32(effectId);
+      dw.str(text);
+      return callWasm(ex, 'actor', 'actor_deliver_response', dw.out());
+    }
+    if (entry.kind === 'tagged') {
+      const tagStr = String(entry.variant ?? '');
+      const text = typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null);
+      const dw = new BW(tagStr.length + text.length + 24);
+      dw.u32(effectId);
+      dw.str(tagStr);
+      dw.str(text);
+      return callWasm(ex, 'actor', 'actor_deliver_tagged_response', dw.out());
+    }
+    if (entry.kind === 'error') {
+      const code = String(entry.code ?? 'unavailable');
+      const msg = String(entry.message ?? '');
+      const dw = new BW(code.length + msg.length + 24);
+      dw.u32(effectId);
+      dw.str(code);
+      dw.str(msg);
+      return callWasm(ex, 'actor', 'actor_deliver_error', dw.out());
+    }
+    return null;
+  }
+
+  function deliverReplayEntry(effectId, entry) {
+    return deliverReplayEntryForActor(actorEx, effectId, entry);
+  }
+"#;
+
+pub(super) const MOUNT_HYDRATE_LEGACY_DECODE_AND_OPEN: &str = r#"
+  function decodeHydrateEffects(bytes) {
+    const r = new BR(bytes);
+    if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
+    const pCount = r.u32();
+    if (pCount !== 0) {
+      throw new HydrationMismatchError(`expected 0 patches during hydrate prepare/replay, got ${pCount}`);
+    }
+    const eCount = r.u32();
+    const effects = [];
+    for (let i = 0; i < eCount; i++) {
+      const ek = r.u8v();
+      if (ek === 1) {
+        const rawId = r.u32(), rawActor = r.u32(), opKind = r.u8v(), op = r.str(), body = r.str();
+        effects.push({ k: 1, id: rawId, localId: rawId, actor: rawActor, opKind, op, body });
+      } else if (ek === 2) {
+        const rawId = r.u32();
+        effects.push({ k: 2, id: rawId, localId: rawId, actor: null });
+      } else if (ek === 3) {
+        const rawId = r.u32(), ms = r.u32();
+        effects.push({ k: 3, id: rawId, localId: rawId, actor: null, ms });
+      }
+    }
+    for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
+    return effects;
+  }
+
+  async function hydrateSsr() {
+    flushSwaps();
+"#;
+
+pub(super) const MOUNT_HYDRATE_PER_ACTOR: &str = r#"
+  async function resetActorSlot(slot) {
+    slot.mem = null;
+    const freshInst = await WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null));
+    slot.ex = freshInst.exports;
+    slot.mem = slot.ex.memory;
+    slot.faulted = false;
+    slot.hydrating = false;
+    slot.storeRelaySeqOffset = 0;
+    slot.capFlags = typeof slot.ex.actor_capabilities_flags === 'function'
+      ? (slot.ex.actor_capabilities_flags() >>> 0)
+      : 1;
+    if (slot.idx === 0) {
+      actorEx = slot.ex;
+      aMem = slot.mem;
+    }
   }
 
   function seedLiveStoreSnapshot(store, field, relaySeq, valueJson) {
@@ -514,39 +580,6 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     return effects;
   }
 
-  function deliverReplayEntryForActor(ex, effectId, entry) {
-    if (entry.kind === 'ok') {
-      const text = typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null);
-      const dw = new BW(text.length + 16);
-      dw.u32(effectId);
-      dw.str(text);
-      return callWasm(ex, 'actor', 'actor_deliver_response', dw.out());
-    }
-    if (entry.kind === 'tagged') {
-      const tagStr = String(entry.variant ?? '');
-      const text = typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null);
-      const dw = new BW(tagStr.length + text.length + 24);
-      dw.u32(effectId);
-      dw.str(tagStr);
-      dw.str(text);
-      return callWasm(ex, 'actor', 'actor_deliver_tagged_response', dw.out());
-    }
-    if (entry.kind === 'error') {
-      const code = String(entry.code ?? 'unavailable');
-      const msg = String(entry.message ?? '');
-      const dw = new BW(code.length + msg.length + 24);
-      dw.u32(effectId);
-      dw.str(code);
-      dw.str(msg);
-      return callWasm(ex, 'actor', 'actor_deliver_error', dw.out());
-    }
-    return null;
-  }
-
-  function deliverReplayEntry(effectId, entry) {
-    return deliverReplayEntryForActor(actorEx, effectId, entry);
-  }
-
   function deliverStoreUpdateToSlot(slot, store, field, relaySeq, valueJson) {
     if (!slot || !slot.ex || typeof slot.ex.actor_deliver_store_update !== 'function') return null;
     const uw = new BW(store.length + field.length + valueJson.length + 24);
@@ -649,7 +682,11 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
             if (ef.k === 1) {
               activeEffects.set(ef.localId, ef);
             } else if (ef.k === 2) {
-              if (!activeEffects.delete(ef.localId)) {
+              if (activeEffects.delete(ef.localId)) {
+                if (ef.id != null && ef.id >= 0 && !(typeof historyWatchers !== 'undefined' && historyWatchers.has(ef.id))) {
+                  releaseShellEffect(ef.id);
+                }
+              } else {
                 otherDeferred.push(ef);
               }
             } else if (ef.k === 3) {
@@ -712,12 +749,15 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
             }
           }
           activeEffects.delete(ef.localId);
-          if (typeof registerReplayHistoryWatcher === 'function') {
-            registerReplayHistoryWatcher(ef, entry);
-          }
+          const registeredHistory = typeof registerReplayHistoryWatcher === 'function'
+            ? Boolean(registerReplayHistoryWatcher(ef, entry))
+            : false;
           const res = deliverReplayEntryForActor(slot.ex, ef.localId, entry);
           if (!res || res.rc !== 0) {
             throw new HydrationMismatchError(`hydration replay delivery failed for ${ef.op} (rc=${res ? res.rc : 'invalid'})`);
+          }
+          if (ef.opKind !== 2 && !registeredHistory && !(typeof historyWatchers !== 'undefined' && historyWatchers.has(ef.id))) {
+            releaseShellEffect(ef.id);
           }
           ingestActorEffects(decodeHydrateEffects(res.out, r));
         }
@@ -750,7 +790,13 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
             if (ef.k === 1) {
               fbActive.set(ef.localId, ef);
             } else if (ef.k === 2) {
-              if (!fbActive.delete(ef.localId)) fbOther.push(ef);
+              if (fbActive.delete(ef.localId)) {
+                if (ef.id != null && ef.id >= 0 && !(typeof historyWatchers !== 'undefined' && historyWatchers.has(ef.id))) {
+                  releaseShellEffect(ef.id);
+                }
+              } else {
+                fbOther.push(ef);
+              }
             } else if (ef.k === 3) {
               fbOther.push(ef);
             }
@@ -771,6 +817,10 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
         dispatchEffects([...fbActive.values(), ...fbOther], null);
       }
     }
+    for (const slot of actorSlots) {
+      slot.wirBytes = null;
+    }
+    wirBytes = null;
     if (anyHydrated) {
       stats.hydrated = true;
     }
@@ -786,7 +836,9 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       return;
     }
     flushSwaps();
-    const savedFocus = preHydrateJournal.captureFocus(rootEl);
+"#;
+
+pub(super) const MOUNT_HYDRATE_SSR_BODY: &str = r#"    const savedFocus = preHydrateJournal.captureFocus(rootEl);
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
     const replayEntries = collectReplayEntries(domPrefix);
     const prevPatchTotal = stats.patchTotal;
@@ -871,6 +923,7 @@ pub(super) const MOUNT_HYDRATE_MID: &str = r#"        const res = deliverReplayE
         throw new HydrationMismatchError(`actor_hydrate rc=${hydrateRes.rc}`);
       }
       const hydrateEffects = applyFrame(hydrateRes.out, null, true);
+      wirBytes = null;
       stats.hydrated = true;
       dispatchEffects(deferredEffects, null);
       dispatchEffects(hydrateEffects, null);
@@ -936,7 +989,9 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
         onFocusChange,
         timer: setTimeout(endFallbackRecovery, 5000),
       };
-      if (isPerActor) {
+"#;
+
+pub(super) const MOUNT_HYDRATE_FALLBACK_MOUNT_PER_ACTOR: &str = r#"      if (isPerActor) {
         for (const slot of actorSlots) {
           if (typeof slot.ex.actor_set_ssr_context === 'function') {
             const ctxRc = callWasm(slot.ex, 'actor', 'actor_set_ssr_context', new Uint8Array(20)).rc;
@@ -956,7 +1011,9 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
           throw new Error(`actor_mount rc=${mountRes.rc} for actor ${slot.name}`);
         }
         applyFrameForActor(slot.idx, mountRes.out, null, false, false);
+        slot.wirBytes = null;
       }
+      wirBytes = null;
     } else {
       const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
       if (mountRes.rc !== 0) {
@@ -964,8 +1021,25 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
         throw new Error(`actor_mount rc=${mountRes.rc}`);
       }
       applyFrame(mountRes.out);
+      wirBytes = null;
     }
-    if (!hasPendingEdits) {
+"#;
+
+pub(super) const MOUNT_HYDRATE_FALLBACK_MOUNT_LEGACY: &str = r#"      if (typeof actorEx.actor_set_ssr_context === 'function') {
+        const ctxRc = callWasm(actorEx, 'actor', 'actor_set_ssr_context', new Uint8Array(20)).rc;
+        if (ctxRc < 0) throw new Error(`actor_set_ssr_context rc=${ctxRc}`);
+      }
+    }
+    const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
+    if (mountRes.rc !== 0) {
+      endFallbackRecovery();
+      throw new Error(`actor_mount rc=${mountRes.rc}`);
+    }
+    applyFrame(mountRes.out);
+    wirBytes = null;
+"#;
+
+pub(super) const MOUNT_HYDRATE_TAIL: &str = r#"    if (!hasPendingEdits) {
       preHydrateJournal.clearRoot(rootEl);
     }
   }
