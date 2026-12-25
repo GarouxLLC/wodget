@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "family": "flow-lower",
+  "package_name": "flow-lower-checked",
+  "crate_name": "flow_lower_checked",
+  "crate_dir": "crates/flow-lower-checked",
+  "root_dependency": true,
+  "report_status": "verified_flow_lower_shared_core",
+  "function_inventory": "verification/flow-lower/function-inventory.json",
+  "theorems": "verification/flow-lower/theorems.json",
+  "trusted_assumptions": "verification/flow-lower/trusted-assumptions.json",
+  "correspondence_suite": null,
+  "required_functions": [
+    "transfer_step",
+    "transfer",
+    "compatible",
+    "derivation_single_seed",
+    "derivation_extend",
+    "reachable_step",
+    "graph_extend_preserves_reachable",
+    "emit_edge",
+    "record_ungranted",
+    "lower_expr",
+    "lower_expr_overflow_sticky",
+    "lower_expr_sound",
+    "sound_binary",
+    "sound_unary",
+    "sound_if",
+    "sound_field",
+    "sound_record",
+    "sound_list",
+    "sound_call",
+    "sound_match",
+    "sound_let",
+    "sound_user_call",
+    "sound_transform",
+    "sound_pair_transform",
+    "sound_fold",
+    "lower_derived",
+    "lower_stmt",
+    "lower_stmt_overflow_and_ungranted_sticky",
+    "lower_stmt_preserves_state_store_and_derived_edges",
+    "awaiting_for_two_pass_closes_cross_iteration_pc",
+    "port_role",
+    "port_role_partitions_source_and_sink",
+    "walk_type_path",
+    "walk_type_path_sound",
+    "resolve_source_endpoint",
+    "resolve_sink_endpoint",
+    "check_builder_slice",
+    "check_builder_solution",
+    "check_probe_excluded",
+    "verify_lowered_exclusion",
+    "certificate_excludes_reachable",
+    "exec_vm_stmt_preserves_coverage",
+    "end_to_end_flow_exclusion_sound"
+  ],
+  "limitations": [
+    "Not a release acceptance report",
+    "Typed-IR lowering soundness, endpoint completeness, and end-to-end exclusion remain conditional on explicit unproved premises L-A1..L-A3 and W-A1..W-A5 / F-A1..F-A6",
+    "Compiler frontend parsing/type-checking, Rust adapter conversions, WASM/JS codegen refinement, and unmodeled browser side channels remain unproved",
+    "Production-executed verified code: flow_lower_checked::resolve::{port_role, walk_type_path, resolve_source_endpoint, resolve_sink_endpoint} called unconditionally by src/flow_contract/analysis.rs",
+    "Browser correspondence and remaining release gates are separate requirements"
+  ],
+  "negative_mutations": [
+    {
+      "name": "expr-edge-limit",
+      "file": "expr.rs",
+      "needle": "        if self.overflow || from >= self.nodes || to >= self.nodes\n            || self.edges.len() >= self.edge_limit",
+      "replacement": "        if self.overflow || from >= self.nodes || to >= self.nodes\n            || false"
+    },
+    {
+      "name": "expr-overflow-sticky",
+      "file": "expr.rs",
+      "needle": "        if self.overflow || from >= self.nodes || to >= self.nodes\n            || self.edges.len() >= self.edge_limit\n        {\n            self.overflow = true;\n            return;\n        }",
+      "replacement": "        if self.overflow || from >= self.nodes || to >= self.nodes\n            || self.edges.len() >= self.edge_limit\n        {\n            self.overflow = false;\n            return;\n        }"
+    },
+    {
+      "name": "expr-if-control",
+      "file": "expr.rs",
+      "needle": "            let out = builder.alloc_node();\n            builder.emit_edge(cn, out, single_step(Step::Control));\n            let ghost g_e1 = builder@;\n            builder.emit_edge(yn, out, Vec::new());",
+      "replacement": "            let out = builder.alloc_node();\n            builder.emit_edge(cn, out, Vec::new());\n            let ghost g_e1 = builder@;\n            builder.emit_edge(yn, out, Vec::new());"
+    },
+    {
+      "name": "expr-field-select",
+      "file": "expr.rs",
+      "needle": "            let out = builder.alloc_node();\n            builder.emit_edge(bn, out, single_step(Step::Select(Segment::Field(*field_id))));",
+      "replacement": "            let out = builder.alloc_node();\n            builder.emit_edge(bn, out, Vec::new());"
+    },
+    {
+      "name": "actor-for-second-pass",
+      "file": "actor.rs",
+      "needle": "    if awaiting || body_awaited {\n        let _ = lower_stmt(arena, builder, &inner_env, &mut inside, lost_node, body, call_fuel);\n    }",
+      "replacement": "    if false {\n        let _ = lower_stmt(arena, builder, &inner_env, &mut inside, lost_node, body, call_fuel);\n    }"
+    },
+    {
+      "name": "actor-set-pc-edges",
+      "file": "actor.rs",
+      "needle": "            builder.emit_edge(vn, *state_node, wraps);\n            let ghost g_e = builder@;\n            emit_pc_edges(builder, pc, *state_node, field_path);",
+      "replacement": "            builder.emit_edge(vn, *state_node, wraps);\n            let ghost g_e = builder@;"
+    },
+    {
+      "name": "actor-await-ungranted",
+      "file": "actor.rs",
+      "needle": "            if !*granted {\n                builder.record_ungranted(*cap_id);\n            }\n            if *op_request_node >= builder.nodes || *op_port_node >= builder.nodes {",
+      "replacement": "            if false {\n                builder.record_ungranted(*cap_id);\n            }\n            if *op_request_node >= builder.nodes || *op_port_node >= builder.nodes {"
+    },
+    {
+      "name": "actor-store-write-ungranted",
+      "file": "actor.rs",
+      "needle": "        CoreStmt::InvokeStoreWrite {\n            cap_id,\n            req_node,\n            store_node,\n            arg_expr,\n            field_path,\n            granted,\n        } => {\n            if !*granted {\n                builder.record_ungranted(*cap_id);\n            }",
+      "replacement": "        CoreStmt::InvokeStoreWrite {\n            cap_id,\n            req_node,\n            store_node,\n            arg_expr,\n            field_path,\n            granted,\n        } => {\n            if false {\n                builder.record_ungranted(*cap_id);\n            }"
+    },
+    {
+      "name": "actor-store-update-ungranted",
+      "file": "actor.rs",
+      "needle": "        CoreStmt::InvokeStoreUpdate {\n            cap_id,\n            req_node,\n            store_node,\n            cur_expr,\n            val_expr,\n            field_path,\n            granted,\n        } => {\n            if !*granted {\n                builder.record_ungranted(*cap_id);\n            }",
+      "replacement": "        CoreStmt::InvokeStoreUpdate {\n            cap_id,\n            req_node,\n            store_node,\n            cur_expr,\n            val_expr,\n            field_path,\n            granted,\n        } => {\n            if false {\n                builder.record_ungranted(*cap_id);\n            }"
+    },
+    {
+      "name": "actor-await-returns-true",
+      "file": "actor.rs",
+      "needle": "                    graph_extend_preserves_edge(\n                        g_e,\n                        builder@,\n                        an as int,\n                        *op_request_node as int,\n                        Seq::empty(),\n                    );\n                }\n            }\n            true\n        }",
+      "replacement": "                    graph_extend_preserves_edge(\n                        g_e,\n                        builder@,\n                        an as int,\n                        *op_request_node as int,\n                        Seq::empty(),\n                    );\n                }\n            }\n            false\n        }"
+    },
+    {
+      "name": "resolve-option-some-variant",
+      "file": "resolve.rs",
+      "needle": "                if vid == OPTION_SOME_VARIANT {\n                    *inner",
+      "replacement": "                if true {\n                    *inner"
+    },
+    {
+      "name": "resolve-walk-depth-bound",
+      "file": "resolve.rs",
+      "needle": "    if path.len() > types.max_depth {\n        return WalkResult::Err(WalkError::DepthExceeded);\n    }",
+      "replacement": "    if false {\n        return WalkResult::Err(WalkError::DepthExceeded);\n    }"
+    },
+    {
+      "name": "resolve-source-site-match",
+      "file": "resolve.rs",
+      "needle": "                if entry.site_id == *site_id {\n                    let ghost old_seeds = seeds@;",
+      "replacement": "                if true {\n                    let ghost old_seeds = seeds@;"
+    },
+    {
+      "name": "compose-reject-overflow",
+      "file": "compose.rs",
+      "needle": "    if builder.overflow || !builder.ungranted.is_empty() {\n        return false;\n    }",
+      "replacement": "    if false {\n        return false;\n    }"
+    },
+    {
+      "name": "compose-probe-slice-membership",
+      "file": "compose.rs",
+      "needle": "    if probe_node >= builder.nodes || slice.len() != builder.nodes || !slice[probe_node] {\n        return false;\n    }",
+      "replacement": "    if probe_node >= builder.nodes || slice.len() != builder.nodes || false {\n        return false;\n    }"
+    },
+    {
+      "name": "compose-probe-excluded-check",
+      "file": "compose.rs",
+      "needle": "        if compatible(&facts[i].path, probe_path) {\n            return false;\n        }",
+      "replacement": "        if false {\n            return false;\n        }"
+    }
+  ]
+}

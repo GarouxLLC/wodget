@@ -5,11 +5,11 @@
 //! certificate-based graph exclusion (`certificate_excludes_reachable`) into
 //! the executable exclusion checker `verify_lowered_exclusion` and the
 //! end-to-end theorem `end_to_end_flow_exclusion_sound`.
-#[allow(unused_imports)]
+#[cfg(verus_keep_ghost)]
 use crate::actor::*;
 use crate::expr::*;
 use crate::model::*;
-#[allow(unused_imports)]
+#[cfg(verus_keep_ghost)]
 use crate::resolve::*;
 use vstd::prelude::*;
 
@@ -4426,17 +4426,206 @@ pub proof fn equal_envs_covered(
     }
 }
 
+/// Matches a `(node, path)` pair against a `PlaceTable` source entry for `source_ep`.
+pub open spec fn source_endpoint_place_matches(
+    places: &PlaceTable,
+    source_ep: &SourceEndpoint,
+    node: int,
+    path: Seq<Segment>,
+) -> bool {
+    match source_ep {
+        SourceEndpoint::UserInput { site_id } => seed_matches_site(places, *site_id, (node, path)),
+        SourceEndpoint::CapabilityResult {
+            cap_id,
+            port,
+            path: ep_path,
+        } => seed_matches_port(places, *cap_id, *port, ep_path@, (node, path)),
+    }
+}
+
+/// Matches a `(node, path)` pair against a `PlaceTable` sink entry for `sink_ep`
+/// (`CapabilityArgument` across all actors or `HostEffect`).
+pub open spec fn sink_endpoint_place_matches(
+    places: &PlaceTable,
+    sink_ep: &SinkEndpoint,
+    node: int,
+    path: Seq<Segment>,
+) -> bool {
+    match sink_ep {
+        SinkEndpoint::CapabilityArgument {
+            cap_id,
+            path: ep_path,
+        } => probe_matches_request(places, *cap_id, ep_path@, (node, path)),
+        SinkEndpoint::HostEffect { effect_id } => {
+            probe_matches_effect(places, *effect_id, (node, path))
+        }
+    }
+}
+
+/// Initial stores differ only at `PlaceTable` source nodes and paths matching `source_ep`.
+pub open spec fn stores_differ_only_at_source_endpoint(
+    places: &PlaceTable,
+    source_ep: &SourceEndpoint,
+    g: GraphView,
+    s1: Map<int, CoreVal>,
+    s2: Map<int, CoreVal>,
+) -> bool {
+    forall|node: int, p: Seq<Segment>|
+        0 <= node < g.0 && #[trigger] diff_at(store_get(s1, node), store_get(s2, node), p)
+            ==> exists|sp: Seq<Segment>|
+                #[trigger] source_endpoint_place_matches(places, source_ep, node, sp)
+                    && compatible_spec(sp, p)
+}
+
+/// FL-03 bridge: `source_seeds_complete` guarantees every matching `PlaceTable`
+/// source node of `source_ep` appears in `seeds`.
+pub proof fn source_endpoint_place_in_seeds(
+    places: &PlaceTable,
+    types: &TypeTable,
+    source_ep: &SourceEndpoint,
+    seeds: Seq<SeedView>,
+    src_node: int,
+    src_path: Seq<Segment>,
+) -> (seed_idx: int)
+    requires
+        source_seeds_complete(places, types, source_ep, seeds),
+        source_endpoint_place_matches(places, source_ep, src_node, src_path),
+    ensures
+        0 <= seed_idx < seeds.len(),
+        seeds[seed_idx] == (src_node, src_path),
+{
+    match source_ep {
+        SourceEndpoint::UserInput { site_id } => {
+            let i = choose|i: int|
+                0 <= i < places.sites@.len()
+                    && (#[trigger] places.sites@[i]).site_id == *site_id
+                    && (src_node, src_path) == (
+                        places.sites@[i].node as int,
+                        Seq::<Segment>::empty(),
+                    );
+            assert(places.sites@[i].site_id == *site_id);
+            let j = choose|j: int|
+                0 <= j < seeds.len()
+                    && #[trigger] seeds[j] == (
+                        places.sites@[i].node as int,
+                        Seq::<Segment>::empty(),
+                    );
+            j
+        }
+        SourceEndpoint::CapabilityResult {
+            cap_id,
+            port,
+            path: ep_path,
+        } => {
+            let i = choose|i: int|
+                0 <= i < places.ports@.len()
+                    && (#[trigger] places.ports@[i]).cap_id == *cap_id
+                    && places.ports@[i].port == *port
+                    && (src_node, src_path) == (places.ports@[i].node as int, ep_path@);
+            assert(places.ports@[i].cap_id == *cap_id && places.ports@[i].port == *port);
+            let j = choose|j: int|
+                0 <= j < seeds.len()
+                    && #[trigger] seeds[j] == (places.ports@[i].node as int, ep_path@);
+            j
+        }
+    }
+}
+
+/// FL-03 bridge: `sink_probes_complete` guarantees every matching `PlaceTable`
+/// sink node of `sink_ep` appears in `probes`.
+pub proof fn sink_endpoint_place_in_probes(
+    places: &PlaceTable,
+    types: &TypeTable,
+    sink_ep: &SinkEndpoint,
+    probes: Seq<SinkProbeView>,
+    sink_node: int,
+    sink_path: Seq<Segment>,
+) -> (probe_idx: int)
+    requires
+        sink_probes_complete(places, types, sink_ep, probes),
+        sink_endpoint_place_matches(places, sink_ep, sink_node, sink_path),
+    ensures
+        0 <= probe_idx < probes.len(),
+        probes[probe_idx] == (sink_node, sink_path),
+{
+    match sink_ep {
+        SinkEndpoint::CapabilityArgument {
+            cap_id,
+            path: ep_path,
+        } => {
+            let i = choose|i: int|
+                0 <= i < places.requests@.len()
+                    && (#[trigger] places.requests@[i]).cap_id == *cap_id
+                    && (sink_node, sink_path) == (places.requests@[i].node as int, ep_path@);
+            assert(places.requests@[i].cap_id == *cap_id);
+            let j = choose|j: int|
+                0 <= j < probes.len()
+                    && #[trigger] probes[j] == (places.requests@[i].node as int, ep_path@);
+            j
+        }
+        SinkEndpoint::HostEffect { effect_id } => {
+            let i = choose|i: int|
+                0 <= i < places.effects@.len()
+                    && (#[trigger] places.effects@[i]).effect_id == *effect_id
+                    && (sink_node, sink_path) == (
+                        places.effects@[i].node as int,
+                        Seq::<Segment>::empty(),
+                    );
+            assert(places.effects@[i].effect_id == *effect_id);
+            let j = choose|j: int|
+                0 <= j < probes.len()
+                    && #[trigger] probes[j] == (
+                        places.effects@[i].node as int,
+                        Seq::<Segment>::empty(),
+                    );
+            j
+        }
+    }
+}
+
+/// FL-03 bridge: under `source_seeds_complete`, stores differing only at
+/// matching `PlaceTable` source nodes of `source_ep` differ only at `seeds`.
+pub proof fn source_endpoint_diff_implies_seeds_diff(
+    places: &PlaceTable,
+    types: &TypeTable,
+    source_ep: &SourceEndpoint,
+    g: GraphView,
+    seeds: Seq<SeedView>,
+    s1: Map<int, CoreVal>,
+    s2: Map<int, CoreVal>,
+)
+    requires
+        source_seeds_complete(places, types, source_ep, seeds),
+        stores_differ_only_at_source_endpoint(places, source_ep, g, s1, s2),
+    ensures
+        stores_differ_only_at_seeds(g, seeds, s1, s2),
+{
+    assert forall|node: int, p: Seq<Segment>|
+        0 <= node < g.0 && #[trigger] diff_at(store_get(s1, node), store_get(s2, node), p)
+        implies exists|source: int|
+            0 <= source < seeds.len()
+                && (#[trigger] seeds[source]).0 == node
+                && compatible_spec(seeds[source].1, p) by {
+        let sp = choose|sp: Seq<Segment>|
+            #[trigger] source_endpoint_place_matches(places, source_ep, node, sp)
+                && compatible_spec(sp, p);
+        let source = source_endpoint_place_in_seeds(places, types, source_ep, seeds, node, sp);
+        assert(seeds[source] == (node, sp));
+    }
+}
+
 /// `FS-01` End-to-End Flow-Exclusion Composition Theorem:
 ///
 /// Combining sound expression lowering (`FL-01`), sound statement lowering
 /// (`FL-02`), complete source/sink endpoint resolution (`FL-03`), and verified
-/// graph-certificate exclusion (`certificate_excludes_reachable`), whenever
-/// `verify_lowered_exclusion` accepts a lowered actor program for a resolved
-/// source/sink rule:
-/// 1. NO source-to-sink derivation exists in the lowered flow graph; AND
-/// 2. NO modeled single-actor `vm_core` input difference at the resolved source
-///    can produce an observable difference at the resolved sink probe (modulo
-///    runtime traps).
+/// graph-certificate exclusion (`certificate_excludes_reachable`) across ALL
+/// resolved sink probes:
+/// 1. For EVERY matching `PlaceTable` sink node of `sink_ep` (`CapabilityArgument`
+///    across all actors or `HostEffect`), NO lowered derivation reaches it from
+///    ANY matching `PlaceTable` source node of `source_ep`; AND
+/// 2. NO modeled single-actor `vm_core` output difference occurs at ANY matching
+///    sink node of `sink_ep` under initial stores differing only at matching
+///    `PlaceTable` source nodes of `source_ep` (modulo runtime traps).
 #[allow(clippy::too_many_arguments)]
 pub proof fn end_to_end_flow_exclusion_sound(
     arena: &StmtArena,
@@ -4456,76 +4645,146 @@ pub proof fn end_to_end_flow_exclusion_sound(
     lost_node: int,
     stmt_id: int,
     call_fuel: nat,
-    probe_idx: int,
     ops: VmOps,
     s1: VmState,
     s2: VmState,
     env: Map<usize, CoreVal>,
 )
     requires
-        // FL-03: complete source & sink resolution
+        // FL-03: complete source & sink resolution against `PlaceTable` and `TypeTable`
         source_seeds_complete(places, types, source_ep, seeds),
         sink_probes_complete(places, types, sink_ep, probes),
-        0 <= probe_idx < probes.len(),
         // FL-01 + FL-02: sound lowering without overflow/ungranted
         stmt_lowered(arena, g, env_nodes, entry_pc, exit_pc, lost_node, stmt_id, call_fuel),
-        // Verified certificate exclusion at the resolved sink probe
+        // Verified certificate exclusion at EVERY resolved sink probe
         slice_closed(g, roots, slice),
         solution_closed(g, seeds, slice, held),
-        0 <= probes[probe_idx].0 < g.0,
-        slice[probes[probe_idx].0],
-        excluded_spec(held, probes[probe_idx].0, probes[probe_idx].1),
-        // Two initial vm_core states differing only at resolved source seeds
+        forall|pi: int|
+            0 <= pi < probes.len() ==> {
+                let p = #[trigger] probes[pi];
+                0 <= p.0 < g.0 && slice[p.0] && excluded_spec(held, p.0, p.1)
+            },
+        // Two initial vm_core states differing only at matching PlaceTable source nodes of `source_ep`
         !s1.trapped && !s2.trapped,
-        stores_differ_only_at_seeds(g, seeds, s1.store, s2.store),
+        stores_differ_only_at_source_endpoint(places, source_ep, g, s1.store, s2.store),
     ensures
-        // (1) Zero graph derivation from any resolved source seed to the sink probe
-        forall|source: int, f: FactView|
-            #[trigger] reachable(g, seeds, source, probes[probe_idx].0, f) ==> !compatible_spec(
+        // (1) For every matching PlaceTable sink node of `sink_ep`, zero lowered graph
+        //     derivation from any resolved source seed reaches it compatibly.
+        forall|sink_node: int, sink_path: Seq<Segment>, source: int, f: FactView|
+            #[trigger] sink_endpoint_place_matches(places, sink_ep, sink_node, sink_path)
+                && #[trigger] reachable(g, seeds, source, sink_node, f) ==> !compatible_spec(
                 f.1,
-                probes[probe_idx].1,
+                sink_path,
             ),
-        // (2) Zero observable vm_core difference at the resolved sink probe (modulo traps)
+        // (2) For every matching PlaceTable source node of `source_ep` and every
+        //     matching PlaceTable sink node of `sink_ep`, a resolved seed covers that
+        //     source node and zero lowered derivation from it reaches that sink compatibly.
+        forall|src_node: int, src_path: Seq<Segment>, sink_node: int, sink_path: Seq<Segment>|
+            #[trigger] source_endpoint_place_matches(places, source_ep, src_node, src_path)
+                && #[trigger] sink_endpoint_place_matches(places, sink_ep, sink_node, sink_path)
+                ==> exists|source: int|
+                    0 <= source < seeds.len()
+                        && seeds[source] == (src_node, src_path)
+                        && forall|f: FactView|
+                            #[trigger] reachable(g, seeds, source, sink_node, f)
+                                ==> !compatible_spec(f.1, sink_path),
+        // (3) For every matching PlaceTable sink node of `sink_ep` (`CapabilityArgument`
+        //     across all actors or `HostEffect`), zero observable vm_core output
+        //     difference occurs under initial stores differing only at matching
+        //     PlaceTable source nodes of `source_ep` (modulo traps).
         ({
             let out1 = exec_vm_stmt(arena, ops, s1, env, lost_node, stmt_id, call_fuel);
             let out2 = exec_vm_stmt(arena, ops, s2, env, lost_node, stmt_id, call_fuel);
-            (!out1.trapped && !out2.trapped) ==> !diff_at(
-                store_get(out1.store, probes[probe_idx].0),
-                store_get(out2.store, probes[probe_idx].0),
-                probes[probe_idx].1,
-            )
+            (!out1.trapped && !out2.trapped) ==> forall|sink_node: int, sink_path: Seq<Segment>|
+                #[trigger] sink_endpoint_place_matches(places, sink_ep, sink_node, sink_path)
+                    ==> !diff_at(
+                        store_get(out1.store, sink_node),
+                        store_get(out2.store, sink_node),
+                        sink_path,
+                    )
         }),
 {
-    let probe_node = probes[probe_idx].0;
-    let probe_path = probes[probe_idx].1;
-    // Step 1: Certificate exclusion rules out all reachable derivations to the probe.
-    certificate_excludes_reachable(g, seeds, roots, slice, held, probe_node, probe_path);
-    // Step 2: Initial seed differences & identical locals are covered in the graph.
+    // Step 1: Certificate exclusion + FL-03 `sink_probes_complete` rules out all
+    // reachable derivations to EVERY matching PlaceTable sink node of `sink_ep`.
+    assert forall|sink_node: int, sink_path: Seq<Segment>, source: int, f: FactView|
+        #[trigger] sink_endpoint_place_matches(places, sink_ep, sink_node, sink_path)
+            && #[trigger] reachable(g, seeds, source, sink_node, f) implies !compatible_spec(
+        f.1,
+        sink_path,
+    ) by {
+        let pi = sink_endpoint_place_in_probes(places, types, sink_ep, probes, sink_node, sink_path);
+        assert(probes[pi] == (sink_node, sink_path));
+        certificate_excludes_reachable(g, seeds, roots, slice, held, sink_node, sink_path);
+    }
+
+    // Step 2: FL-03 `source_seeds_complete` + Step 1 connect EVERY matching
+    // PlaceTable source node of `source_ep` to EVERY matching sink node of `sink_ep`.
+    assert forall|src_node: int, src_path: Seq<Segment>, sink_node: int, sink_path: Seq<Segment>|
+        #[trigger] source_endpoint_place_matches(places, source_ep, src_node, src_path)
+            && #[trigger] sink_endpoint_place_matches(places, sink_ep, sink_node, sink_path) implies
+        exists|source: int|
+            0 <= source < seeds.len()
+                && seeds[source] == (src_node, src_path)
+                && forall|f: FactView|
+                    #[trigger] reachable(g, seeds, source, sink_node, f) ==> !compatible_spec(
+                        f.1,
+                        sink_path,
+                    ) by {
+        let source = source_endpoint_place_in_seeds(
+            places, types, source_ep, seeds, src_node, src_path,
+        );
+        assert(seeds[source] == (src_node, src_path));
+        let pi = sink_endpoint_place_in_probes(places, types, sink_ep, probes, sink_node, sink_path);
+        assert(probes[pi] == (sink_node, sink_path));
+        certificate_excludes_reachable(g, seeds, roots, slice, held, sink_node, sink_path);
+    }
+
+    // Step 3: FL-03 `source_seeds_complete` lifts endpoint-level initial store
+    // differences to seed-level initial graph coverage.
+    source_endpoint_diff_implies_seeds_diff(
+        places, types, source_ep, g, seeds, s1.store, s2.store,
+    );
     seeds_cover_initial_stores(g, seeds, s1.store, s2.store);
     equal_envs_covered(g, seeds, env_nodes, env);
-    // Step 3: FL-01 + FL-02 relational vm_core execution preserves graph coverage.
+
+    // Step 4: FL-01 + FL-02 relational vm_core execution preserves graph coverage.
     exec_vm_stmt_preserves_coverage(
         arena, g, seeds, ops, s1, s2, env_nodes, env, env, entry_pc, exit_pc, lost_node, stmt_id,
         call_fuel,
     );
     let out1 = exec_vm_stmt(arena, ops, s1, env, lost_node, stmt_id, call_fuel);
     let out2 = exec_vm_stmt(arena, ops, s2, env, lost_node, stmt_id, call_fuel);
-    // Step 4: Contrapositive — if probe differed, a compatible reachable fact would exist!
+
+    // Step 5: Contrapositive across ALL matching PlaceTable sink nodes of `sink_ep`.
     if !out1.trapped && !out2.trapped {
-        if diff_at(store_get(out1.store, probe_node), store_get(out2.store, probe_node), probe_path)
-        {
-            assert(node_covered(
-                g,
-                seeds,
-                probe_node,
-                store_get(out1.store, probe_node),
-                store_get(out2.store, probe_node),
-            ));
-            let (source, f) = choose|source: int, f: FactView|
-                0 <= source < seeds.len()
-                    && #[trigger] reachable(g, seeds, source, probe_node, f)
-                    && compatible_spec(f.1, probe_path);
-            assert(!compatible_spec(f.1, probe_path));
+        assert forall|sink_node: int, sink_path: Seq<Segment>|
+            #[trigger] sink_endpoint_place_matches(places, sink_ep, sink_node, sink_path) implies
+            !diff_at(
+                store_get(out1.store, sink_node),
+                store_get(out2.store, sink_node),
+                sink_path,
+            ) by {
+            let pi = sink_endpoint_place_in_probes(
+                places, types, sink_ep, probes, sink_node, sink_path,
+            );
+            assert(probes[pi] == (sink_node, sink_path));
+            assert(0 <= sink_node < g.0);
+            if diff_at(store_get(out1.store, sink_node), store_get(out2.store, sink_node), sink_path)
+            {
+                assert(node_covered(
+                    g,
+                    seeds,
+                    sink_node,
+                    store_get(out1.store, sink_node),
+                    store_get(out2.store, sink_node),
+                ));
+                let (source, f) = choose|source: int, f: FactView|
+                    0 <= source < seeds.len()
+                        && #[trigger] reachable(g, seeds, source, sink_node, f)
+                        && compatible_spec(f.1, sink_path);
+                certificate_excludes_reachable(g, seeds, roots, slice, held, sink_node, sink_path);
+                assert(!compatible_spec(f.1, sink_path));
+            }
         }
     }
 }

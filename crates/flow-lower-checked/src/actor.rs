@@ -378,6 +378,113 @@ pub fn emit_pc_edges(
 
 // --- Static awaits, write targets, and declarative `stmt_lowered` ---
 
+pub open spec fn ungranted_set(u: Seq<usize>) -> Set<usize> {
+    u.to_set()
+}
+
+pub proof fn ungranted_extends_subset(u1: Seq<usize>, u2: Seq<usize>)
+    requires
+        ungranted_extends(u1, u2),
+    ensures
+        ungranted_set(u1).subset_of(ungranted_set(u2)),
+{
+    assert forall|x: usize| #[trigger] ungranted_set(u1).contains(x) implies ungranted_set(
+        u2,
+    ).contains(x) by {
+        let i = choose|i: int| 0 <= i < u1.len() && u1[i] == x;
+        assert(u2[i] == u1[i]);
+    }
+}
+
+pub proof fn ungranted_set_contains_last(u: Seq<usize>)
+    requires
+        u.len() > 0,
+    ensures
+        ungranted_set(u).contains(u.last()),
+{
+    let last_idx = u.len() - 1;
+    assert(u[last_idx] == u.last());
+}
+
+pub open spec fn stmt_ungranted_caps(arena: &StmtArena, stmt_id: int) -> Set<usize>
+    decreases stmt_id,
+{
+    if stmt_id < 0 || stmt_id >= arena.stmts@.len() {
+        Set::empty()
+    } else {
+        match arena.stmts@[stmt_id] {
+            CoreStmt::Seq(stmts) => seq_ungranted_caps(arena, stmts@, stmt_id),
+            CoreStmt::If { yes, no, .. } => {
+                let sy = if (yes as int) < stmt_id {
+                    stmt_ungranted_caps(arena, yes as int)
+                } else {
+                    Set::empty()
+                };
+                let sn = if (no as int) < stmt_id {
+                    stmt_ungranted_caps(arena, no as int)
+                } else {
+                    Set::empty()
+                };
+                sy.union(sn)
+            }
+            CoreStmt::Match { body, fallback, .. } => {
+                let sb = if (body as int) < stmt_id {
+                    stmt_ungranted_caps(arena, body as int)
+                } else {
+                    Set::empty()
+                };
+                let sf = if (fallback as int) < stmt_id {
+                    stmt_ungranted_caps(arena, fallback as int)
+                } else {
+                    Set::empty()
+                };
+                sb.union(sf)
+            }
+            CoreStmt::For { body, .. } => {
+                if (body as int) < stmt_id {
+                    stmt_ungranted_caps(arena, body as int)
+                } else {
+                    Set::empty()
+                }
+            }
+            CoreStmt::Await { cap_id, granted, .. }
+            | CoreStmt::InvokeStoreWrite { cap_id, granted, .. }
+            | CoreStmt::InvokeStoreUpdate { cap_id, granted, .. }
+            | CoreStmt::Invalidate { cap_id, granted, .. } => {
+                if !granted {
+                    Set::empty().insert(cap_id)
+                } else {
+                    Set::empty()
+                }
+            }
+            CoreStmt::Set { .. }
+            | CoreStmt::Update { .. }
+            | CoreStmt::Derived { .. }
+            | CoreStmt::UnknownWrite { .. } => Set::empty(),
+        }
+    }
+}
+
+pub open spec fn seq_ungranted_caps(
+    arena: &StmtArena,
+    stmts: Seq<usize>,
+    parent_id: int,
+) -> Set<usize>
+    decreases parent_id, stmts.len(),
+{
+    if stmts.len() == 0 {
+        Set::empty()
+    } else {
+        let prev = seq_ungranted_caps(arena, stmts.drop_last(), parent_id);
+        let last = stmts.last();
+        if (last as int) < parent_id {
+            prev.union(stmt_ungranted_caps(arena, last as int))
+        } else {
+            prev
+        }
+    }
+}
+
 pub open spec fn stmt_static_awaits(arena: &StmtArena, stmt_id: int) -> Set<int>
     decreases stmt_id,
 {
@@ -736,7 +843,7 @@ pub open spec fn stmt_lowered(
                     body as int,
                     call_fuel,
                 )
-                && (if awaiting {
+                && (if awaiting || !stmt_static_awaits(arena, body as int).is_empty() {
                     stmt_lowered(
                         arena,
                         g,
@@ -1122,7 +1229,7 @@ pub proof fn stmt_lowered_mono(
                         body as int,
                         call_fuel,
                     )
-                    && (if awaiting {
+                    && (if awaiting || !stmt_static_awaits(arena, body as int).is_empty() {
                         stmt_lowered(
                             arena,
                             g1,
@@ -1164,7 +1271,7 @@ pub proof fn stmt_lowered_mono(
                 body as int,
                 call_fuel,
             );
-            if awaiting || exit_pc != pass1_pc {
+            if awaiting || !stmt_static_awaits(arena, body as int).is_empty() || exit_pc != pass1_pc {
                 stmt_lowered_mono(
                     arena,
                     g1,
@@ -1350,11 +1457,19 @@ fn lower_seq(
             stmt_id as int,
             call_fuel as nat,
         ),
+        !final(builder).overflow ==> stmt_ungranted_caps(arena, stmt_id as int).subset_of(
+            ungranted_set(final(builder).ungranted@),
+        ),
+        !final(builder).overflow && !stmt_static_awaits(arena, stmt_id as int).is_empty()
+            ==> awaited,
     decreases stmt_id, 0nat,
 {
     let mut any_awaited = false;
     let ghost mut pcs: Seq<Set<int>> = seq![pc_set(pc@)];
     let mut i = 0;
+    proof {
+        assert(stmts@.take(0) =~= Seq::<usize>::empty());
+    }
     while i < stmts.len()
         invariant
             i <= stmts.len(),
@@ -1370,6 +1485,16 @@ fn lower_seq(
             pcs.len() == i + 1,
             pcs[0] == pc_set(old(pc)@),
             pcs.last() == pc_set(pc@),
+            !builder.overflow ==> seq_ungranted_caps(
+                arena,
+                stmts@.take(i as int),
+                stmt_id as int,
+            ).subset_of(ungranted_set(builder.ungranted@)),
+            !builder.overflow && !seq_static_awaits(
+                arena,
+                stmts@.take(i as int),
+                stmt_id as int,
+            ).is_empty() ==> any_awaited,
             !builder.overflow ==> forall|j: int|
                 0 <= j < i ==> {
                     let sid = #[trigger] stmts@[j];
@@ -1391,6 +1516,7 @@ fn lower_seq(
             builder.overflow = true;
             return any_awaited;
         }
+        let ghost overflow_before = builder.overflow;
         let ghost g_before = builder@;
         let ghost u_before = builder.ungranted@;
         let ghost pc_before = pc_set(pc@);
@@ -1405,6 +1531,24 @@ fn lower_seq(
             assert(pcs[0] == old_pcs[0]);
             assert(pcs.last() == pc_set(pc@));
             if !builder.overflow {
+                assert(!overflow_before);
+                let prefix = stmts@.take(i as int);
+                let next_prefix = stmts@.take(i as int + 1);
+                assert(next_prefix.drop_last() =~= prefix);
+                assert(next_prefix.last() == sid);
+                ungranted_extends_subset(u_before, builder.ungranted@);
+                if !seq_static_awaits(arena, next_prefix, stmt_id as int).is_empty() {
+                    let x = seq_static_awaits(arena, next_prefix, stmt_id as int).choose();
+                    if seq_static_awaits(arena, prefix, stmt_id as int).contains(x) {
+                        assert(!seq_static_awaits(arena, prefix, stmt_id as int).is_empty());
+                        assert(any_awaited);
+                    } else {
+                        assert(stmt_static_awaits(arena, sid as int).contains(x));
+                        assert(!stmt_static_awaits(arena, sid as int).is_empty());
+                        assert(child_awaited);
+                        assert(any_awaited);
+                    }
+                }
                 assert forall|j: int| 0 <= j < i + 1 implies {
                     let s = #[trigger] stmts@[j];
                     (s as int) < stmt_id && stmt_lowered(
@@ -1442,6 +1586,7 @@ fn lower_seq(
     }
     proof {
         if !builder.overflow {
+            assert(stmts@.take(stmts.len() as int) =~= stmts@);
             assert(pcs[0] == pc_set(old(pc)@));
             assert(pcs.last() == pc_set(pc@));
         }
@@ -1489,6 +1634,11 @@ fn lower_for(
             stmt_id as int,
             call_fuel as nat,
         ),
+        !final(builder).overflow ==> stmt_ungranted_caps(arena, stmt_id as int).subset_of(
+            ungranted_set(final(builder).ungranted@),
+        ),
+        !final(builder).overflow && !stmt_static_awaits(arena, stmt_id as int).is_empty()
+            ==> awaited,
     decreases stmt_id, 0nat,
 {
     if body >= stmt_id {
@@ -1511,6 +1661,7 @@ fn lower_for(
     let ghost u_before_p1 = builder.ungranted@;
     // Pass 1: lower `body` under `entry_pc ∪ {items_n}`, collecting post-iteration `pc`.
     let body_awaited = lower_stmt(arena, builder, &inner_env, &mut inside, lost_node, body, call_fuel);
+    let ghost overflow_after_p1 = builder.overflow;
     let ghost g_p1 = builder@;
     let ghost pass1_pc = pc_set(inside@);
     let ghost u_after_p1 = builder.ungranted@;
@@ -1523,6 +1674,11 @@ fn lower_for(
         ungranted_extends_trans(old(builder).ungranted@, u_before_p1, u_after_p1);
         ungranted_extends_trans(old(builder).ungranted@, u_after_p1, builder.ungranted@);
         if !builder.overflow {
+            assert(!overflow_after_p1);
+            ungranted_extends_subset(u_after_p1, builder.ungranted@);
+            if !stmt_static_awaits(arena, body as int).is_empty() {
+                assert(body_awaited);
+            }
             graph_extends_trans(g_items, g_e1, g_p1);
             graph_extends_trans(g_items, g_p1, builder@);
             graph_extends_trans(g_e1, g_p1, builder@);
@@ -1592,6 +1748,11 @@ pub fn lower_stmt(
             stmt_id as int,
             call_fuel as nat,
         ),
+        !final(builder).overflow ==> stmt_ungranted_caps(arena, stmt_id as int).subset_of(
+            ungranted_set(final(builder).ungranted@),
+        ),
+        !final(builder).overflow && !stmt_static_awaits(arena, stmt_id as int).is_empty()
+            ==> awaited,
     decreases stmt_id, 1nat,
 {
     if builder.overflow || stmt_id >= arena.stmts.len() || lost_node >= builder.nodes {
@@ -1707,6 +1868,7 @@ pub fn lower_stmt(
             let ghost branch_entry = pc_set(yes_pc@);
             let ghost u_before_y = builder.ungranted@;
             let ay = lower_stmt(arena, builder, env, &mut yes_pc, lost_node, *yes, call_fuel);
+            let ghost overflow_after_y = builder.overflow;
             let ghost g_y = builder@;
             let ghost y_exit = pc_set(yes_pc@);
             let ghost u_after_y = builder.ungranted@;
@@ -1719,6 +1881,19 @@ pub fn lower_stmt(
                 ungranted_extends_trans(old(builder).ungranted@, u_before_y, u_after_y);
                 ungranted_extends_trans(old(builder).ungranted@, u_after_y, builder.ungranted@);
                 if !builder.overflow {
+                    assert(!overflow_after_y);
+                    ungranted_extends_subset(u_after_y, builder.ungranted@);
+                    if !stmt_static_awaits(arena, stmt_id as int).is_empty() {
+                        let x = stmt_static_awaits(arena, stmt_id as int).choose();
+                        if stmt_static_awaits(arena, *yes as int).contains(x) {
+                            assert(!stmt_static_awaits(arena, *yes as int).is_empty());
+                            assert(ay);
+                        } else {
+                            assert(stmt_static_awaits(arena, *no as int).contains(x));
+                            assert(!stmt_static_awaits(arena, *no as int).is_empty());
+                            assert(an);
+                        }
+                    }
                     graph_extends_trans(g_c, g_y, g_n);
                     expr_lowered_mono(
                         &arena.exprs,
@@ -1775,6 +1950,7 @@ pub fn lower_stmt(
             let ghost branch_entry = pc_set(arm_pc@);
             let ghost u_before_a = builder.ungranted@;
             let aa = lower_stmt(arena, builder, &arm_env, &mut arm_pc, lost_node, *body, call_fuel);
+            let ghost overflow_after_a = builder.overflow;
             let ghost g_a = builder@;
             let ghost a_exit = pc_set(arm_pc@);
             let ghost u_after_a = builder.ungranted@;
@@ -1787,6 +1963,19 @@ pub fn lower_stmt(
                 ungranted_extends_trans(old(builder).ungranted@, u_before_a, u_after_a);
                 ungranted_extends_trans(old(builder).ungranted@, u_after_a, builder.ungranted@);
                 if !builder.overflow {
+                    assert(!overflow_after_a);
+                    ungranted_extends_subset(u_after_a, builder.ungranted@);
+                    if !stmt_static_awaits(arena, stmt_id as int).is_empty() {
+                        let x = stmt_static_awaits(arena, stmt_id as int).choose();
+                        if stmt_static_awaits(arena, *body as int).contains(x) {
+                            assert(!stmt_static_awaits(arena, *body as int).is_empty());
+                            assert(aa);
+                        } else {
+                            assert(stmt_static_awaits(arena, *fallback as int).contains(x));
+                            assert(!stmt_static_awaits(arena, *fallback as int).is_empty());
+                            assert(af);
+                        }
+                    }
                     graph_extends_trans(g_s, g_p, g_a);
                     graph_extends_trans(g_s, g_a, g_f);
                     graph_extends_trans(g_p, g_a, g_f);
@@ -1856,6 +2045,7 @@ pub fn lower_stmt(
                 builder.overflow = true;
                 return true;
             }
+            let ghost u_rec = builder.ungranted@;
             let an = lower_expr(&arena.exprs, builder, env, *arg_expr, call_fuel);
             let ghost g_a = builder@;
             builder.emit_edge(an, *op_request_node, Vec::new());
@@ -1865,6 +2055,11 @@ pub fn lower_stmt(
             push_pc_unique(pc, *op_port_node);
             proof {
                 if !builder.overflow {
+                    if !*granted {
+                        ungranted_set_contains_last(u_rec);
+                        assert(builder.ungranted@ == u_rec);
+                        assert(ungranted_set(builder.ungranted@).contains(*cap_id));
+                    }
                     graph_extends_trans(g_a, g_e, builder@);
                     expr_lowered_mono(
                         &arena.exprs,
@@ -1901,6 +2096,7 @@ pub fn lower_stmt(
                 builder.overflow = true;
                 return false;
             }
+            let ghost u_rec = builder.ungranted@;
             let an = lower_expr(&arena.exprs, builder, env, *arg_expr, call_fuel);
             let ghost g_a = builder@;
             builder.emit_edge(an, *req_node, Vec::new());
@@ -1914,6 +2110,11 @@ pub fn lower_stmt(
             emit_pc_edges(builder, pc, *store_node, field_path);
             proof {
                 if !builder.overflow {
+                    if !*granted {
+                        ungranted_set_contains_last(u_rec);
+                        assert(builder.ungranted@ == u_rec);
+                        assert(ungranted_set(builder.ungranted@).contains(*cap_id));
+                    }
                     graph_extends_trans(g_a, g_e1, g_e2);
                     graph_extends_trans(g_a, g_e2, g_p1);
                     graph_extends_trans(g_a, g_p1, builder@);
@@ -1964,6 +2165,7 @@ pub fn lower_stmt(
                 builder.overflow = true;
                 return false;
             }
+            let ghost u_rec = builder.ungranted@;
             let cn = lower_expr(&arena.exprs, builder, env, *cur_expr, call_fuel);
             let ghost g_c = builder@;
             let vn = lower_expr(&arena.exprs, builder, env, *val_expr, call_fuel);
@@ -1981,6 +2183,11 @@ pub fn lower_stmt(
             emit_pc_edges(builder, pc, *store_node, field_path);
             proof {
                 if !builder.overflow {
+                    if !*granted {
+                        ungranted_set_contains_last(u_rec);
+                        assert(builder.ungranted@ == u_rec);
+                        assert(ungranted_set(builder.ungranted@).contains(*cap_id));
+                    }
                     graph_extends_trans(g_c, g_v, g_e1);
                     graph_extends_trans(g_c, g_e1, g_e2);
                     graph_extends_trans(g_c, g_e2, g_e3);
@@ -2053,6 +2260,7 @@ pub fn lower_stmt(
                 builder.overflow = true;
                 return true;
             }
+            let ghost u_rec = builder.ungranted@;
             builder.emit_edge(*op_port_node, *target_req_node, single_step(Step::Control));
             let ghost g_e = builder@;
             let empty_path: Vec<usize> = Vec::new();
@@ -2060,6 +2268,11 @@ pub fn lower_stmt(
             push_pc_unique(pc, *op_port_node);
             proof {
                 if !builder.overflow {
+                    if !*granted {
+                        ungranted_set_contains_last(u_rec);
+                        assert(builder.ungranted@ == u_rec);
+                        assert(ungranted_set(builder.ungranted@).contains(*cap_id));
+                    }
                     graph_extend_preserves_edge(
                         g_e,
                         builder@,
@@ -2345,7 +2558,7 @@ pub proof fn stmt_lowered_covers_entry_pc_to_all_writes(
                         body as int,
                         call_fuel,
                     )
-                    && (if awaiting {
+                    && (if awaiting || !stmt_static_awaits(arena, body as int).is_empty() {
                         stmt_lowered(
                             arena,
                             g,
@@ -2659,7 +2872,7 @@ pub proof fn stmt_lowered_collects_static_awaits(
                         body as int,
                         call_fuel,
                     )
-                    && (if awaiting {
+                    && (if awaiting || !stmt_static_awaits(arena, body as int).is_empty() {
                         stmt_lowered(
                             arena,
                             g,
