@@ -17674,3 +17674,65 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         "runPreHydrationContextCheck must call clearSwapTemplates(domPrefix) alongside clearReplayScripts(domPrefix)"
     );
 }
+
+#[test]
+fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_oxc() {
+    let raw_shell = wodget::backends::wasm::dom_shell::emit_all_unminified();
+    let shell = strip_js_comments(&raw_shell);
+
+    // 1. Parse unminified dom-shell.mjs with oxc_parser with zero errors.
+    let alloc_raw = oxc_allocator::Allocator::default();
+    let parsed_raw =
+        oxc_parser::Parser::new(&alloc_raw, &raw_shell, oxc_span::SourceType::mjs()).parse();
+    assert!(
+        parsed_raw.errors.is_empty(),
+        "unminified dom-shell.mjs must parse cleanly with oxc: {:?}",
+        parsed_raw.errors
+    );
+
+    // 2. Minify via emit_all() and verify minified output also parses cleanly with oxc.
+    let minified = wodget::backends::wasm::dom_shell::emit_all();
+    assert!(!minified.is_empty());
+    let alloc_min = oxc_allocator::Allocator::default();
+    let parsed_min =
+        oxc_parser::Parser::new(&alloc_min, &minified, oxc_span::SourceType::mjs()).parse();
+    assert!(
+        parsed_min.errors.is_empty(),
+        "minified dom-shell.mjs must parse cleanly with oxc: {:?}",
+        parsed_min.errors
+    );
+
+    // 3. Verify evaluateNeutralResponse delegates to brokerEx.broker_evaluate_neutral_response
+    //    when exported, and retains deterministic JS fallback for legacy broker binaries.
+    let eval_start = shell
+        .find("function evaluateNeutralResponseViaBroker(")
+        .expect("evaluateNeutralResponseViaBroker");
+    let eval_end = shell[eval_start..]
+        .find("function evaluateNeutralStreamStart(")
+        .expect("end of evaluateNeutralResponse");
+    let eval_section = &shell[eval_start..eval_start + eval_end];
+
+    assert!(
+        eval_section.contains("typeof brokerEx.broker_evaluate_neutral_response === 'function'"),
+        "evaluateNeutralResponse must feature-detect brokerEx.broker_evaluate_neutral_response"
+    );
+    assert!(
+        eval_section
+            .contains("callWasm(brokerEx, 'broker', 'broker_evaluate_neutral_response', w.out())"),
+        "evaluateNeutralResponseViaBroker must invoke broker_evaluate_neutral_response via callWasm"
+    );
+    assert!(
+        eval_section.contains("brRes.out.length !== 7"),
+        "evaluateNeutralResponseViaBroker must validate exact 7-byte broker output buffer"
+    );
+    assert!(
+        eval_section.contains("if (matches.length !== 1)")
+            && eval_section
+                .contains("matchesNeutralCompletion(rule, completionKind, completionPayload)"),
+        "evaluateNeutralResponse must preserve legacy deterministic JS fallback when export is absent"
+    );
+    assert!(
+        minified.contains("broker_evaluate_neutral_response"),
+        "minified dom-shell.mjs must retain broker_evaluate_neutral_response export call"
+    );
+}

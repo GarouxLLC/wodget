@@ -1,5 +1,15 @@
 use std::sync::Mutex;
 
+use actor_broker_checked::{
+    credentials::{DeclaredCredHeader, SuppliedCredHeader},
+    host_ops::{HostOpGrant, HostOpPolicy},
+    neutral_response::{
+        CompletionSpec, CompletionTag, HeaderMatch, NeutralRule, ObservedCompletion,
+        ObservedResponse, OpKind, TransportError, Verdict as NeutralVerdict,
+    },
+    relay::RelayEdge,
+    surfaces::{DomOpKind, NodeOwnership, SlotEntry},
+};
 use fetch_boundary_checked::{
     authority::{Atom, Handle, Owner},
     dispatch::{Current, Field, FieldRule, Invocation, Lookup, Plan, Request},
@@ -7,9 +17,12 @@ use fetch_boundary_checked::{
     mediation::{Command, Frame, Observation},
 };
 use fetch_broker_wasm::{
-    Broker, broker_abi_version, broker_admit_dispatch, broker_check_data, broker_check_plan,
-    broker_execute_trace, broker_frame_count, broker_init, broker_input_ptr, broker_output_len,
-    broker_output_ptr, broker_reset, broker_step, wire,
+    Broker, broker_abi_version, broker_admit_capability_pin, broker_admit_dispatch,
+    broker_admit_dom_op, broker_admit_host_op, broker_check_data, broker_check_plan,
+    broker_check_relay_coverage, broker_evaluate_neutral_response, broker_execute_trace,
+    broker_frame_count, broker_init, broker_input_ptr, broker_output_len, broker_output_ptr,
+    broker_reset, broker_step, broker_validate_credentials, broker_validate_slot_table, unified,
+    wire,
 };
 
 static FFI_LOCK: Mutex<()> = Mutex::new(());
@@ -2302,4 +2315,951 @@ fn fm05_wire_try_encoders_reject_over_limit_vectors_and_bytes_with_rollback() {
     );
     assert_eq!(wire::try_encode_frame(&mut ok_buf, &ok_capture), Ok(()));
     assert!(wire::decode_frame(&ok_buf).is_ok());
+}
+
+// ===========================================================================
+// Unified Verified Broker WASM Tests (`actor-broker-checked`: FM-06..08, AI-02..06)
+// ===========================================================================
+
+fn ffi_call_with_bytes(data: &[u8], f: extern "C" fn(u32) -> i32) -> (i32, Vec<u8>) {
+    let len = u32::try_from(data.len()).unwrap();
+    let ptr = broker_input_ptr(len);
+    if !data.is_empty() {
+        assert_ne!(ptr, 0);
+        // SAFETY: `broker_input_ptr(len)` reserves at least `len` writable bytes in the
+        // global broker input buffer while the caller holds `FFI_LOCK`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+        }
+    }
+    let rc = f(len);
+    let out_len = broker_output_len() as usize;
+    let out_ptr = broker_output_ptr();
+    let out = if out_len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: `broker_output_ptr()` points to `broker_output_len()` valid output bytes
+        // while the caller holds `FFI_LOCK`.
+        unsafe { std::slice::from_raw_parts(out_ptr as *const u8, out_len).to_vec() }
+    };
+    (rc, out)
+}
+
+fn hex64(ch: u8) -> Vec<u8> {
+    vec![ch; 64]
+}
+
+fn sample_neutral_rule(
+    status: u16,
+    verdict: NeutralVerdict,
+    comp_tag: CompletionTag,
+    variant: Option<&[u8]>,
+    code: &[u8],
+) -> NeutralRule {
+    NeutralRule {
+        status,
+        has_body_hash: false,
+        body_hash: Vec::new(),
+        headers: vec![HeaderMatch {
+            name: b"content-type".to_vec(),
+            value: b"application/json".to_vec(),
+        }],
+        verdict,
+        completion: CompletionSpec {
+            tag: comp_tag,
+            has_variant: variant.is_some(),
+            variant: variant.map(<[u8]>::to_vec).unwrap_or_default(),
+            code: code.to_vec(),
+        },
+    }
+}
+
+fn sample_observed_resp(status: u16) -> ObservedResponse {
+    ObservedResponse {
+        status,
+        has_body_hash: false,
+        body_hash: Vec::new(),
+        headers: vec![HeaderMatch {
+            name: b"content-type".to_vec(),
+            value: b"application/json".to_vec(),
+        }],
+    }
+}
+
+#[test]
+fn unified_fm06_neutral_response_and_mutation_settlement_via_c_abi() {
+    let _guard = FFI_LOCK.lock().unwrap();
+    assert_eq!(broker_abi_version(), 1);
+
+    let rules = vec![
+        sample_neutral_rule(
+            200,
+            NeutralVerdict::Applied,
+            CompletionTag::Ok,
+            Some(b"Created"),
+            b"",
+        ),
+        sample_neutral_rule(
+            409,
+            NeutralVerdict::NotApplied,
+            CompletionTag::Failed,
+            None,
+            b"conflict",
+        ),
+        sample_neutral_rule(
+            503,
+            NeutralVerdict::Indeterminate,
+            CompletionTag::Failed,
+            None,
+            b"unavailable",
+        ),
+    ];
+
+    // 1. Unique match Applied + matching Ok variant -> EVAL_MATCHED, SETTLED_OK.
+    let ok_input = unified::EvaluateNeutralResponseInput {
+        rules: rules.clone(),
+        resp: sample_observed_resp(200),
+        completion: ObservedCompletion {
+            present: true,
+            tag: CompletionTag::Ok,
+            variant_or_code: b"Created".to_vec(),
+        },
+        op_kind: OpKind::Mutation,
+        dispatched: true,
+        transport_err: TransportError::None,
+        has_failure_code: false,
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&ok_input),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_MATCHED));
+    let decoded = unified::decode_neutral_response_output(&out).unwrap();
+    assert_eq!(decoded.eval_tag, unified::EVAL_MATCHED);
+    assert_eq!(decoded.rule_index_or_count, 0);
+    assert_eq!(decoded.verdict, unified::VERDICT_APPLIED);
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_OK);
+
+    // 2. NotApplied + matching failure code -> EVAL_MATCHED, SETTLED_FAILED.
+    let refused_input = unified::EvaluateNeutralResponseInput {
+        rules: rules.clone(),
+        resp: sample_observed_resp(409),
+        completion: ObservedCompletion {
+            present: true,
+            tag: CompletionTag::Failed,
+            variant_or_code: b"conflict".to_vec(),
+        },
+        op_kind: OpKind::Mutation,
+        dispatched: true,
+        transport_err: TransportError::None,
+        has_failure_code: true,
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&refused_input),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_MATCHED));
+    let decoded = unified::decode_neutral_response_output(&out).unwrap();
+    assert_eq!(decoded.rule_index_or_count, 1);
+    assert_eq!(decoded.verdict, unified::VERDICT_NOT_APPLIED);
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_FAILED);
+
+    // 3. Dispatched mutation + NotApplied WITHOUT failure code -> SETTLED_UNKNOWN.
+    let mut codeless_mut = refused_input.clone();
+    codeless_mut.has_failure_code = false;
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&codeless_mut),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_MATCHED));
+    let decoded = unified::decode_neutral_response_output(&out).unwrap();
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_UNKNOWN);
+
+    // 4. Dispatched mutation + Indeterminate rule -> EVAL_INDETERMINATE, SETTLED_UNKNOWN;
+    //    Query + Indeterminate rule -> EVAL_INDETERMINATE, SETTLED_FAILED.
+    let indet_mut = unified::EvaluateNeutralResponseInput {
+        rules: rules.clone(),
+        resp: sample_observed_resp(503),
+        completion: ObservedCompletion {
+            present: true,
+            tag: CompletionTag::Failed,
+            variant_or_code: b"unavailable".to_vec(),
+        },
+        op_kind: OpKind::Mutation,
+        dispatched: true,
+        transport_err: TransportError::None,
+        has_failure_code: true,
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&indet_mut),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_INDETERMINATE));
+    let decoded = unified::decode_neutral_response_output(&out).unwrap();
+    assert_eq!(decoded.rule_index_or_count, 2);
+    assert_eq!(decoded.verdict, unified::VERDICT_INDETERMINATE);
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_UNKNOWN);
+
+    let mut indet_query = indet_mut;
+    indet_query.op_kind = OpKind::Query;
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&indet_query),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_INDETERMINATE));
+    assert_eq!(
+        unified::decode_neutral_response_output(&out)
+            .unwrap()
+            .settled_outcome,
+        unified::SETTLED_FAILED
+    );
+
+    // 5. Applied + Failed (both rule spec and observed completion) -> EVAL_PROTOCOL_ERROR + SETTLED_UNKNOWN.
+    let bad_applied_rule = unified::EvaluateNeutralResponseInput {
+        rules: vec![sample_neutral_rule(
+            200,
+            NeutralVerdict::Applied,
+            CompletionTag::Failed,
+            None,
+            b"denied",
+        )],
+        resp: sample_observed_resp(200),
+        completion: ObservedCompletion {
+            present: false,
+            tag: CompletionTag::Ok,
+            variant_or_code: Vec::new(),
+        },
+        op_kind: OpKind::Mutation,
+        dispatched: true,
+        transport_err: TransportError::None,
+        has_failure_code: true,
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&bad_applied_rule),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_PROTOCOL_ERROR));
+    let decoded = unified::decode_neutral_response_output(&out).unwrap();
+    assert_eq!(decoded.rule_index_or_count, 1);
+    assert_eq!(decoded.verdict, unified::VERDICT_NONE);
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_UNKNOWN);
+
+    // 6. Zero matches (status 418) and ambiguous 2 matches -> EVAL_PROTOCOL_ERROR + SETTLED_UNKNOWN.
+    let mut zero_match = ok_input.clone();
+    zero_match.resp = sample_observed_resp(418);
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&zero_match),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_PROTOCOL_ERROR));
+    let decoded = unified::decode_neutral_response_output(&out).unwrap();
+    assert_eq!(decoded.rule_index_or_count, 0);
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_UNKNOWN);
+
+    let mut ambiguous = ok_input.clone();
+    ambiguous.rules.push(rules[0].clone());
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&ambiguous),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_PROTOCOL_ERROR));
+    let decoded = unified::decode_neutral_response_output(&out).unwrap();
+    assert_eq!(decoded.rule_index_or_count, 2);
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_UNKNOWN);
+
+    // 7. TransportError on dispatched mutation forces SETTLED_UNKNOWN even with matched Applied rule.
+    for terr in [
+        TransportError::Timeout,
+        TransportError::Network,
+        TransportError::Budget,
+        TransportError::Protocol,
+        TransportError::Codeless,
+    ] {
+        let mut with_err = ok_input.clone();
+        with_err.transport_err = terr;
+        let (rc, out) = ffi_call_with_bytes(
+            &unified::encode_evaluate_neutral_response(&with_err),
+            broker_evaluate_neutral_response,
+        );
+        assert_eq!(rc, i32::from(unified::EVAL_MATCHED));
+        assert_eq!(
+            unified::decode_neutral_response_output(&out)
+                .unwrap()
+                .settled_outcome,
+            unified::SETTLED_UNKNOWN
+        );
+    }
+
+    // 8. Body hash match and mismatch.
+    let mut hashed_rule = rules[0].clone();
+    hashed_rule.has_body_hash = true;
+    hashed_rule.body_hash = hex64(b'a');
+    let mut hashed_input = ok_input;
+    hashed_input.rules = vec![hashed_rule];
+    hashed_input.resp.has_body_hash = true;
+    hashed_input.resp.body_hash = hex64(b'a');
+    let (rc, _) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&hashed_input),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_MATCHED));
+
+    hashed_input.resp.body_hash = hex64(b'b');
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_evaluate_neutral_response(&hashed_input),
+        broker_evaluate_neutral_response,
+    );
+    assert_eq!(rc, i32::from(unified::EVAL_PROTOCOL_ERROR));
+    assert_eq!(
+        unified::decode_neutral_response_output(&out)
+            .unwrap()
+            .rule_index_or_count,
+        0
+    );
+}
+
+#[test]
+fn unified_fm07_credentials_validation_and_value_oblivious_non_leakage() {
+    let _guard = FFI_LOCK.lock().unwrap();
+
+    let base_valid = || unified::ValidateCredentialsInput {
+        origin_matches_dest: true,
+        is_canonical_https_or_loopback: true,
+        plan_digest: hex64(b'f'),
+        declared: vec![DeclaredCredHeader {
+            name: b"authorization".to_vec(),
+            max_bytes: 64,
+        }],
+        existing_header_names: vec![b"content-type".to_vec()],
+        check_injection: true,
+        supplied: vec![SuppliedCredHeader {
+            name: b"authorization".to_vec(),
+            value: b"Bearer secret-token-AAAA".to_vec(),
+        }],
+        base_request_bytes: 100,
+        max_request_bytes: 256,
+        unbounded_complete_neutral: false,
+    };
+
+    // Valid injection: returns 1 and exact injected bytes (13 + 24 = 37).
+    let input_a = base_valid();
+    let (rc_a, out_a) = ffi_call_with_bytes(
+        &unified::encode_validate_credentials(&input_a),
+        broker_validate_credentials,
+    );
+    assert_eq!(rc_a, 1);
+    let dec_a = unified::decode_validate_credentials_output(&out_a).unwrap();
+    assert!(dec_a.ok);
+    assert_eq!(dec_a.code_or_total_bytes, 37);
+
+    // Value-oblivious non-leakage: different secret of same length yields identical output bytes.
+    let mut input_b = base_valid();
+    input_b.supplied[0].value = b"Bearer ZZZZ-999999-XXXX!".to_vec();
+    assert_eq!(
+        input_a.supplied[0].value.len(),
+        input_b.supplied[0].value.len()
+    );
+    let (rc_b, out_b) = ffi_call_with_bytes(
+        &unified::encode_validate_credentials(&input_b),
+        broker_validate_credentials,
+    );
+    assert_eq!(rc_b, rc_a);
+    assert_eq!(out_b, out_a);
+    assert_eq!(out_b.len(), 5);
+
+    // Prevalidation-only mode (`check_injection = false`) succeeds with 0 bytes.
+    let mut pre_only = base_valid();
+    pre_only.check_injection = false;
+    pre_only.supplied.clear();
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_validate_credentials(&pre_only),
+        broker_validate_credentials,
+    );
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_validate_credentials_output(&out).unwrap(),
+        unified::ValidateCredentialsOutput {
+            ok: true,
+            code_or_total_bytes: 0,
+        }
+    );
+
+    // Every single CredError code maps cleanly and NEVER leaks credential bytes into output.
+    let error_cases: Vec<(unified::ValidateCredentialsInput, u32)> = vec![
+        (
+            {
+                let mut x = base_valid();
+                x.origin_matches_dest = false;
+                x
+            },
+            unified::CRED_ERR_ORIGIN_MISMATCH,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.is_canonical_https_or_loopback = false;
+                x
+            },
+            unified::CRED_ERR_NON_CANONICAL_TRANSPORT,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.plan_digest = b"UPPERCASE_NOT_HEX64".to_vec();
+                x
+            },
+            unified::CRED_ERR_INVALID_PLAN_DIGEST,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.declared[0].name = b"Authorization".to_vec(); // uppercase forbidden
+                x
+            },
+            unified::CRED_ERR_INVALID_HEADER_NAME,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.declared.push(x.declared[0].clone());
+                x
+            },
+            unified::CRED_ERR_DUPLICATE_HEADER,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.supplied.push(SuppliedCredHeader {
+                    name: b"x-extra".to_vec(),
+                    value: b"secret-extra".to_vec(),
+                });
+                x
+            },
+            unified::CRED_ERR_UNDECLARED_HEADER,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.existing_header_names.push(b"Authorization".to_vec()); // case-insensitive conflict
+                x
+            },
+            unified::CRED_ERR_HEADER_CONFLICT,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.supplied[0].value = b"Bearer secret\r\nX-Injected: 1".to_vec();
+                x
+            },
+            unified::CRED_ERR_INVALID_HEADER_VALUE,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.declared[0].max_bytes = 8;
+                x
+            },
+            unified::CRED_ERR_HEADER_BUDGET_EXCEEDED,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.supplied.clear();
+                x
+            },
+            unified::CRED_ERR_MISSING_REQUIRED,
+        ),
+        (
+            {
+                let mut x = base_valid();
+                x.max_request_bytes = 120;
+                x
+            },
+            unified::CRED_ERR_REQUEST_BUDGET_EXCEEDED,
+        ),
+    ];
+    for (case, expected_code) in error_cases {
+        let (rc, out) = ffi_call_with_bytes(
+            &unified::encode_validate_credentials(&case),
+            broker_validate_credentials,
+        );
+        assert_eq!(rc, 0, "expected rejection for code {expected_code}");
+        assert_eq!(
+            out.len(),
+            5,
+            "output must be fixed 5-byte numeric code only"
+        );
+        assert!(
+            !out.windows(6).any(|w| w == b"secret" || w == b"Bearer"),
+            "credential bytes must never appear in output"
+        );
+        let parsed = unified::decode_validate_credentials_output(&out).unwrap();
+        assert!(!parsed.ok);
+        assert_eq!(parsed.code_or_total_bytes, expected_code);
+    }
+
+    // `unbounded_complete_neutral = true` permits request exceeding `max_request_bytes`.
+    let mut unbounded = base_valid();
+    unbounded.max_request_bytes = 120;
+    unbounded.unbounded_complete_neutral = true;
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_validate_credentials(&unbounded),
+        broker_validate_credentials,
+    );
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_validate_credentials_output(&out)
+            .unwrap()
+            .code_or_total_bytes,
+        37
+    );
+}
+
+#[test]
+fn unified_ai02_ai03_ai06_fm08_exports_via_c_abi() {
+    let _guard = FFI_LOCK.lock().unwrap();
+
+    // --- AI-02: broker_admit_host_op ---
+    let grant_ok = HostOpGrant {
+        actor_id: 2,
+        op_kind: 5,
+        target_id: 9,
+    };
+    let host_ok = unified::AdmitHostOpInput {
+        policy: HostOpPolicy {
+            declared: vec![grant_ok],
+            approved: vec![grant_ok],
+        },
+        actor_live: true,
+        grant: grant_ok,
+        declared_slot: 0,
+        approved_slot: 0,
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_admit_host_op(&host_ok),
+        broker_admit_host_op,
+    );
+    assert_eq!((rc, out), (1, vec![1]));
+
+    let host_dead = unified::AdmitHostOpInput {
+        policy: HostOpPolicy {
+            declared: vec![grant_ok],
+            approved: vec![grant_ok],
+        },
+        actor_live: false,
+        grant: grant_ok,
+        declared_slot: 0,
+        approved_slot: 0,
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_host_op(&host_dead),
+            broker_admit_host_op
+        ),
+        (0, vec![0])
+    );
+
+    let host_wrong_actor = unified::AdmitHostOpInput {
+        policy: HostOpPolicy {
+            declared: vec![grant_ok],
+            approved: vec![grant_ok],
+        },
+        actor_live: true,
+        grant: HostOpGrant {
+            actor_id: 3,
+            ..grant_ok
+        },
+        declared_slot: 0,
+        approved_slot: 0,
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_host_op(&host_wrong_actor),
+            broker_admit_host_op
+        ),
+        (0, vec![0])
+    );
+
+    // --- AI-03: broker_validate_slot_table ---
+    let valid_slots = vec![
+        SlotEntry {
+            slot_id: 10,
+            actor_idx: 0,
+            parent_slot: None,
+        },
+        SlotEntry {
+            slot_id: 20,
+            actor_idx: 1,
+            parent_slot: Some(99), // undeclared external layout parent is valid
+        },
+    ];
+    let slot_ok = unified::ValidateSlotTableInput {
+        actor_count: 2,
+        slots: valid_slots.clone(),
+        nested_pairs: vec![(10, 99)],
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_validate_slot_table(&slot_ok),
+            broker_validate_slot_table
+        ),
+        (1, vec![1])
+    );
+
+    // Duplicate slot_id rejected.
+    let mut dup_slot = slot_ok.clone();
+    dup_slot.slots[1].slot_id = 10;
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_validate_slot_table(&dup_slot),
+            broker_validate_slot_table
+        ),
+        (0, vec![0])
+    );
+
+    // Cross-actor nested parent_slot rejected.
+    let mut nested_parent = slot_ok.clone();
+    nested_parent.slots[1].parent_slot = Some(10);
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_validate_slot_table(&nested_parent),
+            broker_validate_slot_table
+        ),
+        (0, vec![0])
+    );
+
+    // Declared nested pair rejected.
+    let mut nested_pair = slot_ok;
+    nested_pair.nested_pairs = vec![(10, 20)];
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_validate_slot_table(&nested_pair),
+            broker_validate_slot_table
+        ),
+        (0, vec![0])
+    );
+
+    // --- AI-03: broker_admit_dom_op ---
+    let nodes = vec![
+        NodeOwnership {
+            node_id: 100,
+            slot_id: 10,
+            actor_idx: 0,
+        },
+        NodeOwnership {
+            node_id: 200,
+            slot_id: 20,
+            actor_idx: 1,
+        },
+    ];
+    for op in [
+        DomOpKind::Patch,
+        DomOpKind::Focus,
+        DomOpKind::ScrollTo,
+        DomOpKind::DragDrop,
+        DomOpKind::Popover,
+    ] {
+        let dom_ok = unified::AdmitDomOpInput {
+            slots: valid_slots.clone(),
+            nodes: nodes.clone(),
+            acting_actor: 0,
+            op,
+            target_node_slot: 0,
+            owner_slot_idx: 0,
+        };
+        assert_eq!(
+            ffi_call_with_bytes(&unified::encode_admit_dom_op(&dom_ok), broker_admit_dom_op),
+            (1, vec![1])
+        );
+    }
+    // Cross-actor DOM mutation denied.
+    let dom_cross = unified::AdmitDomOpInput {
+        slots: valid_slots,
+        nodes,
+        acting_actor: 0,
+        op: DomOpKind::Focus,
+        target_node_slot: 1,
+        owner_slot_idx: 1,
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_dom_op(&dom_cross),
+            broker_admit_dom_op
+        ),
+        (0, vec![0])
+    );
+
+    // --- AI-06: broker_check_relay_coverage ---
+    let edge_store = RelayEdge {
+        kind: unified::RELAY_KIND_STORE,
+        writer_actor: 0,
+        reader_actor: 1,
+        channel_id: 7,
+        sub_id: 1,
+    };
+    let edge_inv = RelayEdge {
+        kind: unified::RELAY_KIND_INVALIDATION,
+        writer_actor: 1,
+        reader_actor: 0,
+        channel_id: 3,
+        sub_id: 2,
+    };
+    let edge_pref = RelayEdge {
+        kind: unified::RELAY_KIND_APP_PREF,
+        writer_actor: 0,
+        reader_actor: 1,
+        channel_id: 9,
+        sub_id: 0,
+    };
+    let relay_ok = unified::CheckRelayCoverageInput {
+        broker_relays: vec![edge_store, edge_inv],
+        flow_graph_relays: vec![edge_store, edge_inv, edge_pref],
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_check_relay_coverage(&relay_ok),
+            broker_check_relay_coverage
+        ),
+        (1, vec![1])
+    );
+
+    let relay_uncovered = unified::CheckRelayCoverageInput {
+        broker_relays: vec![edge_store, edge_pref],
+        flow_graph_relays: vec![edge_store],
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_check_relay_coverage(&relay_uncovered),
+            broker_check_relay_coverage
+        ),
+        (0, vec![0])
+    );
+
+    // --- FM-08: broker_admit_capability_pin ---
+    let pin_ok = unified::AdmitCapabilityPinInput {
+        expected_digest: hex64(b'0'),
+        actual_digest: hex64(b'0'),
+        is_confined_wasm: true,
+        imports: vec![b"wasi_snapshot_preview1.fd_write".to_vec()],
+        allowed_imports: vec![
+            b"wasi_snapshot_preview1.fd_write".to_vec(),
+            b"wasi_snapshot_preview1.proc_exit".to_vec(),
+        ],
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_capability_pin(&pin_ok),
+            broker_admit_capability_pin
+        ),
+        (1, vec![1])
+    );
+
+    let mut pin_bad_digest = pin_ok.clone();
+    pin_bad_digest.actual_digest = hex64(b'1');
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_capability_pin(&pin_bad_digest),
+            broker_admit_capability_pin
+        ),
+        (0, vec![0])
+    );
+
+    let mut pin_bad_import = pin_ok.clone();
+    pin_bad_import
+        .imports
+        .push(b"env.forbidden_host_call".to_vec());
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_capability_pin(&pin_bad_import),
+            broker_admit_capability_pin
+        ),
+        (0, vec![0])
+    );
+
+    let mut pin_not_confined = pin_ok;
+    pin_not_confined.is_confined_wasm = false;
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_capability_pin(&pin_not_confined),
+            broker_admit_capability_pin
+        ),
+        (0, vec![0])
+    );
+}
+
+#[test]
+fn unified_exports_reject_malformed_truncated_trailing_and_over_limit_wire_inputs() {
+    let _guard = FFI_LOCK.lock().unwrap();
+
+    // Bad input len (> input buffer / > MAX_INPUT_BYTES) rejected cleanly for all 7 C-ABI exports.
+    assert_eq!(
+        broker_evaluate_neutral_response(u32::MAX),
+        wire::ERR_BAD_INPUT_LEN
+    );
+    assert_eq!(
+        broker_validate_credentials(u32::MAX),
+        wire::ERR_BAD_INPUT_LEN
+    );
+    assert_eq!(broker_admit_host_op(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(
+        broker_validate_slot_table(u32::MAX),
+        wire::ERR_BAD_INPUT_LEN
+    );
+    assert_eq!(broker_admit_dom_op(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(
+        broker_check_relay_coverage(u32::MAX),
+        wire::ERR_BAD_INPUT_LEN
+    );
+    assert_eq!(
+        broker_admit_capability_pin(u32::MAX),
+        wire::ERR_BAD_INPUT_LEN
+    );
+
+    let mut broker = Broker::new();
+
+    // Build one valid payload per unified export and test truncation + trailing bytes.
+    let p_neutral =
+        unified::encode_evaluate_neutral_response(&unified::EvaluateNeutralResponseInput {
+            rules: Vec::new(),
+            resp: sample_observed_resp(200),
+            completion: ObservedCompletion {
+                present: false,
+                tag: CompletionTag::Ok,
+                variant_or_code: Vec::new(),
+            },
+            op_kind: OpKind::Query,
+            dispatched: false,
+            transport_err: TransportError::None,
+            has_failure_code: false,
+        });
+    let p_creds = unified::encode_validate_credentials(&unified::ValidateCredentialsInput {
+        origin_matches_dest: true,
+        is_canonical_https_or_loopback: true,
+        plan_digest: hex64(b'a'),
+        declared: Vec::new(),
+        existing_header_names: Vec::new(),
+        check_injection: false,
+        supplied: Vec::new(),
+        base_request_bytes: 0,
+        max_request_bytes: 64,
+        unbounded_complete_neutral: false,
+    });
+    let p_host = unified::encode_admit_host_op(&unified::AdmitHostOpInput {
+        policy: HostOpPolicy {
+            declared: Vec::new(),
+            approved: Vec::new(),
+        },
+        actor_live: true,
+        grant: HostOpGrant {
+            actor_id: 0,
+            op_kind: 0,
+            target_id: 0,
+        },
+        declared_slot: 0,
+        approved_slot: 0,
+    });
+    let p_slots = unified::encode_validate_slot_table(&unified::ValidateSlotTableInput {
+        actor_count: 1,
+        slots: Vec::new(),
+        nested_pairs: Vec::new(),
+    });
+    let p_dom = unified::encode_admit_dom_op(&unified::AdmitDomOpInput {
+        slots: Vec::new(),
+        nodes: Vec::new(),
+        acting_actor: 0,
+        op: DomOpKind::Patch,
+        target_node_slot: 0,
+        owner_slot_idx: 0,
+    });
+    let p_relay = unified::encode_check_relay_coverage(&unified::CheckRelayCoverageInput {
+        broker_relays: Vec::new(),
+        flow_graph_relays: Vec::new(),
+    });
+    let p_pin = unified::encode_admit_capability_pin(&unified::AdmitCapabilityPinInput {
+        expected_digest: hex64(b'a'),
+        actual_digest: hex64(b'a'),
+        is_confined_wasm: true,
+        imports: Vec::new(),
+        allowed_imports: Vec::new(),
+    });
+
+    type DispatchFn = fn(&mut Broker, &[u8]) -> i32;
+    let cases: [(&str, Vec<u8>, DispatchFn); 7] = [
+        (
+            "neutral",
+            p_neutral,
+            Broker::evaluate_neutral_response_bytes,
+        ),
+        ("creds", p_creds, Broker::validate_credentials_bytes),
+        ("host", p_host, Broker::admit_host_op_bytes),
+        ("slots", p_slots, Broker::validate_slot_table_bytes),
+        ("dom", p_dom, Broker::admit_dom_op_bytes),
+        ("relay", p_relay, Broker::check_relay_coverage_bytes),
+        ("pin", p_pin, Broker::admit_capability_pin_bytes),
+    ];
+
+    for (label, valid, dispatch) in cases {
+        // Truncated by 1 byte -> ERR_TRUNCATED.
+        let rc = dispatch(&mut broker, &valid[..valid.len() - 1]);
+        assert_eq!(rc, wire::ERR_TRUNCATED, "{label} truncated");
+        assert!(broker.output().is_empty());
+
+        // Trailing byte -> ERR_TRAILING_BYTES.
+        let mut with_extra = valid.clone();
+        with_extra.push(0x42);
+        let rc = dispatch(&mut broker, &with_extra);
+        assert_eq!(rc, wire::ERR_TRAILING_BYTES, "{label} trailing");
+        assert!(broker.output().is_empty());
+
+        // Over-limit vector count header (`MAX_VEC_LEN + 1`) -> ERR_LIMIT_EXCEEDED without OOM.
+        let over_vec = ((unified::MAX_VEC_LEN + 1) as u32).to_le_bytes();
+        if matches!(label, "neutral" | "host" | "dom" | "relay") {
+            assert_eq!(
+                dispatch(&mut broker, &over_vec),
+                wire::ERR_LIMIT_EXCEEDED,
+                "{label} over-limit count"
+            );
+        }
+    }
+
+    // Status > u16::MAX in neutral response -> ERR_LIMIT_EXCEEDED.
+    let mut bad_status = Vec::new();
+    bad_status.extend_from_slice(&1u32.to_le_bytes()); // 1 rule
+    bad_status.extend_from_slice(&(u32::from(u16::MAX) + 1).to_le_bytes()); // status = 65536
+    assert_eq!(
+        broker.evaluate_neutral_response_bytes(&bad_status),
+        wire::ERR_LIMIT_EXCEEDED
+    );
+
+    // Invalid DomOpKind tag -> ERR_INVALID_TAG.
+    let mut bad_dom_tag = unified::encode_admit_dom_op(&unified::AdmitDomOpInput {
+        slots: Vec::new(),
+        nodes: Vec::new(),
+        acting_actor: 0,
+        op: DomOpKind::Patch,
+        target_node_slot: 0,
+        owner_slot_idx: 0,
+    });
+    // Layout: slots_len(4) + nodes_len(4) + acting_actor(4) + op(1) + target(4) + owner(4)
+    bad_dom_tag[12] = 99;
+    assert_eq!(
+        broker.admit_dom_op_bytes(&bad_dom_tag),
+        wire::ERR_INVALID_TAG
+    );
+
+    // Invalid RelayEdge kind tag -> ERR_INVALID_TAG.
+    let mut bad_relay_kind = Vec::new();
+    bad_relay_kind.extend_from_slice(&1u32.to_le_bytes());
+    bad_relay_kind.push(99);
+    assert_eq!(
+        broker.check_relay_coverage_bytes(&bad_relay_kind),
+        wire::ERR_INVALID_TAG
+    );
+
+    // Payload exceeding MAX_INPUT_BYTES -> ERR_LIMIT_EXCEEDED.
+    let huge = vec![0u8; unified::MAX_INPUT_BYTES + 1];
+    assert_eq!(
+        broker.admit_capability_pin_bytes(&huge),
+        wire::ERR_LIMIT_EXCEEDED
+    );
 }

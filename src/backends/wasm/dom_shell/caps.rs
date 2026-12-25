@@ -2273,10 +2273,185 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     return true;
   }
 
+  function collectObservedNeutralHeaders(respHeaders, referencedHeaders) {
+    const out = [];
+    if (!respHeaders || referencedHeaders.size === 0) return out;
+    if (typeof Headers !== 'undefined' && respHeaders instanceof Headers) {
+      for (const [lk] of referencedHeaders) {
+        const actual = respHeaders.get(lk);
+        if (actual !== null && actual !== undefined) out.push([lk, String(actual)]);
+      }
+      return out;
+    }
+    const canIterate = Array.isArray(respHeaders)
+      || respHeaders instanceof Map
+      || typeof respHeaders.entries === 'function'
+      || typeof respHeaders[Symbol.iterator] === 'function'
+      || typeof respHeaders.get !== 'function';
+    if (canIterate) {
+      const normalized = normalizeResponseHeaders(respHeaders, true);
+      for (const [lk] of referencedHeaders) {
+        if (normalized.has(lk)) out.push([lk, normalized.get(lk)]);
+      }
+      return out;
+    }
+    for (const [lk, origKey] of referencedHeaders) {
+      let actual = respHeaders.get(origKey);
+      if ((actual === null || actual === undefined) && origKey !== lk) {
+        actual = respHeaders.get(lk);
+      }
+      if (actual !== null && actual !== undefined) out.push([lk, trimHttpWhitespace(actual)]);
+    }
+    return out;
+  }
+
+  function evaluateNeutralResponseViaBroker(route, rules, resp, bodyHash, completionKind, completionPayload) {
+    const verdictMap = { applied: 0, not_applied: 1, indeterminate: 2 };
+    const compTagMap = { ok: 0, failed: 1, end: 2 };
+    const status = Number(resp && resp.status);
+    if (!Number.isInteger(status) || status < 0 || status > 65535) {
+      return {
+        matched: false,
+        count: 0,
+        reason: `neutral response (HTTP ${resp && resp.status}) matched 0 approved evaluator rules`,
+      };
+    }
+    const compPresent = completionKind !== null && completionKind !== undefined;
+    if (compPresent && !Object.prototype.hasOwnProperty.call(compTagMap, completionKind)) {
+      return null;
+    }
+    const encodedRules = [];
+    const referencedHeaders = new Map();
+    for (const r of rules) {
+      if (!r || !Number.isInteger(r.status) || r.status < 0 || r.status > 65535) continue;
+      if (!Object.prototype.hasOwnProperty.call(verdictMap, r.verdict)) return null;
+      if (!r.completion || !Object.prototype.hasOwnProperty.call(compTagMap, r.completion.tag)) return null;
+      const rHdrs = (r.headers && typeof r.headers === 'object') ? Object.entries(r.headers) : [];
+      const encodedHdrs = [];
+      for (const [hk, hv] of rHdrs) {
+        const lk = String(hk).toLowerCase();
+        if (lk !== 'set-cookie' && !referencedHeaders.has(lk)) {
+          referencedHeaders.set(lk, String(hk));
+        }
+        encodedHdrs.push([lk, String(hv)]);
+      }
+      encodedRules.push({ rule: r, headers: encodedHdrs });
+    }
+    const obsHeaders = collectObservedNeutralHeaders(resp && resp.headers, referencedHeaders);
+
+    const w = new BW(512);
+    w.u32(encodedRules.length);
+    for (const item of encodedRules) {
+      const r = item.rule;
+      w.u32(r.status);
+      const hasRuleHash = Boolean(r.body_sha256);
+      w.u8(hasRuleHash ? 1 : 0);
+      w.str(hasRuleHash ? String(r.body_sha256).toLowerCase() : '');
+      w.u32(item.headers.length);
+      for (const [hk, hv] of item.headers) {
+        w.str(hk);
+        w.str(hv);
+      }
+      w.u8(verdictMap[r.verdict]);
+      const c = r.completion;
+      w.u8(compTagMap[c.tag]);
+      const hasVar = Boolean(c.variant);
+      w.u8(hasVar ? 1 : 0);
+      w.str(hasVar ? String(c.variant) : '');
+      w.str(c.code ? String(c.code) : '');
+    }
+
+    w.u32(status);
+    const hasObsHash = bodyHash !== null && bodyHash !== undefined;
+    w.u8(hasObsHash ? 1 : 0);
+    w.str(hasObsHash ? String(bodyHash).toLowerCase() : '');
+    w.u32(obsHeaders.length);
+    for (const [hk, hv] of obsHeaders) {
+      w.str(hk);
+      w.str(hv);
+    }
+
+    let obsCompTag = 0;
+    let obsVariantOrCode = '';
+    if (compPresent) {
+      obsCompTag = compTagMap[completionKind];
+      if (completionKind === 'ok') {
+        let val = completionPayload;
+        if (typeof val === 'string') {
+          try { val = JSON.parse(val); } catch { val = null; }
+        }
+        if (val && typeof val === 'object' && typeof val.tag === 'string') {
+          obsVariantOrCode = val.tag;
+        }
+      } else if (completionKind === 'failed') {
+        obsVariantOrCode = typeof completionPayload === 'string' ? completionPayload : '';
+      }
+    }
+    w.u8(compPresent ? 1 : 0);
+    w.u8(obsCompTag);
+    w.str(obsVariantOrCode);
+
+    const opKind = (route && route.kind === 'mutation') ? 1 : ((route && route.kind === 'stream') ? 2 : 0);
+    const hasFailureCode = (completionKind === 'failed' && typeof completionPayload === 'string' && completionPayload.length > 0)
+      || httpRefusalCode(status) !== null;
+    w.u8(opKind);
+    w.u8(1); // dispatched
+    w.u8(0); // TransportError::None
+    w.u8(hasFailureCode ? 1 : 0);
+
+    const brRes = callWasm(brokerEx, 'broker', 'broker_evaluate_neutral_response', w.out());
+    if (brRes.rc < 0 || brRes.out.length !== 7) {
+      return {
+        matched: false,
+        count: 0,
+        reason: `verified broker neutral response evaluation failed (rc=${brRes.rc})`,
+      };
+    }
+    const br = new BR(brRes.out);
+    const evalTag = br.u8v();
+    const idxOrCount = br.u32();
+    const verdictCode = br.u8v();
+    const settledOutcome = br.u8v();
+    if ((evalTag === 0 || evalTag === 1) && idxOrCount < encodedRules.length) {
+      return {
+        matched: true,
+        rule: encodedRules[idxOrCount].rule,
+        evalTag,
+        verdictCode,
+        settledOutcome,
+      };
+    }
+    return {
+      matched: false,
+      count: idxOrCount,
+      evalTag,
+      verdictCode,
+      settledOutcome,
+      reason: idxOrCount === 0
+        ? `neutral response (HTTP ${status}) matched 0 approved evaluator rules`
+        : (idxOrCount > 1
+          ? `neutral response (HTTP ${status}) matched ${idxOrCount} ambiguous evaluator rules`
+          : (compPresent
+            ? `capability completion (${completionKind}) violates approved neutral evaluator rule`
+            : 'neutral failed completion cannot carry applied verdict')),
+    };
+  }
+
   async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
     const rules = Array.isArray(route && route.neutral_responses) ? route.neutral_responses : [];
     const needsBodyHash = rules.some((r) => Boolean(r && r.body_sha256));
     const bodyHash = needsBodyHash ? await sha256Hex(rawBytes) : null;
+    if (brokerEx && typeof brokerEx.broker_evaluate_neutral_response === 'function') {
+      const delegated = evaluateNeutralResponseViaBroker(
+        route,
+        rules,
+        resp,
+        bodyHash,
+        completionKind,
+        completionPayload,
+      );
+      if (delegated !== null) return delegated;
+    }
     const matches = [];
     for (const r of rules) {
       if (!r || r.status !== resp.status) continue;
