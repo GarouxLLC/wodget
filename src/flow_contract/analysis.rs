@@ -30,8 +30,8 @@ use super::lower::{self, Lowered, Place, ReaderLinks};
 use super::sites::Sites;
 use super::verified_bridge::{Arrival, CheckedVerdict, RuleAsk};
 use super::vocabulary::{
-    Code, ContractStatus, DependencyKind, LifecyclePort, OperationKind, PortRole, RuleStatus,
-    UnresolvedReason, operation_kind,
+    Code, ContractStatus, DependencyKind, HostEffect, LifecyclePort, OperationKind, PortRole,
+    RuleStatus, UnresolvedReason, operation_kind,
 };
 use crate::ast::{self, Span, Type};
 use crate::check::Policy;
@@ -231,9 +231,110 @@ enum Target {
 struct Resolver<'a> {
     inputs: &'a Inputs<'a>,
     lowered: &'a Lowered,
+    place_table: flow_lower_checked::resolve::PlaceTable,
+    site_ids: BTreeMap<String, usize>,
+    cap_ids: BTreeMap<String, usize>,
 }
 
-impl Resolver<'_> {
+impl<'a> Resolver<'a> {
+    fn new(inputs: &'a Inputs<'a>, lowered: &'a Lowered) -> Self {
+        use flow_lower_checked::resolve::{
+            EffectEntry, PlaceTable, PortEntry, RequestEntry, SiteEntry,
+        };
+        let mut site_ids: BTreeMap<String, usize> = BTreeMap::new();
+        let mut cap_ids: BTreeMap<String, usize> = BTreeMap::new();
+        let mut actor_ids: BTreeMap<String, usize> = BTreeMap::new();
+        let mut sites = Vec::new();
+        let mut ports = Vec::new();
+        let mut requests = Vec::new();
+        let mut effects = Vec::new();
+
+        for (place, &node) in &lowered.places {
+            match place {
+                Place::Site(name) => {
+                    let next = site_ids.len();
+                    let site_id = *site_ids.entry(name.clone()).or_insert(next);
+                    sites.push(SiteEntry { site_id, node });
+                }
+                Place::Port {
+                    actor,
+                    capability,
+                    port,
+                } => {
+                    if let Some(kind) = Self::declaration_kind(inputs.source, capability) {
+                        let next_actor = actor_ids.len();
+                        let actor_id = *actor_ids.entry(actor.clone()).or_insert(next_actor);
+                        let next_cap = cap_ids.len();
+                        let cap_id = *cap_ids.entry(capability.clone()).or_insert(next_cap);
+                        ports.push(PortEntry {
+                            actor_id,
+                            cap_id,
+                            kind: Self::checked_kind(kind),
+                            port: Self::checked_port(*port),
+                            node,
+                            root_ty: 0,
+                        });
+                    }
+                }
+                Place::Request { actor, capability } => {
+                    if let Some(kind) = Self::declaration_kind(inputs.source, capability) {
+                        let next_actor = actor_ids.len();
+                        let actor_id = *actor_ids.entry(actor.clone()).or_insert(next_actor);
+                        let next_cap = cap_ids.len();
+                        let cap_id = *cap_ids.entry(capability.clone()).or_insert(next_cap);
+                        requests.push(RequestEntry {
+                            actor_id,
+                            cap_id,
+                            kind: Self::checked_kind(kind),
+                            node,
+                            root_ty: 0,
+                        });
+                    }
+                }
+                Place::Effect(effect) => {
+                    effects.push(EffectEntry {
+                        effect_id: Self::checked_effect_id(*effect),
+                        node,
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            inputs,
+            lowered,
+            place_table: PlaceTable {
+                sites,
+                ports,
+                requests,
+                effects,
+            },
+            site_ids,
+            cap_ids,
+        }
+    }
+
+    fn declaration_kind(source: &ast::Program, capability: &str) -> Option<OperationKind> {
+        if let Some(operation) = source.operations.iter().find(|op| op.name == capability) {
+            return Some(operation_kind(operation.kind));
+        }
+        source
+            .capabilities
+            .iter()
+            .any(|item| item.name == capability)
+            .then_some(OperationKind::StoreWrite)
+    }
+
+    const fn checked_effect_id(effect: HostEffect) -> usize {
+        match effect {
+            HostEffect::ExternalOpen => 0,
+            HostEffect::RoutePublish => 1,
+            HostEffect::ClipboardWrite => 2,
+            HostEffect::PreferenceStore => 3,
+            HostEffect::AssetRequest => 4,
+        }
+    }
     /// The payload type of `variant` of union `name`: `None` when `name` is
     /// not a union, `Some(None)` when the union has no such variant.
     fn variant(&self, name: &str, variant: &str) -> Option<Option<&Type>> {
@@ -449,8 +550,7 @@ impl Resolver<'_> {
 
     fn resolve(&self, endpoint: &Endpoint) -> Result<Target, UnresolvedReason> {
         use flow_lower_checked::resolve::{
-            CoreType, EffectEntry, PlaceTable, PortEntry, RequestEntry, SinkEndpoint,
-            SinkResolution, SiteEntry, SourceEndpoint, SourceResolution, TypeTable,
+            CoreType, SinkEndpoint, SinkResolution, SourceEndpoint, SourceResolution, TypeTable,
             resolve_sink_endpoint, resolve_source_endpoint,
         };
         let trivial_types = TypeTable {
@@ -465,20 +565,11 @@ impl Resolver<'_> {
                     .declared()
                     .get(input)
                     .ok_or(UnresolvedReason::UnknownInput)?;
-                let mut sites = Vec::new();
-                if let Some(&node) = self.lowered.places.get(&Place::Site(input.clone())) {
-                    sites.push(SiteEntry { site_id: 1, node });
-                }
-                let table = PlaceTable {
-                    sites,
-                    ports: Vec::new(),
-                    requests: Vec::new(),
-                    effects: Vec::new(),
-                };
+                let site_id = self.site_ids.get(input).copied().unwrap_or(usize::MAX);
                 match resolve_source_endpoint(
-                    &table,
+                    &self.place_table,
                     &trivial_types,
-                    &SourceEndpoint::UserInput { site_id: 1 },
+                    &SourceEndpoint::UserInput { site_id },
                 ) {
                     SourceResolution::Resolved(resolved) => Ok(Target::Source {
                         seeds: resolved
@@ -521,40 +612,14 @@ impl Resolver<'_> {
                         return Err(UnresolvedReason::PortNotOnOperationKind);
                     }
                 }
-                let ckind = Self::checked_kind(kind);
+                let cap_id = self.cap_ids.get(capability).copied().unwrap_or(usize::MAX);
                 let cport = Self::checked_port(port);
-                let mut ports = Vec::new();
-                for (actor_idx, (place, node)) in self.lowered.places.iter().enumerate() {
-                    if let Place::Port {
-                        capability: name,
-                        port: at,
-                        ..
-                    } = place
-                        && name == capability
-                        && *at == port
-                    {
-                        ports.push(PortEntry {
-                            actor_id: actor_idx,
-                            cap_id: 1,
-                            kind: ckind,
-                            port: cport,
-                            node: *node,
-                            root_ty: 0,
-                        });
-                    }
-                }
-                let table = PlaceTable {
-                    sites: Vec::new(),
-                    ports,
-                    requests: Vec::new(),
-                    effects: Vec::new(),
-                };
                 let seed_path = path(field_path);
                 let seeds = match resolve_source_endpoint(
-                    &table,
+                    &self.place_table,
                     &trivial_types,
                     &SourceEndpoint::CapabilityResult {
-                        cap_id: 1,
+                        cap_id,
                         port: cport,
                         path: Vec::new(),
                     },
@@ -587,35 +652,13 @@ impl Resolver<'_> {
                     return Err(UnresolvedReason::PortNotOnOperationKind);
                 }
                 self.walk(&input, field_path)?;
-                let ckind = Self::checked_kind(kind);
-                let mut requests = Vec::new();
-                for (actor_idx, (place, node)) in self.lowered.places.iter().enumerate() {
-                    if let Place::Request {
-                        capability: name, ..
-                    } = place
-                        && name == capability
-                    {
-                        requests.push(RequestEntry {
-                            actor_id: actor_idx,
-                            cap_id: 1,
-                            kind: ckind,
-                            node: *node,
-                            root_ty: 0,
-                        });
-                    }
-                }
-                let table = PlaceTable {
-                    sites: Vec::new(),
-                    ports: Vec::new(),
-                    requests,
-                    effects: Vec::new(),
-                };
+                let cap_id = self.cap_ids.get(capability).copied().unwrap_or(usize::MAX);
                 let probe_path = path(field_path);
                 let probes = match resolve_sink_endpoint(
-                    &table,
+                    &self.place_table,
                     &trivial_types,
                     &SinkEndpoint::CapabilityArgument {
-                        cap_id: 1,
+                        cap_id,
                         path: Vec::new(),
                     },
                 ) {
@@ -631,25 +674,15 @@ impl Resolver<'_> {
                 Ok(Target::Sink { probes })
             }
             Endpoint::HostEffect { effect } => {
-                let mut effects = Vec::new();
-                if let Some(&node) = self.lowered.places.get(&Place::Effect(*effect)) {
-                    effects.push(EffectEntry { effect_id: 1, node });
-                }
-                let table = PlaceTable {
-                    sites: Vec::new(),
-                    ports: Vec::new(),
-                    requests: Vec::new(),
-                    effects,
-                };
+                let effect_id = Self::checked_effect_id(*effect);
                 let probes = match resolve_sink_endpoint(
-                    &table,
+                    &self.place_table,
                     &trivial_types,
-                    &SinkEndpoint::HostEffect { effect_id: 1 },
+                    &SinkEndpoint::HostEffect { effect_id },
                 ) {
-                    SinkResolution::Resolved(resolved) => resolved
-                        .into_iter()
-                        .map(|p| (p.node, Vec::new()))
-                        .collect(),
+                    SinkResolution::Resolved(resolved) => {
+                        resolved.into_iter().map(|p| (p.node, Vec::new())).collect()
+                    }
                     SinkResolution::Unseen | SinkResolution::Rejected => Vec::new(),
                 };
                 Ok(Target::Sink { probes })
@@ -1093,10 +1126,7 @@ pub fn analyse(inputs: &Inputs<'_>, limits: Limits) -> Result<Report, Diagnostic
             "the flow graph delivers to a capability the actor is not granted",
         ));
     }
-    let resolver = Resolver {
-        inputs,
-        lowered: &lowered,
-    };
+    let resolver = Resolver::new(inputs, &lowered);
     let targets: BTreeMap<&str, Result<Target, UnresolvedReason>> = contract
         .nodes()
         .iter()
@@ -1506,10 +1536,170 @@ mod tests {
             for &port in LifecyclePort::ALL {
                 assert_eq!(
                     Resolver::checked_port_role(kind, port),
-                    super::vocabulary::port_role(kind, port),
+                    crate::flow_contract::vocabulary::port_role(kind, port),
                     "port_role mismatch for ({kind:?}, {port:?})"
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolver_populates_full_unprefiltered_place_table_for_multi_actor_scan() {
+        let source = r#"
+app "MultiActorPlaceTable" {
+  layout workspace;
+  record Opened {}
+  capability load_a query(text) -> text;
+  capability load_b query(text) -> text;
+  capability emit_out mutation(text) -> text;
+  capability open_help mutation(text) -> Opened;
+  actor alpha {
+    uses load_a, emit_out, open_help;
+    state input_a: text = "";
+    resource res_a: text = load_a("a");
+    action go_a() {
+      let _x = await emit_out(input_a);
+      let _o = await open_help(input_a);
+    }
+    view {
+      <input input="alpha_in" bind:value={input_a}>
+      <button on:click={go_a()}>Go A</button>
+    }
+  }
+  actor beta {
+    uses load_a, load_b, emit_out;
+    state input_b: text = "";
+    resource res_a2: text = load_a("a2");
+    resource res_b: text = load_b("b");
+    action go_b() {
+      let _x = await emit_out(input_b);
+    }
+    view {
+      <input input="beta_in" bind:value={input_b}>
+      <button on:click={go_b()}>Go B</button>
+    }
+  }
+}
+"#;
+        let policy = crate::check::Policy::from_json(
+            r#"{
+  "schema_version": 3,
+  "records": {
+    "Opened": {}
+  },
+  "data": {},
+  "capabilities": {},
+  "operations": {
+    "load_a": { "kind": "query", "input": "text", "output": "text", "binding": "api_a" },
+    "load_b": { "kind": "query", "input": "text", "output": "text", "binding": "api_b" },
+    "emit_out": { "kind": "mutation", "input": "text", "output": "text", "binding": "api_out" },
+    "open_help": { "kind": "mutation", "input": "text", "output": { "record": "Opened" }, "binding": "help" }
+  },
+  "providers": {
+    "api_a": { "transport": "json", "path": "/api/a" },
+    "api_b": { "transport": "json", "path": "/api/b" },
+    "api_out": { "transport": "json", "path": "/api/out" },
+    "help": { "transport": "host", "adapter": "external_open", "configuration": { "hosts": ["example.test"] } }
+  },
+  "actors": {
+    "alpha": { "reads": [], "uses": ["load_a", "emit_out", "open_help"] },
+    "beta": { "reads": [], "uses": ["load_a", "load_b", "emit_out"] }
+  }
+}"#,
+        )
+        .expect("parse policy");
+        let mut program = crate::parser::parse(source).expect("parse program");
+        let sites = crate::flow_contract::sites::collect(&mut program).expect("collect sites");
+        let checked = crate::check::check_profile(
+            &program,
+            &policy,
+            crate::backends::web::profile::Profile::Uix1,
+        )
+        .expect("check program");
+        let reader = |_b: &crate::providers::Binding, _k: crate::ast::OperationKind| {
+            super::lower::DocumentUse {
+                links: false,
+                images: false,
+            }
+        };
+        let contract = Contract::empty();
+        let inputs = Inputs {
+            contract: &contract,
+            source: &checked.program,
+            ir: &checked.ir,
+            policy: &policy,
+            bindings: &checked.deployment.operations,
+            schemas: &checked.schemas,
+            sites: &sites,
+            reader: &reader,
+            asset_files: false,
+            #[cfg(feature = "release-evidence")]
+            capture: None,
+        };
+        let lowered = super::lower::lower(&inputs, Limits::default().graph_edges);
+        let resolver = Resolver::new(&inputs, &lowered);
+
+        // Full PlaceTable must contain ALL sites, ports, requests, and effects un-prefiltered.
+        assert_eq!(resolver.place_table.sites.len(), 2);
+        assert!(
+            resolver.place_table.ports.len() >= 3,
+            "expected multi-actor ports in full PlaceTable, got {}",
+            resolver.place_table.ports.len()
+        );
+        assert!(
+            resolver.place_table.requests.len() >= 5,
+            "expected multi-actor requests in full PlaceTable, got {}",
+            resolver.place_table.requests.len()
+        );
+        assert_eq!(resolver.place_table.effects.len(), 1);
+
+        // FL-03 resolution over the shared full table returns BOTH actors for `load_a` and `emit_out`,
+        // and only ONE actor for `load_b` and `actor:alpha/alpha_in`.
+        let Ok(Target::Source {
+            seeds: load_a_seeds,
+            ..
+        }) = resolver.resolve(&Endpoint::CapabilityResult {
+            capability: "load_a".into(),
+            port: None,
+            field_path: Vec::new(),
+        })
+        else {
+            panic!("load_a result must resolve");
+        };
+        assert_eq!(load_a_seeds.len(), 2);
+
+        let Ok(Target::Source {
+            seeds: load_b_seeds,
+            ..
+        }) = resolver.resolve(&Endpoint::CapabilityResult {
+            capability: "load_b".into(),
+            port: None,
+            field_path: Vec::new(),
+        })
+        else {
+            panic!("load_b result must resolve");
+        };
+        assert_eq!(load_b_seeds.len(), 1);
+
+        let Ok(Target::Sink {
+            probes: emit_probes,
+        }) = resolver.resolve(&Endpoint::CapabilityArgument {
+            capability: "emit_out".into(),
+            field_path: Vec::new(),
+        })
+        else {
+            panic!("emit_out arg must resolve");
+        };
+        assert_eq!(emit_probes.len(), 2);
+
+        let Ok(Target::Sink {
+            probes: open_probes,
+        }) = resolver.resolve(&Endpoint::HostEffect {
+            effect: HostEffect::ExternalOpen,
+        })
+        else {
+            panic!("external_open effect must resolve");
+        };
+        assert_eq!(open_probes.len(), 1);
     }
 }

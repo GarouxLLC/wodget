@@ -310,8 +310,10 @@ admission, including denying `print_page`):
   `Outcome::Unknown` on dispatched mutations — and verify stream EOF
   `body_sha256`/`end` rules over complete browser-EOF bytes before
   `brokerReturn`/`completeStream`,
-  `--provider-plan` CLI flag; `--flow-contract` fails closed on `--target=wasm
-  providers-compile`), enforces host-supplied `credential_headers` injection in
+  `--provider-plan` CLI flag; `--flow-contract` is enforced on `--target=wasm
+  providers-compile`, failing closed on violation, unsupported, or incomplete
+  results, while remaining rejected on non-WASM `providers-compile`), enforces
+  host-supplied `credential_headers` injection in
   `dom-shell.mjs` via static `hostEnv.credentials[plan_digest]` and/or
   sync/async `hostEnv.getCredentials(req)` (frozen
   `{ planDigest, operation, binding, exportId, origin, destination, headers, signal }`
@@ -1131,6 +1133,58 @@ default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
     deliveries and chronologically interleaved `kind: "store_update"` entries.
   - Differential parity and live Chromium E2E tests live in
     `crates/wodget-ssr/tests/option_b_differential.rs`.
+
+## STAGE-5-FLOW-LOWER-AND-COVERAGE
+
+Stage 5 adds the scoped flow-lowering verification crate
+`crates/flow-lower-checked/` (`FL-01..03`, `FS-01`; obligation status tracked in
+`verification/flow-lower/theorems.json` and `verification/flow-lower/gate.json`,
+conditional on `L-A1..L-A3` and `W-A1..W-A5`/`F-A1..F-A6`), wires `FL-03`
+endpoint resolution into `src/flow_contract/analysis.rs`, enforces
+`--flow-contract` on `--target=wasm providers-compile` and uniform `AI-06` relay
+coverage across all Option B WASM emit paths, adds the machine-checked coverage
+ledger (`docs/coverage-ledger.json`), and adds the Layer 4 paired-execution
+differential noninterference fuzzer (C1 test evidence only; no whole-compiler,
+whole-browser, or noninterference claim follows):
+
+- **Flow-lowering checked model & compiler `FL-03` delegation (`crates/flow-lower-checked/`, `src/flow_contract/analysis.rs`, `verification/flow-lower/`):**
+  - `crates/flow-lower-checked/` defines the Verus-checked abstract lowering
+    model (`model.rs`), expression/control lowering (`expr.rs`, `FL-01`),
+    actor/state/store lowering (`actor.rs`, `FL-02`), bounded type-path walker
+    and multi-actor `PlaceTable` endpoint resolution (`resolve.rs`, `FL-03`),
+    and composed exclusion bridge (`compose.rs`, `FS-01`).
+  - `src/flow_contract/analysis.rs` delegates `port_role`, `walk_type_path`, and
+    full un-prefiltered `PlaceTable` multi-actor endpoint scanning
+    (`resolve_source_endpoint`, `resolve_sink_endpoint`) directly to
+    `flow_lower_checked::resolve` while retaining exact compiler diagnostics and
+    `Unseen` handling.
+- **Provider-neutral WASM `--flow-contract` & uniform `AI-06` enforcement (`src/backends/wasm/{bundle,mod}.rs`, `src/main.rs`, `tests/wasm_neutral_flow_contract.rs`):**
+  - `--target=wasm providers-compile` enforces `--flow-contract` via
+    `compile_wasm_neutral_linked_with_contract`, failing closed on violation,
+    unsupported, or incomplete verdicts (non-WASM `providers-compile` remains
+    rejected when `--flow-contract` is passed).
+  - `emit_bundle_scoped` (`src/backends/wasm/bundle.rs`) enforces
+    `verify_relay_ai06_coverage` whenever `options.per_actor_isolation` is
+    `true`, covering `compile_wasm`, `compile_wasm_with_contract`,
+    `compile_wasm_linked`, `compile_wasm_neutral`, and
+    `compile_wasm_neutral_linked_with_contract` uniformly.
+- **Machine-checked coverage ledger (`docs/coverage-ledger.json`, `src/boundary/catalog.rs`, `tests/boundary_model.rs`, `registry-check`):**
+  - Classifies all 34 boundaries (`B01..B34`) and all 116 flow-path families in
+    `docs/flow-path-inventory.md` under closed dispositions (`proved`,
+    `eliminated_by_option_b`, `c1_tested`, `explicit_exclusion`), rejecting
+    missing/extra/duplicate IDs, malformed `c1_tested` `::` symbol suffixes,
+    missing test files, invalid premises, and any `proved` obligation whose
+    status in `verification/*/theorems.json` is not verified.
+- **Layer 4 paired-execution differential noninterference fuzzer (`crates/wodget-ssr/tests/flow_noninterference_fuzz.rs`):**
+  - Deterministically synthesizes multi-actor `.wodget` programs across `Let`,
+    `UserCall`, `If`, `Match`, `Record`/`List`, `Fold`, `For`, `B06`/`B07`
+    relays, multi-surface layouts, and `headless` actors, compiling passing
+    programs as Option B isolated WASM bundles and asserting bit-for-bit public
+    equivalence across SSR queries, initial + streamed `<template data-wodget-swap>`
+    slot HTML, replay JSON, broker calls, relay frames, and public WFRM DOM
+    patches alongside non-vacuity checks confirming secret execution diverges
+    under paired secret inputs (C1 test evidence only).
+
 
 
 

@@ -134,6 +134,7 @@ struct GeneratedCase {
     contract_json: String,
     expect_violated: bool,
     has_secret_input: bool,
+    has_secret_query: bool,
     public_actor_idx: usize,
     public_slots: Vec<&'static str>,
 }
@@ -536,6 +537,11 @@ fn generate_fuzz_case(rng: &mut SplitMix64, idx: usize) -> GeneratedCase {
     } else {
         ""
     };
+    let sec_loaded_el = if use_query_source {
+        r#"<span class="sec-loaded">{#if has_value(sec_res.data)}{value_or(sec_res.data, SecretData { secret_val: "none", secret_num: 0 }).secret_val}{:else}loading{/if}</span>"#
+    } else {
+        ""
+    };
 
     let pub_reads_clause = if use_b06_relay || leak_mode == 1 {
         "    reads pub_store;\n"
@@ -608,6 +614,7 @@ fn generate_fuzz_case(rng: &mut SplitMix64, idx: usize) -> GeneratedCase {
     view in secret_slot {{
       <div class="sec-box">
         {sec_input_el}
+        {sec_loaded_el}
         <span class="sec-memo">{{sec_memo}}</span>
         <span class="sec-score">{{sec_score}}</span>
         <button class="sec-act-btn" on:click={{run_secret()}}>Run Secret</button>
@@ -664,6 +671,7 @@ fn generate_fuzz_case(rng: &mut SplitMix64, idx: usize) -> GeneratedCase {
         contract_json,
         expect_violated: leak_mode != 0,
         has_secret_input: use_input_source,
+        has_secret_query: use_query_source,
         public_actor_idx: 1,
         public_slots,
     }
@@ -837,6 +845,24 @@ fn encode_input_event(listener_id: u32, text: &str) -> Vec<u8> {
     buf
 }
 
+fn extract_swap_chunks(full_html: &str, slot_id: &str) -> Vec<String> {
+    let needle = format!("<template data-wodget-swap=\"{slot_id}\"");
+    let mut swaps = Vec::new();
+    let mut rest = full_html;
+    while let Some(pos) = rest.find(&needle) {
+        let after = &rest[pos..];
+        let body_start = after.find('>').map(|gt| gt + 1).unwrap_or(needle.len());
+        let body = &after[body_start..];
+        let (end, advance) = match body.find("</template>") {
+            Some(idx) => (idx, body_start + idx + "</template>".len()),
+            None => (body.len(), after.len()),
+        };
+        swaps.push(body[..end].to_owned());
+        rest = &after[advance..];
+    }
+    swaps
+}
+
 fn extract_slot_html(full_html: &str, slot_id: &str) -> String {
     let needle = format!("data-wodget-slot=\"{slot_id}\"");
     let mut snippets = Vec::new();
@@ -850,6 +876,9 @@ fn extract_slot_html(full_html: &str, slot_id: &str) -> String {
             .unwrap_or(after.len().min(512));
         snippets.push(after[..end].to_owned());
         rest = &after[needle.len()..];
+    }
+    for swap in extract_swap_chunks(full_html, slot_id) {
+        snippets.push(format!("swap:{swap}"));
     }
     snippets.join("\n---SWAP---\n")
 }
@@ -868,10 +897,14 @@ fn extract_replay_block(full_html: &str, actor_idx: usize) -> Option<String> {
 struct PublicObservations {
     ssr_public_requests: Vec<(String, String, String)>,
     ssr_public_slots_html: BTreeMap<String, String>,
+    ssr_public_swap_chunks: BTreeMap<String, Vec<String>>,
     ssr_public_replay_json: Option<String>,
+    ssr_secret_slot_html: String,
+    ssr_secret_replay_json: Option<String>,
     runtime_public_broker_calls: Vec<(u32, String, String)>,
     runtime_public_relay_frames: Vec<String>,
     runtime_public_dom_patches: Vec<PatchOp>,
+    runtime_secret_dom_patches: Vec<PatchOp>,
 }
 
 fn execute_option_b_run(
@@ -897,10 +930,14 @@ fn execute_option_b_run(
     .expect("Option B stream_page must succeed");
     let ssr_html = String::from_utf8(ssr_html_bytes).expect("valid utf8 SSR html");
     let mut ssr_public_slots_html = BTreeMap::new();
+    let mut ssr_public_swap_chunks = BTreeMap::new();
     for slot in &case.public_slots {
         ssr_public_slots_html.insert((*slot).to_owned(), extract_slot_html(&ssr_html, slot));
+        ssr_public_swap_chunks.insert((*slot).to_owned(), extract_swap_chunks(&ssr_html, slot));
     }
     let ssr_public_replay_json = extract_replay_block(&ssr_html, case.public_actor_idx);
+    let ssr_secret_slot_html = extract_slot_html(&ssr_html, "secret_slot");
+    let ssr_secret_replay_json = extract_replay_block(&ssr_html, 0);
     let ssr_public_requests = ssr_reqs.lock().unwrap().clone();
 
     // 2. Live isolated per-actor WIR execution + Verified CheckedRelayRouter (`Broker`).
@@ -929,6 +966,7 @@ fn execute_option_b_run(
     let mut runtimes: Vec<Runtime> = Vec::with_capacity(actor_count);
     let mut mount_frames: Vec<Vec<u8>> = Vec::with_capacity(actor_count);
     let mut runtime_public_dom_patches = Vec::new();
+    let mut runtime_secret_dom_patches = Vec::new();
     let mut runtime_public_broker_calls = Vec::new();
     let mut runtime_public_relay_frames = Vec::new();
 
@@ -957,6 +995,8 @@ fn execute_option_b_run(
         let decoded = decode_response_frame(&raw_frame).expect("decode mount WFRM");
         if i == case.public_actor_idx {
             runtime_public_dom_patches.extend(decoded.patches);
+        } else if i == 0 {
+            runtime_secret_dom_patches.extend(decoded.patches);
         }
         for ef in decoded.effects {
             pending_effects.push_back((i, ef));
@@ -976,7 +1016,8 @@ fn execute_option_b_run(
                          pending: &mut VecDeque<(usize, EffectIntent)>,
                          pub_calls: &mut Vec<(u32, String, String)>,
                          pub_relays: &mut Vec<String>,
-                         pub_patches: &mut Vec<PatchOp>| {
+                         pub_patches: &mut Vec<PatchOp>,
+                         sec_patches: &mut Vec<PatchOp>| {
         let mut steps = 0usize;
         while let Some((src_actor, ef)) = pending.pop_front() {
             steps += 1;
@@ -1020,6 +1061,8 @@ fn execute_option_b_run(
                     let frame = decode_response_frame(runtimes[src_actor].output()).unwrap();
                     if src_actor == case.public_actor_idx {
                         pub_patches.extend(frame.patches);
+                    } else if src_actor == 0 {
+                        sec_patches.extend(frame.patches);
                     }
                     for next_ef in frame.effects {
                         pending.push_back((src_actor, next_ef));
@@ -1096,6 +1139,8 @@ fn execute_option_b_run(
                         let frame = decode_response_frame(runtimes[r_idx].output()).unwrap();
                         if r_idx == case.public_actor_idx {
                             pub_patches.extend(frame.patches);
+                        } else if r_idx == 0 {
+                            sec_patches.extend(frame.patches);
                         }
                         for next_ef in frame.effects {
                             pending.push_back((r_idx, next_ef));
@@ -1134,6 +1179,8 @@ fn execute_option_b_run(
                         let frame = decode_response_frame(runtimes[r_idx].output()).unwrap();
                         if r_idx == case.public_actor_idx {
                             pub_patches.extend(frame.patches);
+                        } else if r_idx == 0 {
+                            sec_patches.extend(frame.patches);
                         }
                         for next_ef in frame.effects {
                             pending.push_back((r_idx, next_ef));
@@ -1153,6 +1200,7 @@ fn execute_option_b_run(
         &mut runtime_public_broker_calls,
         &mut runtime_public_relay_frames,
         &mut runtime_public_dom_patches,
+        &mut runtime_secret_dom_patches,
     );
 
     // Feed paired secret user input when present.
@@ -1163,6 +1211,7 @@ fn execute_option_b_run(
         let len = runtimes[0].set_input_bytes(&ev).unwrap();
         assert_eq!(runtimes[0].dispatch_event_from_input(len), 0);
         let frame = decode_response_frame(runtimes[0].output()).unwrap();
+        runtime_secret_dom_patches.extend(frame.patches);
         for ef in frame.effects {
             pending_effects.push_back((0, ef));
         }
@@ -1173,6 +1222,7 @@ fn execute_option_b_run(
             &mut runtime_public_broker_calls,
             &mut runtime_public_relay_frames,
             &mut runtime_public_dom_patches,
+            &mut runtime_secret_dom_patches,
         );
     }
 
@@ -1183,6 +1233,7 @@ fn execute_option_b_run(
     let len = runtimes[0].set_input_bytes(&ev).unwrap();
     assert_eq!(runtimes[0].dispatch_event_from_input(len), 0);
     let frame = decode_response_frame(runtimes[0].output()).unwrap();
+    runtime_secret_dom_patches.extend(frame.patches);
     for ef in frame.effects {
         pending_effects.push_back((0, ef));
     }
@@ -1193,6 +1244,7 @@ fn execute_option_b_run(
         &mut runtime_public_broker_calls,
         &mut runtime_public_relay_frames,
         &mut runtime_public_dom_patches,
+        &mut runtime_secret_dom_patches,
     );
 
     // Trigger public_actor action button (which always emits `emit_public`).
@@ -1219,15 +1271,20 @@ fn execute_option_b_run(
         &mut runtime_public_broker_calls,
         &mut runtime_public_relay_frames,
         &mut runtime_public_dom_patches,
+        &mut runtime_secret_dom_patches,
     );
 
     PublicObservations {
         ssr_public_requests,
         ssr_public_slots_html,
+        ssr_public_swap_chunks,
         ssr_public_replay_json,
+        ssr_secret_slot_html,
+        ssr_secret_replay_json,
         runtime_public_broker_calls,
         runtime_public_relay_frames,
         runtime_public_dom_patches,
+        runtime_secret_dom_patches,
     }
 }
 
@@ -1309,7 +1366,7 @@ fn paired_execution_differential_noninterference_fuzzer_option_b() {
         let obs_a = execute_option_b_run(&bundle, &case, SECRET_PAIR_A);
         let obs_b = execute_option_b_run(&bundle, &case, SECRET_PAIR_B);
 
-        // Ensure the sink was actually exercised in every paired run (anti-vacuity).
+        // Ensure the sink AND SSR channels were actually exercised in every paired run (anti-vacuity).
         assert!(
             obs_a
                 .runtime_public_broker_calls
@@ -1318,6 +1375,56 @@ fn paired_execution_differential_noninterference_fuzzer_option_b() {
             "case {} must invoke emit_public during paired execution",
             case.name
         );
+        assert!(
+            !obs_a.ssr_public_requests.is_empty(),
+            "case {} must issue non-empty SSR public query requests",
+            case.name
+        );
+        assert!(
+            obs_a.ssr_public_replay_json.is_some(),
+            "case {} must emit SSR public replay JSON",
+            case.name
+        );
+        let pub_swaps_a = obs_a
+            .ssr_public_swap_chunks
+            .get("public_slot")
+            .expect("public_slot swap chunks entry");
+        assert!(
+            !pub_swaps_a.is_empty() && pub_swaps_a.iter().any(|s| s.contains(PUBLIC_TEXT)),
+            "case {} must emit settled {PUBLIC_TEXT} in streamed SSR swap HTML for public_slot, got {:?}",
+            case.name,
+            pub_swaps_a
+        );
+        assert!(
+            obs_a.ssr_public_slots_html["public_slot"].contains(PUBLIC_TEXT),
+            "case {} extract_slot_html must include settled {PUBLIC_TEXT} for public_slot",
+            case.name
+        );
+
+        // Anti-vacuity: paired secret inputs MUST actually reach and change secret_actor execution.
+        assert_ne!(
+            obs_a.runtime_secret_dom_patches, obs_b.runtime_secret_dom_patches,
+            "secret_actor live DOM patches must diverge between SECRET_PAIR_A and SECRET_PAIR_B in {}",
+            case.name
+        );
+        if case.has_secret_query {
+            assert_ne!(
+                obs_a.ssr_secret_slot_html, obs_b.ssr_secret_slot_html,
+                "secret_actor SSR slot HTML must diverge under paired secret queries in {}",
+                case.name
+            );
+            assert!(
+                obs_a.ssr_secret_slot_html.contains(SECRET_TEXT_A)
+                    && obs_b.ssr_secret_slot_html.contains(SECRET_TEXT_B),
+                "secret_actor SSR slot HTML must contain paired secret payloads in {}",
+                case.name
+            );
+            assert_ne!(
+                obs_a.ssr_secret_replay_json, obs_b.ssr_secret_replay_json,
+                "secret_actor SSR replay JSON must diverge under paired secret queries in {}",
+                case.name
+            );
+        }
 
         // Bit-for-bit differential noninterference across all public channels.
         assert_eq!(
@@ -1328,6 +1435,11 @@ fn paired_execution_differential_noninterference_fuzzer_option_b() {
         assert_eq!(
             obs_a.ssr_public_slots_html, obs_b.ssr_public_slots_html,
             "SSR public slot HTML diverged under secret variation in {}",
+            case.name
+        );
+        assert_eq!(
+            obs_a.ssr_public_swap_chunks, obs_b.ssr_public_swap_chunks,
+            "SSR public swap chunks diverged under secret variation in {}",
             case.name
         );
         assert_eq!(
@@ -1448,6 +1560,7 @@ fn negative_control_template(
         contract_json: build_contract_json(true, true),
         expect_violated: true,
         has_secret_input: true,
+        has_secret_query: true,
         public_actor_idx: 1,
         public_slots: vec!["public_slot"],
     }

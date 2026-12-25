@@ -7,6 +7,36 @@
     "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06; prospective pending FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6 and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
+      "id": "STAGE-5-FLOW-LOWER-AND-COVERAGE",
+      "level": "C1",
+      "paths": [
+        "docs/contracts.md",
+        "docs/coverage-ledger.json",
+        "crates/flow-lower-checked/Cargo.toml",
+        "crates/flow-lower-checked/src/lib.rs",
+        "crates/flow-lower-checked/src/model.rs",
+        "crates/flow-lower-checked/src/expr.rs",
+        "crates/flow-lower-checked/src/actor.rs",
+        "crates/flow-lower-checked/src/resolve.rs",
+        "crates/flow-lower-checked/src/compose.rs",
+        "crates/flow-lower-checked/tests/lower_checked.rs",
+        "src/flow_contract/analysis.rs",
+        "src/boundary/catalog.rs",
+        "src/backends/wasm/bundle.rs",
+        "src/backends/wasm/mod.rs",
+        "src/main.rs",
+        "tests/boundary_model.rs",
+        "tests/wasm_neutral_flow_contract.rs",
+        "crates/wodget-ssr/tests/flow_noninterference_fuzz.rs",
+        "verification/flow-lower/gate.json",
+        "verification/flow-lower/function-inventory.json",
+        "verification/flow-lower/theorems.json",
+        "verification/flow-lower/trusted-assumptions.json",
+        ".github/workflows/ci.yml",
+        ".github/actions/setup/action.yml"
+      ]
+    },
+    {
       "id": "STAGE-4-OPTION-B-RUNTIME",
       "level": "C1",
       "paths": [

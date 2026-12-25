@@ -276,22 +276,6 @@ pub fn compile_wasm_neutral_linked_with_contract(
         report: None,
     })?;
 
-    if options.per_actor_isolation {
-        let relays = bundle.manifest.relays.as_ref().ok_or_else(|| ContractFailure {
-            diagnostic: Diagnostic::new(
-                "WASM_RELAY_COVERAGE",
-                "per-actor isolation bundle is missing derived relay manifest for AI-06 coverage",
-                0,
-                0,
-            ),
-            report: None,
-        })?;
-        verify_relay_ai06_coverage(relays).map_err(|diagnostic| ContractFailure {
-            diagnostic,
-            report: None,
-        })?;
-    }
-
     let modules_json =
         serde_json::to_string_pretty(&linked.manifest).map_err(|e| ContractFailure {
             diagnostic: Diagnostic::new("WASM_MODULES", e.to_string(), 0, 0),
@@ -313,65 +297,6 @@ pub fn compile_wasm_neutral_linked_with_contract(
             report: None,
         })?;
     Ok(bundle)
-}
-
-/// Verifies `AI-06` broker-to-flow-graph relay coverage matching
-/// `actor_broker_checked::relay::{check_store_grants_covered, check_invalidation_grants_covered}`:
-/// every `declared ∩ approved` store write/read pair and every `declared ∩ approved`
-/// query invalidation edge must appear in `relays.flow_graph_relays`.
-fn verify_relay_ai06_coverage(relays: &RelayManifest) -> Result<(), Diagnostic> {
-    for write in &relays.declared_writes {
-        if !relays.approved_writes.contains(write) {
-            continue;
-        }
-        for read in &relays.approved_reads {
-            if read.store_id != write.store_id {
-                continue;
-            }
-            let expected = RelayFlowEdge {
-                kind: RELAY_KIND_STORE,
-                writer_actor: write.writer_actor,
-                reader_actor: read.reader_actor,
-                channel_id: write.store_id,
-                sub_id: write.field_id,
-            };
-            if !relays.flow_graph_relays.contains(&expected) {
-                return Err(Diagnostic::new(
-                    "WASM_RELAY_COVERAGE",
-                    format!(
-                        "AI-06 store relay coverage failed: writer actor {} -> reader actor {} on store {} field {} is missing from flow_graph_relays",
-                        write.writer_actor, read.reader_actor, write.store_id, write.field_id
-                    ),
-                    0,
-                    0,
-                ));
-            }
-        }
-    }
-    for inv in &relays.declared_invalidations {
-        if !relays.approved_invalidations.contains(inv) {
-            continue;
-        }
-        let expected = RelayFlowEdge {
-            kind: RELAY_KIND_INVALIDATION,
-            writer_actor: inv.writer_actor,
-            reader_actor: inv.reader_actor,
-            channel_id: inv.op_id,
-            sub_id: inv.query_id,
-        };
-        if !relays.flow_graph_relays.contains(&expected) {
-            return Err(Diagnostic::new(
-                "WASM_RELAY_COVERAGE",
-                format!(
-                    "AI-06 invalidation relay coverage failed: writer actor {} -> reader actor {} on op {} query {} is missing from flow_graph_relays",
-                    inv.writer_actor, inv.reader_actor, inv.op_id, inv.query_id
-                ),
-                0,
-                0,
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn locate_linked_diagnostic(mut diagnostic: Diagnostic, linked: &LinkedProgram) -> Diagnostic {
