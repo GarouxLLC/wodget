@@ -538,7 +538,12 @@ mod tests {
         let families: Vec<&str> = all.iter().map(|g| g.family.as_str()).collect();
         assert_eq!(
             families,
-            vec!["actor-fetch", "actor-isolation", "flow-kernel"]
+            vec![
+                "actor-fetch",
+                "actor-isolation",
+                "flow-kernel",
+                "flow-lower"
+            ]
         );
 
         let graph = GateConfig::load(&root, "flow-kernel").unwrap();

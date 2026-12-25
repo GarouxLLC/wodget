@@ -1258,4 +1258,79 @@ app "PerActorIsolationBundle" {
             assert_eq!(m.sha256, digest(full_bytes));
         }
     }
+
+    #[test]
+    fn verify_relay_ai06_coverage_rejects_uncovered_store_and_invalidation_edges() {
+        use crate::backends::wasm::manifest::{
+            RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RelayFlowEdge, RelayInvalidationEdge,
+            RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
+        };
+        let store_write = RelayStoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 1,
+            store_id: 2,
+            field_id: 3,
+        };
+        let store_read = RelayStoreReadGrant {
+            reader_actor: 1,
+            store_id: 2,
+        };
+        let inv_edge = RelayInvalidationEdge {
+            writer_actor: 0,
+            op_id: 4,
+            when_tag: 0,
+            reader_actor: 1,
+            query_id: 5,
+            late_allowed: false,
+        };
+        let covered = RelayManifest {
+            max_relay_passes: 8,
+            cap_ids: BTreeMap::new(),
+            store_ids: BTreeMap::new(),
+            field_ids: BTreeMap::new(),
+            op_ids: BTreeMap::new(),
+            when_tag_ids: BTreeMap::new(),
+            query_ids: BTreeMap::new(),
+            declared_writes: vec![store_write.clone()],
+            approved_writes: vec![store_write],
+            approved_reads: vec![store_read],
+            declared_invalidations: vec![inv_edge.clone()],
+            approved_invalidations: vec![inv_edge],
+            flow_graph_relays: vec![
+                RelayFlowEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 2,
+                    sub_id: 3,
+                },
+                RelayFlowEdge {
+                    kind: RELAY_KIND_INVALIDATION,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 4,
+                    sub_id: 5,
+                },
+            ],
+        };
+        verify_relay_ai06_coverage(&covered).expect("fully covered relays must pass");
+
+        let mut missing_store = covered.clone();
+        missing_store
+            .flow_graph_relays
+            .retain(|e| e.kind != RELAY_KIND_STORE);
+        let err = verify_relay_ai06_coverage(&missing_store)
+            .expect_err("missing store flow edge must fail closed");
+        assert_eq!(err.code, "WASM_RELAY_AI06");
+        assert!(err.message.contains("AI-06"));
+
+        let mut missing_inv = covered;
+        missing_inv
+            .flow_graph_relays
+            .retain(|e| e.kind != RELAY_KIND_INVALIDATION);
+        let err = verify_relay_ai06_coverage(&missing_inv)
+            .expect_err("missing invalidation flow edge must fail closed");
+        assert_eq!(err.code, "WASM_RELAY_AI06");
+        assert!(err.message.contains("AI-06"));
+    }
 }

@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "actor-broker-checked"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
 name = "actor-wasm-runtime"
 version = "0.1.0"
 
@@ -199,6 +206,7 @@ dependencies = [
 name = "fetch-broker-wasm"
 version = "0.1.0"
 dependencies = [
+ "actor-broker-checked",
  "fetch-boundary-checked",
 ]
 
@@ -210,6 +218,13 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 
 [[package]]
 name = "flow-kernel-checked"
+version = "0.1.0"
+dependencies = [
+ "vstd",
+]
+
+[[package]]
+name = "flow-lower-checked"
 version = "0.1.0"
 dependencies = [
  "vstd",
@@ -1280,6 +1295,7 @@ version = "0.1.0"
 dependencies = [
  "fetch-boundary-checked",
  "flow-kernel-checked",
+ "flow-lower-checked",
  "jiff",
  "jiff-tzdb",
  "num-bigint",
@@ -1311,6 +1327,7 @@ dependencies = [
 name = "wodget-ssr"
 version = "0.1.0"
 dependencies = [
+ "actor-broker-checked",
  "actor-wasm-runtime",
  "fetch-boundary-checked",
  "fetch-broker-wasm",

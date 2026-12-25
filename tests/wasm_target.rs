@@ -3503,12 +3503,12 @@ app "Pass2 Flow Contract Reject" {
         .expect("run --target=wasm providers-compile with --flow-contract");
     assert!(
         !output.status.success(),
-        "--target=wasm providers-compile must reject --flow-contract instead of silently ignoring it"
+        "--target=wasm providers-compile must enforce --flow-contract and fail closed on mismatched contract endpoints instead of silently ignoring it"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("--flow-contract"),
-        "expected --flow-contract rejection message, got: {stderr}"
+        stderr.contains("FLOW_CONTRACT") || stderr.contains("flow"),
+        "expected flow-contract enforcement failure diagnostic, got: {stderr}"
     );
     assert!(!out_dir.join("manifest.json").exists());
     let _ = fs::remove_dir_all(&temp);
