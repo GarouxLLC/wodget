@@ -2,12 +2,12 @@ use std::sync::Mutex;
 
 use actor_broker_checked::{
     credentials::{DeclaredCredHeader, SuppliedCredHeader},
-    host_ops::{HostOpGrant, HostOpPolicy},
+    host_ops::{AppPrefGrant, HostOpGrant, HostOpPolicy},
     neutral_response::{
-        CompletionSpec, CompletionTag, HeaderMatch, NeutralRule, ObservedCompletion,
+        self, CompletionSpec, CompletionTag, HeaderMatch, NeutralRule, ObservedCompletion,
         ObservedResponse, OpKind, TransportError, Verdict as NeutralVerdict,
     },
-    relay::RelayEdge,
+    relay::{InvalidationEdge, RelayEdge, StoreReadGrant, StoreWriteGrant},
     surfaces::{DomOpKind, NodeOwnership, SlotEntry},
 };
 use fetch_boundary_checked::{
@@ -19,10 +19,10 @@ use fetch_boundary_checked::{
 use fetch_broker_wasm::{
     Broker, broker_abi_version, broker_admit_capability_pin, broker_admit_dispatch,
     broker_admit_dom_op, broker_admit_host_op, broker_check_data, broker_check_plan,
-    broker_check_relay_coverage, broker_evaluate_neutral_response, broker_execute_trace,
-    broker_frame_count, broker_init, broker_input_ptr, broker_output_len, broker_output_ptr,
-    broker_reset, broker_step, broker_validate_credentials, broker_validate_slot_table, unified,
-    wire,
+    broker_check_relay_coverage, broker_check_routing_tables_covered,
+    broker_evaluate_neutral_response, broker_execute_trace, broker_frame_count, broker_init,
+    broker_input_ptr, broker_neutral_input_ptr, broker_output_len, broker_output_ptr, broker_reset,
+    broker_step, broker_validate_credentials, broker_validate_slot_table, unified, wire,
 };
 
 static FFI_LOCK: Mutex<()> = Mutex::new(());
@@ -3354,5 +3354,361 @@ fn unified_exports_reject_malformed_truncated_trailing_and_over_limit_wire_input
             .iter()
             .all(|&b| b == 0),
         "validate_credentials_from_input must zeroize input buffer"
+    );
+}
+
+#[test]
+fn stage3_remediation_over_1mib_neutral_plan_batching_and_single_rule_budget() {
+    let _guard = FFI_LOCK.lock().unwrap();
+
+    // 1. Reproduce the Stage 3 reviewer's >1 MiB (1,082,823+ byte) synthetic
+    // multi-rule provider plan: reference evaluator and batched broker must
+    // both return Applied (`EVAL_MATCHED`, `VERDICT_APPLIED`, `SETTLED_OK`),
+    // never `ERR_LIMIT_EXCEEDED`.
+    let mut rules = Vec::new();
+    let pad_val = vec![b'x'; 2_048];
+    for idx in 0..550usize {
+        rules.push(NeutralRule {
+            status: if idx == 549 { 200 } else { 201 },
+            has_body_hash: false,
+            body_hash: Vec::new(),
+            headers: vec![HeaderMatch {
+                name: format!("x-pad-{idx}").into_bytes(),
+                value: pad_val.clone(),
+            }],
+            verdict: NeutralVerdict::Applied,
+            completion: CompletionSpec {
+                tag: CompletionTag::Ok,
+                has_variant: false,
+                variant: Vec::new(),
+                code: Vec::new(),
+            },
+        });
+    }
+    let large_input = unified::EvaluateNeutralResponseInput {
+        rules,
+        resp: ObservedResponse {
+            status: 200,
+            has_body_hash: false,
+            body_hash: Vec::new(),
+            headers: vec![HeaderMatch {
+                name: b"x-pad-549".to_vec(),
+                value: pad_val.clone(),
+            }],
+        },
+        completion: ObservedCompletion {
+            present: true,
+            tag: CompletionTag::Ok,
+            variant_or_code: Vec::new(),
+        },
+        op_kind: OpKind::Mutation,
+        dispatched: true,
+        transport_err: TransportError::None,
+        has_failure_code: false,
+    };
+    let full_wire = unified::try_encode_evaluate_neutral_response(&large_input)
+        .expect("large multi-rule plan must encode within MAX_UNIFIED_NEUTRAL_INPUT_BYTES");
+    assert!(
+        full_wire.len() > 1_082_823,
+        "synthetic plan wire payload ({}) must exceed 1,082,823 bytes",
+        full_wire.len()
+    );
+
+    let ref_eval = neutral_response::evaluate_response(
+        &large_input.rules,
+        &large_input.resp,
+        &large_input.completion,
+    );
+    assert_eq!(
+        ref_eval,
+        neutral_response::EvalResult::Matched {
+            rule_index: 549,
+            verdict: NeutralVerdict::Applied,
+        }
+    );
+
+    let mut broker = Broker::new();
+    let batched_out =
+        unified::evaluate_neutral_response_batched(&mut broker, &large_input, 512 * 1024)
+            .expect("batched evaluation must succeed across >1 MiB plans");
+    assert_eq!(batched_out.eval_tag, unified::EVAL_MATCHED);
+    assert_eq!(batched_out.rule_index_or_count, 549);
+    assert_eq!(batched_out.verdict, unified::VERDICT_APPLIED);
+    assert_eq!(batched_out.settled_outcome, unified::SETTLED_OK);
+
+    // Ambiguous 3-match plan split across 3 batches must fail closed with exact
+    // `matched_count == 3` matching single-pass `evaluate_response`.
+    let mut ambiguous_input = large_input.clone();
+    ambiguous_input.rules[0].status = 200;
+    ambiguous_input.rules[0].headers[0].name = b"x-pad-549".to_vec();
+    ambiguous_input.rules[275].status = 200;
+    ambiguous_input.rules[275].headers[0].name = b"x-pad-549".to_vec();
+    let ambig_out =
+        unified::evaluate_neutral_response_batched(&mut broker, &ambiguous_input, 512 * 1024)
+            .expect("batched evaluation of 3-match ambiguous plan");
+    assert_eq!(ambig_out.eval_tag, unified::EVAL_PROTOCOL_ERROR);
+    assert_eq!(ambig_out.rule_index_or_count, 3);
+    assert_eq!(ambig_out.verdict, unified::VERDICT_NONE);
+    assert_eq!(ambig_out.settled_outcome, unified::SETTLED_UNKNOWN);
+
+    // Unmatched >1 MiB observed header and >1 MiB `ok` completion tag must not
+    // abort broker evaluation of a valid matching rule in another batch.
+    let huge_obs_input = unified::EvaluateNeutralResponseInput {
+        rules: vec![
+            NeutralRule {
+                status: 200,
+                has_body_hash: false,
+                body_hash: Vec::new(),
+                headers: vec![HeaderMatch {
+                    name: b"x-big".to_vec(),
+                    value: b"expected".to_vec(),
+                }],
+                verdict: NeutralVerdict::NotApplied,
+                completion: CompletionSpec {
+                    tag: CompletionTag::Ok,
+                    has_variant: false,
+                    variant: Vec::new(),
+                    code: Vec::new(),
+                },
+            },
+            NeutralRule {
+                status: 200,
+                has_body_hash: false,
+                body_hash: Vec::new(),
+                headers: Vec::new(),
+                verdict: NeutralVerdict::Applied,
+                completion: CompletionSpec {
+                    tag: CompletionTag::Ok,
+                    has_variant: false,
+                    variant: Vec::new(),
+                    code: Vec::new(),
+                },
+            },
+        ],
+        resp: ObservedResponse {
+            status: 200,
+            has_body_hash: false,
+            body_hash: Vec::new(),
+            headers: vec![HeaderMatch {
+                name: b"x-big".to_vec(),
+                value: vec![b'z'; wire::MAX_INPUT_BYTES + 1],
+            }],
+        },
+        completion: ObservedCompletion {
+            present: true,
+            tag: CompletionTag::Ok,
+            variant_or_code: vec![b't'; wire::MAX_INPUT_BYTES + 1],
+        },
+        op_kind: OpKind::Mutation,
+        dispatched: true,
+        transport_err: TransportError::None,
+        has_failure_code: false,
+    };
+    let huge_obs_out =
+        unified::evaluate_neutral_response_batched(&mut broker, &huge_obs_input, 512 * 1024)
+            .expect("oversized unmatched observed header/tag must be filtered cleanly");
+    assert_eq!(huge_obs_out.eval_tag, unified::EVAL_MATCHED);
+    assert_eq!(huge_obs_out.rule_index_or_count, 1);
+    assert_eq!(huge_obs_out.verdict, unified::VERDICT_APPLIED);
+    assert_eq!(huge_obs_out.settled_outcome, unified::SETTLED_OK);
+
+    // 2. Worst-case compiler-admitted 8 MiB single rule (1,024 headers × 8,181 B
+    // matching observed headers -> 16,779,315+ wire bytes > 16 MiB) must succeed
+    // over C-ABI via `broker_neutral_input_ptr` (20 MiB cap) while
+    // `broker_input_ptr` keeps its 1 MiB cap.
+    let big_val = vec![b'h'; 8_181];
+    let big_headers: Vec<HeaderMatch> = (0..1_024usize)
+        .map(|i| HeaderMatch {
+            name: format!("h{i:03}").into_bytes(),
+            value: big_val.clone(),
+        })
+        .collect();
+    let single_big_rule = unified::EvaluateNeutralResponseInput {
+        rules: vec![NeutralRule {
+            status: 200,
+            has_body_hash: false,
+            body_hash: Vec::new(),
+            headers: big_headers.clone(),
+            verdict: NeutralVerdict::Applied,
+            completion: CompletionSpec {
+                tag: CompletionTag::Ok,
+                has_variant: false,
+                variant: Vec::new(),
+                code: Vec::new(),
+            },
+        }],
+        resp: ObservedResponse {
+            status: 200,
+            has_body_hash: false,
+            body_hash: Vec::new(),
+            headers: big_headers,
+        },
+        completion: ObservedCompletion {
+            present: true,
+            tag: CompletionTag::Ok,
+            variant_or_code: Vec::new(),
+        },
+        op_kind: OpKind::Mutation,
+        dispatched: true,
+        transport_err: TransportError::None,
+        has_failure_code: false,
+    };
+    let single_wire = unified::try_encode_evaluate_neutral_response(&single_big_rule)
+        .expect("worst-case 8 MiB single rule + matching observed headers must encode");
+    assert!(
+        single_wire.len() > 16 * 1024 * 1024,
+        "worst-case single-rule wire payload ({}) must exceed 16 MiB",
+        single_wire.len()
+    );
+    assert_eq!(
+        broker_input_ptr(single_wire.len() as u32),
+        0,
+        "legacy broker_input_ptr must retain its 1 MiB cap"
+    );
+    let ptr = broker_neutral_input_ptr(single_wire.len() as u32);
+    assert_ne!(ptr, 0, "broker_neutral_input_ptr must reserve >1 MiB");
+    unsafe {
+        std::ptr::copy_nonoverlapping(single_wire.as_ptr(), ptr as *mut u8, single_wire.len());
+    }
+    let rc = broker_evaluate_neutral_response(single_wire.len() as u32);
+    assert_eq!(rc, i32::from(unified::EVAL_MATCHED));
+    let out_len = broker_output_len() as usize;
+    let out_bytes =
+        unsafe { std::slice::from_raw_parts(broker_output_ptr() as *const u8, out_len) };
+    let decoded = unified::decode_neutral_response_output(out_bytes).expect("valid 7-byte output");
+    assert_eq!(decoded.eval_tag, unified::EVAL_MATCHED);
+    assert_eq!(decoded.rule_index_or_count, 0);
+    assert_eq!(decoded.verdict, unified::VERDICT_APPLIED);
+    assert_eq!(decoded.settled_outcome, unified::SETTLED_OK);
+    // Exceeding MAX_UNIFIED_NEUTRAL_INPUT_BYTES is still rejected cleanly.
+    assert_eq!(
+        broker_neutral_input_ptr((unified::MAX_UNIFIED_NEUTRAL_INPUT_BYTES + 1) as u32),
+        0
+    );
+}
+
+#[test]
+fn stage3_remediation_ai06_routing_tables_coverage_over_c_abi() {
+    let _guard = FFI_LOCK.lock().unwrap();
+
+    let w_grant = StoreWriteGrant {
+        writer_actor: 0,
+        cap_id: 1,
+        store_id: 7,
+        field_id: 2,
+    };
+    let r_grant = StoreReadGrant {
+        reader_actor: 1,
+        store_id: 7,
+    };
+    let inv_edge = InvalidationEdge {
+        writer_actor: 1,
+        op_id: 3,
+        when_tag: 0,
+        reader_actor: 0,
+        query_id: 4,
+        late_allowed: false,
+    };
+    let pref_w = AppPrefGrant {
+        actor_id: 0,
+        key_id: 9,
+        write: true,
+    };
+    let pref_r = AppPrefGrant {
+        actor_id: 1,
+        key_id: 9,
+        write: false,
+    };
+
+    // Counterexample from Stage 3 review: empty flow_graph_relays with non-empty
+    // routable grant tables MUST be rejected (0).
+    let uncovered = unified::CheckRoutingTablesInput {
+        declared_writes: vec![w_grant],
+        approved_writes: vec![w_grant],
+        approved_reads: vec![r_grant],
+        declared_invalidations: vec![inv_edge],
+        approved_invalidations: vec![inv_edge],
+        declared_prefs: vec![pref_w, pref_r],
+        approved_prefs: vec![pref_w, pref_r],
+        flow_graph_relays: Vec::new(),
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_check_routing_tables(&uncovered),
+            broker_check_routing_tables_covered
+        ),
+        (0, vec![0])
+    );
+
+    // Full flow_graph_relays covering store, invalidation, and app-pref pairs
+    // (including writer self-read on app-pref key 9) MUST be admitted (1).
+    let covered = unified::CheckRoutingTablesInput {
+        flow_graph_relays: vec![
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 7,
+                sub_id: 2,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_INVALIDATION,
+                writer_actor: 1,
+                reader_actor: 0,
+                channel_id: 3,
+                sub_id: 4,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_APP_PREF,
+                writer_actor: 0,
+                reader_actor: 0,
+                channel_id: 9,
+                sub_id: 0,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_APP_PREF,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 9,
+                sub_id: 0,
+            },
+        ],
+        ..uncovered.clone()
+    };
+    let encoded_covered = unified::encode_check_routing_tables(&covered);
+    assert_eq!(
+        ffi_call_with_bytes(&encoded_covered, broker_check_routing_tables_covered),
+        (1, vec![1])
+    );
+
+    // Dropping any single required flow-graph edge flips admission back to 0.
+    for drop_idx in 0..covered.flow_graph_relays.len() {
+        let mut partial = covered.clone();
+        partial.flow_graph_relays.remove(drop_idx);
+        assert_eq!(
+            ffi_call_with_bytes(
+                &unified::encode_check_routing_tables(&partial),
+                broker_check_routing_tables_covered
+            ),
+            (0, vec![0]),
+            "dropping flow-graph edge {drop_idx} must fail routing-table coverage"
+        );
+    }
+
+    // Wire error hygiene: bad input len, truncation, and trailing bytes.
+    assert_eq!(
+        broker_check_routing_tables_covered(u32::MAX),
+        wire::ERR_BAD_INPUT_LEN
+    );
+    let mut broker = Broker::new();
+    assert_eq!(
+        broker.check_routing_tables_covered_bytes(&encoded_covered[..encoded_covered.len() - 1]),
+        wire::ERR_TRUNCATED
+    );
+    let mut with_extra = encoded_covered;
+    with_extra.push(0xAA);
+    assert_eq!(
+        broker.check_routing_tables_covered_bytes(&with_extra),
+        wire::ERR_TRAILING_BYTES
     );
 }

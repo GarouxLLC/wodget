@@ -47,6 +47,16 @@ impl Broker {
         Some(self.input.as_mut_ptr())
     }
 
+    pub fn reserve_neutral_input(&mut self, len: usize) -> Option<*mut u8> {
+        if len > unified::MAX_UNIFIED_NEUTRAL_INPUT_BYTES {
+            return None;
+        }
+        if self.input.len() < len {
+            self.input.resize(len, 0);
+        }
+        Some(self.input.as_mut_ptr())
+    }
+
     pub fn input_slice(&self, len: usize) -> Result<&[u8], i32> {
         if len > MAX_INPUT_BYTES || len > self.input.len() {
             return Err(ERR_BAD_INPUT_LEN);
@@ -310,7 +320,7 @@ impl Broker {
     }
 
     pub fn evaluate_neutral_response_from_input(&mut self, len: usize) -> i32 {
-        if len > MAX_INPUT_BYTES || len > self.input.len() {
+        if len > unified::MAX_UNIFIED_NEUTRAL_INPUT_BYTES || len > self.input.len() {
             self.output.clear();
             return ERR_BAD_INPUT_LEN;
         }
@@ -378,6 +388,18 @@ impl Broker {
             return ERR_BAD_INPUT_LEN;
         }
         unified::dispatch_check_relay_coverage(&self.input[..len], &mut self.output)
+    }
+
+    pub fn check_routing_tables_covered_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_check_routing_tables(bytes, &mut self.output)
+    }
+
+    pub fn check_routing_tables_covered_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_check_routing_tables(&self.input[..len], &mut self.output)
     }
 
     pub fn admit_capability_pin_bytes(&mut self, bytes: &[u8]) -> i32 {

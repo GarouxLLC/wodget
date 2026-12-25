@@ -29,7 +29,7 @@
     "FM-06": {
       "status": "verified_reference_model",
       "crate_dir": "crates/actor-broker-checked",
-      "statement": "Unified neutral response evaluator & mutation settlement in crates/actor-broker-checked/src/neutral_response.rs (wired into crates/fetch-broker-wasm/, dom_shell/caps.rs, and crates/wodget-ssr/): total deterministic unique-match rule evaluation, Applied never admits Failed, dispatched Mutation uncertainty settles strictly to SettledOutcome::Unknown, and overflow-safe header budget deduction."
+      "statement": "Unified neutral response evaluator & mutation settlement in crates/actor-broker-checked/src/neutral_response.rs (wired into crates/fetch-broker-wasm/, dom_shell/caps.rs, and crates/wodget-ssr/): total deterministic unique-match rule evaluation, exact batched split equivalence (combine_eval_batch / finalize_eval_batches / evaluate_batch_split_equiv) preserving unique-match semantics across bounded ABI chunks, Applied never admits Failed, dispatched Mutation uncertainty settles strictly to SettledOutcome::Unknown, and overflow-safe header budget deduction."
     },
     "FM-07": {
       "status": "verified_reference_model",
@@ -48,7 +48,7 @@
     }
   },
   "production_plan_validation": "integrated_unconditional_shared_checker_with_unproved_C1_conversion",
-  "evidence": "Local Windows Verus 0.2026.11.02 verification passes 270 obligations in crates/fetch-boundary-checked/ (FM-01..05 verified under verification/actor-fetch/gate.json, 23 negative mutations) and 187 obligations in crates/actor-broker-checked/ (FM-06..08 and AI-02..06 verified under verification/actor-isolation/gate.json, 22 negative mutations, conditional on W-A1..W-A5; hosted CI matrix gates remain separate).",
+  "evidence": "Local Windows Verus 0.2026.11.02 verification passes 270 obligations in crates/fetch-boundary-checked/ (FM-01..05 verified under verification/actor-fetch/gate.json, 23 negative mutations) and 215 obligations in crates/actor-broker-checked/ (FM-06..08 and AI-02..06 verified under verification/actor-isolation/gate.json, 25 negative mutations, conditional on W-A1..W-A5; hosted CI matrix gates remain separate).",
   "reviews": "Clean-context review/fix rounds complete for FM-01..03, Stage 2 FM-04..05 (actor-fetch/reviews.md), and Stage 3 FM-06..08 (actor-isolation/reviews.md)",
   "limitations": [
     "WASM broker and SSR guarantees (FM-04..08) remain conditional on explicit unproved premises W-A1..W-A5",

@@ -4,8 +4,10 @@ use actor_broker_checked::host_ops::{
 };
 use actor_broker_checked::lifecycle::LifecycleMachine;
 use actor_broker_checked::relay::{
-    check_relay_table_covered, InvalidationEdge, RelayEdge, RelayRouter, StoreReadGrant,
-    StoreWriteGrant, RELAY_KIND_APP_PREF, RELAY_KIND_INVALIDATION, RELAY_KIND_STORE,
+    check_app_pref_grants_covered, check_invalidation_grants_covered, check_relay_table_covered,
+    check_store_grants_covered, CheckedRelayRouter, InvalidationEdge, RelayEdge, RelayRouter,
+    StoreReadGrant, StoreWriteGrant, RELAY_KIND_APP_PREF, RELAY_KIND_INVALIDATION,
+    RELAY_KIND_STORE,
 };
 use actor_broker_checked::surfaces::{
     admit_dom_op, encode_scope_local_id, validate_slot_table, DomOpKind, NodeOwnership, SlotEntry,
@@ -403,4 +405,289 @@ fn ai05_and_ai06_relay_routing_and_flow_graph_bridge() {
 
     assert!(check_relay_table_covered(&broker_relays, &fg_covering));
     assert!(!check_relay_table_covered(&broker_relays, &fg_missing));
+}
+
+#[test]
+fn ai06_checked_relay_router_rejects_uncovered_grant_tables_and_routes_covered() {
+    let live = vec![true, false, true, true];
+
+    let write = StoreWriteGrant {
+        writer_actor: 0,
+        cap_id: 5,
+        store_id: 100,
+        field_id: 1,
+    };
+    let unapproved_write = StoreWriteGrant {
+        writer_actor: 2,
+        cap_id: 9,
+        store_id: 100,
+        field_id: 2,
+    };
+    let declared_writes = vec![write, unapproved_write];
+    let approved_writes = vec![write];
+    let approved_reads = vec![
+        StoreReadGrant {
+            reader_actor: 3,
+            store_id: 100,
+        },
+        StoreReadGrant {
+            reader_actor: 1,
+            store_id: 100,
+        }, // dead actor still covered in grant table
+        StoreReadGrant {
+            reader_actor: 2,
+            store_id: 100,
+        },
+        StoreReadGrant {
+            reader_actor: 0,
+            store_id: 200,
+        }, // different store
+    ];
+
+    let inv_ok = InvalidationEdge {
+        writer_actor: 0,
+        op_id: 7,
+        when_tag: 1,
+        reader_actor: 2,
+        query_id: 55,
+        late_allowed: true,
+    };
+    let inv_not_late = InvalidationEdge {
+        writer_actor: 0,
+        op_id: 7,
+        when_tag: 1,
+        reader_actor: 3,
+        query_id: 66,
+        late_allowed: false,
+    };
+    let inv_unapproved = InvalidationEdge {
+        writer_actor: 0,
+        op_id: 7,
+        when_tag: 1,
+        reader_actor: 0,
+        query_id: 77,
+        late_allowed: true,
+    };
+    let declared_invs = vec![inv_ok, inv_not_late, inv_unapproved];
+    let approved_invs = vec![inv_ok, inv_not_late];
+
+    // Reviewer counterexample: empty flow_graph_relays with non-empty store/invalidation
+    // grant tables MUST be rejected at CheckedRelayRouter construction!
+    let empty_fg: Vec<RelayEdge> = vec![];
+    assert!(!check_store_grants_covered(
+        &declared_writes,
+        &approved_writes,
+        &approved_reads,
+        &empty_fg,
+    ));
+    assert!(!check_invalidation_grants_covered(
+        &declared_invs,
+        &approved_invs,
+        &empty_fg,
+    ));
+    assert!(CheckedRelayRouter::new(
+        4,
+        declared_writes.clone(),
+        approved_writes.clone(),
+        approved_reads.clone(),
+        declared_invs.clone(),
+        approved_invs.clone(),
+        &empty_fg,
+    )
+    .is_none());
+
+    let store_edges = vec![
+        RelayEdge {
+            kind: RELAY_KIND_STORE,
+            writer_actor: 0,
+            reader_actor: 1,
+            channel_id: 100,
+            sub_id: 1,
+        },
+        RelayEdge {
+            kind: RELAY_KIND_STORE,
+            writer_actor: 0,
+            reader_actor: 2,
+            channel_id: 100,
+            sub_id: 1,
+        },
+        RelayEdge {
+            kind: RELAY_KIND_STORE,
+            writer_actor: 0,
+            reader_actor: 3,
+            channel_id: 100,
+            sub_id: 1,
+        },
+    ];
+    let inv_edges = vec![
+        RelayEdge {
+            kind: RELAY_KIND_INVALIDATION,
+            writer_actor: 0,
+            reader_actor: 2,
+            channel_id: 7,
+            sub_id: 55,
+        },
+        RelayEdge {
+            kind: RELAY_KIND_INVALIDATION,
+            writer_actor: 0,
+            reader_actor: 3,
+            channel_id: 7,
+            sub_id: 66,
+        },
+    ];
+
+    // Only store edges covered -> still rejected due to missing invalidation edges.
+    assert!(check_store_grants_covered(
+        &declared_writes,
+        &approved_writes,
+        &approved_reads,
+        &store_edges,
+    ));
+    assert!(!check_invalidation_grants_covered(
+        &declared_invs,
+        &approved_invs,
+        &store_edges,
+    ));
+    assert!(CheckedRelayRouter::new(
+        4,
+        declared_writes.clone(),
+        approved_writes.clone(),
+        approved_reads.clone(),
+        declared_invs.clone(),
+        approved_invs.clone(),
+        &store_edges,
+    )
+    .is_none());
+
+    // Only invalidation edges covered -> rejected due to missing store edges.
+    assert!(CheckedRelayRouter::new(
+        4,
+        declared_writes.clone(),
+        approved_writes.clone(),
+        approved_reads.clone(),
+        declared_invs.clone(),
+        approved_invs.clone(),
+        &inv_edges,
+    )
+    .is_none());
+
+    // Complete flow_graph_relays -> CheckedRelayRouter succeeds and routes all covered targets!
+    let mut full_fg = store_edges.clone();
+    full_fg.extend(inv_edges.clone());
+
+    let mut checked = CheckedRelayRouter::new(
+        2,
+        declared_writes,
+        approved_writes,
+        approved_reads,
+        declared_invs,
+        approved_invs,
+        &full_fg,
+    )
+    .expect("complete flow_graph_relays must admit CheckedRelayRouter");
+
+    let (seq1, recipients) = checked.route_store_write(4, &live, &write, 0, 0).unwrap();
+    assert_eq!(seq1, 1);
+    assert_eq!(recipients, vec![2, 3]);
+    for &r in &recipients {
+        assert!(full_fg.contains(&RelayEdge {
+            kind: RELAY_KIND_STORE,
+            writer_actor: write.writer_actor,
+            reader_actor: r,
+            channel_id: write.store_id,
+            sub_id: write.field_id,
+        }));
+    }
+
+    // Unapproved write is still rejected.
+    assert!(checked
+        .route_store_write(4, &live, &unapproved_write, 1, 0)
+        .is_none());
+
+    let (seq2, targets) = checked.route_invalidation(4, &live, 0, 7, 1, true).unwrap();
+    assert_eq!(seq2, 2);
+    assert_eq!(targets, vec![(2, 55)]);
+    for &(r, q) in &targets {
+        assert!(full_fg.contains(&RelayEdge {
+            kind: RELAY_KIND_INVALIDATION,
+            writer_actor: 0,
+            reader_actor: r,
+            channel_id: 7,
+            sub_id: q,
+        }));
+    }
+
+    assert_eq!(checked.relay_seq(), 2);
+    assert_eq!(checked.relay_passes(), 2);
+    assert_eq!(checked.max_relay_passes(), 2);
+
+    // Budget exhausted -> fail closed.
+    assert!(checked.route_store_write(4, &live, &write, 0, 0).is_none());
+    assert!(checked
+        .route_invalidation(4, &live, 0, 7, 1, false)
+        .is_none());
+
+    // App-pref grant coverage check (dual-approved writer + dual-approved grants sharing key_id).
+    let pref_writer = AppPrefGrant {
+        actor_id: 0,
+        key_id: 10,
+        write: true,
+    };
+    let pref_reader = AppPrefGrant {
+        actor_id: 3,
+        key_id: 10,
+        write: false,
+    };
+    let pref_other_key = AppPrefGrant {
+        actor_id: 2,
+        key_id: 99,
+        write: false,
+    };
+    let pref_unapproved = AppPrefGrant {
+        actor_id: 1,
+        key_id: 10,
+        write: false,
+    };
+    let declared_prefs = vec![pref_writer, pref_reader, pref_other_key, pref_unapproved];
+    let approved_prefs = vec![pref_writer, pref_reader, pref_other_key];
+
+    let fg_pref_complete = vec![
+        RelayEdge {
+            kind: RELAY_KIND_APP_PREF,
+            writer_actor: 0,
+            reader_actor: 0,
+            channel_id: 10,
+            sub_id: 0,
+        },
+        RelayEdge {
+            kind: RELAY_KIND_APP_PREF,
+            writer_actor: 0,
+            reader_actor: 3,
+            channel_id: 10,
+            sub_id: 0,
+        },
+    ];
+    let fg_pref_missing = vec![RelayEdge {
+        kind: RELAY_KIND_APP_PREF,
+        writer_actor: 0,
+        reader_actor: 0,
+        channel_id: 10,
+        sub_id: 0,
+    }];
+
+    assert!(check_app_pref_grants_covered(
+        &declared_prefs,
+        &approved_prefs,
+        &fg_pref_complete,
+    ));
+    assert!(!check_app_pref_grants_covered(
+        &declared_prefs,
+        &approved_prefs,
+        &fg_pref_missing,
+    ));
+    assert!(!check_app_pref_grants_covered(
+        &declared_prefs,
+        &approved_prefs,
+        &empty_fg,
+    ));
 }

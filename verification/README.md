@@ -38,7 +38,7 @@ identity.
 | --- | --- | --- | --- | --- |
 | `flow-kernel` | `crates/flow-kernel-checked` | 106 | `verification/flow-kernel/gate.json` | `G-A1..G-A3`, `W-A1..W-A5` |
 | `actor-fetch` | `crates/fetch-boundary-checked`, `crates/actor-broker-checked` | 270 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
-| `actor-isolation` | `crates/actor-broker-checked` | 187 | `verification/actor-isolation/gate.json` | `W-A1..W-A5` |
+| `actor-isolation` | `crates/actor-broker-checked` | 215 | `verification/actor-isolation/gate.json` | `W-A1..W-A5` |
 | `flow-lower` | `crates/flow-lower-checked` | 0 | Pending (crate not yet added) | `L-A1..L-A3`, `W-A1..W-A5`, `F-A1..F-A6` |
 
 ## Registered obligation ledger
@@ -57,7 +57,7 @@ identity.
 | `FM-03` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Finite-trace mediation and transfer across all admitted traces |
 | `FM-04` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Hardened dispatch (`channel <= 2`, `?`/`#`/space path rejection, `check_credential_non_override`), `StreamState` budgets + `browser_eof`, `query_only` SSR mode, and WASM `trust` admission |
 | `FM-05` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Verified bounded binary wire codec (`wire_core`/`wire_frame` round-trip & trailing-bytes), optional query `'-'`/`'='` injectivity, `unissuable_local_plan()` unsatisfiability, and `step_wire` trace preservation |
-| `FM-06` | `actor-fetch` | `crates/actor-broker-checked` | `verified_reference_model` | Unified neutral response evaluator (`evaluate_response`), `Applied` != `Failed`, dispatched mutation `Unknown` settlement, and overflow-safe header budget deduction |
+| `FM-06` | `actor-fetch` | `crates/actor-broker-checked` | `verified_reference_model` | Unified neutral response evaluator (`evaluate_response`), exact batched split equivalence (`evaluate_batch_split_equiv`), `Applied` != `Failed`, dispatched mutation `Unknown` settlement, and overflow-safe header budget deduction |
 | `FM-07` | `actor-fetch` | `crates/actor-broker-checked` | `verified_reference_model` | Host credential header policy pre-validation, post-Issue exact set/ASCII/budget enforcement, and value-oblivious non-leakage (`credential_injection_value_oblivious`) |
 | `FM-08` | `actor-fetch` | `crates/actor-broker-checked` | `verified_reference_model` | SSR query-only mediation, strictly monotonic acyclic `EffectDisposition`, non-deferrable security replay errors, approved-read `B06` replay gating, capability pin check, and same-origin `forward_headers` |
 | `FM-JS` | `actor-fetch` | `crates/fetch-boundary-checked` | `conditional_unproved` | Conditional SES embed runtime corollary under explicit unproved premises `F-A1..F-A6` |
@@ -65,7 +65,7 @@ identity.
 | `AI-03` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Static slot ownership table uniqueness/non-nesting, live-actor `target_node_id` DOM op admission, and injective `scope_local_id` encoding |
 | `AI-04` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Generational lifetime & monotonic revocation (`Ghost<Seq<LifecycleEvent>>` non-resurrection, bidirectional cross-actor frame preservation, non-wrapping counters, 1:1 cancel accounting) |
 | `AI-05` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Inter-actor relay router (`B06` sorted live approved-reader store writes with monotonic `relay_seq` & zero reverse-channel; `B07` dual-approved late-gated invalidations) |
-| `AI-06` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Broker-to-flow-graph relay soundness bridge (`BrokerRelays ⊆ FlowGraphRelays` for `B06`/`B07`/`B08` edges) |
+| `AI-06` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | End-to-end broker-to-flow-graph relay soundness bridge (`CheckedRelayRouter` & grant-table coverage over actual `B06`/`B07`/`B08` tables proving every emitted relay belongs to `FlowGraphRelays`) |
 | `FL-01` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Typed-IR expression and control-flow lowering soundness |
 | `FL-02` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Actor state, derived value, action, and shared-store lowering soundness |
 | `FL-03` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Source and sink endpoint lowering completeness |

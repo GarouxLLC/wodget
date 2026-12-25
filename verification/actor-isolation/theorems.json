@@ -4,7 +4,7 @@
   "status": "verified_reference_model_with_reviewed_local_application_evidence",
   "crate_dir": "crates/actor-broker-checked",
   "scope": "Unified WASM actor isolation, surface ownership, generational lifecycle, inter-actor relay routing, flow-graph relay bridge, neutral response settlement, host credential policy, and SSR mediation under pn3.embed.wasm.confined.v1 (conditional on W-A1..W-A5)",
-  "verified_obligation_count": 187,
+  "verified_obligation_count": 215,
   "obligations": {
     "AI-02": {
       "status": "verified_reference_model",
@@ -24,11 +24,11 @@
     },
     "AI-06": {
       "status": "verified_reference_model",
-      "statement": "Broker-to-flow-graph relay soundness bridge in crates/actor-broker-checked/src/relay.rs: check_relay_table_covered and admitted_broker_relays_subset_of_flow_graph prove every B06/B07/B08 inter-actor relay edge admitted into the broker startup table is present in the static flow-contract graph checked by FG-01..07."
+      "statement": "End-to-end broker-to-flow-graph relay soundness bridge in crates/actor-broker-checked/src/relay.rs: check_store_grants_covered, check_invalidation_grants_covered, and check_app_pref_grants_covered verify coverage directly over the actual B06/B07/B08 grant tables against flow_graph_relays; CheckedRelayRouter binds its private grant tables to this coverage invariant at construction and proves via routed_store_write_covered_by_flow_graph and routed_invalidation_covered_by_flow_graph that every emitted recipient/target belongs to the static flow-contract graph checked by FG-01..07 (alongside check_relay_table_covered / admitted_broker_relays_subset_of_flow_graph)."
     }
   },
-  "evidence": "Local Windows Verus 0.2026.11.02 release-hardening formal gate (`--target actor-isolation`) passes 187 verified Verus obligations, exact function-inventory.json match, AST trust audit, all 22 negative mutations, and same-snapshot release build attestation (hosted CI matrix runs remain separate). Production integration wired into crates/fetch-broker-wasm/, src/backends/wasm/dom_shell/caps.rs, and crates/wodget-ssr/.",
-  "reviews": "Clean-context review Round 1 completed and remediated; Round 2 clean-context audit recorded in verification/actor-isolation/reviews.md",
+  "evidence": "Local Windows Verus 0.2026.11.02 release-hardening formal gate (`--target actor-isolation`) passes 215 verified Verus obligations, exact function-inventory.json match, AST trust audit, all 25 negative mutations, and same-snapshot release build attestation (hosted CI matrix runs remain separate). Production integration wired into crates/fetch-broker-wasm/, src/backends/wasm/dom_shell/caps.rs, and crates/wodget-ssr/.",
+  "reviews": "Clean-context review Rounds 1-3 and external Stage 3 review remediation recorded in verification/actor-isolation/reviews.md",
   "limitations": [
     "WASM isolation, broker mediation, and SSR guarantees remain conditional on explicit unproved premises W-A1..W-A5",
     "Not a JavaScript shell refinement proof, browser DOM/CSS proof, or Wasmtime/reqwest proof",

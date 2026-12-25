@@ -5,9 +5,10 @@ use actor_broker_checked::{
         DeclaredCredHeader, SuppliedCredHeader,
     },
     neutral_response::{
-        deduct_header_budget, evaluate_response, matches_completion, settle_outcome,
-        CompletionSpec, CompletionTag, EvalResult, HeaderMatch, NeutralRule, ObservedCompletion,
-        ObservedResponse, OpKind, SettledOutcome, TransportError, Verdict,
+        combine_eval_batch, deduct_header_budget, empty_eval_batch_acc, evaluate_response,
+        finalize_eval_batches, matches_completion, settle_outcome, CompletionSpec, CompletionTag,
+        EvalResult, HeaderMatch, NeutralRule, ObservedCompletion, ObservedResponse, OpKind,
+        SettledOutcome, TransportError, Verdict,
     },
     ssr_mediation::{
         admit_capability_pin, admit_forward_header, admit_ssr_replay_store_entry,
@@ -331,6 +332,241 @@ fn fm06_dispatched_mutation_settlement_and_header_budget() {
     assert_eq!(deduct_header_budget(1024, 1025), None);
     assert_eq!(deduct_header_budget(usize::MAX, usize::MAX), Some(0));
     assert_eq!(deduct_header_budget(0, 1), None);
+}
+
+fn eval_batched(
+    rules: &[NeutralRule],
+    chunk_sizes: &[usize],
+    resp: &ObservedResponse,
+    completion: &ObservedCompletion,
+) -> EvalResult {
+    let mut acc = empty_eval_batch_acc();
+    let mut offset = 0usize;
+    for &sz in chunk_sizes {
+        let end = (offset + sz).min(rules.len());
+        let chunk = rules[offset..end].to_vec();
+        let batch_eval = evaluate_response(&chunk, resp, completion);
+        acc = combine_eval_batch(&acc, offset, &batch_eval);
+        offset = end;
+    }
+    assert_eq!(offset, rules.len());
+    finalize_eval_batches(&acc)
+}
+
+#[test]
+fn fm06_batched_evaluation_equivalence_and_overflow_fail_closed() {
+    let filler = |status: u16| NeutralRule {
+        status,
+        has_body_hash: false,
+        body_hash: Vec::new(),
+        headers: Vec::new(),
+        verdict: Verdict::NotApplied,
+        completion: CompletionSpec {
+            tag: CompletionTag::Failed,
+            has_variant: false,
+            variant: Vec::new(),
+            code: b("other"),
+        },
+    };
+    let applied_200 = NeutralRule {
+        status: 200,
+        has_body_hash: false,
+        body_hash: Vec::new(),
+        headers: Vec::new(),
+        verdict: Verdict::Applied,
+        completion: CompletionSpec {
+            tag: CompletionTag::Ok,
+            has_variant: true,
+            variant: b("Saved"),
+            code: Vec::new(),
+        },
+    };
+    let indet_503 = NeutralRule {
+        status: 503,
+        has_body_hash: false,
+        body_hash: Vec::new(),
+        headers: Vec::new(),
+        verdict: Verdict::Indeterminate,
+        completion: CompletionSpec {
+            tag: CompletionTag::End,
+            has_variant: false,
+            variant: Vec::new(),
+            code: Vec::new(),
+        },
+    };
+    let applied_failed_409 = NeutralRule {
+        status: 409,
+        has_body_hash: false,
+        body_hash: Vec::new(),
+        headers: Vec::new(),
+        verdict: Verdict::Applied,
+        completion: CompletionSpec {
+            tag: CompletionTag::Failed,
+            has_variant: false,
+            variant: Vec::new(),
+            code: b("conflict"),
+        },
+    };
+
+    let make_resp = |status: u16| ObservedResponse {
+        status,
+        has_body_hash: false,
+        body_hash: Vec::new(),
+        headers: Vec::new(),
+    };
+    let comp_ok = ObservedCompletion {
+        present: true,
+        tag: CompletionTag::Ok,
+        variant_or_code: b("Saved"),
+    };
+    let comp_end = ObservedCompletion {
+        present: true,
+        tag: CompletionTag::End,
+        variant_or_code: Vec::new(),
+    };
+    let comp_failed = ObservedCompletion {
+        present: true,
+        tag: CompletionTag::Failed,
+        variant_or_code: b("conflict"),
+    };
+
+    // Build 100-rule tables for each scenario:
+    // (a) 0 matches
+    let rules_zero: Vec<NeutralRule> = (0..100).map(|i| filler(300 + (i as u16))).collect();
+    // (b) 1 Applied match at index 67
+    let mut rules_applied = rules_zero.clone();
+    rules_applied[67] = applied_200.clone();
+    // (c) 1 Indeterminate match at index 99
+    let mut rules_indet = rules_zero.clone();
+    rules_indet[99] = indet_503.clone();
+    // (d) 1 Applied+Failed match at index 34
+    let mut rules_applied_failed = rules_zero.clone();
+    rules_applied_failed[34] = applied_failed_409.clone();
+    // (e) 2+ ambiguous matches spread across chunks (indices 3, 51, 98)
+    let mut rules_ambiguous = rules_zero.clone();
+    rules_ambiguous[3] = applied_200.clone();
+    rules_ambiguous[51] = applied_200.clone();
+    rules_ambiguous[98] = applied_200.clone();
+
+    let splits: Vec<Vec<usize>> = vec![
+        vec![50, 50],       // 2-way even split
+        vec![1, 99],        // 2-way skewed split
+        vec![99, 1],        // 2-way reverse skewed split
+        vec![33, 33, 34],   // 3-way split
+        vec![10, 60, 30],   // 3-way asymmetric split
+        vec![1; 100],       // 100-chunk single-rule split
+        vec![0, 50, 0, 50], // empty intermediate chunks
+    ];
+
+    let scenarios: Vec<(
+        &[NeutralRule],
+        ObservedResponse,
+        ObservedCompletion,
+        EvalResult,
+    )> = vec![
+        (
+            &rules_zero,
+            make_resp(200),
+            comp_ok.clone(),
+            EvalResult::ProtocolError { matched_count: 0 },
+        ),
+        (
+            &rules_applied,
+            make_resp(200),
+            comp_ok.clone(),
+            EvalResult::Matched {
+                rule_index: 67,
+                verdict: Verdict::Applied,
+            },
+        ),
+        (
+            &rules_indet,
+            make_resp(503),
+            comp_end,
+            EvalResult::Indeterminate { rule_index: 99 },
+        ),
+        (
+            &rules_applied_failed,
+            make_resp(409),
+            comp_failed,
+            EvalResult::ProtocolError { matched_count: 1 },
+        ),
+        (
+            &rules_ambiguous,
+            make_resp(200),
+            comp_ok,
+            EvalResult::ProtocolError { matched_count: 3 },
+        ),
+    ];
+
+    for (rules, resp, comp, expected) in scenarios {
+        let rules_vec = rules.to_vec();
+        let single_pass = evaluate_response(&rules_vec, &resp, &comp);
+        assert_eq!(single_pass, expected);
+        for chunk_sizes in &splits {
+            let batched = eval_batched(rules, chunk_sizes, &resp, &comp);
+            assert_eq!(batched, single_pass);
+        }
+    }
+
+    // Overflow-safe fail-closed checks:
+    // 1. batch_offset + rule_index overflow on Matched
+    let acc_idx_overflow = combine_eval_batch(
+        &empty_eval_batch_acc(),
+        usize::MAX,
+        &EvalResult::Matched {
+            rule_index: 1,
+            verdict: Verdict::Applied,
+        },
+    );
+    assert!(!acc_idx_overflow.first_match_valid);
+    assert!(acc_idx_overflow.matched_count >= 2);
+    assert_eq!(
+        finalize_eval_batches(&acc_idx_overflow),
+        EvalResult::ProtocolError {
+            matched_count: usize::MAX
+        }
+    );
+
+    // 2. batch_offset + rule_index overflow on Indeterminate
+    let acc_indet_overflow = combine_eval_batch(
+        &empty_eval_batch_acc(),
+        usize::MAX - 2,
+        &EvalResult::Indeterminate { rule_index: 5 },
+    );
+    assert!(!acc_indet_overflow.first_match_valid);
+    assert!(acc_indet_overflow.matched_count >= 2);
+    assert_eq!(
+        finalize_eval_batches(&acc_indet_overflow),
+        EvalResult::ProtocolError {
+            matched_count: usize::MAX
+        }
+    );
+
+    // 3. matched_count + delta overflow saturates to usize::MAX >= 2 and fails closed
+    let acc_near_max = combine_eval_batch(
+        &empty_eval_batch_acc(),
+        0,
+        &EvalResult::ProtocolError {
+            matched_count: usize::MAX,
+        },
+    );
+    let acc_saturated = combine_eval_batch(
+        &acc_near_max,
+        0,
+        &EvalResult::Matched {
+            rule_index: 0,
+            verdict: Verdict::Applied,
+        },
+    );
+    assert!(!acc_saturated.first_match_valid);
+    assert_eq!(acc_saturated.matched_count, usize::MAX);
+    assert_eq!(
+        finalize_eval_batches(&acc_saturated),
+        EvalResult::ProtocolError {
+            matched_count: usize::MAX
+        }
+    );
 }
 
 // ============================================================================

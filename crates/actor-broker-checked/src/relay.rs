@@ -1,5 +1,6 @@
 //! AI-05 (B06 store-write relay & B07 invalidation relay with zero reverse
 //! channel) and AI-06 (broker-to-flow-graph relay soundness bridge).
+use crate::host_ops::{app_pref_grant_equal, AppPrefGrant};
 use vstd::prelude::*;
 
 verus! {
@@ -944,6 +945,886 @@ pub proof fn admitted_broker_relays_subset_of_flow_graph(
     let j = choose|j: int|
         0 <= j < flow_graph_relays.len() && edge == #[trigger] flow_graph_relays[j];
     assert(flow_graph_relays[j] == edge);
+}
+
+// ---------------------------------------------------------------------------
+// AI-06 end-to-end routing-table coverage over actual grant tables.
+
+fn contains_store_write_grant(
+    grants: &Vec<StoreWriteGrant>,
+    target: &StoreWriteGrant,
+) -> (found: bool)
+    ensures
+        found == grants@.contains(*target),
+{
+    let mut k: usize = 0;
+    while k < grants.len()
+        invariant
+            k <= grants.len(),
+            forall|m: int| 0 <= m < k ==> #[trigger] grants@[m] != *target,
+        decreases grants.len() - k,
+    {
+        if store_write_grant_equal(&grants[k], target) {
+            proof {
+                assert(grants@[k as int] == *target);
+            }
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+fn contains_app_pref_grant(grants: &Vec<AppPrefGrant>, target: &AppPrefGrant) -> (found: bool)
+    ensures
+        found == grants@.contains(*target),
+{
+    let mut k: usize = 0;
+    while k < grants.len()
+        invariant
+            k <= grants.len(),
+            forall|m: int| 0 <= m < k ==> #[trigger] grants@[m] != *target,
+        decreases grants.len() - k,
+    {
+        if app_pref_grant_equal(&grants[k], target) {
+            proof {
+                assert(grants@[k as int] == *target);
+            }
+            return true;
+        }
+        k += 1;
+    }
+    false
+}
+
+/// Exact specification that every dual-approved store write paired with every
+/// approved store read on the same `store_id` is covered by a
+/// `RELAY_KIND_STORE` edge in `flow_graph_relays`.
+pub open spec fn store_grants_covered_spec(
+    declared_writes: Seq<StoreWriteGrant>,
+    approved_writes: Seq<StoreWriteGrant>,
+    approved_reads: Seq<StoreReadGrant>,
+    flow_graph_relays: Seq<RelayEdge>,
+) -> bool {
+    forall|i: int, j: int|
+        0 <= i < declared_writes.len()
+            && approved_writes.contains(#[trigger] declared_writes[i])
+            && 0 <= j < approved_reads.len()
+            && (#[trigger] approved_reads[j]).store_id == declared_writes[i].store_id
+            ==> relay_edge_in_flow_graph(
+                flow_graph_relays,
+                RelayEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: declared_writes[i].writer_actor,
+                    reader_actor: approved_reads[j].reader_actor,
+                    channel_id: declared_writes[i].store_id,
+                    sub_id: declared_writes[i].field_id,
+                },
+            )
+}
+
+/// Exact specification that every dual-approved invalidation edge is covered by
+/// a `RELAY_KIND_INVALIDATION` edge in `flow_graph_relays`.
+pub open spec fn invalidation_grants_covered_spec(
+    declared_edges: Seq<InvalidationEdge>,
+    approved_edges: Seq<InvalidationEdge>,
+    flow_graph_relays: Seq<RelayEdge>,
+) -> bool {
+    forall|i: int|
+        0 <= i < declared_edges.len()
+            && approved_edges.contains(#[trigger] declared_edges[i])
+            ==> relay_edge_in_flow_graph(
+                flow_graph_relays,
+                RelayEdge {
+                    kind: RELAY_KIND_INVALIDATION,
+                    writer_actor: declared_edges[i].writer_actor,
+                    reader_actor: declared_edges[i].reader_actor,
+                    channel_id: declared_edges[i].op_id,
+                    sub_id: declared_edges[i].query_id,
+                },
+            )
+}
+
+/// Exact specification that every dual-approved application-preference writer
+/// (`w.write`) paired with every dual-approved grant `r` sharing
+/// `r.key_id == w.key_id` is covered by a `RELAY_KIND_APP_PREF` edge in
+/// `flow_graph_relays`.
+pub open spec fn app_pref_grants_covered_spec(
+    declared_prefs: Seq<AppPrefGrant>,
+    approved_prefs: Seq<AppPrefGrant>,
+    flow_graph_relays: Seq<RelayEdge>,
+) -> bool {
+    forall|i: int, j: int|
+        0 <= i < declared_prefs.len()
+            && approved_prefs.contains(#[trigger] declared_prefs[i])
+            && declared_prefs[i].write
+            && 0 <= j < declared_prefs.len()
+            && approved_prefs.contains(#[trigger] declared_prefs[j])
+            && declared_prefs[j].key_id == declared_prefs[i].key_id
+            ==> relay_edge_in_flow_graph(
+                flow_graph_relays,
+                RelayEdge {
+                    kind: RELAY_KIND_APP_PREF,
+                    writer_actor: declared_prefs[i].actor_id,
+                    reader_actor: declared_prefs[j].actor_id,
+                    channel_id: declared_prefs[i].key_id,
+                    sub_id: 0,
+                },
+            )
+}
+
+pub fn check_store_grants_covered(
+    declared_writes: &Vec<StoreWriteGrant>,
+    approved_writes: &Vec<StoreWriteGrant>,
+    approved_reads: &Vec<StoreReadGrant>,
+    flow_graph_relays: &Vec<RelayEdge>,
+) -> (ok: bool)
+    ensures
+        ok == store_grants_covered_spec(
+            declared_writes@,
+            approved_writes@,
+            approved_reads@,
+            flow_graph_relays@,
+        ),
+{
+    let mut i: usize = 0;
+    while i < declared_writes.len()
+        invariant
+            i <= declared_writes.len(),
+            forall|a: int, b: int|
+                0 <= a < i
+                    && approved_writes@.contains(#[trigger] declared_writes@[a])
+                    && 0 <= b < approved_reads@.len()
+                    && (#[trigger] approved_reads@[b]).store_id == declared_writes@[a].store_id
+                    ==> relay_edge_in_flow_graph(
+                        flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_STORE,
+                            writer_actor: declared_writes@[a].writer_actor,
+                            reader_actor: approved_reads@[b].reader_actor,
+                            channel_id: declared_writes@[a].store_id,
+                            sub_id: declared_writes@[a].field_id,
+                        },
+                    ),
+        decreases declared_writes.len() - i,
+    {
+        let w = declared_writes[i];
+        if contains_store_write_grant(approved_writes, &w) {
+            let mut j: usize = 0;
+            while j < approved_reads.len()
+                invariant
+                    i < declared_writes.len(),
+                    w == declared_writes@[i as int],
+                    approved_writes@.contains(w),
+                    j <= approved_reads.len(),
+                    forall|b: int|
+                        0 <= b < j
+                            && (#[trigger] approved_reads@[b]).store_id == w.store_id
+                            ==> relay_edge_in_flow_graph(
+                                flow_graph_relays@,
+                                RelayEdge {
+                                    kind: RELAY_KIND_STORE,
+                                    writer_actor: w.writer_actor,
+                                    reader_actor: approved_reads@[b].reader_actor,
+                                    channel_id: w.store_id,
+                                    sub_id: w.field_id,
+                                },
+                            ),
+                decreases approved_reads.len() - j,
+            {
+                let r = approved_reads[j];
+                if r.store_id == w.store_id {
+                    let edge = RelayEdge {
+                        kind: RELAY_KIND_STORE,
+                        writer_actor: w.writer_actor,
+                        reader_actor: r.reader_actor,
+                        channel_id: w.store_id,
+                        sub_id: w.field_id,
+                    };
+                    if !contains_relay_edge(flow_graph_relays, &edge) {
+                        proof {
+                            assert(declared_writes@[i as int] == w);
+                            assert(approved_reads@[j as int] == r);
+                            assert(!relay_edge_in_flow_graph(flow_graph_relays@, edge));
+                        }
+                        return false;
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_invalidation_grants_covered(
+    declared_edges: &Vec<InvalidationEdge>,
+    approved_edges: &Vec<InvalidationEdge>,
+    flow_graph_relays: &Vec<RelayEdge>,
+) -> (ok: bool)
+    ensures
+        ok == invalidation_grants_covered_spec(
+            declared_edges@,
+            approved_edges@,
+            flow_graph_relays@,
+        ),
+{
+    let mut i: usize = 0;
+    while i < declared_edges.len()
+        invariant
+            i <= declared_edges.len(),
+            forall|a: int|
+                0 <= a < i
+                    && approved_edges@.contains(#[trigger] declared_edges@[a])
+                    ==> relay_edge_in_flow_graph(
+                        flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_INVALIDATION,
+                            writer_actor: declared_edges@[a].writer_actor,
+                            reader_actor: declared_edges@[a].reader_actor,
+                            channel_id: declared_edges@[a].op_id,
+                            sub_id: declared_edges@[a].query_id,
+                        },
+                    ),
+        decreases declared_edges.len() - i,
+    {
+        let e = declared_edges[i];
+        if contains_invalidation_edge(approved_edges, &e) {
+            let edge = RelayEdge {
+                kind: RELAY_KIND_INVALIDATION,
+                writer_actor: e.writer_actor,
+                reader_actor: e.reader_actor,
+                channel_id: e.op_id,
+                sub_id: e.query_id,
+            };
+            if !contains_relay_edge(flow_graph_relays, &edge) {
+                proof {
+                    assert(declared_edges@[i as int] == e);
+                    assert(!relay_edge_in_flow_graph(flow_graph_relays@, edge));
+                }
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+pub fn check_app_pref_grants_covered(
+    declared_prefs: &Vec<AppPrefGrant>,
+    approved_prefs: &Vec<AppPrefGrant>,
+    flow_graph_relays: &Vec<RelayEdge>,
+) -> (ok: bool)
+    ensures
+        ok == app_pref_grants_covered_spec(
+            declared_prefs@,
+            approved_prefs@,
+            flow_graph_relays@,
+        ),
+{
+    let mut i: usize = 0;
+    while i < declared_prefs.len()
+        invariant
+            i <= declared_prefs.len(),
+            forall|a: int, b: int|
+                0 <= a < i
+                    && approved_prefs@.contains(#[trigger] declared_prefs@[a])
+                    && declared_prefs@[a].write
+                    && 0 <= b < declared_prefs@.len()
+                    && approved_prefs@.contains(#[trigger] declared_prefs@[b])
+                    && declared_prefs@[b].key_id == declared_prefs@[a].key_id
+                    ==> relay_edge_in_flow_graph(
+                        flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_APP_PREF,
+                            writer_actor: declared_prefs@[a].actor_id,
+                            reader_actor: declared_prefs@[b].actor_id,
+                            channel_id: declared_prefs@[a].key_id,
+                            sub_id: 0,
+                        },
+                    ),
+        decreases declared_prefs.len() - i,
+    {
+        let w = declared_prefs[i];
+        if w.write && contains_app_pref_grant(approved_prefs, &w) {
+            let mut j: usize = 0;
+            while j < declared_prefs.len()
+                invariant
+                    i < declared_prefs.len(),
+                    w == declared_prefs@[i as int],
+                    w.write,
+                    approved_prefs@.contains(w),
+                    j <= declared_prefs.len(),
+                    forall|b: int|
+                        0 <= b < j
+                            && approved_prefs@.contains(#[trigger] declared_prefs@[b])
+                            && declared_prefs@[b].key_id == w.key_id
+                            ==> relay_edge_in_flow_graph(
+                                flow_graph_relays@,
+                                RelayEdge {
+                                    kind: RELAY_KIND_APP_PREF,
+                                    writer_actor: w.actor_id,
+                                    reader_actor: declared_prefs@[b].actor_id,
+                                    channel_id: w.key_id,
+                                    sub_id: 0,
+                                },
+                            ),
+                decreases declared_prefs.len() - j,
+            {
+                let r = declared_prefs[j];
+                if r.key_id == w.key_id && contains_app_pref_grant(approved_prefs, &r) {
+                    let edge = RelayEdge {
+                        kind: RELAY_KIND_APP_PREF,
+                        writer_actor: w.actor_id,
+                        reader_actor: r.actor_id,
+                        channel_id: w.key_id,
+                        sub_id: 0,
+                    };
+                    if !contains_relay_edge(flow_graph_relays, &edge) {
+                        proof {
+                            assert(declared_prefs@[i as int] == w);
+                            assert(declared_prefs@[j as int] == r);
+                            assert(!relay_edge_in_flow_graph(flow_graph_relays@, edge));
+                        }
+                        return false;
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Standalone AI-06 end-to-end theorem: whenever `store_grants_covered_spec`
+/// holds over the actual store grant tables, every recipient emitted for a
+/// dual-approved store write is covered by an explicit `RELAY_KIND_STORE` edge
+/// in `flow_graph_relays`.
+pub proof fn routed_store_write_covered_by_flow_graph(
+    declared_writes: Seq<StoreWriteGrant>,
+    approved_writes: Seq<StoreWriteGrant>,
+    approved_reads: Seq<StoreReadGrant>,
+    flow_graph_relays: Seq<RelayEdge>,
+    write: StoreWriteGrant,
+    declared_slot: usize,
+    approved_slot: usize,
+    reader_actor: usize,
+)
+    requires
+        store_grants_covered_spec(
+            declared_writes,
+            approved_writes,
+            approved_reads,
+            flow_graph_relays,
+        ),
+        declared_slot < declared_writes.len(),
+        declared_writes[declared_slot as int] == write,
+        approved_slot < approved_writes.len(),
+        approved_writes[approved_slot as int] == write,
+        exists_approved_read(approved_reads, reader_actor, write.store_id),
+    ensures
+        relay_edge_in_flow_graph(
+            flow_graph_relays,
+            RelayEdge {
+                kind: RELAY_KIND_STORE,
+                writer_actor: write.writer_actor,
+                reader_actor,
+                channel_id: write.store_id,
+                sub_id: write.field_id,
+            },
+        ),
+{
+    assert(approved_writes.contains(write)) by {
+        assert(approved_writes[approved_slot as int] == write);
+    }
+    let j = choose|j: int|
+        0 <= j < approved_reads.len()
+            && (#[trigger] approved_reads[j]).reader_actor == reader_actor
+            && approved_reads[j].store_id == write.store_id;
+    assert(declared_writes[declared_slot as int] == write);
+    assert(approved_reads[j].store_id == declared_writes[declared_slot as int].store_id);
+}
+
+/// Standalone AI-06 end-to-end theorem: whenever
+/// `invalidation_grants_covered_spec` holds over the actual invalidation grant
+/// tables, every `(reader_actor, query_id)` target valid for
+/// `route_invalidation` is covered by an explicit `RELAY_KIND_INVALIDATION`
+/// edge in `flow_graph_relays`.
+#[allow(clippy::too_many_arguments)]
+pub proof fn routed_invalidation_covered_by_flow_graph(
+    actor_count: usize,
+    live_actors: Seq<bool>,
+    declared_edges: Seq<InvalidationEdge>,
+    approved_edges: Seq<InvalidationEdge>,
+    flow_graph_relays: Seq<RelayEdge>,
+    writer_actor: usize,
+    op_id: usize,
+    when_tag: usize,
+    is_late: bool,
+    target: (usize, usize),
+)
+    requires
+        invalidation_grants_covered_spec(declared_edges, approved_edges, flow_graph_relays),
+        invalidation_target_valid(
+            actor_count,
+            live_actors,
+            declared_edges,
+            approved_edges,
+            writer_actor,
+            op_id,
+            when_tag,
+            is_late,
+            target,
+        ),
+    ensures
+        relay_edge_in_flow_graph(
+            flow_graph_relays,
+            RelayEdge {
+                kind: RELAY_KIND_INVALIDATION,
+                writer_actor,
+                reader_actor: target.0,
+                channel_id: op_id,
+                sub_id: target.1,
+            },
+        ),
+{
+    let edge = choose|edge: InvalidationEdge|
+        #[trigger] invalidation_edge_active(
+            actor_count,
+            live_actors,
+            declared_edges,
+            approved_edges,
+            writer_actor,
+            op_id,
+            when_tag,
+            is_late,
+            edge,
+        ) && target == (edge.reader_actor, edge.query_id);
+    let i = choose|i: int| 0 <= i < declared_edges.len() && declared_edges[i] == edge;
+    assert(declared_edges[i] == edge);
+    assert(approved_edges.contains(declared_edges[i]));
+}
+
+/// Flow-graph-verified relay router for AI-06. Owns its checked store and
+/// invalidation grant tables privately so callers cannot swap in uncovered
+/// tables after admission.
+pub struct CheckedRelayRouter {
+    router: RelayRouter,
+    declared_writes: Vec<StoreWriteGrant>,
+    approved_writes: Vec<StoreWriteGrant>,
+    approved_reads: Vec<StoreReadGrant>,
+    declared_invalidations: Vec<InvalidationEdge>,
+    approved_invalidations: Vec<InvalidationEdge>,
+    #[allow(dead_code)]
+    flow_graph_relays: Ghost<Seq<RelayEdge>>,
+}
+
+impl CheckedRelayRouter {
+    pub closed spec fn relay_seq_view(&self) -> usize {
+        self.router.relay_seq_view()
+    }
+
+    pub closed spec fn relay_passes_view(&self) -> usize {
+        self.router.relay_passes_view()
+    }
+
+    pub closed spec fn max_relay_passes_view(&self) -> usize {
+        self.router.max_relay_passes_view()
+    }
+
+    pub closed spec fn declared_writes_view(&self) -> Seq<StoreWriteGrant> {
+        self.declared_writes@
+    }
+
+    pub closed spec fn approved_writes_view(&self) -> Seq<StoreWriteGrant> {
+        self.approved_writes@
+    }
+
+    pub closed spec fn approved_reads_view(&self) -> Seq<StoreReadGrant> {
+        self.approved_reads@
+    }
+
+    pub closed spec fn declared_invalidations_view(&self) -> Seq<InvalidationEdge> {
+        self.declared_invalidations@
+    }
+
+    pub closed spec fn approved_invalidations_view(&self) -> Seq<InvalidationEdge> {
+        self.approved_invalidations@
+    }
+
+    pub closed spec fn flow_graph_relays_view(&self) -> Seq<RelayEdge> {
+        self.flow_graph_relays@
+    }
+
+    pub open spec fn inv(&self) -> bool {
+        self.relay_passes_view() <= self.max_relay_passes_view()
+            && store_grants_covered_spec(
+                self.declared_writes_view(),
+                self.approved_writes_view(),
+                self.approved_reads_view(),
+                self.flow_graph_relays_view(),
+            )
+            && invalidation_grants_covered_spec(
+                self.declared_invalidations_view(),
+                self.approved_invalidations_view(),
+                self.flow_graph_relays_view(),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        max_relay_passes: usize,
+        declared_writes: Vec<StoreWriteGrant>,
+        approved_writes: Vec<StoreWriteGrant>,
+        approved_reads: Vec<StoreReadGrant>,
+        declared_invalidations: Vec<InvalidationEdge>,
+        approved_invalidations: Vec<InvalidationEdge>,
+        flow_graph_relays: &Vec<RelayEdge>,
+    ) -> (out: Option<Self>)
+        ensures
+            match out {
+                Some(checked) => checked.inv()
+                    && checked.relay_seq_view() == 0
+                    && checked.relay_passes_view() == 0
+                    && checked.max_relay_passes_view() == max_relay_passes
+                    && checked.declared_writes_view() == declared_writes@
+                    && checked.approved_writes_view() == approved_writes@
+                    && checked.approved_reads_view() == approved_reads@
+                    && checked.declared_invalidations_view() == declared_invalidations@
+                    && checked.approved_invalidations_view() == approved_invalidations@
+                    && checked.flow_graph_relays_view() == flow_graph_relays@,
+                None => !store_grants_covered_spec(
+                    declared_writes@,
+                    approved_writes@,
+                    approved_reads@,
+                    flow_graph_relays@,
+                ) || !invalidation_grants_covered_spec(
+                    declared_invalidations@,
+                    approved_invalidations@,
+                    flow_graph_relays@,
+                ),
+            },
+    {
+        if !check_store_grants_covered(
+            &declared_writes,
+            &approved_writes,
+            &approved_reads,
+            flow_graph_relays,
+        ) || !check_invalidation_grants_covered(
+            &declared_invalidations,
+            &approved_invalidations,
+            flow_graph_relays,
+        ) {
+            return None;
+        }
+        Some(CheckedRelayRouter {
+            router: RelayRouter::new(max_relay_passes),
+            declared_writes,
+            approved_writes,
+            approved_reads,
+            declared_invalidations,
+            approved_invalidations,
+            flow_graph_relays: Ghost(flow_graph_relays@),
+        })
+    }
+
+    pub fn relay_seq(&self) -> (seq: usize)
+        ensures
+            seq == self.relay_seq_view(),
+    {
+        self.router.relay_seq()
+    }
+
+    pub fn relay_passes(&self) -> (passes: usize)
+        ensures
+            passes == self.relay_passes_view(),
+    {
+        self.router.relay_passes()
+    }
+
+    pub fn max_relay_passes(&self) -> (limit: usize)
+        ensures
+            limit == self.max_relay_passes_view(),
+    {
+        self.router.max_relay_passes()
+    }
+
+    /// B06 + AI-06: Routes a dual-approved store write using this router's
+    /// private flow-graph-checked grant tables, guaranteeing every emitted
+    /// recipient is covered by a `RELAY_KIND_STORE` edge in `flow_graph_relays`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_store_write(
+        &mut self,
+        actor_count: usize,
+        live_actors: &Vec<bool>,
+        write: &StoreWriteGrant,
+        declared_slot: usize,
+        approved_slot: usize,
+    ) -> (out: Option<(usize, Vec<usize>)>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).max_relay_passes_view() == old(self).max_relay_passes_view(),
+            final(self).declared_writes_view() == old(self).declared_writes_view(),
+            final(self).approved_writes_view() == old(self).approved_writes_view(),
+            final(self).approved_reads_view() == old(self).approved_reads_view(),
+            final(self).declared_invalidations_view() == old(self).declared_invalidations_view(),
+            final(self).approved_invalidations_view() == old(self).approved_invalidations_view(),
+            final(self).flow_graph_relays_view() == old(self).flow_graph_relays_view(),
+            match out {
+                Some((seq_num, recipients)) => live_actors@.len() == actor_count
+                    && write.writer_actor < actor_count
+                    && live_actors@[write.writer_actor as int]
+                    && declared_slot < old(self).declared_writes_view().len()
+                    && old(self).declared_writes_view()[declared_slot as int] == *write
+                    && approved_slot < old(self).approved_writes_view().len()
+                    && old(self).approved_writes_view()[approved_slot as int] == *write
+                    && old(self).relay_passes_view() < old(self).max_relay_passes_view()
+                    && old(self).relay_seq_view() < usize::MAX
+                    && final(self).relay_seq_view() == old(self).relay_seq_view() + 1
+                    && final(self).relay_passes_view() == old(self).relay_passes_view() + 1
+                    && seq_num == final(self).relay_seq_view()
+                    && recipients@ == expected_recipients(
+                        actor_count,
+                        live_actors@,
+                        old(self).approved_reads_view(),
+                        write.store_id,
+                    )
+                    && strictly_increasing(recipients@)
+                    && (forall|r: usize|
+                        #[trigger] recipients@.contains(r) ==> relay_edge_in_flow_graph(
+                            final(self).flow_graph_relays_view(),
+                            RelayEdge {
+                                kind: RELAY_KIND_STORE,
+                                writer_actor: write.writer_actor,
+                                reader_actor: r,
+                                channel_id: write.store_id,
+                                sub_id: write.field_id,
+                            },
+                        ))
+                    && (forall|k: int|
+                        0 <= k < recipients@.len() ==> relay_edge_in_flow_graph(
+                            final(self).flow_graph_relays_view(),
+                            RelayEdge {
+                                kind: RELAY_KIND_STORE,
+                                writer_actor: write.writer_actor,
+                                reader_actor: #[trigger] recipients@[k],
+                                channel_id: write.store_id,
+                                sub_id: write.field_id,
+                            },
+                        )),
+                None => !(live_actors@.len() == actor_count
+                    && write.writer_actor < actor_count
+                    && live_actors@[write.writer_actor as int]
+                    && declared_slot < old(self).declared_writes_view().len()
+                    && old(self).declared_writes_view()[declared_slot as int] == *write
+                    && approved_slot < old(self).approved_writes_view().len()
+                    && old(self).approved_writes_view()[approved_slot as int] == *write
+                    && old(self).relay_passes_view() < old(self).max_relay_passes_view()
+                    && old(self).relay_seq_view() < usize::MAX)
+                    && final(self).relay_seq_view() == old(self).relay_seq_view()
+                    && final(self).relay_passes_view() == old(self).relay_passes_view(),
+            },
+    {
+        let out = self.router.route_store_write(
+            actor_count,
+            live_actors,
+            &self.declared_writes,
+            &self.approved_writes,
+            &self.approved_reads,
+            write,
+            declared_slot,
+            approved_slot,
+        );
+        proof {
+            if let Some((_, recipients)) = &out {
+                assert forall|r: usize|
+                    #[trigger] recipients@.contains(r) implies relay_edge_in_flow_graph(
+                        self.flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_STORE,
+                            writer_actor: write.writer_actor,
+                            reader_actor: r,
+                            channel_id: write.store_id,
+                            sub_id: write.field_id,
+                        },
+                    ) by {
+                    routed_store_write_covered_by_flow_graph(
+                        self.declared_writes@,
+                        self.approved_writes@,
+                        self.approved_reads@,
+                        self.flow_graph_relays@,
+                        *write,
+                        declared_slot,
+                        approved_slot,
+                        r,
+                    );
+                }
+                assert forall|k: int|
+                    0 <= k < recipients@.len() implies relay_edge_in_flow_graph(
+                        self.flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_STORE,
+                            writer_actor: write.writer_actor,
+                            reader_actor: #[trigger] recipients@[k],
+                            channel_id: write.store_id,
+                            sub_id: write.field_id,
+                        },
+                    ) by {
+                    let r = recipients@[k];
+                    assert(recipients@.contains(r));
+                }
+            }
+        }
+        out
+    }
+
+    /// B07 + AI-06: Routes a query invalidation using this router's private
+    /// flow-graph-checked grant tables, guaranteeing every emitted `(r, q)`
+    /// target is covered by a `RELAY_KIND_INVALIDATION` edge in
+    /// `flow_graph_relays`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_invalidation(
+        &mut self,
+        actor_count: usize,
+        live_actors: &Vec<bool>,
+        writer_actor: usize,
+        op_id: usize,
+        when_tag: usize,
+        is_late: bool,
+    ) -> (out: Option<(usize, Vec<(usize, usize)>)>)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            final(self).max_relay_passes_view() == old(self).max_relay_passes_view(),
+            final(self).declared_writes_view() == old(self).declared_writes_view(),
+            final(self).approved_writes_view() == old(self).approved_writes_view(),
+            final(self).approved_reads_view() == old(self).approved_reads_view(),
+            final(self).declared_invalidations_view() == old(self).declared_invalidations_view(),
+            final(self).approved_invalidations_view() == old(self).approved_invalidations_view(),
+            final(self).flow_graph_relays_view() == old(self).flow_graph_relays_view(),
+            match out {
+                Some((seq_num, targets)) => live_actors@.len() == actor_count
+                    && writer_actor < actor_count
+                    && live_actors@[writer_actor as int]
+                    && old(self).relay_passes_view() < old(self).max_relay_passes_view()
+                    && old(self).relay_seq_view() < usize::MAX
+                    && final(self).relay_seq_view() == old(self).relay_seq_view() + 1
+                    && final(self).relay_passes_view() == old(self).relay_passes_view() + 1
+                    && seq_num == final(self).relay_seq_view()
+                    && (forall|k: int|
+                        0 <= k < targets@.len() ==> invalidation_target_valid(
+                            actor_count,
+                            live_actors@,
+                            old(self).declared_invalidations_view(),
+                            old(self).approved_invalidations_view(),
+                            writer_actor,
+                            op_id,
+                            when_tag,
+                            is_late,
+                            #[trigger] targets@[k],
+                        ))
+                    && (forall|edge: InvalidationEdge|
+                        #[trigger] invalidation_edge_active(
+                            actor_count,
+                            live_actors@,
+                            old(self).declared_invalidations_view(),
+                            old(self).approved_invalidations_view(),
+                            writer_actor,
+                            op_id,
+                            when_tag,
+                            is_late,
+                            edge,
+                        ) ==> targets@.contains((edge.reader_actor, edge.query_id)))
+                    && (forall|k: int|
+                        0 <= k < targets@.len() ==> relay_edge_in_flow_graph(
+                            final(self).flow_graph_relays_view(),
+                            RelayEdge {
+                                kind: RELAY_KIND_INVALIDATION,
+                                writer_actor,
+                                reader_actor: (#[trigger] targets@[k]).0,
+                                channel_id: op_id,
+                                sub_id: targets@[k].1,
+                            },
+                        ))
+                    && (forall|r: usize, q: usize|
+                        #[trigger] targets@.contains((r, q)) ==> relay_edge_in_flow_graph(
+                            final(self).flow_graph_relays_view(),
+                            RelayEdge {
+                                kind: RELAY_KIND_INVALIDATION,
+                                writer_actor,
+                                reader_actor: r,
+                                channel_id: op_id,
+                                sub_id: q,
+                            },
+                        )),
+                None => !(live_actors@.len() == actor_count
+                    && writer_actor < actor_count
+                    && live_actors@[writer_actor as int]
+                    && old(self).relay_passes_view() < old(self).max_relay_passes_view()
+                    && old(self).relay_seq_view() < usize::MAX)
+                    && final(self).relay_seq_view() == old(self).relay_seq_view()
+                    && final(self).relay_passes_view() == old(self).relay_passes_view(),
+            },
+    {
+        let out = self.router.route_invalidation(
+            actor_count,
+            live_actors,
+            &self.declared_invalidations,
+            &self.approved_invalidations,
+            writer_actor,
+            op_id,
+            when_tag,
+            is_late,
+        );
+        proof {
+            if let Some((_, targets)) = &out {
+                assert forall|k: int|
+                    0 <= k < targets@.len() implies relay_edge_in_flow_graph(
+                        self.flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_INVALIDATION,
+                            writer_actor,
+                            reader_actor: (#[trigger] targets@[k]).0,
+                            channel_id: op_id,
+                            sub_id: targets@[k].1,
+                        },
+                    ) by {
+                    routed_invalidation_covered_by_flow_graph(
+                        actor_count,
+                        live_actors@,
+                        self.declared_invalidations@,
+                        self.approved_invalidations@,
+                        self.flow_graph_relays@,
+                        writer_actor,
+                        op_id,
+                        when_tag,
+                        is_late,
+                        targets@[k],
+                    );
+                }
+                assert forall|r: usize, q: usize|
+                    #[trigger] targets@.contains((r, q)) implies relay_edge_in_flow_graph(
+                        self.flow_graph_relays@,
+                        RelayEdge {
+                            kind: RELAY_KIND_INVALIDATION,
+                            writer_actor,
+                            reader_actor: r,
+                            channel_id: op_id,
+                            sub_id: q,
+                        },
+                    ) by {
+                    let k = choose|k: int| 0 <= k < targets@.len() && targets@[k] == (r, q);
+                    assert(targets@[k] == (r, q));
+                }
+            }
+        }
+        out
+    }
 }
 
 } // verus!

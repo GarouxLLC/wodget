@@ -72,6 +72,14 @@ pub enum EvalResult {
 }
 
 #[derive(Structural, PartialEq, Eq, Clone, Copy, Debug)]
+pub struct EvalBatchAcc {
+    pub matched_count: usize,
+    pub first_match_global_index: usize,
+    pub first_match_verdict: Verdict,
+    pub first_match_valid: bool,
+}
+
+#[derive(Structural, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum OpKind {
     Query,
     Mutation,
@@ -738,6 +746,393 @@ pub proof fn deduct_header_budget_exact(max_bytes: usize, header_bytes: usize)
             None => header_bytes > max_bytes,
         },
 {
+}
+
+// ---------------------------------------------------------------------------
+// FM-06 batched neutral-response evaluation accumulator & split equivalence.
+
+pub open spec fn saturating_add_usize_spec(a: usize, b: usize) -> usize {
+    if a as nat + b as nat > usize::MAX as nat {
+        usize::MAX
+    } else {
+        (a + b) as usize
+    }
+}
+
+fn saturating_add_usize(a: usize, b: usize) -> (sum: usize)
+    ensures
+        sum == saturating_add_usize_spec(a, b),
+{
+    if a > usize::MAX - b {
+        usize::MAX
+    } else {
+        a + b
+    }
+}
+
+pub open spec fn empty_eval_batch_acc_spec() -> EvalBatchAcc {
+    EvalBatchAcc {
+        matched_count: 0,
+        first_match_global_index: 0,
+        first_match_verdict: Verdict::NotApplied,
+        first_match_valid: false,
+    }
+}
+
+pub fn empty_eval_batch_acc() -> (acc: EvalBatchAcc)
+    ensures
+        acc == empty_eval_batch_acc_spec(),
+{
+    EvalBatchAcc {
+        matched_count: 0,
+        first_match_global_index: 0,
+        first_match_verdict: Verdict::NotApplied,
+        first_match_valid: false,
+    }
+}
+
+pub open spec fn combine_eval_batch_spec(
+    acc: EvalBatchAcc,
+    batch_offset: usize,
+    batch_eval: EvalResult,
+) -> EvalBatchAcc {
+    match batch_eval {
+        EvalResult::Matched { rule_index, verdict } => {
+            if acc.matched_count == 0 {
+                if batch_offset as nat + rule_index as nat > usize::MAX as nat {
+                    EvalBatchAcc {
+                        matched_count: usize::MAX,
+                        first_match_global_index: 0,
+                        first_match_verdict: Verdict::NotApplied,
+                        first_match_valid: false,
+                    }
+                } else {
+                    EvalBatchAcc {
+                        matched_count: 1,
+                        first_match_global_index: (batch_offset + rule_index) as usize,
+                        first_match_verdict: verdict,
+                        first_match_valid: true,
+                    }
+                }
+            } else {
+                EvalBatchAcc {
+                    matched_count: saturating_add_usize_spec(acc.matched_count, 1),
+                    first_match_global_index: acc.first_match_global_index,
+                    first_match_verdict: acc.first_match_verdict,
+                    first_match_valid: false,
+                }
+            }
+        }
+        EvalResult::Indeterminate { rule_index } => {
+            if acc.matched_count == 0 {
+                if batch_offset as nat + rule_index as nat > usize::MAX as nat {
+                    EvalBatchAcc {
+                        matched_count: usize::MAX,
+                        first_match_global_index: 0,
+                        first_match_verdict: Verdict::NotApplied,
+                        first_match_valid: false,
+                    }
+                } else {
+                    EvalBatchAcc {
+                        matched_count: 1,
+                        first_match_global_index: (batch_offset + rule_index) as usize,
+                        first_match_verdict: Verdict::Indeterminate,
+                        first_match_valid: true,
+                    }
+                }
+            } else {
+                EvalBatchAcc {
+                    matched_count: saturating_add_usize_spec(acc.matched_count, 1),
+                    first_match_global_index: acc.first_match_global_index,
+                    first_match_verdict: acc.first_match_verdict,
+                    first_match_valid: false,
+                }
+            }
+        }
+        EvalResult::ProtocolError { matched_count: c } => {
+            if c == 0 {
+                acc
+            } else {
+                EvalBatchAcc {
+                    matched_count: saturating_add_usize_spec(acc.matched_count, c),
+                    first_match_global_index: acc.first_match_global_index,
+                    first_match_verdict: acc.first_match_verdict,
+                    first_match_valid: false,
+                }
+            }
+        }
+    }
+}
+
+pub fn combine_eval_batch(
+    acc: &EvalBatchAcc,
+    batch_offset: usize,
+    batch_eval: &EvalResult,
+) -> (next: EvalBatchAcc)
+    ensures
+        next == combine_eval_batch_spec(*acc, batch_offset, *batch_eval),
+{
+    match *batch_eval {
+        EvalResult::Matched { rule_index, verdict } => {
+            if acc.matched_count == 0 {
+                if batch_offset > usize::MAX - rule_index {
+                    EvalBatchAcc {
+                        matched_count: usize::MAX,
+                        first_match_global_index: 0,
+                        first_match_verdict: Verdict::NotApplied,
+                        first_match_valid: false,
+                    }
+                } else {
+                    EvalBatchAcc {
+                        matched_count: 1,
+                        first_match_global_index: batch_offset + rule_index,
+                        first_match_verdict: verdict,
+                        first_match_valid: true,
+                    }
+                }
+            } else {
+                EvalBatchAcc {
+                    matched_count: saturating_add_usize(acc.matched_count, 1),
+                    first_match_global_index: acc.first_match_global_index,
+                    first_match_verdict: acc.first_match_verdict,
+                    first_match_valid: false,
+                }
+            }
+        }
+        EvalResult::Indeterminate { rule_index } => {
+            if acc.matched_count == 0 {
+                if batch_offset > usize::MAX - rule_index {
+                    EvalBatchAcc {
+                        matched_count: usize::MAX,
+                        first_match_global_index: 0,
+                        first_match_verdict: Verdict::NotApplied,
+                        first_match_valid: false,
+                    }
+                } else {
+                    EvalBatchAcc {
+                        matched_count: 1,
+                        first_match_global_index: batch_offset + rule_index,
+                        first_match_verdict: Verdict::Indeterminate,
+                        first_match_valid: true,
+                    }
+                }
+            } else {
+                EvalBatchAcc {
+                    matched_count: saturating_add_usize(acc.matched_count, 1),
+                    first_match_global_index: acc.first_match_global_index,
+                    first_match_verdict: acc.first_match_verdict,
+                    first_match_valid: false,
+                }
+            }
+        }
+        EvalResult::ProtocolError { matched_count: c } => {
+            if c == 0 {
+                *acc
+            } else {
+                EvalBatchAcc {
+                    matched_count: saturating_add_usize(acc.matched_count, c),
+                    first_match_global_index: acc.first_match_global_index,
+                    first_match_verdict: acc.first_match_verdict,
+                    first_match_valid: false,
+                }
+            }
+        }
+    }
+}
+
+pub open spec fn finalize_eval_batches_spec(acc: EvalBatchAcc) -> EvalResult {
+    if acc.matched_count == 1 && acc.first_match_valid {
+        match acc.first_match_verdict {
+            Verdict::Indeterminate => EvalResult::Indeterminate {
+                rule_index: acc.first_match_global_index,
+            },
+            _ => EvalResult::Matched {
+                rule_index: acc.first_match_global_index,
+                verdict: acc.first_match_verdict,
+            },
+        }
+    } else {
+        EvalResult::ProtocolError {
+            matched_count: acc.matched_count,
+        }
+    }
+}
+
+pub fn finalize_eval_batches(acc: &EvalBatchAcc) -> (res: EvalResult)
+    ensures
+        res == finalize_eval_batches_spec(*acc),
+{
+    if acc.matched_count == 1 && acc.first_match_valid {
+        if matches!(acc.first_match_verdict, Verdict::Indeterminate) {
+            EvalResult::Indeterminate {
+                rule_index: acc.first_match_global_index,
+            }
+        } else {
+            EvalResult::Matched {
+                rule_index: acc.first_match_global_index,
+                verdict: acc.first_match_verdict,
+            }
+        }
+    } else {
+        EvalResult::ProtocolError {
+            matched_count: acc.matched_count,
+        }
+    }
+}
+
+proof fn lemma_count_le_len(rules: Seq<NeutralRule>, resp: &ObservedResponse)
+    ensures
+        count_matching_rules_spec(rules, resp) <= rules.len(),
+    decreases rules.len(),
+{
+    if rules.len() > 0 {
+        lemma_count_le_len(rules.drop_last(), resp);
+    }
+}
+
+proof fn lemma_count_split(rules: Seq<NeutralRule>, k: int, resp: &ObservedResponse)
+    requires
+        0 <= k <= rules.len(),
+    ensures
+        count_matching_rules_spec(rules.take(k), resp)
+            + count_matching_rules_spec(rules.skip(k), resp)
+            == count_matching_rules_spec(rules, resp),
+    decreases rules.len() - k,
+{
+    if k == rules.len() {
+        assert(rules.take(k) =~= rules);
+        assert(rules.skip(k) =~= Seq::<NeutralRule>::empty());
+    } else {
+        let prefix = rules.drop_last();
+        lemma_count_split(prefix, k, resp);
+        assert(prefix.take(k) =~= rules.take(k));
+        assert(rules.skip(k).drop_last() =~= prefix.skip(k));
+        assert(rules.skip(k).last() == rules.last());
+    }
+}
+
+/// FM-06 batching equivalence theorem: splitting `rules` at any boundary `k`
+/// (`0 <= k <= rules.len() <= usize::MAX`), evaluating both slices separately,
+/// folding through `combine_eval_batch_spec`, and finalizing produces the exact
+/// same `EvalResult` as evaluating `rules` in one pass.
+pub proof fn evaluate_batch_split_equiv(
+    rules: Seq<NeutralRule>,
+    k: int,
+    resp: &ObservedResponse,
+    completion: &ObservedCompletion,
+)
+    requires
+        0 <= k <= rules.len(),
+        rules.len() <= usize::MAX,
+    ensures
+        finalize_eval_batches_spec(
+            combine_eval_batch_spec(
+                combine_eval_batch_spec(
+                    empty_eval_batch_acc_spec(),
+                    0,
+                    evaluate_response_spec(rules.take(k), resp, completion),
+                ),
+                k as usize,
+                evaluate_response_spec(rules.skip(k), resp, completion),
+            ),
+        ) == evaluate_response_spec(rules, resp, completion),
+{
+    let left = rules.take(k);
+    let right = rules.skip(k);
+    let cl = count_matching_rules_spec(left, resp);
+    let cr = count_matching_rules_spec(right, resp);
+    let ct = count_matching_rules_spec(rules, resp);
+
+    lemma_count_split(rules, k, resp);
+    lemma_count_le_len(left, resp);
+    lemma_count_le_len(right, resp);
+    lemma_count_le_len(rules, resp);
+
+    assert(cl + cr == ct);
+    assert(ct <= rules.len() <= usize::MAX);
+
+    if cl == 0 && cr == 0 {
+        assert(ct == 0);
+    } else if cl == 1 && cr == 0 {
+        assert(ct == 1);
+        lemma_count_unique_match(left, resp);
+        lemma_count_zero_means_none(right, resp);
+        let idx = choose|idx: int|
+            0 <= idx < left.len()
+                && rule_matches_spec(&#[trigger] left[idx], resp)
+                && (forall|j: int|
+                    0 <= j < left.len() && j != idx ==> !rule_matches_spec(
+                        &#[trigger] left[j],
+                        resp,
+                    ));
+        lemma_first_match_if_unique(left, resp, idx, 0);
+        assert(rules[idx] == left[idx]);
+        assert forall|j: int| 0 <= j < rules.len() && j != idx implies !rule_matches_spec(
+            &#[trigger] rules[j],
+            resp,
+        ) by {
+            if j < k {
+                assert(rules[j] == left[j]);
+            } else {
+                assert(rules[j] == right[j - k]);
+            }
+        }
+        lemma_first_match_if_unique(rules, resp, idx, 0);
+    } else if cl == 0 && cr == 1 {
+        assert(ct == 1);
+        lemma_count_zero_means_none(left, resp);
+        lemma_count_unique_match(right, resp);
+        let idx_r = choose|idx_r: int|
+            0 <= idx_r < right.len()
+                && rule_matches_spec(&#[trigger] right[idx_r], resp)
+                && (forall|j: int|
+                    0 <= j < right.len() && j != idx_r ==> !rule_matches_spec(
+                        &#[trigger] right[j],
+                        resp,
+                    ));
+        lemma_first_match_if_unique(right, resp, idx_r, 0);
+        let global_idx = k + idx_r;
+        assert(0 <= global_idx < rules.len());
+        assert(rules[global_idx] == right[idx_r]);
+        assert forall|j: int|
+            0 <= j < rules.len() && j != global_idx implies !rule_matches_spec(
+                &#[trigger] rules[j],
+                resp,
+            ) by {
+            if j < k {
+                assert(rules[j] == left[j]);
+            } else {
+                assert(rules[j] == right[j - k]);
+            }
+        }
+        lemma_first_match_if_unique(rules, resp, global_idx, 0);
+    } else {
+        assert(ct >= 2);
+        if cl == 1 {
+            lemma_count_unique_match(left, resp);
+            let idx = choose|idx: int|
+                0 <= idx < left.len()
+                    && rule_matches_spec(&#[trigger] left[idx], resp)
+                    && (forall|j: int|
+                        0 <= j < left.len() && j != idx ==> !rule_matches_spec(
+                            &#[trigger] left[j],
+                            resp,
+                        ));
+            lemma_first_match_if_unique(left, resp, idx, 0);
+        }
+        if cr == 1 {
+            lemma_count_unique_match(right, resp);
+            let idx_r = choose|idx_r: int|
+                0 <= idx_r < right.len()
+                    && rule_matches_spec(&#[trigger] right[idx_r], resp)
+                    && (forall|j: int|
+                        0 <= j < right.len() && j != idx_r ==> !rule_matches_spec(
+                            &#[trigger] right[j],
+                            resp,
+                        ));
+            lemma_first_match_if_unique(right, resp, idx_r, 0);
+        }
+    }
 }
 
 } // verus!

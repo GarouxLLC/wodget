@@ -94,3 +94,46 @@ conditional claim hygiene under `F-A1..F-A6` / `W-A1..W-A5`, and the
 obligations across 3 active gates, 9 crates covered in CI), `release-hardening`
 (17/17), `fetch_profile` (3/3), `fetch-broker-wasm` (31/31), and
 `actor-broker-checked` (14/14).
+
+## Round 4 External Stage 3 Review Remediation (2026-12-25)
+
+An external review of `feat/stage3-unified-broker` (`3b3a966`) reported two P1
+findings and one P2 finding, all remediated and re-verified under the full
+`actor-isolation` Verus gate (`215` verified obligations, `25` negative
+mutations):
+
+1. **P1 — Admitted plans could exceed the 1 MiB broker ABI budget
+   (`dom_shell/caps.rs`, `fetch-broker-wasm/src/unified.rs`,
+   `actor-broker-checked/src/neutral_response.rs`)**:
+   - *Remediation*: Added Verus-verified batched neutral-response accumulator
+     (`EvalBatchAcc`, `empty_eval_batch_acc`, `combine_eval_batch`,
+     `finalize_eval_batches`, and exact split-equivalence theorem
+     `evaluate_batch_split_equiv`) in `actor-broker-checked`, bounded batching
+     (`MAX_NEUTRAL_BATCH_BYTES = 512 KiB`, `MAX_NEUTRAL_BATCH_RULES = 4096`) in
+     `dom_shell/caps.rs` and `unified::evaluate_neutral_response_batched`, plus
+     a dedicated 20 MiB `broker_neutral_input_ptr` neutral-response ceiling
+     (keeping legacy `broker_input_ptr` capped at 1 MiB) plus per-batch
+     filtering of guaranteed-unmatchable oversized observed headers/tags and
+     exact multi-batch match counting so any compiler-admitted 8 MiB provider
+     plan (multi-rule or single-rule) evaluates identically to
+     `evaluate_response`.
+2. **P1 — `AI-06` did not connect `RelayRouter`'s grant tables to the checked
+   flow-graph edges (`actor-broker-checked/src/relay.rs`,
+   `fetch-broker-wasm/src/unified.rs`, `verification/actor-isolation/theorems.json`)**:
+   - *Remediation*: Added `check_store_grants_covered`,
+     `check_invalidation_grants_covered`, `check_app_pref_grants_covered`,
+     standalone theorems `routed_store_write_covered_by_flow_graph` and
+     `routed_invalidation_covered_by_flow_graph`, and `CheckedRelayRouter`
+     owning its checked grant tables privately so every emitted store-write
+     recipient and invalidation target is proved to belong to
+     `flow_graph_relays`. Added C-ABI export
+     `broker_check_routing_tables_covered` over the actual grant tables and
+     updated `theorems.json` and `gate.json` (3 new Verus-verified negative
+     mutations).
+3. **P2 — Malformed verdicts (e.g. `["indeterminate"]`) coerced via
+   `hasOwnProperty.call` (`dom_shell/caps.rs`)**:
+   - *Remediation*: Enforced strict primitive `typeof ... === 'string'`
+     validation on `completionKind`, `r.verdict`, `r.completion.{tag,variant,code}`,
+     `r.body_sha256`, and `r.headers` values across broker and fallback paths,
+     skipping unmatchable malformed headers and returning canonical broker-derived
+     `verdict`/`evalTag`/`settledOutcome` consumed consistently by all callers.

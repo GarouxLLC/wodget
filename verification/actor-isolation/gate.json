@@ -35,9 +35,18 @@
     "store_write_zero_reverse_channel",
     "check_relay_table_covered",
     "admitted_broker_relays_subset_of_flow_graph",
+    "check_store_grants_covered",
+    "check_invalidation_grants_covered",
+    "check_app_pref_grants_covered",
+    "routed_store_write_covered_by_flow_graph",
+    "routed_invalidation_covered_by_flow_graph",
     "evaluate_response",
     "settle_outcome",
     "deduct_header_budget",
+    "empty_eval_batch_acc",
+    "combine_eval_batch",
+    "finalize_eval_batches",
+    "evaluate_batch_split_equiv",
     "evaluate_response_requires_unique_match",
     "applied_never_admits_failed",
     "dispatched_mutation_uncertainty_is_unknown",
@@ -150,10 +159,28 @@
       "replacement": "if false {"
     },
     {
+      "name": "store-grants-covered",
+      "file": "relay.rs",
+      "needle": "if !contains_relay_edge(flow_graph_relays, &edge) {\n                        proof {\n                            assert(declared_writes@[i as int] == w);",
+      "replacement": "if false {\n                        proof {\n                            assert(declared_writes@[i as int] == w);"
+    },
+    {
+      "name": "invalidation-grants-covered",
+      "file": "relay.rs",
+      "needle": "if !contains_relay_edge(flow_graph_relays, &edge) {\n                proof {\n                    assert(declared_edges@[i as int] == e);",
+      "replacement": "if false {\n                proof {\n                    assert(declared_edges@[i as int] == e);"
+    },
+    {
       "name": "neutral-unique-match",
       "file": "neutral_response.rs",
       "needle": "    if matched_count != 1 {\n        return EvalResult::ProtocolError { matched_count };",
       "replacement": "    if matched_count == 0 {\n        return EvalResult::ProtocolError { matched_count };"
+    },
+    {
+      "name": "combine-eval-batch-ambiguity",
+      "file": "neutral_response.rs",
+      "needle": "    if acc.matched_count == 1 && acc.first_match_valid {\n        if matches!(acc.first_match_verdict, Verdict::Indeterminate) {",
+      "replacement": "    if acc.matched_count >= 1 && acc.first_match_valid {\n        if matches!(acc.first_match_verdict, Verdict::Indeterminate) {"
     },
     {
       "name": "neutral-applied-never-failed",

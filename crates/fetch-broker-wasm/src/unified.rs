@@ -9,21 +9,28 @@
 
 use actor_broker_checked::{
     credentials::{self, CredError, DeclaredCredHeader, SuppliedCredHeader},
-    host_ops::{self, HostOpGrant, HostOpPolicy},
+    host_ops::{self, AppPrefGrant, HostOpGrant, HostOpPolicy},
     neutral_response::{
         self, CompletionSpec, CompletionTag, EvalResult, HeaderMatch, NeutralRule,
         ObservedCompletion, ObservedResponse, OpKind, SettledOutcome, TransportError, Verdict,
     },
-    relay::{self, RelayEdge},
+    relay::{self, InvalidationEdge, RelayEdge, StoreReadGrant, StoreWriteGrant},
     ssr_mediation,
     surfaces::{self, DomOpKind, NodeOwnership, SlotEntry},
 };
 
-use crate::wire::{
-    Decoder, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED,
+use crate::{
+    Broker,
+    wire::{Decoder, ERR_INVALID_TAG, ERR_LIMIT_EXCEEDED, ERR_TRAILING_BYTES, ERR_TRUNCATED},
 };
 
 pub use crate::wire::{MAX_INPUT_BYTES, MAX_VEC_LEN};
+/// Upper wire-frame budget for `broker_evaluate_neutral_response` (20 MiB),
+/// sized above `2 * provider_plan_bytes + 4 * provider_headers + overhead`
+/// (`> 16.78 MiB`) so even an adversarial 8 MiB single-rule plan with 1,024
+/// matching headers succeeds without budget mismatch while batched evaluation
+/// keeps multi-rule calls under 512 KiB.
+pub const MAX_UNIFIED_NEUTRAL_INPUT_BYTES: usize = 20 * 1024 * 1024;
 pub use actor_broker_checked::relay::{
     RELAY_KIND_APP_PREF, RELAY_KIND_INVALIDATION, RELAY_KIND_STORE,
 };
@@ -152,6 +159,18 @@ pub struct AdmitDomOpInput {
 #[derive(PartialEq, Eq, Clone, Debug)]
 pub struct CheckRelayCoverageInput {
     pub broker_relays: Vec<RelayEdge>,
+    pub flow_graph_relays: Vec<RelayEdge>,
+}
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct CheckRoutingTablesInput {
+    pub declared_writes: Vec<StoreWriteGrant>,
+    pub approved_writes: Vec<StoreWriteGrant>,
+    pub approved_reads: Vec<StoreReadGrant>,
+    pub declared_invalidations: Vec<InvalidationEdge>,
+    pub approved_invalidations: Vec<InvalidationEdge>,
+    pub declared_prefs: Vec<AppPrefGrant>,
+    pub approved_prefs: Vec<AppPrefGrant>,
     pub flow_graph_relays: Vec<RelayEdge>,
 }
 
@@ -296,11 +315,61 @@ fn check_input_budget(bytes: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-fn check_output_budget(out: &[u8], add: usize) -> Result<(), i32> {
+fn check_neutral_input_budget(bytes: &[u8]) -> Result<(), i32> {
+    if bytes.len() > MAX_UNIFIED_NEUTRAL_INPUT_BYTES {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    Ok(())
+}
+
+fn check_output_budget_with(out: &[u8], add: usize, max_bytes: usize) -> Result<(), i32> {
     match out.len().checked_add(add) {
-        Some(total) if total <= MAX_INPUT_BYTES => Ok(()),
+        Some(total) if total <= max_bytes => Ok(()),
         _ => Err(ERR_LIMIT_EXCEEDED),
     }
+}
+
+fn check_output_budget(out: &[u8], add: usize) -> Result<(), i32> {
+    check_output_budget_with(out, add, MAX_INPUT_BYTES)
+}
+
+fn push_u8_budget(out: &mut Vec<u8>, v: u8, max_bytes: usize) -> Result<(), i32> {
+    check_output_budget_with(out, 1, max_bytes)?;
+    out.push(v);
+    Ok(())
+}
+
+fn push_bool_budget(out: &mut Vec<u8>, v: bool, max_bytes: usize) -> Result<(), i32> {
+    push_u8_budget(out, u8::from(v), max_bytes)
+}
+
+fn push_u32_val_budget(out: &mut Vec<u8>, v: u32, max_bytes: usize) -> Result<(), i32> {
+    check_output_budget_with(out, 4, max_bytes)?;
+    out.extend_from_slice(&v.to_le_bytes());
+    Ok(())
+}
+
+fn push_usize_budget(out: &mut Vec<u8>, v: usize, max_bytes: usize) -> Result<(), i32> {
+    let u = u32::try_from(v).map_err(|_| ERR_LIMIT_EXCEEDED)?;
+    push_u32_val_budget(out, u, max_bytes)
+}
+
+fn push_count_budget(out: &mut Vec<u8>, len: usize, max_bytes: usize) -> Result<(), i32> {
+    if len > MAX_VEC_LEN {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    push_usize_budget(out, len, max_bytes)
+}
+
+fn push_bytes_budget(out: &mut Vec<u8>, bytes: &[u8], max_bytes: usize) -> Result<(), i32> {
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    check_output_budget_with(out, 4usize.saturating_add(bytes.len()), max_bytes)?;
+    let len = u32::try_from(bytes.len()).map_err(|_| ERR_LIMIT_EXCEEDED)?;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn push_u8(out: &mut Vec<u8>, v: u8) -> Result<(), i32> {
@@ -419,11 +488,15 @@ fn read_relay_edges(dec: &mut Decoder<'_>) -> Result<Vec<RelayEdge>, i32> {
     Ok(out)
 }
 
-fn push_header_matches(out: &mut Vec<u8>, headers: &[HeaderMatch]) -> Result<(), i32> {
-    push_count(out, headers.len())?;
+fn push_header_matches_budget(
+    out: &mut Vec<u8>,
+    headers: &[HeaderMatch],
+    max_bytes: usize,
+) -> Result<(), i32> {
+    push_count_budget(out, headers.len(), max_bytes)?;
     for h in headers {
-        push_bytes(out, &h.name)?;
-        push_bytes(out, &h.value)?;
+        push_bytes_budget(out, &h.name, max_bytes)?;
+        push_bytes_budget(out, &h.value, max_bytes)?;
     }
     Ok(())
 }
@@ -469,7 +542,7 @@ fn push_relay_edges(out: &mut Vec<u8>, edges: &[RelayEdge]) -> Result<(), i32> {
 // 1. Neutral Response Evaluation & Mutation Settlement (FM-06)
 
 pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralResponseInput, i32> {
-    check_input_budget(bytes)?;
+    check_neutral_input_budget(bytes)?;
     let mut dec = Decoder::new(bytes);
 
     let rules_len = dec.read_count(MAX_VEC_LEN)?;
@@ -529,34 +602,214 @@ pub fn decode_evaluate_neutral_response(bytes: &[u8]) -> Result<EvaluateNeutralR
     })
 }
 
+fn try_encode_evaluate_neutral_response_with_limit(
+    input: &EvaluateNeutralResponseInput,
+    max_bytes: usize,
+) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_count_budget(&mut out, input.rules.len(), max_bytes)?;
+    for r in &input.rules {
+        push_u32_val_budget(&mut out, u32::from(r.status), max_bytes)?;
+        push_bool_budget(&mut out, r.has_body_hash, max_bytes)?;
+        push_bytes_budget(&mut out, &r.body_hash, max_bytes)?;
+        push_header_matches_budget(&mut out, &r.headers, max_bytes)?;
+        push_u8_budget(&mut out, verdict_tag(r.verdict), max_bytes)?;
+        push_u8_budget(&mut out, completion_tag(r.completion.tag), max_bytes)?;
+        push_bool_budget(&mut out, r.completion.has_variant, max_bytes)?;
+        push_bytes_budget(&mut out, &r.completion.variant, max_bytes)?;
+        push_bytes_budget(&mut out, &r.completion.code, max_bytes)?;
+    }
+    push_u32_val_budget(&mut out, u32::from(input.resp.status), max_bytes)?;
+    push_bool_budget(&mut out, input.resp.has_body_hash, max_bytes)?;
+    push_bytes_budget(&mut out, &input.resp.body_hash, max_bytes)?;
+    push_header_matches_budget(&mut out, &input.resp.headers, max_bytes)?;
+    push_bool_budget(&mut out, input.completion.present, max_bytes)?;
+    push_u8_budget(&mut out, completion_tag(input.completion.tag), max_bytes)?;
+    push_bytes_budget(&mut out, &input.completion.variant_or_code, max_bytes)?;
+    push_u8_budget(&mut out, op_kind_tag(input.op_kind), max_bytes)?;
+    push_bool_budget(&mut out, input.dispatched, max_bytes)?;
+    push_u8_budget(&mut out, transport_err_tag(input.transport_err), max_bytes)?;
+    push_bool_budget(&mut out, input.has_failure_code, max_bytes)?;
+    Ok(out)
+}
+
 pub fn try_encode_evaluate_neutral_response(
     input: &EvaluateNeutralResponseInput,
 ) -> Result<Vec<u8>, i32> {
-    let mut out = Vec::new();
-    push_count(&mut out, input.rules.len())?;
-    for r in &input.rules {
-        push_u32_val(&mut out, u32::from(r.status))?;
-        push_bool(&mut out, r.has_body_hash)?;
-        push_bytes(&mut out, &r.body_hash)?;
-        push_header_matches(&mut out, &r.headers)?;
-        push_u8(&mut out, verdict_tag(r.verdict))?;
-        push_u8(&mut out, completion_tag(r.completion.tag))?;
-        push_bool(&mut out, r.completion.has_variant)?;
-        push_bytes(&mut out, &r.completion.variant)?;
-        push_bytes(&mut out, &r.completion.code)?;
+    try_encode_evaluate_neutral_response_with_limit(input, MAX_UNIFIED_NEUTRAL_INPUT_BYTES)
+}
+
+fn rule_wire_bytes(rule: &NeutralRule) -> usize {
+    let mut total = 24usize
+        .saturating_add(rule.body_hash.len())
+        .saturating_add(rule.completion.variant.len())
+        .saturating_add(rule.completion.code.len());
+    for h in &rule.headers {
+        total = total
+            .saturating_add(8)
+            .saturating_add(h.name.len())
+            .saturating_add(h.value.len());
     }
-    push_u32_val(&mut out, u32::from(input.resp.status))?;
-    push_bool(&mut out, input.resp.has_body_hash)?;
-    push_bytes(&mut out, &input.resp.body_hash)?;
-    push_header_matches(&mut out, &input.resp.headers)?;
-    push_bool(&mut out, input.completion.present)?;
-    push_u8(&mut out, completion_tag(input.completion.tag))?;
-    push_bytes(&mut out, &input.completion.variant_or_code)?;
-    push_u8(&mut out, op_kind_tag(input.op_kind))?;
-    push_bool(&mut out, input.dispatched)?;
-    push_u8(&mut out, transport_err_tag(input.transport_err))?;
-    push_bool(&mut out, input.has_failure_code)?;
-    Ok(out)
+    total
+}
+
+fn output_to_eval_result(out: NeutralResponseOutput) -> Result<EvalResult, i32> {
+    match out.eval_tag {
+        EVAL_MATCHED => Ok(EvalResult::Matched {
+            rule_index: out.rule_index_or_count as usize,
+            verdict: decode_verdict(out.verdict)?,
+        }),
+        EVAL_INDETERMINATE => Ok(EvalResult::Indeterminate {
+            rule_index: out.rule_index_or_count as usize,
+        }),
+        EVAL_PROTOCOL_ERROR => Ok(EvalResult::ProtocolError {
+            matched_count: out.rule_index_or_count as usize,
+        }),
+        _ => Err(ERR_INVALID_TAG),
+    }
+}
+
+fn batch_filtered_resp_headers(
+    batch_rules: &[NeutralRule],
+    resp_headers: &[HeaderMatch],
+) -> Vec<HeaderMatch> {
+    let mut out = Vec::new();
+    for oh in resp_headers {
+        let mut max_req_len: Option<usize> = None;
+        for rule in batch_rules {
+            for rh in &rule.headers {
+                if rh.name == oh.name {
+                    max_req_len =
+                        Some(max_req_len.map_or(rh.value.len(), |m| m.max(rh.value.len())));
+                }
+            }
+        }
+        if let Some(limit) = max_req_len
+            && oh.value.len() <= limit
+        {
+            out.push(oh.clone());
+        }
+    }
+    out
+}
+
+fn batch_filtered_completion(
+    batch_rules: &[NeutralRule],
+    completion: &ObservedCompletion,
+) -> ObservedCompletion {
+    if !completion.present || completion.variant_or_code.is_empty() {
+        return completion.clone();
+    }
+    let max_expected_len = match completion.tag {
+        CompletionTag::Ok => batch_rules
+            .iter()
+            .filter(|r| r.completion.tag == CompletionTag::Ok && r.completion.has_variant)
+            .map(|r| r.completion.variant.len())
+            .max(),
+        CompletionTag::Failed => batch_rules
+            .iter()
+            .filter(|r| r.completion.tag == CompletionTag::Failed)
+            .map(|r| r.completion.code.len())
+            .max(),
+        CompletionTag::End => None,
+    };
+    let keep = max_expected_len.is_some_and(|m| completion.variant_or_code.len() <= m);
+    if keep {
+        completion.clone()
+    } else {
+        ObservedCompletion {
+            present: completion.present,
+            tag: completion.tag,
+            variant_or_code: Vec::new(),
+        }
+    }
+}
+
+/// Evaluates an arbitrarily large compiler-admitted `EvaluateNeutralResponseInput`
+/// across bounded broker requests (`<= max_batch_bytes`, clamped to
+/// `MAX_UNIFIED_NEUTRAL_INPUT_BYTES`, and `<= MAX_VEC_LEN` rules per batch),
+/// filtering guaranteed-unmatchable oversized observed headers and completion
+/// tags per batch and folding all batch results with the Verus-verified
+/// `actor_broker_checked::neutral_response::{empty_eval_batch_acc,
+/// combine_eval_batch, finalize_eval_batches, settle_outcome}` accumulator.
+pub fn evaluate_neutral_response_batched(
+    broker: &mut Broker,
+    input: &EvaluateNeutralResponseInput,
+    max_batch_bytes: usize,
+) -> Result<NeutralResponseOutput, i32> {
+    let target_batch_bytes = max_batch_bytes.clamp(1, MAX_UNIFIED_NEUTRAL_INPUT_BYTES);
+    let base_bytes = 27usize.saturating_add(input.resp.body_hash.len());
+    let mut acc = neutral_response::empty_eval_batch_acc();
+    let mut start = 0usize;
+
+    loop {
+        let mut end = start;
+        let mut batch_bytes = base_bytes;
+        while end < input.rules.len() && (end - start) < MAX_VEC_LEN {
+            let next_bytes = batch_bytes.saturating_add(rule_wire_bytes(&input.rules[end]));
+            if end > start && next_bytes > target_batch_bytes {
+                break;
+            }
+            batch_bytes = next_bytes;
+            end += 1;
+        }
+
+        let batch_slice = &input.rules[start..end];
+        let batch_input = EvaluateNeutralResponseInput {
+            rules: batch_slice.to_vec(),
+            resp: ObservedResponse {
+                status: input.resp.status,
+                has_body_hash: input.resp.has_body_hash,
+                body_hash: input.resp.body_hash.clone(),
+                headers: batch_filtered_resp_headers(batch_slice, &input.resp.headers),
+            },
+            completion: batch_filtered_completion(batch_slice, &input.completion),
+            op_kind: input.op_kind,
+            dispatched: input.dispatched,
+            transport_err: input.transport_err,
+            has_failure_code: input.has_failure_code,
+        };
+        let wire_bytes = try_encode_evaluate_neutral_response(&batch_input)?;
+        let rc = broker.evaluate_neutral_response_bytes(&wire_bytes);
+        if rc < 0 {
+            return Err(rc);
+        }
+        let batch_out = decode_neutral_response_output(broker.output())?;
+        let batch_eval = output_to_eval_result(batch_out)?;
+        acc = neutral_response::combine_eval_batch(&acc, start, &batch_eval);
+        if end >= input.rules.len() {
+            break;
+        }
+        start = end;
+    }
+
+    let final_eval = neutral_response::finalize_eval_batches(&acc);
+    let settled = neutral_response::settle_outcome(
+        input.op_kind,
+        input.dispatched,
+        &final_eval,
+        input.transport_err,
+        input.has_failure_code,
+    );
+    let (eval_tag, idx_or_count_usize, verdict) = match final_eval {
+        EvalResult::Matched {
+            rule_index,
+            verdict,
+        } => (EVAL_MATCHED, rule_index, verdict_tag(verdict)),
+        EvalResult::Indeterminate { rule_index } => {
+            (EVAL_INDETERMINATE, rule_index, VERDICT_INDETERMINATE)
+        }
+        EvalResult::ProtocolError { matched_count } => {
+            (EVAL_PROTOCOL_ERROR, matched_count, VERDICT_NONE)
+        }
+    };
+    let rule_index_or_count = u32::try_from(idx_or_count_usize).map_err(|_| ERR_LIMIT_EXCEEDED)?;
+    Ok(NeutralResponseOutput {
+        eval_tag,
+        rule_index_or_count,
+        verdict,
+        settled_outcome: settled_outcome_tag(settled),
+    })
 }
 
 pub fn encode_evaluate_neutral_response(input: &EvaluateNeutralResponseInput) -> Vec<u8> {
@@ -1023,6 +1276,189 @@ pub fn dispatch_check_relay_coverage(bytes: &[u8], out: &mut Vec<u8>) -> i32 {
         Err(code) => return code,
     };
     let ok = relay::check_relay_table_covered(&input.broker_relays, &input.flow_graph_relays);
+    out.push(u8::from(ok));
+    i32::from(ok)
+}
+
+// ---------------------------------------------------------------------------
+// 6b. End-to-End Grant-Table Routing Coverage Check (AI-06)
+
+fn read_store_write_grants(dec: &mut Decoder<'_>) -> Result<Vec<StoreWriteGrant>, i32> {
+    let len = dec.read_count(MAX_VEC_LEN)?;
+    let mut out = Vec::with_capacity(len.min(dec.remaining() / 16));
+    for _ in 0..len {
+        let writer_actor = dec.read_usize()?;
+        let cap_id = dec.read_usize()?;
+        let store_id = dec.read_usize()?;
+        let field_id = dec.read_usize()?;
+        out.push(StoreWriteGrant {
+            writer_actor,
+            cap_id,
+            store_id,
+            field_id,
+        });
+    }
+    Ok(out)
+}
+
+fn read_store_read_grants(dec: &mut Decoder<'_>) -> Result<Vec<StoreReadGrant>, i32> {
+    let len = dec.read_count(MAX_VEC_LEN)?;
+    let mut out = Vec::with_capacity(len.min(dec.remaining() / 8));
+    for _ in 0..len {
+        let reader_actor = dec.read_usize()?;
+        let store_id = dec.read_usize()?;
+        out.push(StoreReadGrant {
+            reader_actor,
+            store_id,
+        });
+    }
+    Ok(out)
+}
+
+fn read_invalidation_edges(dec: &mut Decoder<'_>) -> Result<Vec<InvalidationEdge>, i32> {
+    let len = dec.read_count(MAX_VEC_LEN)?;
+    let mut out = Vec::with_capacity(len.min(dec.remaining() / 21));
+    for _ in 0..len {
+        let writer_actor = dec.read_usize()?;
+        let op_id = dec.read_usize()?;
+        let when_tag = dec.read_usize()?;
+        let reader_actor = dec.read_usize()?;
+        let query_id = dec.read_usize()?;
+        let late_allowed = dec.read_bool()?;
+        out.push(InvalidationEdge {
+            writer_actor,
+            op_id,
+            when_tag,
+            reader_actor,
+            query_id,
+            late_allowed,
+        });
+    }
+    Ok(out)
+}
+
+fn read_app_pref_grants(dec: &mut Decoder<'_>) -> Result<Vec<AppPrefGrant>, i32> {
+    let len = dec.read_count(MAX_VEC_LEN)?;
+    let mut out = Vec::with_capacity(len.min(dec.remaining() / 9));
+    for _ in 0..len {
+        let actor_id = dec.read_usize()?;
+        let key_id = dec.read_usize()?;
+        let write = dec.read_bool()?;
+        out.push(AppPrefGrant {
+            actor_id,
+            key_id,
+            write,
+        });
+    }
+    Ok(out)
+}
+
+fn push_store_write_grants(out: &mut Vec<u8>, grants: &[StoreWriteGrant]) -> Result<(), i32> {
+    push_count(out, grants.len())?;
+    for g in grants {
+        push_usize(out, g.writer_actor)?;
+        push_usize(out, g.cap_id)?;
+        push_usize(out, g.store_id)?;
+        push_usize(out, g.field_id)?;
+    }
+    Ok(())
+}
+
+fn push_store_read_grants(out: &mut Vec<u8>, grants: &[StoreReadGrant]) -> Result<(), i32> {
+    push_count(out, grants.len())?;
+    for g in grants {
+        push_usize(out, g.reader_actor)?;
+        push_usize(out, g.store_id)?;
+    }
+    Ok(())
+}
+
+fn push_invalidation_edges(out: &mut Vec<u8>, edges: &[InvalidationEdge]) -> Result<(), i32> {
+    push_count(out, edges.len())?;
+    for e in edges {
+        push_usize(out, e.writer_actor)?;
+        push_usize(out, e.op_id)?;
+        push_usize(out, e.when_tag)?;
+        push_usize(out, e.reader_actor)?;
+        push_usize(out, e.query_id)?;
+        push_bool(out, e.late_allowed)?;
+    }
+    Ok(())
+}
+
+fn push_app_pref_grants(out: &mut Vec<u8>, grants: &[AppPrefGrant]) -> Result<(), i32> {
+    push_count(out, grants.len())?;
+    for g in grants {
+        push_usize(out, g.actor_id)?;
+        push_usize(out, g.key_id)?;
+        push_bool(out, g.write)?;
+    }
+    Ok(())
+}
+
+pub fn decode_check_routing_tables(bytes: &[u8]) -> Result<CheckRoutingTablesInput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let declared_writes = read_store_write_grants(&mut dec)?;
+    let approved_writes = read_store_write_grants(&mut dec)?;
+    let approved_reads = read_store_read_grants(&mut dec)?;
+    let declared_invalidations = read_invalidation_edges(&mut dec)?;
+    let approved_invalidations = read_invalidation_edges(&mut dec)?;
+    let declared_prefs = read_app_pref_grants(&mut dec)?;
+    let approved_prefs = read_app_pref_grants(&mut dec)?;
+    let flow_graph_relays = read_relay_edges(&mut dec)?;
+    dec.finish()?;
+
+    Ok(CheckRoutingTablesInput {
+        declared_writes,
+        approved_writes,
+        approved_reads,
+        declared_invalidations,
+        approved_invalidations,
+        declared_prefs,
+        approved_prefs,
+        flow_graph_relays,
+    })
+}
+
+pub fn try_encode_check_routing_tables(input: &CheckRoutingTablesInput) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_store_write_grants(&mut out, &input.declared_writes)?;
+    push_store_write_grants(&mut out, &input.approved_writes)?;
+    push_store_read_grants(&mut out, &input.approved_reads)?;
+    push_invalidation_edges(&mut out, &input.declared_invalidations)?;
+    push_invalidation_edges(&mut out, &input.approved_invalidations)?;
+    push_app_pref_grants(&mut out, &input.declared_prefs)?;
+    push_app_pref_grants(&mut out, &input.approved_prefs)?;
+    push_relay_edges(&mut out, &input.flow_graph_relays)?;
+    Ok(out)
+}
+
+pub fn encode_check_routing_tables(input: &CheckRoutingTablesInput) -> Vec<u8> {
+    try_encode_check_routing_tables(input).expect("unified wire encode overflow")
+}
+
+pub fn dispatch_check_routing_tables(bytes: &[u8], out: &mut Vec<u8>) -> i32 {
+    out.clear();
+    let input = match decode_check_routing_tables(bytes) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let ok = relay::check_store_grants_covered(
+        &input.declared_writes,
+        &input.approved_writes,
+        &input.approved_reads,
+        &input.flow_graph_relays,
+    ) && relay::check_invalidation_grants_covered(
+        &input.declared_invalidations,
+        &input.approved_invalidations,
+        &input.flow_graph_relays,
+    ) && relay::check_app_pref_grants_covered(
+        &input.declared_prefs,
+        &input.approved_prefs,
+        &input.flow_graph_relays,
+    );
     out.push(u8::from(ok));
     i32::from(ok)
 }

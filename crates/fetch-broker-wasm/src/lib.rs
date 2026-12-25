@@ -47,6 +47,22 @@ pub extern "C" fn broker_input_ptr(len: u32) -> usize {
     })
 }
 
+/// Ensures the broker's linear-memory input buffer holds at least `len` bytes
+/// for `broker_evaluate_neutral_response` (capped at `MAX_UNIFIED_NEUTRAL_INPUT_BYTES`
+/// = 20 MiB so any compiler-admitted 8 MiB provider plan rule plus matching
+/// observed headers fits without budget mismatch) and returns its pointer, or
+/// `0` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_neutral_input_ptr(len: u32) -> usize {
+    let Ok(len) = usize::try_from(len) else {
+        return 0;
+    };
+    with_broker(0, |broker| match broker.reserve_neutral_input(len) {
+        Some(ptr) => ptr as usize,
+        None => 0,
+    })
+}
+
 /// Returns the linear-memory pointer to the output bytes written by the last call.
 #[unsafe(no_mangle)]
 pub extern "C" fn broker_output_ptr() -> usize {
@@ -220,6 +236,22 @@ pub extern "C" fn broker_check_relay_coverage(len: u32) -> i32 {
     };
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.check_relay_coverage_from_input(len)
+    })
+}
+
+/// Verifies directly from the broker's actual store-write/read, invalidation,
+/// and application-preference grant tables that every routable relay edge is
+/// covered by the statically verified flow-graph relay table via
+/// `actor_broker_checked::relay::{check_store_grants_covered,
+/// check_invalidation_grants_covered, check_app_pref_grants_covered}`.
+/// Returns `1` (covered), `0` (uncovered), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_check_routing_tables_covered(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.check_routing_tables_covered_from_input(len)
     })
 }
 

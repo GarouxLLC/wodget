@@ -991,8 +991,8 @@ conditional on `F-A1..F-A6` and `W-A1..W-A5`):
 ## STAGE-3-UNIFIED-BROKER
 
 Stage 3 adds the Verus-verified unified actor-isolation and mediation crate
-`crates/actor-broker-checked/` (`AI-02..06`, `FM-06..08`; `187` verified Verus
-obligations, `22` Verus-verified negative mutations, `#![forbid(unsafe_code)]`,
+`crates/actor-broker-checked/` (`AI-02..06`, `FM-06..08`; `215` verified Verus
+obligations, `25` Verus-verified negative mutations, `#![forbid(unsafe_code)]`,
 `vstd`-only, `wasm32-wasip1`-compatible) and integrates its unmodified
 executable checks into `crates/fetch-broker-wasm/`,
 `src/backends/wasm/dom_shell/caps.rs`, and `crates/wodget-ssr/`. All WASM
@@ -1019,14 +1019,20 @@ Wasmtime, or production-security claim follows:
   - `AI-05` & `AI-06`: Bounded monotonic `RelayRouter` (`B06` dual-approved
     store writes routed to sorted live approved readers with zero
     reverse-channel dependence on reader state/liveness; `B07` dual-approved
-    `late_allowed`-gated invalidations) plus exact biconditional flow-graph
-    coverage bridge (`check_relay_table_covered` /
-    `admitted_broker_relays_subset_of_flow_graph`: `BrokerRelays ⊆
-    FlowGraphRelays` for `B06`/`B07`/`B08` edges).
+    `late_allowed`-gated invalidations) plus end-to-end flow-graph routing
+    coverage over the actual grant tables (`check_store_grants_covered`,
+    `check_invalidation_grants_covered`, `check_app_pref_grants_covered`,
+    `CheckedRelayRouter`, `routed_store_write_covered_by_flow_graph`,
+    `routed_invalidation_covered_by_flow_graph`, and
+    `check_relay_table_covered` proving every emitted `B06`/`B07` relay and
+    every `B08` pair belongs to `FlowGraphRelays`).
 - **Neutral response, host credential policy, & SSR mediation kernels (`crates/actor-broker-checked/src/{neutral_response,credentials,ssr_mediation}.rs`, `tests/mediation.rs`):**
-  - `FM-06`: Deterministic unique-match `evaluate_response`, `Applied` never
-    admits `Failed`, dispatched `OpKind::Mutation` uncertainty settles strictly
-    to `SettledOutcome::Unknown`, and overflow-safe `deduct_header_budget`.
+  - `FM-06`: Deterministic unique-match `evaluate_response`, Verus-verified
+    batched accumulator & split-equivalence theorem (`EvalBatchAcc`,
+    `combine_eval_batch`, `finalize_eval_batches`, `evaluate_batch_split_equiv`),
+    `Applied` never admits `Failed`, dispatched `OpKind::Mutation` uncertainty
+    settles strictly to `SettledOutcome::Unknown`, and overflow-safe
+    `deduct_header_budget`.
   - `FM-07`: Credential policy pre-validation (`origin == dest`, canonical
     HTTPS/loopback, 64-hex lowercase `plan_digest`, disjoint RFC 7230 lowercase
     names), post-Issue exact required/supplied set + printable ASCII +
@@ -1039,16 +1045,23 @@ Wasmtime, or production-security claim follows:
     + `imports ⊆ allowed_imports` pin admission, and same-origin-only
     `forward_headers`.
 - **Unified Broker WASM, DOM shell, SSR production delegation, & CI gate (`crates/fetch-broker-wasm/src/{lib,broker,unified}.rs`, `src/backends/wasm/dom_shell/caps.rs`, `crates/wodget-ssr/src/{capabilities,host,stream,async_stream}.rs`, `verification/actor-isolation/gate.json`, `.github/workflows/ci.yml`):**
-  - `fetch-broker-wasm` preserves `ABI_VERSION = 1` and adds 7 panic-free
+  - `fetch-broker-wasm` preserves `ABI_VERSION = 1` and adds 9 panic-free
     bounded C-ABI exports backed by unmodified `actor-broker-checked`
-    (`broker_evaluate_neutral_response`, `broker_validate_credentials` with
+    (`broker_neutral_input_ptr` with a 20 MiB neutral-response ceiling while
+    retaining the 1 MiB `broker_input_ptr` cap, `broker_evaluate_neutral_response`
+    with `evaluate_neutral_response_batched`, `broker_validate_credentials` with
     input linear-memory zeroization, `broker_admit_host_op`,
     `broker_validate_slot_table`, `broker_admit_dom_op`,
-    `broker_check_relay_coverage`, `broker_admit_capability_pin`).
+    `broker_check_relay_coverage`, `broker_check_routing_tables_covered`,
+    `broker_admit_capability_pin`).
   - `dom_shell/caps.rs` delegates `evaluateNeutralResponse` to
-    `broker_evaluate_neutral_response` when exported, fails closed without
-    bypassing into JS on malformed rule metadata or unknown `completionKind`,
-    enforces `unknown_completion` on codeless/uncertain dispatched mutations
+    `broker_evaluate_neutral_response` across bounded batches (512 KiB / 4096
+    rules, with `broker_neutral_input_ptr` fallback for single >1 MiB rules),
+    requires strict primitive `typeof ... === 'string'` metadata (preventing
+    array coercion such as `['indeterminate']`), fails closed without bypassing
+    into JS on malformed rule metadata or unknown `completionKind`, consumes
+    canonical broker `verdict`/`evalTag`/`settledOutcome`, enforces
+    `unknown_completion` on codeless/uncertain dispatched mutations
     (`settledOutcome === 2`), and aligns `typeof r.body_sha256 === 'string'`
     with Rust.
   - `wodget-ssr` delegates `evaluate_neutral_response`,

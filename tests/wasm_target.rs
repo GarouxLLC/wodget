@@ -16701,17 +16701,22 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
     let direct_start = shell
         .find("async function runDirectBrokerFetch(")
         .expect("runDirectBrokerFetch");
-    let direct = &shell[direct_start..];
+    let direct_end = shell[direct_start..]
+        .find("async function runWasmCapability(")
+        .expect("end of runDirectBrokerFetch");
+    let direct = &shell[direct_start..direct_start + direct_end];
     assert!(
-        direct.contains("if (isMutation && rule.verdict === 'indeterminate')"),
-        "direct fetch must restrict unconditional indeterminate abort to mutations"
+        direct.contains("evalRes.evalTag === 1")
+            && direct.contains("if (isMutation && evalIndeterminate)"),
+        "direct fetch must restrict unconditional indeterminate abort to mutations and honor broker evalTag === 1"
     );
     assert!(
-        direct.contains("if (rule.verdict === 'applied')"),
+        direct.contains("if (evalVerdict === 'applied')"),
         "direct fetch must still reject applied + failed as protocol"
     );
     assert!(
-        !direct.contains("if (rule.verdict === 'indeterminate') {"),
+        !direct.contains("if (rule.verdict === 'indeterminate') {")
+            && !direct.contains("if (evalIndeterminate) {"),
         "direct fetch must not unconditionally reject query indeterminate verdicts"
     );
 
@@ -16725,7 +16730,8 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         .expect("end of runWasmCapability");
     let wasm_body = &shell[wasm_start..wasm_start + wasm_end];
     assert!(
-        wasm_body.contains("if (isMutation && evalRes.rule.verdict === 'indeterminate')"),
+        wasm_body.contains("evalRes.evalTag === 1")
+            && wasm_body.contains("if (isMutation && evalIndeterminate)"),
         "WASM capability must preserve query indeterminate ok completions while keeping mutation unknown_completion"
     );
     assert!(
@@ -16751,7 +16757,8 @@ fn sec6_neutral_query_indeterminate_verdict_preserves_typed_variants_and_mutatio
         "trusted-host JS must unwrap provider-neutral ok/failed completion envelopes"
     );
     assert!(
-        js_body.contains("if (isMutation && lastNeutralEval.rule.verdict === 'indeterminate')"),
+        js_body.contains("lastNeutralEval.evalTag === 1")
+            && js_body.contains("if (isMutation && evalIndeterminate)"),
         "trusted-host JS must allow query indeterminate ok variants while rejecting mutations as unknown_completion"
     );
 }
@@ -17345,7 +17352,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
         "evaluateNeutralResponse must run on rawU8 before lazy UTF-8 decoding"
     );
     assert!(
-        mf_body.contains("if (lastNeutralEval.rule.verdict === 'not_applied')"),
+        mf_body.contains("if (!evalIndeterminate && evalVerdict === 'not_applied')"),
         "mediatedFetch must mark refused on matched neutral not_applied verdict"
     );
     assert!(
@@ -17722,9 +17729,17 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         .find("function matchesNeutralCompletion(")
         .expect("end of evaluateNeutralStreamStart")
         + stream_start_fn;
-    let broker_eval_section = &shell[broker_eval_start..eval_fn_start];
+    let matches_comp_end = shell[stream_start_end..]
+        .find("function isValidJsonText(")
+        .expect("end of matchesNeutralCompletion")
+        + stream_start_end;
+    let batch_const_start = shell
+        .find("const MAX_NEUTRAL_BATCH_BYTES = 512 * 1024;")
+        .expect("MAX_NEUTRAL_BATCH_BYTES constant");
+    let broker_eval_section = &shell[batch_const_start..eval_fn_start];
     let eval_fallback_section = &shell[eval_fn_start..stream_start_fn];
     let stream_start_section = &shell[stream_start_fn..stream_start_end];
+    let matches_comp_section = &shell[stream_start_end..matches_comp_end];
 
     assert!(
         eval_fallback_section
@@ -17732,45 +17747,95 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
         "evaluateNeutralResponse must feature-detect brokerEx.broker_evaluate_neutral_response"
     );
     assert!(
-        broker_eval_section
-            .contains("callWasm(brokerEx, 'broker', 'broker_evaluate_neutral_response', w.out())"),
-        "evaluateNeutralResponseViaBroker must invoke broker_evaluate_neutral_response via callWasm"
+        broker_eval_section.contains(
+            "callWasm(brokerEx, 'broker', 'broker_evaluate_neutral_response', batchPayload)"
+        ) && broker_eval_section.contains("broker_neutral_input_ptr"),
+        "evaluateNeutralResponseViaBroker must invoke broker_evaluate_neutral_response via callWasm and support broker_neutral_input_ptr for >1 MiB single-rule batches"
     );
     assert!(
         broker_eval_section.contains("brRes.out.length !== 7"),
         "evaluateNeutralResponseViaBroker must validate exact 7-byte broker output buffer"
     );
 
-    // FM-P1-2: evaluateNeutralResponseViaBroker may ONLY return null when broker exports are
-    // absent (never on unknown completionKind or malformed rule metadata), and must still encode
-    // malformed rules for ambiguity counting while failing closed on unique match.
+    // P1 #1: Bounded batched broker evaluation preserving exact unique-match semantics & counts across batches.
+    assert!(
+        broker_eval_section.contains("const MAX_NEUTRAL_BATCH_BYTES = 512 * 1024;")
+            && broker_eval_section.contains("const MAX_NEUTRAL_BATCH_RULES = 4096;")
+            && broker_eval_section.contains("globalIdx: batchStart + idxOrCount")
+            && broker_eval_section.contains("const batchObsHeaders = [];")
+            && broker_eval_section.contains("if (hvBytes.length > maxReqValLen) continue;")
+            && broker_eval_section.contains("const batchObsCompBytes =")
+            && broker_eval_section
+                .contains("if (batchEnd > batchStart && (nextBytes + compWireAdd > MAX_NEUTRAL_BATCH_BYTES || nextObsCount > MAX_NEUTRAL_BATCH_RULES))")
+            && !broker_eval_section.contains("if (totalMatches >= 2) break;"),
+        "evaluateNeutralResponseViaBroker must partition rules into bounded batches (512 KiB / 4096 rules), filter guaranteed-unmatchable oversized observed headers and completion tags per batch, fold global match indices, and preserve exact match counts across all batches"
+    );
+
+    // FM-P1-2 & P2 #3: evaluateNeutralResponseViaBroker may ONLY return null when broker exports
+    // are absent, enforces strict primitive `typeof ... === 'string'` checks so array-coerced
+    // values like `['indeterminate']` can NEVER coerce via ToPropertyKey, validates optional
+    // completion.variant/code and header values, and derives canonicalVerdict from broker output.
     assert_eq!(
         broker_eval_section.matches("return null;").count(),
         1,
         "evaluateNeutralResponseViaBroker must only return null when broker exports/allocator are missing"
     );
     assert!(
-        broker_eval_section.contains("const metadataValid = verdictValid && compValid;")
+        broker_eval_section.contains(
+            "typeof completionKind !== 'string' || !Object.prototype.hasOwnProperty.call(compTagMap, completionKind)"
+        ) && broker_eval_section.contains(
+            "const verdictValid = typeof r.verdict === 'string' && Object.prototype.hasOwnProperty.call(verdictMap, r.verdict);"
+        ) && broker_eval_section.contains("typeof r.completion === 'object'")
+            && broker_eval_section.contains("!Array.isArray(r.completion)")
+            && broker_eval_section.contains("typeof r.completion.tag === 'string'")
+            && broker_eval_section.contains("typeof r.completion.variant === 'string'")
+            && broker_eval_section.contains("typeof r.completion.code === 'string'")
+            && broker_eval_section.contains("if (typeof hv !== 'string')"),
+        "evaluateNeutralResponseViaBroker must require primitive strings for completionKind, verdict, completion.tag/variant/code, and header values"
+    );
+    assert!(
+        broker_eval_section.contains("if (!headersValid) continue;")
+            && broker_eval_section
+                .contains("const metadataValid = verdictValid && compValid && bodyHashValid;")
             && broker_eval_section.contains("if (!matchedItem.metadataValid)")
+            && broker_eval_section.contains(
+                "if (!canonicalVerdict || matchedItem.rule.verdict !== canonicalVerdict)"
+            )
+            && broker_eval_section.contains("verdict: canonicalVerdict")
             && broker_eval_section
                 .contains("neutral evaluator rule has invalid verdict or completion tag"),
-        "evaluateNeutralResponseViaBroker must encode malformed rules for ambiguity counting and fail closed on unique match"
+        "evaluateNeutralResponseViaBroker must skip unmatchable malformed headers, encode malformed metadata rules for ambiguity counting, fail closed on unique match, and emit broker-verified canonicalVerdict"
     );
     assert!(
         eval_fallback_section.contains("if (matches.length !== 1)")
+            && eval_fallback_section.contains("typeof completionKind !== 'string'")
+            && eval_fallback_section.contains("typeof rule.verdict === 'string'")
+            && eval_fallback_section.contains("typeof rule.completion.tag === 'string'")
+            && eval_fallback_section.contains("typeof rule.completion.variant === 'string'")
+            && eval_fallback_section.contains("typeof rule.completion.code === 'string'")
             && eval_fallback_section
                 .contains("matchesNeutralCompletion(rule, completionKind, completionPayload)")
             && eval_fallback_section.contains("if (!validVerdict || !validCompTag)")
             && eval_fallback_section.contains(
                 "if (rule.verdict === 'applied' && (rule.completion.tag === 'failed' || completionKind === 'failed'))"
-            ),
-        "legacy JS fallback in evaluateNeutralResponse must validate verdict/completion.tag and reject applied+failed even when completionKind is null"
+            )
+            && eval_fallback_section.contains("verdict: canonicalVerdict, evalTag, verdictCode, settledOutcome"),
+        "legacy JS fallback in evaluateNeutralResponse must enforce primitive-string validation, reject applied+failed even when completionKind is null, and return canonical verdict/evalTag/verdictCode/settledOutcome"
+    );
+    assert!(
+        matches_comp_section.contains("if (typeof kind !== 'string') return false;")
+            && matches_comp_section
+                .contains("if (typeof c.tag !== 'string' || c.tag !== kind) return false;")
+            && matches_comp_section.contains("if (typeof c.variant !== 'string') return false;")
+            && matches_comp_section
+                .contains("typeof payloadOrCode === 'string' && c.code === payloadOrCode"),
+        "matchesNeutralCompletion must enforce primitive typeof === 'string' on kind, tag, variant, code, and payloadOrCode"
     );
 
-    // FM-P1-1: hasFailureCode accounts for matched rule completion.code when completionKind is
-    // null, and dispatched mutation failure settlement enforces settledOutcome === 2 and
-    // !refusalCode -> 'unknown_completion' (never 'unavailable') on both direct-broker paths
-    // as well as WASM/JS capability failure paths.
+    // FM-P1-1 & P2 #3: hasFailureCode accounts for matched rule completion.code when completionKind
+    // is null, every downstream caller checks broker evalTag === 1 / canonical verdict alongside
+    // rule.verdict, and dispatched mutation failure settlement enforces settledOutcome === 2 and
+    // !refusalCode -> 'unknown_completion' (never 'unavailable') across all paths.
     assert!(
         broker_eval_section.contains("let matchedRuleHasCode = false;")
             && broker_eval_section.contains("|| matchedRuleHasCode"),
@@ -17779,6 +17844,14 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
     assert!(
         !shell.contains("rule.completion.code || httpRefusalCode(resp.status) || 'unavailable'"),
         "dom-shell.mjs must never settle codeless mutation failures directly to 'unavailable'"
+    );
+    assert!(
+        shell.matches(".evalTag === 1").count() >= 11,
+        "all downstream neutral evaluation consumers (WASM cap, JS cap, direct broker, stream EOF) must check evalTag === 1"
+    );
+    assert!(
+        shell.contains("eofEval.settledOutcome === 2"),
+        "stream EOF neutral evaluation must honor broker settledOutcome === 2 for mutations"
     );
     let direct_start = shell
         .find("async function runDirectBrokerFetch(")
@@ -17794,8 +17867,11 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
     assert!(
         shell.contains("evalRes.settledOutcome === 2 || !compPayload")
             && shell.contains("evalRes.settledOutcome === 2 || !capCode")
-            && shell.contains("lastNeutralEval.settledOutcome === 2 || !refusalCode"),
-        "WASM and JS capability mutation failure paths must also honor verified settledOutcome === 2"
+            && shell
+                .matches("lastNeutralEval.settledOutcome === 2 || !refusalCode")
+                .count()
+                >= 2,
+        "WASM and JS capability mutation failure paths (including JS thrown-error path) must honor verified settledOutcome === 2"
     );
 
     // FM-P2-6: empty body_sha256: "" must be treated as an explicit hash requirement (matching
