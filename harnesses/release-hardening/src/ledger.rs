@@ -1076,7 +1076,7 @@ mod tests {
         let summary = run(&repo_root()).unwrap();
         assert_eq!(summary.families, 4);
         assert_eq!(summary.active_gates, 4);
-        assert_eq!(summary.verified_verus_obligations, 833);
+        assert_eq!(summary.verified_verus_obligations, 831);
         assert!(summary.crates_checked >= 10);
     }
 

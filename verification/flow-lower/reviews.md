@@ -70,3 +70,50 @@ fuzzer, docs, and CI wiring.
   (406 project functions + 149 imported functions exact inventory match; all 16
   executable mutations + false-postcondition + trust-escape + nested-cfg Cargo
   control rejected/verified; same-snapshot release compiler build passed).
+
+## Round 3 (2026-12-25) — External Review Remediation
+
+Following external review of Stage 5 formal claims and IR modeling fidelity,
+the following remediations were applied to `crates/flow-lower-checked/`,
+`verification/flow-lower/`, `verification/README.md`, and
+`harnesses/release-hardening/src/ledger.rs`:
+
+1. **Operator identity discriminators (`expr.rs`, `compose.rs`, `tests/lower_checked.rs`)**:
+   - Previously `CoreExpr::Binary(usize, usize)`, `CoreExpr::Unary(usize)`, and
+     `CoreExpr::Call(Vec<usize>)` omitted operator identity, preventing `VmOps`
+     from distinguishing distinct operators (e.g., `a + b` vs `a - b`) on
+     identical operands within a single execution.
+   - *Remediation*: Added `op: usize` discriminators to
+     `CoreExpr::Binary { op, left, right }`, `CoreExpr::Unary { op, operand }`,
+     and `CoreExpr::Call { op, args }`; updated `VmOps` to
+     `binop: spec_fn(usize, CoreVal, CoreVal) -> CoreVal`,
+     `unop: spec_fn(usize, CoreVal) -> CoreVal`, and
+     `call_op: spec_fn(usize, Seq<CoreVal>) -> CoreVal`; updated `eval_sem`,
+     `sound_binary`, `sound_call`, `lower_expr`, `compose.rs`, and added a unit
+     test distinguishing two different `op` IDs on identical `Binary` operands.
+2. **Removed tautological sticky wrapper lemmas (`expr.rs`, `actor.rs`, `gate.json`)**:
+   - Removed `lower_expr_overflow_sticky` (`expr.rs`) and
+     `lower_stmt_overflow_and_ungranted_sticky` (`actor.rs`) along with their
+     entries in `verification/flow-lower/gate.json` `required_functions`. The
+     actual sticky overflow and monotonic ungranted preservation properties are
+     proved directly in the `ensures` clauses of `lower_expr`, `lower_stmt`,
+     `lower_seq`, and `lower_for`.
+3. **Honest `verified_reference_model` vs `verified_shared_core` classification (`theorems.json`, `gate.json`, `verification/README.md`, `ledger.rs`)**:
+   - Reclassified `FL-01`, `FL-02`, and `FS-01` from `verified_shared_core` to
+     `verified_reference_model` (retaining `FL-03` as `verified_shared_core`
+     since `src/flow_contract/analysis.rs` calls `flow_lower_checked::resolve`
+     unconditionally over the interned admitted schema graph and full
+     `PlaceTable`).
+   - Updated `theorems.json` top-level `status` to `verified_reference_model`,
+     `gate.json` `report_status` to
+     `verified_flow_lower_reference_model_with_shared_fl03`, and documented in
+     both `limitations` arrays that `FL-01`, `FL-02`, and `FS-01` are verified
+     on the self-contained reference model (`CoreExpr`/`CoreStmt`/`vm_core`) and
+     have not yet replaced production `src/flow_contract/lower.rs` or unified
+     their graph definitions with `crates/flow-kernel-checked/`.
+4. **Re-verification & inventory update (`function-inventory.json`, `ledger.rs`)**:
+   - Re-verified `crates/flow-lower-checked/src/lib.rs` with pinned Verus
+     (`--no-cheating --output-json --trace --rlimit 10 --num-threads 1`):
+     **238 verified obligations, 0 errors, 0 warnings** (`408` project + `149`
+     imported functions in `function-inventory.json`; `831` total verified Verus
+     obligations across all 4 families in `ledger.rs`).

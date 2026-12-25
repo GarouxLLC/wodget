@@ -183,8 +183,15 @@ pub enum CoreExpr {
     Literal(u64),
     Source(usize),
     Local(usize),
-    Binary(usize, usize),
-    Unary(usize),
+    Binary {
+        op: usize,
+        left: usize,
+        right: usize,
+    },
+    Unary {
+        op: usize,
+        operand: usize,
+    },
     If(usize, usize, usize),
     Length(usize),
     Record(Vec<(usize, usize)>),
@@ -224,7 +231,10 @@ pub enum CoreExpr {
         b_var: usize,
         body: usize,
     },
-    Call(Vec<usize>),
+    Call {
+        op: usize,
+        args: Vec<usize>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -375,7 +385,11 @@ pub open spec fn expr_lowered(
         CoreExpr::Source(place_id) => out_node == place_id as int,
         CoreExpr::Local(var_id) => env_nodes.dom().contains(var_id)
             && out_node == env_nodes[var_id],
-        CoreExpr::Binary(l, r) => (l as int) < expr_id && (r as int) < expr_id && exists|
+        CoreExpr::Binary {
+            op: _,
+            left: l,
+            right: r,
+        } => (l as int) < expr_id && (r as int) < expr_id && exists|
             ln: int,
             rn: int,
         |
@@ -383,7 +397,7 @@ pub open spec fn expr_lowered(
                 && expr_lowered(arena, g, env_nodes, r as int, call_fuel, rn)
                 && #[trigger] edge_in_graph(g, ln, out_node, seq![Step::Flatten])
                 && #[trigger] edge_in_graph(g, rn, out_node, seq![Step::Flatten]),
-        CoreExpr::Unary(a) => (a as int) < expr_id && exists|an: int|
+        CoreExpr::Unary { op: _, operand: a } => (a as int) < expr_id && exists|an: int|
             expr_lowered(arena, g, env_nodes, a as int, call_fuel, an)
                 && #[trigger] edge_in_graph(g, an, out_node, seq![Step::Flatten]),
         CoreExpr::Length(a) => (a as int) < expr_id && exists|an: int|
@@ -580,7 +594,7 @@ pub open spec fn expr_lowered(
                 && edge_in_graph(g, body_n, out_node, seq![Step::Wrap(Segment::Each)])
                 && edge_in_graph(g, items_n, out_node, seq![Step::Control])
                 && edge_in_graph(g, other_n, out_node, seq![Step::Control]),
-        CoreExpr::Call(args) => forall|i: int|
+        CoreExpr::Call { op: _, args } => forall|i: int|
             0 <= i < args@.len() ==> {
                 let arg = #[trigger] args@[i];
                 (arg as int) < expr_id && exists|an: int|
@@ -608,7 +622,11 @@ pub proof fn expr_lowered_mono(
 {
     match arena.exprs@[expr_id] {
         CoreExpr::Literal(_) | CoreExpr::Source(_) | CoreExpr::Local(_) => {}
-        CoreExpr::Binary(l, r) => {
+        CoreExpr::Binary {
+            op: _,
+            left: l,
+            right: r,
+        } => {
             let (ln, rn) = choose|ln: int, rn: int|
                 expr_lowered(arena, g1, env_nodes, l as int, call_fuel, ln)
                     && expr_lowered(arena, g1, env_nodes, r as int, call_fuel, rn)
@@ -619,7 +637,7 @@ pub proof fn expr_lowered_mono(
             graph_extend_preserves_edge(g1, g2, ln, out_node, seq![Step::Flatten]);
             graph_extend_preserves_edge(g1, g2, rn, out_node, seq![Step::Flatten]);
         }
-        CoreExpr::Unary(a) => {
+        CoreExpr::Unary { op: _, operand: a } => {
             let an = choose|an: int|
                 expr_lowered(arena, g1, env_nodes, a as int, call_fuel, an)
                     && edge_in_graph(g1, an, out_node, seq![Step::Flatten]);
@@ -1017,7 +1035,7 @@ pub proof fn expr_lowered_mono(
             graph_extend_preserves_edge(g1, g2, items_n, out_node, seq![Step::Control]);
             graph_extend_preserves_edge(g1, g2, other_n, out_node, seq![Step::Control]);
         }
-        CoreExpr::Call(args) => {
+        CoreExpr::Call { op: _, args } => {
             assert forall|i: int| 0 <= i < args@.len() implies {
                 let arg = #[trigger] args@[i];
                 (arg as int) < expr_id && exists|an: int|
@@ -1390,12 +1408,13 @@ fn lower_call(
     builder: &mut LowerBuilder,
     env: &Vec<(usize, usize)>,
     expr_id: usize,
+    _op: usize,
     args: &Vec<usize>,
     call_fuel: usize,
 ) -> (out_node: usize)
     requires
         expr_id < arena.exprs.len(),
-        arena.exprs@[expr_id as int] == CoreExpr::Call(*args),
+        arena.exprs@[expr_id as int] == (CoreExpr::Call { op: _op, args: *args }),
     ensures
         old(builder).overflow ==> final(builder).overflow,
         final(builder).edge_limit == old(builder).edge_limit,
@@ -1418,7 +1437,7 @@ fn lower_call(
         invariant
             i <= args.len(),
             expr_id < arena.exprs.len(),
-            arena.exprs@[expr_id as int] == CoreExpr::Call(*args),
+            arena.exprs@[expr_id as int] == (CoreExpr::Call { op: _op, args: *args }),
             old(builder).overflow ==> builder.overflow,
             builder.edge_limit == old(builder).edge_limit,
             graph_extends(old(builder)@, builder@),
@@ -2377,7 +2396,11 @@ pub fn lower_expr(
                 0
             }
         },
-        CoreExpr::Binary(l, r) => {
+        CoreExpr::Binary {
+            op: _,
+            left: l,
+            right: r,
+        } => {
             if *l >= expr_id || *r >= expr_id {
                 builder.overflow = true;
                 return 0;
@@ -2422,7 +2445,7 @@ pub fn lower_expr(
             }
             out
         }
-        CoreExpr::Unary(a) => {
+        CoreExpr::Unary { op: _, operand: a } => {
             if *a >= expr_id {
                 builder.overflow = true;
                 return 0;
@@ -2564,7 +2587,7 @@ pub fn lower_expr(
         }
         CoreExpr::Record(fields) => lower_record(arena, builder, env, expr_id, fields, call_fuel),
         CoreExpr::List(items) => lower_list(arena, builder, env, expr_id, items, call_fuel),
-        CoreExpr::Call(args) => lower_call(arena, builder, env, expr_id, args, call_fuel),
+        CoreExpr::Call { op, args } => lower_call(arena, builder, env, expr_id, *op, args, call_fuel),
         CoreExpr::Let { bindings, body } => {
             lower_let(arena, builder, env, expr_id, bindings, *body, call_fuel)
         }
@@ -2633,16 +2656,6 @@ pub fn lower_expr(
     }
 }
 
-/// FL-01 sticky overflow lemma: once `overflow` is set, lowering never clears it.
-pub proof fn lower_expr_overflow_sticky(before: LowerBuilder, after: LowerBuilder)
-    requires
-        before.overflow ==> after.overflow,
-        before.overflow,
-    ensures
-        after.overflow,
-{
-}
-
 // --- Abstract big-step semantics `eval_sem` & value-path difference `diff_at` ---
 
 pub enum CoreVal {
@@ -2653,9 +2666,9 @@ pub enum CoreVal {
 }
 
 pub struct VmOps {
-    pub binop: spec_fn(CoreVal, CoreVal) -> int,
-    pub unop: spec_fn(CoreVal) -> int,
-    pub call_op: spec_fn(Seq<CoreVal>) -> int,
+    pub binop: spec_fn(usize, CoreVal, CoreVal) -> CoreVal,
+    pub unop: spec_fn(usize, CoreVal) -> CoreVal,
+    pub call_op: spec_fn(usize, Seq<CoreVal>) -> CoreVal,
 }
 
 pub open spec fn is_truthy(v: CoreVal) -> bool {
@@ -3057,19 +3070,23 @@ pub open spec fn eval_sem(
                     CoreVal::Atom(0)
                 }
             }
-            CoreExpr::Binary(l, r) => {
+            CoreExpr::Binary {
+                op,
+                left: l,
+                right: r,
+            } => {
                 if (l as int) < expr_id && (r as int) < expr_id {
                     let vl = eval_sem(arena, ops, store, env, l as int, call_fuel);
                     let vr = eval_sem(arena, ops, store, env, r as int, call_fuel);
-                    CoreVal::Atom((ops.binop)(vl, vr))
+                    (ops.binop)(op, vl, vr)
                 } else {
                     CoreVal::Atom(0)
                 }
             }
-            CoreExpr::Unary(a) => {
+            CoreExpr::Unary { op, operand: a } => {
                 if (a as int) < expr_id {
                     let va = eval_sem(arena, ops, store, env, a as int, call_fuel);
-                    CoreVal::Atom((ops.unop)(va))
+                    (ops.unop)(op, va)
                 } else {
                     CoreVal::Atom(0)
                 }
@@ -3297,9 +3314,9 @@ pub open spec fn eval_sem(
                     CoreVal::Atom(0)
                 }
             }
-            CoreExpr::Call(args) => {
+            CoreExpr::Call { op, args } => {
                 let vals = eval_list_items(arena, ops, store, env, args@, expr_id, call_fuel);
-                CoreVal::Atom((ops.call_op)(vals))
+                (ops.call_op)(op, vals)
             }
         }
     }
@@ -4032,6 +4049,7 @@ pub proof fn sound_binary(
     g: GraphView,
     seeds: Seq<SeedView>,
     ops: VmOps,
+    op: usize,
     ln: int,
     rn: int,
     out_node: int,
@@ -4051,12 +4069,12 @@ pub proof fn sound_binary(
             g,
             seeds,
             out_node,
-            CoreVal::Atom((ops.binop)(vl1, vr1)),
-            CoreVal::Atom((ops.binop)(vl2, vr2)),
+            (ops.binop)(op, vl1, vr1),
+            (ops.binop)(op, vl2, vr2),
         ),
 {
-    let out1 = CoreVal::Atom((ops.binop)(vl1, vr1));
-    let out2 = CoreVal::Atom((ops.binop)(vl2, vr2));
+    let out1 = (ops.binop)(op, vl1, vr1);
+    let out2 = (ops.binop)(op, vl2, vr2);
     if vl1 != vl2 {
         cover_via_flatten(g, seeds, ln, out_node, vl1, vl2, out1, out2);
     } else if vr1 != vr2 {
@@ -4465,6 +4483,7 @@ pub proof fn sound_call(
     env1: Map<usize, CoreVal>,
     env2: Map<usize, CoreVal>,
     expr_id: int,
+    op: usize,
     args: Seq<usize>,
     call_fuel: nat,
     out_node: int,
@@ -4486,8 +4505,8 @@ pub proof fn sound_call(
             g,
             seeds,
             out_node,
-            CoreVal::Atom((ops.call_op)(eval_list_items(arena, ops, store1, env1, args, expr_id, call_fuel))),
-            CoreVal::Atom((ops.call_op)(eval_list_items(arena, ops, store2, env2, args, expr_id, call_fuel))),
+            (ops.call_op)(op, eval_list_items(arena, ops, store1, env1, args, expr_id, call_fuel)),
+            (ops.call_op)(op, eval_list_items(arena, ops, store2, env2, args, expr_id, call_fuel)),
         ),
     decreases call_fuel, expr_id, 1nat, 0nat,
 {
@@ -4495,8 +4514,8 @@ pub proof fn sound_call(
     list_items_len_and_index(arena, ops, store2, env2, args, expr_id, call_fuel);
     let s1 = eval_list_items(arena, ops, store1, env1, args, expr_id, call_fuel);
     let s2 = eval_list_items(arena, ops, store2, env2, args, expr_id, call_fuel);
-    let v1 = CoreVal::Atom((ops.call_op)(s1));
-    let v2 = CoreVal::Atom((ops.call_op)(s2));
+    let v1 = (ops.call_op)(op, s1);
+    let v2 = (ops.call_op)(op, s2);
     if s1 != s2 {
         if s1 =~= s2 {
             assert(false);
@@ -5537,7 +5556,11 @@ pub proof fn lower_expr_sound(
                 env_get(env2, var_id),
             ));
         }
-        CoreExpr::Binary(l, r) => {
+        CoreExpr::Binary {
+            op,
+            left: l,
+            right: r,
+        } => {
             let (ln, rn) = choose|ln: int, rn: int|
                 expr_lowered(arena, g, env_nodes, l as int, call_fuel, ln)
                     && expr_lowered(arena, g, env_nodes, r as int, call_fuel, rn)
@@ -5553,6 +5576,7 @@ pub proof fn lower_expr_sound(
                 g,
                 seeds,
                 ops,
+                op,
                 ln,
                 rn,
                 out_node,
@@ -5562,7 +5586,7 @@ pub proof fn lower_expr_sound(
                 eval_sem(arena, ops, store2, env2, r as int, call_fuel),
             );
         }
-        CoreExpr::Unary(a) => {
+        CoreExpr::Unary { op: _, operand: a } => {
             let an = choose|an: int|
                 expr_lowered(arena, g, env_nodes, a as int, call_fuel, an)
                     && edge_in_graph(g, an, out_node, seq![Step::Flatten]);
@@ -5668,9 +5692,9 @@ pub proof fn lower_expr_sound(
                 call_fuel, out_node,
             );
         }
-        CoreExpr::Call(args) => {
+        CoreExpr::Call { op, args } => {
             sound_call(
-                arena, g, seeds, ops, store1, store2, env_nodes, env1, env2, expr_id, args@,
+                arena, g, seeds, ops, store1, store2, env_nodes, env1, env2, expr_id, op, args@,
                 call_fuel, out_node,
             );
         }
