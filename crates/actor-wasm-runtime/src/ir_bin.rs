@@ -2130,6 +2130,36 @@ pub(crate) fn decode_deliver_store_update_with_profile(
     })
 }
 
+pub fn decode_deliver_store_update_batch(bytes: &[u8]) -> Result<Vec<StoreUpdateInput>, i32> {
+    decode_deliver_store_update_batch_with_profile(bytes, ValueProfile::Bounded)
+}
+
+pub fn decode_deliver_store_update_batch_with_profile(
+    bytes: &[u8],
+    profile: ValueProfile,
+) -> Result<Vec<StoreUpdateInput>, i32> {
+    let mut d = Decoder::new(bytes);
+    let count = d.read_count(MAX_VEC_LEN)?;
+    if count == 0 {
+        return Err(ERR_INVALID_TAG);
+    }
+    let mut updates = Vec::with_capacity(count.min(d.remaining() / 16));
+    for _ in 0..count {
+        let store = d.read_str()?;
+        let field = d.read_str()?;
+        let relay_seq = d.read_u32()?;
+        let value_json = d.read_value_str(profile)?;
+        updates.push(StoreUpdateInput {
+            store,
+            field,
+            relay_seq,
+            value_json,
+        });
+    }
+    d.finish()?;
+    Ok(updates)
+}
+
 pub fn decode_deliver_invalidation(bytes: &[u8]) -> Result<InvalidationInput, i32> {
     let mut d = Decoder::new(bytes);
     let operation = d.read_str()?;
@@ -2967,7 +2997,8 @@ pub fn decode_ssr_context(bytes: &[u8]) -> Result<SsrContext, i32> {
 }
 
 pub use encode::{
-    encode_deliver_invalidation, encode_deliver_store_update, encode_ssr_context, encode_ssr_frame,
+    encode_deliver_invalidation, encode_deliver_store_update, encode_deliver_store_update_batch,
+    encode_ssr_context, encode_ssr_frame,
 };
 
 /// Deterministic binary encoders for `.wir` programs, events, responses, and frames.
@@ -3966,6 +3997,17 @@ pub mod encode {
         e.write_str(&input.field);
         e.write_u32(input.relay_seq);
         e.write_str(&input.value_json);
+        e.into_bytes()
+    }
+
+    pub fn encode_deliver_store_update_batch(updates: &[StoreUpdateInput]) -> Vec<u8> {
+        let mut e = Encoder::new();
+        e.write_vec(updates, |e, input| {
+            e.write_str(&input.store);
+            e.write_str(&input.field);
+            e.write_u32(input.relay_seq);
+            e.write_str(&input.value_json);
+        });
         e.into_bytes()
     }
 

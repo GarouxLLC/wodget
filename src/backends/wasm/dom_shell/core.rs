@@ -177,28 +177,6 @@ function callWasm(ex, pre, fn, payload) {
   return { rc, out, us: (performance.now() - t0) * 1000 };
 }
 
-function callWasmWithArg(ex, pre, fn, payload, extraArg) {
-  const t0 = performance.now();
-  const len = payload ? payload.length : 0;
-  if (len) {
-    const p = ex[`${pre}_input_ptr`](len) >>> 0;
-    if (p === 0) {
-      const err = new Error(`CAP_INPUT_BUDGET_EXCEEDED: ${pre}_input_ptr(${len}) failed`);
-      err.code = 'budget';
-      throw err;
-    }
-    new Uint8Array(ex.memory.buffer, p, len).set(payload);
-  } else {
-    ex[`${pre}_input_ptr`](0);
-  }
-  const rc = ex[fn](len >>> 0, extraArg >>> 0);
-  const op = ex[`${pre}_output_ptr`]() >>> 0;
-  const ol = ex[`${pre}_output_len`]() >>> 0;
-  const out = new Uint8Array(ol);
-  if (ol) out.set(new Uint8Array(ex.memory.buffer, op, ol));
-  return { rc, out, us: (performance.now() - t0) * 1000 };
-}
-
 function parseRangePlan(raw) {
   try {
     const p = JSON.parse(raw);
@@ -493,26 +471,6 @@ async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha2
   return { mod, bytesLen: snapshot.length };
 }
 
-async function loadVerifiedBinaryResource(src, fetcher, expectedSha256 = null, cacheMode = 'no-store') {
-  const rawBytes = await loadBinaryResource(src, fetcher, cacheMode);
-  const snapshot = new Uint8Array(rawBytes.byteLength);
-  snapshot.set(rawBytes);
-  if (expectedSha256) {
-    if (typeof expectedSha256 !== 'string' || !SHA256_HEX_RE.test(expectedSha256)) {
-      const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: invalid expected sha256 for ${src}`);
-      err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-      throw err;
-    }
-    const actual = await sha256Hex(snapshot);
-    if (actual !== expectedSha256) {
-      const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: sha256 mismatch for ${src} (expected ${expectedSha256}, got ${actual})`);
-      err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
-      throw err;
-    }
-  }
-  return snapshot;
-}
-
 async function loadConfig(src, fetcher, baseHref = undefined) {
   if (src && typeof src === 'object') return src;
   if (typeof src === 'string') {
@@ -557,7 +515,51 @@ async function loadConfig(src, fetcher, baseHref = undefined) {
 }
 "#;
 
-pub(super) const MOUNT_OPEN: &str = r#"
+pub(super) const TOP_LEVEL_PER_ACTOR_HELPERS: &str = r#"
+function callWasmWithArg(ex, pre, fn, payload, extraArg) {
+  const t0 = performance.now();
+  const len = payload ? payload.length : 0;
+  if (len) {
+    const p = ex[`${pre}_input_ptr`](len) >>> 0;
+    if (p === 0) {
+      const err = new Error(`CAP_INPUT_BUDGET_EXCEEDED: ${pre}_input_ptr(${len}) failed`);
+      err.code = 'budget';
+      throw err;
+    }
+    new Uint8Array(ex.memory.buffer, p, len).set(payload);
+  } else {
+    ex[`${pre}_input_ptr`](0);
+  }
+  const rc = ex[fn](len >>> 0, extraArg >>> 0);
+  const op = ex[`${pre}_output_ptr`]() >>> 0;
+  const ol = ex[`${pre}_output_len`]() >>> 0;
+  const out = new Uint8Array(ol);
+  if (ol) out.set(new Uint8Array(ex.memory.buffer, op, ol));
+  return { rc, out, us: (performance.now() - t0) * 1000 };
+}
+
+async function loadVerifiedBinaryResource(src, fetcher, expectedSha256 = null, cacheMode = 'no-store') {
+  const rawBytes = await loadBinaryResource(src, fetcher, cacheMode);
+  const snapshot = new Uint8Array(rawBytes.byteLength);
+  snapshot.set(rawBytes);
+  if (expectedSha256) {
+    if (typeof expectedSha256 !== 'string' || !SHA256_HEX_RE.test(expectedSha256)) {
+      const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: invalid expected sha256 for ${src}`);
+      err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
+      throw err;
+    }
+    const actual = await sha256Hex(snapshot);
+    if (actual !== expectedSha256) {
+      const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: sha256 mismatch for ${src} (expected ${expectedSha256}, got ${actual})`);
+      err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
+      throw err;
+    }
+  }
+  return snapshot;
+}
+"#;
+
+pub(super) const MOUNT_OPEN_PREAMBLE: &str = r#"
 /**
  * Mounts a Wodget WebAssembly actor bundle into `rootEl` with optional injected
  * WASM capabilities, injected JS capabilities, transport, session, and history.
@@ -641,7 +643,137 @@ export async function mount(rootEl, hostEnv = {}) {
       throw new Error('WIR value profile differs from manifest');
     }
   };
-  let actorModuleRefs = null;
+"#;
+
+pub(super) const MOUNT_OPEN_ACTORS_LEGACY: &str = r#"  let actorModuleRefs = null;
+  let primaryActorModRef = null;
+  let primaryActorArtifactSha256 = null;
+  if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
+    if (!Array.isArray(runtimeRefs.actor_modules)) {
+      const err = new Error('INVALID_ACTOR_MODULES: manifest.runtime.actor_modules must be an array');
+      err.code = 'INVALID_ACTOR_MODULES';
+      throw err;
+    }
+    if (runtimeRefs.actor_modules.length > 0) {
+      const declaredActorCount = Number(config.actor_count);
+      if (!Number.isInteger(declaredActorCount) || declaredActorCount <= 0) {
+        const err = new Error('INVALID_ACTOR_MODULES: manifest.actor_count must be a positive integer');
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      if (runtimeRefs.actor_modules.length > 1) {
+        const err = new Error('MULTI_ACTOR_WASM_UNSUPPORTED: bundle dom-shell was built without per-actor isolation');
+        err.code = 'MULTI_ACTOR_WASM_UNSUPPORTED';
+        throw err;
+      }
+      const modRef = runtimeRefs.actor_modules[0];
+      if (!modRef || typeof modRef !== 'object' || Array.isArray(modRef)) {
+        const err = new Error('INVALID_ACTOR_MODULES: actor_module entry must be an object');
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      if (!Number.isInteger(modRef.actor_idx) || modRef.actor_idx < 0 || modRef.actor_idx >= declaredActorCount) {
+        const err = new Error(`INVALID_ACTOR_MODULES: actor_idx out of range (${String(modRef.actor_idx)})`);
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      if (typeof modRef.actor_name !== 'string' || !modRef.actor_name) {
+        const err = new Error(`INVALID_ACTOR_MODULES: missing actor_name for actor_idx ${modRef.actor_idx}`);
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      if (Array.isArray(config.actor_names) && config.actor_names[modRef.actor_idx] !== modRef.actor_name) {
+        const err = new Error(`INVALID_ACTOR_MODULES: actor_name mismatch for actor_idx ${modRef.actor_idx}`);
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      if (typeof modRef.wasm !== 'string' || !modRef.wasm) {
+        const err = new Error(`INVALID_ACTOR_MODULES: missing wasm path for actor_module ${modRef.actor_name}`);
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      if (typeof modRef.sha256 !== 'string' || !SHA256_HEX_RE.test(modRef.sha256)) {
+        const err = new Error(`INVALID_ACTOR_MODULES: invalid sha256 digest for actor_module ${modRef.actor_name}`);
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      const artEntry = lookupArtifactEntry(modRef.wasm);
+      if (artEntry && artEntry.sha256 !== undefined && artEntry.sha256 !== null) {
+        if (typeof artEntry.sha256 !== 'string' || !SHA256_HEX_RE.test(artEntry.sha256) || artEntry.sha256 !== modRef.sha256) {
+          const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: actor_module ${modRef.actor_name} sha256 disagrees with manifest.artifacts`);
+          err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
+          throw err;
+        }
+        primaryActorArtifactSha256 = artEntry.sha256;
+      }
+      if (declaredActorCount !== 1) {
+        const err = new Error(`INVALID_ACTOR_MODULES: actor_modules count (1) must match manifest.actor_count (${declaredActorCount})`);
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      primaryActorModRef = modRef;
+      actorModuleRefs = [modRef];
+    }
+  }
+  const isPerActor = false;
+  const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
+  const artifactBytesHint = (ref) => {
+    if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return 0;
+    const cleaned = ref.replace(/^\.\//, '');
+    const direct = Object.prototype.hasOwnProperty.call(config.artifacts, cleaned) ? config.artifacts[cleaned] : null;
+    if (direct && Number.isFinite(Number(direct.bytes))) return Number(direct.bytes);
+    const baseName = cleaned.split('/').pop();
+    const byName = baseName && Object.prototype.hasOwnProperty.call(config.artifacts, baseName) ? config.artifacts[baseName] : null;
+    return byName && Number.isFinite(Number(byName.bytes)) ? Number(byName.bytes) : 0;
+  };
+  const wirCacheMode = baseFetch === snapshottedFetch ? 'default' : 'no-store';
+
+  const hasWirRef = hostEnv.wir !== undefined
+    ? hostEnv.wir != null
+    : (primaryActorModRef ? Boolean(primaryActorModRef.needs_wir) : runtimeRefs.wir != null);
+  const wirSrc = hasWirRef
+    ? resolveResourceUrl(hostEnv.wir || (primaryActorModRef && primaryActorModRef.wir) || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)
+    : null;
+  const actorWasmRef = hostEnv.actorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
+  const actorSrc = resolveResourceUrl(actorWasmRef, assetBase, allowedAssetOrigins);
+  const actorLoadPromise = (!hostEnv.actorWasm && primaryActorModRef)
+    ? loadVerifiedWasmModule(actorSrc, baseFetch, primaryActorModRef.sha256, primaryActorArtifactSha256)
+    : loadWasmModule(actorSrc, baseFetch, artifactBytesHint(actorWasmRef));
+  const [wirRes, actorRes, brokerRes] = await Promise.all([
+    wirSrc != null ? loadBinaryResource(wirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
+    actorLoadPromise,
+    loadWasmModule(brokerSrc, baseFetch, artifactBytesHint(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm')),
+  ]);
+  let wirBytes = wirRes;
+  const actorLoaded = actorRes;
+  const brokerLoaded = brokerRes;
+  const totalActorWasmBytes = actorLoaded.bytesLen;
+  const totalWirBytes = wirBytes ? wirBytes.length : 0;
+  validateWirBytes(wirBytes);
+
+  if (hostEnv.disableAmbientFetch) {
+    globalThis.fetch = () => Promise.reject(new Error('WASM_BROKER_DENIED: ambient fetch disabled'));
+  }
+
+  let aMem = null;
+  let bMem = null;
+  const [aInst, bInst] = await Promise.all([
+    WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null)),
+    WebAssembly.instantiate(brokerLoaded.mod, makeWasiImports(() => bMem, null)),
+  ]);
+  let actorEx = aInst.exports;
+  aMem = actorEx.memory;
+  const brokerEx = bInst.exports;
+  bMem = brokerEx.memory;
+  if ((actorEx.actor_abi_version() >>> 0) !== 1 || (brokerEx.broker_abi_version() >>> 0) !== 1) {
+    throw new Error('WASM actor/broker ABI version mismatch');
+  }
+  const capFlags = typeof actorEx.actor_capabilities_flags === 'function'
+    ? (actorEx.actor_capabilities_flags() >>> 0)
+    : 1;
+"#;
+
+pub(super) const MOUNT_OPEN_ACTORS_PER_ACTOR: &str = r#"  let actorModuleRefs = null;
   let primaryActorModRef = null;
   let primaryActorArtifactSha256 = null;
   const validatedActorSpecs = [];
@@ -936,19 +1068,32 @@ export async function mount(rootEl, hostEnv = {}) {
       ? (actorEx.actor_capabilities_flags() >>> 0)
       : 1;
   }
+"#;
 
+pub(super) const MOUNT_OPEN_STATS_PREFIX: &str = r#"
   const stats = {
     ready: false,
     disposed: false,
     hydrated: false,
     hydrationFallback: false,
     staleContext: false,
-    perActorIsolation: isPerActor,
+"#;
+
+pub(super) const MOUNT_OPEN_STATS_PER_ACTOR_FIELDS: &str = r#"    perActorIsolation: isPerActor,
     actorInstanceCount: isPerActor ? actorSlots.length : 1,
     relayStoreWrites: 0,
     relayInvalidations: 0,
     isolatedActorFaults: 0,
-    error: null,
+"#;
+
+pub(super) const MOUNT_OPEN_STATS_LEGACY_FIELDS: &str = r#"    perActorIsolation: false,
+    actorInstanceCount: 1,
+    relayStoreWrites: 0,
+    relayInvalidations: 0,
+    isolatedActorFaults: 0,
+"#;
+
+pub(super) const MOUNT_OPEN_STATS_SUFFIX: &str = r#"    error: null,
     actorWasmBytes: totalActorWasmBytes,
     brokerWasmBytes: brokerLoaded.bytesLen,
     wirBytes: totalWirBytes,
@@ -990,7 +1135,24 @@ export async function mount(rootEl, hostEnv = {}) {
   const inFlightCtrl = new Map();
   const timers = new Map();
   const hostViews = new Map();
+"#;
 
+pub(super) const MOUNT_LEGACY_ACTOR_SHIMS: &str = r#"
+  function actorNodesMap() { return nodes; }
+  function actorListenersMap() { return listeners; }
+  function actorHostViewsMap() { return hostViews; }
+  function getActorExports() { return actorEx; }
+  function isActorFaulted() { return false; }
+  function markShellEffectPersistent() {}
+  function releaseShellEffect() {}
+  function resolveEffectTarget(id) {
+    return { actorIdx: null, localId: id, ex: actorEx, faulted: false, meta: null };
+  }
+  function isolateActorFault() {}
+  function getAllListeners() { return listeners; }
+"#;
+
+pub(super) const MOUNT_PER_ACTOR_STATE_AND_HELPERS: &str = r#"
   let nextShellEffectId = 0;
   const shellEffectMeta = new Map();
   const liveStoreSnapshots = new Map();
@@ -1159,7 +1321,9 @@ export async function mount(rootEl, hostEnv = {}) {
       return actorListenersMap(ownerActor).has(`${el._wid}:${ev}`);
     };
   }
+"#;
 
+pub(super) const MOUNT_BROKER_HELPERS_AND_INIT_OPEN: &str = r#"
   function recordError(code, message) {
     stats.lastErrors.push({ code, message });
     if (stats.lastErrors.length > 32) stats.lastErrors.shift();
@@ -1385,7 +1549,9 @@ export async function mount(rootEl, hostEnv = {}) {
     for (let aid = 1; aid <= actorCount; aid++) {
       ensureActorEntered(aid);
     }
-    if (isPerActor && relayCfg) {
+"#;
+
+pub(super) const MOUNT_BROKER_INIT_RELAYS: &str = r#"    function initBrokerRelays() {
       if (typeof brokerEx.broker_init_relays === 'function') {
         const declaredWrites = Array.isArray(relayCfg.declared_writes) ? relayCfg.declared_writes : [];
         const approvedWrites = Array.isArray(relayCfg.approved_writes) ? relayCfg.approved_writes : [];
@@ -1443,7 +1609,12 @@ export async function mount(rootEl, hostEnv = {}) {
         }
       }
     }
-    disposeOnMountError = () => unmount();
+    if (isPerActor && relayCfg) {
+      initBrokerRelays();
+    }
+"#;
+
+pub(super) const MOUNT_BROKER_INIT_CLOSE_AND_DELIVER: &str = r#"    disposeOnMountError = () => unmount();
   }
 
   function deliverJson(id, val) {
@@ -2290,7 +2461,23 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
     el.style.left = `${Math.max(8, Math.min(window.innerWidth - 220, Math.round(rect.left)))}px`;
     el.style.top = `${Math.max(8, Math.min(window.innerHeight - 80, Math.round(rect.bottom + 4)))}px`;
   }
+"#;
 
+pub(super) const MOUNT_DISPATCH_LEGACY: &str = r#"
+  function dispatchEffects(effects, triggerEvent = null) {
+    for (const ef of effects) {
+      Promise.resolve(runEffect(ef, triggerEvent)).catch((err) => {
+        const msg = String(err && err.message || err);
+        recordError('unhandled_effect', msg);
+        if (ef.k === 1) {
+          deliverError(ef.id, ef.opKind === 1 ? 'unknown_completion' : 'unavailable', msg);
+        }
+      });
+    }
+  }
+"#;
+
+pub(super) const MOUNT_DISPATCH_AND_RELAYS_PER_ACTOR: &str = r#"
   function dispatchEffects(effects, triggerEvent = null) {
     for (const ef of effects) {
       if (ef.k === 4 || ef.k === 5) {
@@ -2345,12 +2532,148 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
     relayPumpActive = true;
     let passes = 0;
     try {
+      if (typeof brokerEx.broker_begin_relay_drain === 'function') {
+        brokerEx.broker_begin_relay_drain();
+      }
       while (relayQueue.length > 0 && !stats.disposed && !brokerDisposed) {
         if (passes >= maxPasses) {
           stats.blockedAttacks += 1;
           recordError('relay_pass_limit', `relay pump exceeded max_relay_passes (${maxPasses})`);
           relayQueue.length = 0;
           break;
+        }
+        if (relayQueue[0].k === 4) {
+          const recipientBatches = new Map();
+          while (relayQueue.length > 0 && relayQueue[0].k === 4 && passes < maxPasses && !stats.disposed && !brokerDisposed) {
+            const item = relayQueue.shift();
+            passes += 1;
+            const writerIdx = item.actor;
+            if (!relaySessionReady || !relayCfg || isActorFaulted(writerIdx)) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'relay intent denied (uninitialized or retired actor)');
+              continue;
+            }
+            if (typeof brokerEx.broker_route_store_write !== 'function') {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'broker_route_store_write unavailable');
+              continue;
+            }
+            const capId = relayCfg.cap_ids && Object.prototype.hasOwnProperty.call(relayCfg.cap_ids, item.capability)
+              ? relayCfg.cap_ids[item.capability]
+              : undefined;
+            const storeId = relayCfg.store_ids && Object.prototype.hasOwnProperty.call(relayCfg.store_ids, item.store)
+              ? relayCfg.store_ids[item.store]
+              : undefined;
+            const fieldMap = relayCfg.field_ids && Object.prototype.hasOwnProperty.call(relayCfg.field_ids, item.store)
+              ? relayCfg.field_ids[item.store]
+              : null;
+            const fieldId = fieldMap && Object.prototype.hasOwnProperty.call(fieldMap, item.field)
+              ? fieldMap[item.field]
+              : undefined;
+            const matched = (capId !== undefined && storeId !== undefined && fieldId !== undefined)
+              ? findStoreWriteSlots(writerIdx, capId, storeId, fieldId)
+              : null;
+            if (!matched) {
+              stats.blockedAttacks += 1;
+              recordError('denied', `relay store write denied for ${item.store}.${item.field}`);
+              continue;
+            }
+            const rw = new BW(24);
+            rw.u32(matched.grant.writer_actor);
+            rw.u32(matched.grant.cap_id);
+            rw.u32(matched.grant.store_id);
+            rw.u32(matched.grant.field_id);
+            rw.u32(matched.declaredSlot);
+            rw.u32(matched.approvedSlot);
+            const routed = callWasm(brokerEx, 'broker', 'broker_route_store_write', rw.out());
+            if (routed.rc !== 1) {
+              stats.blockedAttacks += 1;
+              recordError('denied', `broker_route_store_write denied (rc=${routed.rc})`);
+              continue;
+            }
+            const br = new BR(routed.out);
+            if (br.u8v() !== 1) {
+              stats.blockedAttacks += 1;
+              continue;
+            }
+            const relaySeq = br.u32();
+            const count = br.u32();
+            const recipients = [];
+            for (let i = 0; i < count; i++) recipients.push(br.u32());
+            liveStoreSnapshots.set(`${item.store}.${item.field}`, {
+              store: item.store,
+              field: item.field,
+              relaySeq,
+              valueJson: item.valueJson,
+            });
+            stats.relayStoreWrites += 1;
+            for (const recipientIdx of recipients) {
+              if (recipientIdx === writerIdx) continue;
+              const slot = actorSlots[recipientIdx];
+              if (!slot || slot.faulted) continue;
+              const effSeq = relaySeq > 0 ? ((relaySeq + (slot.storeRelaySeqOffset || 0)) >>> 0) : 0;
+              let list = recipientBatches.get(recipientIdx);
+              if (!list) {
+                list = [];
+                recipientBatches.set(recipientIdx, list);
+              }
+              list.push({ store: item.store, field: item.field, effSeq, valueJson: item.valueJson });
+            }
+          }
+          const sortedRecipients = Array.from(recipientBatches.keys()).sort((a, b) => a - b);
+          for (const recipientIdx of sortedRecipients) {
+            if (stats.disposed || brokerDisposed) break;
+            const slot = actorSlots[recipientIdx];
+            if (!slot || slot.faulted) continue;
+            const batch = recipientBatches.get(recipientIdx);
+            if (!batch || batch.length === 0) continue;
+            if (typeof slot.ex.actor_deliver_store_update_batch === 'function') {
+              let estBytes = 4;
+              for (const u of batch) {
+                estBytes += u.store.length + u.field.length + u.valueJson.length + 24;
+              }
+              const bw = new BW(estBytes);
+              bw.u32(batch.length);
+              for (const u of batch) {
+                bw.str(u.store);
+                bw.str(u.field);
+                bw.u32(u.effSeq);
+                bw.str(u.valueJson);
+              }
+              try {
+                const dr = callWasm(slot.ex, 'actor', 'actor_deliver_store_update_batch', bw.out());
+                if (dr.rc < 0) {
+                  isolateActorFault(recipientIdx, 'actor_deliver_store_update_batch', `actor_deliver_store_update_batch rc=${dr.rc}`);
+                } else if (dr.out && dr.out.length >= 8) {
+                  applyFrameForActor(recipientIdx, dr.out, null, false, false);
+                }
+              } catch (err) {
+                isolateActorFault(recipientIdx, 'actor_deliver_store_update_batch', String(err && err.message || err));
+              }
+            } else {
+              for (const u of batch) {
+                if (slot.faulted || stats.disposed || brokerDisposed) break;
+                const uw = new BW(u.store.length + u.field.length + u.valueJson.length + 24);
+                uw.str(u.store);
+                uw.str(u.field);
+                uw.u32(u.effSeq);
+                uw.str(u.valueJson);
+                try {
+                  const dr = callWasm(slot.ex, 'actor', 'actor_deliver_store_update', uw.out());
+                  if (dr.rc < 0) {
+                    isolateActorFault(recipientIdx, 'actor_deliver_store_update', `actor_deliver_store_update rc=${dr.rc}`);
+                    break;
+                  } else if (dr.out && dr.out.length >= 8) {
+                    applyFrameForActor(recipientIdx, dr.out, null, false, false);
+                  }
+                } catch (err) {
+                  isolateActorFault(recipientIdx, 'actor_deliver_store_update', String(err && err.message || err));
+                  break;
+                }
+              }
+            }
+          }
+          continue;
         }
         const item = relayQueue.shift();
         passes += 1;
@@ -2360,83 +2683,7 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
           recordError('denied', 'relay intent denied (uninitialized or retired actor)');
           continue;
         }
-        if (item.k === 4) {
-          if (typeof brokerEx.broker_route_store_write !== 'function') {
-            stats.blockedAttacks += 1;
-            recordError('denied', 'broker_route_store_write unavailable');
-            continue;
-          }
-          const capId = relayCfg.cap_ids && Object.prototype.hasOwnProperty.call(relayCfg.cap_ids, item.capability)
-            ? relayCfg.cap_ids[item.capability]
-            : undefined;
-          const storeId = relayCfg.store_ids && Object.prototype.hasOwnProperty.call(relayCfg.store_ids, item.store)
-            ? relayCfg.store_ids[item.store]
-            : undefined;
-          const fieldMap = relayCfg.field_ids && Object.prototype.hasOwnProperty.call(relayCfg.field_ids, item.store)
-            ? relayCfg.field_ids[item.store]
-            : null;
-          const fieldId = fieldMap && Object.prototype.hasOwnProperty.call(fieldMap, item.field)
-            ? fieldMap[item.field]
-            : undefined;
-          const matched = (capId !== undefined && storeId !== undefined && fieldId !== undefined)
-            ? findStoreWriteSlots(writerIdx, capId, storeId, fieldId)
-            : null;
-          if (!matched) {
-            stats.blockedAttacks += 1;
-            recordError('denied', `relay store write denied for ${item.store}.${item.field}`);
-            continue;
-          }
-          const rw = new BW(24);
-          rw.u32(matched.grant.writer_actor);
-          rw.u32(matched.grant.cap_id);
-          rw.u32(matched.grant.store_id);
-          rw.u32(matched.grant.field_id);
-          rw.u32(matched.declaredSlot);
-          rw.u32(matched.approvedSlot);
-          const routed = callWasm(brokerEx, 'broker', 'broker_route_store_write', rw.out());
-          if (routed.rc !== 1) {
-            stats.blockedAttacks += 1;
-            recordError('denied', `broker_route_store_write denied (rc=${routed.rc})`);
-            continue;
-          }
-          const br = new BR(routed.out);
-          if (br.u8v() !== 1) {
-            stats.blockedAttacks += 1;
-            continue;
-          }
-          const relaySeq = br.u32();
-          const count = br.u32();
-          const recipients = [];
-          for (let i = 0; i < count; i++) recipients.push(br.u32());
-          liveStoreSnapshots.set(`${item.store}.${item.field}`, {
-            store: item.store,
-            field: item.field,
-            relaySeq,
-            valueJson: item.valueJson,
-          });
-          stats.relayStoreWrites += 1;
-          for (const recipientIdx of recipients) {
-            if (recipientIdx === writerIdx) continue;
-            const slot = actorSlots[recipientIdx];
-            if (!slot || slot.faulted) continue;
-            const uw = new BW(item.store.length + item.field.length + item.valueJson.length + 24);
-            uw.str(item.store);
-            uw.str(item.field);
-            const effSeq = relaySeq > 0 ? ((relaySeq + (slot.storeRelaySeqOffset || 0)) >>> 0) : 0;
-            uw.u32(effSeq);
-            uw.str(item.valueJson);
-            try {
-              const dr = callWasm(slot.ex, 'actor', 'actor_deliver_store_update', uw.out());
-              if (dr.rc < 0) {
-                isolateActorFault(recipientIdx, 'actor_deliver_store_update', `actor_deliver_store_update rc=${dr.rc}`);
-              } else if (dr.out && dr.out.length >= 8) {
-                applyFrameForActor(recipientIdx, dr.out, null, false, false);
-              }
-            } catch (err) {
-              isolateActorFault(recipientIdx, 'actor_deliver_store_update', String(err && err.message || err));
-            }
-          }
-        } else if (item.k === 5) {
+        if (item.k === 5) {
           if (typeof brokerEx.broker_route_invalidation !== 'function') {
             stats.blockedAttacks += 1;
             recordError('denied', 'broker_route_invalidation unavailable');
@@ -2515,7 +2762,9 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
       if (suppressOutboundRelays) suppressOutboundRelaysDepth -= 1;
     }
   }
+"#;
 
+pub(super) const MOUNT_APPLY_FRAME_OPEN: &str = r#"
   function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null) {
     const nodes = actorNodesMap(expectedActorIdx);
     const listeners = actorListenersMap(expectedActorIdx);
@@ -2934,7 +3183,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
         }
 "#;
 
-pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
+pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_PREFIX: &str = r#"      }
     }
     } finally {
       activePendingDomSync = prevPendingDomSync;
@@ -2957,7 +3206,9 @@ pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
     }
     const eCount = r.u32();
     const effects = [];
-    for (let i = 0; i < eCount; i++) {
+"#;
+
+pub(super) const MOUNT_APPLY_EFFECTS_PER_ACTOR: &str = r#"    for (let i = 0; i < eCount; i++) {
       const ek = r.u8v();
       if (ek === 1) {
         const rawId = r.u32(), rawActor = r.u32(), opKind = r.u8v(), op = r.str(), body = r.str();
@@ -2986,7 +3237,24 @@ pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
         }
       }
     }
-    for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
+"#;
+
+pub(super) const MOUNT_APPLY_EFFECTS_LEGACY: &str = r#"    for (let i = 0; i < eCount; i++) {
+      const ek = r.u8v();
+      if (ek === 1) {
+        const rawId = r.u32(), rawActor = r.u32(), opKind = r.u8v(), op = r.str(), body = r.str();
+        effects.push({ k: 1, id: rawId, localId: rawId, actor: rawActor, opKind, op, body });
+      } else if (ek === 2) {
+        const rawId = r.u32();
+        effects.push({ k: 2, id: rawId, localId: rawId, actor: expectedActorIdx });
+      } else if (ek === 3) {
+        const rawId = r.u32(), ms = r.u32();
+        effects.push({ k: 3, id: rawId, localId: rawId, actor: expectedActorIdx, ms });
+      }
+    }
+"#;
+
+pub(super) const MOUNT_APPLY_TELEMETRY_AND_DISPATCH: &str = r#"    for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
     if (!deferEffects) {
       dispatchEffects(effects, triggerEvent);
     }
@@ -3173,12 +3441,16 @@ pub(super) const MOUNT_RUN_EFFECT_MID: &str = r#"      cancelBrokerEffect(ef.id)
       timers.set(ef.id, setTimeout(() => { timers.delete(ef.id); deliverJson(ef.id, 'null'); }, ef.ms));
       return;
     }
-    if (ef.k === 4 || ef.k === 5) {
+"#;
+
+pub(super) const MOUNT_RUN_EFFECT_RELAY_DISPATCH: &str = r#"    if (ef.k === 4 || ef.k === 5) {
       enqueueRelayIntent(ef);
       drainRelayQueue();
       return;
     }
-    const hostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
+"#;
+
+pub(super) const MOUNT_RUN_EFFECT_HOST_OP: &str = r#"    const hostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
       ? config.host_ops[ef.op]
       : null;
     if (hostOp) {
@@ -3247,7 +3519,7 @@ pub(super) const MOUNT_PROBES: &str = r#"
   }
 "#;
 
-pub(super) const MOUNT_BOOT_HELPERS: &str = r#"
+pub(super) const MOUNT_BOOT_HELPERS_PER_ACTOR: &str = r#"
   function loadActorSlotProgram(slot) {
     if ((slot.capFlags & 1) !== 0) {
       if (!slot.wirBytes) throw new Error('actor runtime requires app.wir (CAP_NEEDS_WIR) but wir was omitted');
@@ -3339,18 +3611,71 @@ pub(super) const MOUNT_BOOT_HELPERS: &str = r#"
         const mountRes = callWasm(slot.ex, 'actor', 'actor_mount', null);
         if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc} for actor ${slot.name}`);
         applyFrameForActor(slot.idx, mountRes.out, null, false, false);
+        slot.wirBytes = null;
       }
+      wirBytes = null;
       return;
     }
     const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
     if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
     applyFrame(mountRes.out, null, false, (actorModuleRefs && actorModuleRefs.length === 1) ? primaryActorModRef.actor_idx : null);
+    wirBytes = null;
   }
 
   initDeclaredSurfaces();
 "#;
 
-pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
+pub(super) const MOUNT_BOOT_HELPERS_LEGACY: &str = r#"
+  function loadActorProgramIfNeeded() {
+    if ((capFlags & 1) !== 0) {
+      if (!wirBytes) throw new Error('actor runtime requires app.wir (CAP_NEEDS_WIR) but wir was omitted');
+      if (callWasm(actorEx, 'actor', 'actor_load_program', wirBytes).rc < 0) {
+        throw new Error('actor_load_program failed');
+      }
+    }
+  }
+
+  function resolveDomPrefix(preferredPrefix) {
+    return (typeof preferredPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(preferredPrefix))
+      ? preferredPrefix
+      : (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
+        ? hostEnv.domPrefix
+        : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `wm-${crypto.randomUUID()}`
+          : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
+  }
+
+  function setActorDomPrefix(preferredPrefix) {
+    const domPrefix = resolveDomPrefix(preferredPrefix);
+    const prefixBytes = enc.encode(domPrefix);
+    if (typeof actorEx.actor_set_dom_prefix === 'function') {
+      if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', prefixBytes).rc < 0) {
+        throw new Error('actor_set_dom_prefix failed');
+      }
+    }
+    return domPrefix;
+  }
+
+  function mountLayoutSkeletonIfNeeded() {
+    if (!hostSurfaceSlots.size && Array.isArray(config.layout_tree) && config.layout_tree.length > 0) {
+      rootEl.replaceChildren(buildLayoutSkeleton(config.layout_tree));
+    }
+  }
+
+  function mountCsrFresh() {
+    mountLayoutSkeletonIfNeeded();
+    loadActorProgramIfNeeded();
+    setActorDomPrefix(null);
+    const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
+    if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
+    applyFrame(mountRes.out, null, false, (actorModuleRefs && actorModuleRefs.length === 1) ? primaryActorModRef.actor_idx : null);
+    wirBytes = null;
+  }
+
+  initDeclaredSurfaces();
+"#;
+
+pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_PER_ACTOR: &str = r#"  stats.ready = true;
 
   function unmount() {
     if (stats.disposed) return;
@@ -3383,7 +3708,21 @@ pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
     actorApiSlots.clear();
 "#;
 
-pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c of inFlightCtrl.values()) { try { c.abort(); } catch {} }
+pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN_LEGACY: &str = r#"  stats.ready = true;
+
+  function unmount() {
+    if (stats.disposed) return;
+    stats.disposed = true;
+    for (const effectId of Array.from(liveBrokerCalls.keys())) { try { cancelBrokerEffect(effectId); } catch {} }
+    liveBrokerCalls.clear();
+    for (const hv of hostViews.values()) { try { hv.inst.dispose(); } catch {} }
+    hostViews.clear();
+    if (actorEx && typeof actorEx.actor_dispose === 'function') try { actorEx.actor_dispose(); } catch {}
+    try { brokerDispose(); } catch {}
+    actorApiSlots.clear();
+"#;
+
+pub(super) const MOUNT_UNMOUNT_CLOSE_PREFIX: &str = r#"    for (const c of inFlightCtrl.values()) { try { c.abort(); } catch {} }
     inFlightCtrl.clear();
     for (const t of timers.values()) { try { clearTimeout(t); } catch {} }
     timers.clear();
@@ -3406,10 +3745,17 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
       ...stats,
       compiledActorJsBytes: 0,
       sesJsBytes: 0,
-      actorMemoryBytes: isPerActor
+"#;
+
+pub(super) const MOUNT_GET_STATS_ACTOR_MEM_PER_ACTOR: &str = r#"      actorMemoryBytes: isPerActor
         ? actorSlots.reduce((sum, s) => sum + (s.mem ? s.mem.buffer.byteLength : 0), 0)
         : (aMem ? aMem.buffer.byteLength : 0),
-      brokerMemoryBytes: bMem ? bMem.buffer.byteLength : 0,
+"#;
+
+pub(super) const MOUNT_GET_STATS_ACTOR_MEM_LEGACY: &str = r#"      actorMemoryBytes: aMem ? aMem.buffer.byteLength : 0,
+"#;
+
+pub(super) const MOUNT_UNMOUNT_CLOSE_SUFFIX: &str = r#"      brokerMemoryBytes: bMem ? bMem.buffer.byteLength : 0,
       vdomNodesLive: stats.telemetry[0],
       actionsTotal: stats.telemetry[4],
       rendersTotal: stats.telemetry[5],

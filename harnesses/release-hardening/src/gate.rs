@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(isolation.package_name, "actor-broker-checked");
         assert!(!isolation.root_dependency);
         assert_eq!(isolation.correspondence_suite, None);
-        assert_eq!(isolation.negative_mutations.len(), 25);
+        assert_eq!(isolation.negative_mutations.len(), 26);
     }
 
     #[test]

@@ -11,9 +11,9 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ActorModuleRef, ArtifactDigest, RELAY_KIND_INVALIDATION, RELAY_KIND_STORE,
-                RelayFlowEdge, RelayManifest, RuntimeRefs, WasmManifest, actor_needs_doc_engine,
-                build_manifest_checked, derive_broker_with_neutral, derive_relay_manifest,
+                ActorModuleRef, ArtifactDigest, MAX_RELAY_TABLE_LEN, RuntimeRefs, WasmManifest,
+                actor_needs_doc_engine, build_manifest_checked, derive_broker_with_neutral,
+                derive_relay_manifest, validate_relay_manifest_budget, verify_relay_ai06_coverage,
                 wir_version_from_bytes,
             },
         },
@@ -490,6 +490,7 @@ fn emit_bundle_scoped(
     if options.enable_ssr {
         dom_shell_features.has_hydration = true;
     }
+    dom_shell_features.has_per_actor_isolation = options.per_actor_isolation;
     let profile = options
         .value_profile
         .or_else(|| checked.neutral.as_ref().map(|n| n.value_profile))
@@ -609,9 +610,27 @@ fn emit_bundle_scoped(
     };
 
     let (actor_modules, relays) = if options.per_actor_isolation && !checked.ir.actors.is_empty() {
+        if checked.ir.actors.len() > MAX_RELAY_TABLE_LEN {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_BUDGET",
+                format!(
+                    "program has {} actors, exceeding MAX_RELAY_TABLE_LEN ({MAX_RELAY_TABLE_LEN})",
+                    checked.ir.actors.len()
+                ),
+                0,
+                0,
+            ));
+        }
+        let slice_index = ir_encode::ProgramIndex::new(&checked.program, &checked.ir);
         let mut modules = Vec::with_capacity(checked.ir.actors.len());
         for (actor_idx, actor) in checked.ir.actors.iter().enumerate() {
-            let slice_wir = ir_encode::encode_actor_slice(checked, policy, profile, actor_idx)?;
+            let slice_wir = ir_encode::encode_actor_slice_with_index(
+                checked,
+                policy,
+                profile,
+                actor_idx,
+                &slice_index,
+            )?;
             let wir_filename = format!("actor-{actor_idx}.wir");
             artifacts_map.insert(
                 wir_filename.clone(),
@@ -647,22 +666,13 @@ fn emit_bundle_scoped(
                 headless: actor.headless,
             });
         }
-        (Some(modules), Some(derive_relay_manifest(checked, policy)))
+        let relays = derive_relay_manifest(checked, policy);
+        validate_relay_manifest_budget(&relays)?;
+        verify_relay_ai06_coverage(&relays)?;
+        (Some(modules), Some(relays))
     } else {
         (None, None)
     };
-
-    if options.per_actor_isolation {
-        let relays_ref = relays.as_ref().ok_or_else(|| {
-            Diagnostic::new(
-                "WASM_RELAY_COVERAGE",
-                "per-actor isolation bundle is missing derived relay manifest for AI-06 coverage",
-                0,
-                0,
-            )
-        })?;
-        verify_relay_ai06_coverage(relays_ref)?;
-    }
 
     let runtime = RuntimeRefs {
         actor_wasm: options.actor_wasm_url.clone(),
@@ -721,65 +731,6 @@ fn emit_bundle_scoped(
     }
 
     Ok(bundle)
-}
-
-/// Verifies `AI-06` broker-to-flow-graph relay coverage matching
-/// `actor_broker_checked::relay::{check_store_grants_covered, check_invalidation_grants_covered}`:
-/// every `declared ∩ approved` store write/read pair and every `declared ∩ approved`
-/// query invalidation edge must appear in `relays.flow_graph_relays`.
-pub(crate) fn verify_relay_ai06_coverage(relays: &RelayManifest) -> Result<(), Diagnostic> {
-    for write in &relays.declared_writes {
-        if !relays.approved_writes.contains(write) {
-            continue;
-        }
-        for read in &relays.approved_reads {
-            if read.store_id != write.store_id {
-                continue;
-            }
-            let expected = RelayFlowEdge {
-                kind: RELAY_KIND_STORE,
-                writer_actor: write.writer_actor,
-                reader_actor: read.reader_actor,
-                channel_id: write.store_id,
-                sub_id: write.field_id,
-            };
-            if !relays.flow_graph_relays.contains(&expected) {
-                return Err(Diagnostic::new(
-                    "WASM_RELAY_COVERAGE",
-                    format!(
-                        "AI-06 store relay coverage failed: writer actor {} -> reader actor {} on store {} field {} is missing from flow_graph_relays",
-                        write.writer_actor, read.reader_actor, write.store_id, write.field_id
-                    ),
-                    0,
-                    0,
-                ));
-            }
-        }
-    }
-    for inv in &relays.declared_invalidations {
-        if !relays.approved_invalidations.contains(inv) {
-            continue;
-        }
-        let expected = RelayFlowEdge {
-            kind: RELAY_KIND_INVALIDATION,
-            writer_actor: inv.writer_actor,
-            reader_actor: inv.reader_actor,
-            channel_id: inv.op_id,
-            sub_id: inv.query_id,
-        };
-        if !relays.flow_graph_relays.contains(&expected) {
-            return Err(Diagnostic::new(
-                "WASM_RELAY_COVERAGE",
-                format!(
-                    "AI-06 invalidation relay coverage failed: writer actor {} -> reader actor {} on op {} query {} is missing from flow_graph_relays",
-                    inv.writer_actor, inv.reader_actor, inv.op_id, inv.query_id
-                ),
-                0,
-                0,
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1125,9 +1076,15 @@ app "PerActorIsolationBundle" {
         let checked = check_profile(&program, &policy, Profile::Uix1).expect("check program");
 
         // 1. Default (`per_actor_isolation: false`) leaves actor_modules and relays None and omits JSON keys.
-        let default_opts = WasmEmitOptions::default();
+        let default_opts = WasmEmitOptions {
+            minify_js: false,
+            ..WasmEmitOptions::default()
+        };
         assert!(!default_opts.per_actor_isolation);
         let legacy = emit_bundle(&checked, Some(&policy), &default_opts).expect("emit legacy");
+        assert!(!legacy.manifest.dom_shell_features.has_per_actor_isolation);
+        assert!(!legacy.dom_shell_mjs.contains("drainRelayQueue"));
+        assert!(!legacy.dom_shell_mjs.contains("hydrateSsrPerActor"));
         assert_eq!(legacy.manifest.runtime.actor_modules, None);
         assert_eq!(legacy.manifest.relays, None);
         assert!(!legacy.manifest_json.contains("\"actor_modules\""));
@@ -1140,10 +1097,18 @@ app "PerActorIsolationBundle" {
             Some(&policy),
             &WasmEmitOptions {
                 per_actor_isolation: true,
+                minify_js: false,
                 ..WasmEmitOptions::default()
             },
         )
         .expect("emit isolated");
+        assert!(isolated.manifest.dom_shell_features.has_per_actor_isolation);
+        assert!(isolated.dom_shell_mjs.contains("broker_begin_relay_drain"));
+        assert!(
+            isolated
+                .dom_shell_mjs
+                .contains("actor_deliver_store_update_batch")
+        );
 
         for i in 0..3 {
             let key = format!("actor-{i}.wir");
@@ -1297,7 +1262,8 @@ app "PerActorIsolationBundle" {
     #[test]
     fn verify_relay_ai06_coverage_rejects_uncovered_store_and_invalidation_edges() {
         use crate::backends::wasm::manifest::{
-            RelayInvalidationEdge, RelayStoreReadGrant, RelayStoreWriteGrant,
+            RELAY_KIND_INVALIDATION, RELAY_KIND_STORE, RelayFlowEdge, RelayInvalidationEdge,
+            RelayManifest, RelayStoreReadGrant, RelayStoreWriteGrant,
         };
         let store_write = RelayStoreWriteGrant {
             writer_actor: 0,
@@ -1355,8 +1321,8 @@ app "PerActorIsolationBundle" {
             .retain(|e| e.kind != RELAY_KIND_STORE);
         let err = verify_relay_ai06_coverage(&missing_store)
             .expect_err("missing store flow edge must fail closed");
-        assert_eq!(err.code, "WASM_RELAY_COVERAGE");
-        assert!(err.message.contains("AI-06 store relay coverage failed"));
+        assert_eq!(err.code, "WASM_RELAY_AI06");
+        assert!(err.message.contains("AI-06"));
 
         let mut missing_inv = covered;
         missing_inv
@@ -1364,10 +1330,7 @@ app "PerActorIsolationBundle" {
             .retain(|e| e.kind != RELAY_KIND_INVALIDATION);
         let err = verify_relay_ai06_coverage(&missing_inv)
             .expect_err("missing invalidation flow edge must fail closed");
-        assert_eq!(err.code, "WASM_RELAY_COVERAGE");
-        assert!(
-            err.message
-                .contains("AI-06 invalidation relay coverage failed")
-        );
+        assert_eq!(err.code, "WASM_RELAY_AI06");
+        assert!(err.message.contains("AI-06"));
     }
 }

@@ -187,6 +187,16 @@ pub extern "C" fn actor_deliver_store_update(len: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn actor_deliver_store_update_batch(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.deliver_store_update_batch_from_input(len)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn actor_deliver_invalidation(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return ir_bin::ERR_BAD_INPUT_LEN;

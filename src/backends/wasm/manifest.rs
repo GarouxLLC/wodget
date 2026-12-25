@@ -68,6 +68,14 @@ pub const RELAY_KIND_INVALIDATION: u8 = 1;
 /// Default monotonic relay-pass bound per unified broker session (`AI-05`).
 pub const DEFAULT_MAX_RELAY_PASSES: usize = 65_536;
 
+/// Maximum number of entries in any single relay table passed to
+/// `broker_init_relays`, matching `fetch_broker_wasm::unified::MAX_VEC_LEN`.
+pub const MAX_RELAY_TABLE_LEN: usize = 4096;
+
+/// Maximum wire-encoded byte length of a `broker_init_relays` payload (1 MiB),
+/// matching `fetch_broker_wasm::unified::MAX_INPUT_BYTES`.
+pub const MAX_RELAY_INIT_WIRE_BYTES: usize = 1024 * 1024;
+
 const DOC_ENGINE_HOST_ADAPTERS: &[&str] = &[
     "document_editor",
     "editor_command",
@@ -2691,6 +2699,9 @@ pub fn derive_relay_manifest(checked: &Checked<'_>, policy: Option<&Policy>) -> 
                     adj.push(edge.to);
                 }
             }
+            let mut visited_gen: Vec<u32> = vec![0; lowered.graph.nodes];
+            let mut current_gen: u32 = 0;
+            let mut dfs_stack: Vec<usize> = Vec::new();
             for edge in &lowered.graph.edges {
                 let Some(from_place) = id_to_place.get(edge.from).and_then(|p| *p) else {
                     continue;
@@ -2723,23 +2734,29 @@ pub fn derive_relay_manifest(checked: &Checked<'_>, policy: Option<&Policy>) -> 
                             } else if matches!(target, Place::Temp(_)) {
                                 // Traverse `Place::Temp` compaction hops inserted by
                                 // `flow_contract::lower::compact()` until reaching
-                                // concrete actor-owned target places.
-                                let mut stack = vec![edge.to];
-                                let mut visited = vec![false; lowered.graph.nodes];
-                                visited[edge.to] = true;
-                                while let Some(curr) = stack.pop() {
+                                // concrete actor-owned target places, reusing a
+                                // generation-stamped scratch buffer across edges.
+                                current_gen = current_gen.wrapping_add(1);
+                                if current_gen == 0 {
+                                    visited_gen.fill(0);
+                                    current_gen = 1;
+                                }
+                                dfs_stack.clear();
+                                dfs_stack.push(edge.to);
+                                visited_gen[edge.to] = current_gen;
+                                while let Some(curr) = dfs_stack.pop() {
                                     for &next in &out_edges[curr] {
-                                        if visited[next] {
+                                        if visited_gen[next] == current_gen {
                                             continue;
                                         }
-                                        visited[next] = true;
+                                        visited_gen[next] = current_gen;
                                         let Some(next_place) =
                                             id_to_place.get(next).and_then(|p| *p)
                                         else {
                                             continue;
                                         };
                                         if matches!(next_place, Place::Temp(_)) {
-                                            stack.push(next);
+                                            dfs_stack.push(next);
                                         } else if let Some(reader_name) =
                                             place_actor_name(next_place)
                                             && let Some(&reader_idx) =
@@ -2998,6 +3015,136 @@ pub fn derive_relay_manifest(checked: &Checked<'_>, policy: Option<&Policy>) -> 
         approved_invalidations: approved_invalidations_set.into_iter().collect(),
         flow_graph_relays: flow_graph_relays_set.into_iter().collect(),
     }
+}
+
+/// Computes the exact `broker_init_relays` binary wire payload size (in bytes)
+/// emitted by `dom-shell.mjs` and decoded by `fetch_broker_wasm::unified::decode_init_relays`:
+/// `actor_count (u32) + max_relay_passes (u32) + 6 length-prefixed tables`.
+pub fn relay_init_wire_bytes(relays: &RelayManifest) -> usize {
+    let header_and_counts = 8usize + 6 * 4;
+    header_and_counts
+        .saturating_add(relays.declared_writes.len().saturating_mul(16))
+        .saturating_add(relays.approved_writes.len().saturating_mul(16))
+        .saturating_add(relays.approved_reads.len().saturating_mul(8))
+        .saturating_add(relays.declared_invalidations.len().saturating_mul(21))
+        .saturating_add(relays.approved_invalidations.len().saturating_mul(21))
+        .saturating_add(relays.flow_graph_relays.len().saturating_mul(17))
+}
+
+/// Fail-closed compile-time admission check ensuring every relay table fits
+/// within `MAX_RELAY_TABLE_LEN` (4096) and the exact `broker_init_relays` wire
+/// frame fits within `MAX_RELAY_INIT_WIRE_BYTES` (1 MiB).
+pub fn validate_relay_manifest_budget(relays: &RelayManifest) -> Result<(), Diagnostic> {
+    let tables = [
+        ("declared_writes", relays.declared_writes.len()),
+        ("approved_writes", relays.approved_writes.len()),
+        ("approved_reads", relays.approved_reads.len()),
+        (
+            "declared_invalidations",
+            relays.declared_invalidations.len(),
+        ),
+        (
+            "approved_invalidations",
+            relays.approved_invalidations.len(),
+        ),
+        ("flow_graph_relays", relays.flow_graph_relays.len()),
+    ];
+    for (name, len) in tables {
+        if len > MAX_RELAY_TABLE_LEN {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_BUDGET",
+                format!(
+                    "relay manifest table `{name}` has {len} entries, exceeding MAX_RELAY_TABLE_LEN ({MAX_RELAY_TABLE_LEN})"
+                ),
+                0,
+                0,
+            ));
+        }
+    }
+    let wire_bytes = relay_init_wire_bytes(relays);
+    if wire_bytes > MAX_RELAY_INIT_WIRE_BYTES {
+        return Err(Diagnostic::new(
+            "WASM_RELAY_BUDGET",
+            format!(
+                "relay manifest wire payload is {wire_bytes} bytes, exceeding MAX_RELAY_INIT_WIRE_BYTES ({MAX_RELAY_INIT_WIRE_BYTES})"
+            ),
+            0,
+            0,
+        ));
+    }
+    Ok(())
+}
+
+/// Compile-time `O(E log E)` `AI-06` coverage check verifying that every
+/// dual-approved store relay and invalidation relay edge in `relays` is
+/// explicitly covered by `relays.flow_graph_relays`.
+pub fn verify_relay_ai06_coverage(relays: &RelayManifest) -> Result<(), Diagnostic> {
+    let approved_writes: BTreeSet<&RelayStoreWriteGrant> = relays.approved_writes.iter().collect();
+    let approved_invalidations: BTreeSet<&RelayInvalidationEdge> =
+        relays.approved_invalidations.iter().collect();
+    let flow_edges: BTreeSet<&RelayFlowEdge> = relays.flow_graph_relays.iter().collect();
+
+    let mut reads_by_store: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for r in &relays.approved_reads {
+        reads_by_store
+            .entry(r.store_id)
+            .or_default()
+            .push(r.reader_actor);
+    }
+
+    for w in &relays.declared_writes {
+        if !approved_writes.contains(w) {
+            continue;
+        }
+        if let Some(readers) = reads_by_store.get(&w.store_id) {
+            for &reader_actor in readers {
+                let edge = RelayFlowEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: w.writer_actor,
+                    reader_actor,
+                    channel_id: w.store_id,
+                    sub_id: w.field_id,
+                };
+                if !flow_edges.contains(&edge) {
+                    return Err(Diagnostic::new(
+                        "WASM_RELAY_AI06",
+                        format!(
+                            "AI-06 coverage violation: dual-approved store relay ({} -> {} on store {} field {}) missing from flow_graph_relays",
+                            w.writer_actor, reader_actor, w.store_id, w.field_id
+                        ),
+                        0,
+                        0,
+                    ));
+                }
+            }
+        }
+    }
+
+    for e in &relays.declared_invalidations {
+        if !approved_invalidations.contains(e) {
+            continue;
+        }
+        let edge = RelayFlowEdge {
+            kind: RELAY_KIND_INVALIDATION,
+            writer_actor: e.writer_actor,
+            reader_actor: e.reader_actor,
+            channel_id: e.op_id,
+            sub_id: e.query_id,
+        };
+        if !flow_edges.contains(&edge) {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_AI06",
+                format!(
+                    "AI-06 coverage violation: dual-approved invalidation relay ({} -> {} on op {} query {}) missing from flow_graph_relays",
+                    e.writer_actor, e.reader_actor, e.op_id, e.query_id
+                ),
+                0,
+                0,
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 const DOC_ENGINE_BUILTINS: &[&str] = &["document_outline", "document_range_valid"];
@@ -4013,5 +4160,74 @@ app "UnusedOpAI06" {
         // and every `declared ∩ approved` edge remains covered by `flow_graph_relays`.
         assert!(relays.declared_invalidations.is_empty());
         assert!(relays.flow_graph_relays.is_empty());
+        validate_relay_manifest_budget(&relays).expect("empty relay manifest fits budget");
+        verify_relay_ai06_coverage(&relays).expect("empty relay manifest satisfies AI-06");
+    }
+
+    #[test]
+    fn relay_manifest_budget_rejects_oversized_flow_graph_relays_and_checks_ai06() {
+        let mut relays = RelayManifest {
+            max_relay_passes: DEFAULT_MAX_RELAY_PASSES,
+            cap_ids: BTreeMap::new(),
+            store_ids: BTreeMap::new(),
+            field_ids: BTreeMap::new(),
+            op_ids: BTreeMap::new(),
+            when_tag_ids: BTreeMap::new(),
+            query_ids: BTreeMap::new(),
+            declared_writes: Vec::new(),
+            approved_writes: Vec::new(),
+            approved_reads: Vec::new(),
+            declared_invalidations: Vec::new(),
+            approved_invalidations: Vec::new(),
+            flow_graph_relays: (0..=MAX_RELAY_TABLE_LEN)
+                .map(|i| RelayFlowEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 0,
+                    sub_id: i,
+                })
+                .collect(),
+        };
+
+        let err = validate_relay_manifest_budget(&relays)
+            .expect_err("flow_graph_relays exceeding MAX_RELAY_TABLE_LEN must fail closed");
+        assert_eq!(err.code, "WASM_RELAY_BUDGET");
+        assert!(err.message.contains("flow_graph_relays"));
+
+        // Exact boundary (4096 entries) succeeds and reports exact wire byte count.
+        relays.flow_graph_relays.pop();
+        assert_eq!(relays.flow_graph_relays.len(), MAX_RELAY_TABLE_LEN);
+        assert_eq!(
+            relay_init_wire_bytes(&relays),
+            8 + 6 * 4 + MAX_RELAY_TABLE_LEN * 17
+        );
+        validate_relay_manifest_budget(&relays).expect("boundary table len must pass");
+
+        // AI-06 coverage rejects an uncovered dual-approved store write and accepts when covered.
+        let write = RelayStoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 0,
+            store_id: 2,
+            field_id: 7,
+        };
+        relays.declared_writes.push(write.clone());
+        relays.approved_writes.push(write);
+        relays.approved_reads.push(RelayStoreReadGrant {
+            reader_actor: 1,
+            store_id: 2,
+        });
+        let cov_err = verify_relay_ai06_coverage(&relays)
+            .expect_err("uncovered store write must fail AI-06 coverage");
+        assert_eq!(cov_err.code, "WASM_RELAY_AI06");
+
+        relays.flow_graph_relays[0] = RelayFlowEdge {
+            kind: RELAY_KIND_STORE,
+            writer_actor: 0,
+            reader_actor: 1,
+            channel_id: 2,
+            sub_id: 7,
+        };
+        verify_relay_ai06_coverage(&relays).expect("covered store write must satisfy AI-06");
     }
 }

@@ -52,7 +52,7 @@ use actor_wasm_runtime::{
         WIR_CONV_VERSION, WIR_MAGIC, WIR_PROFILE_VERSION, WIR_STORE_SCHEMA_VERSION, WIR_VERSION_V1,
         WIR_VERSION_V6, decode_ssr_frame_with_profile,
         encode::{
-            encode_deliver_error, encode_deliver_response, encode_deliver_store_update,
+            encode_deliver_error, encode_deliver_response, encode_deliver_store_update_batch,
             encode_deliver_tagged_response, encode_ssr_context,
         },
         is_valid_slot_name,
@@ -2578,6 +2578,10 @@ impl<'a, B: BrokerEngine> BrokerSession<'a, B> {
 
     pub(crate) fn retire_actor(&mut self, actor_idx: u32) -> i32 {
         self.broker.retire_actor(actor_idx)
+    }
+
+    pub(crate) fn begin_relay_drain(&mut self) -> i32 {
+        self.broker.begin_relay_drain()
     }
 
     pub(crate) fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
@@ -7521,11 +7525,16 @@ pub(crate) type OwnedEffectQueue = VecDeque<(usize, EffectIntent)>;
 /// Minimal relay-routing broker interface shared between sync (`BrokerSession`)
 /// and async (`OwnedBrokerSession`) Option B relay pumps.
 pub(crate) trait BrokerRelayOps {
+    fn begin_relay_drain(&mut self) -> i32;
     fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>);
     fn retire_actor(&mut self, actor_idx: u32) -> i32;
 }
 
 impl<B: BrokerEngine> BrokerRelayOps for BrokerSession<'_, B> {
+    fn begin_relay_drain(&mut self) -> i32 {
+        BrokerSession::begin_relay_drain(self)
+    }
+
     fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
         BrokerSession::route_store_write(self, payload)
     }
@@ -7533,6 +7542,16 @@ impl<B: BrokerEngine> BrokerRelayOps for BrokerSession<'_, B> {
     fn retire_actor(&mut self, actor_idx: u32) -> i32 {
         BrokerSession::retire_actor(self, actor_idx)
     }
+}
+
+/// One queued B06 shared-store write intent stamped with its physical writer
+/// actor index for contiguous transactional batching.
+pub(crate) struct PendingB06StoreWrite {
+    pub(crate) writer_idx: usize,
+    pub(crate) capability: String,
+    pub(crate) store: String,
+    pub(crate) field: String,
+    pub(crate) value_json: String,
 }
 
 /// Fresh per-request isolated pool of `N` [`InProcessActorEngine`] instances
@@ -7883,23 +7902,28 @@ impl OptionBActorPool {
         }
     }
 
-    /// Pumps one outbound `EffectIntent::RelayStoreWrite` from physical writer
-    /// `writer_idx` through the unified broker's verified `CheckedRelayRouter`
-    /// (`AI-05`), verifying `FM-08` `admit_ssr_replay_store_entry`, delivering
-    /// updates to live non-writer recipients with per-actor fault isolation,
-    /// and recording `store_updates` strictly in each admitted reader's own
-    /// per-actor replay envelope.
+    pub(crate) fn begin_relay_drain<B: BrokerRelayOps>(&mut self, broker_ops: &mut B) {
+        self.relay_passes = 0;
+        let _ = broker_ops.begin_relay_drain();
+    }
+
+    /// Pumps a contiguous batch of outbound `EffectIntent::RelayStoreWrite`
+    /// intents through the unified broker's verified `CheckedRelayRouter`
+    /// (`AI-05`), verifying `FM-08` `admit_ssr_replay_store_entry` and
+    /// `max_ssr_replay_bytes`, grouping approved updates per recipient `r`, and
+    /// delivering ONE atomic batch per recipient via
+    /// `deliver_store_update_batch` so SSR recipients never observe
+    /// intermediate transaction states or emit intermediate queries/chunks.
+    /// Chronological `kind: "store_update"` replay entries and `store_revisions`
+    /// are recorded strictly in each admitted reader's own per-actor replay
+    /// envelope.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn pump_b06_store_write<B, FOnFault>(
+    pub(crate) fn pump_b06_store_write_batch<B, FOnFault>(
         &mut self,
         manifest: &WasmManifest,
         runtime_profile: RuntimeValueProfile,
         resource_admission: &SsrResourceAdmission,
-        writer_idx: usize,
-        capability: String,
-        store: String,
-        field: String,
-        value_json: String,
+        writes: Vec<PendingB06StoreWrite>,
         broker_ops: &mut B,
         mut on_actor_fault: FOnFault,
         emitted_replay_bytes: &mut usize,
@@ -7911,9 +7935,6 @@ impl OptionBActorPool {
         B: BrokerRelayOps,
         FOnFault: FnMut(usize),
     {
-        if self.faulted.get(writer_idx).copied().unwrap_or(true) {
-            return Ok(());
-        }
         let Some(relays) = manifest.relays.as_ref() else {
             return Ok(());
         };
@@ -7921,60 +7942,103 @@ impl OptionBActorPool {
             return Ok(());
         };
         let max_passes = max_relay_passes.min(MAX_SSR_REPLAY_STEPS);
-        if self.relay_passes >= max_passes {
-            return Ok(());
-        }
-        let Some((store_id, route_input)) =
-            find_store_write_route_input(relays, writer_idx, &capability, &store, &field)
-        else {
-            return Ok(());
-        };
-        let Ok(encoded_route) = try_encode_route_store_write(&route_input) else {
-            return Ok(());
-        };
-        let (rc, out) = broker_ops.route_store_write(&encoded_route);
-        if rc != 1 {
-            return Ok(());
-        }
-        let Ok(routed) = decode_route_store_write_output(&out) else {
-            return Ok(());
-        };
-        if !routed.admitted {
-            return Ok(());
-        }
-        self.relay_passes = self.relay_passes.saturating_add(1);
 
-        let rev_key = format!("{store}.{field}");
-        for r_u32 in routed.recipients {
-            let r = r_u32 as usize;
-            if r >= self.actors.len() || self.faulted[r] {
+        struct PendingRecipientUpdate {
+            store_update: ReplayStoreUpdate,
+            rev_key: String,
+            update_bytes: usize,
+        }
+
+        let mut recipient_batches: BTreeMap<usize, Vec<PendingRecipientUpdate>> = BTreeMap::new();
+
+        for write in writes {
+            if self.relay_passes >= max_passes {
+                break;
+            }
+            if self.faulted.get(write.writer_idx).copied().unwrap_or(true) {
                 continue;
             }
-            let admitted = self.relay_meta.as_ref().is_some_and(|meta| {
-                verified_admit_ssr_replay_store_entry(true, r, store_id, &meta.approved_read_pairs)
-            });
-            if !admitted {
+            let Some((store_id, route_input)) = find_store_write_route_input(
+                relays,
+                write.writer_idx,
+                &write.capability,
+                &write.store,
+                &write.field,
+            ) else {
                 continue;
-            }
-
-            if r == writer_idx {
-                // Writer already updated its own local store copy when replaying its own
-                // entries; record only `store_revisions` (not a duplicate replayable update).
-                self.per_actor_replay[r]
-                    .store_revisions
-                    .insert(rev_key.clone(), routed.relay_seq);
-                continue;
-            }
-
-            let store_update = ReplayStoreUpdate {
-                kind: "store_update",
-                store: store.clone(),
-                field: field.clone(),
-                relay_seq: routed.relay_seq,
-                value_json: value_json.clone(),
             };
-            let update_bytes = serialized_store_update_bytes(&store_update)?;
-            if resource_admission.replay_would_exceed_limit(*emitted_replay_bytes, update_bytes) {
+            let Ok(encoded_route) = try_encode_route_store_write(&route_input) else {
+                continue;
+            };
+            let (rc, out) = broker_ops.route_store_write(&encoded_route);
+            if rc != 1 {
+                continue;
+            }
+            let Ok(routed) = decode_route_store_write_output(&out) else {
+                continue;
+            };
+            if !routed.admitted {
+                continue;
+            }
+            self.relay_passes = self.relay_passes.saturating_add(1);
+
+            let rev_key = format!("{}.{}", write.store, write.field);
+            for r_u32 in routed.recipients {
+                let r = r_u32 as usize;
+                if r >= self.actors.len() || self.faulted[r] {
+                    continue;
+                }
+                let admitted = self.relay_meta.as_ref().is_some_and(|meta| {
+                    verified_admit_ssr_replay_store_entry(
+                        true,
+                        r,
+                        store_id,
+                        &meta.approved_read_pairs,
+                    )
+                });
+                if !admitted {
+                    continue;
+                }
+
+                if r == write.writer_idx {
+                    // Writer already updated its own local store copy when replaying its own
+                    // entries; record only `store_revisions` (not a duplicate replayable update).
+                    self.per_actor_replay[r]
+                        .store_revisions
+                        .insert(rev_key.clone(), routed.relay_seq);
+                    continue;
+                }
+
+                let store_update = ReplayStoreUpdate {
+                    kind: "store_update",
+                    store: write.store.clone(),
+                    field: write.field.clone(),
+                    relay_seq: routed.relay_seq,
+                    value_json: write.value_json.clone(),
+                };
+                let update_bytes = serialized_store_update_bytes(&store_update)?;
+                recipient_batches
+                    .entry(r)
+                    .or_default()
+                    .push(PendingRecipientUpdate {
+                        store_update,
+                        rev_key: rev_key.clone(),
+                        update_bytes,
+                    });
+            }
+        }
+
+        for (r, batch) in recipient_batches {
+            if r >= self.actors.len() || self.faulted[r] || batch.is_empty() {
+                continue;
+            }
+            let mut batch_replay_bytes: usize = 0;
+            for item in &batch {
+                batch_replay_bytes = batch_replay_bytes.saturating_add(item.update_bytes);
+            }
+            if resource_admission
+                .replay_would_exceed_limit(*emitted_replay_bytes, batch_replay_bytes)
+            {
                 // Enforce `max_ssr_replay_bytes` fail-closed before delivering to `r` so
                 // SSR HTML and per-actor replay JSON never diverge.
                 self.retire_faulted_actor(r, broker_ops);
@@ -7982,14 +8046,17 @@ impl OptionBActorPool {
                 continue;
             }
 
-            let wire_in = StoreUpdateInput {
-                store: store.clone(),
-                field: field.clone(),
-                relay_seq: routed.relay_seq,
-                value_json: value_json.clone(),
-            };
-            let encoded = encode_deliver_store_update(&wire_in);
-            let (drc, dout) = self.actors[r].deliver_store_update(&encoded);
+            let wire_inputs: Vec<StoreUpdateInput> = batch
+                .iter()
+                .map(|item| StoreUpdateInput {
+                    store: item.store_update.store.clone(),
+                    field: item.store_update.field.clone(),
+                    relay_seq: item.store_update.relay_seq,
+                    value_json: item.store_update.value_json.clone(),
+                })
+                .collect();
+            let encoded = encode_deliver_store_update_batch(&wire_inputs);
+            let (drc, dout) = self.actors[r].deliver_store_update_batch(&encoded);
             if drc < 0 {
                 // Fault isolation: retire ONLY actor `r`, never rolling back writer `w` or siblings.
                 self.retire_faulted_actor(r, broker_ops);
@@ -8011,14 +8078,17 @@ impl OptionBActorPool {
             }
             // Record chronologically inside `entries` so hydration replays query deliveries
             // and inbound B06 store updates in exact causal order.
-            self.per_actor_replay[r]
-                .entries
-                .push(PerActorReplayStep::StoreUpdate(store_update));
-            self.per_actor_replay[r]
-                .store_revisions
-                .insert(rev_key.clone(), routed.relay_seq);
-            *emitted_replay_bytes = emitted_replay_bytes.saturating_add(update_bytes);
-            report.replay_entries_emitted += 1;
+            for item in batch {
+                let relay_seq = item.store_update.relay_seq;
+                self.per_actor_replay[r]
+                    .entries
+                    .push(PerActorReplayStep::StoreUpdate(item.store_update));
+                self.per_actor_replay[r]
+                    .store_revisions
+                    .insert(item.rev_key, relay_seq);
+                *emitted_replay_bytes = emitted_replay_bytes.saturating_add(item.update_bytes);
+                report.replay_entries_emitted += 1;
+            }
             sync_chunks.extend(frame.chunks);
             for eff in frame.effects {
                 pending_effects.push_back((r, eff));
@@ -8333,6 +8403,12 @@ where
         }
 
         let mut sync_chunks: Vec<SsrChunk> = Vec::new();
+        if !pending_effects.is_empty() {
+            let OptionBSessionGuard {
+                pool, broker_sess, ..
+            } = &mut guard;
+            pool.begin_relay_drain(broker_sess);
+        }
         while let Some((owner_idx, effect)) = pending_effects.pop_front() {
             if guard.pool.faulted.get(owner_idx).copied().unwrap_or(true) {
                 continue;
@@ -8357,21 +8433,49 @@ where
                     field,
                     value_json,
                 } => {
-                    // Use physical `owner_idx`, ignoring any spoofed frame `actor_idx`.
+                    // Use physical `owner_idx`, ignoring any spoofed frame `actor_idx`, and
+                    // batch contiguous `RelayStoreWrite` intents atomically per recipient.
+                    let mut writes = vec![PendingB06StoreWrite {
+                        writer_idx: owner_idx,
+                        capability,
+                        store,
+                        field,
+                        value_json,
+                    }];
+                    while matches!(
+                        pending_effects.front(),
+                        Some((_, EffectIntent::RelayStoreWrite { .. }))
+                    ) {
+                        if let Some((
+                            next_owner_idx,
+                            EffectIntent::RelayStoreWrite {
+                                actor_idx: _,
+                                capability,
+                                store,
+                                field,
+                                value_json,
+                            },
+                        )) = pending_effects.pop_front()
+                        {
+                            writes.push(PendingB06StoreWrite {
+                                writer_idx: next_owner_idx,
+                                capability,
+                                store,
+                                field,
+                                value_json,
+                            });
+                        }
+                    }
                     let mut newly_faulted: Vec<usize> = Vec::new();
                     {
                         let OptionBSessionGuard {
                             pool, broker_sess, ..
                         } = &mut guard;
-                        pool.pump_b06_store_write(
+                        pool.pump_b06_store_write_batch(
                             &bundle.manifest,
                             runtime_profile,
                             &req.resource_admission,
-                            owner_idx,
-                            capability,
-                            store,
-                            field,
-                            value_json,
+                            writes,
                             broker_sess,
                             |r| newly_faulted.push(r),
                             &mut emitted_replay_bytes,

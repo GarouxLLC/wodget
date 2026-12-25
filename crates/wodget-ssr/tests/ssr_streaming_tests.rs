@@ -13429,7 +13429,10 @@ mod option_b_per_actor_ssr_tests {
     use actor_wasm_runtime::ir_bin::{
         Action, Actor, CONC_DROP, DataStore, Expr, InvalidationInput, LIFE_ACTOR, Node, OP_QUERY,
         OperationSpec, Program, Resource, Stmt, StoreUpdateInput,
-        encode::{encode_deliver_invalidation, encode_deliver_store_update, encode_program},
+        encode::{
+            encode_deliver_invalidation, encode_deliver_store_update,
+            encode_deliver_store_update_batch, encode_program,
+        },
         slice_program_for_actor,
     };
     use fetch_broker_wasm::unified::{
@@ -14357,6 +14360,90 @@ app "OptionB B06 Relay Isolation" {
         assert_eq!(a_via_for_actor.load_program_for_actor(&full_wir, 1), 1);
         assert_eq!(a_via_for_actor.mount_ssr().0, 0);
         assert_eq!(a_via_for_actor.deliver_store_update(&upd_bytes).0, 0);
+
+        // Direct BrokerEngine::begin_relay_drain resets per-drain pass counter while keeping
+        // relay_seq strictly monotonic across drains.
+        let mut drain_broker = InProcessBrokerEngine::new();
+        let drain_init = encode_init_relays(&InitRelaysInput {
+            actor_count: 2,
+            max_relay_passes: 2,
+            declared_writes: vec![write_grant],
+            approved_writes: vec![write_grant],
+            approved_reads: vec![StoreReadGrant {
+                reader_actor: 1,
+                store_id: 0,
+            }],
+            declared_invalidations: vec![],
+            approved_invalidations: vec![],
+            flow_graph_relays: vec![RelayEdge {
+                kind: RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 0,
+                sub_id: 0,
+            }],
+        });
+        assert_eq!(drain_broker.init_relays(&drain_init), 1);
+        assert_eq!(drain_broker.begin_relay_drain(), 1);
+        assert_eq!(drain_broker.route_store_write(&route_payload).0, 1);
+        assert_eq!(drain_broker.route_store_write(&route_payload).0, 1);
+        // 3rd write in the same drain exceeds max_relay_passes=2 and must fail closed.
+        let (rc_cap, out_cap) = drain_broker.route_store_write(&route_payload);
+        assert!(
+            rc_cap == 0 || !decode_route_store_write_output(&out_cap).unwrap().admitted,
+            "exceeding max_relay_passes within one drain must fail closed"
+        );
+        // Resetting for a new drain wave allows writes 3 & 4 with monotonic relay_seq 3, 4.
+        assert_eq!(drain_broker.begin_relay_drain(), 1);
+        let (rc3, out3) = drain_broker.route_store_write(&route_payload);
+        assert_eq!(rc3, 1);
+        assert_eq!(decode_route_store_write_output(&out3).unwrap().relay_seq, 3);
+        let (rc4, out4) = drain_broker.route_store_write(&route_payload);
+        assert_eq!(rc4, 1);
+        assert_eq!(decode_route_store_write_output(&out4).unwrap().relay_seq, 4);
+
+        // Direct ActorEngine::deliver_store_update_batch commits atomically and rolls back
+        // completely when any entry in the batch has a type mismatch.
+        let batch_ok = encode_deliver_store_update_batch(&[
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 3,
+                value_json: "\"batch-1\"".to_owned(),
+            },
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 4,
+                value_json: "\"batch-2\"".to_owned(),
+            },
+        ]);
+        let (brc, bout) = a_via_slice.deliver_store_update_batch(&batch_ok);
+        assert_eq!(brc, 0);
+        let bframe =
+            actor_wasm_runtime::ir_bin::decode_ssr_frame(&bout).expect("decode batch WSRM frame");
+        assert!(
+            bframe.chunks.iter().any(|c| c.html.contains("batch-2")),
+            "batch delivery must reflect final value in one WSRM frame"
+        );
+        let batch_bad = encode_deliver_store_update_batch(&[
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 5,
+                value_json: "\"should-rollback\"".to_owned(),
+            },
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 6,
+                value_json: "12345".to_owned(),
+            },
+        ]);
+        assert!(
+            a_via_slice.deliver_store_update_batch(&batch_bad).0 < 0,
+            "type mismatch in batch must fail transactionally"
+        );
     }
 
     #[test]
