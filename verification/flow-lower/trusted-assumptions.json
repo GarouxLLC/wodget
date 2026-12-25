@@ -43,5 +43,51 @@
       "file": "verification/actor-fetch/trusted-assumptions.json",
       "premises": ["F-A1", "F-A2", "F-A3", "F-A4", "F-A5", "F-A6"]
     }
+  },
+  "flow_path_exclusions": {
+    "css_availability": {
+      "inventory_ids": ["U13", "U14"],
+      "premise_refs": ["W-A5"],
+      "statement": "Dynamic class/selector attributes (U13) and conditional sibling membership (U14) that influence display, visibility, or pointer-events availability are not lowered into interaction control edges.",
+      "scope": "Intra-actor and presentation-driven CSS availability channels.",
+      "limitation": "A payload-ignoring interaction gated solely by dynamic CSS availability can trigger a constant effect without a lowered flow edge from the controlling class or sibling condition.",
+      "references": [
+        "docs/flow-path-inventory.md"
+      ]
+    },
+    "pn_classic_embed_lazy_fonts": {
+      "inventory_ids": ["K09", "F15"],
+      "premise_refs": ["W-A5", "F-A6"],
+      "statement": "Provider-neutral classic web embed, shared_document, and embed_static builds emitted through web::embed do not unconditionally preload fonts and remain outside flow-contract admission, leaving conditional text/font-choice lazy CSS font fetches unmodeled.",
+      "scope": "Classic web::embed provider-neutral targets only (standalone compile and compile-web-static preload fonts unconditionally; --target=wasm providers-compile enforces --flow-contract).",
+      "limitation": "Conditional font selection in classic web::embed builds can trigger lazy font network requests not represented in the static flow graph.",
+      "references": [
+        "docs/flow-path-inventory.md",
+        "src/backends/web/embed.rs"
+      ]
+    },
+    "ssr_host_config_inputs": {
+      "inventory_ids": ["S14"],
+      "premise_refs": ["W-A4"],
+      "statement": "SSR host-configuration inputs including viewer_operations and forward_headers allowlists are treated as trusted host installation inputs rather than actor-controlled information-flow sources.",
+      "scope": "Server-side rendering host configuration and header-forwarding allowlists.",
+      "limitation": "A misconfigured or hostile SSR host supplying improper viewer_operations or forward_headers allowlists is outside the flow-contract trust boundary.",
+      "references": [
+        "docs/flow-path-inventory.md",
+        "crates/actor-broker-checked/src/ssr_mediation.rs",
+        "verification/actor-isolation/trusted-assumptions.json"
+      ]
+    },
+    "limit_25_runtime_throws": {
+      "inventory_ids": ["F01", "F02", "F05", "F16", "U16"],
+      "premise_refs": ["W-A5", "L-A3"],
+      "statement": "Unmodeled runtime throw and rejection channels covered by analysis Limit 25 — including nonfinite/oversize typed state, handler argument, or output rejections (F01), builtin range/item/work faults and unkeyed/unowned reference read refusals (F02), render faults and degraded-actor suppression (F05, U16), and single-field wire argument rejections (F16) — are explicitly excluded from v1 static flow-contract guarantees.",
+      "scope": "Runtime evaluation, commit, render, and wire-serialization refusal paths outside modeled resource ceilings.",
+      "limitation": "Explicit exclusion is not absence of the effect; aborting or retaining an earlier value on a Limit-25 runtime throw can still carry implicit control flow outside the static model.",
+      "references": [
+        "docs/flow-path-inventory.md",
+        "docs/flow-contract-analysis.md"
+      ]
+    }
   }
 }
