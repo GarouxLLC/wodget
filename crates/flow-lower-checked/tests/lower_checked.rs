@@ -110,18 +110,22 @@ fn expr_lowering_covers_all_constructs_and_parallel_let() {
     // Nodes: 0 = secret_a, 1 = secret_b, 2 = list_src, 3 = variant_src
     let arena = ExprArena {
         exprs: vec![
-            CoreExpr::Source(0),                      // 0
-            CoreExpr::Source(1),                      // 1
-            CoreExpr::Binary(0, 1),                   // 2
-            CoreExpr::Unary(0),                       // 3
-            CoreExpr::If(0, 1, 2),                    // 4
-            CoreExpr::Length(2),                      // 5
+            CoreExpr::Source(0), // 0
+            CoreExpr::Source(1), // 1
+            CoreExpr::Binary {
+                op: 1,
+                left: 0,
+                right: 1,
+            }, // 2
+            CoreExpr::Unary { op: 1, operand: 0 }, // 3
+            CoreExpr::If(0, 1, 2), // 4
+            CoreExpr::Length(2), // 5
             CoreExpr::Record(vec![(10, 0), (11, 1)]), // 6
-            CoreExpr::Field(6, 10),                   // 7
-            CoreExpr::List(vec![0, 1]),               // 8
-            CoreExpr::Source(3),                      // 9
-            CoreExpr::Local(100),                     // 10 (payload_var)
-            CoreExpr::Literal(7),                     // 11
+            CoreExpr::Field(6, 10), // 7
+            CoreExpr::List(vec![0, 1]), // 8
+            CoreExpr::Source(3), // 9
+            CoreExpr::Local(100), // 10 (payload_var)
+            CoreExpr::Literal(7), // 11
             CoreExpr::Match {
                 scrutinee: 9,
                 variant_id: 4,
@@ -139,18 +143,26 @@ fn expr_lowering_covers_all_constructs_and_parallel_let() {
                 body: 14,
             }, // 15
             // UserCall test: fn 0 adds param 50 and param 51.
-            CoreExpr::Local(50),      // 16
-            CoreExpr::Local(51),      // 17
-            CoreExpr::Binary(16, 17), // 18 (fn 0 body)
+            CoreExpr::Local(50), // 16
+            CoreExpr::Local(51), // 17
+            CoreExpr::Binary {
+                op: 2,
+                left: 16,
+                right: 17,
+            }, // 18 (fn 0 body)
             CoreExpr::UserCall {
                 fn_id: 0,
                 args: vec![0, 1],
             }, // 19
             // Fold / Transform / PairTransform / Call
-            CoreExpr::Source(2),      // 20 (list_src)
-            CoreExpr::Local(60),      // 21 (acc)
-            CoreExpr::Local(61),      // 22 (item)
-            CoreExpr::Binary(21, 22), // 23 (fold body)
+            CoreExpr::Source(2), // 20 (list_src)
+            CoreExpr::Local(60), // 21 (acc)
+            CoreExpr::Local(61), // 22 (item)
+            CoreExpr::Binary {
+                op: 3,
+                left: 21,
+                right: 22,
+            }, // 23 (fold body)
             CoreExpr::Fold {
                 items: 20,
                 init: 0,
@@ -170,7 +182,21 @@ fn expr_lowering_covers_all_constructs_and_parallel_let() {
                 b_var: 61,
                 body: 23,
             }, // 26
-            CoreExpr::Call(vec![0, 1]), // 27
+            CoreExpr::Call {
+                op: 1,
+                args: vec![0, 1],
+            }, // 27
+            // Distinct Binary operator IDs on identical operands (op=10 vs op=11).
+            CoreExpr::Binary {
+                op: 10,
+                left: 0,
+                right: 1,
+            }, // 28
+            CoreExpr::Binary {
+                op: 11,
+                left: 0,
+                right: 1,
+            }, // 29
         ],
         fns: vec![UserFn {
             params: vec![50, 51],
@@ -203,6 +229,18 @@ fn expr_lowering_covers_all_constructs_and_parallel_let() {
         assert!(!builder.overflow, "expr {expr_id} should lower cleanly");
         assert!(out < builder.nodes);
     }
+
+    // Distinct operator IDs on identical Binary operands remain distinct IR values
+    // while both lower with covering Flatten edges from both operands.
+    assert_ne!(arena.exprs[28], arena.exprs[29]);
+    let bin_op10 = lower_expr(&arena, &mut builder, &env, 28, 4);
+    let bin_op11 = lower_expr(&arena, &mut builder, &env, 29, 4);
+    assert!(!builder.overflow);
+    assert_ne!(bin_op10, bin_op11);
+    assert!(has_edge(&builder, 0, bin_op10, &[Step::Flatten]));
+    assert!(has_edge(&builder, 1, bin_op10, &[Step::Flatten]));
+    assert!(has_edge(&builder, 0, bin_op11, &[Step::Flatten]));
+    assert!(has_edge(&builder, 1, bin_op11, &[Step::Flatten]));
 
     // Zero call fuel on UserCall must fail closed via sticky overflow.
     let mut no_fuel_builder = LowerBuilder::new(4, 128);

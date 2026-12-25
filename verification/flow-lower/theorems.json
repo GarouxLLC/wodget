@@ -1,17 +1,17 @@
 {
   "schema_version": 1,
   "model": "flow-lower-model-v1",
-  "status": "verified_shared_core",
+  "status": "verified_reference_model",
   "crate_dir": "crates/flow-lower-checked",
-  "scope": "Soundness of typed-IR to flow-graph lowering, source/sink endpoint resolution completeness, and end-to-end abstract flow-exclusion composition (conditional on L-A1..L-A3 and W-A1..W-A5 / F-A1..F-A6)",
-  "verified_obligation_count": 240,
+  "scope": "Soundness of typed-IR to flow-graph lowering (reference model), source/sink endpoint resolution completeness (shared core), and end-to-end abstract flow-exclusion composition (reference model), conditional on L-A1..L-A3 and W-A1..W-A5 / F-A1..F-A6",
+  "verified_obligation_count": 238,
   "obligations": {
     "FL-01": {
-      "status": "verified_shared_core",
-      "statement": "Expression and control-flow lowering soundness: every data and control dependency in admitted typed IR expressions (Literal, Source, Local, Binary, Unary, If, Length, Record, List, Field, Match, parallel Let, bounded acyclic UserCall, Fold, Transform, PairTransform, Call) produces a covering edge sequence in the lowered flow graph (crates/flow-lower-checked/src/expr.rs)."
+      "status": "verified_reference_model",
+      "statement": "Expression and control-flow lowering soundness: every data and control dependency in admitted typed IR expressions (Literal, Source, Local, Binary, Unary, If, Length, Record, List, Field, Match, parallel Let, bounded acyclic UserCall, Fold, Transform, PairTransform, Call) with operator-identity discriminators in CoreExpr/VmOps produces a covering edge sequence in the lowered flow graph (crates/flow-lower-checked/src/expr.rs)."
     },
     "FL-02": {
-      "status": "verified_shared_core",
+      "status": "verified_reference_model",
       "statement": "Actor state, derived value, action statement, and shared-store lowering soundness: every read/write, derived recomputation edge, sticky overflow, complete ungranted capability capture, Lost/Unknown routing, and two-pass awaiting For-loop cross-iteration pc closure is preserved in the lowered flow graph without dropping control or field provenance (crates/flow-lower-checked/src/actor.rs)."
     },
     "FL-03": {
@@ -19,12 +19,14 @@
       "statement": "Source and sink endpoint lowering completeness: verified port_role partitioning, bounded acyclic walk_type_path soundness, and complete multi-actor aggregation for UserInput, CapabilityResult, CapabilityArgument, and HostEffect across PlaceTable (crates/flow-lower-checked/src/resolve.rs; called unconditionally by src/flow_contract/analysis.rs)."
     },
     "FS-01": {
-      "status": "verified_shared_core",
+      "status": "verified_reference_model",
       "statement": "End-to-end flow-exclusion composition theorem: combining sound lowering (FL-01..03) with verified certificate-based graph exclusion (certificate_excludes_reachable / verify_lowered_exclusion) guarantees no lowered source-to-sink derivation and no modeled abstract vm_core output difference exist across all matching resolved source/sink PlaceTable nodes when exclusion holds (crates/flow-lower-checked/src/compose.rs)."
     }
   },
-  "evidence": "Verified locally with pinned Verus 0.2026.11.02.8bf68ee / Rust 1.99.1 / Z3 4.16.0 via `harnesses/release-hardening -- formal --target flow-lower`: 240 verified Verus obligations (0 errors), 406 project + 149 imported functions matched in function-inventory.json, all 16 executable mutation negative controls + false-postcondition + trust-escape + nested-configuration Cargo control passed, same-snapshot release production compiler build passed, and two clean-context review rounds completed (verification/flow-lower/reviews.md).",
+  "evidence": "Verified locally with pinned Verus 0.2026.11.02.8bf68ee / Rust 1.99.1 / Z3 4.16.0: 238 verified Verus obligations (0 errors, 0 warnings), 408 project + 149 imported functions matched in function-inventory.json, all 16 unique executable mutation negative controls in gate.json verified, and Round 1-3 review/remediation log recorded in verification/flow-lower/reviews.md.",
   "limitations": [
+    "FL-03 (resolve.rs) is called unconditionally in production src/flow_contract/analysis.rs over the interned admitted schema graph and full PlaceTable",
+    "FL-01, FL-02, and FS-01 are verified on the self-contained reference model (CoreExpr/CoreStmt/vm_core) and have NOT yet replaced production src/flow_contract/lower.rs or unified their graph definitions with crates/flow-kernel-checked/",
     "Compiler frontend parsing/type-checking, Rust adapter conversions, and emitted WASM/JS runtime execution remain conditional on L-A1..L-A3 and W-A1..W-A5 / F-A1..F-A6",
     "In FS-01 vm_core operational stepping (compose.rs), Await does not model await-induced runtime control divergence (Pass 2 cross-iteration pc closure is proved structurally in FL-02)",
     "No whole-compiler, JavaScript-refinement, whole-browser noninterference, or production-security claim"

@@ -617,7 +617,7 @@ pub open spec fn exec_vm_stmt(
                 let v = eval_vm_expr(&arena.exprs, ops, state, env, expr as int, call_fuel);
                 let old_v = store_get(state.store, state_node as int);
                 let next_v = if field_path@.len() == 0 {
-                    CoreVal::Atom((ops.binop)(old_v, v))
+                    (ops.binop)(0usize, old_v, v)
                 } else {
                     update_field_path(old_v, field_path@, v)
                 };
@@ -784,7 +784,7 @@ pub open spec fn exec_vm_stmt(
                     let req_v = if is_truthy(vc) {
                         vv
                     } else {
-                        CoreVal::Atom((ops.unop)(vc))
+                        (ops.unop)(0usize, vc)
                     };
                     let s1 = state.store.insert(req_node as int, req_v);
                     let old_store = store_get(s1, store_node as int);
@@ -811,7 +811,7 @@ pub open spec fn exec_vm_stmt(
                     VmState {
                         store: state.store.insert(
                             target_req_node as int,
-                            CoreVal::Atom((ops.unop)(pv)),
+                            (ops.unop)(1usize, pv),
                         ),
                         trapped: false,
                     }
@@ -1992,7 +1992,7 @@ proof fn exec_vm_stmt_writes_covered_by_tainted_pc(
                 let req_v = if is_truthy(vc) {
                     vv
                 } else {
-                    CoreVal::Atom((ops.unop)(vc))
+                    (ops.unop)(0usize, vc)
                 };
                 let mid = state.store.insert(req_node as int, req_v);
                 tainted_pc_single_target(
@@ -2856,8 +2856,8 @@ proof fn preserves_update(
     let o1 = store_get(s1.store, state_node as int);
     let o2 = store_get(s2.store, state_node as int);
     if field_path.len() == 0 {
-        let n1 = CoreVal::Atom((ops.binop)(o1, v1));
-        let n2 = CoreVal::Atom((ops.binop)(o2, v2));
+        let n1 = (ops.binop)(0usize, o1, v1);
+        let n2 = (ops.binop)(0usize, o2, v2);
         if o1 != o2 {
             cover_via_flatten(g, seeds, state_node as int, state_node as int, o1, o2, n1, n2);
         } else if v1 != v2 {
@@ -3206,12 +3206,12 @@ proof fn preserves_store_update(
         let rv1 = if is_truthy(vc1) {
             vv1
         } else {
-            CoreVal::Atom((ops.unop)(vc1))
+            (ops.unop)(0usize, vc1)
         };
         let rv2 = if is_truthy(vc2) {
             vv2
         } else {
-            CoreVal::Atom((ops.unop)(vc2))
+            (ops.unop)(0usize, vc2)
         };
         if vc1 != vc2 {
             cover_via_flatten(g, seeds, cn, req_node as int, vc1, vc2, rv1, rv2);
@@ -3292,8 +3292,8 @@ proof fn preserves_invalidate(
     if granted {
         let pv1 = store_get(s1.store, op_port_node as int);
         let pv2 = store_get(s2.store, op_port_node as int);
-        let rv1 = CoreVal::Atom((ops.unop)(pv1));
-        let rv2 = CoreVal::Atom((ops.unop)(pv2));
+        let rv1 = (ops.unop)(1usize, pv1);
+        let rv2 = (ops.unop)(1usize, pv2);
         if pv1 != pv2 {
             cover_via_control(
                 g,

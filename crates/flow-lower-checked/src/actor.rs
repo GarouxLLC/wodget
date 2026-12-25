@@ -2313,25 +2313,6 @@ pub fn lower_stmt(
 
 // --- Proved FL-02 Theorems ---
 
-/// FL-02 sticky overflow and monotonic ungranted records.
-pub proof fn lower_stmt_overflow_and_ungranted_sticky(
-    before: LowerBuilder,
-    mid: LowerBuilder,
-    after: LowerBuilder,
-)
-    requires
-        before.overflow ==> mid.overflow,
-        mid.overflow ==> after.overflow,
-        ungranted_extends(before.ungranted@, mid.ungranted@),
-        ungranted_extends(mid.ungranted@, after.ungranted@),
-    ensures
-        before.overflow ==> after.overflow,
-        ungranted_extends(before.ungranted@, after.ungranted@),
-        before.ungranted@.len() > 0 ==> after.ungranted@.len() > 0,
-{
-    ungranted_extends_trans(before.ungranted@, mid.ungranted@, after.ungranted@);
-}
-
 /// Every write target inside a lowered statement receives `Control + field_wraps`
 /// edges from every node in `entry_pc`.
 pub proof fn stmt_lowered_covers_entry_pc_to_all_writes(
