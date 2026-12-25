@@ -301,7 +301,7 @@
       "id": "S16",
       "disposition": "proved",
       "reference": "AI-04, FM-03",
-      "rationale": "Cancellation, actor retirement, and suppressed late delivery are verified by LifecycleMachine one-shot cancel and non-resurrection theorems."
+      "rationale": "Only the broker-boundary LifecycleMachine one-shot cancel and non-resurrection invariants are proved (AI-04, FM-03); actor-side cancellation lowering and full cleanup/retirement facets remain unproved/C1."
     },
     {
       "id": "K01",
@@ -343,7 +343,7 @@
       "id": "K07",
       "disposition": "proved",
       "reference": "AI-02, AI-06",
-      "rationale": "Preference storage mediation, actor-scoped key injectivity, and application-preference flow-graph coverage are verified in actor-broker-checked."
+      "rationale": "Only the broker-boundary preference mediation, actor-scoped key injectivity, and application-preference flow-graph coverage invariants are proved (AI-02, AI-06); actor-side storage lowering, retirement cleanup (P32), and browser quota/error facets remain unproved/C1."
     },
     {
       "id": "K08",
@@ -763,7 +763,7 @@
       "id": "F08",
       "disposition": "proved",
       "reference": "AI-04, FM-03",
-      "rationale": "Generational actor/invocation identity and monotonic retirement rejecting stale receipts and late deliveries are verified in actor-broker-checked and fetch-boundary-checked."
+      "rationale": "Only the broker-boundary generational actor/invocation identity and monotonic retirement invariants rejecting stale receipts and late deliveries are proved (AI-04, FM-03); actor-side freshness lowering and adapter-specific revision/callback facets remain unproved/C1."
     },
     {
       "id": "F09",
@@ -809,15 +809,15 @@
     },
     {
       "id": "F16",
-      "disposition": "proved",
-      "reference": "FM-04, FM-05, FM-06",
-      "rationale": "Transport serialization limits, wire frame bounds, response budgets, and error/unknown settlement are verified in fetch-boundary-checked and actor-broker-checked."
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5, L-A3",
+      "rationale": "Single-field wire argument rejections and transport/serialization refusal control dependencies (analysis Limit 25) are explicitly excluded from static flow-contract lowering (while broker wire bounds and response settlement are separately proved by FM-04..FM-06)."
     },
     {
       "id": "F17",
       "disposition": "proved",
       "reference": "AI-04, FM-03",
-      "rationale": "Actor/operation disposal, one-shot cancel accounting, and late-receipt suppression are verified in actor-broker-checked and fetch-boundary-checked."
+      "rationale": "Only the broker-boundary actor/operation disposal, one-shot cancel accounting, and late-receipt suppression invariants are proved (AI-04, FM-03); actor-side cleanup lowering, iterator/residual-effect handling, and non-selectable cleanup port facets remain unproved/C1."
     },
     {
       "id": "F18",

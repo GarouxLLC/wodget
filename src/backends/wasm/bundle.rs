@@ -11,7 +11,8 @@ use crate::{
             dom_shell::{self, DomShellFeatures},
             ir_encode,
             manifest::{
-                ActorModuleRef, ArtifactDigest, RuntimeRefs, WasmManifest, actor_needs_doc_engine,
+                ActorModuleRef, ArtifactDigest, RELAY_KIND_INVALIDATION, RELAY_KIND_STORE,
+                RelayFlowEdge, RelayManifest, RuntimeRefs, WasmManifest, actor_needs_doc_engine,
                 build_manifest_checked, derive_broker_with_neutral, derive_relay_manifest,
                 wir_version_from_bytes,
             },
@@ -651,6 +652,18 @@ fn emit_bundle_scoped(
         (None, None)
     };
 
+    if options.per_actor_isolation {
+        let relays_ref = relays.as_ref().ok_or_else(|| {
+            Diagnostic::new(
+                "WASM_RELAY_COVERAGE",
+                "per-actor isolation bundle is missing derived relay manifest for AI-06 coverage",
+                0,
+                0,
+            )
+        })?;
+        verify_relay_ai06_coverage(relays_ref)?;
+    }
+
     let runtime = RuntimeRefs {
         actor_wasm: options.actor_wasm_url.clone(),
         broker_wasm: options.broker_wasm_url.clone(),
@@ -708,6 +721,65 @@ fn emit_bundle_scoped(
     }
 
     Ok(bundle)
+}
+
+/// Verifies `AI-06` broker-to-flow-graph relay coverage matching
+/// `actor_broker_checked::relay::{check_store_grants_covered, check_invalidation_grants_covered}`:
+/// every `declared ∩ approved` store write/read pair and every `declared ∩ approved`
+/// query invalidation edge must appear in `relays.flow_graph_relays`.
+pub(crate) fn verify_relay_ai06_coverage(relays: &RelayManifest) -> Result<(), Diagnostic> {
+    for write in &relays.declared_writes {
+        if !relays.approved_writes.contains(write) {
+            continue;
+        }
+        for read in &relays.approved_reads {
+            if read.store_id != write.store_id {
+                continue;
+            }
+            let expected = RelayFlowEdge {
+                kind: RELAY_KIND_STORE,
+                writer_actor: write.writer_actor,
+                reader_actor: read.reader_actor,
+                channel_id: write.store_id,
+                sub_id: write.field_id,
+            };
+            if !relays.flow_graph_relays.contains(&expected) {
+                return Err(Diagnostic::new(
+                    "WASM_RELAY_COVERAGE",
+                    format!(
+                        "AI-06 store relay coverage failed: writer actor {} -> reader actor {} on store {} field {} is missing from flow_graph_relays",
+                        write.writer_actor, read.reader_actor, write.store_id, write.field_id
+                    ),
+                    0,
+                    0,
+                ));
+            }
+        }
+    }
+    for inv in &relays.declared_invalidations {
+        if !relays.approved_invalidations.contains(inv) {
+            continue;
+        }
+        let expected = RelayFlowEdge {
+            kind: RELAY_KIND_INVALIDATION,
+            writer_actor: inv.writer_actor,
+            reader_actor: inv.reader_actor,
+            channel_id: inv.op_id,
+            sub_id: inv.query_id,
+        };
+        if !relays.flow_graph_relays.contains(&expected) {
+            return Err(Diagnostic::new(
+                "WASM_RELAY_COVERAGE",
+                format!(
+                    "AI-06 invalidation relay coverage failed: writer actor {} -> reader actor {} on op {} query {} is missing from flow_graph_relays",
+                    inv.writer_actor, inv.reader_actor, inv.op_id, inv.query_id
+                ),
+                0,
+                0,
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1220,5 +1292,82 @@ app "PerActorIsolationBundle" {
             assert_eq!(m.wasm, "./actor_wasm_runtime.wasm");
             assert_eq!(m.sha256, digest(full_bytes));
         }
+    }
+
+    #[test]
+    fn verify_relay_ai06_coverage_rejects_uncovered_store_and_invalidation_edges() {
+        use crate::backends::wasm::manifest::{
+            RelayInvalidationEdge, RelayStoreReadGrant, RelayStoreWriteGrant,
+        };
+        let store_write = RelayStoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 1,
+            store_id: 2,
+            field_id: 3,
+        };
+        let store_read = RelayStoreReadGrant {
+            reader_actor: 1,
+            store_id: 2,
+        };
+        let inv_edge = RelayInvalidationEdge {
+            writer_actor: 0,
+            op_id: 4,
+            when_tag: 0,
+            reader_actor: 1,
+            query_id: 5,
+            late_allowed: false,
+        };
+        let covered = RelayManifest {
+            max_relay_passes: 8,
+            cap_ids: BTreeMap::new(),
+            store_ids: BTreeMap::new(),
+            field_ids: BTreeMap::new(),
+            op_ids: BTreeMap::new(),
+            when_tag_ids: BTreeMap::new(),
+            query_ids: BTreeMap::new(),
+            declared_writes: vec![store_write.clone()],
+            approved_writes: vec![store_write],
+            approved_reads: vec![store_read],
+            declared_invalidations: vec![inv_edge.clone()],
+            approved_invalidations: vec![inv_edge],
+            flow_graph_relays: vec![
+                RelayFlowEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 2,
+                    sub_id: 3,
+                },
+                RelayFlowEdge {
+                    kind: RELAY_KIND_INVALIDATION,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 4,
+                    sub_id: 5,
+                },
+            ],
+        };
+        verify_relay_ai06_coverage(&covered).expect("fully covered relays must pass");
+
+        let mut missing_store = covered.clone();
+        missing_store
+            .flow_graph_relays
+            .retain(|e| e.kind != RELAY_KIND_STORE);
+        let err = verify_relay_ai06_coverage(&missing_store)
+            .expect_err("missing store flow edge must fail closed");
+        assert_eq!(err.code, "WASM_RELAY_COVERAGE");
+        assert!(err.message.contains("AI-06 store relay coverage failed"));
+
+        let mut missing_inv = covered;
+        missing_inv
+            .flow_graph_relays
+            .retain(|e| e.kind != RELAY_KIND_INVALIDATION);
+        let err = verify_relay_ai06_coverage(&missing_inv)
+            .expect_err("missing invalidation flow edge must fail closed");
+        assert_eq!(err.code, "WASM_RELAY_COVERAGE");
+        assert!(
+            err.message
+                .contains("AI-06 invalidation relay coverage failed")
+        );
     }
 }

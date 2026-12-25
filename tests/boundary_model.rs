@@ -686,7 +686,7 @@ fn coverage_ledger_validator_rejects_missing_extra_duplicate_and_invalid_refs() 
     );
 
     // 9. Empty rationale fails closed.
-    let mut bad_rat = base;
+    let mut bad_rat = base.clone();
     bad_rat.boundaries[0].rationale = "   ".into();
     let err = validate_coverage_ledger(
         &serde_json::to_string(&bad_rat).unwrap(),
@@ -695,4 +695,120 @@ fn coverage_ledger_validator_rejects_missing_extra_duplicate_and_invalid_refs() 
     )
     .unwrap_err();
     assert!(err.contains("single-line rationale"), "unexpected: {err}");
+
+    // 10. Malformed `::` suffixes on c1_tested references fail closed, while valid symbol paths pass.
+    for malformed in [
+        "tests/p2.rs::",
+        "tests/p2.rs::foo::",
+        "tests/p2.rs::::foo",
+        "tests/p2.rs::foo bar",
+        "tests/p2.rs:: foo",
+        "tests/p2.rs::123invalid",
+    ] {
+        let mut bad_suffix = base.clone();
+        bad_suffix.boundaries[0].disposition = CoverageDisposition::C1Tested;
+        bad_suffix.boundaries[0].reference = malformed.into();
+        let err = validate_coverage_ledger(
+            &serde_json::to_string(&bad_suffix).unwrap(),
+            &inventory_raw,
+            Some(root),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("malformed c1_tested symbol suffix"),
+            "expected malformed suffix error for `{malformed}`, got: {err}"
+        );
+    }
+    let mut valid_suffix = base.clone();
+    valid_suffix.boundaries[0].disposition = CoverageDisposition::C1Tested;
+    valid_suffix.boundaries[0].reference = "tests/p2.rs::submod::valid_test_case".into();
+    validate_coverage_ledger(
+        &serde_json::to_string(&valid_suffix).unwrap(),
+        &inventory_raw,
+        Some(root),
+    )
+    .expect("valid c1_tested :: symbol suffix must be accepted");
+
+    // 11. Pending obligations in verification/*/theorems.json fail closed when marked `proved`.
+    for pending_id in ["FL-01", "FS-01"] {
+        let mut pending = base.clone();
+        pending.boundaries[0].disposition = CoverageDisposition::Proved;
+        pending.boundaries[0].reference = pending_id.into();
+        let err = validate_coverage_ledger(
+            &serde_json::to_string(&pending).unwrap(),
+            &inventory_raw,
+            Some(root),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("non-verified status `pending`"),
+            "expected pending rejection for `{pending_id}`, got: {err}"
+        );
+    }
+
+    // 12. Synthetic failed / conditional_unproved statuses in theorems.json fail closed.
+    let tmp_root =
+        std::env::temp_dir().join(format!("wodget-ledger-statuses-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    std::fs::create_dir_all(tmp_root.join("verification/mock")).unwrap();
+    std::fs::create_dir_all(tmp_root.join("tests")).unwrap();
+    for entry in base.boundaries.iter().chain(base.flow_paths.iter()) {
+        if entry.disposition == CoverageDisposition::C1Tested {
+            for r in entry.reference.split(',') {
+                let p = r.trim().split("::").next().unwrap();
+                let dst = tmp_root.join(p);
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::fs::write(dst, "").unwrap();
+            }
+        }
+    }
+    let mock_theorems = serde_json::json!({
+        "obligations": {
+            "FG-01": { "status": "verified" },
+            "FG-02": { "status": "verified_shared_core" },
+            "FG-03": { "status": "verified_shared_core" },
+            "FG-04": { "status": "verified_shared_core" },
+            "FG-05": { "status": "verified_shared_core" },
+            "FG-06": { "status": "verified_shared_core" },
+            "FG-07": { "status": "verified_shared_core" },
+            "FM-01": { "status": "verified_reference_model" },
+            "FM-02": { "status": "verified_reference_model" },
+            "FM-03": { "status": "verified_reference_model" },
+            "FM-04": { "status": "verified_reference_model" },
+            "FM-05": { "status": "verified_reference_model" },
+            "FM-06": { "status": "verified_reference_model" },
+            "FM-07": { "status": "verified_reference_model" },
+            "FM-08": { "status": "verified_reference_model" },
+            "AI-02": { "status": "verified_reference_model" },
+            "AI-03": { "status": "verified_reference_model" },
+            "AI-04": { "status": "verified_reference_model" },
+            "AI-05": { "status": "verified_reference_model" },
+            "AI-06": { "status": "verified_reference_model" },
+            "FL-01": { "status": "failed" },
+            "FL-02": { "status": "conditional_unproved" }
+        }
+    });
+    std::fs::write(
+        tmp_root.join("verification/mock/theorems.json"),
+        mock_theorems.to_string(),
+    )
+    .unwrap();
+    for (id, expected_status) in [("FL-01", "failed"), ("FL-02", "conditional_unproved")] {
+        let mut bad_status = base.clone();
+        bad_status.boundaries[0].disposition = CoverageDisposition::Proved;
+        bad_status.boundaries[0].reference = id.into();
+        let err = validate_coverage_ledger(
+            &serde_json::to_string(&bad_status).unwrap(),
+            &inventory_raw,
+            Some(&tmp_root),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&format!("non-verified status `{expected_status}`")),
+            "expected `{expected_status}` rejection for `{id}`, got: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_root);
 }
