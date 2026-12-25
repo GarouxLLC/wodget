@@ -2,8 +2,8 @@
 
 This document records the standalone C1 compiler and runtime boundaries for
 Wodget `0.1.0`. Outside the scoped Verus authorization in `AGENTS.md`
-(`FG-01..04` verified in `crates/flow-kernel-checked/`, `FM-01..03` verified in
-`crates/fetch-boundary-checked/`, `FG-05..07`, `FM-04..08`, `AI-02..06`,
+(`FG-01..07` verified in `crates/flow-kernel-checked/`, `FM-01..05` verified in
+`crates/fetch-boundary-checked/`, `FM-06..08`, `AI-02..06`,
 `FL-01..03`, and `FS-01` prospectively registered `pending`, conditional `FM-JS`
 under unproved premises `F-A1..F-A6`, and WASM/isolation/flow guarantees
 conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
@@ -928,12 +928,12 @@ noninterference, or production-security claim follows from Stage 1):
 ## STAGE-2-FORMAL-KERNELS
 
 Stage 2 extends the two scoped Verus-checked crates (`crates/flow-kernel-checked/`
-for `FG-05..07` and `crates/fetch-boundary-checked/` for `FM-04..05`) and wires
-their new executable checks into the compiler, WASM fetch broker, and SSR engine
-(obligations `FG-05..07` and `FM-04..05` remain `pending` in `theorems.json`
-until Stage 2 Clean-Context Review Round 2 passes; all compiler lowering, browser
-shell, and runtime plumbing remain C1 test evidence conditional on `F-A1..F-A6`
-and `W-A1..W-A5`):
+for `FG-05..07`, 106 verified Verus obligations, and
+`crates/fetch-boundary-checked/` for `FM-04..05`, 270 verified Verus obligations)
+and wires their executable checks into the compiler, WASM fetch broker, and SSR
+engine (verified locally with two clean-context review/fix rounds; compiler
+lowering, browser shell, and runtime plumbing remain C1 test evidence
+conditional on `F-A1..F-A6` and `W-A1..W-A5`):
 
 - **Flow-kernel checked core & bridge (`crates/flow-kernel-checked/src/{lib,budget,certificate,decide,interning,soundness,transfer}.rs`, `src/flow_contract/{analysis,verified_bridge,evidence/replay}.rs`, `verification/flow-kernel/{gate.json,function-inventory.json,theorems.json}`):**
   - `FG-05`: Executable composed `decide()` / `decide_rules()` combining

@@ -19,11 +19,11 @@
       "statement": "Every dispatch in every finite admitted trace has an authorized, historically live invocation chain"
     },
     "FM-04": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "statement": "Hardened dispatch and streaming admission in crates/fetch-boundary-checked/: channel <= 2 rejection of untrusted channel 3, path delimiter ('?', '#', space) rejection, credential-header non-override check (check_credential_non_override), StreamState chunk/byte budgets requiring browser_eof before Sealed, query_only SSR mode (step and execute_with_mode), and WASM trust-mode admission (check_trust_mode)."
     },
     "FM-05": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "statement": "Panic-free bounded binary wire codec core shared with crates/fetch-broker-wasm/ (crates/fetch-boundary-checked/src/{wire_core,wire_frame}.rs): exact round-trip and zero-trailing-bytes theorems for core types and Frame, optional query '-'/'=' prefix injectivity, mathematical unsatisfiability of unissuable_local_plan(), and step_wire trace preservation."
     },
     "FM-06": {
@@ -48,10 +48,10 @@
     }
   },
   "production_plan_validation": "integrated_unconditional_shared_checker_with_unproved_C1_conversion",
-  "evidence": "Local Windows Verus 0.2026.11.02 verification passes 270 obligations (FM-01..03 verified; FM-04..05 implemented and Verus-verified locally, pending Stage 2 clean-context review round 2 before status promotion), 21 negative mutations, same-snapshot release builds, and flow-evidence correspondence. FM-06..08 remain prospectively registered pending.",
-  "reviews": "Two consecutive clean-context review/fix rounds complete for FM-01..03; Stage 2 FM-04..05 Round 1 review and remediation complete, pending Round 2.",
+  "evidence": "Local Windows Verus 0.2026.11.02 verification passes 270 obligations (FM-01..05 verified; 238 obligations + 18 mutations + release build + flow-evidence correspondence passed full release-hardening formal gate, plus post-remediation 270-obligation Verus verification, exact function-inventory match, and 3 new mutation kills verified locally; hosted CI gates remain separate). FM-06..08 remain prospectively registered pending.",
+  "reviews": "Two consecutive clean-context review/fix rounds complete for FM-01..03 and Stage 2 FM-04..05 (Round 1 -> remediation -> Round 2 PASS); reviews.md",
   "limitations": [
-    "FM-04..05 remain pending until Stage 2 Clean-Context Review Round 2 completes; FM-06..08 are prospectively registered pending and not yet proved",
+    "FM-06..08 are prospectively registered pending and not yet proved",
     "Not a JavaScript refinement proof",
     "Not an all-network theorem",
     "Not a graph lowering proof",

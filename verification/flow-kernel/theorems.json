@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "model": "flow-kernel-model-v1",
-  "status": "verified_shared_core_with_pending_stage0_extensions",
+  "status": "verified_shared_core",
   "crate_dir": "crates/flow-kernel-checked",
-  "scope": "Shared executable graph-slice, reachability-certificate, exclusion, and witness checker called by the ordinary compiler",
+  "scope": "Shared executable graph-slice, reachability-certificate, exclusion, witness, composed decision, transfer-algebra, byte-table interning, and bounded-work checker called by the ordinary compiler",
   "verified_obligation_count": 106,
   "obligations": {
     "FG-01": {
@@ -23,24 +23,24 @@
       "statement": "check_witness acceptance implies a finite derivation with the claimed source, final node, and final fact using exactly the recorded edges."
     },
     "FG-05": {
-      "status": "pending",
+      "status": "verified_shared_core",
       "statement": "Executable composed decide() and decide_rules() combining FG-01..04 over real sink roots (no fabricated slice roots), executable FG-03 probe exclusion, witness-to-probe compatible_spec verification, Lost/Unknown/Unseen gating, and fail-closed Incomplete."
     },
     "FG-06": {
-      "status": "pending",
+      "status": "verified_shared_core",
       "statement": "Transfer algebraic laws in flow-kernel-checked: Control stickiness, step-list composition, verified executable push_step/compact preserving transfer_spec semantics, and subsumption monotonicity of 12-segment Wrap widening."
     },
     "FG-07": {
-      "status": "pending",
+      "status": "verified_shared_core",
       "statement": "Certifying byte-table interning injectivity check (check_byte_table_injective) and per-invocation ghost work_spent bound proving budget::admits(..., limit) implies work_spent <= limit with Exhausted never implying acceptance."
     }
   },
   "production_integration": "unconditional_shared_checker_via_verified_bridge_with_C1_lowering",
-  "evidence": "Local Windows Verus 0.2026.11.02 verification passes 106 obligations (FG-01..04 verified; FG-05..07 implemented and Verus-verified locally, pending Stage 2 clean-context review round 2 before status promotion), seven negative mutations, and same-snapshot ordinary compiler builds.",
-  "reviews": "Two consecutive clean-context review/fix rounds complete for FG-01..04 and RH-05; Stage 2 FG-05..07 Round 1 review and remediation complete, pending Round 2.",
+  "evidence": "Local Windows release-hardening formal --target flow-kernel gate (Verus 0.2026.11.02, Rust 1.99.1, Z3 4.16.0) passed 106 obligations (FG-01..07), all 7 negative mutations + 3 anti-vacuity/trust/cfg controls, exact function-inventory match, same-snapshot release compiler build, and 16-case flow-evidence correspondence attesting all 9 checked source files; hosted CI gates remain separate.",
+  "reviews": "Two consecutive clean-context review/fix rounds complete for FG-01..04, RH-05, and Stage 2 FG-05..07 (Round 1 -> remediation -> Round 2 -> record.rs/correspondence.rs fix -> Round 3 PASS); reviews.md",
   "limitations": [
-    "FG-05..07 remain pending until Stage 2 Clean-Context Review Round 2 completes",
     "Not a graph-lowering proof (tracked separately under verification/flow-lower)",
+    "Pre-interning string-step compaction in src/flow_contract/lower.rs remains C1",
     "Not a JavaScript refinement proof or noninterference proof",
     "Not production security acceptance"
   ]

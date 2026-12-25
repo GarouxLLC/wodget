@@ -4,7 +4,7 @@
     "contracts":  "docs/contracts.md",
     "release_ledger":  "docs/releases/README.md",
     "verification":  "verification/README.md",
-    "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..04, FM-01..03; prospective pending FG-05..07, FM-04..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6 and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
+    "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..05; prospective pending FM-06..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6 and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
       "id": "STAGE-2-FORMAL-KERNELS",
