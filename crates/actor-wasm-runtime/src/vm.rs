@@ -12,7 +12,8 @@ use crate::{
         Action, BinaryOp, CONC_DROP, CONC_LATEST, CONC_QUEUE, CursorOptions, ERR_INVALID_TAG,
         ERR_JSON_PARSE, ERR_RUNTIME, EffectIntent, EventPayload, Expr, LIFE_SCOPE, MatchArm,
         MatchPattern, OP_MUTATION, OP_QUERY, OP_STREAM, POLICY_PREVENT_DEFAULT,
-        POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StyleParam, TypeSpec, UnaryOp, ZoneTable,
+        POLICY_STOP_PROPAGATION, Program, Resource, Stmt, StoreUpdateInput, StyleParam, TypeSpec,
+        UnaryOp, ZoneTable,
     },
     value::{
         CivilDateTime, FlatMap, FlatSet, IndexedMap, IndexedSet, MAX_LIST_ITEMS, MAX_SAFE_INT_F64,
@@ -4626,18 +4627,19 @@ impl Vm {
         Ok(())
     }
 
-    /// Delivers a broker-routed B06 data-store update into this VM without
-    /// emitting an outbound `RelayStoreWrite` (preventing echo loops).
-    pub fn deliver_store_update(
+    /// Validates and applies one broker-routed B06 store update directly to
+    /// `self.data_stores` without emitting `RelayStoreWrite` (zero echo) and
+    /// without flushing resources yet.
+    ///
+    /// Returns `Ok(Some((prev_val, prev_seq)))` when applied, `Ok(None)` when
+    /// skipped as an idempotent stale `relay_seq`, or `Err(code)` on failure.
+    fn apply_store_update_no_flush(
         &mut self,
         store: &str,
         field: &str,
         relay_seq: u32,
         value_json: &str,
-    ) -> Result<(), i32> {
-        if self.last_error.is_some() {
-            return Err(ERR_RUNTIME);
-        }
+    ) -> Result<Option<(Value, Option<u32>)>, i32> {
         if relay_seq == 0 {
             return Err(ERR_INVALID_TAG);
         }
@@ -4655,12 +4657,9 @@ impl Vm {
             .and_then(|fields| fields.get(field))
             .ok_or(ERR_INVALID_TAG)?;
         let seq_key = (store.to_owned(), field.to_owned());
-        if self
-            .last_store_relay_seq
-            .get(&seq_key)
-            .is_some_and(|&prev| relay_seq <= prev)
-        {
-            return Ok(());
+        let prev_seq = self.last_store_relay_seq.get(&seq_key).copied();
+        if prev_seq.is_some_and(|prev| relay_seq <= prev) {
+            return Ok(None);
         }
         let field_schema = self
             .program
@@ -4676,7 +4675,7 @@ impl Vm {
                     .and_then(|ft| ft.get(field_idx))
             });
         let parsed = if let Some(schema) = field_schema {
-            crate::value::parse_and_validate_json_with_profile(
+            parse_and_validate_json_with_profile(
                 self.program.value_profile,
                 value_json,
                 schema,
@@ -4703,9 +4702,11 @@ impl Vm {
             let _ = self.fail_counter_overflow();
             return Err(ERR_RUNTIME);
         };
-        if let Some(fields) = self.data_stores.get_mut(store) {
-            fields.insert(field.to_owned(), parsed);
-        }
+        let prev_val = self
+            .data_stores
+            .get_mut(store)
+            .and_then(|fields| fields.insert(field.to_owned(), parsed))
+            .expect("validated existing store field");
         self.last_store_relay_seq.insert(seq_key, relay_seq);
         self.state_commits_total = self.state_commits_total.saturating_add(1);
         self.global_revision = next_rev;
@@ -4714,11 +4715,102 @@ impl Vm {
                 actor.dirty = true;
             }
         }
-        self.flush_all_resources();
+        Ok(Some((prev_val, prev_seq)))
+    }
+
+    /// Delivers a broker-routed B06 data-store update into this VM without
+    /// emitting an outbound `RelayStoreWrite` (preventing echo loops).
+    pub fn deliver_store_update(
+        &mut self,
+        store: &str,
+        field: &str,
+        relay_seq: u32,
+        value_json: &str,
+    ) -> Result<(), i32> {
         if self.last_error.is_some() {
             return Err(ERR_RUNTIME);
         }
+        if self.isolated_actor_idx.is_none() {
+            return Err(ERR_INVALID_TAG);
+        }
+        if self
+            .apply_store_update_no_flush(store, field, relay_seq, value_json)?
+            .is_some()
+        {
+            self.flush_all_resources();
+            if self.last_error.is_some() {
+                return Err(ERR_RUNTIME);
+            }
+        }
         Ok(())
+    }
+
+    /// Atomically delivers a batch of broker-routed B06 data-store updates
+    /// into this isolated actor VM without emitting outbound `RelayStoreWrite`
+    /// effects. Reconciles dependent resources ONCE after all updates commit,
+    /// and rolls back every prior update in the batch if any update fails.
+    ///
+    /// Returns `Ok(any_applied)` or `Err(code)`.
+    pub fn deliver_store_update_batch(
+        &mut self,
+        updates: &[StoreUpdateInput],
+    ) -> Result<bool, i32> {
+        if self.last_error.is_some() {
+            return Err(ERR_RUNTIME);
+        }
+        if self.isolated_actor_idx.is_none() {
+            return Err(ERR_INVALID_TAG);
+        }
+        let orig_commits = self.state_commits_total;
+        let orig_global_rev = self.global_revision;
+        let orig_dirty: Vec<bool> = self.actors.iter().map(|a| a.dirty).collect();
+        let mut undo: Vec<(String, String, Value, Option<u32>)> = Vec::new();
+        let mut any_applied = false;
+
+        for upd in updates {
+            match self.apply_store_update_no_flush(
+                &upd.store,
+                &upd.field,
+                upd.relay_seq,
+                &upd.value_json,
+            ) {
+                Ok(Some((prev_val, prev_seq))) => {
+                    undo.push((upd.store.clone(), upd.field.clone(), prev_val, prev_seq));
+                    any_applied = true;
+                }
+                Ok(None) => {}
+                Err(code) => {
+                    for (store, field, prev_val, prev_seq) in undo.into_iter().rev() {
+                        if let Some(fields) = self.data_stores.get_mut(store.as_str()) {
+                            fields.insert(field.clone(), prev_val);
+                        }
+                        let seq_key = (store, field);
+                        match prev_seq {
+                            Some(s) => {
+                                self.last_store_relay_seq.insert(seq_key, s);
+                            }
+                            None => {
+                                self.last_store_relay_seq.remove(&seq_key);
+                            }
+                        }
+                    }
+                    self.state_commits_total = orig_commits;
+                    self.global_revision = orig_global_rev;
+                    for (actor, dirty) in self.actors.iter_mut().zip(orig_dirty) {
+                        actor.dirty = dirty;
+                    }
+                    return Err(code);
+                }
+            }
+        }
+
+        if any_applied {
+            self.flush_all_resources();
+            if self.last_error.is_some() {
+                return Err(ERR_RUNTIME);
+            }
+        }
+        Ok(any_applied)
     }
 
     /// Delivers a broker-routed B07 invalidation for `operation` to matching
