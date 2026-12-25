@@ -295,6 +295,16 @@ pub extern "C" fn broker_retire_actor(actor_idx: u32) -> i32 {
     with_broker(wire::ERR_REENTRANT, |broker| broker.retire_actor(actor_idx))
 }
 
+/// Resets the active relay session's per-drain pass counter to zero while
+/// preserving its lifetime monotonic `relay_seq`, retired-actor set, and
+/// flow-graph-verified routing tables (`AI-05` + `AI-06`).
+/// Writes `[1]` and returns `1` when a live relay session is active, or writes
+/// `[0]` and returns `0` if uninitialized or disposed.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_begin_relay_drain() -> i32 {
+    with_broker(wire::ERR_REENTRANT, |broker| broker.begin_relay_drain())
+}
+
 /// Routes a B06 store write through the active `CheckedRelayRouter`.
 /// Writes `[1, relay_seq: u32, count: u32, recipients: u32...]` and returns `1`
 /// when admitted, writes `[0]` and returns `0` when denied, or returns `< 0` on

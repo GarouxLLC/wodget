@@ -377,6 +377,26 @@ fn ai05_and_ai06_relay_routing_and_flow_graph_bridge() {
         )
         .is_none());
 
+    // Reset per-drain passes preserves lifetime relay_seq and allows routing again.
+    router.reset_drain_passes();
+    assert_eq!(router.relay_passes(), 0);
+    assert_eq!(router.relay_seq(), 2);
+    assert_eq!(router.max_relay_passes(), 2);
+    let (seq3, recipients3) = router
+        .route_store_write(
+            4,
+            &live,
+            &declared_writes,
+            &approved_writes,
+            &approved_reads,
+            &write,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(seq3, 3);
+    assert_eq!(recipients3, vec![2, 3]);
+
     // AI-06 relay table coverage check
     let e_store = RelayEdge {
         kind: RELAY_KIND_STORE,
@@ -626,6 +646,18 @@ fn ai06_checked_relay_router_rejects_uncovered_grant_tables_and_routes_covered()
     assert!(checked
         .route_invalidation(4, &live, 0, 7, 1, false)
         .is_none());
+
+    // Resetting per-drain passes restores the per-drain budget without resetting
+    // the lifetime monotonic `relay_seq` counter or altering routing tables.
+    checked.reset_drain_passes();
+    assert_eq!(checked.relay_passes(), 0);
+    assert_eq!(checked.relay_seq(), 2);
+    assert_eq!(checked.max_relay_passes(), 2);
+    let (seq3, recipients3) = checked.route_store_write(4, &live, &write, 0, 0).unwrap();
+    assert_eq!(seq3, 3);
+    assert_eq!(recipients3, vec![2, 3]);
+    assert_eq!(checked.relay_passes(), 1);
+    assert_eq!(checked.relay_seq(), 3);
 
     // App-pref grant coverage check (dual-approved writer + dual-approved grants sharing key_id).
     let pref_writer = AppPrefGrant {

@@ -190,6 +190,7 @@
                               "actor_broker_checked::relay::CheckedRelayRouter::relay_passes_view",
                               "actor_broker_checked::relay::CheckedRelayRouter::relay_seq",
                               "actor_broker_checked::relay::CheckedRelayRouter::relay_seq_view",
+                              "actor_broker_checked::relay::CheckedRelayRouter::reset_drain_passes",
                               "actor_broker_checked::relay::CheckedRelayRouter::route_invalidation",
                               "actor_broker_checked::relay::CheckedRelayRouter::route_store_write",
                               "actor_broker_checked::relay::contains_app_pref_grant",
@@ -220,6 +221,7 @@
                               "actor_broker_checked::relay::RelayRouter::relay_passes_view",
                               "actor_broker_checked::relay::RelayRouter::relay_seq",
                               "actor_broker_checked::relay::RelayRouter::relay_seq_view",
+                              "actor_broker_checked::relay::RelayRouter::reset_drain_passes",
                               "actor_broker_checked::relay::RelayRouter::route_invalidation",
                               "actor_broker_checked::relay::RelayRouter::route_store_write",
                               "actor_broker_checked::relay::route_store_write_recipients_spec",
@@ -407,5 +409,5 @@
                                "vstd::view::impl\u0026%9::deep_view",
                                "vstd::view::View::view"
                            ],
-    "minimum_verified_obligations":  215
+    "minimum_verified_obligations":  217
 }
