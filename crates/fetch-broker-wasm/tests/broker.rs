@@ -4084,7 +4084,8 @@ fn stage4_checked_relay_wire_hygiene_and_reset_isolation() {
     );
     assert!(broker.output().is_empty());
 
-    // Initialize fetch session AND relay session; verify `Broker::reset()` preserves relay_session.
+    // Initialize fetch session AND relay session; verify `reset()`, `init_bytes()`,
+    // `Observation::Disposed`, and malformed `init_relays_bytes()` all clear `relay_session` fail-closed.
     let g = grant(0);
     let fetch_init = wire::encode_init(1, 1, 10_000, &policy(g), &[get_plan()]);
     assert_eq!(broker.init_bytes(&fetch_init), 0);
@@ -4096,15 +4097,52 @@ fn stage4_checked_relay_wire_hygiene_and_reset_isolation() {
             .relay_seq,
         1
     );
+
+    // 1. `reset()` must clear relay_session.
     assert_eq!(broker.reset(), 0);
-    assert_eq!(broker.route_store_write_bytes(&sw_bytes), 1);
     assert_eq!(
-        unified::decode_route_store_write_output(broker.output())
-            .unwrap()
-            .relay_seq,
-        2,
-        "Broker::reset() must leave relay_session intact"
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "Broker::reset() must clear relay_session fail-closed"
     );
+
+    // 2. `init_bytes()` must clear relay_session.
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    assert_eq!(broker.init_bytes(&fetch_init), 0);
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "Broker::init_bytes() must clear prior relay_session"
+    );
+
+    // 3. `Observation::Disposed` must clear relay_session.
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    let (_, obs) = step_frame(&mut broker, &frame(Owner::Host, Command::Dispose));
+    assert_eq!(obs, Observation::Disposed);
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "Observation::Disposed must clear relay_session"
+    );
+    assert_eq!(
+        broker.route_invalidation_bytes(&inv_bytes),
+        wire::ERR_UNINITIALIZED
+    );
+
+    // 4. Malformed `init_relays_bytes()` must clear any prior active relay_session.
+    assert_eq!(broker.init_bytes(&fetch_init), 0);
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    assert_eq!(
+        broker.init_relays_bytes(&init_bytes[..init_bytes.len() - 1]),
+        wire::ERR_TRUNCATED
+    );
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "failed init_relays must not retain stale relay_session"
+    );
+    // Re-init cleanly before running the truncated/trailing matrix on route_* calls.
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
 
     // Truncated and trailing bytes for all three relay wire decoders.
     type DispatchFn = fn(&mut Broker, &[u8]) -> i32;
@@ -4137,6 +4175,9 @@ fn stage4_checked_relay_wire_hygiene_and_reset_isolation() {
             "{label} trailing"
         );
         assert!(broker.output().is_empty());
+        if label == "init_relays" {
+            assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+        }
     }
 
     // actor_count > MAX_VEC_LEN rejected with ERR_LIMIT_EXCEEDED (OOM-safe).
@@ -4156,6 +4197,7 @@ fn stage4_checked_relay_wire_hygiene_and_reset_isolation() {
     // Payload exceeding MAX_INPUT_BYTES -> ERR_LIMIT_EXCEEDED.
     let huge = vec![0u8; unified::MAX_INPUT_BYTES + 1];
     assert_eq!(broker.init_relays_bytes(&huge), wire::ERR_LIMIT_EXCEEDED);
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
     assert_eq!(
         broker.route_store_write_bytes(&huge),
         wire::ERR_LIMIT_EXCEEDED

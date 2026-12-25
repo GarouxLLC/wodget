@@ -66,7 +66,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
 
   function clearDragVisuals(sourceActor) {
     if (!Number.isInteger(sourceActor) || sourceActor < 0) return;
-    for (const n of nodes.values()) {
+    for (const n of actorNodesMap(sourceActor).values()) {
       if (n.nodeType === 1 && nodeActorIdx(n) === sourceActor) {
         n.removeAttribute('data-dragging');
         n.removeAttribute('data-drag-over');
@@ -133,13 +133,23 @@ pub(super) const MOUNT_DRAG: &str = r#"
     clearDragVisuals(s.sourceActor);
   }
 
-  function dispatchDragDrop(srcId, tgtId) {
+  function dispatchDragDrop(srcId, tgtId, actorIdx = null) {
     cancelDragSession();
+    const ex = getActorExports(actorIdx);
+    if (!ex) return;
     const w = new BW(16);
     w.u8(1); w.u32(srcId); w.u32(tgtId);
-    const r = callWasm(actorEx, 'actor', 'actor_dispatch_event', w.out());
-    stats.eventCount += 1;
-    if (r.rc >= 0) applyFrame(r.out);
+    try {
+      const r = callWasm(ex, 'actor', 'actor_dispatch_event', w.out());
+      stats.eventCount += 1;
+      if (r.rc >= 0) applyFrame(r.out, null, false, isPerActor ? actorIdx : null);
+    } catch (err) {
+      if (isPerActor && actorIdx !== null && actorIdx !== undefined) {
+        isolateActorFault(actorIdx, 'actor_dispatch_event', String(err && err.message || err));
+      } else {
+        throw err;
+      }
+    }
   }
 
   function activateDragVisuals(session) {
@@ -240,7 +250,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
         if (dragSession !== session || up.pointerId !== session.pointerId) return;
         if (!session.active) { cancelDragSession(); return; }
         const hit = hitTestDragTarget(session, up.clientX, up.clientY) || session.targetEl;
-        if (hit && hit._wid && nodeActorIdx(hit) === session.sourceActor) dispatchDragDrop(session.srcId, hit._wid);
+        if (hit && hit._wid && nodeActorIdx(hit) === session.sourceActor) dispatchDragDrop(session.srcId, hit._wid, session.sourceActor);
         else cancelDragSession();
       }, sig);
       el.addEventListener('pointercancel', (ce) => {
@@ -299,14 +309,14 @@ pub(super) const MOUNT_DRAG: &str = r#"
         dragSession = session;
         activateDragVisuals(session);
         setDragTargetOver(session, allTargets[0]);
-      } else if (dragSession && dragSession.keyboard && dragSession.srcId === id && /^(Arrow(Down|Right|Up|Left)|Enter| |Escape)$/.test(e.key)) {
+      } else if (dragSession && dragSession.keyboard && dragSession.srcId === id && dragSession.sourceEl === el && /^(Arrow(Down|Right|Up|Left)|Enter| |Escape)$/.test(e.key)) {
         e.preventDefault();
         stats.syncPreventCount += 1;
         if (e.key === 'Escape') {
           cancelDragSession();
         } else if (e.key === 'Enter' || e.key === ' ') {
           const tgt = dragSession.targetEl;
-          if (tgt && tgt._wid && nodeActorIdx(tgt) === dragSession.sourceActor) dispatchDragDrop(dragSession.srcId, tgt._wid);
+          if (tgt && tgt._wid && nodeActorIdx(tgt) === dragSession.sourceActor) dispatchDragDrop(dragSession.srcId, tgt._wid, dragSession.sourceActor);
           else cancelDragSession();
         } else if (dragSession.targets.length) {
           const delta = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : -1;

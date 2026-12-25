@@ -76,6 +76,34 @@ pub trait ActorEngine {
     /// Disposes all actors and releases session state (`actor_dispose`),
     /// returning `(rc, wfrm_frame_bytes)`.
     fn dispose(&mut self) -> (i32, Vec<u8>);
+
+    /// Configures isolated single-actor execution stamped with global `actor_idx`
+    /// (`actor_set_isolated_actor`).
+    fn set_isolated_actor(&mut self, _actor_idx: u32) -> i32 {
+        0
+    }
+
+    /// Loads `WIR1` program bytes scoped to a single isolated actor `actor_idx`
+    /// (`actor_load_program_for_actor`).
+    fn load_program_for_actor(&mut self, wir_bytes: &[u8], actor_idx: u32) -> i32 {
+        let rc = self.load_program(wir_bytes);
+        if rc < 0 {
+            return rc;
+        }
+        self.set_isolated_actor(actor_idx)
+    }
+
+    /// Delivers a broker-admitted B06 shared-store update (`actor_deliver_store_update`),
+    /// returning `(rc, wsrm_frame_bytes)`.
+    fn deliver_store_update(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
+        (ERR_BAD_INPUT_LEN, Vec::new())
+    }
+
+    /// Delivers a broker-admitted B07 query invalidation (`actor_deliver_invalidation`),
+    /// returning `(rc, wsrm_frame_bytes)`.
+    fn deliver_invalidation(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
+        (ERR_BAD_INPUT_LEN, Vec::new())
+    }
 }
 
 /// Byte-oriented security broker engine mirroring the `fetch-broker-wasm`
@@ -92,6 +120,31 @@ pub trait BrokerEngine {
     /// Advances the mediation state machine by one `Frame` (`broker_step`),
     /// returning `(observation_tag_or_err, encoded_observation_bytes)`.
     fn step(&mut self, payload: &[u8]) -> (i32, Vec<u8>);
+
+    /// Initializes stateful flow-graph-checked relay routing (`broker_init_relays`,
+    /// `AI-05`/`AI-06`). Returns `1` if covered, `0` if uncovered (fail-closed),
+    /// or `< 0` on wire error.
+    fn init_relays(&mut self, _payload: &[u8]) -> i32 {
+        1
+    }
+
+    /// Marks `actor_idx` retired in the active relay session (`broker_retire_actor`).
+    /// Returns `1` on success, `0` if out of range, or `< 0` on error.
+    fn retire_actor(&mut self, _actor_idx: u32) -> i32 {
+        1
+    }
+
+    /// Routes a B06 shared-store write (`broker_route_store_write`), returning
+    /// `(rc, encoded_route_store_write_output)`.
+    fn route_store_write(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
+        (0, vec![0])
+    }
+
+    /// Routes a B07 query invalidation (`broker_route_invalidation`), returning
+    /// `(rc, encoded_route_invalidation_output)`.
+    fn route_invalidation(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
+        (0, vec![0])
+    }
 }
 
 /// Fresh per-request in-process [`ActorEngine`] owning an isolated
@@ -190,6 +243,37 @@ impl ActorEngine for InProcessActorEngine {
         let rc = self.runtime.dispose();
         (rc, self.runtime.output().to_vec())
     }
+
+    fn set_isolated_actor(&mut self, actor_idx: u32) -> i32 {
+        self.runtime.set_isolated_actor(actor_idx)
+    }
+
+    fn load_program_for_actor(&mut self, wir_bytes: &[u8], actor_idx: u32) -> i32 {
+        let len = match self.runtime.set_input_bytes(wir_bytes) {
+            Ok(len) => len,
+            Err(code) => return code,
+        };
+        self.runtime
+            .load_program_for_actor_from_input(len, actor_idx)
+    }
+
+    fn deliver_store_update(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        let len = match self.runtime.set_input_bytes(payload) {
+            Ok(len) => len,
+            Err(code) => return (code, Vec::new()),
+        };
+        let rc = self.runtime.deliver_store_update_from_input(len);
+        (rc, self.runtime.output().to_vec())
+    }
+
+    fn deliver_invalidation(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        let len = match self.runtime.set_input_bytes(payload) {
+            Ok(len) => len,
+            Err(code) => return (code, Vec::new()),
+        };
+        let rc = self.runtime.deliver_invalidation_from_input(len);
+        (rc, self.runtime.output().to_vec())
+    }
 }
 
 /// Fresh per-request in-process [`BrokerEngine`] owning an isolated
@@ -241,6 +325,33 @@ impl BrokerEngine for InProcessBrokerEngine {
             return (ERR_BAD_INPUT_LEN, Vec::new());
         }
         let rc = self.broker.step_bytes(payload);
+        (rc, self.broker.output().to_vec())
+    }
+
+    fn init_relays(&mut self, payload: &[u8]) -> i32 {
+        if payload.len() > fetch_broker_wasm::wire::MAX_INPUT_BYTES {
+            return ERR_BAD_INPUT_LEN;
+        }
+        self.broker.init_relays_bytes(payload)
+    }
+
+    fn retire_actor(&mut self, actor_idx: u32) -> i32 {
+        self.broker.retire_actor(actor_idx as usize)
+    }
+
+    fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        if payload.len() > fetch_broker_wasm::wire::MAX_INPUT_BYTES {
+            return (ERR_BAD_INPUT_LEN, Vec::new());
+        }
+        let rc = self.broker.route_store_write_bytes(payload);
+        (rc, self.broker.output().to_vec())
+    }
+
+    fn route_invalidation(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        if payload.len() > fetch_broker_wasm::wire::MAX_INPUT_BYTES {
+            return (ERR_BAD_INPUT_LEN, Vec::new());
+        }
+        let rc = self.broker.route_invalidation_bytes(payload);
         (rc, self.broker.output().to_vec())
     }
 }

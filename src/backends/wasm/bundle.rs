@@ -502,7 +502,7 @@ fn emit_bundle_scoped(
             &options.base,
             &derived.origins,
             &derived.img_origins,
-            Some("app.wir"),
+            (!options.per_actor_isolation).then_some("app.wir"),
         )
     });
 
@@ -989,6 +989,7 @@ app "PerActorIsolationBundle" {
   headless actor bg_worker {
     reads Shared;
     state worker_secret: text = "WORKER_ACTOR_PRIVATE_STATE";
+    derive seen_filter: text = Shared.filter;
   }
 }
 "#;
@@ -1081,7 +1082,7 @@ app "PerActorIsolationBundle" {
             assert_eq!(&bytes[0..4], WIR_MAGIC);
             assert_eq!(
                 u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-                ir_encode::WIR_LAYOUT_VERSION
+                ir_encode::WIR_STORE_SCHEMA_VERSION
             );
             let art = isolated
                 .manifest

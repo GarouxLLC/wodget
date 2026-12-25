@@ -469,6 +469,7 @@ impl Runtime {
                 .vdom
                 .try_hydrate_all(&mut session.vm)
                 .map_err(|_| ERR_RUNTIME)?;
+            session.vm.reset_relay_seq_epoch();
             session.hydrating = false;
             session.ssr_mode = false;
             session.mounted = true;
@@ -637,7 +638,10 @@ impl Runtime {
                 session.vdom.set_last_error("COUNTER_OVERFLOW".to_owned());
                 return ERR_RUNTIME;
             }
-            match Arc::make_mut(&mut session.vm.docs).handle_call_json(_raw_json) {
+            let expected_actor = session.vm.isolated_actor().map(|a| a as usize);
+            match Arc::make_mut(&mut session.vm.docs)
+                .handle_call_json_for_actor(_raw_json, expected_actor)
+            {
                 Ok(resp) => {
                     session.vm.bump_global_revision();
                     if let Some(err) = session.vm.take_last_error() {

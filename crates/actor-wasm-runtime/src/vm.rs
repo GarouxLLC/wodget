@@ -346,6 +346,8 @@ pub struct Vm {
     pub effects_emitted_total: u32,
     pub global_revision: u64,
     pub isolated_actor_idx: Option<u32>,
+    pub last_store_relay_seq: FlatMap<(String, String), u32>,
+    pub last_inv_relay_seq: FlatMap<String, u32>,
     pub last_error: Option<String>,
     #[cfg(feature = "doc-engine")]
     pub docs: Arc<DocEngine>,
@@ -426,6 +428,8 @@ impl Vm {
             effects_emitted_total: 0,
             global_revision: 1,
             isolated_actor_idx: None,
+            last_store_relay_seq: FlatMap::new(),
+            last_inv_relay_seq: FlatMap::new(),
             last_error: init_error,
             #[cfg(feature = "doc-engine")]
             docs: Arc::new(DocEngine::new()),
@@ -4445,7 +4449,7 @@ impl Vm {
                 }
                 match self.eval_expr_fresh(actor_idx, &argument, &exec.locals, None, "") {
                     Ok(val) => {
-                        self.write_data_store(&store, &field, val)?;
+                        self.write_data_store(&capability, &store, &field, val)?;
                     }
                     Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                     Err(_) => {}
@@ -4481,7 +4485,7 @@ impl Vm {
                         exec.locals.truncate(saved);
                         match next_val {
                             Ok(val) => {
-                                self.write_data_store(&store, &field, val)?;
+                                self.write_data_store(&capability, &store, &field, val)?;
                             }
                             Err(e) if is_fatal_runtime_error(&e) => return Err(e),
                             Err(_) => {}
@@ -4574,7 +4578,21 @@ impl Vm {
         self.mark_actor_mutated(actor_idx);
     }
 
-    fn write_data_store(&mut self, store: &str, field: &str, val: Value) -> Result<(), String> {
+    /// Resets per-channel relay sequence watermarks when transitioning from
+    /// SSR hydration replay (server broker epoch) to live client execution
+    /// (fresh client broker epoch starting at `relay_seq = 1`).
+    pub fn reset_relay_seq_epoch(&mut self) {
+        self.last_store_relay_seq.clear();
+        self.last_inv_relay_seq.clear();
+    }
+
+    fn write_data_store(
+        &mut self,
+        capability: &str,
+        store: &str,
+        field: &str,
+        val: Value,
+    ) -> Result<(), String> {
         let next_rev = self
             .global_revision
             .checked_add(1)
@@ -4599,6 +4617,7 @@ impl Vm {
         if let (Some(global_idx), Some(value_json)) = (self.isolated_actor_idx, relay_json) {
             self.push_effect(EffectIntent::RelayStoreWrite {
                 actor_idx: global_idx,
+                capability: capability.to_owned(),
                 store: store.to_owned(),
                 field: field.to_owned(),
                 value_json,
@@ -4616,9 +4635,11 @@ impl Vm {
         relay_seq: u32,
         value_json: &str,
     ) -> Result<(), i32> {
-        let _ = relay_seq;
         if self.last_error.is_some() {
             return Err(ERR_RUNTIME);
+        }
+        if relay_seq == 0 {
+            return Err(ERR_INVALID_TAG);
         }
         let reads_store = self
             .program
@@ -4633,19 +4654,51 @@ impl Vm {
             .get(store)
             .and_then(|fields| fields.get(field))
             .ok_or(ERR_INVALID_TAG)?;
-        let initial = self
+        let seq_key = (store.to_owned(), field.to_owned());
+        if self
+            .last_store_relay_seq
+            .get(&seq_key)
+            .is_some_and(|&prev| relay_seq <= prev)
+        {
+            return Ok(());
+        }
+        let field_schema = self
             .program
             .data_stores
             .iter()
-            .find(|ds| ds.name == store)
-            .and_then(|ds| ds.fields.iter().find(|(k, _)| k == field).map(|(_, v)| v))
-            .unwrap_or(existing);
-
-        let parsed = parse_json_with_profile(self.program.value_profile, value_json)
-            .map_err(|_| ERR_JSON_PARSE)?;
-        if !is_store_value_kind_compatible(initial, existing, &parsed) {
-            return Err(ERR_JSON_PARSE);
-        }
+            .enumerate()
+            .find(|(_, ds)| ds.name == store)
+            .and_then(|(store_idx, ds)| {
+                let field_idx = ds.fields.iter().position(|(k, _)| k == field)?;
+                self.program
+                    .store_field_types
+                    .get(store_idx)
+                    .and_then(|ft| ft.get(field_idx))
+            });
+        let parsed = if let Some(schema) = field_schema {
+            crate::value::parse_and_validate_json_with_profile(
+                self.program.value_profile,
+                value_json,
+                schema,
+                &self.program.scalars,
+                &self.program.type_table,
+            )
+            .map_err(|_| ERR_JSON_PARSE)?
+        } else {
+            let initial = self
+                .program
+                .data_stores
+                .iter()
+                .find(|ds| ds.name == store)
+                .and_then(|ds| ds.fields.iter().find(|(k, _)| k == field).map(|(_, v)| v))
+                .unwrap_or(existing);
+            let parsed = parse_json_with_profile(self.program.value_profile, value_json)
+                .map_err(|_| ERR_JSON_PARSE)?;
+            if !is_store_value_kind_compatible(initial, existing, &parsed) {
+                return Err(ERR_JSON_PARSE);
+            }
+            parsed
+        };
         let Some(next_rev) = self.global_revision.checked_add(1) else {
             let _ = self.fail_counter_overflow();
             return Err(ERR_RUNTIME);
@@ -4653,6 +4706,7 @@ impl Vm {
         if let Some(fields) = self.data_stores.get_mut(store) {
             fields.insert(field.to_owned(), parsed);
         }
+        self.last_store_relay_seq.insert(seq_key, relay_seq);
         self.state_commits_total = self.state_commits_total.saturating_add(1);
         self.global_revision = next_rev;
         for (idx, actor) in self.actors.iter_mut().enumerate() {
@@ -4675,9 +4729,19 @@ impl Vm {
         relay_seq: u32,
         is_late: bool,
     ) -> Result<(), i32> {
-        let _ = (relay_seq, is_late);
+        let _ = is_late;
         if self.last_error.is_some() {
             return Err(ERR_RUNTIME);
+        }
+        if relay_seq == 0 {
+            return Err(ERR_INVALID_TAG);
+        }
+        if self
+            .last_inv_relay_seq
+            .get(operation)
+            .is_some_and(|&prev| relay_seq <= prev)
+        {
+            return Ok(());
         }
         let program = Arc::clone(&self.program);
         for actor_idx in 0..self.actors.len() {
@@ -4715,6 +4779,8 @@ impl Vm {
                 any_mutated = true;
             }
         }
+        self.last_inv_relay_seq
+            .insert(operation.to_owned(), relay_seq);
         if any_mutated && self.last_error.is_none() {
             self.flush_all_resources();
         }
@@ -5369,7 +5435,9 @@ impl Vm {
             };
             if matches {
                 for t in targets {
-                    invalidated_ops.insert(t.clone());
+                    if !t.is_empty() {
+                        invalidated_ops.insert(t.clone());
+                    }
                 }
                 if self.isolated_actor_idx.is_some()
                     && !targets.is_empty()
@@ -5379,7 +5447,7 @@ impl Vm {
                 }
             }
         }
-        if invalidated_ops.is_empty() {
+        if invalidated_ops.is_empty() && matched_when_tags.is_empty() {
             return;
         }
         // Pre-check EVERY matching resource `invalidation` counter and actor `revision`

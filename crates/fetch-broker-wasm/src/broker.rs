@@ -85,6 +85,7 @@ impl Broker {
 
     pub fn reset(&mut self) -> i32 {
         self.output.clear();
+        self.relay_session = None;
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
@@ -100,6 +101,7 @@ impl Broker {
 
     pub fn init_bytes_with_mode(&mut self, bytes: &[u8], query_only: bool) -> i32 {
         self.output.clear();
+        self.relay_session = None;
         let config = match wire::decode_init(bytes) {
             Ok(c) => c,
             Err(code) => return code,
@@ -168,14 +170,19 @@ impl Broker {
             self.output.clear();
             return status.err().unwrap_or(ERR_LIMIT_EXCEEDED);
         };
+        let mut disposed = false;
         match obs {
             Observation::Replaced => {
                 session.current_generation = session.current_generation.saturating_add(1);
             }
             Observation::Disposed => {
                 session.alive = false;
+                disposed = true;
             }
             _ => {}
+        }
+        if disposed {
+            self.relay_session = None;
         }
         if let Err(code) = status {
             self.output.clear();
@@ -453,6 +460,7 @@ impl Broker {
 
     pub fn init_relays_bytes(&mut self, bytes: &[u8]) -> i32 {
         self.output.clear();
+        self.relay_session = None;
         let input = match unified::decode_init_relays(bytes) {
             Ok(v) => v,
             Err(code) => return code,
@@ -462,6 +470,7 @@ impl Broker {
 
     pub fn init_relays_from_input(&mut self, len: usize) -> i32 {
         self.output.clear();
+        self.relay_session = None;
         let bytes = match self.input_slice(len) {
             Ok(s) => s,
             Err(code) => return code,

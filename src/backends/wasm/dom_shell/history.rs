@@ -120,13 +120,33 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
     return true;
   }
 
+  function registerReplayHistoryWatcher(ef, entry) {
+    const replayHostOp = config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, ef.op)
+      ? config.host_ops[ef.op]
+      : null;
+    const replayHostOpAllowed = actorAllowedHostOps(ef.actor).includes(ef.op);
+    if (entry.kind === 'ok' && replayHostOp && replayHostOp.adapter === 'history_watch' && replayHostOpAllowed) {
+      historyWatchers.set(ef.id, { op: ef.op, cfg: replayHostOp.configuration || {} });
+      markShellEffectPersistent(ef.id);
+    }
+  }
+
+  function clearActorHistoryWatchers(actorIdx) {
+    for (const id of Array.from(historyWatchers.keys())) {
+      const meta = shellEffectMeta.get(id);
+      if (meta && meta.actorIdx === actorIdx) {
+        historyWatchers.delete(id);
+      }
+    }
+  }
+
   function syncRouteHref(el) {
     const op = el.dataset.routeOp;
     const arg = el.dataset.routeArg;
     if (!el._routeClickBound && op) {
       el._routeClickBound = true;
       el.addEventListener('click', (e) => {
-        if (listeners.has(`${el._wid}:click`)) return;
+        if (actorListenersMap(nodeActorIdx(el)).has(`${el._wid}:click`)) return;
         const clickOp = el.dataset.routeOp;
         if (!clickOp) return;
         e.preventDefault();
@@ -194,6 +214,7 @@ pub(super) const HOST_VIEW_NAVIGATION_GUARD: &str = r#"
 pub(super) const HOST_OP_HISTORY: &str = r#"
     if (adapter === 'history_watch') {
       historyWatchers.set(ef.id, { op: ef.op, cfg });
+      markShellEffectPersistent(ef.id);
       const loc = historyApi.location();
       deliverJson(ef.id, parseRouteUrl(cfg, loc.pathname, loc.search));
       return;

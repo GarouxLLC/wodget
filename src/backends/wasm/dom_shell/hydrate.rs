@@ -237,7 +237,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     rec.steps += 1;
     let remaining = 0;
     try {
-      remaining = preHydrateJournal.replayPendingEdits(rootEl, listeners, rec.focus);
+      remaining = preHydrateJournal.replayPendingEdits(rootEl, getAllListeners(), rec.focus);
     } finally {
       rec.active = false;
     }
@@ -268,6 +268,23 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const freshInst = await WebAssembly.instantiate(actorLoaded.mod, makeWasiImports(() => aMem, null));
     actorEx = freshInst.exports;
     aMem = actorEx.memory;
+  }
+
+  async function resetActorSlot(slot) {
+    slot.mem = null;
+    const freshInst = await WebAssembly.instantiate(slot.mod, makeWasiImports(() => slot.mem, null));
+    slot.ex = freshInst.exports;
+    slot.mem = slot.ex.memory;
+    slot.faulted = false;
+    slot.hydrating = false;
+    slot.storeRelaySeqOffset = 0;
+    slot.capFlags = typeof slot.ex.actor_capabilities_flags === 'function'
+      ? (slot.ex.actor_capabilities_flags() >>> 0)
+      : 1;
+    if (slot.idx === 0) {
+      actorEx = slot.ex;
+      aMem = slot.mem;
+    }
   }
 
   function flushSwaps() {
@@ -324,13 +341,20 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     preHydrateJournal.cleanupIfDone();
   }
 
+  function replayPrefixMatches(el, domPrefix) {
+    const p = el.getAttribute('data-wodget-prefix') || '';
+    if (p) return Boolean(domPrefix) && p === domPrefix;
+    return !domPrefix || (typeof document !== 'undefined' && rootEl === document.getElementById('app'));
+  }
+
   function clearReplayScripts(domPrefix) {
     if (typeof document === 'undefined') return;
     for (const scriptEl of document.querySelectorAll('script[type="application/json"][data-wodget-replay], script[type="application/wodget-replay+json"]')) {
       const tag = scriptEl.getAttribute('data-wodget-replay') || '';
-      const matches = domPrefix
-        ? (tag === domPrefix)
-        : (!tag || tag === 'true');
+      const isPerActorTag = /^a\d+$/.test(tag);
+      const matches = isPerActorTag
+        ? replayPrefixMatches(scriptEl, domPrefix)
+        : (domPrefix ? (tag === domPrefix) : (!tag || tag === 'true'));
       if (matches) scriptEl.remove();
     }
   }
@@ -376,7 +400,85 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     return entries;
   }
 
-  function decodeHydrateEffects(bytes) {
+  function seedLiveStoreSnapshot(store, field, relaySeq, valueJson) {
+    if (typeof store !== 'string' || typeof field !== 'string' || typeof valueJson !== 'string') return;
+    const key = `${store}.${field}`;
+    const seq = Number.isInteger(Number(relaySeq)) ? Number(relaySeq) : 0;
+    const prev = liveStoreSnapshots.get(key);
+    if (!prev || seq >= prev.relaySeq) {
+      liveStoreSnapshots.set(key, { store, field, relaySeq: seq, valueJson });
+    }
+  }
+
+  function collectActorReplayBlock(actorIdx, domPrefix) {
+    const block = { entries: [], storeUpdates: [], storeRevisions: {} };
+    if (typeof document === 'undefined') return block;
+    const expectedTag = `a${actorIdx}`;
+    for (const scriptEl of document.querySelectorAll(`script[type="application/json"][data-wodget-replay="${expectedTag}"], script[type="application/wodget-replay+json"][data-wodget-replay="${expectedTag}"]`)) {
+      if (!replayPrefixMatches(scriptEl, domPrefix)) continue;
+      const raw = scriptEl.textContent || '';
+      if (!raw.trim()) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        recordError('hydrate_replay_parse', String(err && err.message || err));
+        throw new HydrationMismatchError(`invalid per-actor replay JSON for a${actorIdx}`);
+      }
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== 'object') continue;
+          if (item.kind === 'store_update') {
+            block.storeUpdates.push(item);
+            if (isStoreApprovedForActor(actorIdx, item.store)) {
+              seedLiveStoreSnapshot(item.store, item.field, item.relay_seq, item.value_json);
+            }
+          } else {
+            block.entries.push(item);
+          }
+        }
+      } else if (parsed && typeof parsed === 'object') {
+        if (parsed.actor_idx !== undefined && parsed.actor_idx !== actorIdx) {
+          throw new HydrationMismatchError(`per-actor replay actor_idx mismatch: expected ${actorIdx}, got ${parsed.actor_idx}`);
+        }
+        if (Array.isArray(parsed.store_updates)) {
+          for (const su of parsed.store_updates) {
+            if (!su || typeof su !== 'object') continue;
+            block.storeUpdates.push(su);
+            if (isStoreApprovedForActor(actorIdx, su.store)) {
+              seedLiveStoreSnapshot(su.store, su.field, su.relay_seq, su.value_json);
+            }
+          }
+        }
+        if (parsed.store_revisions && typeof parsed.store_revisions === 'object') {
+          for (const [k, rev] of Object.entries(parsed.store_revisions)) {
+            const rNum = Number(rev);
+            if (Number.isInteger(rNum)) {
+              block.storeRevisions[k] = rNum;
+              const existing = liveStoreSnapshots.get(k);
+              if (existing && rNum > existing.relaySeq) existing.relaySeq = rNum;
+            }
+          }
+        }
+        if (Array.isArray(parsed.entries)) {
+          for (const item of parsed.entries) {
+            if (!item || typeof item !== 'object') continue;
+            if (item.kind === 'store_update') {
+              block.entries.push(item);
+              if (isStoreApprovedForActor(actorIdx, item.store)) {
+                seedLiveStoreSnapshot(item.store, item.field, item.relay_seq, item.value_json);
+              }
+            } else {
+              block.entries.push(item);
+            }
+          }
+        }
+      }
+    }
+    return block;
+  }
+
+  function decodeHydrateEffects(bytes, ownerIdx = null) {
     const r = new BR(bytes);
     if (r.u32() !== WFRM) throw new Error('bad actor response frame magic');
     const pCount = r.u32();
@@ -387,21 +489,38 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
     const effects = [];
     for (let i = 0; i < eCount; i++) {
       const ek = r.u8v();
-      if (ek === 1) effects.push({ k: 1, id: r.u32(), actor: r.u32(), opKind: r.u8v(), op: r.str(), body: r.str() });
-      else if (ek === 2) effects.push({ k: 2, id: r.u32() });
-      else if (ek === 3) effects.push({ k: 3, id: r.u32(), ms: r.u32() });
+      if (ek === 1) {
+        const rawId = r.u32(), rawActor = r.u32(), opKind = r.u8v(), op = r.str(), body = r.str();
+        const actor = (isPerActor && ownerIdx !== null) ? ownerIdx : rawActor;
+        const id = (isPerActor && ownerIdx !== null) ? allocShellEffectId(ownerIdx, rawId, opKind === 2) : rawId;
+        effects.push({ k: 1, id, localId: rawId, actor, opKind, op, body });
+      } else if (ek === 2) {
+        const rawId = r.u32();
+        const id = (isPerActor && ownerIdx !== null) ? lookupShellEffectForCancel(ownerIdx, rawId) : rawId;
+        effects.push({ k: 2, id, localId: rawId, actor: ownerIdx });
+      } else if (ek === 3) {
+        const rawId = r.u32(), ms = r.u32();
+        const id = (isPerActor && ownerIdx !== null) ? allocShellEffectId(ownerIdx, rawId, false) : rawId;
+        effects.push({ k: 3, id, localId: rawId, actor: ownerIdx, ms });
+      } else if (ek === 4) {
+        // P9: Suppress/discard outbound EFFECT_RELAY_STORE during hydration prepare/replay.
+        r.u32(); r.str(); r.str(); r.str(); r.str();
+      } else if (ek === 5) {
+        // P9: Suppress/discard outbound EFFECT_RELAY_INVALIDATE during hydration prepare/replay.
+        r.u32(); r.str(); const hasWhen = r.u8v(); if (hasWhen) r.str();
+      }
     }
     for (let i = 0; i < 7; i++) stats.telemetry[i] = r.u32();
     return effects;
   }
 
-  function deliverReplayEntry(effectId, entry) {
+  function deliverReplayEntryForActor(ex, effectId, entry) {
     if (entry.kind === 'ok') {
       const text = typeof entry.payload === 'string' ? entry.payload : JSON.stringify(entry.payload ?? null);
       const dw = new BW(text.length + 16);
       dw.u32(effectId);
       dw.str(text);
-      return callWasm(actorEx, 'actor', 'actor_deliver_response', dw.out());
+      return callWasm(ex, 'actor', 'actor_deliver_response', dw.out());
     }
     if (entry.kind === 'tagged') {
       const tagStr = String(entry.variant ?? '');
@@ -410,7 +529,7 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       dw.u32(effectId);
       dw.str(tagStr);
       dw.str(text);
-      return callWasm(actorEx, 'actor', 'actor_deliver_tagged_response', dw.out());
+      return callWasm(ex, 'actor', 'actor_deliver_tagged_response', dw.out());
     }
     if (entry.kind === 'error') {
       const code = String(entry.code ?? 'unavailable');
@@ -419,12 +538,253 @@ pub(super) const MOUNT_HYDRATE_OPEN: &str = r#"
       dw.u32(effectId);
       dw.str(code);
       dw.str(msg);
-      return callWasm(actorEx, 'actor', 'actor_deliver_error', dw.out());
+      return callWasm(ex, 'actor', 'actor_deliver_error', dw.out());
     }
     return null;
   }
 
+  function deliverReplayEntry(effectId, entry) {
+    return deliverReplayEntryForActor(actorEx, effectId, entry);
+  }
+
+  function deliverStoreUpdateToSlot(slot, store, field, relaySeq, valueJson) {
+    if (!slot || !slot.ex || typeof slot.ex.actor_deliver_store_update !== 'function') return null;
+    const uw = new BW(store.length + field.length + valueJson.length + 24);
+    uw.str(store);
+    uw.str(field);
+    uw.u32(relaySeq >>> 0);
+    uw.str(valueJson);
+    return callWasm(slot.ex, 'actor', 'actor_deliver_store_update', uw.out());
+  }
+
+  function resetActorDomSlots(actorIdx) {
+    const slot = actorSlots[actorIdx];
+    if (slot) {
+      for (const hv of slot.hostViews.values()) { try { hv.inst.dispose(); } catch {} }
+      slot.hostViews.clear();
+      slot.listeners.clear();
+      slot.nodes.clear();
+    }
+    clearActorEffects(actorIdx);
+    const ownedDeclaredSlots = [];
+    for (const [sId, owner] of slotOwners.entries()) {
+      if (owner === actorIdx) ownedDeclaredSlots.push(sId);
+    }
+    const handled = new Set();
+    for (const sId of ownedDeclaredSlots) {
+      let sEl = hostSurfaceSlots.get(sId) || layoutSlots.get(sId) || null;
+      if (!sEl && rootEl && typeof rootEl.querySelectorAll === 'function') {
+        for (const cand of rootEl.querySelectorAll(`[data-wodget-slot="${sId}"]`)) {
+          if (hasSlotAncestorWithin(cand, rootEl)) continue;
+          sEl = cand;
+          break;
+        }
+      }
+      if (sEl) {
+        handled.add(sEl);
+        try { sEl.replaceChildren(); } catch {}
+        delete sEl._actorIdx;
+        delete sEl._isActorRoot;
+        delete sEl._slotId;
+        if (!hostSurfaceSlots.has(sId)) layoutSlots.set(sId, sEl);
+      }
+    }
+    const prevRoots = actorRoots.get(actorIdx);
+    if (prevRoots) {
+      for (const rEl of prevRoots) {
+        if (handled.has(rEl)) continue;
+        handled.add(rEl);
+        try { rEl.replaceChildren(); } catch {}
+        delete rEl._actorIdx;
+        delete rEl._isActorRoot;
+        delete rEl._slotId;
+        if (rEl.parentNode === rootEl && !hostSurfaceElements.has(rEl)) {
+          try { rootEl.removeChild(rEl); } catch {}
+        }
+      }
+    }
+    if (rootEl && rootEl.children) {
+      const defaultSlotName = `a${actorIdx}`;
+      for (const cand of Array.from(rootEl.children)) {
+        if (handled.has(cand)) continue;
+        if (cand.getAttribute && cand.getAttribute('data-wodget-slot') === defaultSlotName) {
+          handled.add(cand);
+          try { rootEl.removeChild(cand); } catch {}
+        }
+      }
+    }
+    actorRoots.delete(actorIdx);
+  }
+
+  async function hydrateSsrPerActor() {
+    flushSwaps();
+    const savedFocus = preHydrateJournal.captureFocus(rootEl);
+    const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
+    const replayBlocks = new Array(actorSlots.length);
+    const parseErrors = new Array(actorSlots.length);
+    for (let r = 0; r < actorSlots.length; r++) {
+      try {
+        replayBlocks[r] = collectActorReplayBlock(r, domPrefix);
+        parseErrors[r] = null;
+      } catch (err) {
+        if (!(err instanceof HydrationMismatchError)) throw err;
+        replayBlocks[r] = null;
+        parseErrors[r] = err;
+      }
+    }
+    const hydratedDeferredBatches = [];
+    let anyHydrated = false;
+    for (let r = 0; r < actorSlots.length; r++) {
+      const slot = actorSlots[r];
+      slot.hydrating = true;
+      try {
+        if (parseErrors[r]) throw parseErrors[r];
+        const block = replayBlocks[r] || { entries: [], storeUpdates: [], storeRevisions: {} };
+        loadActorSlotProgram(slot);
+        setActorSlotDomPrefix(slot, domPrefix || resolveDomPrefix(null));
+        const activeEffects = new Map();
+        const otherDeferred = [];
+        const ingestActorEffects = (effects) => {
+          for (const ef of effects) {
+            if (ef.k === 1) {
+              activeEffects.set(ef.localId, ef);
+            } else if (ef.k === 2) {
+              if (!activeEffects.delete(ef.localId)) {
+                otherDeferred.push(ef);
+              }
+            } else if (ef.k === 3) {
+              otherDeferred.push(ef);
+            }
+          }
+        };
+        if (typeof slot.ex.actor_hydrate_prepare === 'function') {
+          const prepRes = callWasm(slot.ex, 'actor', 'actor_hydrate_prepare', null);
+          if (prepRes.rc !== 0) {
+            throw new HydrationMismatchError(`actor_hydrate_prepare rc=${prepRes.rc} for actor ${slot.name}`);
+          }
+          ingestActorEffects(decodeHydrateEffects(prepRes.out, r));
+        }
+        for (const su of block.storeUpdates) {
+          const suRes = deliverStoreUpdateToSlot(slot, su.store, su.field, su.relay_seq, su.value_json);
+          if (!suRes || suRes.rc !== 0) {
+            throw new HydrationMismatchError(`hydration store_update failed for ${su.store}.${su.field} on actor ${slot.name}`);
+          }
+          ingestActorEffects(decodeHydrateEffects(suRes.out, r));
+        }
+        let replaySteps = 0;
+        for (const entry of block.entries) {
+          if (++replaySteps > 1024) {
+            throw new HydrationMismatchError(`hydration replay exceeded step limit for actor ${slot.name}`);
+          }
+          if (entry.kind === 'store_update') {
+            const suRes = deliverStoreUpdateToSlot(slot, entry.store, entry.field, entry.relay_seq, entry.value_json);
+            if (!suRes || suRes.rc !== 0) {
+              throw new HydrationMismatchError(`hydration store_update failed for ${entry.store}.${entry.field} on actor ${slot.name}`);
+            }
+            ingestActorEffects(decodeHydrateEffects(suRes.out, r));
+            continue;
+          }
+          const entryBody = String(entry.body ?? '');
+          let ef = null;
+          if (typeof entry.effect_id === 'number') {
+            const cand = activeEffects.get(entry.effect_id);
+            if (
+              cand &&
+              (entry.actor === undefined || entry.actor === r) &&
+              cand.op === entry.op &&
+              cand.body === entryBody
+            ) {
+              ef = cand;
+            } else {
+              throw new HydrationMismatchError(
+                `hydration replay effect_id ${entry.effect_id} mismatch for ${entry.op} on actor ${slot.name}`
+              );
+            }
+          } else {
+            for (const cand of activeEffects.values()) {
+              if ((entry.actor === undefined || entry.actor === r) && cand.op === entry.op && cand.body === entryBody) {
+                ef = cand;
+                break;
+              }
+            }
+            if (!ef) {
+              throw new HydrationMismatchError(`hydration replay unmatched entry for ${entry.op} on actor ${slot.name}`);
+            }
+          }
+          activeEffects.delete(ef.localId);
+          if (typeof registerReplayHistoryWatcher === 'function') {
+            registerReplayHistoryWatcher(ef, entry);
+          }
+          const res = deliverReplayEntryForActor(slot.ex, ef.localId, entry);
+          if (!res || res.rc !== 0) {
+            throw new HydrationMismatchError(`hydration replay delivery failed for ${ef.op} (rc=${res ? res.rc : 'invalid'})`);
+          }
+          ingestActorEffects(decodeHydrateEffects(res.out, r));
+        }
+        const hydrateRes = callWasm(slot.ex, 'actor', 'actor_hydrate', null);
+        if (hydrateRes.rc !== 0) {
+          throw new HydrationMismatchError(`actor_hydrate rc=${hydrateRes.rc} for actor ${slot.name}`);
+        }
+        const hydrateEffects = applyFrameForActor(r, hydrateRes.out, null, true, true);
+        slot.hydrating = false;
+        anyHydrated = true;
+        hydratedDeferredBatches.push([...activeEffects.values(), ...otherDeferred]);
+        hydratedDeferredBatches.push(hydrateEffects);
+      } catch (err) {
+        slot.hydrating = false;
+        if (!(err instanceof HydrationMismatchError)) throw err;
+        recordError('hydration_fallback', String(err && err.message || err));
+        stats.hydrationFallback = true;
+        resetActorDomSlots(r);
+        await resetActorSlot(slot);
+        loadActorSlotProgram(slot);
+        setActorSlotDomPrefix(slot, domPrefix || resolveDomPrefix(null));
+        const mountRes = callWasm(slot.ex, 'actor', 'actor_mount', null);
+        if (mountRes.rc !== 0) {
+          throw new Error(`actor_mount rc=${mountRes.rc} during isolated fallback for actor ${slot.name}`);
+        }
+        const fbActive = new Map();
+        const fbOther = [];
+        const ingestFallbackEffects = (effects) => {
+          for (const ef of effects) {
+            if (ef.k === 1) {
+              fbActive.set(ef.localId, ef);
+            } else if (ef.k === 2) {
+              if (!fbActive.delete(ef.localId)) fbOther.push(ef);
+            } else if (ef.k === 3) {
+              fbOther.push(ef);
+            }
+          }
+        };
+        ingestFallbackEffects(applyFrameForActor(r, mountRes.out, null, true, true));
+        const orderedSnaps = [...liveStoreSnapshots.values()].sort((a, b) => a.relaySeq - b.relaySeq);
+        let seedSeq = 0;
+        for (const snap of orderedSnaps) {
+          if (!isStoreApprovedForActor(r, snap.store)) continue;
+          seedSeq += 1;
+          const snapRes = deliverStoreUpdateToSlot(slot, snap.store, snap.field, seedSeq, snap.valueJson);
+          if (snapRes && snapRes.rc === 0 && snapRes.out && snapRes.out.length >= 8) {
+            ingestFallbackEffects(applyFrameForActor(r, snapRes.out, null, true, true));
+          }
+        }
+        slot.storeRelaySeqOffset = seedSeq;
+        dispatchEffects([...fbActive.values(), ...fbOther], null);
+      }
+    }
+    if (anyHydrated) {
+      stats.hydrated = true;
+    }
+    for (const batch of hydratedDeferredBatches) {
+      dispatchEffects(batch, null);
+    }
+    preHydrateJournal.replayEdits(rootEl, getAllListeners(), savedFocus);
+  }
+
   async function hydrateSsr() {
+    if (isPerActor) {
+      await hydrateSsrPerActor();
+      return;
+    }
     flushSwaps();
     const savedFocus = preHydrateJournal.captureFocus(rootEl);
     const domPrefix = (rootEl.dataset && rootEl.dataset.wodgetDomPrefix) || '';
@@ -576,17 +936,35 @@ pub(super) const MOUNT_HYDRATE_CLOSE: &str = r#"      rootEl.replaceChildren();
         onFocusChange,
         timer: setTimeout(endFallbackRecovery, 5000),
       };
-      if (typeof actorEx.actor_set_ssr_context === 'function') {
+      if (isPerActor) {
+        for (const slot of actorSlots) {
+          if (typeof slot.ex.actor_set_ssr_context === 'function') {
+            const ctxRc = callWasm(slot.ex, 'actor', 'actor_set_ssr_context', new Uint8Array(20)).rc;
+            if (ctxRc < 0) throw new Error(`actor_set_ssr_context rc=${ctxRc}`);
+          }
+        }
+      } else if (typeof actorEx.actor_set_ssr_context === 'function') {
         const ctxRc = callWasm(actorEx, 'actor', 'actor_set_ssr_context', new Uint8Array(20)).rc;
         if (ctxRc < 0) throw new Error(`actor_set_ssr_context rc=${ctxRc}`);
       }
     }
-    const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
-    if (mountRes.rc !== 0) {
-      endFallbackRecovery();
-      throw new Error(`actor_mount rc=${mountRes.rc}`);
+    if (isPerActor) {
+      for (const slot of actorSlots) {
+        const mountRes = callWasm(slot.ex, 'actor', 'actor_mount', null);
+        if (mountRes.rc !== 0) {
+          endFallbackRecovery();
+          throw new Error(`actor_mount rc=${mountRes.rc} for actor ${slot.name}`);
+        }
+        applyFrameForActor(slot.idx, mountRes.out, null, false, false);
+      }
+    } else {
+      const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
+      if (mountRes.rc !== 0) {
+        endFallbackRecovery();
+        throw new Error(`actor_mount rc=${mountRes.rc}`);
+      }
+      applyFrame(mountRes.out);
     }
-    applyFrame(mountRes.out);
     if (!hasPendingEdits) {
       preHydrateJournal.clearRoot(rootEl);
     }

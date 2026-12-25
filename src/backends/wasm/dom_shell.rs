@@ -815,4 +815,136 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn option_b_per_actor_isolation_shell_parses_and_enforces_relays_p9_and_isolated_recovery() {
+        let matrix = [
+            DomShellFeatures::default(),
+            DomShellFeatures::all(),
+            DomShellFeatures {
+                has_hydration: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_hydration: true,
+                has_history: true,
+                has_drag: true,
+                has_documents: true,
+                has_wasm_caps: true,
+                has_js_caps: true,
+                ..DomShellFeatures::default()
+            },
+            DomShellFeatures {
+                has_clipboard_print: true,
+                has_preferences_session: true,
+                has_timers_shortcuts: true,
+                has_canvas: true,
+                has_force_graph: true,
+                has_tile_map: true,
+                ..DomShellFeatures::default()
+            },
+        ];
+
+        for features in matrix {
+            let src = emit_for_unminified(features);
+            let min_src = emit_for(features);
+
+            for (label, code) in [("unminified", src.as_str()), ("minified", min_src.as_str())] {
+                let allocator = oxc_allocator::Allocator::default();
+                let parsed =
+                    oxc_parser::Parser::new(&allocator, code, oxc_span::SourceType::mjs()).parse();
+                assert!(
+                    parsed.errors.is_empty(),
+                    "{label} Option B dom-shell.mjs failed ES module parse for {features:?}: {:?}",
+                    parsed.errors
+                );
+            }
+
+            // 1. Option B multi-instance detection, module sharing, disjoint memories, and stats.
+            for required in [
+                "const isPerActor = Boolean(actorModuleRefs && actorModuleRefs.length > 0);",
+                "const compiledModuleByUrl = new Map();",
+                "const actorSlots = [];",
+                "loadVerifiedWasmModule(",
+                "loadVerifiedBinaryResource(",
+                "actor_set_isolated_actor",
+                "actor_load_program_for_actor",
+                "perActorIsolation: isPerActor",
+                "actorInstanceCount: isPerActor ? actorSlots.length : 1",
+                "relayStoreWrites: 0",
+                "relayInvalidations: 0",
+                "isolatedActorFaults: 0",
+                // 2. Broker relay session init (AI-06 fail-closed) and actor retirement.
+                "broker_init_relays",
+                "AI_06_RELAY_INIT_FAILED",
+                "broker_retire_actor",
+                "broker_route_store_write",
+                "broker_route_invalidation",
+                // 3. Per-actor P7 partitioning, physical actor stamping, and bounded FIFO relay pump.
+                "function actorNodesMap(actorIdx)",
+                "function applyFrameForActor(",
+                "function drainRelayQueue()",
+                "function isolateActorFault(",
+                "actor_deliver_store_update",
+                "actor_deliver_invalidation",
+                "if (recipientIdx === writerIdx) continue;",
+                "liveStoreSnapshots.set(",
+                "} else if (ek === 4) {",
+                "} else if (ek === 5) {",
+            ] {
+                assert!(
+                    src.contains(required),
+                    "Option B dom-shell.mjs missing `{required}` for {features:?}"
+                );
+            }
+
+            // Minified output retains required WASM/broker ABI export names.
+            for abi_symbol in [
+                "broker_init_relays",
+                "broker_retire_actor",
+                "broker_route_store_write",
+                "broker_route_invalidation",
+                "actor_set_isolated_actor",
+                "actor_load_program_for_actor",
+                "actor_deliver_store_update",
+                "actor_deliver_invalidation",
+            ] {
+                assert!(
+                    min_src.contains(abi_symbol),
+                    "minified Option B dom-shell.mjs missing ABI symbol `{abi_symbol}` for {features:?}"
+                );
+            }
+
+            // 4. Phase B: per-actor hydration, P9 replay suppression, and isolated mismatch fallback.
+            if features.has_hydration {
+                for required_hydrate in [
+                    "async function hydrateSsrPerActor()",
+                    "function collectActorReplayBlock(actorIdx, domPrefix)",
+                    "function resetActorSlot(slot)",
+                    "function resetActorDomSlots(actorIdx)",
+                    "data-wodget-replay=\"${expectedTag}\"",
+                    "/^a\\d+$/.test(tag)",
+                    "store_updates",
+                    "store_revisions",
+                    "kind === 'store_update'",
+                    "Suppress/discard outbound EFFECT_RELAY_STORE",
+                    "Suppress/discard outbound EFFECT_RELAY_INVALIDATE",
+                    "applyFrameForActor(r, hydrateRes.out, null, true, true)",
+                    "ingestFallbackEffects(applyFrameForActor(r, mountRes.out, null, true, true))",
+                    "for (const snap of orderedSnaps)",
+                    "isStoreApprovedForActor(r, snap.store)",
+                ] {
+                    assert!(
+                        src.contains(required_hydrate),
+                        "Option B hydration dom-shell.mjs missing `{required_hydrate}` for {features:?}"
+                    );
+                }
+            } else {
+                assert!(
+                    !src.contains("hydrateSsrPerActor"),
+                    "CSR-only dom-shell.mjs must tree-shake Option B hydration code"
+                );
+            }
+        }
+    }
 }

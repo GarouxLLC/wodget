@@ -318,6 +318,15 @@ fn build_multi_actor_program() -> Program {
                 "hits".to_owned(),
             ),
         ],
+        store_field_types: vec![
+            vec![
+                TypeSpec::Text,
+                TypeSpec::Number,
+                TypeSpec::Option(Box::new(TypeSpec::Text)),
+            ],
+            vec![TypeSpec::Number],
+            vec![TypeSpec::Text],
+        ],
     }
 }
 
@@ -342,16 +351,36 @@ fn slice_program_for_actor_strips_peer_actors_stores_and_operations() {
         .collect();
     assert_eq!(writer_ops, vec!["save_item", "host_canvas"]);
     assert_eq!(writer_slice.value_profile, program.value_profile);
-    assert_eq!(writer_slice.scalars, program.scalars);
-    assert_eq!(writer_slice.functions, program.functions);
     assert_eq!(writer_slice.style_params, program.style_params);
     assert_eq!(writer_slice.type_table, program.type_table);
     assert_eq!(writer_slice.zone_tables, program.zone_tables);
     assert_eq!(writer_slice.capabilities, program.capabilities);
+    assert_eq!(
+        writer_slice.store_field_types.len(),
+        writer_slice.data_stores.len()
+    );
+    // Peer query names inside `save_item.invalidates` are stripped in the isolated slice.
+    let save_op = writer_slice
+        .operations
+        .iter()
+        .find(|o| o.name == "save_item")
+        .expect("save_item op");
+    assert!(
+        save_op
+            .invalidates
+            .iter()
+            .all(|(qs, _)| qs.iter().all(|q| q.is_empty())),
+        "remote peer query names must not leak in writer slice invalidates: {:?}",
+        save_op.invalidates
+    );
 
     let reader_slice = slice_program_for_actor(&program, 1).expect("reader slice");
     assert_eq!(reader_slice.actors.len(), 1);
     assert_eq!(reader_slice.actors[0].name, "reader");
+    assert!(
+        reader_slice.capabilities.is_empty(),
+        "peer capabilities must not leak into reader slice"
+    );
     let reader_stores: Vec<&str> = reader_slice
         .data_stores
         .iter()
@@ -391,6 +420,7 @@ fn relay_wire_codecs_roundtrip_and_reject_malformed_bytes() {
     let effects = vec![
         EffectIntent::RelayStoreWrite {
             actor_idx: 2,
+            capability: "post_msg".to_owned(),
             store: "board".to_owned(),
             field: "message".to_owned(),
             value_json: "\"hello\"".to_owned(),
@@ -619,6 +649,7 @@ fn isolated_write_data_store_and_trigger_op_invalidations_emit_relays() {
         post_frame.effects,
         vec![EffectIntent::RelayStoreWrite {
             actor_idx: 0,
+            capability: "post_msg".to_owned(),
             store: "board".to_owned(),
             field: "message".to_owned(),
             value_json: "\"updated from writer\"".to_owned(),
@@ -637,6 +668,7 @@ fn isolated_write_data_store_and_trigger_op_invalidations_emit_relays() {
         bump_frame.effects,
         vec![EffectIntent::RelayStoreWrite {
             actor_idx: 0,
+            capability: "bump_count".to_owned(),
             store: "writer_local".to_owned(),
             field: "hits".to_owned(),
             value_json: "2".to_owned(),
@@ -1108,4 +1140,174 @@ fn c_abi_exports_work_end_to_end() {
     )));
 
     assert_eq!(actor_dispose(), 0);
+}
+
+#[test]
+fn stage4_review_remediations_schema_validation_relay_seq_write_only_and_doc_actor() {
+    // 1. Write-only actor does NOT receive sibling fields from the store it writes.
+    let mut write_only = empty_actor("write_only");
+    write_only.uses = vec!["set_status".to_owned()];
+    write_only.actions = vec![Action {
+        name: "mark".to_owned(),
+        scope: None,
+        concurrency: CONC_DROP,
+        lifetime: LIFE_ACTOR,
+        params: vec![],
+        body: vec![Stmt::Invoke {
+            capability: "set_status".to_owned(),
+            store: "shared".to_owned(),
+            field: "status".to_owned(),
+            argument: lit_str("ready"),
+        }],
+    }];
+    let mut reader = empty_actor("reader");
+    reader.reads = vec!["shared".to_owned()];
+    reader.view = vec![Node::Text {
+        value: Expr::SrcData {
+            store: "shared".to_owned(),
+            field: "opt_num".to_owned(),
+        },
+    }];
+    let prog = Program {
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![
+                ("status".to_owned(), Value::Text("init".to_owned())),
+                (
+                    "admin_seed".to_owned(),
+                    Value::Text("SECRET-SEED".to_owned()),
+                ),
+                ("opt_text".to_owned(), Value::Text("default".to_owned())),
+                ("opt_num".to_owned(), Value::Null),
+                ("payload".to_owned(), Value::Text("init".to_owned())),
+            ],
+        }],
+        capabilities: vec![
+            (
+                "set_status".to_owned(),
+                "shared".to_owned(),
+                "status".to_owned(),
+            ),
+            (
+                "peer_only_cap".to_owned(),
+                "other".to_owned(),
+                "secret".to_owned(),
+            ),
+        ],
+        store_field_types: vec![vec![
+            TypeSpec::Text,
+            TypeSpec::Text,
+            TypeSpec::Option(Box::new(TypeSpec::Text)),
+            TypeSpec::Option(Box::new(TypeSpec::Number)),
+            TypeSpec::Any,
+        ]],
+        actors: vec![write_only, reader],
+        ..Program::default()
+    };
+
+    let wo_slice = slice_program_for_actor(&prog, 0).expect("write_only slice");
+    assert!(
+        wo_slice.data_stores.is_empty(),
+        "write-only actor must not receive sibling fields in DataStore slice"
+    );
+    assert_eq!(wo_slice.capabilities.len(), 1);
+    let wo_bytes = encode_program(&wo_slice);
+    assert!(
+        !wo_bytes
+            .windows(b"SECRET-SEED".len())
+            .any(|w| w == b"SECRET-SEED")
+    );
+    assert!(
+        !wo_bytes
+            .windows(b"peer_only_cap".len())
+            .any(|w| w == b"peer_only_cap")
+    );
+
+    // 2. WIR1 v12 store_field_types: option<text> Some -> None & json succeed,
+    //    null-initialized option<number> rejects text ("bad") without poisoning,
+    //    and relay_seq monotonicity (0 rejected, stale <= last ignored) is enforced.
+    let reader_slice = slice_program_for_actor(&prog, 1).expect("reader slice");
+    let reader_bytes = encode_program(&reader_slice);
+    let mut rt = Runtime::new();
+    let len = rt.set_input_bytes(&reader_bytes).unwrap();
+    assert_eq!(rt.load_program_from_input(len), 1);
+    assert_eq!(rt.set_isolated_actor(1), 0);
+    assert_eq!(rt.mount(), 0);
+
+    // option<text> Some("default") -> None (null) succeeds!
+    let opt_null = encode_deliver_store_update(&StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "opt_text".to_owned(),
+        relay_seq: 1,
+        value_json: "null".to_owned(),
+    });
+    let ul = rt.set_input_bytes(&opt_null).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ul), 0);
+
+    // json (TypeSpec::Any) Text -> Record succeeds!
+    let json_rec = encode_deliver_store_update(&StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "payload".to_owned(),
+        relay_seq: 2,
+        value_json: r#"{"k":1}"#.to_owned(),
+    });
+    let ul = rt.set_input_bytes(&json_rec).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ul), 0);
+
+    // null-initialized option<number> rejects string "bad" (no type poison!) and still accepts 42!
+    let bad_num = encode_deliver_store_update(&StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "opt_num".to_owned(),
+        relay_seq: 3,
+        value_json: "\"bad\"".to_owned(),
+    });
+    let ul = rt.set_input_bytes(&bad_num).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ul), ERR_JSON_PARSE);
+
+    let good_num = encode_deliver_store_update(&StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "opt_num".to_owned(),
+        relay_seq: 3,
+        value_json: "42".to_owned(),
+    });
+    let ul = rt.set_input_bytes(&good_num).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ul), 0);
+
+    // relay_seq == 0 fails closed with ERR_INVALID_TAG.
+    let zero_seq = encode_deliver_store_update(&StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "opt_num".to_owned(),
+        relay_seq: 0,
+        value_json: "99".to_owned(),
+    });
+    let ul = rt.set_input_bytes(&zero_seq).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ul), ERR_INVALID_TAG);
+
+    // Stale relay_seq (2 <= 3) is ignored without overwriting 42.
+    let stale_seq = encode_deliver_store_update(&StoreUpdateInput {
+        store: "shared".to_owned(),
+        field: "opt_num".to_owned(),
+        relay_seq: 2,
+        value_json: "99".to_owned(),
+    });
+    let ul = rt.set_input_bytes(&stale_seq).unwrap();
+    assert_eq!(rt.deliver_store_update_from_input(ul), 0);
+    let stale_frame = decode_response_frame(rt.output()).unwrap();
+    assert!(
+        stale_frame.patches.is_empty(),
+        "stale relay_seq must not overwrite newer store state"
+    );
+
+    // 3. Isolated doc_call_from_input rejects mismatched actor_idx fail-closed.
+    #[cfg(feature = "doc-engine")]
+    {
+        let wrong_actor_doc =
+            br#"{"op":"document_parse","actor_idx":0,"source":"Hello","format":"markdown"}"#;
+        let dl = rt.set_input_bytes(wrong_actor_doc).unwrap();
+        assert_eq!(rt.doc_call_from_input(dl), ERR_INVALID_TAG);
+        let right_actor_doc =
+            br#"{"op":"document_parse","actor_idx":1,"source":"Hello","format":"markdown"}"#;
+        let dl = rt.set_input_bytes(right_actor_doc).unwrap();
+        assert_eq!(rt.doc_call_from_input(dl), 0);
+    }
 }

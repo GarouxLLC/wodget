@@ -19,6 +19,7 @@ pub const WIR_PROFILE_VERSION: u32 = 8;
 pub const WIR_CONV_VERSION: u32 = 9;
 pub const WIR_CAP_TABLE_VERSION: u32 = 10;
 pub const WIR_LAYOUT_VERSION: u32 = 11;
+pub const WIR_STORE_SCHEMA_VERSION: u32 = 12;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 pub const SSR_FRAME_MAGIC: u32 = 0x5753_524D; // "WSRM"
 
@@ -103,7 +104,7 @@ pub const EFFECT_FETCH: u8 = 0x01;
 pub const EFFECT_CANCEL: u8 = 0x02;
 pub const EFFECT_TIMER: u8 = 0x03;
 /// Outbound B06 data-store write relay intent emitted in isolated actor mode:
-/// `[0x04, actor_idx: u32, store: str, field: str, value_json: str]`.
+/// `[0x04, actor_idx: u32, capability: str, store: str, field: str, value_json: str]`.
 pub const EFFECT_RELAY_STORE: u8 = 0x04;
 /// Outbound B07 query-invalidation relay intent emitted in isolated actor mode:
 /// `[0x05, actor_idx: u32, operation: str, has_when_tag: u8 (0=None|1=Some), (when_tag: str if 1)]`.
@@ -144,6 +145,10 @@ pub struct Program {
     pub type_table: Vec<TypeSpec>,
     pub zone_tables: Vec<ZoneTable>,
     pub capabilities: Vec<(String, String, String)>,
+    /// Optional WIR1 v12 per-field `TypeSpec` schemas parallel to `data_stores`
+    /// and each store's `fields`, used for exact schema validation on B06
+    /// `actor_deliver_store_update`. Empty in WIR1 v1..v11.
+    pub store_field_types: Vec<Vec<TypeSpec>>,
 }
 
 /// Checked runtime value schema encoded on `OperationSpec` in `WIR1` v5.
@@ -757,6 +762,7 @@ pub enum EffectIntent {
     /// Outbound B06 data-store write relay intent (wire tag `EFFECT_RELAY_STORE = 0x04`).
     RelayStoreWrite {
         actor_idx: u32,
+        capability: String,
         store: String,
         field: String,
         value_json: String,
@@ -1460,7 +1466,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if !(WIR_VERSION_V1..=WIR_LAYOUT_VERSION).contains(&version) {
+    if !(WIR_VERSION_V1..=WIR_STORE_SCHEMA_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
     let value_profile = if version == WIR_VERSION_V6
@@ -1761,7 +1767,29 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         }
     }
 
-    validate_all_type_refs(&operations, &type_table)?;
+    let store_field_types = if version >= WIR_STORE_SCHEMA_VERSION {
+        let store_count = d.read_count(MAX_VEC_LEN)?;
+        if store_count != data_stores.len() {
+            return Err(ERR_INVALID_TAG);
+        }
+        let mut all_types = Vec::with_capacity(store_count);
+        for ds in &data_stores {
+            let field_count = d.read_count(MAX_VEC_LEN)?;
+            if field_count != ds.fields.len() {
+                return Err(ERR_INVALID_TAG);
+            }
+            let mut field_types = Vec::with_capacity(field_count);
+            for _ in 0..field_count {
+                field_types.push(d.read_type_spec(0)?);
+            }
+            all_types.push(field_types);
+        }
+        all_types
+    } else {
+        Vec::new()
+    };
+
+    validate_all_type_refs(&operations, &store_field_types, &type_table)?;
 
     d.finish()?;
     Ok(Program {
@@ -1775,6 +1803,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         type_table,
         zone_tables,
         capabilities,
+        store_field_types,
     })
 }
 
@@ -1814,6 +1843,7 @@ fn collect_direct_type_refs(ty: &TypeSpec, out: &mut Vec<usize>) {
 ///   entry ordering and never risks call-stack overflow.
 fn validate_all_type_refs(
     operations: &[OperationSpec],
+    store_field_types: &[Vec<TypeSpec>],
     type_table: &[TypeSpec],
 ) -> Result<(), i32> {
     // 0 = unvisited, 1 = visiting (on active DFS stack), 2 = verified acyclic.
@@ -1895,6 +1925,11 @@ fn validate_all_type_refs(
             validate_root_type_refs(ty, &ref_hops, &mut refs_pool)?;
         }
         if let Some(ty) = &op.item_type {
+            validate_root_type_refs(ty, &ref_hops, &mut refs_pool)?;
+        }
+    }
+    for store_types in store_field_types {
+        for ty in store_types {
             validate_root_type_refs(ty, &ref_hops, &mut refs_pool)?;
         }
     }
@@ -2120,79 +2155,248 @@ pub fn slice_program_for_actor(program: &Program, actor_idx: usize) -> Option<Pr
     let actor = program.actors.get(actor_idx)?;
     let mut used_stores: BTreeSet<String> = BTreeSet::new();
     let mut used_ops: BTreeSet<String> = BTreeSet::new();
+    let mut used_caps: BTreeSet<String> = BTreeSet::new();
+    let mut used_fns: BTreeSet<String> = BTreeSet::new();
+    let mut call_tokens: BTreeSet<String> = BTreeSet::new();
 
     for store in &actor.reads {
         used_stores.insert(store.clone());
     }
-    for op in &actor.uses {
-        used_ops.insert(op.clone());
-    }
-    for (cap_name, store, _) in &program.capabilities {
-        if actor.uses.iter().any(|u| u == cap_name) {
-            used_stores.insert(store.clone());
+    for used in &actor.uses {
+        if program.capabilities.iter().any(|(c, _, _)| c == used) {
+            used_caps.insert(used.clone());
+        } else {
+            used_ops.insert(used.clone());
         }
     }
+    let mut local_resource_ops: BTreeSet<String> = BTreeSet::new();
     for (_, expr) in &actor.derived {
-        collect_expr_stores(expr, &mut used_stores);
+        collect_expr_slice_info(expr, &mut used_stores, &mut used_fns, &mut call_tokens);
     }
     for res in &actor.resources {
         used_ops.insert(res.operation.clone());
+        local_resource_ops.insert(res.operation.clone());
         if let Some(q) = &res.query {
             used_ops.insert(q.clone());
         }
-        collect_expr_stores(&res.argument, &mut used_stores);
+        collect_expr_slice_info(
+            &res.argument,
+            &mut used_stores,
+            &mut used_fns,
+            &mut call_tokens,
+        );
         if let Some(when) = &res.when {
-            collect_expr_stores(when, &mut used_stores);
+            collect_expr_slice_info(when, &mut used_stores, &mut used_fns, &mut call_tokens);
         }
         if let Some(watch) = &res.watch {
-            collect_expr_stores(watch, &mut used_stores);
+            collect_expr_slice_info(watch, &mut used_stores, &mut used_fns, &mut call_tokens);
         }
     }
     for inter in &actor.interactions {
-        collect_expr_stores(&inter.accept, &mut used_stores);
+        collect_expr_slice_info(
+            &inter.accept,
+            &mut used_stores,
+            &mut used_fns,
+            &mut call_tokens,
+        );
     }
     for action in &actor.actions {
         for stmt in &action.body {
-            collect_stmt_refs(stmt, &mut used_stores, &mut used_ops);
+            collect_stmt_refs(
+                stmt,
+                &mut used_stores,
+                &mut used_ops,
+                &mut used_caps,
+                &mut used_fns,
+                &mut call_tokens,
+            );
         }
     }
     for node in &actor.view {
-        collect_node_refs(node, &mut used_stores, &mut used_ops);
+        collect_node_refs(
+            node,
+            &mut used_stores,
+            &mut used_ops,
+            &mut used_fns,
+            &mut call_tokens,
+        );
     }
     for (_, surface_nodes) in &actor.surfaces {
         for node in surface_nodes {
-            collect_node_refs(node, &mut used_stores, &mut used_ops);
+            collect_node_refs(
+                node,
+                &mut used_stores,
+                &mut used_ops,
+                &mut used_fns,
+                &mut call_tokens,
+            );
         }
     }
 
-    let data_stores = program
-        .data_stores
-        .iter()
-        .filter(|ds| used_stores.contains(&ds.name))
-        .cloned()
-        .collect();
-    let operations = program
+    // Transitively close reachable user functions.
+    let mut fn_queue: Vec<String> = used_fns.iter().cloned().collect();
+    while let Some(fn_name) = fn_queue.pop() {
+        if let Some(func) = program.functions.iter().find(|f| f.name == fn_name) {
+            let mut inner_fns = BTreeSet::new();
+            collect_expr_slice_info(
+                &func.body,
+                &mut used_stores,
+                &mut inner_fns,
+                &mut call_tokens,
+            );
+            for next_fn in inner_fns {
+                if used_fns.insert(next_fn.clone()) {
+                    fn_queue.push(next_fn);
+                }
+            }
+        }
+    }
+
+    let mut data_stores = Vec::new();
+    let mut store_field_types = Vec::new();
+    let has_store_types = program.store_field_types.len() == program.data_stores.len();
+    for (idx, ds) in program.data_stores.iter().enumerate() {
+        if used_stores.contains(&ds.name) {
+            data_stores.push(ds.clone());
+            if has_store_types {
+                store_field_types.push(program.store_field_types[idx].clone());
+            }
+        }
+    }
+    let operations: Vec<OperationSpec> = program
         .operations
         .iter()
         .filter(|op| used_ops.contains(&op.name))
+        .map(|op| {
+            let mut sliced_op = op.clone();
+            // Strip peer-only query names from invalidates while preserving a
+            // non-empty marker `""` per `when_tag` so `Vm::trigger_op_invalidations`
+            // still emits `RelayInvalidate` without leaking peer query names.
+            sliced_op.invalidates = op
+                .invalidates
+                .iter()
+                .map(|(queries, when_tag)| {
+                    let mut kept: Vec<String> = Vec::new();
+                    let mut had_remote = false;
+                    for q in queries {
+                        if local_resource_ops.contains(q) {
+                            kept.push(q.clone());
+                        } else {
+                            had_remote = true;
+                        }
+                    }
+                    if had_remote {
+                        kept.push(String::new());
+                    }
+                    (kept, when_tag.clone())
+                })
+                .collect();
+            sliced_op
+        })
+        .collect();
+    let capabilities: Vec<(String, String, String)> = program
+        .capabilities
+        .iter()
+        .filter(|(c, _, _)| used_caps.contains(c))
+        .cloned()
+        .collect();
+    let functions: Vec<Function> = program
+        .functions
+        .iter()
+        .filter(|f| used_fns.contains(&f.name))
+        .cloned()
+        .collect();
+
+    // Collect scalars referenced by kept operations, store_field_types,
+    // reachable type_table entries, or `$`-prefixed scalar/conversion calls.
+    let mut used_scalars: BTreeSet<String> = BTreeSet::new();
+    let mut visited_type_refs: BTreeSet<usize> = BTreeSet::new();
+    let mut collect_type_scalars = |ty: &TypeSpec| {
+        let mut stack: Vec<&TypeSpec> = vec![ty];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                TypeSpec::Scalar(s) => {
+                    used_scalars.insert(s.clone());
+                }
+                TypeSpec::List(inner) | TypeSpec::Option(inner) => stack.push(inner),
+                TypeSpec::Record(fields) | TypeSpec::Patch(fields) | TypeSpec::Union(fields) => {
+                    for (_, fty) in fields {
+                        stack.push(fty);
+                    }
+                }
+                TypeSpec::Ref(idx) => {
+                    let u = *idx as usize;
+                    if visited_type_refs.insert(u)
+                        && let Some(target) = program.type_table.get(u)
+                    {
+                        stack.push(target);
+                    }
+                }
+                TypeSpec::Any
+                | TypeSpec::Null
+                | TypeSpec::Bool
+                | TypeSpec::Number
+                | TypeSpec::Int
+                | TypeSpec::Text
+                | TypeSpec::Document(_)
+                | TypeSpec::Never => {}
+            }
+        }
+    };
+    for op in &operations {
+        if let Some(ty) = &op.output_type {
+            collect_type_scalars(ty);
+        }
+        if let Some(ty) = &op.item_type {
+            collect_type_scalars(ty);
+        }
+    }
+    for sft in &store_field_types {
+        for ty in sft {
+            collect_type_scalars(ty);
+        }
+    }
+    for tok in &call_tokens {
+        if let Ok(idx) = tok.parse::<usize>()
+            && let Some(target) = program.type_table.get(idx)
+        {
+            collect_type_scalars(target);
+        }
+    }
+    drop(collect_type_scalars);
+    for tok in &call_tokens {
+        if program.scalars.iter().any(|(s, _)| s == tok) {
+            used_scalars.insert(tok.clone());
+        }
+    }
+    let scalars: Vec<(String, ScalarSpec)> = program
+        .scalars
+        .iter()
+        .filter(|(s, _)| used_scalars.contains(s))
         .cloned()
         .collect();
 
     Some(Program {
         value_profile: program.value_profile,
-        scalars: program.scalars.clone(),
+        scalars,
         operations,
         data_stores,
-        functions: program.functions.clone(),
+        functions,
         actors: vec![actor.clone()],
         style_params: program.style_params.clone(),
         type_table: program.type_table.clone(),
         zone_tables: program.zone_tables.clone(),
-        capabilities: program.capabilities.clone(),
+        capabilities,
+        store_field_types,
     })
 }
 
-fn collect_expr_stores(expr: &Expr, stores: &mut std::collections::BTreeSet<String>) {
+fn collect_expr_slice_info(
+    expr: &Expr,
+    stores: &mut std::collections::BTreeSet<String>,
+    fns: &mut std::collections::BTreeSet<String>,
+    call_tokens: &mut std::collections::BTreeSet<String>,
+) {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
         match cur {
@@ -2223,10 +2427,26 @@ fn collect_expr_stores(expr: &Expr, stores: &mut std::collections::BTreeSet<Stri
                     stack.push(v);
                 }
             }
-            Expr::List(items)
-            | Expr::Call { args: items, .. }
-            | Expr::UserCall { args: items, .. } => {
+            Expr::List(items) => {
                 for item in items {
+                    stack.push(item);
+                }
+            }
+            Expr::Call { name, args } => {
+                if name.starts_with('$') {
+                    for part in name.split(':') {
+                        if !part.is_empty() {
+                            call_tokens.insert(part.to_owned());
+                        }
+                    }
+                }
+                for item in args {
+                    stack.push(item);
+                }
+            }
+            Expr::UserCall { name, args } => {
+                fns.insert(name.clone());
+                for item in args {
                     stack.push(item);
                 }
             }
@@ -2281,17 +2501,20 @@ fn collect_stmt_refs(
     stmt: &Stmt,
     stores: &mut std::collections::BTreeSet<String>,
     ops: &mut std::collections::BTreeSet<String>,
+    caps: &mut std::collections::BTreeSet<String>,
+    fns: &mut std::collections::BTreeSet<String>,
+    call_tokens: &mut std::collections::BTreeSet<String>,
 ) {
     let mut stack = vec![stmt];
     while let Some(cur) = stack.pop() {
         match cur {
-            Stmt::Set { value, .. } => collect_expr_stores(value, stores),
+            Stmt::Set { value, .. } => collect_expr_slice_info(value, stores, fns, call_tokens),
             Stmt::Update { current, value, .. } => {
-                collect_expr_stores(current, stores);
-                collect_expr_stores(value, stores);
+                collect_expr_slice_info(current, stores, fns, call_tokens);
+                collect_expr_slice_info(value, stores, fns, call_tokens);
             }
             Stmt::If { cond, yes, no } => {
-                collect_expr_stores(cond, stores);
+                collect_expr_slice_info(cond, stores, fns, call_tokens);
                 for s in yes {
                     stack.push(s);
                 }
@@ -2300,7 +2523,7 @@ fn collect_stmt_refs(
                 }
             }
             Stmt::Match { value, arms, .. } => {
-                collect_expr_stores(value, stores);
+                collect_expr_slice_info(value, stores, fns, call_tokens);
                 for arm in arms {
                     for s in &arm.body {
                         stack.push(s);
@@ -2308,7 +2531,7 @@ fn collect_stmt_refs(
                 }
             }
             Stmt::For { items, body, .. } => {
-                collect_expr_stores(items, stores);
+                collect_expr_slice_info(items, stores, fns, call_tokens);
                 for s in body {
                     stack.push(s);
                 }
@@ -2319,44 +2542,49 @@ fn collect_stmt_refs(
                 ..
             } => {
                 ops.insert(operation.clone());
-                collect_expr_stores(argument, stores);
+                collect_expr_slice_info(argument, stores, fns, call_tokens);
             }
             Stmt::Refresh { .. } | Stmt::Cancel { .. } | Stmt::CancelAction { .. } => {}
             Stmt::ResourceCommand { key, .. } => {
                 if let Some(k) = key {
-                    collect_expr_stores(k, stores);
+                    collect_expr_slice_info(k, stores, fns, call_tokens);
                 }
             }
             Stmt::Invalidate {
                 query, predicate, ..
             } => {
                 ops.insert(query.clone());
-                collect_expr_stores(predicate, stores);
+                collect_expr_slice_info(predicate, stores, fns, call_tokens);
             }
             Stmt::Invoke {
-                store, argument, ..
+                capability,
+                argument,
+                ..
             } => {
-                stores.insert(store.clone());
-                collect_expr_stores(argument, stores);
+                // Write-only Invoke does NOT grant read access to sibling fields in `store`.
+                caps.insert(capability.clone());
+                collect_expr_slice_info(argument, stores, fns, call_tokens);
             }
             Stmt::InvokeUpdate {
+                capability,
                 store,
                 current,
                 value,
                 ..
             } => {
+                caps.insert(capability.clone());
                 stores.insert(store.clone());
-                collect_expr_stores(current, stores);
-                collect_expr_stores(value, stores);
+                collect_expr_slice_info(current, stores, fns, call_tokens);
+                collect_expr_slice_info(value, stores, fns, call_tokens);
             }
             Stmt::Emit {
                 argument,
                 arguments,
                 ..
             } => {
-                collect_expr_stores(argument, stores);
+                collect_expr_slice_info(argument, stores, fns, call_tokens);
                 for arg in arguments {
-                    collect_expr_stores(arg, stores);
+                    collect_expr_slice_info(arg, stores, fns, call_tokens);
                 }
             }
         }
@@ -2367,17 +2595,19 @@ fn collect_event_binding_refs(
     binding: &EventBinding,
     stores: &mut std::collections::BTreeSet<String>,
     ops: &mut std::collections::BTreeSet<String>,
+    fns: &mut std::collections::BTreeSet<String>,
+    call_tokens: &mut std::collections::BTreeSet<String>,
 ) {
     for arg in &binding.arguments {
-        collect_expr_stores(arg, stores);
+        collect_expr_slice_info(arg, stores, fns, call_tokens);
     }
     if let Some((p, s)) = &binding.policy {
-        collect_expr_stores(p, stores);
-        collect_expr_stores(s, stores);
+        collect_expr_slice_info(p, stores, fns, call_tokens);
+        collect_expr_slice_info(s, stores, fns, call_tokens);
     }
     if let Some((op, arg)) = &binding.activation {
         ops.insert(op.clone());
-        collect_expr_stores(arg, stores);
+        collect_expr_slice_info(arg, stores, fns, call_tokens);
     }
 }
 
@@ -2385,11 +2615,13 @@ fn collect_node_refs(
     node: &Node,
     stores: &mut std::collections::BTreeSet<String>,
     ops: &mut std::collections::BTreeSet<String>,
+    fns: &mut std::collections::BTreeSet<String>,
+    call_tokens: &mut std::collections::BTreeSet<String>,
 ) {
     let mut stack = vec![node];
     while let Some(cur) = stack.pop() {
         match cur {
-            Node::Text { value } => collect_expr_stores(value, stores),
+            Node::Text { value } => collect_expr_slice_info(value, stores, fns, call_tokens),
             Node::Element {
                 binding,
                 events,
@@ -2398,20 +2630,20 @@ fn collect_node_refs(
                 ..
             } => {
                 if let Some(b) = binding {
-                    collect_expr_stores(&b.value, stores);
+                    collect_expr_slice_info(&b.value, stores, fns, call_tokens);
                 }
                 for (_, ev) in events {
-                    collect_event_binding_refs(ev, stores, ops);
+                    collect_event_binding_refs(ev, stores, ops, fns, call_tokens);
                 }
                 for (_, expr) in dynamic {
-                    collect_expr_stores(expr, stores);
+                    collect_expr_slice_info(expr, stores, fns, call_tokens);
                 }
                 for child in children {
                     stack.push(child);
                 }
             }
             Node::If { condition, yes, no } => {
-                collect_expr_stores(condition, stores);
+                collect_expr_slice_info(condition, stores, fns, call_tokens);
                 for child in yes {
                     stack.push(child);
                 }
@@ -2425,8 +2657,8 @@ fn collect_node_refs(
                 children,
                 ..
             } => {
-                collect_expr_stores(items, stores);
-                collect_expr_stores(key, stores);
+                collect_expr_slice_info(items, stores, fns, call_tokens);
+                collect_expr_slice_info(key, stores, fns, call_tokens);
                 for child in children {
                     stack.push(child);
                 }
@@ -2442,8 +2674,8 @@ fn collect_node_refs(
                 ..
             } => {
                 for (consumer, exported) in reference_aliases {
-                    collect_expr_stores(consumer, stores);
-                    collect_expr_stores(exported, stores);
+                    collect_expr_slice_info(consumer, stores, fns, call_tokens);
+                    collect_expr_slice_info(exported, stores, fns, call_tokens);
                 }
                 for child in children {
                     stack.push(child);
@@ -2462,10 +2694,10 @@ fn collect_node_refs(
                 ..
             } => {
                 ops.insert(operation.clone());
-                collect_expr_stores(argument, stores);
-                collect_event_binding_refs(event, stores, ops);
+                collect_expr_slice_info(argument, stores, fns, call_tokens);
+                collect_event_binding_refs(event, stores, ops, fns, call_tokens);
                 if let Some(r) = reference {
-                    collect_expr_stores(r, stores);
+                    collect_expr_slice_info(r, stores, fns, call_tokens);
                 }
             }
         }
@@ -2473,6 +2705,13 @@ fn collect_node_refs(
 }
 
 pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
+    decode_response_frame_with_profile(bytes, ValueProfile::Bounded)
+}
+
+pub fn decode_response_frame_with_profile(
+    bytes: &[u8],
+    profile: ValueProfile,
+) -> Result<ResponseFrame, i32> {
     let mut d = Decoder::new(bytes);
     let magic = d.read_u32()?;
     if magic != FRAME_MAGIC {
@@ -2594,7 +2833,7 @@ pub fn decode_response_frame(bytes: &[u8]) -> Result<ResponseFrame, i32> {
         }),
         _ => Err(ERR_INVALID_TAG),
     })?;
-    let (effects, telemetry) = decode_effects_and_telemetry(&mut d, ValueProfile::Bounded)?;
+    let (effects, telemetry) = decode_effects_and_telemetry(&mut d, profile)?;
     d.finish()?;
     Ok(ResponseFrame {
         patches,
@@ -2624,6 +2863,7 @@ fn decode_effects_and_telemetry(
         }),
         EFFECT_RELAY_STORE => Ok(EffectIntent::RelayStoreWrite {
             actor_idx: d.read_u32()?,
+            capability: d.read_str()?,
             store: d.read_str()?,
             field: d.read_str()?,
             value_json: d.read_value_str(profile)?,
@@ -3366,6 +3606,7 @@ pub mod encode {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write_program_body(
         e: &mut Encoder,
         program: &Program,
@@ -3374,6 +3615,7 @@ pub mod encode {
         include_v9_conv_tables: bool,
         include_v10_capabilities: bool,
         include_v11_layout: bool,
+        include_v12_store_schemas: bool,
     ) {
         e.write_vec(&program.scalars, |e, (k, s)| {
             e.write_str(k);
@@ -3511,25 +3753,35 @@ pub mod encode {
                 });
             });
         }
+        if include_v12_store_schemas {
+            e.write_vec(&program.store_field_types, |e2, field_types| {
+                e2.write_vec(field_types, Encoder::write_type_spec);
+            });
+        }
     }
 
     pub fn encode_program(program: &Program) -> Vec<u8> {
-        let needs_v11 = program
-            .actors
-            .iter()
-            .any(|a| a.headless || !a.surfaces.is_empty());
+        let needs_v12 = !program.store_field_types.is_empty();
+        let needs_v11 = needs_v12
+            || program
+                .actors
+                .iter()
+                .any(|a| a.headless || !a.surfaces.is_empty());
         let needs_v10 = needs_v11 || !program.capabilities.is_empty();
         let needs_v9 =
             needs_v10 || !program.type_table.is_empty() || !program.zone_tables.is_empty();
         let mut body = Encoder::with_string_table();
         write_program_body(
-            &mut body, program, true, true, needs_v9, needs_v10, needs_v11,
+            &mut body, program, true, true, needs_v9, needs_v10, needs_v11, needs_v12,
         );
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
         out.buf.extend_from_slice(&WIR_MAGIC);
-        if needs_v11 {
+        if needs_v12 {
+            out.write_u32(WIR_STORE_SCHEMA_VERSION);
+            out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
+        } else if needs_v11 {
             out.write_u32(WIR_LAYOUT_VERSION);
             out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
         } else if needs_v10 {
@@ -3551,7 +3803,7 @@ pub mod encode {
 
     pub fn encode_program_v11(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, true, true, true, true);
+        write_program_body(&mut body, program, true, true, true, true, true, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -3565,7 +3817,7 @@ pub mod encode {
 
     pub fn encode_program_v5(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, false, false, false, false);
+        write_program_body(&mut body, program, true, false, false, false, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -3578,7 +3830,7 @@ pub mod encode {
 
     pub fn encode_program_v4(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, false, false, false, false, false);
+        write_program_body(&mut body, program, false, false, false, false, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -3593,7 +3845,7 @@ pub mod encode {
         let mut e = Encoder::new();
         e.buf.extend_from_slice(&WIR_MAGIC);
         e.write_u32(WIR_VERSION_V3);
-        write_program_body(&mut e, program, false, false, false, false, false);
+        write_program_body(&mut e, program, false, false, false, false, false, false);
         e.into_bytes()
     }
 
@@ -3970,12 +4222,14 @@ pub mod encode {
             }
             EffectIntent::RelayStoreWrite {
                 actor_idx,
+                capability,
                 store,
                 field,
                 value_json,
             } => {
                 e.write_u8(EFFECT_RELAY_STORE);
                 e.write_u32(*actor_idx);
+                e.write_str(capability);
                 e.write_str(store);
                 e.write_str(field);
                 e.write_str(value_json);

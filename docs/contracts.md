@@ -1071,4 +1071,66 @@ Wasmtime, or production-security claim follows:
     `classify_replay_error`, and same-origin `admit_forward_header` directly to
     unmodified `actor-broker-checked`.
 
+## STAGE-4-OPTION-B-RUNTIME
+
+Stage 4 implements the Option B per-actor isolated WebAssembly runtime rollout,
+bounded cross-actor `B06`/`B07` relay routing through the Verus-verified
+`CheckedRelayRouter` (`AI-05`/`AI-06`), per-actor SSR streaming + boundary
+replay (`data-wodget-replay="a{r}"`), and the differential oracle suite (with
+`WasmEmitOptions::per_actor_isolation = false` as the backwards-compatible
+default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
+
+- **Per-actor WIR slicing & isolated actor ABI (`src/backends/wasm/{ir_encode,manifest,bundle,mod}.rs`, `crates/actor-wasm-runtime/`):**
+  - `encode_actor_slice` / `slice_program_for_actor` emit single-actor `WIR1`
+    v12 slices (`actor-{i}.wir`) containing only Actor `i`'s state, views,
+    resources, actions, reachable functions/scalars, and read stores/operations
+    (never peer actors' code, peer query names in `op.invalidates`, peer
+    capabilities, or write-only sibling store initializers), along with
+    per-field `store_field_types` schemas. `manifest.runtime.actor_modules`
+    records per-actor runtime `.wasm` (`actor_wasm_runtime_core.wasm` for
+    non-document actors when available), SHA-256 digests, and `headless` flags,
+    and `manifest.relays` records deterministic `cap_ids`, `B06`/`B07` grants
+    (with fail-closed `late_allowed: false`), and `flow_graph_relays` derived
+    independently from `flow_contract::lower::lower` (supplemented by view-only
+    store reads).
+  - `actor-wasm-runtime` preserves `ABI_VERSION = 1` and adds 4 additive C-ABI
+    exports (`actor_set_isolated_actor`, `actor_load_program_for_actor`,
+    `actor_deliver_store_update`, `actor_deliver_invalidation`) plus outbound
+    relay intent tags (`EFFECT_RELAY_STORE = 0x04` carrying `capability`,
+    `EFFECT_RELAY_INVALIDATE = 0x05`). Inbound deliveries validate store read
+    grants, monotonic `relay_seq` (with hydration-to-live epoch reset), exact
+    per-field `TypeSpec` schemas via `parse_and_validate_json_with_profile`,
+    and isolated `actor_idx` ownership on `actor_doc_call`, transactionally
+    with zero echo loop.
+- **Stateful `CheckedRelayRouter` Broker ABI (`crates/fetch-broker-wasm/`):**
+  - Preserves `ABI_VERSION = 1` and adds 4 additive C-ABI exports backed by
+    unmodified `actor_broker_checked::relay::CheckedRelayRouter`
+    (`broker_init_relays` failing closed on uncovered `AI-06` tables and
+    clearing any prior relay session on entry, `broker_retire_actor`,
+    `broker_route_store_write`, `broker_route_invalidation`), clearing
+    `relay_session` on `broker_reset`, `broker_init`, and `Observation::Disposed`.
+- **Multi-instance browser shell & Option B SSR (`src/backends/wasm/dom_shell/`, `crates/wodget-ssr/`):**
+  - `dom-shell.mjs` compiles each distinct actor `.wasm` once (with strict
+    64-hex SHA-256 digest checks on both `.wasm` and `.wir`), instantiates
+    disjoint `aInst[0..N-1]` linear memories, partitions DOM state into
+    per-actor `nodes`/`listeners`/`hostViews` Maps (`P7`), stamps physical
+    `actorId = i + 1` on broker calls, suppresses replay-phase outbound relays
+    during `actor_hydrate_prepare()` (`P9`), isolates single-actor
+    `HydrationMismatchError` fallback (syncing live `B06` snapshots in causal
+    order with monotonic `storeRelaySeqOffset` before dispatching deferred
+    fallback effects), and runs a bounded FIFO live relay pump matching exact
+    `cap_ids` with per-recipient fault retirement (`broker_retire_actor`,
+    disposing host views and active drags).
+  - `wodget-ssr` instantiates fresh per-request per-actor engines (`aInst[0..N-1]`)
+    for Option B bundles in both `stream_page` and `stream_page_async` (while
+    `prerender_route` fails closed with `Unsupported`), routes SSR `B06` writes
+    by exact `cap_id` through `CheckedRelayRouter` + `FM-08`
+    `admit_ssr_replay_store_entry`, enforces `max_ssr_replay_bytes` before
+    fan-out recording, and emits prefix-scoped per-actor replay scripts
+    (`data-wodget-replay="a{r}"`) containing only Actor `r`'s own external
+    deliveries and chronologically interleaved `kind: "store_update"` entries.
+  - Differential parity and live Chromium E2E tests live in
+    `crates/wodget-ssr/tests/option_b_differential.rs`.
+
+
 
