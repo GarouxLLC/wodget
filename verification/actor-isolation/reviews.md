@@ -84,5 +84,13 @@ code/proof defects, and reported two documentation/pinning items:
 
 ## Round 3 Sign-Off Confirmation (2026-12-25)
 
-Pending final clean-context verification pass (`s3-rev3-signoff`) after
-re-pinning and prose reconciliation.
+Clean-context reviewer `s3-rev3-signoff` independently audited commit `0173110`
+(scoped confinement inventory + tamper tests, all 156 pins including all 10
+files of `crates/actor-broker-checked/`, reconciled ledgers/contracts/docs,
+conditional claim hygiene under `F-A1..F-A6` / `W-A1..W-A5`, and the
+`validate_credentials_from_input` linear-memory zeroization test) and reported
+**VERDICT: PASS** (`0 P0`, `0 P1`, `0 P2`), re-verifying `cargo fmt --check`,
+`registry-check` (52 C1 obligations), `ledger-check` (563 verified Verus
+obligations across 3 active gates, 9 crates covered in CI), `release-hardening`
+(17/17), `fetch_profile` (3/3), `fetch-broker-wasm` (31/31), and
+`actor-broker-checked` (14/14).
