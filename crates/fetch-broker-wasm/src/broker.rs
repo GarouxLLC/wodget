@@ -497,6 +497,22 @@ impl Broker {
         i32::from(ok)
     }
 
+    pub fn begin_relay_drain(&mut self) -> i32 {
+        self.output.clear();
+        if self.session.as_ref().is_some_and(|s| !s.alive) {
+            self.relay_session = None;
+            self.output.push(0);
+            return 0;
+        }
+        let Some(relay_session) = self.relay_session.as_mut() else {
+            self.output.push(0);
+            return 0;
+        };
+        relay_session.router.reset_drain_passes();
+        self.output.push(1);
+        1
+    }
+
     fn route_store_write_decoded(&mut self, input: unified::RouteStoreWriteInput) -> i32 {
         let Some(session) = self.relay_session.as_mut() else {
             return ERR_UNINITIALIZED;
