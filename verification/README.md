@@ -33,8 +33,8 @@ identity.
 
 | Family | Crate | Verified Verus obligations | Gate config | Assumptions |
 | --- | --- | --- | --- | --- |
-| `flow-kernel` | `crates/flow-kernel-checked` | 55 | `verification/flow-kernel/gate.json` | `G-A1..G-A3`, `W-A1..W-A5` |
-| `actor-fetch` | `crates/fetch-boundary-checked`, `crates/actor-broker-checked` | 56 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
+| `flow-kernel` | `crates/flow-kernel-checked` | 106 | `verification/flow-kernel/gate.json` | `G-A1..G-A3`, `W-A1..W-A5` |
+| `actor-fetch` | `crates/fetch-boundary-checked`, `crates/actor-broker-checked` | 270 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
 | `actor-isolation` | `crates/actor-broker-checked` | 0 | Pending (crate not yet added) | `W-A1..W-A5` |
 | `flow-lower` | `crates/flow-lower-checked` | 0 | Pending (crate not yet added) | `L-A1..L-A3`, `W-A1..W-A5`, `F-A1..F-A6` |
 
@@ -46,14 +46,14 @@ identity.
 | `FG-02` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Certificate closure and reachability coverage |
 | `FG-03` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Exhaustive negative-probe graph exclusion |
 | `FG-04` | `flow-kernel` | `crates/flow-kernel-checked` | `verified_shared_core` | Checked witness finite derivation replay |
-| `FG-05` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Extended dynamic/effectful edge propagation soundness |
-| `FG-06` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Multi-actor and cross-capability graph flow composition |
-| `FG-07` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Bounded-budget total-checker determinism for extended certificates |
+| `FG-05` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Composed `decide()`/`decide_rules()` over real sink roots, FG-03 probe exclusion, compatible witness check, and `Lost`/`Unknown`/`Unseen` gating |
+| `FG-06` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Transfer algebraic laws (`Control` stickiness, step composition, verified `push_step`/`compact`, 12-segment `Wrap` widening subsumption) |
+| `FG-07` | `flow-kernel` | `crates/flow-kernel-checked` | `pending` | Certifying byte-table interning injectivity (`check_byte_table_injective`) and per-invocation ghost `work_spent <= limit` bound |
 | `FM-01` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Authority preservation across aliases, closures, handles, and data-only returns |
 | `FM-02` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Reference-machine dispatch grant, identity, lifetime, and request policy |
 | `FM-03` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Finite-trace mediation and transfer across all admitted traces |
-| `FM-04` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Checked WASM fetch-broker wire protocol and incremental `Machine::step` budget fidelity |
-| `FM-05` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Checked streaming response-budget and credential-header non-override invariants |
+| `FM-04` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Hardened dispatch (`channel <= 2`, `?`/`#`/space path rejection, `check_credential_non_override`), `StreamState` budgets + `browser_eof`, `query_only` SSR mode, and WASM `trust` admission |
+| `FM-05` | `actor-fetch` | `crates/fetch-boundary-checked` | `pending` | Verified bounded binary wire codec (`wire_core`/`wire_frame` round-trip & trailing-bytes), optional query `'-'`/`'='` injectivity, `unissuable_local_plan()` unsatisfiability, and `step_wire` trace preservation |
 | `FM-06` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Multi-actor broker dispatch isolation and cross-actor grant separation |
 | `FM-07` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Concurrent cancellation, disposal, and generation-replacement linearization |
 | `FM-08` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | End-to-end WASM broker mediation trace invariant conditional on `W-A1..W-A5` |

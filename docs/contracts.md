@@ -925,3 +925,47 @@ noninterference, or production-security claim follows from Stage 1):
     header & digest parity, and allowlisted HTTP serving), falling back
     seamlessly to shared `manifest.runtime.actor_wasm` when `None`.
 
+## STAGE-2-FORMAL-KERNELS
+
+Stage 2 extends the two scoped Verus-checked crates (`crates/flow-kernel-checked/`
+for `FG-05..07` and `crates/fetch-boundary-checked/` for `FM-04..05`) and wires
+their new executable checks into the compiler, WASM fetch broker, and SSR engine
+(obligations `FG-05..07` and `FM-04..05` remain `pending` in `theorems.json`
+until Stage 2 Clean-Context Review Round 2 passes; all compiler lowering, browser
+shell, and runtime plumbing remain C1 test evidence conditional on `F-A1..F-A6`
+and `W-A1..W-A5`):
+
+- **Flow-kernel checked core & bridge (`crates/flow-kernel-checked/src/{lib,budget,certificate,decide,interning,soundness,transfer}.rs`, `src/flow_contract/{analysis,verified_bridge,evidence/replay}.rs`, `verification/flow-kernel/{gate.json,function-inventory.json,theorems.json}`):**
+  - `FG-05`: Executable composed `decide()` / `decide_rules()` combining
+    `FG-01..04` over real sink roots supplied by `analysis.rs` (removing
+    fabricated slice roots in `verified_bridge.rs`), executable negative-probe
+    exclusion, witness-to-probe `compatible_spec` checking, `Lost`/`Unknown`/`Unseen`
+    gating, and fail-closed `Incomplete`.
+  - `FG-06`: Proved transfer algebraic laws (`control_is_sticky`,
+    `transfer_compose`, `wrap_widening_subsumes`, `override_push`, `absorb_push`)
+    and verified executable `push_step`/`compact` invoked by `verified_bridge.rs`
+    when encoding interned graph edge step lists (pre-interning string-step
+    compaction in `lower.rs` remains C1).
+  - `FG-07`: Certifying byte-table interning injectivity check
+    (`check_byte_table_injective`) wired fail-closed into `verified_bridge.rs`,
+    plus per-invocation ghost `work_spent <= limit` bound in `budget.rs`
+    (`Exhausted` never implies acceptance).
+- **Fetch-boundary checked core, broker wire codec, & SSR `query_only` (`crates/fetch-boundary-checked/src/{lib,dispatch,mediation,stream,wire_core,wire_frame}.rs`, `crates/fetch-broker-wasm/src/{broker,wire}.rs`, `crates/wodget-ssr/src/engine.rs`, `verification/actor-fetch/{gate.json,function-inventory.json,theorems.json,runtime-sources.json}`):**
+  - `FM-04`: Untrusted broker/provider request fields strictly enforce
+    `channel <= 2` (rejecting host credential `channel == 3`), path segments
+    (`channel == 0`) additionally reject `?`, `#`, and ASCII space,
+    `check_credential_non_override` checks header-name disjointness against host
+    credential headers, `StreamState` enforces overflow-safe chunk/byte budgets
+    and requires `browser_eof == true` before `Sealed`, `query_only` SSR mode
+    enforces `call.grant.kind == 0` across both `Machine::step_with_mode` and
+    `execute_with_mode` (wired into `Broker::init_bytes_with_mode`,
+    `execute_trace_bytes`, and `wodget-ssr/src/engine.rs`), and
+    `check_trust_mode` rejects `TRUST_CONFINED_ADAPTER` under `wasm_mode`.
+  - `FM-05`: Panic-free bounded binary wire codec (`wire_core.rs`,
+    `wire_frame.rs`) compiled unmodified into `fetch-broker-wasm` with Verus
+    round-trip and zero-trailing-bytes theorems for core types and `Frame`,
+    optional query `'-'`/`'='` prefix injectivity (`opt_query_injective`),
+    mathematical unsatisfiability of `unissuable_local_plan()`, and `step_wire`
+    trace preservation (`ABI_VERSION = 1` unchanged).
+
+
