@@ -1044,6 +1044,8 @@ const MAX_LAYOUT_TREE_DEPTH: usize = 32;
 const MAX_LAYOUT_TREE_NODES: usize = 512;
 const MAX_LAYOUT_TREE_SLOTS: usize = 64;
 const MAX_LAYOUT_SLOT_ID_BYTES: usize = 64;
+const MAX_SURFACES_PER_ACTOR: usize = 64;
+const MAX_TOTAL_SURFACES: usize = 1023;
 
 pub(crate) fn is_safe_slot_id(s: &str) -> bool {
     let bytes = s.as_bytes();
@@ -1088,24 +1090,23 @@ fn is_safe_layout_tag(tag: &str) -> bool {
 }
 
 fn is_safe_layout_attr(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.is_empty() || lower.len() > 64 {
+    if name.is_empty() || name.len() > 64 {
         return false;
     }
-    if matches!(lower.as_str(), "class" | "id" | "role") {
+    if matches!(name, "class" | "id" | "role") {
         return true;
     }
-    if let Some(suffix) = lower.strip_prefix("aria-") {
+    if let Some(suffix) = name.strip_prefix("aria-") {
         return !suffix.is_empty()
             && suffix
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     }
-    if let Some(suffix) = lower.strip_prefix("data-") {
-        if lower == "data-wodget"
-            || lower.starts_with("data-wodget-")
+    if let Some(suffix) = name.strip_prefix("data-") {
+        if name == "data-wodget"
+            || name.starts_with("data-wodget-")
             || matches!(
-                lower.as_str(),
+                name,
                 "data-actor-root" | "data-compartment" | "data-ifc-actor"
             )
         {
@@ -1173,6 +1174,14 @@ fn validate_layout_nodes<'a>(
                 attrs,
                 children,
             } => {
+                if depth + 1 > MAX_LAYOUT_TREE_DEPTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "manifest.layout_tree exceeds maximum nesting depth ({MAX_LAYOUT_TREE_DEPTH})"
+                        ),
+                    ));
+                }
                 if !is_safe_layout_tag(tag) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1199,6 +1208,7 @@ fn validate_layout_nodes<'a>(
 /// spoofing.
 pub(crate) fn validate_manifest_layout_and_surfaces(manifest: &WasmManifest) -> io::Result<()> {
     let mut seen_surfaces: BTreeSet<&str> = BTreeSet::new();
+    let mut per_actor_surfaces: BTreeMap<usize, usize> = BTreeMap::new();
     for surf in &manifest.surfaces {
         if !is_safe_slot_id(&surf.slot_id) {
             return Err(io::Error::new(
@@ -1212,10 +1222,12 @@ pub(crate) fn validate_manifest_layout_and_surfaces(manifest: &WasmManifest) -> 
                 format!("duplicate surface slot_id `{}` in manifest", surf.slot_id),
             ));
         }
-        if seen_surfaces.len() > MAX_LAYOUT_TREE_SLOTS {
+        if seen_surfaces.len() > MAX_TOTAL_SURFACES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("manifest.surfaces exceeds maximum slot count ({MAX_LAYOUT_TREE_SLOTS})"),
+                format!(
+                    "manifest.surfaces exceeds maximum total surface count ({MAX_TOTAL_SURFACES})"
+                ),
             ));
         }
         if manifest.actor_count == 0 || surf.actor_idx >= manifest.actor_count {
@@ -1224,6 +1236,17 @@ pub(crate) fn validate_manifest_layout_and_surfaces(manifest: &WasmManifest) -> 
                 format!(
                     "surface `{}` references out-of-range actor_idx {} (actor_count={})",
                     surf.slot_id, surf.actor_idx, manifest.actor_count
+                ),
+            ));
+        }
+        let actor_count = per_actor_surfaces.entry(surf.actor_idx).or_insert(0);
+        *actor_count += 1;
+        if *actor_count > MAX_SURFACES_PER_ACTOR {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "manifest.surfaces exceeds maximum slot count ({MAX_SURFACES_PER_ACTOR}) for actor_idx {}",
+                    surf.actor_idx
                 ),
             ));
         }
