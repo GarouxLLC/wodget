@@ -66,7 +66,7 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
     if (!el._externalClickBound) {
       el._externalClickBound = true;
       el.addEventListener('click', (e) => {
-        if (listeners.has(`${el._wid}:click`)) return;
+        if (actorListenersMap(nodeActorIdx(el)).has(`${el._wid}:click`)) return;
         const op = el.dataset.externalOp;
         if (!op) return;
         e.preventDefault();

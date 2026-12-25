@@ -183,6 +183,47 @@ pub struct AdmitCapabilityPinInput {
     pub allowed_imports: Vec<Vec<u8>>,
 }
 
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct InitRelaysInput {
+    pub actor_count: usize,
+    pub max_relay_passes: usize,
+    pub declared_writes: Vec<StoreWriteGrant>,
+    pub approved_writes: Vec<StoreWriteGrant>,
+    pub approved_reads: Vec<StoreReadGrant>,
+    pub declared_invalidations: Vec<InvalidationEdge>,
+    pub approved_invalidations: Vec<InvalidationEdge>,
+    pub flow_graph_relays: Vec<RelayEdge>,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct RouteStoreWriteInput {
+    pub write: StoreWriteGrant,
+    pub declared_slot: usize,
+    pub approved_slot: usize,
+}
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct RouteStoreWriteOutput {
+    pub admitted: bool,
+    pub relay_seq: u32,
+    pub recipients: Vec<u32>,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct RouteInvalidationInput {
+    pub writer_actor: usize,
+    pub op_id: usize,
+    pub when_tag: usize,
+    pub is_late: bool,
+}
+
+#[derive(PartialEq, Eq, Clone, Debug)]
+pub struct RouteInvalidationOutput {
+    pub admitted: bool,
+    pub relay_seq: u32,
+    pub targets: Vec<(u32, u32)>,
+}
+
 // ---------------------------------------------------------------------------
 // Tag conversion helpers
 
@@ -1283,20 +1324,20 @@ pub fn dispatch_check_relay_coverage(bytes: &[u8], out: &mut Vec<u8>) -> i32 {
 // ---------------------------------------------------------------------------
 // 6b. End-to-End Grant-Table Routing Coverage Check (AI-06)
 
+fn read_store_write_grant(dec: &mut Decoder<'_>) -> Result<StoreWriteGrant, i32> {
+    Ok(StoreWriteGrant {
+        writer_actor: dec.read_usize()?,
+        cap_id: dec.read_usize()?,
+        store_id: dec.read_usize()?,
+        field_id: dec.read_usize()?,
+    })
+}
+
 fn read_store_write_grants(dec: &mut Decoder<'_>) -> Result<Vec<StoreWriteGrant>, i32> {
     let len = dec.read_count(MAX_VEC_LEN)?;
     let mut out = Vec::with_capacity(len.min(dec.remaining() / 16));
     for _ in 0..len {
-        let writer_actor = dec.read_usize()?;
-        let cap_id = dec.read_usize()?;
-        let store_id = dec.read_usize()?;
-        let field_id = dec.read_usize()?;
-        out.push(StoreWriteGrant {
-            writer_actor,
-            cap_id,
-            store_id,
-            field_id,
-        });
+        out.push(read_store_write_grant(dec)?);
     }
     Ok(out)
 }
@@ -1353,13 +1394,17 @@ fn read_app_pref_grants(dec: &mut Decoder<'_>) -> Result<Vec<AppPrefGrant>, i32>
     Ok(out)
 }
 
+fn push_store_write_grant(out: &mut Vec<u8>, g: &StoreWriteGrant) -> Result<(), i32> {
+    push_usize(out, g.writer_actor)?;
+    push_usize(out, g.cap_id)?;
+    push_usize(out, g.store_id)?;
+    push_usize(out, g.field_id)
+}
+
 fn push_store_write_grants(out: &mut Vec<u8>, grants: &[StoreWriteGrant]) -> Result<(), i32> {
     push_count(out, grants.len())?;
     for g in grants {
-        push_usize(out, g.writer_actor)?;
-        push_usize(out, g.cap_id)?;
-        push_usize(out, g.store_id)?;
-        push_usize(out, g.field_id)?;
+        push_store_write_grant(out, g)?;
     }
     Ok(())
 }
@@ -1521,4 +1566,198 @@ pub fn dispatch_admit_capability_pin(bytes: &[u8], out: &mut Vec<u8>) -> i32 {
     );
     out.push(u8::from(ok));
     i32::from(ok)
+}
+
+// ---------------------------------------------------------------------------
+// 8. Stateful Flow-Graph-Checked Relay Session (AI-05 + AI-06)
+
+pub fn decode_init_relays(bytes: &[u8]) -> Result<InitRelaysInput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let actor_count = dec.read_count(MAX_VEC_LEN)?;
+    let max_relay_passes = dec.read_usize()?;
+    let declared_writes = read_store_write_grants(&mut dec)?;
+    let approved_writes = read_store_write_grants(&mut dec)?;
+    let approved_reads = read_store_read_grants(&mut dec)?;
+    let declared_invalidations = read_invalidation_edges(&mut dec)?;
+    let approved_invalidations = read_invalidation_edges(&mut dec)?;
+    let flow_graph_relays = read_relay_edges(&mut dec)?;
+    dec.finish()?;
+
+    Ok(InitRelaysInput {
+        actor_count,
+        max_relay_passes,
+        declared_writes,
+        approved_writes,
+        approved_reads,
+        declared_invalidations,
+        approved_invalidations,
+        flow_graph_relays,
+    })
+}
+
+pub fn try_encode_init_relays(input: &InitRelaysInput) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_count(&mut out, input.actor_count)?;
+    push_usize(&mut out, input.max_relay_passes)?;
+    push_store_write_grants(&mut out, &input.declared_writes)?;
+    push_store_write_grants(&mut out, &input.approved_writes)?;
+    push_store_read_grants(&mut out, &input.approved_reads)?;
+    push_invalidation_edges(&mut out, &input.declared_invalidations)?;
+    push_invalidation_edges(&mut out, &input.approved_invalidations)?;
+    push_relay_edges(&mut out, &input.flow_graph_relays)?;
+    Ok(out)
+}
+
+pub fn encode_init_relays(input: &InitRelaysInput) -> Vec<u8> {
+    try_encode_init_relays(input).expect("unified wire encode overflow")
+}
+
+pub fn decode_route_store_write(bytes: &[u8]) -> Result<RouteStoreWriteInput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let write = read_store_write_grant(&mut dec)?;
+    let declared_slot = dec.read_usize()?;
+    let approved_slot = dec.read_usize()?;
+    dec.finish()?;
+
+    Ok(RouteStoreWriteInput {
+        write,
+        declared_slot,
+        approved_slot,
+    })
+}
+
+pub fn try_encode_route_store_write(input: &RouteStoreWriteInput) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_store_write_grant(&mut out, &input.write)?;
+    push_usize(&mut out, input.declared_slot)?;
+    push_usize(&mut out, input.approved_slot)?;
+    Ok(out)
+}
+
+pub fn encode_route_store_write(input: &RouteStoreWriteInput) -> Vec<u8> {
+    try_encode_route_store_write(input).expect("unified wire encode overflow")
+}
+
+pub(crate) fn encode_route_store_write_output_into(
+    out: &mut Vec<u8>,
+    relay_seq: usize,
+    recipients: &[usize],
+) -> Result<(), i32> {
+    push_u8(out, 1)?;
+    push_usize(out, relay_seq)?;
+    push_count(out, recipients.len())?;
+    for &r in recipients {
+        push_usize(out, r)?;
+    }
+    Ok(())
+}
+
+pub fn decode_route_store_write_output(bytes: &[u8]) -> Result<RouteStoreWriteOutput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let admitted = dec.read_bool()?;
+    if !admitted {
+        dec.finish()?;
+        return Ok(RouteStoreWriteOutput {
+            admitted: false,
+            relay_seq: 0,
+            recipients: Vec::new(),
+        });
+    }
+
+    let relay_seq = dec.read_u32()?;
+    let len = dec.read_count(MAX_VEC_LEN)?;
+    let mut recipients = Vec::with_capacity(len.min(dec.remaining() / 4));
+    for _ in 0..len {
+        recipients.push(dec.read_u32()?);
+    }
+    dec.finish()?;
+
+    Ok(RouteStoreWriteOutput {
+        admitted: true,
+        relay_seq,
+        recipients,
+    })
+}
+
+pub fn decode_route_invalidation(bytes: &[u8]) -> Result<RouteInvalidationInput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let writer_actor = dec.read_usize()?;
+    let op_id = dec.read_usize()?;
+    let when_tag = dec.read_usize()?;
+    let is_late = dec.read_bool()?;
+    dec.finish()?;
+
+    Ok(RouteInvalidationInput {
+        writer_actor,
+        op_id,
+        when_tag,
+        is_late,
+    })
+}
+
+pub fn try_encode_route_invalidation(input: &RouteInvalidationInput) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_usize(&mut out, input.writer_actor)?;
+    push_usize(&mut out, input.op_id)?;
+    push_usize(&mut out, input.when_tag)?;
+    push_bool(&mut out, input.is_late)?;
+    Ok(out)
+}
+
+pub fn encode_route_invalidation(input: &RouteInvalidationInput) -> Vec<u8> {
+    try_encode_route_invalidation(input).expect("unified wire encode overflow")
+}
+
+pub(crate) fn encode_route_invalidation_output_into(
+    out: &mut Vec<u8>,
+    relay_seq: usize,
+    targets: &[(usize, usize)],
+) -> Result<(), i32> {
+    push_u8(out, 1)?;
+    push_usize(out, relay_seq)?;
+    push_count(out, targets.len())?;
+    for &(reader, query_id) in targets {
+        push_usize(out, reader)?;
+        push_usize(out, query_id)?;
+    }
+    Ok(())
+}
+
+pub fn decode_route_invalidation_output(bytes: &[u8]) -> Result<RouteInvalidationOutput, i32> {
+    check_input_budget(bytes)?;
+    let mut dec = Decoder::new(bytes);
+
+    let admitted = dec.read_bool()?;
+    if !admitted {
+        dec.finish()?;
+        return Ok(RouteInvalidationOutput {
+            admitted: false,
+            relay_seq: 0,
+            targets: Vec::new(),
+        });
+    }
+
+    let relay_seq = dec.read_u32()?;
+    let len = dec.read_count(MAX_VEC_LEN)?;
+    let mut targets = Vec::with_capacity(len.min(dec.remaining() / 8));
+    for _ in 0..len {
+        let reader = dec.read_u32()?;
+        let query_id = dec.read_u32()?;
+        targets.push((reader, query_id));
+    }
+    dec.finish()?;
+
+    Ok(RouteInvalidationOutput {
+        admitted: true,
+        relay_seq,
+        targets,
+    })
 }

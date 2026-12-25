@@ -18,11 +18,13 @@ use fetch_boundary_checked::{
 };
 use fetch_broker_wasm::{
     Broker, broker_abi_version, broker_admit_capability_pin, broker_admit_dispatch,
-    broker_admit_dom_op, broker_admit_host_op, broker_check_data, broker_check_plan,
-    broker_check_relay_coverage, broker_check_routing_tables_covered,
+    broker_admit_dom_op, broker_admit_host_op, broker_begin_relay_drain, broker_check_data,
+    broker_check_plan, broker_check_relay_coverage, broker_check_routing_tables_covered,
     broker_evaluate_neutral_response, broker_execute_trace, broker_frame_count, broker_init,
-    broker_input_ptr, broker_neutral_input_ptr, broker_output_len, broker_output_ptr, broker_reset,
-    broker_step, broker_validate_credentials, broker_validate_slot_table, unified, wire,
+    broker_init_relays, broker_input_ptr, broker_neutral_input_ptr, broker_output_len,
+    broker_output_ptr, broker_reset, broker_retire_actor, broker_route_invalidation,
+    broker_route_store_write, broker_step, broker_validate_credentials, broker_validate_slot_table,
+    unified, wire,
 };
 
 static FFI_LOCK: Mutex<()> = Mutex::new(());
@@ -3710,5 +3712,724 @@ fn stage3_remediation_ai06_routing_tables_coverage_over_c_abi() {
     assert_eq!(
         broker.check_routing_tables_covered_bytes(&with_extra),
         wire::ERR_TRAILING_BYTES
+    );
+}
+
+fn sample_checked_relay_init(max_relay_passes: usize) -> unified::InitRelaysInput {
+    let w0 = StoreWriteGrant {
+        writer_actor: 0,
+        cap_id: 1,
+        store_id: 10,
+        field_id: 2,
+    };
+    let w1 = StoreWriteGrant {
+        writer_actor: 1,
+        cap_id: 3,
+        store_id: 20,
+        field_id: 4,
+    };
+    // Intentionally unsorted + duplicate read grants to verify strictly
+    // increasing deduplicated recipient ordering from CheckedRelayRouter.
+    let approved_reads = vec![
+        StoreReadGrant {
+            reader_actor: 3,
+            store_id: 10,
+        },
+        StoreReadGrant {
+            reader_actor: 1,
+            store_id: 10,
+        },
+        StoreReadGrant {
+            reader_actor: 3,
+            store_id: 10,
+        },
+        StoreReadGrant {
+            reader_actor: 2,
+            store_id: 20,
+        },
+    ];
+    let inv_normal = InvalidationEdge {
+        writer_actor: 0,
+        op_id: 5,
+        when_tag: 1,
+        reader_actor: 1,
+        query_id: 100,
+        late_allowed: false,
+    };
+    let inv_late = InvalidationEdge {
+        writer_actor: 0,
+        op_id: 5,
+        when_tag: 1,
+        reader_actor: 2,
+        query_id: 200,
+        late_allowed: true,
+    };
+    let inv_unapproved = InvalidationEdge {
+        writer_actor: 0,
+        op_id: 5,
+        when_tag: 1,
+        reader_actor: 3,
+        query_id: 300,
+        late_allowed: true,
+    };
+    unified::InitRelaysInput {
+        actor_count: 4,
+        max_relay_passes,
+        declared_writes: vec![w0, w1],
+        approved_writes: vec![w0, w1],
+        approved_reads,
+        declared_invalidations: vec![inv_normal, inv_late, inv_unapproved],
+        approved_invalidations: vec![inv_normal, inv_late],
+        flow_graph_relays: vec![
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 10,
+                sub_id: 2,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 3,
+                channel_id: 10,
+                sub_id: 2,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_STORE,
+                writer_actor: 1,
+                reader_actor: 2,
+                channel_id: 20,
+                sub_id: 4,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_INVALIDATION,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 5,
+                sub_id: 100,
+            },
+            RelayEdge {
+                kind: unified::RELAY_KIND_INVALIDATION,
+                writer_actor: 0,
+                reader_actor: 2,
+                channel_id: 5,
+                sub_id: 200,
+            },
+        ],
+    }
+}
+
+#[test]
+fn stage4_checked_relay_session_store_write_invalidation_and_retire_over_c_abi() {
+    let _guard = FFI_LOCK.lock().unwrap();
+    assert_eq!(broker_abi_version(), wire::ABI_VERSION);
+
+    let init_ok = sample_checked_relay_init(5);
+    assert_eq!(
+        unified::decode_init_relays(&unified::encode_init_relays(&init_ok)),
+        Ok(init_ok.clone())
+    );
+
+    // 1. AI-06 coverage rejection: dropping any required flow-graph edge fails closed (0)
+    //    and leaves no active relay session (subsequent calls return ERR_UNINITIALIZED).
+    let mut uncovered = init_ok.clone();
+    uncovered.flow_graph_relays.pop();
+    assert_eq!(
+        ffi_call_with_bytes(&unified::encode_init_relays(&uncovered), broker_init_relays),
+        (0, vec![0])
+    );
+    assert_eq!(broker_retire_actor(0), wire::ERR_UNINITIALIZED);
+    assert_eq!(broker_output_len(), 0);
+
+    let sw_req = unified::RouteStoreWriteInput {
+        write: init_ok.declared_writes[0],
+        declared_slot: 0,
+        approved_slot: 0,
+    };
+    assert_eq!(
+        unified::decode_route_store_write(&unified::encode_route_store_write(&sw_req)),
+        Ok(sw_req)
+    );
+    let sw_bytes = unified::encode_route_store_write(&sw_req);
+    assert_eq!(
+        ffi_call_with_bytes(&sw_bytes, broker_route_store_write),
+        (wire::ERR_UNINITIALIZED, Vec::new())
+    );
+
+    let inv_req = unified::RouteInvalidationInput {
+        writer_actor: 0,
+        op_id: 5,
+        when_tag: 1,
+        is_late: false,
+    };
+    assert_eq!(
+        unified::decode_route_invalidation(&unified::encode_route_invalidation(&inv_req)),
+        Ok(inv_req)
+    );
+    let inv_bytes = unified::encode_route_invalidation(&inv_req);
+    assert_eq!(
+        ffi_call_with_bytes(&inv_bytes, broker_route_invalidation),
+        (wire::ERR_UNINITIALIZED, Vec::new())
+    );
+
+    // 2. Covered tables initialize cleanly (1, [1]).
+    assert_eq!(
+        ffi_call_with_bytes(&unified::encode_init_relays(&init_ok), broker_init_relays),
+        (1, vec![1])
+    );
+
+    // 3. B06 store write returns monotonic relay_seq=1 and sorted live approved readers [1, 3].
+    let (rc, out) = ffi_call_with_bytes(&sw_bytes, broker_route_store_write);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_route_store_write_output(&out),
+        Ok(unified::RouteStoreWriteOutput {
+            admitted: true,
+            relay_seq: 1,
+            recipients: vec![1, 3],
+        })
+    );
+
+    // Unapproved write / wrong slot denied (0, [0]) without advancing relay_seq or consuming pass budget.
+    let bad_slot_req = unified::RouteStoreWriteInput {
+        write: init_ok.declared_writes[0],
+        declared_slot: 0,
+        approved_slot: 1,
+    };
+    let (rc, out) = ffi_call_with_bytes(
+        &unified::encode_route_store_write(&bad_slot_req),
+        broker_route_store_write,
+    );
+    assert_eq!((rc, out.clone()), (0, vec![0]));
+    assert_eq!(
+        unified::decode_route_store_write_output(&out),
+        Ok(unified::RouteStoreWriteOutput {
+            admitted: false,
+            relay_seq: 0,
+            recipients: Vec::new(),
+        })
+    );
+
+    let unapproved_write_req = unified::RouteStoreWriteInput {
+        write: StoreWriteGrant {
+            field_id: 99,
+            ..init_ok.declared_writes[0]
+        },
+        declared_slot: 0,
+        approved_slot: 0,
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_route_store_write(&unapproved_write_req),
+            broker_route_store_write
+        ),
+        (0, vec![0])
+    );
+
+    // 4. B07 invalidation: non-late hits both dual-approved edges (excludes unapproved actor 3),
+    //    and advances shared monotonic relay_seq to 2.
+    let (rc, out) = ffi_call_with_bytes(&inv_bytes, broker_route_invalidation);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_route_invalidation_output(&out),
+        Ok(unified::RouteInvalidationOutput {
+            admitted: true,
+            relay_seq: 2,
+            targets: vec![(1, 100), (2, 200)],
+        })
+    );
+
+    // Late invalidation gates on `late_allowed`: only (2, 200) is routed; relay_seq=3.
+    let inv_late_bytes = unified::encode_route_invalidation(&unified::RouteInvalidationInput {
+        is_late: true,
+        ..inv_req
+    });
+    let (rc, out) = ffi_call_with_bytes(&inv_late_bytes, broker_route_invalidation);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_route_invalidation_output(&out),
+        Ok(unified::RouteInvalidationOutput {
+            admitted: true,
+            relay_seq: 3,
+            targets: vec![(2, 200)],
+        })
+    );
+
+    // 5. Retire reader actor 1: valid retire returns 1 ([1]), idempotent repeat returns 1 ([1]),
+    //    out-of-range actor returns 0 ([0]).
+    assert_eq!(broker_retire_actor(1), 1);
+    assert_eq!(broker_output_len(), 1);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(broker_output_ptr() as *const u8, 1) },
+        &[1]
+    );
+    assert_eq!(broker_retire_actor(1), 1);
+    assert_eq!(broker_retire_actor(4), 0);
+    assert_eq!(broker_output_len(), 1);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(broker_output_ptr() as *const u8, 1) },
+        &[0]
+    );
+
+    // Retired actor 1 cannot write (denied, does not advance seq/passes).
+    let retired_writer_bytes = unified::encode_route_store_write(&unified::RouteStoreWriteInput {
+        write: init_ok.declared_writes[1],
+        declared_slot: 1,
+        approved_slot: 1,
+    });
+    assert_eq!(
+        ffi_call_with_bytes(&retired_writer_bytes, broker_route_store_write),
+        (0, vec![0])
+    );
+    let retired_inv_bytes = unified::encode_route_invalidation(&unified::RouteInvalidationInput {
+        writer_actor: 1,
+        op_id: 5,
+        when_tag: 1,
+        is_late: false,
+    });
+    let (rc, out) = ffi_call_with_bytes(&retired_inv_bytes, broker_route_invalidation);
+    assert_eq!((rc, out.clone()), (0, vec![0]));
+    assert_eq!(
+        unified::decode_route_invalidation_output(&out),
+        Ok(unified::RouteInvalidationOutput {
+            admitted: false,
+            relay_seq: 0,
+            targets: Vec::new(),
+        })
+    );
+
+    // Retired actor 1 no longer receives store writes (only [3]; relay_seq=4) or invalidations
+    // (only [(2, 200)]; relay_seq=5).
+    let (rc, out) = ffi_call_with_bytes(&sw_bytes, broker_route_store_write);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_route_store_write_output(&out),
+        Ok(unified::RouteStoreWriteOutput {
+            admitted: true,
+            relay_seq: 4,
+            recipients: vec![3],
+        })
+    );
+
+    let (rc, out) = ffi_call_with_bytes(&inv_bytes, broker_route_invalidation);
+    assert_eq!(rc, 1);
+    assert_eq!(
+        unified::decode_route_invalidation_output(&out),
+        Ok(unified::RouteInvalidationOutput {
+            admitted: true,
+            relay_seq: 5,
+            targets: vec![(2, 200)],
+        })
+    );
+
+    // 6. Pass budget (max_relay_passes = 5) is now exhausted: both store writes and
+    //    invalidations fail closed (0, [0]).
+    assert_eq!(
+        ffi_call_with_bytes(&sw_bytes, broker_route_store_write),
+        (0, vec![0])
+    );
+    assert_eq!(
+        ffi_call_with_bytes(&inv_bytes, broker_route_invalidation),
+        (0, vec![0])
+    );
+
+    // 7. Re-initializing with uncovered tables clears the previously active session (fail-closed).
+    assert_eq!(
+        ffi_call_with_bytes(&unified::encode_init_relays(&uncovered), broker_init_relays),
+        (0, vec![0])
+    );
+    assert_eq!(
+        ffi_call_with_bytes(&sw_bytes, broker_route_store_write),
+        (wire::ERR_UNINITIALIZED, Vec::new())
+    );
+    assert_eq!(broker_retire_actor(0), wire::ERR_UNINITIALIZED);
+}
+
+#[test]
+fn stage4_checked_relay_wire_hygiene_and_reset_isolation() {
+    let _guard = FFI_LOCK.lock().unwrap();
+
+    // Bad input len over C-ABI.
+    assert_eq!(broker_init_relays(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(broker_route_store_write(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+    assert_eq!(broker_route_invalidation(u32::MAX), wire::ERR_BAD_INPUT_LEN);
+
+    let mut broker = Broker::new();
+    let init_ok = sample_checked_relay_init(4);
+    let init_bytes = unified::encode_init_relays(&init_ok);
+    let sw_bytes = unified::encode_route_store_write(&unified::RouteStoreWriteInput {
+        write: init_ok.declared_writes[0],
+        declared_slot: 0,
+        approved_slot: 0,
+    });
+    let inv_bytes = unified::encode_route_invalidation(&unified::RouteInvalidationInput {
+        writer_actor: 0,
+        op_id: 5,
+        when_tag: 1,
+        is_late: false,
+    });
+
+    // Uninitialized checks on a fresh Broker.
+    assert_eq!(broker.retire_actor(0), wire::ERR_UNINITIALIZED);
+    assert!(broker.output().is_empty());
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED
+    );
+    assert!(broker.output().is_empty());
+    assert_eq!(
+        broker.route_invalidation_bytes(&inv_bytes),
+        wire::ERR_UNINITIALIZED
+    );
+    assert!(broker.output().is_empty());
+
+    // Initialize fetch session AND relay session; verify `reset()`, `init_bytes()`,
+    // `Observation::Disposed`, and malformed `init_relays_bytes()` all clear `relay_session` fail-closed.
+    let g = grant(0);
+    let fetch_init = wire::encode_init(1, 1, 10_000, &policy(g), &[get_plan()]);
+    assert_eq!(broker.init_bytes(&fetch_init), 0);
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    assert_eq!(broker.route_store_write_bytes(&sw_bytes), 1);
+    assert_eq!(
+        unified::decode_route_store_write_output(broker.output())
+            .unwrap()
+            .relay_seq,
+        1
+    );
+
+    // 1. `reset()` must clear relay_session.
+    assert_eq!(broker.reset(), 0);
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "Broker::reset() must clear relay_session fail-closed"
+    );
+
+    // 2. `init_bytes()` must clear relay_session.
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    assert_eq!(broker.init_bytes(&fetch_init), 0);
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "Broker::init_bytes() must clear prior relay_session"
+    );
+
+    // 3. `Observation::Disposed` must clear relay_session.
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    let (_, obs) = step_frame(&mut broker, &frame(Owner::Host, Command::Dispose));
+    assert_eq!(obs, Observation::Disposed);
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "Observation::Disposed must clear relay_session"
+    );
+    assert_eq!(
+        broker.route_invalidation_bytes(&inv_bytes),
+        wire::ERR_UNINITIALIZED
+    );
+
+    // 4. Malformed `init_relays_bytes()` must clear any prior active relay_session.
+    assert_eq!(broker.init_bytes(&fetch_init), 0);
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    assert_eq!(
+        broker.init_relays_bytes(&init_bytes[..init_bytes.len() - 1]),
+        wire::ERR_TRUNCATED
+    );
+    assert_eq!(
+        broker.route_store_write_bytes(&sw_bytes),
+        wire::ERR_UNINITIALIZED,
+        "failed init_relays must not retain stale relay_session"
+    );
+    // Re-init cleanly before running the truncated/trailing matrix on route_* calls.
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+
+    // Truncated and trailing bytes for all three relay wire decoders.
+    type DispatchFn = fn(&mut Broker, &[u8]) -> i32;
+    let cases: [(&str, Vec<u8>, DispatchFn); 3] = [
+        ("init_relays", init_bytes.clone(), Broker::init_relays_bytes),
+        (
+            "route_store_write",
+            sw_bytes.clone(),
+            Broker::route_store_write_bytes,
+        ),
+        (
+            "route_invalidation",
+            inv_bytes.clone(),
+            Broker::route_invalidation_bytes,
+        ),
+    ];
+    for (label, valid, dispatch) in cases {
+        assert_eq!(
+            dispatch(&mut broker, &valid[..valid.len() - 1]),
+            wire::ERR_TRUNCATED,
+            "{label} truncated"
+        );
+        assert!(broker.output().is_empty());
+
+        let mut with_extra = valid.clone();
+        with_extra.push(0x99);
+        assert_eq!(
+            dispatch(&mut broker, &with_extra),
+            wire::ERR_TRAILING_BYTES,
+            "{label} trailing"
+        );
+        assert!(broker.output().is_empty());
+        if label == "init_relays" {
+            assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+        }
+    }
+
+    // actor_count > MAX_VEC_LEN rejected with ERR_LIMIT_EXCEEDED (OOM-safe).
+    let mut over_actors = init_ok.clone();
+    over_actors.actor_count = unified::MAX_VEC_LEN + 1;
+    assert_eq!(
+        unified::try_encode_init_relays(&over_actors),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    let mut raw_over_actors = init_bytes.clone();
+    raw_over_actors[0..4].copy_from_slice(&((unified::MAX_VEC_LEN + 1) as u32).to_le_bytes());
+    assert_eq!(
+        broker.init_relays_bytes(&raw_over_actors),
+        wire::ERR_LIMIT_EXCEEDED
+    );
+
+    // Payload exceeding MAX_INPUT_BYTES -> ERR_LIMIT_EXCEEDED.
+    let huge = vec![0u8; unified::MAX_INPUT_BYTES + 1];
+    assert_eq!(broker.init_relays_bytes(&huge), wire::ERR_LIMIT_EXCEEDED);
+    assert_eq!(broker.init_relays_bytes(&init_bytes), 1);
+    assert_eq!(
+        broker.route_store_write_bytes(&huge),
+        wire::ERR_LIMIT_EXCEEDED
+    );
+    assert_eq!(
+        broker.route_invalidation_bytes(&huge),
+        wire::ERR_LIMIT_EXCEEDED
+    );
+
+    // Invalid bool tag in RouteInvalidationInput -> ERR_INVALID_TAG.
+    let mut bad_bool_inv = inv_bytes;
+    *bad_bool_inv.last_mut().unwrap() = 2;
+    assert_eq!(
+        broker.route_invalidation_bytes(&bad_bool_inv),
+        wire::ERR_INVALID_TAG
+    );
+
+    // Output decoder hygiene for both output types.
+    assert_eq!(
+        unified::decode_route_store_write_output(&[]),
+        Err(wire::ERR_TRUNCATED)
+    );
+    assert_eq!(
+        unified::decode_route_store_write_output(&[2]),
+        Err(wire::ERR_INVALID_TAG)
+    );
+    assert_eq!(
+        unified::decode_route_store_write_output(&[0, 0]),
+        Err(wire::ERR_TRAILING_BYTES)
+    );
+    assert_eq!(
+        unified::decode_route_store_write_output(&[1, 1, 0, 0, 0]),
+        Err(wire::ERR_TRUNCATED)
+    );
+    let mut over_out = vec![1];
+    over_out.extend_from_slice(&1u32.to_le_bytes());
+    over_out.extend_from_slice(&((unified::MAX_VEC_LEN + 1) as u32).to_le_bytes());
+    assert_eq!(
+        unified::decode_route_store_write_output(&over_out),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+
+    assert_eq!(
+        unified::decode_route_invalidation_output(&[]),
+        Err(wire::ERR_TRUNCATED)
+    );
+    assert_eq!(
+        unified::decode_route_invalidation_output(&[2]),
+        Err(wire::ERR_INVALID_TAG)
+    );
+    assert_eq!(
+        unified::decode_route_invalidation_output(&[0, 0]),
+        Err(wire::ERR_TRAILING_BYTES)
+    );
+    assert_eq!(
+        unified::decode_route_invalidation_output(&over_out),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+}
+
+#[test]
+fn stage4_begin_relay_drain_resets_per_drain_passes_and_preserves_seq_and_retirement() {
+    let _guard = FFI_LOCK.lock().unwrap();
+    assert_eq!(broker_abi_version(), wire::ABI_VERSION);
+
+    let init_ok = sample_checked_relay_init(4);
+    let init_bytes = unified::encode_init_relays(&init_ok);
+    let sw_bytes = unified::encode_route_store_write(&unified::RouteStoreWriteInput {
+        write: init_ok.declared_writes[0],
+        declared_slot: 0,
+        approved_slot: 0,
+    });
+    let inv_bytes = unified::encode_route_invalidation(&unified::RouteInvalidationInput {
+        writer_actor: 0,
+        op_id: 5,
+        when_tag: 1,
+        is_late: false,
+    });
+
+    // 1. Uninitialized and disposed sessions return 0 on `begin_relay_drain()`.
+    let mut fresh = Broker::new();
+    assert_eq!(fresh.begin_relay_drain(), 0);
+    assert_eq!(fresh.output(), &[0]);
+
+    let g = grant(0);
+    let fetch_init = wire::encode_init(1, 1, 10_000, &policy(g), &[get_plan()]);
+    assert_eq!(fresh.init_bytes(&fetch_init), 0);
+    // Fetch session alive, but no relay session yet -> 0.
+    assert_eq!(fresh.begin_relay_drain(), 0);
+    assert_eq!(fresh.output(), &[0]);
+
+    assert_eq!(fresh.init_relays_bytes(&init_bytes), 1);
+    assert_eq!(fresh.begin_relay_drain(), 1);
+    assert_eq!(fresh.output(), &[1]);
+
+    // After `reset()` clears relay_session -> 0.
+    assert_eq!(fresh.reset(), 0);
+    assert_eq!(fresh.begin_relay_drain(), 0);
+    assert_eq!(fresh.output(), &[0]);
+
+    // After `Observation::Disposed` -> 0.
+    assert_eq!(fresh.init_relays_bytes(&init_bytes), 1);
+    let (_, obs) = step_frame(&mut fresh, &frame(Owner::Host, Command::Dispose));
+    assert_eq!(obs, Observation::Disposed);
+    assert_eq!(fresh.begin_relay_drain(), 0);
+    assert_eq!(fresh.output(), &[0]);
+
+    // 2. Over C-ABI: initialize fetch + relay session with max_relay_passes = 4.
+    assert_eq!(ffi_call_with_bytes(&fetch_init, broker_init).0, 0);
+    assert_eq!(broker_begin_relay_drain(), 0);
+    assert_eq!(
+        ffi_call_with_bytes(&init_bytes, broker_init_relays),
+        (1, vec![1])
+    );
+
+    // 3. Exceeding max_relay_passes = 4 inside a SINGLE drain STILL fails closed on the 5th relay.
+    let mut expected_seq: u32 = 0;
+    for pass in 0..4u32 {
+        let (rc, out) = if pass % 2 == 0 {
+            ffi_call_with_bytes(&sw_bytes, broker_route_store_write)
+        } else {
+            ffi_call_with_bytes(&inv_bytes, broker_route_invalidation)
+        };
+        assert_eq!(rc, 1);
+        expected_seq += 1;
+        if pass % 2 == 0 {
+            assert_eq!(
+                unified::decode_route_store_write_output(&out),
+                Ok(unified::RouteStoreWriteOutput {
+                    admitted: true,
+                    relay_seq: expected_seq,
+                    recipients: vec![1, 3],
+                })
+            );
+        } else {
+            assert_eq!(
+                unified::decode_route_invalidation_output(&out),
+                Ok(unified::RouteInvalidationOutput {
+                    admitted: true,
+                    relay_seq: expected_seq,
+                    targets: vec![(1, 100), (2, 200)],
+                })
+            );
+        }
+    }
+    // 5th relay in the same drain must fail closed (rc == 0) without advancing relay_seq.
+    assert_eq!(
+        ffi_call_with_bytes(&sw_bytes, broker_route_store_write),
+        (0, vec![0])
+    );
+    assert_eq!(
+        ffi_call_with_bytes(&inv_bytes, broker_route_invalidation),
+        (0, vec![0])
+    );
+
+    // 4. Retire actor 1 and verify it remains permanently retired across 30+ drains
+    //    while 100+ relays succeed with strictly monotonic relay_seq = 1..=120!
+    assert_eq!(broker_retire_actor(1), 1);
+
+    for drain in 0..30u32 {
+        assert_eq!(broker_begin_relay_drain(), 1);
+        assert_eq!(broker_output_len(), 1);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(broker_output_ptr() as *const u8, 1) },
+            &[1]
+        );
+
+        // Retired actor 1 still cannot write after `broker_begin_relay_drain()`.
+        let retired_writer_bytes =
+            unified::encode_route_store_write(&unified::RouteStoreWriteInput {
+                write: init_ok.declared_writes[1],
+                declared_slot: 1,
+                approved_slot: 1,
+            });
+        assert_eq!(
+            ffi_call_with_bytes(&retired_writer_bytes, broker_route_store_write),
+            (0, vec![0])
+        );
+
+        for pass in 0..4u32 {
+            let use_store = (drain + pass) % 2 == 0;
+            let (rc, out) = if use_store {
+                ffi_call_with_bytes(&sw_bytes, broker_route_store_write)
+            } else {
+                ffi_call_with_bytes(&inv_bytes, broker_route_invalidation)
+            };
+            assert_eq!(rc, 1, "drain {drain} pass {pass} must succeed");
+            expected_seq += 1;
+            if use_store {
+                assert_eq!(
+                    unified::decode_route_store_write_output(&out),
+                    Ok(unified::RouteStoreWriteOutput {
+                        admitted: true,
+                        relay_seq: expected_seq,
+                        // Actor 1 stays permanently retired!
+                        recipients: vec![3],
+                    })
+                );
+            } else {
+                assert_eq!(
+                    unified::decode_route_invalidation_output(&out),
+                    Ok(unified::RouteInvalidationOutput {
+                        admitted: true,
+                        relay_seq: expected_seq,
+                        // Actor 1 stays permanently retired!
+                        targets: vec![(2, 200)],
+                    })
+                );
+            }
+        }
+
+        // 5th relay inside each drain MUST STILL fail closed (`rc == 0`).
+        assert_eq!(
+            ffi_call_with_bytes(&sw_bytes, broker_route_store_write),
+            (0, vec![0]),
+            "drain {drain} 5th relay must fail closed"
+        );
+    }
+
+    assert_eq!(expected_seq, 124);
+
+    // 5. Disposing the C-ABI session disables `broker_begin_relay_drain()` fail-closed (0).
+    let mut dispose_buf = Vec::new();
+    wire::encode_frame(&mut dispose_buf, &frame(Owner::Host, Command::Dispose));
+    assert_eq!(
+        ffi_call_with_bytes(&dispose_buf, broker_step).0,
+        i32::from(wire::OBS_DISPOSED)
+    );
+    assert_eq!(broker_begin_relay_drain(), 0);
+    assert_eq!(broker_output_len(), 1);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(broker_output_ptr() as *const u8, 1) },
+        &[0]
     );
 }

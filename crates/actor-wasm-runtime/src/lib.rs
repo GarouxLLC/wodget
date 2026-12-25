@@ -84,6 +84,21 @@ pub extern "C" fn actor_load_program(len: u32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn actor_set_isolated_actor(actor_idx: u32) -> i32 {
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.set_isolated_actor(actor_idx))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_load_program_for_actor(len: u32, actor_idx: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.load_program_for_actor_from_input(len, actor_idx)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn actor_set_dom_prefix(len: u32) -> i32 {
     let Ok(len) = usize::try_from(len) else {
         return ir_bin::ERR_BAD_INPUT_LEN;
@@ -159,6 +174,36 @@ pub extern "C" fn actor_deliver_error(len: u32) -> i32 {
         return ir_bin::ERR_BAD_INPUT_LEN;
     };
     with_runtime(ir_bin::ERR_REENTRANT, |rt| rt.deliver_error_from_input(len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_deliver_store_update(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.deliver_store_update_from_input(len)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_deliver_store_update_batch(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.deliver_store_update_batch_from_input(len)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn actor_deliver_invalidation(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return ir_bin::ERR_BAD_INPUT_LEN;
+    };
+    with_runtime(ir_bin::ERR_REENTRANT, |rt| {
+        rt.deliver_invalidation_from_input(len)
+    })
 }
 
 #[unsafe(no_mangle)]

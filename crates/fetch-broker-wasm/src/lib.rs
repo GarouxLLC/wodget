@@ -267,3 +267,68 @@ pub extern "C" fn broker_admit_capability_pin(len: u32) -> i32 {
         broker.admit_capability_pin_from_input(len)
     })
 }
+
+/// Initializes a stateful flow-graph-verified relay routing session via
+/// `actor_broker_checked::relay::CheckedRelayRouter::new` (`AI-05` + `AI-06`).
+/// Writes `[1]` and returns `1` if every routable grant is covered by
+/// `flow_graph_relays`, writes `[0]` and returns `0` (clearing any active relay
+/// session, fail-closed) if uncovered, or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_init_relays(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.init_relays_from_input(len)
+    })
+}
+
+/// Marks actor `actor_idx` retired in the active relay session so it can no
+/// longer write or receive B06/B07 relays. Writes `[1]` and returns `1` if
+/// `actor_idx < actor_count`, writes `[0]` and returns `0` if out of range, or
+/// returns `ERR_UNINITIALIZED` if no relay session is active.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_retire_actor(actor_idx: u32) -> i32 {
+    let Ok(actor_idx) = usize::try_from(actor_idx) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| broker.retire_actor(actor_idx))
+}
+
+/// Resets the active relay session's per-drain pass counter to zero while
+/// preserving its lifetime monotonic `relay_seq`, retired-actor set, and
+/// flow-graph-verified routing tables (`AI-05` + `AI-06`).
+/// Writes `[1]` and returns `1` when a live relay session is active, or writes
+/// `[0]` and returns `0` if uninitialized or disposed.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_begin_relay_drain() -> i32 {
+    with_broker(wire::ERR_REENTRANT, |broker| broker.begin_relay_drain())
+}
+
+/// Routes a B06 store write through the active `CheckedRelayRouter`.
+/// Writes `[1, relay_seq: u32, count: u32, recipients: u32...]` and returns `1`
+/// when admitted, writes `[0]` and returns `0` when denied, or returns `< 0` on
+/// uninitialized/wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_route_store_write(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.route_store_write_from_input(len)
+    })
+}
+
+/// Routes a B07 query invalidation through the active `CheckedRelayRouter`.
+/// Writes `[1, relay_seq: u32, count: u32, (reader: u32, query_id: u32)...]`
+/// and returns `1` when admitted, writes `[0]` and returns `0` when denied, or
+/// returns `< 0` on uninitialized/wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_route_invalidation(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.route_invalidation_from_input(len)
+    })
+}

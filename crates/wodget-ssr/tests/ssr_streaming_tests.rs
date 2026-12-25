@@ -13415,3 +13415,1083 @@ app "FM07 Cred Oblivious" {
         assert_eq!(trust_replays[0]["code"], "trust");
     }
 }
+
+// ============================================================================
+// Stage 4 Workstream 5: Option B Per-Actor Isolated SSR Streaming,
+// Unified Broker B06 Relay Pump, AI-06 Fail-Closed, and Per-Actor Replay
+// ============================================================================
+
+mod option_b_per_actor_ssr_tests {
+    use super::*;
+    use actor_broker_checked::relay::{
+        RELAY_KIND_STORE, RelayEdge, StoreReadGrant, StoreWriteGrant,
+    };
+    use actor_wasm_runtime::ir_bin::{
+        Action, Actor, CONC_DROP, DataStore, Expr, InvalidationInput, LIFE_ACTOR, Node, OP_QUERY,
+        OperationSpec, Program, Resource, Stmt, StoreUpdateInput,
+        encode::{
+            encode_deliver_invalidation, encode_deliver_store_update,
+            encode_deliver_store_update_batch, encode_program,
+        },
+        slice_program_for_actor,
+    };
+    use fetch_broker_wasm::unified::{
+        InitRelaysInput, RouteStoreWriteInput, decode_route_store_write_output, encode_init_relays,
+        encode_route_store_write,
+    };
+    use std::task::{Context, Poll, Wake, Waker};
+    use wodget::wasm::ArtifactDigest;
+    use wodget_ssr::ServedAsset;
+
+    struct SimpleWake {
+        ready: AtomicBool,
+        lock: Mutex<()>,
+        cv: std::sync::Condvar,
+    }
+
+    impl SimpleWake {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                ready: AtomicBool::new(false),
+                lock: Mutex::new(()),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+        fn park_until_notified(&self) {
+            let mut guard = self.lock.lock().unwrap();
+            while !self.ready.swap(false, Ordering::AcqRel) {
+                guard = self.cv.wait(guard).unwrap();
+            }
+        }
+    }
+
+    impl Wake for SimpleWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            let _g = self.lock.lock().unwrap();
+            self.ready.store(true, Ordering::Release);
+            self.cv.notify_one();
+        }
+    }
+
+    fn block_on_fut<F: std::future::Future>(fut: F) -> F::Output {
+        let wake = SimpleWake::new();
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(out) => return out,
+                Poll::Pending => wake.park_until_notified(),
+            }
+        }
+    }
+
+    fn make_stub_runtime_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wodget_ssr_optb_{tag}_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create stub runtime dir");
+        fs::write(
+            dir.join("actor_wasm_runtime.wasm"),
+            b"\0asm\x01\0\0\0FULL_RT_STUB",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("actor_wasm_runtime_core.wasm"),
+            b"\0asm\x01\0\0\0CORE_RT_STUB",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("fetch_broker_wasm.wasm"),
+            b"\0asm\x01\0\0\0BROKER_RT_STUB",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn extract_per_actor_replay(html: &str, actor_idx: usize) -> Value {
+        let needle =
+            format!("<script type=\"application/json\" data-wodget-replay=\"a{actor_idx}\"");
+        let pos = html
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing per-actor replay script for a{actor_idx} in HTML"));
+        let after = &html[pos + needle.len()..];
+        let gt = after.find('>').expect("closing > on replay script");
+        let body = &after[gt + 1..];
+        let end = body.find("</script>").expect("closing </script>");
+        serde_json::from_str(&body[..end]).expect("valid per-actor replay JSON")
+    }
+
+    fn extract_final_slot(html: &str, slot_id: &str) -> String {
+        let tpl_prefix = format!("<template data-wodget-swap=\"{slot_id}\"");
+        let mut last_swap: Option<String> = None;
+        let mut rest = html;
+        while let Some(pos) = rest.find(&tpl_prefix) {
+            let after = &rest[pos + tpl_prefix.len()..];
+            let gt = after.find('>').expect("template >");
+            let body = &after[gt + 1..];
+            let end = body.find("</template>").expect("</template>");
+            last_swap = Some(body[..end].to_owned());
+            rest = &body[end + "</template>".len()..];
+        }
+        if let Some(s) = last_swap {
+            return s;
+        }
+        let open = format!("<div data-wodget-slot=\"{slot_id}\"");
+        let pos = html
+            .find(&open)
+            .unwrap_or_else(|| panic!("missing slot `{slot_id}`"));
+        let after = &html[pos + open.len()..];
+        let gt = after.find('>').expect("slot >");
+        let body = &after[gt + 1..];
+        let mut depth = 1usize;
+        let mut idx = 0usize;
+        while idx < body.len() {
+            if body[idx..].starts_with("<div") {
+                depth += 1;
+                idx += 4;
+            } else if body[idx..].starts_with("</div>") {
+                depth -= 1;
+                if depth == 0 {
+                    return body[..idx].to_owned();
+                }
+                idx += 6;
+            } else {
+                idx += 1;
+            }
+        }
+        panic!("unclosed slot `{slot_id}`");
+    }
+
+    const MULTI_ACTOR_LAYOUT_SRC: &str = r#"
+app "OptionB MultiActor Parity" {
+  layout shell {
+    <div class="grid">
+      <section class="left"><actor-slot name="alpha_slot" /></section>
+      <section class="mid"><actor-slot name="beta_slot" /></section>
+      <section class="right"><actor-slot name="gamma_slot" /></section>
+    </div>
+  }
+
+  record Req { tag: text; }
+  record Res { label: text; }
+
+  capability fetch_alpha query(Req)->Res;
+  capability fetch_beta query(Req)->Res;
+  capability save_beta mutation(Req)->Res;
+  capability stream_beta stream(Req)->Res;
+
+  actor alpha {
+    uses fetch_alpha;
+    resource data_a: Res = fetch_alpha(Req { tag: "a" });
+    view in alpha_slot {
+      <p class="alpha">{#if has_value(data_a.data)}{value_or(data_a.data, Res { label: "" }).label}{:else}loading-alpha{/if}</p>
+    }
+  }
+
+  actor beta {
+    uses fetch_beta, save_beta, stream_beta;
+    resource data_b: Res = fetch_beta(Req { tag: "b" });
+    resource live_b: Res = stream_beta(Req { tag: "live" });
+    action do_save() {
+      let _r = await save_beta(Req { tag: "mut" });
+    }
+    view in beta_slot {
+      <p class="beta">{#if has_value(data_b.data)}{value_or(data_b.data, Res { label: "" }).label}{:else}loading-beta{/if}</p>
+    }
+  }
+
+  actor gamma {
+    state note: text = "static-gamma";
+    view in gamma_slot {
+      <p class="gamma">{note}</p>
+    }
+  }
+}
+"#;
+
+    const MULTI_ACTOR_LAYOUT_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": {},
+  "capabilities": {},
+  "records": {
+    "Req": { "tag": "text" },
+    "Res": { "label": "text" }
+  },
+  "providers": {
+    "p_alpha": { "transport": "json", "path": "/api/alpha" },
+    "p_beta": { "transport": "json", "path": "/api/beta" },
+    "p_save": { "transport": "json", "path": "/api/save" },
+    "p_stream": { "transport": "ndjson", "path": "/api/stream" }
+  },
+  "operations": {
+    "fetch_alpha": { "kind": "query", "input": { "record": "Req" }, "output": { "record": "Res" }, "binding": "p_alpha" },
+    "fetch_beta": { "kind": "query", "input": { "record": "Req" }, "output": { "record": "Res" }, "binding": "p_beta" },
+    "save_beta": { "kind": "mutation", "input": { "record": "Req" }, "output": { "record": "Res" }, "binding": "p_save" },
+    "stream_beta": { "kind": "stream", "input": { "record": "Req" }, "output": { "record": "Res" }, "binding": "p_stream" }
+  },
+  "actors": {
+    "alpha": { "reads": [], "uses": ["fetch_alpha"] },
+    "beta": { "reads": [], "uses": ["fetch_beta", "save_beta", "stream_beta"] },
+    "gamma": { "reads": [], "uses": [] }
+  }
+}"#;
+
+    #[test]
+    fn option_b_per_actor_ssr_matches_legacy_html_and_defers_streams_mutations() {
+        let policy = WodgetPolicy::from_json(MULTI_ACTOR_LAYOUT_POLICY).expect("parse policy");
+        let rt_dir = make_stub_runtime_dir("parity");
+
+        let legacy_wasm = compile_wasm(
+            MULTI_ACTOR_LAYOUT_SRC,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                per_actor_isolation: false,
+                runtime_dir: Some(rt_dir.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile legacy bundle");
+        let optb_wasm = compile_wasm(
+            MULTI_ACTOR_LAYOUT_SRC,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                per_actor_isolation: true,
+                runtime_dir: Some(rt_dir.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile Option B bundle");
+        let _ = fs::remove_dir_all(&rt_dir);
+
+        assert!(legacy_wasm.manifest.runtime.actor_modules.is_none());
+        assert_eq!(
+            optb_wasm
+                .manifest
+                .runtime
+                .actor_modules
+                .as_ref()
+                .map(Vec::len),
+            Some(3)
+        );
+
+        let legacy_bundle = SsrBundle::from_wasm_bundle(&legacy_wasm).expect("legacy SsrBundle");
+        let optb_bundle = SsrBundle::from_wasm_bundle(&optb_wasm).expect("optb SsrBundle");
+
+        let forbidden_hits = Arc::new(AtomicUsize::new(0));
+        let fh_clone = Arc::clone(&forbidden_hits);
+        let transport = Arc::new(ClosureSsrTransport::new(
+            move |req: &SsrQueryRequest| match req.path.as_str() {
+                "/api/alpha" => SsrQueryOutcome::OkJson(r#"{"label":"ALPHA-LIVE"}"#.to_owned()),
+                "/api/beta" => SsrQueryOutcome::OkJson(r#"{"label":"BETA-LIVE"}"#.to_owned()),
+                other => {
+                    fh_clone.fetch_add(1, Ordering::SeqCst);
+                    panic!("unexpected mutation/stream transport hit: {other}");
+                }
+            },
+        ));
+
+        let req = SsrRequest::new("/", "")
+            .with_dom_prefix("wm-optb-parity")
+            .with_deadline_ms(2_000);
+
+        let mut legacy_actor = InProcessActorEngine::new();
+        let mut legacy_broker = InProcessBrokerEngine::new();
+        let mut legacy_rec = ChunkRecorder::new(None);
+        let legacy_rep = stream_page(
+            &legacy_bundle,
+            &req,
+            &mut legacy_actor,
+            &mut legacy_broker,
+            Arc::clone(&transport),
+            &mut legacy_rec,
+        )
+        .expect("legacy stream_page");
+
+        let mut optb_actor = InProcessActorEngine::new();
+        let mut optb_broker = InProcessBrokerEngine::new();
+        let mut optb_rec = ChunkRecorder::new(None);
+        let optb_rep = stream_page(
+            &optb_bundle,
+            &req,
+            &mut optb_actor,
+            &mut optb_broker,
+            Arc::clone(&transport),
+            &mut optb_rec,
+        )
+        .expect("option B stream_page");
+
+        assert_eq!(forbidden_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(optb_rep.queries_dispatched, 2);
+        assert_eq!(optb_rep.queries_completed, 2);
+        assert_eq!(optb_rep.streams_deferred, 1);
+        assert_eq!(legacy_rep.streams_deferred, 1);
+
+        let legacy_html = legacy_rec.full_html();
+        let optb_html = optb_rec.full_html();
+
+        // Identical rendered HTML content across every layout slot!
+        for slot in ["alpha_slot", "beta_slot", "gamma_slot"] {
+            assert_eq!(
+                extract_final_slot(&optb_html, slot),
+                extract_final_slot(&legacy_html, slot),
+                "Option B per-actor SSR slot `{slot}` must match legacy single-VM SSR byte-for-byte"
+            );
+        }
+        assert_eq!(
+            extract_final_slot(&optb_html, "alpha_slot"),
+            "<p class=\"alpha\">ALPHA-LIVE</p>"
+        );
+        assert_eq!(
+            extract_final_slot(&optb_html, "beta_slot"),
+            "<p class=\"beta\">BETA-LIVE</p>"
+        );
+        assert_eq!(
+            extract_final_slot(&optb_html, "gamma_slot"),
+            "<p class=\"gamma\">static-gamma</p>"
+        );
+
+        // Strict per-actor boundary replay partitioning (`data-wodget-replay="a{r}"`).
+        let r0 = extract_per_actor_replay(&optb_html, 0);
+        let r1 = extract_per_actor_replay(&optb_html, 1);
+        let r2 = extract_per_actor_replay(&optb_html, 2);
+
+        assert_eq!(r0["schema_version"], 1);
+        assert_eq!(r0["actor_idx"], 0);
+        assert_eq!(r0["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(r0["entries"][0]["op"], "fetch_alpha");
+        assert!(r0["store_updates"].as_array().unwrap().is_empty());
+        assert!(!r0.to_string().contains("BETA-LIVE"));
+
+        assert_eq!(r1["schema_version"], 1);
+        assert_eq!(r1["actor_idx"], 1);
+        assert_eq!(r1["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(r1["entries"][0]["op"], "fetch_beta");
+        assert!(r1["store_updates"].as_array().unwrap().is_empty());
+        assert!(!r1.to_string().contains("ALPHA-LIVE"));
+
+        assert_eq!(r2["schema_version"], 1);
+        assert_eq!(r2["actor_idx"], 2);
+        assert!(r2["entries"].as_array().unwrap().is_empty());
+        assert!(r2["store_updates"].as_array().unwrap().is_empty());
+        assert!(!r2.to_string().contains("ALPHA-LIVE"));
+        assert!(!r2.to_string().contains("BETA-LIVE"));
+
+        // Async streaming parity on the same Option B bundle!
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_fut(stream_page_async(
+            &optb_bundle,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix("wm-optb-parity-async")
+                .with_deadline_ms(2_000),
+            Arc::new(SyncTransportAdapter::new(
+                Arc::clone(&transport) as Arc<dyn SsrTransport>
+            )),
+            &mut async_out,
+        ))
+        .expect("option B stream_page_async");
+        assert_eq!(async_rep.queries_completed, 2);
+        assert_eq!(async_rep.streams_deferred, 1);
+        let async_html = async_out.into_string().expect("utf8 async html");
+        for slot in ["alpha_slot", "beta_slot", "gamma_slot"] {
+            assert_eq!(
+                extract_final_slot(&async_html, slot),
+                extract_final_slot(&legacy_html, slot),
+                "async Option B slot `{slot}` must match legacy single-VM SSR"
+            );
+        }
+        assert_eq!(
+            extract_per_actor_replay(&async_html, 0)["entries"][0]["op"],
+            "fetch_alpha"
+        );
+        assert_eq!(
+            extract_per_actor_replay(&async_html, 1)["entries"][0]["op"],
+            "fetch_beta"
+        );
+        assert!(
+            extract_per_actor_replay(&async_html, 2)["entries"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    const B06_RELAY_SRC: &str = r#"
+app "OptionB B06 Relay Isolation" {
+  layout workspace {
+    <div class="relay-shell">
+      <header><actor-slot name="status_bar" /></header>
+      <section><actor-slot name="detail_pane" /></section>
+      <aside><actor-slot name="isolated_pane" /></aside>
+    </div>
+  }
+
+  data Shared {
+    status: text = "booting";
+  }
+
+  record StatusReq { env: text; }
+  record StatusRes { state: text; }
+
+  capability set_status writes Shared.status;
+  capability fetch_status query(StatusReq)->StatusRes;
+
+  headless actor coordinator {
+    uses fetch_status, set_status;
+    state last_state: text = "booting";
+    resource status_q: StatusRes = fetch_status(StatusReq { env: "prod" }) ready apply_status;
+    action apply_status(res: StatusRes) {
+      set last_state = res.state;
+    }
+    action publish_status(next: text) {
+      invoke set_status(next);
+    }
+  }
+
+  actor dashboard {
+    reads Shared;
+    view in status_bar {
+      <span class="badge">{Shared.status}</span>
+    }
+    view in detail_pane {
+      <p class="detail">Cluster: {Shared.status}</p>
+    }
+  }
+
+  actor bystander {
+    state local_label: text = "bystander-isolated";
+    view in isolated_pane {
+      <p class="bystander">{local_label}</p>
+    }
+  }
+}
+"#;
+
+    const B06_RELAY_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "Shared": { "fields": { "status": "text" } } },
+  "capabilities": { "set_status": { "store": "Shared", "field": "status" } },
+  "records": {
+    "StatusReq": { "env": "text" },
+    "StatusRes": { "state": "text" }
+  },
+  "providers": {
+    "status_api": { "transport": "json", "path": "/api/cluster/status" }
+  },
+  "operations": {
+    "fetch_status": {
+      "kind": "query",
+      "input": { "record": "StatusReq" },
+      "output": { "record": "StatusRes" },
+      "binding": "status_api"
+    }
+  },
+  "actors": {
+    "coordinator": { "reads": [], "uses": ["fetch_status", "set_status"] },
+    "dashboard": { "reads": ["Shared"], "uses": [] },
+    "bystander": { "reads": [], "uses": [] }
+  }
+}"#;
+
+    fn build_b06_relay_option_b_bundle() -> SsrBundle {
+        let policy = WodgetPolicy::from_json(B06_RELAY_POLICY).expect("parse relay policy");
+        let rt_dir = make_stub_runtime_dir("b06");
+        let wasm = compile_wasm(
+            B06_RELAY_SRC,
+            &policy,
+            Profile::Uix1,
+            &WasmEmitOptions {
+                enable_ssr: true,
+                per_actor_isolation: true,
+                runtime_dir: Some(rt_dir.clone()),
+                ..WasmEmitOptions::default()
+            },
+        )
+        .expect("compile B06 Option B bundle");
+        let _ = fs::remove_dir_all(&rt_dir);
+
+        // Build actor-0 slice where `apply_status` invokes `set_status(status_q.data.state)`
+        // upon query completion so the headless coordinator emits `EffectIntent::RelayStoreWrite`.
+        let coord_program = Program {
+            operations: vec![OperationSpec {
+                name: "fetch_status".to_owned(),
+                kind: OP_QUERY,
+                invalidates: vec![],
+                output_type: None,
+                item_type: None,
+            }],
+            data_stores: vec![DataStore {
+                name: "Shared".to_owned(),
+                fields: vec![(
+                    "status".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("booting".to_owned()),
+                )],
+            }],
+            capabilities: vec![(
+                "set_status".to_owned(),
+                "Shared".to_owned(),
+                "status".to_owned(),
+            )],
+            actors: vec![Actor {
+                name: "coordinator".to_owned(),
+                reads: vec![],
+                uses: vec!["fetch_status".to_owned(), "set_status".to_owned()],
+                state: vec![],
+                scope_fields: vec![],
+                derived: vec![],
+                resources: vec![Resource {
+                    name: "status_q".to_owned(),
+                    operation: "fetch_status".to_owned(),
+                    op_kind: OP_QUERY,
+                    query: None,
+                    argument: Expr::Record(vec![(
+                        "env".to_owned(),
+                        Expr::Literal(actor_wasm_runtime::value::Value::Text("prod".to_owned())),
+                    )]),
+                    when: None,
+                    watch: None,
+                    ready: Some("apply_status".to_owned()),
+                    family: None,
+                    cursor: None,
+                    cache: None,
+                    data_parents: vec![],
+                }],
+                resource_order: vec!["status_q".to_owned()],
+                interactions: vec![],
+                actions: vec![Action {
+                    name: "apply_status".to_owned(),
+                    scope: None,
+                    concurrency: CONC_DROP,
+                    lifetime: LIFE_ACTOR,
+                    params: vec![],
+                    body: vec![Stmt::Invoke {
+                        capability: "set_status".to_owned(),
+                        store: "Shared".to_owned(),
+                        field: "status".to_owned(),
+                        argument: Expr::Field {
+                            base: Box::new(Expr::SrcResource {
+                                name: "status_q".to_owned(),
+                                member: "data".to_owned(),
+                            }),
+                            name: "state".to_owned(),
+                        },
+                    }],
+                }],
+                view: vec![],
+                headless: true,
+                surfaces: vec![],
+            }],
+            ..Program::default()
+        };
+        let actor0_wir = encode_program(&coord_program);
+        let actor0_sha = sha256_hex(&actor0_wir);
+
+        let mut bundle = SsrBundle::from_wasm_bundle(&wasm).expect("SsrBundle");
+        bundle.manifest.artifacts.insert(
+            "actor-0.wir".to_owned(),
+            ArtifactDigest {
+                bytes: actor0_wir.len(),
+                sha256: actor0_sha,
+            },
+        );
+        bundle.assets.insert(
+            "actor-0.wir".to_owned(),
+            ServedAsset {
+                bytes: actor0_wir,
+                mime: "application/octet-stream".to_owned(),
+            },
+        );
+        bundle
+    }
+
+    #[test]
+    fn option_b_b06_relay_routes_to_approved_reader_and_never_leaks_to_bystander() {
+        let bundle = build_b06_relay_option_b_bundle();
+        let transport = Arc::new(ClosureSsrTransport::new(|req: &SsrQueryRequest| {
+            assert_eq!(req.path, "/api/cluster/status");
+            SsrQueryOutcome::OkJson(r#"{"state":"online-secret-42"}"#.to_owned())
+        }));
+
+        // 1. Synchronous `stream_page`
+        let mut actor = InProcessActorEngine::new();
+        let mut broker = InProcessBrokerEngine::new();
+        let mut rec = ChunkRecorder::new(None);
+        let req = SsrRequest::new("/", "")
+            .with_dom_prefix("wm-b06-sync")
+            .with_deadline_ms(2_000);
+        let rep = stream_page(
+            &bundle,
+            &req,
+            &mut actor,
+            &mut broker,
+            Arc::clone(&transport),
+            &mut rec,
+        )
+        .expect("Option B B06 stream_page");
+
+        assert_eq!(rep.queries_dispatched, 1);
+        assert_eq!(rep.queries_completed, 1);
+        assert!(rec.chunks.len() >= 3);
+        let chunk1 = &rec.chunks[0].1;
+        assert!(chunk1.contains("<span class=\"badge\">booting</span>"));
+        assert!(chunk1.contains("<p class=\"bystander\">bystander-isolated</p>"));
+
+        let full_html = rec.full_html();
+        assert_eq!(
+            extract_final_slot(&full_html, "status_bar"),
+            "<span class=\"badge\">online-secret-42</span>"
+        );
+        assert_eq!(
+            extract_final_slot(&full_html, "detail_pane"),
+            "<p class=\"detail\">Cluster: <!--wt-->online-secret-42</p>"
+        );
+        assert_eq!(
+            extract_final_slot(&full_html, "isolated_pane"),
+            "<p class=\"bystander\">bystander-isolated</p>"
+        );
+
+        // Verify exact per-actor boundary replay isolation (`data-wodget-replay="a{r}"`).
+        let r0 = extract_per_actor_replay(&full_html, 0);
+        let r1 = extract_per_actor_replay(&full_html, 1);
+        let r2 = extract_per_actor_replay(&full_html, 2);
+
+        assert_eq!(r0["schema_version"], 1);
+        assert_eq!(r0["actor_idx"], 0);
+        assert_eq!(r0["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(r0["entries"][0]["op"], "fetch_status");
+        assert!(r0["store_updates"].as_array().unwrap().is_empty());
+
+        assert_eq!(r1["schema_version"], 1);
+        assert_eq!(r1["actor_idx"], 1);
+        assert_eq!(
+            r1["entries"],
+            json!([{
+                "kind": "store_update",
+                "store": "Shared",
+                "field": "status",
+                "relay_seq": 1,
+                "value_json": "\"online-secret-42\""
+            }]),
+            "Actor 0's raw query response must never appear in Actor 1's replay entries; B06 store updates are interleaved chronologically in entries"
+        );
+        assert!(r1["store_updates"].as_array().unwrap().is_empty());
+        assert_eq!(r1["store_revisions"], json!({ "Shared.status": 1 }));
+
+        assert_eq!(r2["schema_version"], 1);
+        assert_eq!(r2["actor_idx"], 2);
+        assert!(r2["entries"].as_array().unwrap().is_empty());
+        assert!(r2["store_updates"].as_array().unwrap().is_empty());
+        assert_eq!(r2["store_revisions"], json!({}));
+        assert!(
+            !r2.to_string().contains("online-secret-42"),
+            "Non-reader bystander Actor 2 MUST NEVER receive Shared.status relay data"
+        );
+
+        // 2. Asynchronous `stream_page_async` + `stream_page_prepared_async`
+        let prepared = PreparedBundle::from_bundle(bundle.clone()).expect("PreparedBundle");
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_fut(stream_page_prepared_async(
+            &prepared,
+            &AsyncSsrRequest::new("/", "")
+                .with_dom_prefix("wm-b06-async")
+                .with_deadline_ms(2_000),
+            Arc::new(SyncTransportAdapter::new(transport)),
+            &mut async_out,
+        ))
+        .expect("Option B B06 stream_page_prepared_async");
+        assert_eq!(async_rep.queries_completed, 1);
+        assert!(async_rep.chunks_flushed >= 3);
+
+        let async_html = async_out.into_string().expect("utf8 async html");
+        assert_eq!(
+            extract_final_slot(&async_html, "status_bar"),
+            "<span class=\"badge\">online-secret-42</span>"
+        );
+        assert_eq!(
+            extract_final_slot(&async_html, "detail_pane"),
+            "<p class=\"detail\">Cluster: <!--wt-->online-secret-42</p>"
+        );
+        let ar1 = extract_per_actor_replay(&async_html, 1);
+        let ar2 = extract_per_actor_replay(&async_html, 2);
+        assert_eq!(
+            ar1["entries"],
+            json!([{
+                "kind": "store_update",
+                "store": "Shared",
+                "field": "status",
+                "relay_seq": 1,
+                "value_json": "\"online-secret-42\""
+            }])
+        );
+        assert!(ar1["store_updates"].as_array().unwrap().is_empty());
+        assert_eq!(ar1["store_revisions"], json!({ "Shared.status": 1 }));
+        assert!(ar2["entries"].as_array().unwrap().is_empty());
+        assert!(ar2["store_updates"].as_array().unwrap().is_empty());
+        assert!(!ar2.to_string().contains("online-secret-42"));
+    }
+
+    #[test]
+    fn option_b_tampered_ai06_relays_and_wir_slices_fail_closed() {
+        let base = build_b06_relay_option_b_bundle();
+
+        // 1. Tamper `manifest.relays.flow_graph_relays` (AI-06 uncovered relay table) ->
+        //    MUST fail closed at `broker.init_relays` in sync, prepared, and async SSR!
+        let mut tampered_relays = base.clone();
+        tampered_relays
+            .manifest
+            .relays
+            .as_mut()
+            .expect("relays")
+            .flow_graph_relays
+            .clear();
+
+        let transport = Arc::new(wodget_ssr::DeferringSsrTransport);
+        let mut actor = InProcessActorEngine::new();
+        let mut broker = InProcessBrokerEngine::new();
+        let mut out = Vec::new();
+        let err = stream_page(
+            &tampered_relays,
+            &SsrRequest::new("/", "").with_dom_prefix("wm-ai06-sync"),
+            &mut actor,
+            &mut broker,
+            Arc::clone(&transport),
+            &mut out,
+        )
+        .expect_err("tampered AI-06 manifest.relays must fail closed in stream_page");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("broker_init_relays"),
+            "expected broker_init_relays error, got: {err}"
+        );
+        assert!(out.is_empty(), "must fail closed before emitting any HTML");
+
+        let prepared_bad =
+            PreparedBundle::from_bundle(tampered_relays.clone()).expect("prepare tampered relays");
+        let mut async_out = VecAsyncOutput::new();
+        let async_err = block_on_fut(stream_page_prepared_async(
+            &prepared_bad,
+            &AsyncSsrRequest::new("/", "").with_dom_prefix("wm-ai06-async"),
+            Arc::new(SyncTransportAdapter::new(
+                Arc::clone(&transport) as Arc<dyn SsrTransport>
+            )),
+            &mut async_out,
+        ))
+        .expect_err(
+            "tampered AI-06 manifest.relays must fail closed in stream_page_prepared_async",
+        );
+        assert_eq!(async_err.kind(), io::ErrorKind::InvalidData);
+        assert!(async_err.to_string().contains("broker_init_relays"));
+        assert!(async_out.chunks().is_empty());
+
+        // 2. Tampered per-actor WIR slice digest fails closed!
+        let mut tampered_wir = base.clone();
+        tampered_wir
+            .assets
+            .get_mut("actor-0.wir")
+            .unwrap()
+            .bytes
+            .push(0xFF);
+        let mut a2 = InProcessActorEngine::new();
+        let mut b2 = InProcessBrokerEngine::new();
+        let mut out2 = Vec::new();
+        let wir_err = stream_page(
+            &tampered_wir,
+            &SsrRequest::new("/", "").with_dom_prefix("wm-tampered-wir"),
+            &mut a2,
+            &mut b2,
+            transport,
+            &mut out2,
+        )
+        .expect_err("tampered actor-0.wir must fail closed");
+        assert_eq!(wir_err.kind(), io::ErrorKind::InvalidData);
+        assert!(out2.is_empty());
+    }
+
+    #[test]
+    fn option_b_engine_trait_direct_isolation_and_broker_relay_retirement() {
+        let mut broker = InProcessBrokerEngine::new();
+        let write_grant = StoreWriteGrant {
+            writer_actor: 0,
+            cap_id: 0,
+            store_id: 0,
+            field_id: 0,
+        };
+        let init_payload = encode_init_relays(&InitRelaysInput {
+            actor_count: 3,
+            max_relay_passes: 8,
+            declared_writes: vec![write_grant],
+            approved_writes: vec![write_grant],
+            approved_reads: vec![
+                StoreReadGrant {
+                    reader_actor: 1,
+                    store_id: 0,
+                },
+                StoreReadGrant {
+                    reader_actor: 2,
+                    store_id: 0,
+                },
+            ],
+            declared_invalidations: vec![],
+            approved_invalidations: vec![],
+            flow_graph_relays: vec![
+                RelayEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: 0,
+                    reader_actor: 1,
+                    channel_id: 0,
+                    sub_id: 0,
+                },
+                RelayEdge {
+                    kind: RELAY_KIND_STORE,
+                    writer_actor: 0,
+                    reader_actor: 2,
+                    channel_id: 0,
+                    sub_id: 0,
+                },
+            ],
+        });
+        assert_eq!(broker.init_relays(&init_payload), 1);
+
+        let route_payload = encode_route_store_write(&RouteStoreWriteInput {
+            write: write_grant,
+            declared_slot: 0,
+            approved_slot: 0,
+        });
+        let (rc1, out1) = broker.route_store_write(&route_payload);
+        assert_eq!(rc1, 1);
+        let decoded1 = decode_route_store_write_output(&out1).expect("decode route output");
+        assert!(decoded1.admitted);
+        assert_eq!(decoded1.relay_seq, 1);
+        assert_eq!(decoded1.recipients, vec![1, 2]);
+
+        // Retire faulted actor 1 -> subsequent write routes ONLY to live actor 2!
+        assert_eq!(broker.retire_actor(1), 1);
+        let (rc2, out2) = broker.route_store_write(&route_payload);
+        assert_eq!(rc2, 1);
+        let decoded2 = decode_route_store_write_output(&out2).expect("decode route output 2");
+        assert!(decoded2.admitted);
+        assert_eq!(decoded2.relay_seq, 2);
+        assert_eq!(decoded2.recipients, vec![2]);
+
+        // Direct InProcessActorEngine isolated loading + deliver_store_update + deliver_invalidation.
+        let prog = Program {
+            data_stores: vec![DataStore {
+                name: "Shared".to_owned(),
+                fields: vec![(
+                    "status".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("init".to_owned()),
+                )],
+            }],
+            actors: vec![
+                Actor {
+                    name: "writer".to_owned(),
+                    reads: vec![],
+                    uses: vec![],
+                    state: vec![],
+                    scope_fields: vec![],
+                    derived: vec![],
+                    resources: vec![],
+                    resource_order: vec![],
+                    interactions: vec![],
+                    actions: vec![],
+                    view: vec![],
+                    headless: true,
+                    surfaces: vec![],
+                },
+                Actor {
+                    name: "reader".to_owned(),
+                    reads: vec!["Shared".to_owned()],
+                    uses: vec![],
+                    state: vec![],
+                    scope_fields: vec![],
+                    derived: vec![],
+                    resources: vec![],
+                    resource_order: vec![],
+                    interactions: vec![],
+                    actions: vec![],
+                    view: vec![Node::Text {
+                        value: Expr::SrcData {
+                            store: "Shared".to_owned(),
+                            field: "status".to_owned(),
+                        },
+                    }],
+                    headless: false,
+                    surfaces: vec![],
+                },
+            ],
+            ..Program::default()
+        };
+        let full_wir = encode_program(&prog);
+        let slice_wir = encode_program(&slice_program_for_actor(&prog, 1).expect("slice actor 1"));
+
+        let mut a_via_slice = InProcessActorEngine::new();
+        assert_eq!(a_via_slice.load_program(&slice_wir), 1);
+        assert_eq!(a_via_slice.set_isolated_actor(1), 0);
+        assert_eq!(a_via_slice.mount_ssr().0, 0);
+        let upd_bytes = encode_deliver_store_update(&StoreUpdateInput {
+            store: "Shared".to_owned(),
+            field: "status".to_owned(),
+            relay_seq: 1,
+            value_json: "\"updated\"".to_owned(),
+        });
+        let (urc, _uout) = a_via_slice.deliver_store_update(&upd_bytes);
+        assert_eq!(urc, 0);
+        let inv_bytes = encode_deliver_invalidation(&InvalidationInput {
+            operation: "nonexistent".to_owned(),
+            relay_seq: 2,
+            is_late: false,
+        });
+        let (irc, _iout) = a_via_slice.deliver_invalidation(&inv_bytes);
+        assert_eq!(irc, 0);
+
+        let mut a_via_for_actor = InProcessActorEngine::new();
+        assert_eq!(a_via_for_actor.load_program_for_actor(&full_wir, 1), 1);
+        assert_eq!(a_via_for_actor.mount_ssr().0, 0);
+        assert_eq!(a_via_for_actor.deliver_store_update(&upd_bytes).0, 0);
+
+        // Direct BrokerEngine::begin_relay_drain resets per-drain pass counter while keeping
+        // relay_seq strictly monotonic across drains.
+        let mut drain_broker = InProcessBrokerEngine::new();
+        let drain_init = encode_init_relays(&InitRelaysInput {
+            actor_count: 2,
+            max_relay_passes: 2,
+            declared_writes: vec![write_grant],
+            approved_writes: vec![write_grant],
+            approved_reads: vec![StoreReadGrant {
+                reader_actor: 1,
+                store_id: 0,
+            }],
+            declared_invalidations: vec![],
+            approved_invalidations: vec![],
+            flow_graph_relays: vec![RelayEdge {
+                kind: RELAY_KIND_STORE,
+                writer_actor: 0,
+                reader_actor: 1,
+                channel_id: 0,
+                sub_id: 0,
+            }],
+        });
+        assert_eq!(drain_broker.init_relays(&drain_init), 1);
+        assert_eq!(drain_broker.begin_relay_drain(), 1);
+        assert_eq!(drain_broker.route_store_write(&route_payload).0, 1);
+        assert_eq!(drain_broker.route_store_write(&route_payload).0, 1);
+        // 3rd write in the same drain exceeds max_relay_passes=2 and must fail closed.
+        let (rc_cap, out_cap) = drain_broker.route_store_write(&route_payload);
+        assert!(
+            rc_cap == 0 || !decode_route_store_write_output(&out_cap).unwrap().admitted,
+            "exceeding max_relay_passes within one drain must fail closed"
+        );
+        // Resetting for a new drain wave allows writes 3 & 4 with monotonic relay_seq 3, 4.
+        assert_eq!(drain_broker.begin_relay_drain(), 1);
+        let (rc3, out3) = drain_broker.route_store_write(&route_payload);
+        assert_eq!(rc3, 1);
+        assert_eq!(decode_route_store_write_output(&out3).unwrap().relay_seq, 3);
+        let (rc4, out4) = drain_broker.route_store_write(&route_payload);
+        assert_eq!(rc4, 1);
+        assert_eq!(decode_route_store_write_output(&out4).unwrap().relay_seq, 4);
+
+        // Direct ActorEngine::deliver_store_update_batch commits atomically and rolls back
+        // completely when any entry in the batch has a type mismatch.
+        let batch_ok = encode_deliver_store_update_batch(&[
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 3,
+                value_json: "\"batch-1\"".to_owned(),
+            },
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 4,
+                value_json: "\"batch-2\"".to_owned(),
+            },
+        ]);
+        let (brc, bout) = a_via_slice.deliver_store_update_batch(&batch_ok);
+        assert_eq!(brc, 0);
+        let bframe =
+            actor_wasm_runtime::ir_bin::decode_ssr_frame(&bout).expect("decode batch WSRM frame");
+        assert!(
+            bframe.chunks.iter().any(|c| c.html.contains("batch-2")),
+            "batch delivery must reflect final value in one WSRM frame"
+        );
+        let batch_bad = encode_deliver_store_update_batch(&[
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 5,
+                value_json: "\"should-rollback\"".to_owned(),
+            },
+            StoreUpdateInput {
+                store: "Shared".to_owned(),
+                field: "status".to_owned(),
+                relay_seq: 6,
+                value_json: "12345".to_owned(),
+            },
+        ]);
+        assert!(
+            a_via_slice.deliver_store_update_batch(&batch_bad).0 < 0,
+            "type mismatch in batch must fail transactionally"
+        );
+    }
+
+    #[test]
+    fn option_b_prerender_route_fails_closed_and_replay_budget_caps_b06_fanout() {
+        let bundle = build_b06_relay_option_b_bundle();
+
+        // 1. Static `prerender_route` must fail closed for Option B bundles rather than
+        //    attempting monolithic `app.wir` execution.
+        let err = wodget_ssr::prerender_route(
+            &bundle,
+            &SsrRequest::new("/", "").with_dom_prefix("wm-b06-pre"),
+        )
+        .expect_err("prerender_route must fail closed on Option B bundles");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+
+        // 2. B06 fan-out must respect `max_ssr_replay_bytes` and retire the reader fail-closed
+        //    instead of recording an oversized per-actor replay payload.
+        //    Choose a payload that fits Actor 0's own `fetch_status` replay entry (~380B)
+        //    while Actor 0 + Actor 1 fan-out exceeds `max_ssr_replay_bytes = Some(480)`,
+        //    exercising `pump_b06_store_write`'s replay-budget retirement directly.
+        let mut actor = InProcessActorEngine::new();
+        let mut broker = InProcessBrokerEngine::new();
+        let big_payload = "x".repeat(300);
+        let transport = Arc::new(ClosureSsrTransport::new(move |_req: &SsrQueryRequest| {
+            SsrQueryOutcome::OkJson(json!({ "state": big_payload }).to_string())
+        }));
+        let req = SsrRequest::new("/", "")
+            .with_dom_prefix("wm-b06-cap")
+            .with_deadline_ms(2_000)
+            .with_resource_admission(SsrResourceAdmission {
+                max_ssr_replay_bytes: Some(480),
+                ..SsrResourceAdmission::default()
+            });
+        let mut out = Vec::new();
+        let _rep = stream_page(&bundle, &req, &mut actor, &mut broker, transport, &mut out).expect(
+            "stream_page should succeed while retiring oversized reader replay fail-closed",
+        );
+        let html = String::from_utf8(out).expect("utf8");
+        let r0 = extract_per_actor_replay(&html, 0);
+        let r1 = extract_per_actor_replay(&html, 1);
+        assert_eq!(
+            r0["entries"].as_array().unwrap().len(),
+            1,
+            "Actor 0's fetch_status must complete and trigger pump_b06_store_write: {r0}"
+        );
+        assert!(
+            r1["entries"].as_array().unwrap().is_empty(),
+            "Reader replay exceeding max_ssr_replay_bytes must be retired without recording the oversized B06 store update: {r1}"
+        );
+    }
+}
