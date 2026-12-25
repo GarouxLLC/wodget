@@ -3,10 +3,10 @@
 This document records the standalone C1 compiler and runtime boundaries for
 Wodget `0.1.0`. Outside the scoped Verus authorization in `AGENTS.md`
 (`FG-01..07` verified in `crates/flow-kernel-checked/`, `FM-01..05` verified in
-`crates/fetch-boundary-checked/`, `FM-06..08`, `AI-02..06`,
-`FL-01..03`, and `FS-01` prospectively registered `pending`, conditional `FM-JS`
-under unproved premises `F-A1..F-A6`, and WASM/isolation/flow guarantees
-conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
+`crates/fetch-boundary-checked/`, `FM-06..08` and `AI-02..06` verified in
+`crates/actor-broker-checked/`, `FL-01..03` and `FS-01` prospectively registered
+`pending`, conditional `FM-JS` under unproved premises `F-A1..F-A6`, and
+WASM/isolation/flow guarantees conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
 evidence only and carry no whole-browser, whole-compiler, or noninterference
 claim.
 
@@ -427,7 +427,7 @@ admission, including denying `print_page`):
   scoped fail-closed `verification/actor-fetch/runtime-sources.json` inventory
   covering root manifests/toolchain, pinned `vendor/ses-2.3.0.umd.min.js` +
   `vendor/SES-LICENSE`,
-  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/**`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-broker-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/**`,
   `src/runtime/**`, `src/providers/{mod,host,wire}.rs`,
   `src/providers/neutral/**`, `src/boundary/**`, `src/backends/wasm/**`, core
   `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
@@ -444,16 +444,18 @@ admission, including denying `print_page`):
   unconditional fetch-impossibility; `confined_adapter` in WASM or
   `confined_wasm` in SES classifies as `ineligible` (`incompatible_trust`). No
   whole-compiler, IR-lowering, JS-refinement, noninterference, or
-  production-security claim follows from this target; `FM-01..03` remain for the
-  reference machine; backends always retain server-side authorization.
+  production-security claim follows from this target; `FM-01..08` and
+  `AI-02..06` remain for the verified reference models under `W-A1..W-A5`;
+  backends always retain server-side authorization.
 
 - **Option A HTML streaming & in-place hydration (Option B-ready, C1 test evidence only):**
   All SSR HTML serialization, streaming swapper, hydration, and server host
   runtime boundaries below are **C1 test evidence only** (`LAB-050`) and carry
   **no** formal proof, IR-lowering, JS-refinement, noninterference, or
   production-security claim; scoped Verus verification remains strictly limited
-  to `FG-01..04` (`crates/flow-kernel-checked/`) and `FM-01..03`
-  (`crates/fetch-boundary-checked/`).
+  to `FG-01..07` (`crates/flow-kernel-checked/`), `FM-01..05`
+  (`crates/fetch-boundary-checked/`), and `FM-06..08` / `AI-02..06`
+  (`crates/actor-broker-checked/`, conditional on `W-A1..W-A5`).
   - *CLI `--enable-ssr` and emitted bundle artifacts (`src/main.rs`,
     `src/backends/wasm/{bundle,manifest,dom_shell}.rs`):* `--enable-ssr` applies
     exclusively to WASM compile commands (`compile-wasm`, `compile-wasm-embed`,
@@ -777,7 +779,7 @@ only; does not execute Verus proofs or upgrade any `pending` obligation):
   SES `FM-JS`, WASM, admission, and SSR confinement surface (`Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `vendor/ses-2.3.0.umd.min.js`,
   `vendor/SES-LICENSE`,
-  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/{Cargo.toml,Cargo.lock,src/**}`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-broker-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/{Cargo.toml,Cargo.lock,src/**}`,
   `src/runtime/**`, `src/providers/{mod,host,wire}.rs`, `src/providers/neutral/**`,
   `src/boundary/**`, `src/limits.rs`, `src/language/{check,authority}.rs`,
   `src/server.rs`, `src/main.rs`,
@@ -985,5 +987,88 @@ conditional on `F-A1..F-A6` and `W-A1..W-A5`):
     (`opt_query_injective`), mathematical unsatisfiability of
     `unissuable_local_plan()`, and `step_wire` trace preservation
     (`ABI_VERSION = 1` unchanged).
+
+## STAGE-3-UNIFIED-BROKER
+
+Stage 3 adds the Verus-verified unified actor-isolation and mediation crate
+`crates/actor-broker-checked/` (`AI-02..06`, `FM-06..08`; `215` verified Verus
+obligations, `25` Verus-verified negative mutations, `#![forbid(unsafe_code)]`,
+`vstd`-only, `wasm32-wasip1`-compatible) and integrates its unmodified
+executable checks into `crates/fetch-broker-wasm/`,
+`src/backends/wasm/dom_shell/caps.rs`, and `crates/wodget-ssr/`. All WASM
+isolation, broker mediation, and SSR guarantees remain conditional on the
+explicit unproved premises `W-A1..W-A5`; no whole-browser, JS-refinement,
+Wasmtime, or production-security claim follows:
+
+- **Actor isolation, surface ownership, generational lifecycle, & relay kernels (`crates/actor-broker-checked/src/{host_ops,surfaces,lifecycle,relay}.rs`, `tests/isolation.rs`):**
+  - `AI-02`: Dual-approved (`declared ∩ approved`) per-actor host-op and
+    `application`-preference mediation requiring live actor identity, plus
+    injective 8-byte LE actor-scoped preference key encoding (`encode_pref_key`
+    / `pref_key_injective`, `B08`).
+  - `AI-03`: Unique-owner non-nested static slot table validation
+    (`validate_slot_table` rejecting duplicate `slot_id`, `parent_slot`
+    nesting, and `nested_pairs`), live-actor + `target_node_id` DOM op
+    ownership admission (`admit_dom_op`), and injective 12-byte
+    `scope_local_id` encoding (`scope_local_id_injective`).
+  - `AI-04`: `LifecycleMachine` with `Ghost<Seq<LifecycleEvent>>` historical
+    non-resurrection (`retired_actor_never_resurrects`), bidirectional
+    cross-actor frame preservation (`actor_state_unchanged` /
+    `retire_actor_preserves_other_actors`), fail-closed non-wrapping
+    `next_id`/`generation` counters, and exact 1:1 one-shot cancel accounting
+    blocking late deliveries (`cancel_is_one_shot_and_blocks_delivery`).
+  - `AI-05` & `AI-06`: Bounded monotonic `RelayRouter` (`B06` dual-approved
+    store writes routed to sorted live approved readers with zero
+    reverse-channel dependence on reader state/liveness; `B07` dual-approved
+    `late_allowed`-gated invalidations) plus end-to-end flow-graph routing
+    coverage over the actual grant tables (`check_store_grants_covered`,
+    `check_invalidation_grants_covered`, `check_app_pref_grants_covered`,
+    `CheckedRelayRouter`, `routed_store_write_covered_by_flow_graph`,
+    `routed_invalidation_covered_by_flow_graph`, and
+    `check_relay_table_covered` proving every emitted `B06`/`B07` relay and
+    every `B08` pair belongs to `FlowGraphRelays`).
+- **Neutral response, host credential policy, & SSR mediation kernels (`crates/actor-broker-checked/src/{neutral_response,credentials,ssr_mediation}.rs`, `tests/mediation.rs`):**
+  - `FM-06`: Deterministic unique-match `evaluate_response`, Verus-verified
+    batched accumulator & split-equivalence theorem (`EvalBatchAcc`,
+    `combine_eval_batch`, `finalize_eval_batches`, `evaluate_batch_split_equiv`),
+    `Applied` never admits `Failed`, dispatched `OpKind::Mutation` uncertainty
+    settles strictly to `SettledOutcome::Unknown`, and overflow-safe
+    `deduct_header_budget`.
+  - `FM-07`: Credential policy pre-validation (`origin == dest`, canonical
+    HTTPS/loopback, 64-hex lowercase `plan_digest`, disjoint RFC 7230 lowercase
+    names), post-Issue exact required/supplied set + printable ASCII +
+    per-header/total-request byte budgets, and proved value-oblivious
+    non-leakage (`credential_injection_value_oblivious`).
+  - `FM-08`: Query-only SSR transport admission (`classify_ssr_effect`),
+    strictly monotonic acyclic `EffectDisposition`, non-deferral of
+    security/protocol/trust/credential/budget replay errors, broker-admitted
+    approved-read `B06` replay gating, 64-hex `source_digest` + `ConfinedWasm`
+    + `imports ⊆ allowed_imports` pin admission, and same-origin-only
+    `forward_headers`.
+- **Unified Broker WASM, DOM shell, SSR production delegation, & CI gate (`crates/fetch-broker-wasm/src/{lib,broker,unified}.rs`, `src/backends/wasm/dom_shell/caps.rs`, `crates/wodget-ssr/src/{capabilities,host,stream,async_stream}.rs`, `verification/actor-isolation/gate.json`, `.github/workflows/ci.yml`):**
+  - `fetch-broker-wasm` preserves `ABI_VERSION = 1` and adds 9 panic-free
+    bounded C-ABI exports backed by unmodified `actor-broker-checked`
+    (`broker_neutral_input_ptr` with a 20 MiB neutral-response ceiling while
+    retaining the 1 MiB `broker_input_ptr` cap, `broker_evaluate_neutral_response`
+    with `evaluate_neutral_response_batched`, `broker_validate_credentials` with
+    input linear-memory zeroization, `broker_admit_host_op`,
+    `broker_validate_slot_table`, `broker_admit_dom_op`,
+    `broker_check_relay_coverage`, `broker_check_routing_tables_covered`,
+    `broker_admit_capability_pin`).
+  - `dom_shell/caps.rs` delegates `evaluateNeutralResponse` to
+    `broker_evaluate_neutral_response` across bounded batches (512 KiB / 4096
+    rules, with `broker_neutral_input_ptr` fallback for single >1 MiB rules),
+    requires strict primitive `typeof ... === 'string'` metadata (preventing
+    array coercion such as `['indeterminate']`), fails closed without bypassing
+    into JS on malformed rule metadata or unknown `completionKind`, consumes
+    canonical broker `verdict`/`evalTag`/`settledOutcome`, enforces
+    `unknown_completion` on codeless/uncertain dispatched mutations
+    (`settledOutcome === 2`), and aligns `typeof r.body_sha256 === 'string'`
+    with Rust.
+  - `wodget-ssr` delegates `evaluate_neutral_response`,
+    `deduct_header_budget`, `validate_wasm_cap_pins`,
+    `prevalidate_credential_route`, `validate_and_prepare_credential_headers`,
+    monotonic `EffectDisposition` transitions, `classify_ssr_effect`,
+    `classify_replay_error`, and same-origin `admit_forward_header` directly to
+    unmodified `actor-broker-checked`.
 
 

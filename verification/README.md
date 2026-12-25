@@ -7,12 +7,14 @@ implementation plan, and the Stage 0 prospective obligation ledger below.
 **FG-01..07 are verified in the shared graph core**, with two independent
 reviews. RH-05 production compiler evidence is complete locally on both
 supported targets. **FM-01..05 are verified in the executable fetch reference
-model**, with two independent review/fix rounds. Its effect-plan validator,
-verified wire codec, and SSR `query_only` broker checks execute in production
-paths; `FM-JS` remains conditional on `F-A1..F-A6`. Remaining Stage 3/5
-obligations **`FM-06..08`, `AI-02..06`, `FL-01..03`, and `FS-01` are
-prospectively registered as `pending`** (0 verified Verus obligations for
-unbuilt Stage 3/5 crates) and WASM/isolation/flow guarantees remain
+model** (`crates/fetch-boundary-checked/`), and **FM-06..08 and AI-02..06 are
+verified in the unified actor-broker reference model**
+(`crates/actor-broker-checked/`), with independent clean-context reviews and
+production integration into `fetch-broker-wasm`, `dom_shell/caps.rs`, and
+`wodget-ssr`; `FM-JS` remains conditional on `F-A1..F-A6`. Remaining Stage 5
+obligations **`FL-01..03` and `FS-01` are prospectively registered as
+`pending`** (0 verified Verus obligations for unbuilt Stage 5 crate
+`crates/flow-lower-checked/`) and WASM/isolation/flow guarantees remain
 conditional on **`W-A1..W-A5`** (browser, WASM engine, thin app shell,
 host/CSP/server authorization, and unmodeled browser side channels). The scoped
 exception is in root `AGENTS.md`; other repository contracts remain C1.
@@ -36,7 +38,7 @@ identity.
 | --- | --- | --- | --- | --- |
 | `flow-kernel` | `crates/flow-kernel-checked` | 106 | `verification/flow-kernel/gate.json` | `G-A1..G-A3`, `W-A1..W-A5` |
 | `actor-fetch` | `crates/fetch-boundary-checked`, `crates/actor-broker-checked` | 270 | `verification/actor-fetch/gate.json` | `F-A1..F-A6`, `W-A1..W-A5` |
-| `actor-isolation` | `crates/actor-broker-checked` | 0 | Pending (crate not yet added) | `W-A1..W-A5` |
+| `actor-isolation` | `crates/actor-broker-checked` | 215 | `verification/actor-isolation/gate.json` | `W-A1..W-A5` |
 | `flow-lower` | `crates/flow-lower-checked` | 0 | Pending (crate not yet added) | `L-A1..L-A3`, `W-A1..W-A5`, `F-A1..F-A6` |
 
 ## Registered obligation ledger
@@ -55,15 +57,15 @@ identity.
 | `FM-03` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Finite-trace mediation and transfer across all admitted traces |
 | `FM-04` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Hardened dispatch (`channel <= 2`, `?`/`#`/space path rejection, `check_credential_non_override`), `StreamState` budgets + `browser_eof`, `query_only` SSR mode, and WASM `trust` admission |
 | `FM-05` | `actor-fetch` | `crates/fetch-boundary-checked` | `verified_reference_model` | Verified bounded binary wire codec (`wire_core`/`wire_frame` round-trip & trailing-bytes), optional query `'-'`/`'='` injectivity, `unissuable_local_plan()` unsatisfiability, and `step_wire` trace preservation |
-| `FM-06` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Multi-actor broker dispatch isolation and cross-actor grant separation |
-| `FM-07` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | Concurrent cancellation, disposal, and generation-replacement linearization |
-| `FM-08` | `actor-fetch` | `crates/actor-broker-checked` | `pending` | End-to-end WASM broker mediation trace invariant conditional on `W-A1..W-A5` |
+| `FM-06` | `actor-fetch` | `crates/actor-broker-checked` | `verified_reference_model` | Unified neutral response evaluator (`evaluate_response`), exact batched split equivalence (`evaluate_batch_split_equiv`), `Applied` != `Failed`, dispatched mutation `Unknown` settlement, and overflow-safe header budget deduction |
+| `FM-07` | `actor-fetch` | `crates/actor-broker-checked` | `verified_reference_model` | Host credential header policy pre-validation, post-Issue exact set/ASCII/budget enforcement, and value-oblivious non-leakage (`credential_injection_value_oblivious`) |
+| `FM-08` | `actor-fetch` | `crates/actor-broker-checked` | `verified_reference_model` | SSR query-only mediation, strictly monotonic acyclic `EffectDisposition`, non-deferrable security replay errors, approved-read `B06` replay gating, capability pin check, and same-origin `forward_headers` |
 | `FM-JS` | `actor-fetch` | `crates/fetch-boundary-checked` | `conditional_unproved` | Conditional SES embed runtime corollary under explicit unproved premises `F-A1..F-A6` |
-| `AI-02` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Per-actor state, scope-generation, and effect-custody isolation |
-| `AI-03` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Per-actor capability and host-operation allowlist enforcement |
-| `AI-04` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Confined WASM capability manifest and import-table admission |
-| `AI-05` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Data-only boundary confinement across actor/capability/broker frames |
-| `AI-06` | `actor-isolation` | `crates/actor-broker-checked` | `pending` | Lifecycle teardown and session/mount disposal isolation |
+| `AI-02` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Dual-approved per-actor host-op and application-preference mediation plus injective 8-byte LE preference key encoding (`B08`) |
+| `AI-03` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Static slot ownership table uniqueness/non-nesting, live-actor `target_node_id` DOM op admission, and injective `scope_local_id` encoding |
+| `AI-04` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Generational lifetime & monotonic revocation (`Ghost<Seq<LifecycleEvent>>` non-resurrection, bidirectional cross-actor frame preservation, non-wrapping counters, 1:1 cancel accounting) |
+| `AI-05` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | Inter-actor relay router (`B06` sorted live approved-reader store writes with monotonic `relay_seq` & zero reverse-channel; `B07` dual-approved late-gated invalidations) |
+| `AI-06` | `actor-isolation` | `crates/actor-broker-checked` | `verified_reference_model` | End-to-end broker-to-flow-graph relay soundness bridge (`CheckedRelayRouter` & grant-table coverage over actual `B06`/`B07`/`B08` tables proving every emitted relay belongs to `FlowGraphRelays`) |
 | `FL-01` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Typed-IR expression and control-flow lowering soundness |
 | `FL-02` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Actor state, derived value, action, and shared-store lowering soundness |
 | `FL-03` | `flow-lower` | `crates/flow-lower-checked` | `pending` | Source and sink endpoint lowering completeness |
@@ -103,6 +105,7 @@ Run a declarative per-family Verus gate (each with a fresh output directory):
 ```text
 cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target flow-kernel . VERUS NEW_OUTPUT
 cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-fetch . VERUS NEW_OUTPUT
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-isolation . VERUS NEW_OUTPUT
 ```
 
 Legacy aliases `formal . VERUS NEW_OUTPUT` (`flow-kernel`) and

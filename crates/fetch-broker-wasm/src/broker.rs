@@ -6,8 +6,9 @@ use fetch_boundary_checked::{
     wire_frame,
 };
 
-use crate::wire::{
-    self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES,
+use crate::{
+    unified,
+    wire::{self, ERR_BAD_INPUT_LEN, ERR_LIMIT_EXCEEDED, ERR_UNINITIALIZED, MAX_INPUT_BYTES},
 };
 
 struct Session {
@@ -38,6 +39,16 @@ impl Broker {
 
     pub fn reserve_input(&mut self, len: usize) -> Option<*mut u8> {
         if len > MAX_INPUT_BYTES {
+            return None;
+        }
+        if self.input.len() < len {
+            self.input.resize(len, 0);
+        }
+        Some(self.input.as_mut_ptr())
+    }
+
+    pub fn reserve_neutral_input(&mut self, len: usize) -> Option<*mut u8> {
+        if len > unified::MAX_UNIFIED_NEUTRAL_INPUT_BYTES {
             return None;
         }
         if self.input.len() < len {
@@ -302,6 +313,105 @@ impl Broker {
             Err(code) => return code,
         };
         self.execute_trace_bytes(&bytes)
+    }
+
+    pub fn evaluate_neutral_response_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_evaluate_neutral_response(bytes, &mut self.output)
+    }
+
+    pub fn evaluate_neutral_response_from_input(&mut self, len: usize) -> i32 {
+        if len > unified::MAX_UNIFIED_NEUTRAL_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_evaluate_neutral_response(&self.input[..len], &mut self.output)
+    }
+
+    pub fn validate_credentials_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_validate_credentials(bytes, &mut self.output)
+    }
+
+    pub fn validate_credentials_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        let rc = unified::dispatch_validate_credentials(&self.input[..len], &mut self.output);
+        // Zeroize raw credential payload bytes from broker linear memory before returning.
+        self.input[..len].fill(0);
+        rc
+    }
+
+    pub fn admit_host_op_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_admit_host_op(bytes, &mut self.output)
+    }
+
+    pub fn admit_host_op_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_admit_host_op(&self.input[..len], &mut self.output)
+    }
+
+    pub fn validate_slot_table_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_validate_slot_table(bytes, &mut self.output)
+    }
+
+    pub fn validate_slot_table_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_validate_slot_table(&self.input[..len], &mut self.output)
+    }
+
+    pub fn admit_dom_op_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_admit_dom_op(bytes, &mut self.output)
+    }
+
+    pub fn admit_dom_op_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_admit_dom_op(&self.input[..len], &mut self.output)
+    }
+
+    pub fn check_relay_coverage_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_check_relay_coverage(bytes, &mut self.output)
+    }
+
+    pub fn check_relay_coverage_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_check_relay_coverage(&self.input[..len], &mut self.output)
+    }
+
+    pub fn check_routing_tables_covered_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_check_routing_tables(bytes, &mut self.output)
+    }
+
+    pub fn check_routing_tables_covered_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_check_routing_tables(&self.input[..len], &mut self.output)
+    }
+
+    pub fn admit_capability_pin_bytes(&mut self, bytes: &[u8]) -> i32 {
+        unified::dispatch_admit_capability_pin(bytes, &mut self.output)
+    }
+
+    pub fn admit_capability_pin_from_input(&mut self, len: usize) -> i32 {
+        if len > MAX_INPUT_BYTES || len > self.input.len() {
+            self.output.clear();
+            return ERR_BAD_INPUT_LEN;
+        }
+        unified::dispatch_admit_capability_pin(&self.input[..len], &mut self.output)
     }
 }
 

@@ -571,6 +571,7 @@ mod tests {
         for directory in [
             "crates/flow-kernel-checked/src",
             "crates/fetch-boundary-checked/src",
+            "crates/actor-broker-checked/src",
             "crates/actor-wasm-runtime/src",
             "crates/fetch-broker-wasm/src",
             "crates/gateway-capability-wasm/src",
@@ -591,6 +592,8 @@ mod tests {
                 "crates/flow-kernel-checked/Cargo.lock",
                 "crates/fetch-boundary-checked/Cargo.toml",
                 "crates/fetch-boundary-checked/Cargo.lock",
+                "crates/actor-broker-checked/Cargo.toml",
+                "crates/actor-broker-checked/Cargo.lock",
                 "crates/actor-wasm-runtime/Cargo.toml",
                 "crates/actor-wasm-runtime/Cargo.lock",
                 "crates/fetch-broker-wasm/Cargo.toml",
@@ -663,6 +666,7 @@ mod tests {
     #[test]
     fn wasm_runtime_crates_are_pinned_and_tampering_marks_profile_incomplete() {
         const REQUIRED_WASM_SOURCES: &[&str] = &[
+            "crates/actor-broker-checked/src/lib.rs",
             "crates/fetch-broker-wasm/src/wire.rs",
             "crates/actor-wasm-runtime/src/vm.rs",
             "crates/gateway-capability-wasm/src/engine.rs",

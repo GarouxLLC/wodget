@@ -1,14 +1,17 @@
 //! Zero-dependency WebAssembly C-ABI security broker wrapping the unmodified
-//! Verus-verified `crates/fetch-boundary-checked` crate.
+//! Verus-verified `crates/fetch-boundary-checked` and `crates/actor-broker-checked`
+//! crates.
 //!
 //! All binary decoding, session management, and verified mediation live in the
-//! `#[forbid(unsafe_code)]` modules `wire` and `broker`. Only the thin `extern "C"`
-//! exports below use `#[unsafe(no_mangle)]` for WebAssembly symbol export.
+//! `#[forbid(unsafe_code)]` modules `wire`, `broker`, and `unified`. Only the thin
+//! `extern "C"` exports below use `#[unsafe(no_mangle)]` for WebAssembly symbol export.
 
 use std::sync::Mutex;
 
 #[forbid(unsafe_code)]
 pub mod broker;
+#[forbid(unsafe_code)]
+pub mod unified;
 #[forbid(unsafe_code)]
 pub mod wire;
 
@@ -39,6 +42,22 @@ pub extern "C" fn broker_input_ptr(len: u32) -> usize {
         return 0;
     };
     with_broker(0, |broker| match broker.reserve_input(len) {
+        Some(ptr) => ptr as usize,
+        None => 0,
+    })
+}
+
+/// Ensures the broker's linear-memory input buffer holds at least `len` bytes
+/// for `broker_evaluate_neutral_response` (capped at `MAX_UNIFIED_NEUTRAL_INPUT_BYTES`
+/// = 20 MiB so any compiler-admitted 8 MiB provider plan rule plus matching
+/// observed headers fits without budget mismatch) and returns its pointer, or
+/// `0` on failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_neutral_input_ptr(len: u32) -> usize {
+    let Ok(len) = usize::try_from(len) else {
+        return 0;
+    };
+    with_broker(0, |broker| match broker.reserve_neutral_input(len) {
         Some(ptr) => ptr as usize,
         None => 0,
     })
@@ -136,5 +155,115 @@ pub extern "C" fn broker_execute_trace(len: u32) -> i32 {
     };
     with_broker(wire::ERR_REENTRANT, |broker| {
         broker.execute_trace_from_input(len)
+    })
+}
+
+/// Evaluates a neutral response and settles mutation/query/stream outcome via
+/// `actor_broker_checked::neutral_response::{evaluate_response, settle_outcome}`.
+/// Writes `[eval_tag:u8, rule_index_or_count:u32, verdict:u8, settled_outcome:u8]`
+/// into the output buffer and returns `eval_tag` (`0=Matched, 1=Indeterminate,
+/// 2=ProtocolError`) or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_evaluate_neutral_response(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.evaluate_neutral_response_from_input(len)
+    })
+}
+
+/// Validates host credential header policy and injection via
+/// `actor_broker_checked::credentials::{prevalidate_credential_policy, validate_credential_injection}`.
+/// Writes `[ok:u8, code_or_total_bytes:u32]` into the output buffer (never echoing
+/// credential bytes) and returns `1` (valid), `0` (rejected), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_validate_credentials(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.validate_credentials_from_input(len)
+    })
+}
+
+/// Checks per-actor host-operation dual-approval and liveness admission via
+/// `actor_broker_checked::host_ops::admit_host_op`.
+/// Returns `1` (admitted), `0` (denied), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_admit_host_op(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.admit_host_op_from_input(len)
+    })
+}
+
+/// Validates surface slot table bijection and non-nesting via
+/// `actor_broker_checked::surfaces::validate_slot_table`.
+/// Returns `1` (valid), `0` (invalid), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_validate_slot_table(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.validate_slot_table_from_input(len)
+    })
+}
+
+/// Checks DOM operation ownership admission via
+/// `actor_broker_checked::surfaces::admit_dom_op`.
+/// Returns `1` (admitted), `0` (denied), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_admit_dom_op(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.admit_dom_op_from_input(len)
+    })
+}
+
+/// Verifies that every broker relay edge is covered by the statically verified
+/// flow-graph relay table via `actor_broker_checked::relay::check_relay_table_covered`.
+/// Returns `1` (covered), `0` (uncovered), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_check_relay_coverage(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.check_relay_coverage_from_input(len)
+    })
+}
+
+/// Verifies directly from the broker's actual store-write/read, invalidation,
+/// and application-preference grant tables that every routable relay edge is
+/// covered by the statically verified flow-graph relay table via
+/// `actor_broker_checked::relay::{check_store_grants_covered,
+/// check_invalidation_grants_covered, check_app_pref_grants_covered}`.
+/// Returns `1` (covered), `0` (uncovered), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_check_routing_tables_covered(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.check_routing_tables_covered_from_input(len)
+    })
+}
+
+/// Checks confined WASM capability digest and import allowlist pin via
+/// `actor_broker_checked::ssr_mediation::admit_capability_pin`.
+/// Returns `1` (admitted), `0` (denied), or `< 0` on wire error.
+#[unsafe(no_mangle)]
+pub extern "C" fn broker_admit_capability_pin(len: u32) -> i32 {
+    let Ok(len) = usize::try_from(len) else {
+        return wire::ERR_BAD_INPUT_LEN;
+    };
+    with_broker(wire::ERR_REENTRANT, |broker| {
+        broker.admit_capability_pin_from_input(len)
     })
 }

@@ -39,25 +39,29 @@ use crate::{
         validate_and_prepare_credential_headers,
     },
     stream::{
-        MAX_SSR_DEADLINE_MS, MAX_SSR_REPLAY_STEPS_CRATE, OpenedBrokerCall, PreparedBundle,
-        ReplayEntry, SsrBundle, SsrRequest, SsrStreamReport, admit_error_replay,
+        EffectDisposition, MAX_SSR_DEADLINE_MS, MAX_SSR_REPLAY_STEPS_CRATE, OpenedBrokerCall,
+        PreparedBundle, ReplayEntry, SsrBundle, SsrRequest, SsrStreamReport, admit_error_replay,
         build_canonical_query_request, build_ssr_context_for_bases, clamp_remaining_budget,
-        deliver_denied_effect, deliver_error_effect, finalize_trusted_host_outcome,
-        find_actor_grant, find_approved_cap, find_approved_trust, format_final_chunk,
-        format_shell_chunk, format_update_chunk_string, is_actor_host_op_authorized,
-        is_safe_dom_prefix, is_ssr_deferred_host_adapter, parse_route_url, resolve_actor_name,
-        resolve_binding_name, resolve_page_csp, route_response_limit,
-        serialized_replay_entries_bytes, validate_wir_header,
+        classify_wire_op_kind, deliver_denied_effect, deliver_error_effect,
+        finalize_trusted_host_outcome, find_actor_grant, find_approved_cap, find_approved_trust,
+        format_final_chunk, format_shell_chunk, format_update_chunk_string,
+        is_actor_host_op_authorized, is_safe_dom_prefix, is_ssr_deferred_host_adapter,
+        parse_route_url, resolve_actor_name, resolve_binding_name, resolve_page_csp,
+        route_response_limit, serialized_replay_entries_bytes, transition_effect_disposition,
+        validate_wir_header,
     },
     transport::{
         SsrHttpOutcome, SsrHttpRequest, SsrHttpResponse, SsrQueryOutcome, SsrQueryRequest,
         SsrTransport, http_refusal_code,
     },
 };
+use actor_broker_checked::ssr_mediation::{
+    SsrEffectDecision, SsrOpKind, classify_ssr_effect as verified_classify_ssr_effect,
+};
 use actor_wasm_runtime::{
     ir_bin::{
-        CAP_NEEDS_WIR, CAP_SSR_HTML, ERR_RUNTIME, EffectIntent, OP_MUTATION, OP_QUERY, OP_STREAM,
-        SsrChunk, SsrResponseFrame, decode_ssr_frame_with_profile,
+        CAP_NEEDS_WIR, CAP_SSR_HTML, ERR_RUNTIME, EffectIntent, OP_QUERY, OP_STREAM, SsrChunk,
+        SsrResponseFrame, decode_ssr_frame_with_profile,
         encode::{
             encode_deliver_error, encode_deliver_response, encode_deliver_tagged_response,
             encode_ssr_context,
@@ -2896,6 +2900,7 @@ struct AsyncLoopGuard<B: BrokerEngine + Send + 'static> {
     broker: Arc<Mutex<OwnedBrokerSession<B>>>,
     active_queries: Vec<ActiveAsyncQuery>,
     queued_queries: VecDeque<QueuedAsyncQuery>,
+    dispositions: BTreeMap<u32, EffectDisposition>,
     timer_slot_id: u64,
     cancel_token: SsrCancellationToken,
     cancel_waker_id: Option<u64>,
@@ -2908,6 +2913,7 @@ impl<B: BrokerEngine + Send + 'static> AsyncLoopGuard<B> {
             broker,
             active_queries: Vec::new(),
             queued_queries: VecDeque::new(),
+            dispositions: BTreeMap::new(),
             timer_slot_id: allocate_timer_slot(),
             cancel_token,
             cancel_waker_id: None,
@@ -2915,19 +2921,42 @@ impl<B: BrokerEngine + Send + 'static> AsyncLoopGuard<B> {
         }
     }
 
-    fn cancel_all(&mut self) -> usize {
+    fn has_seen_effect(&self, effect_id: u32) -> bool {
+        self.dispositions.contains_key(&effect_id)
+            || self.active_queries.iter().any(|q| q.effect_id == effect_id)
+            || self.queued_queries.iter().any(|q| q.effect_id == effect_id)
+    }
+
+    fn transition(&mut self, effect_id: u32, next: EffectDisposition) -> bool {
+        transition_effect_disposition(&mut self.dispositions, effect_id, next)
+    }
+
+    fn queue_query(&mut self, q: QueuedAsyncQuery) -> bool {
+        if !self.transition(q.effect_id, EffectDisposition::Queued) {
+            if let Ok(mut b) = self.broker.lock() {
+                let _ = b.cancel(&q.opened);
+            }
+            return false;
+        }
+        self.queued_queries.push_back(q);
+        true
+    }
+
+    fn cancel_all(&mut self, final_disp: EffectDisposition) -> usize {
         let mut count = 0usize;
         for q in self.active_queries.drain(..) {
             q.cancel.cancel();
             if let Ok(mut b) = self.broker.lock() {
                 let _ = b.cancel(&q.opened);
             }
+            let _ = transition_effect_disposition(&mut self.dispositions, q.effect_id, final_disp);
             count += 1;
         }
         while let Some(q) = self.queued_queries.pop_front() {
             if let Ok(mut b) = self.broker.lock() {
                 let _ = b.cancel(&q.opened);
             }
+            let _ = transition_effect_disposition(&mut self.dispositions, q.effect_id, final_disp);
             count += 1;
         }
         count
@@ -2936,7 +2965,7 @@ impl<B: BrokerEngine + Send + 'static> AsyncLoopGuard<B> {
     fn dispose_now(&mut self) {
         if !self.disposed {
             self.disposed = true;
-            let _ = self.cancel_all();
+            let _ = self.cancel_all(EffectDisposition::Cancelled);
             if let Some(waker_id) = self.cancel_waker_id.take() {
                 self.cancel_token.unregister_waker(waker_id);
             }
@@ -3097,7 +3126,6 @@ where
 
     let max_concurrency = req.max_concurrency.max(1);
     let mut pending_effects: VecDeque<EffectIntent> = mount_frame.effects.into();
-    let mut seen_effects: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut replay_steps: usize = 0;
     let mut emitted_replay_bytes: usize = 0;
     let mut pending_permit: Option<SsrConcurrencyPermit> = None;
@@ -3112,7 +3140,7 @@ where
 
     loop {
         if req.cancellation.is_cancelled() || !context_valid() {
-            report.queries_cancelled += loop_guard.cancel_all();
+            report.queries_cancelled += loop_guard.cancel_all(EffectDisposition::Cancelled);
             break;
         }
 
@@ -3133,6 +3161,7 @@ where
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&q.opened);
                         }
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Cancelled);
                         report.queries_cancelled += 1;
                     }
                     if let Some(pos) = loop_guard
@@ -3144,11 +3173,14 @@ where
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&q.opened);
                         }
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Cancelled);
                         report.queries_cancelled += 1;
                     }
                 }
                 EffectIntent::Timer { .. } => {
-                    report.timers_deferred += 1;
+                    if verified_classify_ssr_effect(SsrOpKind::Timer) == SsrEffectDecision::Defer {
+                        report.timers_deferred += 1;
+                    }
                 }
                 EffectIntent::Fetch {
                     effect_id,
@@ -3165,7 +3197,7 @@ where
                             if !matches!(op_kind, OP_STREAM | OP_QUERY)
                                 || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
                             {
-                                seen_effects.insert(effect_id);
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3221,10 +3253,11 @@ where
                             continue;
                         }
                         if host_op.adapter == "session_info" {
-                            if op_kind != OP_QUERY
+                            if classify_wire_op_kind(op_kind)
+                                != Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
                                 || !is_actor_host_op_authorized(bundle, actor_idx, &operation)
                             {
-                                seen_effects.insert(effect_id);
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3280,7 +3313,10 @@ where
                             }
                             continue;
                         }
-                        if is_ssr_deferred_host_adapter(&host_op.adapter) {
+                        if is_ssr_deferred_host_adapter(&host_op.adapter)
+                            && verified_classify_ssr_effect(SsrOpKind::BrowserHostOp)
+                                == SsrEffectDecision::Defer
+                        {
                             report.host_ops_deferred += 1;
                             continue;
                         }
@@ -3291,7 +3327,10 @@ where
                         .host
                         .as_ref()
                         .is_some_and(|h| h.viewer_operations.contains(&operation));
-                    if is_host_viewer_op && op_kind == OP_QUERY {
+                    if is_host_viewer_op
+                        && classify_wire_op_kind(op_kind)
+                            == Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery))
+                    {
                         let actor_id = (actor_idx as usize).saturating_add(1);
                         let authorized_query_route = find_actor_grant(bundle, actor_id, &operation)
                             .and_then(|(grant, _, _, route_slot)| {
@@ -3352,34 +3391,37 @@ where
                         }
                     }
 
-                    // Strict read-only classification
-                    if op_kind == OP_MUTATION {
-                        report.mutations_deferred += 1;
-                        continue;
+                    // Strict read-only classification via verified actor_broker_checked::ssr_mediation
+                    match classify_wire_op_kind(op_kind) {
+                        Some((SsrOpKind::Query, SsrEffectDecision::AllowQuery)) => {}
+                        Some((SsrOpKind::Mutation, SsrEffectDecision::Defer)) => {
+                            report.mutations_deferred += 1;
+                            continue;
+                        }
+                        Some((SsrOpKind::Stream, SsrEffectDecision::Defer)) => {
+                            report.streams_deferred += 1;
+                            continue;
+                        }
+                        _ => {
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
+                            report.queries_denied += 1;
+                            deliver_denied_effect(
+                                &mut *actor,
+                                runtime_profile,
+                                effect_id,
+                                actor_idx,
+                                operation,
+                                body_json,
+                                "unsupported effect op_kind denied during SSR",
+                                &mut replay_steps,
+                                &mut sync_chunks,
+                                &mut sync_replays,
+                                &mut pending_effects,
+                            )?;
+                            continue;
+                        }
                     }
-                    if op_kind == OP_STREAM {
-                        report.streams_deferred += 1;
-                        continue;
-                    }
-                    if op_kind != OP_QUERY {
-                        seen_effects.insert(effect_id);
-                        report.queries_denied += 1;
-                        deliver_denied_effect(
-                            &mut *actor,
-                            runtime_profile,
-                            effect_id,
-                            actor_idx,
-                            operation,
-                            body_json,
-                            "unsupported effect op_kind denied during SSR",
-                            &mut replay_steps,
-                            &mut sync_chunks,
-                            &mut sync_replays,
-                            &mut pending_effects,
-                        )?;
-                        continue;
-                    }
-                    if !seen_effects.insert(effect_id) {
+                    if loop_guard.has_seen_effect(effect_id) {
                         report.queries_denied += 1;
                         continue;
                     }
@@ -3388,6 +3430,7 @@ where
                     let Some((grant, declared_slot, approved_slot, route_slot)) =
                         find_actor_grant(bundle, actor_id, &operation)
                     else {
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                         report.queries_denied += 1;
                         deliver_denied_effect(
                             &mut *actor,
@@ -3405,6 +3448,7 @@ where
                         continue;
                     };
                     let Some(route) = bundle.manifest.routes.get(route_slot) else {
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                         report.queries_denied += 1;
                         deliver_denied_effect(
                             &mut *actor,
@@ -3434,6 +3478,7 @@ where
                         || route.slot != route_slot
                         || grant.kind != 0
                     {
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                         report.queries_denied += 1;
                         deliver_denied_effect(
                             &mut *actor,
@@ -3456,6 +3501,7 @@ where
                     match approved_trust {
                         Some("direct_broker" | "trusted_host" | "confined_wasm") | None => {}
                         Some("confined_adapter") => {
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
                             deliver_denied_effect(
                                 &mut *actor,
@@ -3473,6 +3519,7 @@ where
                             continue;
                         }
                         Some(_) => {
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
                             deliver_denied_effect(
                                 &mut *actor,
@@ -3492,6 +3539,7 @@ where
                     }
 
                     if route.ndjson || route.stream_limits.is_some() {
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Deferred);
                         report.queries_deferred += 1;
                         continue;
                     }
@@ -3509,6 +3557,7 @@ where
                             + loop_guard.queued_queries.len(),
                     };
                     if !base_req.resource_admission.admits_operation(&admission_req) {
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Deferred);
                         report.queries_deferred += 1;
                         continue;
                     }
@@ -3537,16 +3586,22 @@ where
                                     })
                                 });
                             let Some(capability) = cap_opt else {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
                             };
                             if Instant::now() >= render_deadline {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::TimedOut);
                                 report.queries_timed_out += 1;
                                 continue;
                             }
                             if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
                                 >= MAX_SSR_REPLAY_STEPS_CRATE
                             {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
                             }
@@ -3557,6 +3612,7 @@ where
                                 Err(_) => None,
                             };
                             let Some(opened) = opened else {
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3575,7 +3631,7 @@ where
                             };
                             let actor_name =
                                 resolve_actor_name(bundle, actor_idx, &operation, approved_cap);
-                            loop_guard.queued_queries.push_back(QueuedAsyncQuery {
+                            let _ = loop_guard.queue_query(QueuedAsyncQuery {
                                 effect_id,
                                 actor_idx,
                                 operation: operation.clone(),
@@ -3609,10 +3665,13 @@ where
                                         })
                                     });
                             let Some(factory) = factory_opt else {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
                             };
                             let Some(cap_entry) = approved_cap else {
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3632,6 +3691,7 @@ where
                             if let Err(pin_err) =
                                 validate_wasm_cap_pins(cap_entry, factory.as_ref())
                             {
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3649,12 +3709,16 @@ where
                                 continue;
                             }
                             if Instant::now() >= render_deadline {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::TimedOut);
                                 report.queries_timed_out += 1;
                                 continue;
                             }
                             if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
                                 >= MAX_SSR_REPLAY_STEPS_CRATE
                             {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
                             }
@@ -3665,6 +3729,7 @@ where
                                 Err(_) => None,
                             };
                             let Some(opened) = opened else {
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3681,7 +3746,7 @@ where
                                 )?;
                                 continue;
                             };
-                            loop_guard.queued_queries.push_back(QueuedAsyncQuery {
+                            let _ = loop_guard.queue_query(QueuedAsyncQuery {
                                 effect_id,
                                 actor_idx,
                                 operation: operation.clone(),
@@ -3699,21 +3764,29 @@ where
                         }
                         Some("direct_broker") | None => {
                             if route.local_only {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
                             }
                             if route.credential_headers.is_empty() && transport.defers_all_queries()
                             {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
                             }
                             if Instant::now() >= render_deadline {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::TimedOut);
                                 report.queries_timed_out += 1;
                                 continue;
                             }
                             if loop_guard.active_queries.len() + loop_guard.queued_queries.len()
                                 >= MAX_SSR_REPLAY_STEPS_CRATE
                             {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_deferred += 1;
                                 continue;
                             }
@@ -3724,6 +3797,7 @@ where
                                 Err(_) => None,
                             };
                             let Some(opened) = opened else {
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3753,8 +3827,12 @@ where
                                         let _ = b.cancel(&opened);
                                     }
                                     if err_code == "denied" {
+                                        let _ = loop_guard
+                                            .transition(effect_id, EffectDisposition::Denied);
                                         report.queries_denied += 1;
                                     } else {
+                                        let _ = loop_guard
+                                            .transition(effect_id, EffectDisposition::Failed);
                                         report.queries_failed += 1;
                                     }
                                     deliver_error_effect(
@@ -3782,6 +3860,7 @@ where
                                 if let Ok(mut b) = owned_broker.lock() {
                                     let _ = b.cancel(&opened);
                                 }
+                                let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                                 report.queries_denied += 1;
                                 deliver_denied_effect(
                                     &mut *actor,
@@ -3811,7 +3890,7 @@ where
                                     binding: binding_name,
                                 }
                             };
-                            loop_guard.queued_queries.push_back(QueuedAsyncQuery {
+                            let _ = loop_guard.queue_query(QueuedAsyncQuery {
                                 effect_id,
                                 actor_idx,
                                 operation,
@@ -3843,7 +3922,7 @@ where
                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rbytes);
                 }
                 Err(err) => {
-                    report.queries_cancelled += loop_guard.cancel_all();
+                    report.queries_cancelled += loop_guard.cancel_all(EffectDisposition::Cancelled);
                     io_aborted = Some(err);
                     break;
                 }
@@ -3851,7 +3930,7 @@ where
         }
 
         if replay_steps >= MAX_SSR_REPLAY_STEPS_CRATE {
-            report.queries_cancelled += loop_guard.cancel_all();
+            report.queries_cancelled += loop_guard.cancel_all(EffectDisposition::Cancelled);
             break;
         }
 
@@ -3867,6 +3946,7 @@ where
                 if let Ok(mut b) = owned_broker.lock() {
                     let _ = b.cancel(&q.opened);
                 }
+                let _ = loop_guard.transition(q.effect_id, EffectDisposition::TimedOut);
                 report.queries_timed_out += 1;
                 continue;
             };
@@ -3884,6 +3964,13 @@ where
             } else {
                 None
             };
+
+            if !loop_guard.transition(q.effect_id, EffectDisposition::InFlight) {
+                if let Ok(mut b) = owned_broker.lock() {
+                    let _ = b.cancel(&q.opened);
+                }
+                continue;
+            }
 
             let (worker_dur, worker_ms) = clamp_remaining_budget(rem, q.work.route_deadline_ms());
             let worker_deadline = Instant::now()
@@ -4004,11 +4091,11 @@ where
                 continue;
             }
             DriverEvent::Cancelled | DriverEvent::ContextInvalidated => {
-                report.queries_cancelled += loop_guard.cancel_all();
+                report.queries_cancelled += loop_guard.cancel_all(EffectDisposition::Cancelled);
                 break;
             }
             DriverEvent::RenderDeadlineExpired => {
-                report.queries_timed_out += loop_guard.cancel_all();
+                report.queries_timed_out += loop_guard.cancel_all(EffectDisposition::TimedOut);
                 break;
             }
             DriverEvent::QueryTimedOut(idx) => {
@@ -4017,6 +4104,7 @@ where
                 if let Ok(mut b) = owned_broker.lock() {
                     let _ = b.cancel(&entry.opened);
                 }
+                let _ = loop_guard.transition(entry.effect_id, EffectDisposition::TimedOut);
                 report.queries_timed_out += 1;
             }
             DriverEvent::QueryCompleted(idx, outcome) => {
@@ -4042,18 +4130,21 @@ where
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&opened);
                         }
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::TimedOut);
                         report.queries_timed_out += 1;
                     }
                     AsyncQueryOutcome::Cancelled => {
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&opened);
                         }
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Cancelled);
                         report.queries_cancelled += 1;
                     }
                     AsyncQueryOutcome::Outcome(SsrQueryOutcome::Defer) => {
                         if let Ok(mut b) = owned_broker.lock() {
                             let _ = b.cancel(&opened);
                         }
+                        let _ = loop_guard.transition(effect_id, EffectDisposition::Deferred);
                         report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
                         report.queries_deferred += 1;
                     }
@@ -4081,6 +4172,8 @@ where
                                 err_msg,
                             )?
                             else {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_dispatched =
                                     report.queries_dispatched.saturating_sub(1);
                                 report.queries_deferred += 1;
@@ -4099,6 +4192,8 @@ where
                                 replay_steps += 1;
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Completed);
                                 match flush_async_update_chunk(
                                     output,
                                     &bundle.manifest,
@@ -4114,13 +4209,14 @@ where
                                             emitted_replay_bytes.saturating_add(rb);
                                     }
                                     Err(err) => {
-                                        report.queries_cancelled += loop_guard.cancel_all();
+                                        report.queries_cancelled +=
+                                            loop_guard.cancel_all(EffectDisposition::Cancelled);
                                         io_aborted = Some(err);
                                         break;
                                     }
                                 }
                                 pending_effects.extend(frame.effects);
-                            } else {
+                            } else if loop_guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
                             }
                             continue;
@@ -4149,6 +4245,7 @@ where
                             if let Ok(mut b) = owned_broker.lock() {
                                 let _ = b.cancel(&opened);
                             }
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Deferred);
                             report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
                             report.queries_deferred += 1;
                             continue;
@@ -4161,6 +4258,7 @@ where
                             if let Ok(mut b) = owned_broker.lock() {
                                 let _ = b.cancel(&opened);
                             }
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
                             let mut denied_chunks = Vec::new();
                             let mut denied_replays = Vec::new();
@@ -4191,7 +4289,8 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += loop_guard.cancel_all();
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_all(EffectDisposition::Cancelled);
                                     io_aborted = Some(err);
                                     break;
                                 }
@@ -4209,6 +4308,7 @@ where
                                 })?;
                             replay_steps += 1;
                             report.queries_completed += 1;
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Completed);
                             match flush_async_update_chunk(
                                 output,
                                 &bundle.manifest,
@@ -4223,7 +4323,8 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += loop_guard.cancel_all();
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_all(EffectDisposition::Cancelled);
                                     io_aborted = Some(err);
                                     break;
                                 }
@@ -4242,6 +4343,8 @@ where
                                 err_msg,
                             )?
                             else {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_dispatched =
                                     report.queries_dispatched.saturating_sub(1);
                                 report.queries_deferred += 1;
@@ -4260,6 +4363,8 @@ where
                                 replay_steps += 1;
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Completed);
                                 match flush_async_update_chunk(
                                     output,
                                     &bundle.manifest,
@@ -4275,16 +4380,17 @@ where
                                             emitted_replay_bytes.saturating_add(rb);
                                     }
                                     Err(err) => {
-                                        report.queries_cancelled += loop_guard.cancel_all();
+                                        report.queries_cancelled +=
+                                            loop_guard.cancel_all(EffectDisposition::Cancelled);
                                         io_aborted = Some(err);
                                         break;
                                     }
                                 }
                                 pending_effects.extend(frame.effects);
-                            } else {
+                            } else if loop_guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
                             }
-                        } else {
+                        } else if loop_guard.transition(effect_id, EffectDisposition::Failed) {
                             report.queries_failed += 1;
                         }
                     }
@@ -4312,6 +4418,8 @@ where
                                 err_msg,
                             )?
                             else {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_dispatched =
                                     report.queries_dispatched.saturating_sub(1);
                                 report.queries_deferred += 1;
@@ -4330,6 +4438,8 @@ where
                                 replay_steps += 1;
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Completed);
                                 match flush_async_update_chunk(
                                     output,
                                     &bundle.manifest,
@@ -4345,13 +4455,14 @@ where
                                             emitted_replay_bytes.saturating_add(rb);
                                     }
                                     Err(err) => {
-                                        report.queries_cancelled += loop_guard.cancel_all();
+                                        report.queries_cancelled +=
+                                            loop_guard.cancel_all(EffectDisposition::Cancelled);
                                         io_aborted = Some(err);
                                         break;
                                     }
                                 }
                                 pending_effects.extend(frame.effects);
-                            } else {
+                            } else if loop_guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
                             }
                             continue;
@@ -4380,6 +4491,7 @@ where
                             if let Ok(mut b) = owned_broker.lock() {
                                 let _ = b.cancel(&opened);
                             }
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Deferred);
                             report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
                             report.queries_deferred += 1;
                             continue;
@@ -4392,6 +4504,7 @@ where
                             if let Ok(mut b) = owned_broker.lock() {
                                 let _ = b.cancel(&opened);
                             }
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Denied);
                             report.queries_denied += 1;
                             let mut denied_chunks = Vec::new();
                             let mut denied_replays = Vec::new();
@@ -4422,7 +4535,8 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += loop_guard.cancel_all();
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_all(EffectDisposition::Cancelled);
                                     io_aborted = Some(err);
                                     break;
                                 }
@@ -4444,6 +4558,7 @@ where
                                 })?;
                             replay_steps += 1;
                             report.queries_completed += 1;
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Completed);
                             match flush_async_update_chunk(
                                 output,
                                 &bundle.manifest,
@@ -4458,7 +4573,8 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += loop_guard.cancel_all();
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_all(EffectDisposition::Cancelled);
                                     io_aborted = Some(err);
                                     break;
                                 }
@@ -4477,6 +4593,8 @@ where
                                 err_msg,
                             )?
                             else {
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Deferred);
                                 report.queries_dispatched =
                                     report.queries_dispatched.saturating_sub(1);
                                 report.queries_deferred += 1;
@@ -4495,6 +4613,8 @@ where
                                 replay_steps += 1;
                                 report.queries_completed += 1;
                                 report.queries_failed += 1;
+                                let _ =
+                                    loop_guard.transition(effect_id, EffectDisposition::Completed);
                                 match flush_async_update_chunk(
                                     output,
                                     &bundle.manifest,
@@ -4510,16 +4630,17 @@ where
                                             emitted_replay_bytes.saturating_add(rb);
                                     }
                                     Err(err) => {
-                                        report.queries_cancelled += loop_guard.cancel_all();
+                                        report.queries_cancelled +=
+                                            loop_guard.cancel_all(EffectDisposition::Cancelled);
                                         io_aborted = Some(err);
                                         break;
                                     }
                                 }
                                 pending_effects.extend(frame.effects);
-                            } else {
+                            } else if loop_guard.transition(effect_id, EffectDisposition::Failed) {
                                 report.queries_failed += 1;
                             }
-                        } else {
+                        } else if loop_guard.transition(effect_id, EffectDisposition::Failed) {
                             report.queries_failed += 1;
                         }
                     }
@@ -4538,6 +4659,7 @@ where
                             message,
                         )?
                         else {
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Deferred);
                             report.queries_dispatched = report.queries_dispatched.saturating_sub(1);
                             report.queries_deferred += 1;
                             continue;
@@ -4554,6 +4676,7 @@ where
                             replay_steps += 1;
                             report.queries_completed += 1;
                             report.queries_failed += 1;
+                            let _ = loop_guard.transition(effect_id, EffectDisposition::Completed);
                             match flush_async_update_chunk(
                                 output,
                                 &bundle.manifest,
@@ -4568,13 +4691,14 @@ where
                                     emitted_replay_bytes = emitted_replay_bytes.saturating_add(rb);
                                 }
                                 Err(err) => {
-                                    report.queries_cancelled += loop_guard.cancel_all();
+                                    report.queries_cancelled +=
+                                        loop_guard.cancel_all(EffectDisposition::Cancelled);
                                     io_aborted = Some(err);
                                     break;
                                 }
                             }
                             pending_effects.extend(frame.effects);
-                        } else {
+                        } else if loop_guard.transition(effect_id, EffectDisposition::Failed) {
                             report.queries_failed += 1;
                         }
                     }

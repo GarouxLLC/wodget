@@ -12853,3 +12853,565 @@ app "Round4 Audit Remediations" {
         }
     }
 }
+
+#[test]
+fn fm06_fm07_fm08_verified_kernel_delegation_in_wodget_ssr() {
+    use wodget_ssr::{
+        NeutralEvalResult, build_canonical_fetch_request, evaluate_neutral_response,
+        measure_response_headers,
+    };
+
+    // ------------------------------------------------------------------------
+    // FM-06: Neutral response evaluation & header budget deduction
+    //   - Applied + Failed (on rule or on completion) -> ProtocolError
+    //   - Header whitespace trimming, case-insensitive coalescing, Set-Cookie exclusion
+    //   - JSON "tag" variant extraction & exact overflow-free deduct_header_budget
+    // ------------------------------------------------------------------------
+    {
+        let origin = "https://fm06-neutral.example.test";
+        let src = r#"
+app "FM06 Neutral Evaluator" {
+  layout shell;
+  record PingRes { ok: bool; }
+  capability ping query(text)->PingRes;
+  actor main {
+    uses ping;
+    resource res: PingRes = ping("go");
+    view {
+      <section>
+        {#if has_value(res.error)}
+          <p class="err">ERR</p>
+        {:else}
+          <p class="ok">OK</p>
+        {/if}
+      </section>
+    }
+  }
+}
+"#;
+        let plan = json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "fm06-api",
+            "destination": origin,
+            "transport": {
+                "origin": origin,
+                "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "ping"}],
+                "query": {},
+                "method": "GET",
+                "headers": {},
+                "credential_headers": {},
+                "credentials": "omit",
+                "request_bytes": 256,
+                "response_bytes": 1024,
+                "deadline_ms": 5000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": [{
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": { "tag": "ok", "variant": null }
+                    }]
+                }
+            }
+        });
+        let (mut bundle, _) = compile_neutral_ssr_bundle(
+            src,
+            "main",
+            "fm06.direct",
+            Trust::TrustedHost,
+            json!({ "PingRes": { "ok": "bool" } }),
+            json!({}),
+            json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+            &[NeutralOpSpec {
+                name: "ping",
+                kind: "query",
+                input_schema: json!({"kind": "text"}),
+                output_schema: json!({"kind": "named", "name": "PingRes"}),
+                lang_in: json!("text"),
+                lang_out: json!({"record": "PingRes"}),
+                origin: Some(origin),
+                transport_plan: Some(plan),
+            }],
+            None,
+            Vec::new(),
+            None,
+        );
+        bundle.manifest.capabilities.approved[0].trust = "direct_broker".to_owned();
+        let mut route = bundle.manifest.routes[0].clone();
+        route.neutral_responses[0].headers = BTreeMap::from([
+            ("X-Tag".to_owned(), "alpha, beta".to_owned()),
+            ("Content-Type".to_owned(), "application/json".to_owned()),
+        ]);
+        route.neutral_responses[0].completion.variant = Some("Found".to_owned());
+
+        // Whitespace-trimmed, case-insensitive coalesced headers + Set-Cookie ignored + JSON tag match
+        let resp_ok = SsrHttpResponse {
+            status: 200,
+            headers: vec![
+                ("Set-Cookie".to_owned(), "sid=ignored-secret".to_owned()),
+                ("x-tag".to_owned(), " alpha ".to_owned()),
+                ("X-TAG".to_owned(), "\tbeta\t".to_owned()),
+                ("content-type".to_owned(), " application/json ".to_owned()),
+            ],
+            body: br#"{"tag":"Found","ok":true}"#.to_vec(),
+        };
+        assert!(matches!(
+            evaluate_neutral_response(
+                &route,
+                &resp_ok,
+                Some("ok"),
+                Some(r#"{"tag":"Found","ok":true}"#),
+            ),
+            NeutralEvalResult::Matched(r) if r.verdict == "applied"
+        ));
+        // Exact header byte budget deduction (excludes Set-Cookie, counts coalesced ", "):
+        // "x-tag"(5) + "alpha"(5) + ", "(2) + "beta"(4) + "content-type"(12) + "application/json"(16) = 44
+        assert_eq!(
+            measure_response_headers(&resp_ok.headers, &route, Some(100)).unwrap(),
+            Some(56)
+        );
+        assert!(measure_response_headers(&resp_ok.headers, &route, Some(43)).is_err());
+
+        // Applied verdict paired with observed Failed completion -> ProtocolError
+        assert!(matches!(
+            evaluate_neutral_response(&route, &resp_ok, Some("failed"), Some("denied")),
+            NeutralEvalResult::ProtocolError {
+                matched_count: 1,
+                ..
+            }
+        ));
+
+        // Applied verdict paired with Failed rule completion -> ProtocolError even when completion_kind == None!
+        route.neutral_responses = vec![NeutralResponseRule {
+            status: 200,
+            body_sha256: None,
+            headers: BTreeMap::new(),
+            verdict: "applied".to_owned(),
+            completion: NeutralResponseCompletion {
+                tag: "failed".to_owned(),
+                variant: None,
+                code: Some("not_found".to_owned()),
+            },
+        }];
+        assert!(matches!(
+            evaluate_neutral_response(&route, &resp_ok, None, None),
+            NeutralEvalResult::ProtocolError {
+                matched_count: 1,
+                ..
+            }
+        ));
+
+        // End-to-end sync & async stream_page reject Applied+Failed neutral rule with code="protocol"
+        bundle.manifest.routes[0].neutral_responses = route.neutral_responses.clone();
+        let mut a = InProcessActorEngine::new();
+        let mut b = InProcessBrokerEngine::new();
+        let mut sync_out = Vec::new();
+        let _ = stream_page(
+            &bundle,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut a,
+            &mut b,
+            Arc::new(ClosureHttpSsrTransport::new(move |_| {
+                SsrHttpOutcome::Response(resp_ok.clone())
+            })),
+            &mut sync_out,
+        )
+        .unwrap();
+        let sync_replays = extract_replay_entries(&String::from_utf8(sync_out).unwrap());
+        assert_eq!(sync_replays.len(), 1);
+        assert_eq!(sync_replays[0]["kind"], "error");
+        assert_eq!(sync_replays[0]["code"], "protocol");
+
+        let resp_ok_async = SsrHttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: br#"{"ok":true}"#.to_vec(),
+        };
+        let mut async_out = VecAsyncOutput::new();
+        let _ = block_on_std(stream_page_async(
+            &bundle,
+            &AsyncSsrRequest::new("/", "").with_deadline_ms(1_500),
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureHttpSsrTransport::new(move |_| {
+                    SsrHttpOutcome::Response(resp_ok_async.clone())
+                }),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        let async_replays = extract_replay_entries(&async_out.into_string().unwrap());
+        assert_eq!(async_replays.len(), 1);
+        assert_eq!(async_replays[0]["kind"], "error");
+        assert_eq!(async_replays[0]["code"], "protocol");
+    }
+
+    // ------------------------------------------------------------------------
+    // FM-07: Value-oblivious credential rejections via verified kernel
+    //   - Two distinct secret values of identical shape produce identical error
+    //     codes & messages and NEVER leak secret bytes into HTML or replay JSON.
+    //   - Invalid (non-64-hex) plan_digest fails closed with "denied".
+    // ------------------------------------------------------------------------
+    {
+        let origin = "https://fm07-cred.example.test";
+        let src = r#"
+app "FM07 Cred Oblivious" {
+  layout shell;
+  record PingRes { ok: bool; }
+  capability ping query(text)->PingRes;
+  actor main {
+    uses ping;
+    resource res: PingRes = ping("go");
+    view {
+      <section>
+        {#if has_value(res.error)}<p class="err">{value_or(res.error, "")}</p>{:else}<p>ok</p>{/if}
+      </section>
+    }
+  }
+}
+"#;
+        let plan = json!({
+            "schema_version": 1,
+            "family": "transport",
+            "audience": "fm07-api",
+            "destination": origin,
+            "transport": {
+                "origin": origin,
+                "path": [{"kind": "literal", "value": "api"}, {"kind": "literal", "value": "ping"}],
+                "query": {},
+                "method": "GET",
+                "headers": {},
+                "credential_headers": { "authorization": 16 },
+                "credentials": "omit",
+                "request_bytes": 128,
+                "response_bytes": 4096,
+                "deadline_ms": 5000,
+                "evaluator": {
+                    "schema_version": 1,
+                    "rules": [{
+                        "status": 200,
+                        "body_sha256": null,
+                        "headers": {},
+                        "verdict": "applied",
+                        "completion": { "tag": "ok", "variant": null }
+                    }]
+                }
+            }
+        });
+        let (mut bundle, _) = compile_neutral_ssr_bundle(
+            src,
+            "main",
+            "fm07.direct",
+            Trust::TrustedHost,
+            json!({ "PingRes": { "ok": "bool" } }),
+            json!({}),
+            json!({ "PingRes": { "kind": "record", "fields": { "ok": { "kind": "bool" } } } }),
+            &[NeutralOpSpec {
+                name: "ping",
+                kind: "query",
+                input_schema: json!({"kind": "text"}),
+                output_schema: json!({"kind": "named", "name": "PingRes"}),
+                lang_in: json!("text"),
+                lang_out: json!({"record": "PingRes"}),
+                origin: Some(origin),
+                transport_plan: Some(plan),
+            }],
+            None,
+            Vec::new(),
+            None,
+        );
+        bundle.manifest.capabilities.approved[0].trust = "direct_broker".to_owned();
+
+        let run_cred_case = |b_ref: &SsrBundle, creds: SsrCredentialMap| -> (String, Value) {
+            let prov = Arc::new(ClosureCredentialProvider::new(move |_| Ok(creds.clone())));
+            let mut a = InProcessActorEngine::new();
+            let mut br = InProcessBrokerEngine::new();
+            let mut html = Vec::new();
+            let _ = stream_page(
+                b_ref,
+                &SsrRequest::new("/", "")
+                    .with_deadline_ms(1_500)
+                    .with_credential_provider(prov),
+                &mut a,
+                &mut br,
+                Arc::new(ClosureHttpSsrTransport::new(|_| panic!("must not fetch"))),
+                &mut html,
+            )
+            .unwrap();
+            let html_text = String::from_utf8(html).unwrap();
+            let replays = extract_replay_entries(&html_text);
+            assert_eq!(replays.len(), 1);
+            (html_text, replays[0].clone())
+        };
+
+        // 1. Non-printable ASCII secret values -> identical "denied" replay, zero secret leakage
+        let secret_a = "SECRET_ALPHA_11\r\n";
+        let secret_b = "SECRET_BRAVO_99\r\n";
+        let (html_a, rep_a) = run_cred_case(
+            &bundle,
+            SsrCredentialMap::new().with_header("authorization", secret_a),
+        );
+        let (html_b, rep_b) = run_cred_case(
+            &bundle,
+            SsrCredentialMap::new().with_header("authorization", secret_b),
+        );
+        assert_eq!(rep_a["code"], "denied");
+        assert_eq!(
+            rep_a, rep_b,
+            "error replay must be strictly value-oblivious"
+        );
+        assert!(!html_a.contains("SECRET_ALPHA_11"));
+        assert!(!html_b.contains("SECRET_BRAVO_99"));
+
+        // 2. Over-budget secret values (>16 bytes) -> identical "budget" replay, zero secret leakage
+        let long_a = "TOKEN_SECRET_AAAA_12345678";
+        let long_b = "TOKEN_SECRET_BBBB_98765432";
+        let (html_la, rep_la) = run_cred_case(
+            &bundle,
+            SsrCredentialMap::new().with_header("authorization", long_a),
+        );
+        let (html_lb, rep_lb) = run_cred_case(
+            &bundle,
+            SsrCredentialMap::new().with_header("authorization", long_b),
+        );
+        assert_eq!(rep_la["code"], "budget");
+        assert_eq!(
+            rep_la, rep_lb,
+            "budget replay must be strictly value-oblivious"
+        );
+        assert!(!html_la.contains(long_a));
+        assert!(!html_lb.contains(long_b));
+
+        // 3. Missing required credential -> "auth_required"
+        let (_, rep_missing) = run_cred_case(&bundle, SsrCredentialMap::new());
+        assert_eq!(rep_missing["code"], "auth_required");
+
+        // 4. Non-64-hex tampered plan_digest -> "denied"
+        let mut bad_digest_bundle = bundle.clone();
+        bad_digest_bundle.manifest.routes[0].plan_digest =
+            Some("not-a-64-char-hex-digest".to_owned());
+        let (_, rep_bad_digest) = run_cred_case(
+            &bad_digest_bundle,
+            SsrCredentialMap::new().with_header("authorization", "Bearer ok"),
+        );
+        assert_eq!(rep_bad_digest["code"], "denied");
+    }
+
+    // ------------------------------------------------------------------------
+    // FM-08: Monotonic EffectDisposition (duplicate terminal effect_id rejected),
+    //   same-origin-only forward_headers, and non-deferrable trust/security errors
+    // ------------------------------------------------------------------------
+    {
+        // 1. Same-origin forward_headers admitted ONLY when route.origin.is_none()
+        let catalog = compile_catalog_bundle();
+        let same_origin_route = catalog.manifest.routes[0].clone();
+        assert!(same_origin_route.origin.is_none());
+        let mut third_party_route = same_origin_route.clone();
+        third_party_route.origin = Some("https://third-party.example.test".to_owned());
+        let origins = BTreeMap::from([("https://third-party.example.test".to_owned(), 2usize)]);
+        let host = SsrHostContext::new()
+            .with_forward_header("Cookie", "sid=same-origin-only")
+            .with_forward_header("X-Trace-Id", "trace-42");
+
+        let same_built = build_canonical_fetch_request(
+            1,
+            &SsrMediatedFetchRequest::get("/api/items"),
+            &same_origin_route,
+            &origins,
+            Some(&host),
+        )
+        .expect("same-origin fetch builds");
+        assert_eq!(
+            same_built
+                .query_req
+                .headers
+                .get("cookie")
+                .map(String::as_str),
+            Some("sid=same-origin-only")
+        );
+        assert_eq!(
+            same_built
+                .query_req
+                .headers
+                .get("x-trace-id")
+                .map(String::as_str),
+            Some("trace-42")
+        );
+
+        let cross_built = build_canonical_fetch_request(
+            2,
+            &SsrMediatedFetchRequest::get("https://third-party.example.test/api/items"),
+            &third_party_route,
+            &origins,
+            Some(&host),
+        )
+        .expect("third-party fetch builds");
+        assert!(
+            !cross_built.query_req.headers.contains_key("cookie"),
+            "FM-08: cross-origin route MUST NOT receive forwarded Cookie header"
+        );
+        assert!(
+            !cross_built.query_req.headers.contains_key("x-trace-id"),
+            "FM-08: cross-origin route MUST NOT receive forwarded X-Trace-Id header"
+        );
+
+        // 2. Monotonic EffectDisposition: a duplicate effect_id emitted AFTER reaching
+        //    terminal Completed state must be rejected without re-executing transport
+        //    in BOTH sync stream_page and async stream_page_async.
+        struct DuplicateEffectActor {
+            delivered_once: bool,
+        }
+        impl ActorEngine for DuplicateEffectActor {
+            fn capabilities_flags(&self) -> u32 {
+                CAP_SSR_HTML | CAP_HYDRATE
+            }
+            fn load_program(&mut self, _wir: &[u8]) -> i32 {
+                0
+            }
+            fn set_dom_prefix(&mut self, _prefix: &str) -> i32 {
+                0
+            }
+            fn set_ssr_context(&mut self, _ctx: &[u8]) -> i32 {
+                0
+            }
+            fn mount_ssr(&mut self) -> (i32, Vec<u8>) {
+                let frame = encode_ssr_frame(
+                    &[SsrChunk {
+                        slot_id: "a0".to_owned(),
+                        actor_idx: 0,
+                        actor_name: "catalog".to_owned(),
+                        html: "<p>loading</p>".to_owned(),
+                    }],
+                    &[EffectIntent::Fetch {
+                        effect_id: 77,
+                        actor_idx: 0,
+                        op_kind: OP_QUERY,
+                        operation: "list_items".to_owned(),
+                        body_json: r#"{"filter":""}"#.to_owned(),
+                    }],
+                    TelemetryStats::default(),
+                );
+                (0, frame)
+            }
+            fn deliver_response(&mut self, _bytes: &[u8]) -> (i32, Vec<u8>) {
+                // Re-emit the SAME effect_id=77 after it completes (illegal non-monotonic retry)
+                let effects = if !self.delivered_once {
+                    self.delivered_once = true;
+                    vec![EffectIntent::Fetch {
+                        effect_id: 77,
+                        actor_idx: 0,
+                        op_kind: OP_QUERY,
+                        operation: "list_items".to_owned(),
+                        body_json: r#"{"filter":""}"#.to_owned(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let frame = encode_ssr_frame(
+                    &[SsrChunk {
+                        slot_id: "a0".to_owned(),
+                        actor_idx: 0,
+                        actor_name: "catalog".to_owned(),
+                        html: "<p>done</p>".to_owned(),
+                    }],
+                    &effects,
+                    TelemetryStats::default(),
+                );
+                (0, frame)
+            }
+            fn deliver_tagged_response(&mut self, bytes: &[u8]) -> (i32, Vec<u8>) {
+                self.deliver_response(bytes)
+            }
+            fn deliver_error(&mut self, _bytes: &[u8]) -> (i32, Vec<u8>) {
+                (0, encode_ssr_frame(&[], &[], TelemetryStats::default()))
+            }
+            fn cancel_effect(&mut self, _effect_id: u32) -> (i32, Vec<u8>) {
+                (0, encode_ssr_frame(&[], &[], TelemetryStats::default()))
+            }
+            fn dispose(&mut self) -> (i32, Vec<u8>) {
+                (0, Vec::new())
+            }
+        }
+
+        let sync_hits = Arc::new(AtomicUsize::new(0));
+        let sync_hits_c = Arc::clone(&sync_hits);
+        let mut sync_actor = DuplicateEffectActor {
+            delivered_once: false,
+        };
+        let mut sync_broker = InProcessBrokerEngine::new();
+        let mut sync_html = Vec::new();
+        let sync_rep = stream_page(
+            &catalog,
+            &SsrRequest::new("/", "").with_deadline_ms(1_500),
+            &mut sync_actor,
+            &mut sync_broker,
+            Arc::new(ClosureSsrTransport::new(move |_| {
+                sync_hits_c.fetch_add(1, Ordering::SeqCst);
+                SsrQueryOutcome::OkJson(r#"{"items":[]}"#.to_owned())
+            })),
+            &mut sync_html,
+        )
+        .unwrap();
+        assert_eq!(sync_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(sync_rep.queries_completed, 1);
+        assert_eq!(
+            sync_rep.queries_denied, 1,
+            "sync SSR must reject duplicate terminal effect_id"
+        );
+
+        let async_hits = Arc::new(AtomicUsize::new(0));
+        let async_hits_c = Arc::clone(&async_hits);
+        let async_actor = DuplicateEffectActor {
+            delivered_once: false,
+        };
+        let async_broker = InProcessBrokerEngine::new();
+        let mut async_out = VecAsyncOutput::new();
+        let async_rep = block_on_std(stream_page_async_with_engines(
+            &PreparedBundle::from_bundle(catalog.clone()).unwrap(),
+            &AsyncSsrRequest::new("/", "").with_deadline_ms(1_500),
+            async_actor,
+            async_broker,
+            Arc::new(SyncTransportAdapter::new(Arc::new(
+                ClosureSsrTransport::new(move |_| {
+                    async_hits_c.fetch_add(1, Ordering::SeqCst);
+                    SsrQueryOutcome::OkJson(r#"{"items":[]}"#.to_owned())
+                }),
+            ))),
+            &mut async_out,
+        ))
+        .unwrap();
+        assert_eq!(async_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(async_rep.queries_completed, 1);
+        assert_eq!(
+            async_rep.queries_denied, 1,
+            "async SSR must reject duplicate terminal effect_id"
+        );
+
+        // 3. FM-08 replay non-deferral: "trust" error fails closed even under tiny max_ssr_replay_bytes
+        let mut a_trust = InProcessActorEngine::new();
+        let mut b_trust = InProcessBrokerEngine::new();
+        let mut trust_out = Vec::new();
+        let trust_rep = stream_page(
+            &catalog,
+            &SsrRequest::new("/", "")
+                .with_deadline_ms(1_500)
+                .with_resource_admission(SsrResourceAdmission::new().with_max_ssr_replay_bytes(10)),
+            &mut a_trust,
+            &mut b_trust,
+            Arc::new(ClosureSsrTransport::new(|_| SsrQueryOutcome::Error {
+                code: "trust".to_owned(),
+                message: "verbose trust verification failure message exceeding tiny replay budget"
+                    .to_owned(),
+            })),
+            &mut trust_out,
+        )
+        .unwrap();
+        assert_eq!(trust_rep.queries_deferred, 0);
+        assert_eq!(trust_rep.queries_failed, 1);
+        let trust_replays = extract_replay_entries(&String::from_utf8(trust_out).unwrap());
+        assert_eq!(trust_replays.len(), 1);
+        assert_eq!(trust_replays[0]["code"], "trust");
+    }
+}
