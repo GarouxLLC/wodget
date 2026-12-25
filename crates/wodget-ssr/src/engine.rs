@@ -99,6 +99,12 @@ pub trait ActorEngine {
         (ERR_BAD_INPUT_LEN, Vec::new())
     }
 
+    /// Delivers an atomic batch of broker-admitted B06 shared-store updates
+    /// (`actor_deliver_store_update_batch`), returning `(rc, wsrm_frame_bytes)`.
+    fn deliver_store_update_batch(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
+        (ERR_BAD_INPUT_LEN, Vec::new())
+    }
+
     /// Delivers a broker-admitted B07 query invalidation (`actor_deliver_invalidation`),
     /// returning `(rc, wsrm_frame_bytes)`.
     fn deliver_invalidation(&mut self, _payload: &[u8]) -> (i32, Vec<u8>) {
@@ -131,6 +137,13 @@ pub trait BrokerEngine {
     /// Marks `actor_idx` retired in the active relay session (`broker_retire_actor`).
     /// Returns `1` on success, `0` if out of range, or `< 0` on error.
     fn retire_actor(&mut self, _actor_idx: u32) -> i32 {
+        1
+    }
+
+    /// Resets the per-drain relay pass budget at the start of a new host relay
+    /// drain wave (`broker_begin_relay_drain`), preserving monotonic `relay_seq`.
+    /// Returns `1` on success, `0` if uninitialized/disposed, or `< 0` on error.
+    fn begin_relay_drain(&mut self) -> i32 {
         1
     }
 
@@ -266,6 +279,10 @@ impl ActorEngine for InProcessActorEngine {
         (rc, self.runtime.output().to_vec())
     }
 
+    fn deliver_store_update_batch(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
+        self.runtime.deliver_store_update_batch(payload)
+    }
+
     fn deliver_invalidation(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
         let len = match self.runtime.set_input_bytes(payload) {
             Ok(len) => len,
@@ -337,6 +354,10 @@ impl BrokerEngine for InProcessBrokerEngine {
 
     fn retire_actor(&mut self, actor_idx: u32) -> i32 {
         self.broker.retire_actor(actor_idx as usize)
+    }
+
+    fn begin_relay_drain(&mut self) -> i32 {
+        self.broker.begin_relay_drain()
     }
 
     fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {

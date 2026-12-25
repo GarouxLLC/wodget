@@ -40,8 +40,8 @@ use crate::{
     },
     stream::{
         BrokerRelayOps, EffectDisposition, MAX_SSR_DEADLINE_MS, MAX_SSR_REPLAY_STEPS_CRATE,
-        OpenedBrokerCall, OptionBActorPool, PreparedBundle, ReplayEntry, SsrBundle, SsrRequest,
-        SsrStreamReport, admit_error_replay, build_canonical_query_request,
+        OpenedBrokerCall, OptionBActorPool, PendingB06StoreWrite, PreparedBundle, ReplayEntry,
+        SsrBundle, SsrRequest, SsrStreamReport, admit_error_replay, build_canonical_query_request,
         build_ssr_context_for_bases, clamp_remaining_budget, classify_wire_op_kind,
         deliver_denied_effect, deliver_error_effect, finalize_trusted_host_outcome,
         find_actor_grant, find_approved_cap, find_approved_trust, format_final_chunk,
@@ -1714,6 +1714,10 @@ impl<B: BrokerEngine> OwnedBrokerSession<B> {
         self.broker.retire_actor(actor_idx)
     }
 
+    fn begin_relay_drain(&mut self) -> i32 {
+        self.broker.begin_relay_drain()
+    }
+
     fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
         self.broker.route_store_write(payload)
     }
@@ -1724,6 +1728,13 @@ struct LockedBrokerRelayOps<'a, B: BrokerEngine> {
 }
 
 impl<B: BrokerEngine> BrokerRelayOps for LockedBrokerRelayOps<'_, B> {
+    fn begin_relay_drain(&mut self) -> i32 {
+        match self.broker.lock() {
+            Ok(mut b) => b.begin_relay_drain(),
+            Err(_) => 0,
+        }
+    }
+
     fn route_store_write(&mut self, payload: &[u8]) -> (i32, Vec<u8>) {
         match self.broker.lock() {
             Ok(mut b) => b.route_store_write(payload),
@@ -5042,6 +5053,12 @@ where
         }
 
         let mut sync_chunks: Vec<SsrChunk> = Vec::new();
+        if !pending_effects.is_empty() {
+            let mut broker_ops = LockedBrokerRelayOps {
+                broker: &owned_broker,
+            };
+            pool.begin_relay_drain(&mut broker_ops);
+        }
         while let Some((owner_idx, effect)) = pending_effects.pop_front() {
             if pool.faulted.get(owner_idx).copied().unwrap_or(true) {
                 continue;
@@ -5091,19 +5108,46 @@ where
                     field,
                     value_json,
                 } => {
-                    let mut newly_faulted: Vec<usize> = Vec::new();
-                    let mut broker_ops = LockedBrokerRelayOps {
-                        broker: &owned_broker,
-                    };
-                    pool.pump_b06_store_write(
-                        &bundle.manifest,
-                        runtime_profile,
-                        &base_req.resource_admission,
-                        owner_idx,
+                    let mut writes = vec![PendingB06StoreWrite {
+                        writer_idx: owner_idx,
                         capability,
                         store,
                         field,
                         value_json,
+                    }];
+                    while matches!(
+                        pending_effects.front(),
+                        Some((_, EffectIntent::RelayStoreWrite { .. }))
+                    ) {
+                        if let Some((
+                            next_owner_idx,
+                            EffectIntent::RelayStoreWrite {
+                                actor_idx: _,
+                                capability,
+                                store,
+                                field,
+                                value_json,
+                            },
+                        )) = pending_effects.pop_front()
+                        {
+                            writes.push(PendingB06StoreWrite {
+                                writer_idx: next_owner_idx,
+                                capability,
+                                store,
+                                field,
+                                value_json,
+                            });
+                        }
+                    }
+                    let mut newly_faulted: Vec<usize> = Vec::new();
+                    let mut broker_ops = LockedBrokerRelayOps {
+                        broker: &owned_broker,
+                    };
+                    pool.pump_b06_store_write_batch(
+                        &bundle.manifest,
+                        runtime_profile,
+                        &base_req.resource_admission,
+                        writes,
                         &mut broker_ops,
                         |r| newly_faulted.push(r),
                         &mut emitted_replay_bytes,
