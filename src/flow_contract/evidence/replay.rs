@@ -84,17 +84,6 @@ fn decoded(path: &[Atom], names: &[String]) -> Result<Vec<kernel::Seg>> {
         })
         .collect()
 }
-fn decoded_step(s: &Transfer, names: &[String]) -> Result<kernel::Step> {
-    Ok(match s {
-        Transfer::Select(a) => {
-            kernel::Step::Select(decoded(std::slice::from_ref(a), names)?.remove(0))
-        }
-        Transfer::Wrap(a) => kernel::Step::Wrap(decoded(std::slice::from_ref(a), names)?.remove(0)),
-        Transfer::Flatten => kernel::Step::Flatten,
-        Transfer::Whole => kernel::Step::Whole,
-        Transfer::Control => kernel::Step::Control,
-    })
-}
 fn encoded(path: &[kernel::Seg], names: &mut BTreeMap<String, usize>) -> Vec<m::Segment> {
     path.iter()
         .map(|s| match s {
@@ -107,6 +96,31 @@ fn encoded(path: &[kernel::Seg], names: &mut BTreeMap<String, usize>) -> Vec<m::
                     _ => m::Segment::Variant(i),
                 }
             }
+        })
+        .collect()
+}
+fn interned(s: &kernel::Seg, symbols: &BTreeMap<&str, usize>) -> Result<m::Segment> {
+    Ok(match s {
+        kernel::Seg::Each => m::Segment::Each,
+        kernel::Seg::Field(n) => {
+            m::Segment::Field(*symbols.get(n.as_str()).ok_or("unknown field symbol")?)
+        }
+        kernel::Seg::Variant(n) => {
+            m::Segment::Variant(*symbols.get(n.as_str()).ok_or("unknown variant symbol")?)
+        }
+    })
+}
+fn interned_steps(steps: &[kernel::Step], symbols: &BTreeMap<&str, usize>) -> Result<Vec<m::Step>> {
+    steps
+        .iter()
+        .map(|s| {
+            Ok(match s {
+                kernel::Step::Select(a) => m::Step::Select(interned(a, symbols)?),
+                kernel::Step::Wrap(a) => m::Step::Wrap(interned(a, symbols)?),
+                kernel::Step::Flatten => m::Step::Flatten,
+                kernel::Step::Whole => m::Step::Whole,
+                kernel::Step::Control => m::Step::Control,
+            })
         })
         .collect()
 }
@@ -164,17 +178,24 @@ fn check_run(
         numeric.nodes == g.nodes && numeric.edges.len() == g.edges.len(),
         "graph conversion shape",
     )?;
+    let symbols: BTreeMap<&str, usize> = run
+        .names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
     for (a, b) in numeric.edges.iter().zip(&g.edges) {
         ensure(
-            a.from == b.from && a.to == b.to && a.steps.len() == b.steps.len(),
+            a.from == b.from && a.to == b.to && a.steps.len() <= b.steps.len(),
             "graph conversion edge",
         )?;
-        for (s, t) in a.steps.iter().zip(&b.steps) {
-            ensure(
-                decoded_step(s, &run.names)? == *t,
-                "graph conversion transfer",
-            )?;
-        }
+        // The exporter interns each edge and rebuilds it with the verified
+        // FG-06 compactor; recompute that conversion from the lowered graph.
+        let expected = transfer::compact(&interned_steps(&b.steps, &symbols)?);
+        ensure(
+            a.steps.iter().map(step).eq(expected),
+            "graph conversion transfer",
+        )?;
     }
     ensure(
         run.numeric_seeds.len() == run.seeds.len(),

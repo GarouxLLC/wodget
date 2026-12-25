@@ -230,6 +230,10 @@ fn decide_checked(graph: &Graph, run: &Run, queries: &Vec<Query>, claim: &Option
 
 /// FG-05 single-run decision. `Passed` excludes every compatible reachable
 /// source fact at every queried root; `Violated` has a checked derivation.
+/// An empty query list is vacuously `Passed` (`all_excluded` over no query);
+/// this matches the existing C1 treatment of a `HostEffect` sink without place
+/// semantics, which lowers to no probe. `work_limit` bounds each `check` and
+/// `check_witness` invocation separately (FG-07 is per invocation).
 pub fn decide(graph: &Graph, run: &Run, queries: &Vec<Query>, claim: &Option<Claim>,
     work_limit: usize) -> (d: Decision)
     ensures decision_sound(graph@, *run, queries@, d),
@@ -268,6 +272,10 @@ fn decide_rule(graph: &Graph, source: &Run, lost: &Vec<Query>, unknown: Option<&
 
 /// FG-05 composed decision of every rule sharing one source. Both the source
 /// run and the optional `Unknown` run are checked once, before any rule.
+/// A rule with no sink probe is vacuously cleared at its sinks, as in `decide`.
+/// `work_limit` is passed in full to every `check`/`check_witness` call made
+/// here: FG-07 bounds each invocation, not their aggregate, and the exclusion
+/// scans of accepted certificates are not charged against it.
 pub fn decide_rules(graph: &Graph, source: &Run, lost: &Vec<Query>, unknown: Option<&Run>,
     rules: &Vec<RuleQuery>, work_limit: usize) -> (verdicts: Vec<Verdict>)
     ensures

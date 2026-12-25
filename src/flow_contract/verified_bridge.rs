@@ -6,7 +6,9 @@
 //! The interner table itself is admitted only through the verified FG-07
 //! injectivity check, certificates are checked against the real sink roots
 //! their slice was computed for, and every rule verdict must agree with the
-//! verified FG-05 composed decision.
+//! verified FG-05 composed decision. Every encoded edge step list is rebuilt
+//! by the verified FG-06 compactor before any checker sees it; the string-step
+//! compaction done earlier during lowering remains C1.
 use super::kernel::{Fact, Graph, Seed, Seg, Solution, Step};
 use flow_kernel_checked::{
     certificate, decide as checked_decide, interning, model as checked,
@@ -16,9 +18,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-
-/// Deliberately generous aggregate checker allowance, separate from solver work.
-/// Exhaustion is rejection/incomplete, never acceptance of a partial certificate.
 
 #[derive(Clone, Default)]
 struct Encoding {
@@ -36,8 +35,11 @@ impl Encoding {
         self.ids.insert(name.to_owned(), id);
         id
     }
-    /// FG-07: the map and its identifier table agree, and the verified check
-    /// accepts the table, so no two distinct names share one identifier.
+    /// The unverified map check below enforces that every name is assigned
+    /// exactly one identifier and that the map and table agree. FG-07
+    /// (`check_byte_table_injective`) then proves that no two distinct
+    /// identifiers map to the same UTF-8 byte sequence, so one name is never
+    /// split across two identifiers and falsely excluded as a distinct sibling.
     fn injective(&self) -> bool {
         if self.ids.len() != self.names.len()
             || self
@@ -108,7 +110,10 @@ impl Encoding {
                 .map(|edge| checked::Edge {
                     from: edge.from,
                     to: edge.to,
-                    steps: self.steps(&edge.steps),
+                    // FG-06: the verified compactor preserves `transfer` for
+                    // every fact, so the solver's uncompacted edges and the
+                    // checked graph agree on every propagated fact.
+                    steps: checked_transfer::compact(&self.steps(&edge.steps)),
                 })
                 .collect(),
         }
@@ -882,5 +887,43 @@ mod tests {
         prepared.encoding.borrow_mut().names.push("a".to_owned());
         assert!(prepared.certify(&[2], &seeds, &slice, &solution).is_none());
         assert!(decide_rules(&source, None, None, &[]).is_none());
+    }
+
+    #[test]
+    fn production_bridge_compacts_encoded_edges_with_verified_fg06_builder() {
+        // [Wrap a, Flatten, Select b, Control, Flatten] compacts to [Control]:
+        // Flatten overrides Wrap, Flatten absorbs Select, Control overrides
+        // Flatten and absorbs the final Flatten.
+        let graph = Graph {
+            nodes: 2,
+            edges: vec![Edge {
+                from: 0,
+                to: 1,
+                steps: vec![
+                    Step::Wrap(Seg::Field("a".into())),
+                    Step::Flatten,
+                    Step::Select(Seg::Field("b".into())),
+                    Step::Control,
+                    Step::Flatten,
+                ],
+                site: 0,
+            }],
+        };
+        let prepared = PreparedGraph::new(&graph);
+        assert_eq!(prepared.graph.edges[0].steps, vec![checked::Step::Control]);
+        let seeds = vec![Seed {
+            node: 0,
+            path: vec![Seg::Field("x".into())],
+        }];
+        let slice = vec![true, true];
+        // The solver propagates over the uncompacted lowered steps; the
+        // certificate over the compacted graph must still accept it.
+        let (solution, _) =
+            solve_within(&graph, &Index::new(&graph).unwrap(), &seeds, &slice, 100).unwrap();
+        let fact = solution.facts[1].keys().next().unwrap().clone();
+        assert!(fact.control && fact.path.is_empty());
+        let mut accepted = prepared.certify(&[1], &seeds, &slice, &solution).unwrap();
+        assert!(accepted.witness(1, &fact, &[0]));
+        assert!(witness(&graph, &seeds, 1, &fact, &[0]));
     }
 }

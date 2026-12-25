@@ -34,6 +34,9 @@
   "limitations": [
     "Not a release acceptance report",
     "Source-to-graph lowering and endpoint selection remain unproved (C1)",
+    "FG-06 proves the post-interning transfer laws and the push_step/compact builder, which the compiler bridge applies to every interned edge step list; the pre-interning string-step compaction in src/flow_contract/lower.rs, string interning and decoding remain unproved (C1)",
+    "FG-07 work bounds apply to each check/admits invocation separately; aggregate work across the several checks of one decision, and the exclusion scans of accepted certificates, are not bounded by FG-07",
+    "An empty sink-probe list decides vacuously as Passed, matching the existing C1 treatment of a HostEffect sink without place semantics",
     "JavaScript and WebAssembly runtime refinement and noninterference are not proved",
     "Browser correspondence and remaining release gates are separate requirements"
   ],
@@ -61,6 +64,12 @@
       "file": "transfer.rs",
       "needle": "matches!(last, Step::Flatten | Step::Wrap(_))",
       "replacement": "matches!(last, Step::Flatten | Step::Wrap(_) | Step::Whole)"
+    },
+    {
+      "name": "overrides-total-whole",
+      "file": "soundness.rs",
+      "needle": "let total = match last { Step::Flatten => true, Step::Wrap(_) => true, _ => false };",
+      "replacement": "let total = match last { Step::Flatten => true, Step::Wrap(_) => true, Step::Whole => true, _ => false };"
     },
     {
       "name": "interning-allow-equal-bytes",

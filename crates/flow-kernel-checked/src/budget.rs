@@ -5,7 +5,11 @@ use vstd::prelude::*;
 verus! {
 
 /// FG-07 quantitative bound. Every charge made by `admits` is one term of
-/// `work_spent`, so admission bounds the total conservative work allowance.
+/// `work_spent`, so admission bounds the conservative work allowance of one
+/// `check`/`admits` invocation. The bound is per invocation (matching the
+/// per-certificate allowance in the compiler's `limits.rs`): callers that make
+/// several checks, such as `decide_rules`, each pass the full limit, and their
+/// aggregate work is not bounded by FG-07.
 pub open spec fn width_spec(len: int) -> int {
     if len < 12 { 12 } else { len }
 }
@@ -219,7 +223,8 @@ fn charge_edges(left: &mut usize, edges: &Vec<Edge>, slice: &Vec<bool>, rows: &V
 
 /// This is a conservative work allowance, not a time or allocation guarantee.
 /// It charges supplied metadata and each fact/step application before checking.
-/// FG-07: admission implies the ghost total `work_spent` is at most `limit`.
+/// FG-07: admission implies the ghost total `work_spent` of this one
+/// invocation is at most `limit`; no cross-invocation aggregate is claimed.
 pub fn admits(graph: &Graph, roots: &Vec<usize>, seeds: &Vec<Seed>, slice: &Vec<bool>,
     cert: &Certificate, limit: usize) -> (ok: bool)
     ensures ok ==> work_spent(*graph, roots@, seeds@, slice@, *cert) <= limit,
