@@ -6,6 +6,8 @@
 #![allow(clippy::ptr_arg)]
 pub mod budget;
 pub mod certificate;
+pub mod decide;
+pub mod interning;
 pub mod model;
 pub mod soundness;
 pub mod transfer;

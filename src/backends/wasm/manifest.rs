@@ -2197,24 +2197,23 @@ fn is_allowed_layout_tag(tag: &str) -> bool {
 }
 
 fn is_allowed_layout_attr(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower.is_empty() || lower.len() > 64 {
+    if name.is_empty() || name.len() > 64 {
         return false;
     }
-    if matches!(lower.as_str(), "class" | "id" | "role") {
+    if matches!(name, "class" | "id" | "role") {
         return true;
     }
-    if let Some(suffix) = lower.strip_prefix("aria-") {
+    if let Some(suffix) = name.strip_prefix("aria-") {
         return !suffix.is_empty()
             && suffix
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     }
-    if let Some(suffix) = lower.strip_prefix("data-") {
-        if lower == "data-wodget"
-            || lower.starts_with("data-wodget-")
+    if let Some(suffix) = name.strip_prefix("data-") {
+        if name == "data-wodget"
+            || name.starts_with("data-wodget-")
             || matches!(
-                lower.as_str(),
+                name,
                 "data-actor-root" | "data-compartment" | "data-ifc-actor"
             )
         {
@@ -2274,7 +2273,7 @@ fn write_layout_html_nodes<'a>(
                         continue;
                     }
                     out.push(' ');
-                    out.push_str(&name.to_ascii_lowercase());
+                    out.push_str(name);
                     out.push_str("=\"");
                     out.push_str(&crate::backends::web::html::escape(value));
                     out.push('"');

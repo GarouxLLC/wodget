@@ -2035,6 +2035,7 @@ fn emit_environment_scoped(
             embedded.is_some(),
             super::assets::enabled(checked),
             has_feature("UIX-02.refs.anchors"),
+            has_reader_v2,
         )
     } else {
         runtime
@@ -2104,6 +2105,7 @@ fn layout_runtime(
     embedded: bool,
     has_assets: bool,
     has_anchors: bool,
+    has_reader_v2: bool,
 ) -> String {
     let replace_once = |src: &mut String, old: &str, new: &str| {
         assert_eq!(
@@ -2182,6 +2184,19 @@ fn layout_runtime(
         "function recoverView(a,focus){",
         &recover_view_new,
     );
+    if has_reader_v2 {
+        replace_once(
+            &mut source,
+            "walk(nodes,values);validateDocumentReaderV2Plan(a,nodes,values,count,total);",
+            "walk(nodes,values);validateDocumentReaderV2Plan(a,nodes,values,budget);",
+        );
+        replace_once(
+            &mut source,
+            "function validateDocumentReaderV2Plan(actor,nodes,values,count=0,total=0){function walk(ns,v){for(const n of ns){if(n.kind==='host'&&program.providers[n.operation]?.adapter==='document_reader_v2'){const plan=documentInteractionPlan(actor,v[n.slot]);if(++count>__IFC_LIMIT_reader_instances__||(total+=plan.snapshot.node_count)>__IFC_LIMIT_reader_nodes__)fail('DOCUMENT_READER_LIMIT');}",
+            "function validateDocumentReaderV2Plan(actor,nodes,values,budget={count:0,total:0}){function walk(ns,v){for(const n of ns){if(n.kind==='host'&&program.providers[n.operation]?.adapter==='document_reader_v2'){const plan=documentInteractionPlan(actor,v[n.slot]);if(++budget.count>__IFC_LIMIT_reader_instances__||(budget.total+=plan.snapshot.node_count)>__IFC_LIMIT_reader_nodes__)fail('DOCUMENT_READER_LIMIT');}",
+        );
+    }
+
     let refresh_surfaces_new = format!(
         r#"function refreshSurfaces(a){{
  a.rendering=true;const previous=a.instances,accepted=a.accepted,focus=focusSnapshot(a),motion=snapshotDragMotion(a),focusBoundaries=[];let committing=false;
@@ -2192,13 +2207,15 @@ fn layout_runtime(
   referenceBegin(a);
   a.nextInstances=new Map();
   const rawSurfaces=a.instance.view();
-  const vs=a.config.surfaces.map((s,i)=>values(rawSurfaces[i],s.descriptors,{{n:0,actor:a}},a.nextInstances));
+  const renderBudget={{n:0,actor:a}};
+  const vs=a.config.surfaces.map((s,i)=>values(rawSurfaces[i],s.descriptors,renderBudget,a.nextInstances));
   const instances=a.nextInstances;
   preparation.instances=instances;
+  contentRetain(a,preparation,vs);
+  const dragBudget={{surfaces:0}},readerBudget={{count:0,total:0}},editorBudget={{count:0}};
   for(let i=0;i<a.config.surfaces.length;i++){{
    const s=a.config.surfaces[i],v=vs[i];
-   contentRetain(a,preparation,v);
-   nativePlan(s.template,v);validateDragPlan(a,s.template,v);validateDocumentReaders(a,s.template,v);validateDocumentEditors(a,s.template,v);
+   nativePlan(s.template,v);validateDragPlan(a,s.template,v,dragBudget);validateDocumentReaders(a,s.template,v,readerBudget);validateDocumentEditors(a,s.template,v,editorBudget);
   }}
   let commit;
   if(a.mounted){{
@@ -2289,6 +2306,11 @@ function refresh(a){{
  if(!existingFrame)root.append(frame);
  if(uix)render(a);else refresh(a);dirtyActors.add(a);return a;
 }"#;
+    let implicit_slots_guard = if embedded {
+        "!hasLayout&&!admitted?.surfaces"
+    } else {
+        "!hasLayout"
+    };
     let start_actor_new = format!(
         r#"const layoutSlots=new Map();
 function buildLayoutTree(nodes,slotMap){{
@@ -2310,9 +2332,22 @@ function buildLayoutTree(nodes,slotMap){{
  return frag;
 }}
 function initLayoutSlots(){{
- if(Array.isArray(program.layout_nodes)&&program.layout_nodes.length){{
+ const hasLayout=Array.isArray(program.layout_nodes)&&program.layout_nodes.length>0;
+ if(hasLayout){{
   root.append(buildLayoutTree(program.layout_nodes,layoutSlots));
  }}{embed_surfaces_init}
+ if({implicit_slots_guard}){{
+  for(const cfg of program.actors){{
+   for(const s of cfg.surfaces||[]){{
+    if(!layoutSlots.has(s.slot)){{
+     const el=document.createElement('div');
+     el.setAttribute('data-wodget-slot',s.slot);
+     root.append(el);
+     layoutSlots.set(s.slot,el);
+    }}
+   }}
+  }}
+ }}
  for(const cfg of program.actors){{
   for(const s of cfg.surfaces||[]){{
    if(!layoutSlots.has(s.slot))fail('SURFACE_MISSING');

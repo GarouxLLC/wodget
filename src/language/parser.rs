@@ -2870,6 +2870,7 @@ pub(crate) fn each_expression(
 const MAX_LAYOUT_SLOTS: usize = 64;
 const MAX_LAYOUT_DEPTH: usize = 32;
 const MAX_LAYOUT_NODES: usize = 512;
+const MAX_LAYOUT_ATTR_NAME_BYTES: usize = 64;
 
 pub(crate) fn is_valid_slot_name(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -2910,6 +2911,9 @@ fn is_allowed_layout_tag(tag: &str) -> bool {
 }
 
 fn is_allowed_layout_attr(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_LAYOUT_ATTR_NAME_BYTES {
+        return false;
+    }
     if matches!(name, "class" | "id" | "role") {
         return true;
     }

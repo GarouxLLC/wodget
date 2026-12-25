@@ -28,6 +28,7 @@ use super::contract::{Contract, Endpoint, NodeKind, ResultPort, Segment};
 use super::kernel::{self, Fact, NodeId, Seed, Seg, Solution};
 use super::lower::{self, Lowered, Place, ReaderLinks};
 use super::sites::Sites;
+use super::verified_bridge::{Arrival, CheckedVerdict, RuleAsk};
 use super::vocabulary::{
     Code, ContractStatus, DependencyKind, HostEffect, LifecyclePort, OperationKind, PortRole,
     RuleStatus, UnresolvedReason, operation_kind, port_role,
@@ -491,7 +492,7 @@ impl Engine<'_> {
                 .map_err(|_| incomplete("propagation exceeds its budget"))?;
         let verified = self
             .prepared
-            .certify(seeds, &slice, &solution)
+            .certify(roots, seeds, &slice, &solution)
             .ok_or_else(|| incomplete("the propagation result did not check"))?;
         self.work.propagations += 1;
         self.work.slice_nodes += work.slice;
@@ -514,15 +515,15 @@ impl Engine<'_> {
 }
 
 /// The first fact of `solved` at any of `probes`, value facts before control
-/// facts, with its replayed path.
+/// facts, with the probe it answers and its replayed path.
 fn arrival(
     lowered: &Lowered,
     solved: &mut Solved,
     probes: &[(NodeId, Vec<Seg>)],
     #[cfg(feature = "release-evidence")] capture: Option<&super::evidence::Capture>,
-) -> Result<Option<(Fact, Vec<usize>)>, Diagnostic> {
-    let mut best: Option<(NodeId, &Fact)> = None;
-    for (node, probe) in probes {
+) -> Result<Option<Arrival>, Diagnostic> {
+    let mut best: Option<(usize, NodeId, &Fact)> = None;
+    for (at, (node, probe)) in probes.iter().enumerate() {
         if !solved.slice.get(*node).copied().unwrap_or(false) {
             // No fact is held outside the slice, so an empty answer there
             // would not mean that nothing arrives.
@@ -536,8 +537,8 @@ fn arrival(
                 .next()
             {
                 Some(fact) => {
-                    if best.is_none_or(|(_, held)| held.control && !fact.control) {
-                        best = Some((*node, fact));
+                    if best.is_none_or(|(_, _, held)| held.control && !fact.control) {
+                        best = Some((at, *node, fact));
                     }
                 }
                 None => {
@@ -548,7 +549,7 @@ fn arrival(
             }
         }
     }
-    let Some((node, fact)) = best else {
+    let Some((probe, node, fact)) = best else {
         #[cfg(feature = "release-evidence")]
         if let (Some(capture), Some(run)) = (capture, solved.evidence_run) {
             capture.query(run, probes, None);
@@ -572,7 +573,12 @@ fn arrival(
             }),
         );
     }
-    Ok(Some((fact.clone(), steps)))
+    Ok(Some(Arrival {
+        probe,
+        node,
+        fact: fact.clone(),
+        edges: steps,
+    }))
 }
 
 /// The source position of an edge; none for an edge the lowering generated.
@@ -614,6 +620,18 @@ enum Verdict {
 }
 
 impl Verdict {
+    /// Whether the verified composed decision reached this same verdict.
+    fn agrees(&self, checked: CheckedVerdict) -> bool {
+        matches!(
+            (self, checked),
+            (Verdict::Passed, CheckedVerdict::Passed)
+                | (Verdict::Violated { .. }, CheckedVerdict::Violated)
+                | (Verdict::Unseen(_), CheckedVerdict::Unseen)
+                | (Verdict::Lost(_), CheckedVerdict::Lost)
+                | (Verdict::Untraced(_), CheckedVerdict::Untraced)
+        )
+    }
+
     fn status(&self) -> RuleStatus {
         match self {
             Verdict::Passed => RuleStatus::Passed,
@@ -685,22 +703,28 @@ fn decide_recorded(
     // the untraced values.
     for (seeds, (roots, uses)) in &sources {
         let mut source = engine.solved(seeds, &roots.iter().copied().collect::<Vec<_>>())?;
+        // The untrusted arrivals behind each verdict, rechecked below.
+        let mut claims: Vec<[Option<Arrival>; 3]> = Vec::with_capacity(uses.len());
         for index in uses {
             let rule = &asked[*index];
-            verdicts[*index] = if let Some((fact, steps)) = arrival(
+            let sink = arrival(
                 lowered,
                 &mut source,
                 rule.probes,
                 #[cfg(feature = "release-evidence")]
                 capture,
-            )? {
-                Verdict::Violated {
-                    control: fact.control,
-                    steps,
-                }
+            )?;
+            let (verdict, found) = if let Some(found) = sink {
+                (
+                    Verdict::Violated {
+                        control: found.fact.control,
+                        steps: found.edges.clone(),
+                    },
+                    [Some(found), None, None],
+                )
             } else if let Some(span) = rule.unseen {
-                Verdict::Unseen(span)
-            } else if let Some((_, steps)) = match lost {
+                (Verdict::Unseen(span), [None, None, None])
+            } else if let Some(found) = match lost {
                 Some(node) => arrival(
                     lowered,
                     &mut source,
@@ -710,8 +734,11 @@ fn decide_recorded(
                 )?,
                 None => None,
             } {
-                Verdict::Lost(steps)
-            } else if let Some((_, steps)) = match &mut unknown {
+                (
+                    Verdict::Lost(found.edges.clone()),
+                    [None, Some(found), None],
+                )
+            } else if let Some(found) = match &mut unknown {
                 Some(unknown) => arrival(
                     lowered,
                     unknown,
@@ -721,10 +748,43 @@ fn decide_recorded(
                 )?,
                 None => None,
             } {
-                Verdict::Untraced(steps)
+                (
+                    Verdict::Untraced(found.edges.clone()),
+                    [None, None, Some(found)],
+                )
             } else {
-                Verdict::Passed
+                (Verdict::Passed, [None, None, None])
             };
+            verdicts[*index] = verdict;
+            claims.push(found);
+        }
+        // FG-05: every verdict must be the verified composed decision over
+        // the real sink roots, with each claimed arrival rechecked.
+        let asks: Vec<RuleAsk<'_>> = uses
+            .iter()
+            .zip(&claims)
+            .map(|(index, [sink, lost, unknown])| RuleAsk {
+                probes: asked[*index].probes,
+                unseen: asked[*index].unseen.is_some(),
+                sink: sink.as_ref(),
+                lost: lost.as_ref(),
+                unknown: unknown.as_ref(),
+            })
+            .collect();
+        let checked = super::verified_bridge::decide_rules(
+            &source.verified,
+            unknown.as_ref().map(|u| &u.verified),
+            lost,
+            &asks,
+        )
+        .ok_or_else(|| incomplete("the rule decision did not check"))?;
+        if checked.len() != uses.len()
+            || uses
+                .iter()
+                .zip(checked)
+                .any(|(index, decided)| !verdicts[*index].agrees(decided))
+        {
+            return Err(incomplete("the rule decision did not check"));
         }
     }
     Ok((verdicts, engine.work))

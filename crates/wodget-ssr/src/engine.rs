@@ -224,7 +224,9 @@ impl BrokerEngine for InProcessBrokerEngine {
         if payload.len() > fetch_broker_wasm::wire::MAX_INPUT_BYTES {
             return ERR_BAD_INPUT_LEN;
         }
-        self.broker.init_bytes(payload)
+        // SSR sessions run the verified broker in `query_only` mode: every
+        // dispatch (incremental or batch) must carry a query (kind 0) grant.
+        self.broker.init_bytes_with_mode(payload, true)
     }
 
     fn check_plan(&mut self, payload: &[u8]) -> i32 {

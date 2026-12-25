@@ -34,6 +34,8 @@ const ALLOWED_LAYOUT_TAGS = new Set([
 const MAX_LAYOUT_DEPTH = 32;
 const MAX_LAYOUT_NODES = 512;
 const MAX_LAYOUT_SLOTS = 64;
+const MAX_SURFACES_PER_ACTOR = 64;
+const MAX_TOTAL_SURFACES = 1023;
 
 function isReservedShellAttr(name, allowWodgetCid = false) {
   const lower = String(name || '').toLowerCase();
@@ -53,14 +55,13 @@ function isReservedShellAttr(name, allowWodgetCid = false) {
 
 function isAllowedLayoutAttr(name) {
   if (typeof name !== 'string' || !name || name.length > 64) return false;
-  const lower = name.toLowerCase();
-  if (lower === 'class' || lower === 'id' || lower === 'role') return true;
-  if (lower.startsWith('aria-')) {
-    return /^aria-[a-z0-9-]+$/.test(lower);
+  if (name === 'class' || name === 'id' || name === 'role') return true;
+  if (name.startsWith('aria-')) {
+    return /^aria-[a-z0-9-]+$/.test(name);
   }
-  if (lower.startsWith('data-')) {
-    if (isReservedShellAttr(lower, false)) return false;
-    return /^data-[a-z0-9_-]+$/.test(lower);
+  if (name.startsWith('data-')) {
+    if (isReservedShellAttr(name, false)) return false;
+    return /^data-[a-z0-9_-]+$/.test(name);
   }
   return false;
 }
@@ -1289,7 +1290,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
               if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || typeof pair[1] !== 'string') {
                 throw new Error(`LAYOUT_INVALID: invalid layout attribute pair on <${tag}>`);
               }
-              const k = pair[0].toLowerCase();
+              const k = pair[0];
               if (!isAllowedLayoutAttr(k)) {
                 throw new Error(`LAYOUT_INVALID: disallowed layout attribute "${pair[0]}" on <${tag}>`);
               }
@@ -1324,9 +1325,15 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
       throw err;
     }
     const declaredSurfaces = Array.isArray(config.surfaces) ? config.surfaces : [];
+    if (declaredSurfaces.length > MAX_TOTAL_SURFACES) {
+      const err = new Error(`SURFACE_INVALID: manifest.surfaces exceeds maximum total surface count (${MAX_TOTAL_SURFACES})`);
+      err.code = 'SURFACE_INVALID';
+      throw err;
+    }
     const declaredActorCount = Number.isInteger(Number(config.actor_count)) && Number(config.actor_count) > 0
       ? Number(config.actor_count)
       : null;
+    const actorSurfaceCounts = new Map();
     for (const s of declaredSurfaces) {
       if (!s || typeof s !== 'object' || Array.isArray(s)) {
         const err = new Error('SURFACE_INVALID: manifest.surfaces entry must be an object');
@@ -1353,6 +1360,13 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
         err.code = 'SURFACE_CONFLICT';
         throw err;
       }
+      const nextActorCount = (actorSurfaceCounts.get(s.actor_idx) || 0) + 1;
+      if (nextActorCount > MAX_SURFACES_PER_ACTOR) {
+        const err = new Error(`SURFACE_INVALID: actor_idx ${s.actor_idx} exceeds maximum surface count (${MAX_SURFACES_PER_ACTOR})`);
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      actorSurfaceCounts.set(s.actor_idx, nextActorCount);
       slotOwners.set(s.slot_id, s.actor_idx);
     }
     if (hostEnv.surfaces === undefined || hostEnv.surfaces === null) return;

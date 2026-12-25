@@ -1,4 +1,6 @@
 use crate::model::*;
+#[allow(unused_imports)] // Lemmas are proof-only and erased by ordinary Cargo.
+use crate::soundness::*;
 use vstd::prelude::*;
 
 verus! {
@@ -99,6 +101,85 @@ pub fn compatible(a: &Vec<Segment>, b: &Vec<Segment>) -> (result: bool)
         i += 1;
     }
     true
+}
+
+fn step_overrides(last: Step, s: Step) -> (result: bool)
+    ensures result == overrides(last, s),
+{
+    matches!(last, Step::Flatten | Step::Wrap(_)) && matches!(s, Step::Flatten | Step::Control)
+}
+
+fn step_absorbs(last: Step, s: Step) -> (result: bool)
+    ensures result == absorbs(last, s),
+{
+    match last {
+        Step::Flatten => matches!(s, Step::Select(_) | Step::Whole | Step::Flatten),
+        Step::Control => !matches!(s, Step::Wrap(_)),
+        _ => false,
+    }
+}
+
+/// FG-06 executable step-list builder: exact algebraic simplification only.
+pub fn push_step(out: &mut Vec<Step>, s: Step)
+    ensures forall|f: FactView| #[trigger] transfer_spec(f, final(out)@) == transfer_spec(f, old(out)@.push(s)),
+{
+    let ghost before = out@;
+    while !out.is_empty() && step_overrides(out[out.len() - 1], s)
+        invariant forall|f: FactView| #[trigger] transfer_spec(f, out@.push(s)) == transfer_spec(f, before.push(s)),
+        decreases out.len(),
+    {
+        let ghost prior = out@;
+        let ghost last = out@.last();
+        out.pop();
+        proof {
+            assert(prior =~= out@.push(last));
+            assert forall|f: FactView| #[trigger] transfer_spec(f, out@.push(s)) == transfer_spec(f, before.push(s)) by {
+                override_push(f, out@, last, s);
+                assert(transfer_spec(f, prior.push(s)) == transfer_spec(f, before.push(s)));
+            }
+        }
+    }
+    if !out.is_empty() && step_absorbs(out[out.len() - 1], s) {
+        proof {
+            let last = out@.last();
+            assert(out@ =~= out@.drop_last().push(last));
+            assert forall|f: FactView| #[trigger] transfer_spec(f, out@) == transfer_spec(f, before.push(s)) by {
+                absorb_push(f, out@.drop_last(), last, s);
+                assert(transfer_spec(f, out@.push(s)) == transfer_spec(f, before.push(s)));
+            }
+        }
+        return;
+    }
+    out.push(s);
+}
+
+/// FG-06: rebuilds a step list through `push_step` with identical semantics.
+pub fn compact(steps: &Vec<Step>) -> (out: Vec<Step>)
+    ensures forall|f: FactView| #[trigger] transfer_spec(f, out@) == transfer_spec(f, steps@),
+{
+    let mut out: Vec<Step> = Vec::new();
+    proof { assert(steps@.take(0) =~= out@); }
+    let mut i = 0;
+    while i < steps.len()
+        invariant
+            i <= steps.len(),
+            forall|f: FactView| #[trigger] transfer_spec(f, out@) == transfer_spec(f, steps@.take(i as int)),
+        decreases steps.len() - i,
+    {
+        let ghost prior = out@;
+        push_step(&mut out, steps[i]);
+        proof {
+            assert(steps@.take(i as int + 1) =~= steps@.take(i as int).push(steps@[i as int]));
+            assert forall|f: FactView| #[trigger] transfer_spec(f, out@) == transfer_spec(f, steps@.take(i as int + 1)) by {
+                transfer_push(f, prior, steps@[i as int]);
+                transfer_push(f, steps@.take(i as int), steps@[i as int]);
+                assert(transfer_spec(f, prior) == transfer_spec(f, steps@.take(i as int)));
+            }
+        }
+        i += 1;
+    }
+    proof { assert(steps@.take(steps.len() as int) =~= steps@); }
+    out
 }
 
 pub fn copy_path(input: &Vec<Segment>) -> (path: Vec<Segment>)

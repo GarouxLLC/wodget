@@ -107,9 +107,9 @@ function documentReaderInput(a,v,kind='document'){
  for(const node of normalizedDocumentWire(snapshot).nodes)if(node.content.tag==='text')for(const mark of node.content.value.marks)if(mark.tag==='link'&&!documentLinkPolicy(a).resolve(mark.value))fail('DOCUMENT_LINK_POLICY');
  return snapshot;
 }
-function validateDocumentReaders(a,nodes,values){let count=0,total=0;
+function validateDocumentReaders(a,nodes,values,budget={count:0,total:0}){let count=budget.count,total=budget.total;
  function walk(ns,v){for(const n of ns){
-  if(n.kind==='host'&&program.providers[n.operation]?.adapter==='document_reader'){const snapshot=documentReaderInput(a,v[n.slot]);if(++count>__IFC_LIMIT_reader_instances__||(total+=snapshot.node_count)>__IFC_LIMIT_reader_nodes__)fail('DOCUMENT_READER_LIMIT');}
+  if(n.kind==='host'&&program.providers[n.operation]?.adapter==='document_reader'){const snapshot=documentReaderInput(a,v[n.slot]);if(++budget.count>__IFC_LIMIT_reader_instances__||(budget.total+=snapshot.node_count)>__IFC_LIMIT_reader_nodes__)fail('DOCUMENT_READER_LIMIT');count=budget.count;total=budget.total;}
   else if(n.kind==='if'){const [branch,child]=v[n.slot];walk(branch?n.yes:n.no,child);}
   else if(n.kind==='each'){for(const [,child]of v[n.slot])walk(n.body,child);}
   else if(n.kind==='scope'||n.kind==='fragment')walk(n.children,n.slot===undefined?v:v[n.slot][1]);

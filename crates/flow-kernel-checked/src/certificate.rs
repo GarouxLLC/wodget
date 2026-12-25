@@ -189,7 +189,8 @@ pub enum Check { Accepted, Rejected, Exhausted }
 pub fn check(graph: &Graph, roots: &Vec<usize>, seeds: &Vec<Seed>, slice: &Vec<bool>,
     cert: &Certificate, work_limit: usize) -> (result: Check)
     ensures result == Check::Accepted ==> {
-        slice_closed(graph@, roots_view(*roots), slice@)
+        crate::budget::work_spent(*graph, roots@, seeds@, slice@, *cert) <= work_limit
+        && slice_closed(graph@, roots_view(*roots), slice@)
         && solution_closed(graph@, seeds_view(*seeds), slice@, held_view(*cert))
         && forall|source: int, node: int, fact: FactView|
             0 <= node < graph.nodes && slice@[node]
