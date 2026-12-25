@@ -17703,34 +17703,121 @@ fn dom_shell_delegates_neutral_response_evaluation_to_unified_broker_and_passes_
     );
 
     // 3. Verify evaluateNeutralResponse delegates to brokerEx.broker_evaluate_neutral_response
-    //    when exported, and retains deterministic JS fallback for legacy broker binaries.
-    let eval_start = shell
+    //    when exported, fails closed without bypassing the verified broker on malformed rule
+    //    metadata or unknown completionKind (FM-P1-2), enforces FM-06 mutation settlement &
+    //    settledOutcome === 2 (FM-P1-1), and preserves Rust Option::is_some parity for
+    //    body_sha256: "" (FM-P2-6).
+    let broker_eval_start = shell
         .find("function evaluateNeutralResponseViaBroker(")
         .expect("evaluateNeutralResponseViaBroker");
-    let eval_end = shell[eval_start..]
+    let eval_fn_start = shell[broker_eval_start..]
+        .find("async function evaluateNeutralResponse(")
+        .expect("evaluateNeutralResponse")
+        + broker_eval_start;
+    let stream_start_fn = shell[eval_fn_start..]
         .find("function evaluateNeutralStreamStart(")
-        .expect("end of evaluateNeutralResponse");
-    let eval_section = &shell[eval_start..eval_start + eval_end];
+        .expect("evaluateNeutralStreamStart")
+        + eval_fn_start;
+    let stream_start_end = shell[stream_start_fn..]
+        .find("function matchesNeutralCompletion(")
+        .expect("end of evaluateNeutralStreamStart")
+        + stream_start_fn;
+    let broker_eval_section = &shell[broker_eval_start..eval_fn_start];
+    let eval_fallback_section = &shell[eval_fn_start..stream_start_fn];
+    let stream_start_section = &shell[stream_start_fn..stream_start_end];
 
     assert!(
-        eval_section.contains("typeof brokerEx.broker_evaluate_neutral_response === 'function'"),
+        eval_fallback_section
+            .contains("typeof brokerEx.broker_evaluate_neutral_response === 'function'"),
         "evaluateNeutralResponse must feature-detect brokerEx.broker_evaluate_neutral_response"
     );
     assert!(
-        eval_section
+        broker_eval_section
             .contains("callWasm(brokerEx, 'broker', 'broker_evaluate_neutral_response', w.out())"),
         "evaluateNeutralResponseViaBroker must invoke broker_evaluate_neutral_response via callWasm"
     );
     assert!(
-        eval_section.contains("brRes.out.length !== 7"),
+        broker_eval_section.contains("brRes.out.length !== 7"),
         "evaluateNeutralResponseViaBroker must validate exact 7-byte broker output buffer"
     );
-    assert!(
-        eval_section.contains("if (matches.length !== 1)")
-            && eval_section
-                .contains("matchesNeutralCompletion(rule, completionKind, completionPayload)"),
-        "evaluateNeutralResponse must preserve legacy deterministic JS fallback when export is absent"
+
+    // FM-P1-2: evaluateNeutralResponseViaBroker may ONLY return null when broker exports are
+    // absent (never on unknown completionKind or malformed rule metadata), and must still encode
+    // malformed rules for ambiguity counting while failing closed on unique match.
+    assert_eq!(
+        broker_eval_section.matches("return null;").count(),
+        1,
+        "evaluateNeutralResponseViaBroker must only return null when broker exports/allocator are missing"
     );
+    assert!(
+        broker_eval_section.contains("const metadataValid = verdictValid && compValid;")
+            && broker_eval_section.contains("if (!matchedItem.metadataValid)")
+            && broker_eval_section
+                .contains("neutral evaluator rule has invalid verdict or completion tag"),
+        "evaluateNeutralResponseViaBroker must encode malformed rules for ambiguity counting and fail closed on unique match"
+    );
+    assert!(
+        eval_fallback_section.contains("if (matches.length !== 1)")
+            && eval_fallback_section
+                .contains("matchesNeutralCompletion(rule, completionKind, completionPayload)")
+            && eval_fallback_section.contains("if (!validVerdict || !validCompTag)")
+            && eval_fallback_section.contains(
+                "if (rule.verdict === 'applied' && (rule.completion.tag === 'failed' || completionKind === 'failed'))"
+            ),
+        "legacy JS fallback in evaluateNeutralResponse must validate verdict/completion.tag and reject applied+failed even when completionKind is null"
+    );
+
+    // FM-P1-1: hasFailureCode accounts for matched rule completion.code when completionKind is
+    // null, and dispatched mutation failure settlement enforces settledOutcome === 2 and
+    // !refusalCode -> 'unknown_completion' (never 'unavailable') on both direct-broker paths
+    // as well as WASM/JS capability failure paths.
+    assert!(
+        broker_eval_section.contains("let matchedRuleHasCode = false;")
+            && broker_eval_section.contains("|| matchedRuleHasCode"),
+        "evaluateNeutralResponseViaBroker must compute hasFailureCode consistently with matched rule completion.code when completionKind is null"
+    );
+    assert!(
+        !shell.contains("rule.completion.code || httpRefusalCode(resp.status) || 'unavailable'"),
+        "dom-shell.mjs must never settle codeless mutation failures directly to 'unavailable'"
+    );
+    let direct_start = shell
+        .find("async function runDirectBrokerFetch(")
+        .expect("runDirectBrokerFetch");
+    let direct_section = &shell[direct_start..];
+    assert_eq!(
+        direct_section
+            .matches("(isMutation && (evalRes.settledOutcome === 2 || !refusalCode))")
+            .count(),
+        2,
+        "both non-stream and stream non-2xx direct broker fetch paths must settle mutations to unknown_completion when settledOutcome === 2 or !refusalCode"
+    );
+    assert!(
+        shell.contains("evalRes.settledOutcome === 2 || !compPayload")
+            && shell.contains("evalRes.settledOutcome === 2 || !capCode")
+            && shell.contains("lastNeutralEval.settledOutcome === 2 || !refusalCode"),
+        "WASM and JS capability mutation failure paths must also honor verified settledOutcome === 2"
+    );
+
+    // FM-P2-6: empty body_sha256: "" must be treated as an explicit hash requirement (matching
+    // Rust Option<String>::is_some()), never ignored via truthiness checks.
+    assert!(
+        broker_eval_section.contains("const hasRuleHash = typeof r.body_sha256 === 'string';")
+            && eval_fallback_section
+                .contains("rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'))")
+            && eval_fallback_section.contains(
+                "if (typeof r.body_sha256 === 'string' && bodyHash !== r.body_sha256.toLowerCase()) continue;"
+            )
+            && stream_start_section
+                .contains("const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');"),
+        "neutral response evaluation and stream start must use typeof r.body_sha256 === 'string' for Rust parity"
+    );
+    assert!(
+        !shell.contains("Boolean(r.body_sha256)")
+            && !shell.contains("Boolean(r && r.body_sha256)")
+            && !shell.contains("if (r.body_sha256 &&"),
+        "dom-shell.mjs must not use truthiness checks on body_sha256 that ignore empty string"
+    );
+
     assert!(
         minified.contains("broker_evaluate_neutral_response"),
         "minified dom-shell.mjs must retain broker_evaluate_neutral_response export call"

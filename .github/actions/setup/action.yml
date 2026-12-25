@@ -15,7 +15,7 @@ runs:
         $ErrorActionPreference = 'Stop'
         rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
-        $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'harnesses/release-hardening/Cargo.toml')
+        $manifests = @('Cargo.toml', 'crates/flow-kernel-checked/Cargo.toml', 'crates/fetch-boundary-checked/Cargo.toml', 'crates/actor-broker-checked/Cargo.toml', 'crates/actor-wasm-runtime/Cargo.toml', 'crates/fetch-broker-wasm/Cargo.toml', 'crates/gateway-capability-wasm/Cargo.toml', 'crates/layout-capabilities/Cargo.toml', 'crates/wodget-ssr/Cargo.toml', 'crates/wodget-wasm/Cargo.toml', 'site/Cargo.toml', 'harnesses/flow-evidence/Cargo.toml', 'harnesses/release-hardening/Cargo.toml')
         foreach ($manifest in $manifests) {
           cargo fetch --locked --manifest-path $manifest
           if ($LASTEXITCODE) { exit $LASTEXITCODE }

@@ -145,11 +145,19 @@ pub open spec fn actor_state_unchanged(
         && (forall|s: int|
             0 <= s < before.scopes_view().len() && (#[trigger] before.scopes_view()[s]).actor_idx == b
                 ==> after.scopes_view()[s] == before.scopes_view()[s])
+        && (forall|s: int|
+            0 <= s < after.scopes_view().len() && (#[trigger] after.scopes_view()[s]).actor_idx == b
+                ==> s < before.scopes_view().len() && after.scopes_view()[s] == before.scopes_view()[s])
         && before.invocations_view().len() == after.invocations_view().len()
         && (forall|k: int|
             0 <= k < before.invocations_view().len()
                 && (#[trigger] before.invocations_view()[k]).actor_idx == b
                 ==> after.invocations_view()[k] == before.invocations_view()[k])
+        && (forall|k: int|
+            0 <= k < after.invocations_view().len()
+                && (#[trigger] after.invocations_view()[k]).actor_idx == b
+                ==> k < before.invocations_view().len()
+                    && after.invocations_view()[k] == before.invocations_view()[k])
 }
 
 impl LifecycleMachine {
@@ -333,13 +341,17 @@ impl LifecycleMachine {
             match out {
                 Some(slot) => actor_idx < old(self).actors_view().len()
                     && old(self).actors_view()[actor_idx as int].alive
+                    && old(self).scopes_view().len() < usize::MAX
                     && slot as int == old(self).scopes_view().len()
                     && final(self).scopes_view() == old(self).scopes_view().push(ScopeSlot {
                         actor_idx,
                         scope_id,
                         alive: true,
                     }),
-                None => final(self).scopes_view() == old(self).scopes_view(),
+                None => !(actor_idx < old(self).actors_view().len()
+                    && old(self).actors_view()[actor_idx as int].alive
+                    && old(self).scopes_view().len() < usize::MAX)
+                    && final(self).scopes_view() == old(self).scopes_view(),
             },
     {
         if actor_idx >= self.actors.len()
@@ -388,7 +400,13 @@ impl LifecycleMachine {
                         scope_slot,
                         generation: old(self).actors_view()[actor_idx as int].generation,
                     }),
-                None => final(self).invocations_view() == old(self).invocations_view()
+                None => !(actor_idx < old(self).actors_view().len()
+                    && old(self).actors_view()[actor_idx as int].alive
+                    && scope_slot < old(self).scopes_view().len()
+                    && old(self).scopes_view()[scope_slot as int].alive
+                    && old(self).scopes_view()[scope_slot as int].actor_idx == actor_idx
+                    && old(self).next_id_view() < usize::MAX)
+                    && final(self).invocations_view() == old(self).invocations_view()
                     && final(self).next_id_view() == old(self).next_id_view()
                     && final(self).history() == old(self).history(),
             },
@@ -685,6 +703,15 @@ impl LifecycleMachine {
             assert forall|b: int|
                 0 <= b < old(self).actors_view().len() && b != actor_idx as int implies
                 actor_state_unchanged(old(self), self, b) by {
+                assert forall|s: int|
+                    0 <= s < self.scopes@.len()
+                        && (#[trigger] self.scopes@[s]).actor_idx == b
+                    implies s < old(self).scopes_view().len()
+                        && self.scopes@[s] == old(self).scopes_view()[s] by {
+                    if s == scope_slot as int {
+                        assert(self.scopes@[s].actor_idx == actor_idx);
+                    }
+                }
                 assert forall|k: int|
                     0 <= k < old(self).invocations_view().len()
                         && (#[trigger] old(self).invocations_view()[k]).actor_idx == b
@@ -693,6 +720,19 @@ impl LifecycleMachine {
                     assert(old_iv == old(self).invocations_view()[k]);
                     assert(old(self).scopes_view()[old_iv.scope_slot as int].actor_idx == b);
                     assert(old_iv.scope_slot != scope_slot);
+                }
+                assert forall|k: int|
+                    0 <= k < self.invocations@.len()
+                        && (#[trigger] self.invocations@[k]).actor_idx == b
+                    implies k < old(self).invocations_view().len()
+                        && self.invocations@[k] == old(self).invocations_view()[k] by {
+                    let old_iv = orig_invs[k];
+                    assert(old_iv == old(self).invocations_view()[k]);
+                    if old_iv.scope_slot == scope_slot {
+                        assert(old_iv.actor_idx
+                            == old(self).scopes_view()[scope_slot as int].actor_idx);
+                        assert(self.invocations@[k].actor_idx == old_iv.actor_idx);
+                    }
                 }
             }
             assert forall|a: int|
@@ -733,9 +773,37 @@ impl LifecycleMachine {
             ok == (actor_idx < old(self).actors_view().len()
                 && old(self).actors_view()[actor_idx as int].alive),
             ok ==> (!final(self).actor_alive(actor_idx as int)
+                && final(self).actors_view()
+                    == old(self).actors_view().update(
+                        actor_idx as int,
+                        ActorSlot {
+                            alive: false,
+                            ..old(self).actors_view()[actor_idx as int]
+                        },
+                    )
                 && (forall|b: int|
                     0 <= b < old(self).actors_view().len() && b != actor_idx as int
                         ==> actor_state_unchanged(old(self), final(self), b))
+                && (forall|s: int|
+                    0 <= s < old(self).scopes_view().len() ==> {
+                        let old_sc = #[trigger] old(self).scopes_view()[s];
+                        let new_sc = final(self).scopes_view()[s];
+                        if old_sc.actor_idx == actor_idx {
+                            new_sc == (ScopeSlot { alive: false, ..old_sc })
+                        } else {
+                            new_sc == old_sc
+                        }
+                    })
+                && (forall|k: int|
+                    0 <= k < old(self).invocations_view().len() ==> {
+                        let old_iv = #[trigger] old(self).invocations_view()[k];
+                        let new_iv = final(self).invocations_view()[k];
+                        if old_iv.actor_idx == actor_idx {
+                            new_iv == (InvocationSlot { live: false, ..old_iv })
+                        } else {
+                            new_iv == old_iv
+                        }
+                    })
                 && (forall|s: int|
                     0 <= s < final(self).scopes_view().len()
                         && (#[trigger] final(self).scopes_view()[s]).actor_idx == actor_idx
@@ -853,12 +921,48 @@ impl LifecycleMachine {
                     implies self.scopes@[j] == old(self).scopes_view()[j] by {
                     assert(orig_scopes[j] == old(self).scopes_view()[j]);
                 }
+                assert forall|j: int|
+                    0 <= j < self.scopes@.len()
+                        && (#[trigger] self.scopes@[j]).actor_idx == b
+                    implies j < old(self).scopes_view().len()
+                        && self.scopes@[j] == old(self).scopes_view()[j] by {
+                    assert(orig_scopes[j] == old(self).scopes_view()[j]);
+                }
                 assert forall|k: int|
                     0 <= k < old(self).invocations_view().len()
                         && (#[trigger] old(self).invocations_view()[k]).actor_idx == b
                     implies self.invocations@[k] == old(self).invocations_view()[k] by {
                     assert(orig_invs[k] == old(self).invocations_view()[k]);
                 }
+                assert forall|k: int|
+                    0 <= k < self.invocations@.len()
+                        && (#[trigger] self.invocations@[k]).actor_idx == b
+                    implies k < old(self).invocations_view().len()
+                        && self.invocations@[k] == old(self).invocations_view()[k] by {
+                    assert(orig_invs[k] == old(self).invocations_view()[k]);
+                }
+            }
+            assert forall|j: int| 0 <= j < old(self).scopes_view().len() implies ({
+                let old_sc = #[trigger] old(self).scopes_view()[j];
+                let new_sc = self.scopes@[j];
+                if old_sc.actor_idx == actor_idx {
+                    new_sc == (ScopeSlot { alive: false, ..old_sc })
+                } else {
+                    new_sc == old_sc
+                }
+            }) by {
+                assert(orig_scopes[j] == old(self).scopes_view()[j]);
+            }
+            assert forall|k: int| 0 <= k < old(self).invocations_view().len() implies ({
+                let old_iv = #[trigger] old(self).invocations_view()[k];
+                let new_iv = self.invocations@[k];
+                if old_iv.actor_idx == actor_idx {
+                    new_iv == (InvocationSlot { live: false, ..old_iv })
+                } else {
+                    new_iv == old_iv
+                }
+            }) by {
+                assert(orig_invs[k] == old(self).invocations_view()[k]);
             }
             assert forall|j: int|
                 0 <= j < self.scopes@.len() && (#[trigger] self.scopes@[j]).actor_idx == actor_idx

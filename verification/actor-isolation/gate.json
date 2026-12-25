@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "family": "actor-isolation",
+  "package_name": "actor-broker-checked",
+  "crate_name": "actor_broker_checked",
+  "crate_dir": "crates/actor-broker-checked",
+  "root_dependency": false,
+  "report_status": "verified_unified_actor_broker_reference_model",
+  "function_inventory": "verification/actor-isolation/function-inventory.json",
+  "theorems": "verification/actor-isolation/theorems.json",
+  "trusted_assumptions": "verification/actor-isolation/trusted-assumptions.json",
+  "correspondence_suite": null,
+  "required_functions": [
+    "admit_host_op",
+    "encode_pref_key",
+    "pref_key_injective",
+    "admit_app_pref",
+    "validate_slot_table",
+    "valid_slot_table_unique_owner",
+    "admit_dom_op",
+    "encode_scope_local_id",
+    "scope_local_id_injective",
+    "register_scope",
+    "spawn_invocation",
+    "deliver",
+    "cancel",
+    "retire_scope",
+    "retire_actor",
+    "advance_generation",
+    "retired_actor_never_resurrects",
+    "retire_actor_preserves_other_actors",
+    "cancel_is_one_shot_and_blocks_delivery",
+    "route_store_write",
+    "route_invalidation",
+    "store_write_zero_reverse_channel",
+    "check_relay_table_covered",
+    "admitted_broker_relays_subset_of_flow_graph",
+    "evaluate_response",
+    "settle_outcome",
+    "deduct_header_budget",
+    "evaluate_response_requires_unique_match",
+    "applied_never_admits_failed",
+    "dispatched_mutation_uncertainty_is_unknown",
+    "deduct_header_budget_exact",
+    "prevalidate_credential_policy",
+    "validate_credential_injection",
+    "credential_injection_value_oblivious",
+    "classify_ssr_effect",
+    "can_transition_disposition",
+    "classify_replay_error",
+    "admit_ssr_replay_store_entry",
+    "admit_capability_pin",
+    "admit_forward_header",
+    "ssr_effect_query_only",
+    "disposition_strictly_monotonic",
+    "disposition_trace_acyclic",
+    "security_replay_errors_fail_closed",
+    "forward_header_never_cross_origin"
+  ],
+  "limitations": [
+    "Not a release acceptance report",
+    "WASM actor isolation, broker mediation, and SSR guarantees remain conditional on explicit unproved premises W-A1..W-A5",
+    "JavaScript shell refinement, browser DOM/CSS cascade, TLS/host credential storage, Wasmtime/reqwest execution, and multi-hop noninterference outside FG-01..07 remain unproved",
+    "Production-executed verified code: neutral_response::evaluate_response, credentials::{prevalidate_credential_policy, validate_credential_injection}, and ssr_mediation checks in crates/wodget-ssr/ plus unified WASM C-ABI entrypoints in crates/fetch-broker-wasm/",
+    "Browser correspondence and remaining release gates are separate requirements"
+  ],
+  "negative_mutations": [
+    {
+      "name": "host-op-liveness",
+      "file": "host_ops.rs",
+      "needle": "    if !actor_live\n        || declared_slot >= policy.declared.len()\n        || approved_slot >= policy.approved.len()",
+      "replacement": "    if false\n        || declared_slot >= policy.declared.len()\n        || approved_slot >= policy.approved.len()"
+    },
+    {
+      "name": "host-op-independent-approval",
+      "file": "host_ops.rs",
+      "needle": "    host_op_grant_equal(&policy.declared[declared_slot], grant)\n        && host_op_grant_equal(&policy.approved[approved_slot], grant)",
+      "replacement": "    host_op_grant_equal(&policy.declared[declared_slot], grant)\n        && true"
+    },
+    {
+      "name": "app-pref-independent-approval",
+      "file": "host_ops.rs",
+      "needle": "    app_pref_grant_equal(&declared[declared_slot], grant)\n        && app_pref_grant_equal(&approved[approved_slot], grant)",
+      "replacement": "    app_pref_grant_equal(&declared[declared_slot], grant)\n        && true"
+    },
+    {
+      "name": "slot-parent-nesting",
+      "file": "surfaces.rs",
+      "needle": "if contains_slot_id(slots, parent_id) {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "slot-duplicate-id",
+      "file": "surfaces.rs",
+      "needle": "if entry.slot_id == slots[j].slot_id {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "slot-nested-pairs",
+      "file": "surfaces.rs",
+      "needle": "if contains_slot_id(slots, a) && contains_slot_id(slots, b) {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "dom-op-node-id",
+      "file": "surfaces.rs",
+      "needle": "    node.node_id == target_node_id\n        && node.actor_idx == acting_actor",
+      "replacement": "    true\n        && node.actor_idx == acting_actor"
+    },
+    {
+      "name": "lifecycle-deliver-generation",
+      "file": "lifecycle.rs",
+      "needle": "if !iv.live || iv.cancelled || !actor.alive || !scope.alive || actor.generation != iv.generation {",
+      "replacement": "if !iv.live || iv.cancelled || !actor.alive || !scope.alive || false {"
+    },
+    {
+      "name": "lifecycle-cancel-one-shot",
+      "file": "lifecycle.rs",
+      "needle": "let updated = InvocationSlot { live: false, cancelled: true, ..iv };",
+      "replacement": "let updated = InvocationSlot { live: true, cancelled: true, ..iv };"
+    },
+    {
+      "name": "lifecycle-cancel-requires-live",
+      "file": "lifecycle.rs",
+      "needle": "if !iv.live || iv.cancelled {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "lifecycle-retire-actor-dead",
+      "file": "lifecycle.rs",
+      "needle": "self.actors.set(actor_idx, ActorSlot { alive: false, ..act });",
+      "replacement": "self.actors.set(actor_idx, ActorSlot { alive: true, ..act });"
+    },
+    {
+      "name": "relay-store-write-live",
+      "file": "relay.rs",
+      "needle": "|| !live_actors[write.writer_actor]",
+      "replacement": "|| false"
+    },
+    {
+      "name": "relay-invalidation-late-allowed",
+      "file": "relay.rs",
+      "needle": "&& (!is_late || edge.late_allowed)\n                && edge.reader_actor < actor_count",
+      "replacement": "&& true\n                && edge.reader_actor < actor_count"
+    },
+    {
+      "name": "relay-flow-graph-coverage",
+      "file": "relay.rs",
+      "needle": "if !contains_relay_edge(flow_graph_relays, &broker_relays[i]) {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "neutral-unique-match",
+      "file": "neutral_response.rs",
+      "needle": "    if matched_count != 1 {\n        return EvalResult::ProtocolError { matched_count };",
+      "replacement": "    if matched_count == 0 {\n        return EvalResult::ProtocolError { matched_count };"
+    },
+    {
+      "name": "neutral-applied-never-failed",
+      "file": "neutral_response.rs",
+      "needle": "if matches!(rule.verdict, Verdict::Applied)",
+      "replacement": "if false"
+    },
+    {
+      "name": "neutral-dispatched-mutation-unknown",
+      "file": "neutral_response.rs",
+      "needle": "let uncertain_mutation = matches!(op_kind, OpKind::Mutation) && dispatched;",
+      "replacement": "let uncertain_mutation = false;"
+    },
+    {
+      "name": "cred-origin-mismatch",
+      "file": "credentials.rs",
+      "needle": "    if !origin_matches_dest {\n        return Err(CredError::OriginMismatch);",
+      "replacement": "    if false {\n        return Err(CredError::OriginMismatch);"
+    },
+    {
+      "name": "cred-header-conflict",
+      "file": "credentials.rs",
+      "needle": "if conflicts_with_existing(&supplied[i].name, existing_header_names) {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "cred-missing-required",
+      "file": "credentials.rs",
+      "needle": "if !supplied_contains_name(supplied, &declared[d].name) {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "ssr-replay-broker-admitted",
+      "file": "ssr_mediation.rs",
+      "needle": "if !broker_admitted {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "ssr-forward-same-origin",
+      "file": "ssr_mediation.rs",
+      "needle": "if !is_same_origin {",
+      "replacement": "if false {"
+    }
+  ]
+}

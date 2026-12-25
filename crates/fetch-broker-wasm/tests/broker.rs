@@ -2963,7 +2963,9 @@ fn unified_ai02_ai03_ai06_fm08_exports_via_c_abi() {
             slots: valid_slots.clone(),
             nodes: nodes.clone(),
             acting_actor: 0,
+            actor_live: true,
             op,
+            target_node_id: 100,
             target_node_slot: 0,
             owner_slot_idx: 0,
         };
@@ -2972,12 +2974,50 @@ fn unified_ai02_ai03_ai06_fm08_exports_via_c_abi() {
             (1, vec![1])
         );
     }
+    // Dead actor denied.
+    let dom_dead = unified::AdmitDomOpInput {
+        slots: valid_slots.clone(),
+        nodes: nodes.clone(),
+        acting_actor: 0,
+        actor_live: false,
+        op: DomOpKind::Patch,
+        target_node_id: 100,
+        target_node_slot: 0,
+        owner_slot_idx: 0,
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_dom_op(&dom_dead),
+            broker_admit_dom_op
+        ),
+        (0, vec![0])
+    );
+    // Mismatched target_node_id denied even when slot is owned by acting_actor.
+    let dom_bad_id = unified::AdmitDomOpInput {
+        slots: valid_slots.clone(),
+        nodes: nodes.clone(),
+        acting_actor: 0,
+        actor_live: true,
+        op: DomOpKind::Patch,
+        target_node_id: 999,
+        target_node_slot: 0,
+        owner_slot_idx: 0,
+    };
+    assert_eq!(
+        ffi_call_with_bytes(
+            &unified::encode_admit_dom_op(&dom_bad_id),
+            broker_admit_dom_op
+        ),
+        (0, vec![0])
+    );
     // Cross-actor DOM mutation denied.
     let dom_cross = unified::AdmitDomOpInput {
         slots: valid_slots,
         nodes,
         acting_actor: 0,
+        actor_live: true,
         op: DomOpKind::Focus,
+        target_node_id: 200,
         target_node_slot: 1,
         owner_slot_idx: 1,
     };
@@ -3167,7 +3207,9 @@ fn unified_exports_reject_malformed_truncated_trailing_and_over_limit_wire_input
         slots: Vec::new(),
         nodes: Vec::new(),
         acting_actor: 0,
+        actor_live: true,
         op: DomOpKind::Patch,
+        target_node_id: 0,
         target_node_slot: 0,
         owner_slot_idx: 0,
     });
@@ -3236,15 +3278,31 @@ fn unified_exports_reject_malformed_truncated_trailing_and_over_limit_wire_input
         slots: Vec::new(),
         nodes: Vec::new(),
         acting_actor: 0,
+        actor_live: true,
         op: DomOpKind::Patch,
+        target_node_id: 0,
         target_node_slot: 0,
         owner_slot_idx: 0,
     });
-    // Layout: slots_len(4) + nodes_len(4) + acting_actor(4) + op(1) + target(4) + owner(4)
-    bad_dom_tag[12] = 99;
+    // Layout: slots_len(4) + nodes_len(4) + acting_actor(4) + actor_live(1) + op(1) + target_id(4) + target_slot(4) + owner(4)
+    bad_dom_tag[13] = 99;
     assert_eq!(
         broker.admit_dom_op_bytes(&bad_dom_tag),
         wire::ERR_INVALID_TAG
+    );
+
+    // Out-of-range neutral response output tags -> ERR_INVALID_TAG.
+    assert_eq!(
+        unified::decode_neutral_response_output(&[99, 0, 0, 0, 0, 0, 0]),
+        Err(wire::ERR_INVALID_TAG)
+    );
+    assert_eq!(
+        unified::decode_neutral_response_output(&[0, 0, 0, 0, 0, 99, 0]),
+        Err(wire::ERR_INVALID_TAG)
+    );
+    assert_eq!(
+        unified::decode_neutral_response_output(&[0, 0, 0, 0, 0, 0, 99]),
+        Err(wire::ERR_INVALID_TAG)
     );
 
     // Invalid RelayEdge kind tag -> ERR_INVALID_TAG.

@@ -199,25 +199,33 @@ pub open spec fn dom_op_admitted(
     slots: Seq<SlotEntry>,
     nodes: Seq<NodeOwnership>,
     acting_actor: usize,
+    actor_live: bool,
     op: DomOpKind,
+    target_node_id: usize,
     target_node_slot: usize,
     owner_slot_idx: usize,
 ) -> bool {
     let _ = op;
-    target_node_slot < nodes.len()
+    actor_live
+        && target_node_slot < nodes.len()
         && owner_slot_idx < slots.len()
+        && nodes[target_node_slot as int].node_id == target_node_id
         && nodes[target_node_slot as int].actor_idx == acting_actor
         && slots[owner_slot_idx as int].slot_id == nodes[target_node_slot as int].slot_id
         && slots[owner_slot_idx as int].actor_idx == acting_actor
 }
 
-/// Constant-time DOM operation ownership gate: requires the target node and
-/// its surface slot to both belong to `acting_actor`.
+/// Constant-time DOM operation ownership gate: requires the acting actor to be
+/// live, the target node slot to match `target_node_id`, and both the target
+/// node and its surface slot to belong to `acting_actor`.
+#[allow(clippy::too_many_arguments)]
 pub fn admit_dom_op(
     slots: &Vec<SlotEntry>,
     nodes: &Vec<NodeOwnership>,
     acting_actor: usize,
+    actor_live: bool,
     op: DomOpKind,
+    target_node_id: usize,
     target_node_slot: usize,
     owner_slot_idx: usize,
 ) -> (ok: bool)
@@ -226,23 +234,28 @@ pub fn admit_dom_op(
             slots@,
             nodes@,
             acting_actor,
+            actor_live,
             op,
+            target_node_id,
             target_node_slot,
             owner_slot_idx,
         ),
-        ok ==> (target_node_slot < nodes@.len()
+        ok ==> (actor_live
+            && target_node_slot < nodes@.len()
             && owner_slot_idx < slots@.len()
+            && nodes@[target_node_slot as int].node_id == target_node_id
             && nodes@[target_node_slot as int].actor_idx == acting_actor
             && slots@[owner_slot_idx as int].slot_id == nodes@[target_node_slot as int].slot_id
             && slots@[owner_slot_idx as int].actor_idx == acting_actor),
 {
     let _ = op;
-    if target_node_slot >= nodes.len() || owner_slot_idx >= slots.len() {
+    if !actor_live || target_node_slot >= nodes.len() || owner_slot_idx >= slots.len() {
         return false;
     }
     let node = nodes[target_node_slot];
     let slot = slots[owner_slot_idx];
-    node.actor_idx == acting_actor
+    node.node_id == target_node_id
+        && node.actor_idx == acting_actor
         && slot.slot_id == node.slot_id
         && slot.actor_idx == acting_actor
 }

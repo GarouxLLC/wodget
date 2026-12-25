@@ -916,7 +916,13 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                 }
                 if (rule.verdict === 'not_applied') {
                   refused = true;
-                  deliverError(ef.id, compPayload, errMessage);
+                  deliverError(
+                    ef.id,
+                    (isMutation && (evalRes.settledOutcome === 2 || !compPayload))
+                      ? 'unknown_completion'
+                      : compPayload,
+                    errMessage,
+                  );
                   return;
                 }
                 if (!isMutation && rule.verdict === 'indeterminate') {
@@ -945,7 +951,7 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
           }
           const empty = new Uint8Array(0);
           const needsRawStreamBytes = neutralEval
-            && route.neutral_responses.some((r) => Boolean(r && r.body_sha256));
+            && route.neutral_responses.some((r) => Boolean(r && typeof r.body_sha256 === 'string'));
           const rawStreamChunks = needsRawStreamBytes ? [] : null;
           let emittedItems = 0;
           let receivedChunks = 0;
@@ -1368,7 +1374,13 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
                   && matchedNeutralRule.completion
                   && matchedNeutralRule.completion.tag === 'failed') {
                   refused = true;
-                  deliverError(ef.id, capCode, capMessage);
+                  deliverError(
+                    ef.id,
+                    (isMutation && (evalRes.settledOutcome === 2 || !capCode))
+                      ? 'unknown_completion'
+                      : capCode,
+                    capMessage,
+                  );
                   return;
                 }
                 if (!isMutation
@@ -1545,7 +1557,13 @@ pub(super) const MOUNT_WASM_CAPS: &str = r#"
               && matchedNeutralRule.completion
               && matchedNeutralRule.completion.tag === 'failed') {
               refused = true;
-              deliverError(ef.id, capCode, capMessage);
+              deliverError(
+                ef.id,
+                (isMutation && (evalRes.settledOutcome === 2 || !capCode))
+                  ? 'unknown_completion'
+                  : capCode,
+                capMessage,
+              );
               return;
             }
             if (!isMutation
@@ -2021,7 +2039,14 @@ pub(super) const MOUNT_JS_CAPS: &str = r#"
           }
           if (rule.verdict === 'not_applied') {
             refused = true;
-            deliverError(ef.id, rule.completion.code || completion.code, completion.message);
+            const refusalCode = rule.completion.code || completion.code;
+            deliverError(
+              ef.id,
+              (isMutation && (lastNeutralEval.settledOutcome === 2 || !refusalCode))
+                ? 'unknown_completion'
+                : refusalCode,
+              completion.message,
+            );
             return;
           }
           if (!isMutation && rule.verdict === 'indeterminate') {
@@ -2306,6 +2331,13 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
   }
 
   function evaluateNeutralResponseViaBroker(route, rules, resp, bodyHash, completionKind, completionPayload) {
+    if (
+      !brokerEx
+      || typeof brokerEx.broker_evaluate_neutral_response !== 'function'
+      || typeof brokerEx.broker_input_ptr !== 'function'
+    ) {
+      return null;
+    }
     const verdictMap = { applied: 0, not_applied: 1, indeterminate: 2 };
     const compTagMap = { ok: 0, failed: 1, end: 2 };
     const status = Number(resp && resp.status);
@@ -2318,14 +2350,19 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     }
     const compPresent = completionKind !== null && completionKind !== undefined;
     if (compPresent && !Object.prototype.hasOwnProperty.call(compTagMap, completionKind)) {
-      return null;
+      return {
+        matched: false,
+        count: 0,
+        reason: `capability completion (${completionKind}) violates approved neutral evaluator rule`,
+      };
     }
     const encodedRules = [];
     const referencedHeaders = new Map();
     for (const r of rules) {
       if (!r || !Number.isInteger(r.status) || r.status < 0 || r.status > 65535) continue;
-      if (!Object.prototype.hasOwnProperty.call(verdictMap, r.verdict)) return null;
-      if (!r.completion || !Object.prototype.hasOwnProperty.call(compTagMap, r.completion.tag)) return null;
+      const verdictValid = Object.prototype.hasOwnProperty.call(verdictMap, r.verdict);
+      const compValid = Boolean(r.completion && Object.prototype.hasOwnProperty.call(compTagMap, r.completion.tag));
+      const metadataValid = verdictValid && compValid;
       const rHdrs = (r.headers && typeof r.headers === 'object') ? Object.entries(r.headers) : [];
       const encodedHdrs = [];
       for (const [hk, hv] of rHdrs) {
@@ -2335,7 +2372,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         }
         encodedHdrs.push([lk, String(hv)]);
       }
-      encodedRules.push({ rule: r, headers: encodedHdrs });
+      encodedRules.push({ rule: r, headers: encodedHdrs, metadataValid });
     }
     const obsHeaders = collectObservedNeutralHeaders(resp && resp.headers, referencedHeaders);
 
@@ -2344,21 +2381,22 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     for (const item of encodedRules) {
       const r = item.rule;
       w.u32(r.status);
-      const hasRuleHash = Boolean(r.body_sha256);
+      const hasRuleHash = typeof r.body_sha256 === 'string';
       w.u8(hasRuleHash ? 1 : 0);
-      w.str(hasRuleHash ? String(r.body_sha256).toLowerCase() : '');
+      w.str(hasRuleHash ? r.body_sha256.toLowerCase() : '');
       w.u32(item.headers.length);
       for (const [hk, hv] of item.headers) {
         w.str(hk);
         w.str(hv);
       }
-      w.u8(verdictMap[r.verdict]);
-      const c = r.completion;
-      w.u8(compTagMap[c.tag]);
-      const hasVar = Boolean(c.variant);
+      const verdictByte = item.metadataValid ? verdictMap[r.verdict] : verdictMap.not_applied;
+      const c = item.metadataValid ? r.completion : null;
+      w.u8(verdictByte);
+      w.u8(c ? compTagMap[c.tag] : compTagMap.end);
+      const hasVar = Boolean(c && c.variant);
       w.u8(hasVar ? 1 : 0);
       w.str(hasVar ? String(c.variant) : '');
-      w.str(c.code ? String(c.code) : '');
+      w.str(c && c.code ? String(c.code) : '');
     }
 
     w.u32(status);
@@ -2392,7 +2430,39 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     w.str(obsVariantOrCode);
 
     const opKind = (route && route.kind === 'mutation') ? 1 : ((route && route.kind === 'stream') ? 2 : 0);
+    let matchedRuleHasCode = false;
+    if (!compPresent) {
+      const obsHeaderMap = new Map(obsHeaders);
+      let candCount = 0;
+      let candItem = null;
+      for (const item of encodedRules) {
+        const r = item.rule;
+        if (r.status !== status) continue;
+        if (typeof r.body_sha256 === 'string' && (!hasObsHash || String(bodyHash).toLowerCase() !== r.body_sha256.toLowerCase())) continue;
+        let hdrsOk = true;
+        for (const [hk, hv] of item.headers) {
+          if (obsHeaderMap.get(hk) !== hv) {
+            hdrsOk = false;
+            break;
+          }
+        }
+        if (!hdrsOk) continue;
+        candCount += 1;
+        candItem = item;
+      }
+      if (
+        candCount === 1
+        && candItem
+        && candItem.metadataValid
+        && candItem.rule.completion
+        && typeof candItem.rule.completion.code === 'string'
+        && candItem.rule.completion.code.length > 0
+      ) {
+        matchedRuleHasCode = true;
+      }
+    }
     const hasFailureCode = (completionKind === 'failed' && typeof completionPayload === 'string' && completionPayload.length > 0)
+      || matchedRuleHasCode
       || httpRefusalCode(status) !== null;
     w.u8(opKind);
     w.u8(1); // dispatched
@@ -2413,9 +2483,21 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const verdictCode = br.u8v();
     const settledOutcome = br.u8v();
     if ((evalTag === 0 || evalTag === 1) && idxOrCount < encodedRules.length) {
+      const matchedItem = encodedRules[idxOrCount];
+      if (!matchedItem.metadataValid) {
+        return {
+          matched: false,
+          count: 1,
+          rule: matchedItem.rule,
+          evalTag: 2,
+          verdictCode: 255,
+          settledOutcome: opKind === 1 ? 2 : 1,
+          reason: 'neutral evaluator rule has invalid verdict or completion tag',
+        };
+      }
       return {
         matched: true,
-        rule: encodedRules[idxOrCount].rule,
+        rule: matchedItem.rule,
         evalTag,
         verdictCode,
         settledOutcome,
@@ -2439,7 +2521,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
 
   async function evaluateNeutralResponse(route, resp, rawBytes, completionKind = null, completionPayload = null) {
     const rules = Array.isArray(route && route.neutral_responses) ? route.neutral_responses : [];
-    const needsBodyHash = rules.some((r) => Boolean(r && r.body_sha256));
+    const needsBodyHash = rules.some((r) => Boolean(r && typeof r.body_sha256 === 'string'));
     const bodyHash = needsBodyHash ? await sha256Hex(rawBytes) : null;
     if (brokerEx && typeof brokerEx.broker_evaluate_neutral_response === 'function') {
       const delegated = evaluateNeutralResponseViaBroker(
@@ -2455,7 +2537,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const matches = [];
     for (const r of rules) {
       if (!r || r.status !== resp.status) continue;
-      if (r.body_sha256 && bodyHash !== String(r.body_sha256).toLowerCase()) continue;
+      if (typeof r.body_sha256 === 'string' && bodyHash !== r.body_sha256.toLowerCase()) continue;
       if (!neutralHeadersMatch(r.headers, resp.headers)) continue;
       matches.push(r);
     }
@@ -2469,7 +2551,28 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       };
     }
     const rule = matches[0];
-    if (completionKind !== null && !matchesNeutralCompletion(rule, completionKind, completionPayload)) {
+    const validVerdict = rule.verdict === 'applied' || rule.verdict === 'not_applied' || rule.verdict === 'indeterminate';
+    const validCompTag = Boolean(
+      rule.completion
+      && (rule.completion.tag === 'ok' || rule.completion.tag === 'failed' || rule.completion.tag === 'end')
+    );
+    if (!validVerdict || !validCompTag) {
+      return {
+        matched: false,
+        count: 1,
+        rule,
+        reason: 'neutral evaluator rule has invalid verdict or completion tag',
+      };
+    }
+    if (rule.verdict === 'applied' && (rule.completion.tag === 'failed' || completionKind === 'failed')) {
+      return {
+        matched: false,
+        count: 1,
+        rule,
+        reason: 'neutral failed completion cannot carry applied verdict',
+      };
+    }
+    if (completionKind !== null && completionKind !== undefined && !matchesNeutralCompletion(rule, completionKind, completionPayload)) {
       return {
         matched: false,
         count: 1,
@@ -2477,7 +2580,16 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
         reason: `capability completion (${completionKind}) violates approved neutral evaluator rule`,
       };
     }
-    return { matched: true, rule };
+    const opKind = (route && route.kind === 'mutation') ? 1 : ((route && route.kind === 'stream') ? 2 : 0);
+    const hasFailureCode = (completionKind === 'failed' && typeof completionPayload === 'string' && completionPayload.length > 0)
+      || ((completionKind === null || completionKind === undefined) && typeof rule.completion.code === 'string' && rule.completion.code.length > 0)
+      || httpRefusalCode(resp.status) !== null;
+    const settledOutcome = rule.verdict === 'applied'
+      ? 0
+      : (rule.verdict === 'not_applied'
+        ? (hasFailureCode ? 1 : (opKind === 1 ? 2 : 1))
+        : (opKind === 1 ? 2 : 1));
+    return { matched: true, rule, settledOutcome };
   }
 
   function evaluateNeutralStreamStart(route, resp) {
@@ -2489,7 +2601,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       if (!r.completion || (r.completion.tag !== 'end' && r.completion.tag !== 'ok')) continue;
       matches.push(r);
     }
-    const hasHashRules = matches.some((r) => Boolean(r.body_sha256));
+    const hasHashRules = matches.some((r) => typeof r.body_sha256 === 'string');
     if (matches.length === 0 || (matches.length > 1 && !hasHashRules)) {
       return {
         matched: false,
@@ -2504,7 +2616,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
     const c = rule.completion;
     if (c.tag !== kind) return false;
     if (kind === 'end') return true;
-    if (kind === 'failed') return c.code === payloadOrCode;
+    if (kind === 'failed') return typeof c.code === 'string' && c.code.length > 0 && c.code === payloadOrCode;
     if (kind === 'ok') {
       if (!c.variant) return true;
       let val = payloadOrCode;
@@ -3622,7 +3734,15 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
             );
             return;
           }
-          deliverError(ef.id, rule.completion.code || httpRefusalCode(resp.status) || 'unavailable', `HTTP ${resp.status}`);
+          const refusalCode = (typeof rule.completion.code === 'string' && rule.completion.code) || httpRefusalCode(resp.status);
+          refused = Boolean(refusalCode) && evalRes.settledOutcome !== 2;
+          deliverError(
+            ef.id,
+            (isMutation && (evalRes.settledOutcome === 2 || !refusalCode))
+              ? 'unknown_completion'
+              : (refusalCode || 'unavailable'),
+            `HTTP ${resp.status}`,
+          );
           return;
         }
         if (rule.completion && rule.completion.tag === 'ok') {
@@ -3720,8 +3840,15 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
               );
               return;
             }
-            if (rule.verdict === 'not_applied') refused = true;
-            deliverError(ef.id, rule.completion.code || httpRefusalCode(resp.status) || 'unavailable', `HTTP ${resp.status}`);
+            const refusalCode = (typeof rule.completion.code === 'string' && rule.completion.code) || httpRefusalCode(resp.status);
+            if (rule.verdict === 'not_applied' && refusalCode && evalRes.settledOutcome !== 2) refused = true;
+            deliverError(
+              ef.id,
+              (isMutation && (evalRes.settledOutcome === 2 || !refusalCode))
+                ? 'unknown_completion'
+                : (refusalCode || 'unavailable'),
+              `HTTP ${resp.status}`,
+            );
             return;
           }
           deliverError(
@@ -3758,7 +3885,7 @@ pub(super) const MOUNT_DIRECT_BROKER_FETCH: &str = r#"
       const remainingBodyBytes = hdrBudget.remainingBodyBytes;
       if (isActorStream) {
         const needsRawStreamBytes = neutralEval
-          && route.neutral_responses.some((r) => Boolean(r && r.body_sha256));
+          && route.neutral_responses.some((r) => Boolean(r && typeof r.body_sha256 === 'string'));
         const rawStreamChunks = needsRawStreamBytes ? [] : null;
         let emittedItems = 0;
         let receivedChunks = 0;

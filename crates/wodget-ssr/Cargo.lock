@@ -206,6 +206,7 @@ dependencies = [
 name = "fetch-broker-wasm"
 version = "0.1.0"
 dependencies = [
+ "actor-broker-checked",
  "fetch-boundary-checked",
 ]
 

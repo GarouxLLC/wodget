@@ -98,6 +98,58 @@ pub open spec fn expected_recipients(
     expected_recipients_prefix(actor_count as nat, live_actors, approved_reads, store_id)
 }
 
+/// Pure recipient-routing specification parameterized by reader private state
+/// to express signature-level independence of `expected_recipients` from
+/// reader private state.
+pub open spec fn route_store_write_recipients_spec(
+    actor_count: usize,
+    live_actors: Seq<bool>,
+    approved_reads: Seq<StoreReadGrant>,
+    store_id: usize,
+    reader_private: Seq<u8>,
+) -> Seq<usize> {
+    let _ = reader_private;
+    expected_recipients(actor_count, live_actors, approved_reads, store_id)
+}
+
+/// Pure specification of the writer-visible sequence-number outcome of
+/// `RelayRouter::route_store_write`: returns `Some((old_seq + 1) as usize)`
+/// iff the store write is admitted and `None` otherwise. Accepts
+/// `approved_reads` and `reader_private` explicitly so non-dependence on
+/// reader grants, reader liveness (`r != write.writer_actor`), and reader
+/// private state can be stated and proved directly.
+pub open spec fn route_store_write_seq_spec(
+    actor_count: usize,
+    live_actors: Seq<bool>,
+    declared_writes: Seq<StoreWriteGrant>,
+    approved_writes: Seq<StoreWriteGrant>,
+    approved_reads: Seq<StoreReadGrant>,
+    write: StoreWriteGrant,
+    declared_slot: usize,
+    approved_slot: usize,
+    old_seq: usize,
+    old_passes: usize,
+    max_passes: usize,
+    reader_private: Seq<u8>,
+) -> Option<usize> {
+    let _ = approved_reads;
+    let _ = reader_private;
+    if live_actors.len() == actor_count
+        && write.writer_actor < actor_count
+        && live_actors[write.writer_actor as int]
+        && declared_slot < declared_writes.len()
+        && declared_writes[declared_slot as int] == write
+        && approved_slot < approved_writes.len()
+        && approved_writes[approved_slot as int] == write
+        && old_passes < max_passes
+        && old_seq < usize::MAX
+    {
+        Some((old_seq + 1) as usize)
+    } else {
+        None
+    }
+}
+
 pub open spec fn invalidation_edge_admitted(
     actor_count: usize,
     live_actors: Seq<bool>,
@@ -349,9 +401,36 @@ impl RelayRouter {
                         recipients@.contains(r) <==> (r < actor_count
                             && live_actors@[r as int]
                             && exists_approved_read(approved_reads@, r, write.store_id))),
-                None => final(self).relay_seq_view() == old(self).relay_seq_view()
+                None => !(live_actors@.len() == actor_count
+                    && write.writer_actor < actor_count
+                    && live_actors@[write.writer_actor as int]
+                    && declared_slot < declared_writes@.len()
+                    && declared_writes@[declared_slot as int] == *write
+                    && approved_slot < approved_writes@.len()
+                    && approved_writes@[approved_slot as int] == *write
+                    && old(self).relay_passes_view() < old(self).max_relay_passes_view()
+                    && old(self).relay_seq_view() < usize::MAX)
+                    && final(self).relay_seq_view() == old(self).relay_seq_view()
                     && final(self).relay_passes_view() == old(self).relay_passes_view(),
             },
+            forall|reader_private: Seq<u8>|
+                match out {
+                    Some((seq_num, _)) => Some(seq_num),
+                    None => None,
+                } == #[trigger] route_store_write_seq_spec(
+                    actor_count,
+                    live_actors@,
+                    declared_writes@,
+                    approved_writes@,
+                    approved_reads@,
+                    *write,
+                    declared_slot,
+                    approved_slot,
+                    old(self).relay_seq_view(),
+                    old(self).relay_passes_view(),
+                    old(self).max_relay_passes_view(),
+                    reader_private,
+                ),
     {
         if live_actors.len() != actor_count
             || write.writer_actor >= actor_count
@@ -484,7 +563,12 @@ impl RelayRouter {
                             is_late,
                             edge,
                         ) ==> targets@.contains((edge.reader_actor, edge.query_id))),
-                None => final(self).relay_seq_view() == old(self).relay_seq_view()
+                None => !(live_actors@.len() == actor_count
+                    && writer_actor < actor_count
+                    && live_actors@[writer_actor as int]
+                    && old(self).relay_passes_view() < old(self).max_relay_passes_view()
+                    && old(self).relay_seq_view() < usize::MAX)
+                    && final(self).relay_seq_view() == old(self).relay_seq_view()
                     && final(self).relay_passes_view() == old(self).relay_passes_view(),
             },
     {
@@ -647,27 +731,123 @@ impl RelayRouter {
     }
 }
 
-/// Zero reverse-channel proof for B06 store writes: the routed recipient list
-/// is completely determined by `(actor_count, live_actors, approved_reads, store_id)`
-/// and is invariant under arbitrary changes to reader private state.
+/// Zero reverse-channel proof for B06 store writes:
+/// (a) Signature-based non-dependence of recipient routing: `expected_recipients`
+///     is completely determined by `(actor_count, live_actors, approved_reads, write.store_id)`
+///     and is invariant under arbitrary changes to reader private state.
+/// (b) Writer-visible outcome non-interference: `route_store_write_seq_spec`
+///     (which equals the `Option<usize>` sequence-number outcome of
+///     `RelayRouter::route_store_write`, yielding `Some(old_seq + 1)` when
+///     admitted and `None` otherwise) is invariant under arbitrary changes to
+///     `approved_reads`, reader liveness for all `r != write.writer_actor`,
+///     and reader private state.
 pub proof fn store_write_zero_reverse_channel(
     actor_count: usize,
-    live_actors: Seq<bool>,
-    approved_reads: Seq<StoreReadGrant>,
-    store_id: usize,
+    live_actors_a: Seq<bool>,
+    live_actors_b: Seq<bool>,
+    declared_writes: Seq<StoreWriteGrant>,
+    approved_writes: Seq<StoreWriteGrant>,
+    approved_reads_a: Seq<StoreReadGrant>,
+    approved_reads_b: Seq<StoreReadGrant>,
+    write: StoreWriteGrant,
+    declared_slot: usize,
+    approved_slot: usize,
+    old_seq: usize,
+    old_passes: usize,
+    max_passes: usize,
     reader_private_a: Seq<u8>,
     reader_private_b: Seq<u8>,
-    out_a: Seq<usize>,
-    out_b: Seq<usize>,
 )
     requires
-        out_a == expected_recipients(actor_count, live_actors, approved_reads, store_id),
-        out_b == expected_recipients(actor_count, live_actors, approved_reads, store_id),
+        live_actors_a.len() == live_actors_b.len(),
+        write.writer_actor < live_actors_a.len()
+            ==> live_actors_a[write.writer_actor as int] == live_actors_b[write.writer_actor as int],
     ensures
-        out_a == out_b,
+        route_store_write_recipients_spec(
+            actor_count,
+            live_actors_a,
+            approved_reads_a,
+            write.store_id,
+            reader_private_a,
+        ) == expected_recipients(actor_count, live_actors_a, approved_reads_a, write.store_id),
+        route_store_write_recipients_spec(
+            actor_count,
+            live_actors_a,
+            approved_reads_a,
+            write.store_id,
+            reader_private_a,
+        ) == route_store_write_recipients_spec(
+            actor_count,
+            live_actors_a,
+            approved_reads_a,
+            write.store_id,
+            reader_private_b,
+        ),
+        route_store_write_seq_spec(
+            actor_count,
+            live_actors_a,
+            declared_writes,
+            approved_writes,
+            approved_reads_a,
+            write,
+            declared_slot,
+            approved_slot,
+            old_seq,
+            old_passes,
+            max_passes,
+            reader_private_a,
+        ) == route_store_write_seq_spec(
+            actor_count,
+            live_actors_b,
+            declared_writes,
+            approved_writes,
+            approved_reads_b,
+            write,
+            declared_slot,
+            approved_slot,
+            old_seq,
+            old_passes,
+            max_passes,
+            reader_private_b,
+        ),
+        (live_actors_a.len() == actor_count
+            && write.writer_actor < actor_count
+            && live_actors_a[write.writer_actor as int]
+            && declared_slot < declared_writes.len()
+            && declared_writes[declared_slot as int] == write
+            && approved_slot < approved_writes.len()
+            && approved_writes[approved_slot as int] == write
+            && old_passes < max_passes
+            && old_seq < usize::MAX)
+            ==> (route_store_write_seq_spec(
+                actor_count,
+                live_actors_a,
+                declared_writes,
+                approved_writes,
+                approved_reads_a,
+                write,
+                declared_slot,
+                approved_slot,
+                old_seq,
+                old_passes,
+                max_passes,
+                reader_private_a,
+            ) == Some((old_seq + 1) as usize)
+                && route_store_write_seq_spec(
+                    actor_count,
+                    live_actors_b,
+                    declared_writes,
+                    approved_writes,
+                    approved_reads_b,
+                    write,
+                    declared_slot,
+                    approved_slot,
+                    old_seq,
+                    old_passes,
+                    max_passes,
+                    reader_private_b,
+                ) == Some((old_seq + 1) as usize)),
 {
-    let _ = reader_private_a;
-    let _ = reader_private_b;
 }
 
 // ---------------------------------------------------------------------------

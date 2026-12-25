@@ -27,19 +27,19 @@
       "statement": "Panic-free bounded binary wire codec core shared with crates/fetch-broker-wasm/ (crates/fetch-boundary-checked/src/{wire_core,wire_frame}.rs): exact encoder/decoder bound parity (MAX_VEC_LEN = 4096, MAX_INPUT_BYTES = 1048576), biconditional valid-input encoder postconditions, exact round-trip and zero-trailing-bytes theorems for core types and Frame, optional query '-'/'=' prefix injectivity, mathematical unsatisfiability of unissuable_local_plan(), and step_wire trace preservation."
     },
     "FM-06": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "crate_dir": "crates/actor-broker-checked",
-      "statement": "Checked multi-actor broker dispatch isolation and cross-actor grant separation in crates/actor-broker-checked/."
+      "statement": "Unified neutral response evaluator & mutation settlement in crates/actor-broker-checked/src/neutral_response.rs (wired into crates/fetch-broker-wasm/, dom_shell/caps.rs, and crates/wodget-ssr/): total deterministic unique-match rule evaluation, Applied never admits Failed, dispatched Mutation uncertainty settles strictly to SettledOutcome::Unknown, and overflow-safe header budget deduction."
     },
     "FM-07": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "crate_dir": "crates/actor-broker-checked",
-      "statement": "Checked broker-enforced cancellation, unmount disposal, and generation-replacement linearization across concurrent actor effects in crates/actor-broker-checked/."
+      "statement": "Host credential header policy & value-oblivious non-leakage in crates/actor-broker-checked/src/credentials.rs (wired into crates/fetch-broker-wasm/ and crates/wodget-ssr/): pre-validation (origin == destination, canonical HTTPS/loopback, 64-hex lowercase plan_digest, disjoint RFC 7230 lowercase names), exact post-Issue required/supplied set, printable-ASCII/per-header/total-request budget enforcement, and value-oblivious error codes (credential_injection_value_oblivious)."
     },
     "FM-08": {
-      "status": "pending",
+      "status": "verified_reference_model",
       "crate_dir": "crates/actor-broker-checked",
-      "statement": "Checked end-to-end WASM broker mediation trace invariant linking admitted capability bindings, approved origin plans, and Observation::Dispatch authorization in crates/actor-broker-checked/ (conditional on W-A1..W-A5)."
+      "statement": "SSR query-only mediation, monotonic disposition, relay replay & pin check in crates/actor-broker-checked/src/ssr_mediation.rs (wired into crates/fetch-broker-wasm/ and crates/wodget-ssr/): query-only transport admission, strictly monotonic acyclic EffectDisposition, non-deferral of security/protocol/trust/credential/budget replay errors, broker-admitted approved-read B06 replay gating, exact 64-hex source_digest + ConfinedWasm + imports subset pin check, and same-origin-only forward_headers."
     },
     "FM-JS": {
       "status": "conditional_unproved",

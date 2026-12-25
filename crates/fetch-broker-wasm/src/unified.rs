@@ -142,7 +142,9 @@ pub struct AdmitDomOpInput {
     pub slots: Vec<SlotEntry>,
     pub nodes: Vec<NodeOwnership>,
     pub acting_actor: usize,
+    pub actor_live: bool,
     pub op: DomOpKind,
+    pub target_node_id: usize,
     pub target_node_slot: usize,
     pub owner_slot_idx: usize,
 }
@@ -569,9 +571,21 @@ pub fn decode_neutral_response_output(bytes: &[u8]) -> Result<NeutralResponseOut
         return Err(ERR_TRAILING_BYTES);
     }
     let eval_tag = bytes[0];
+    if eval_tag > EVAL_PROTOCOL_ERROR {
+        return Err(ERR_INVALID_TAG);
+    }
     let rule_index_or_count = u32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let verdict = bytes[5];
+    if !matches!(
+        verdict,
+        VERDICT_APPLIED | VERDICT_NOT_APPLIED | VERDICT_INDETERMINATE | VERDICT_NONE
+    ) {
+        return Err(ERR_INVALID_TAG);
+    }
     let settled_outcome = bytes[6];
+    if settled_outcome > SETTLED_UNKNOWN {
+        return Err(ERR_INVALID_TAG);
+    }
     Ok(NeutralResponseOutput {
         eval_tag,
         rule_index_or_count,
@@ -913,7 +927,9 @@ pub fn decode_admit_dom_op(bytes: &[u8]) -> Result<AdmitDomOpInput, i32> {
     }
 
     let acting_actor = dec.read_usize()?;
+    let actor_live = dec.read_bool()?;
     let op = decode_dom_op(dec.read_u8()?)?;
+    let target_node_id = dec.read_usize()?;
     let target_node_slot = dec.read_usize()?;
     let owner_slot_idx = dec.read_usize()?;
     dec.finish()?;
@@ -922,7 +938,9 @@ pub fn decode_admit_dom_op(bytes: &[u8]) -> Result<AdmitDomOpInput, i32> {
         slots,
         nodes,
         acting_actor,
+        actor_live,
         op,
+        target_node_id,
         target_node_slot,
         owner_slot_idx,
     })
@@ -938,7 +956,9 @@ pub fn try_encode_admit_dom_op(input: &AdmitDomOpInput) -> Result<Vec<u8>, i32> 
         push_usize(&mut out, n.actor_idx)?;
     }
     push_usize(&mut out, input.acting_actor)?;
+    push_bool(&mut out, input.actor_live)?;
     push_u8(&mut out, dom_op_tag(input.op))?;
+    push_usize(&mut out, input.target_node_id)?;
     push_usize(&mut out, input.target_node_slot)?;
     push_usize(&mut out, input.owner_slot_idx)?;
     Ok(out)
@@ -958,7 +978,9 @@ pub fn dispatch_admit_dom_op(bytes: &[u8], out: &mut Vec<u8>) -> i32 {
         &input.slots,
         &input.nodes,
         input.acting_actor,
+        input.actor_live,
         input.op,
+        input.target_node_id,
         input.target_node_slot,
         input.owner_slot_idx,
     );

@@ -202,6 +202,14 @@ pub(super) const SOURCES: &[(&str, &[u8])] = &[
         )),
     ),
     (
+        "crates/fetch-broker-wasm/src/unified.rs",
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/",
+            "crates/fetch-broker-wasm/src/unified.rs"
+        )),
+    ),
+    (
         "crates/fetch-broker-wasm/src/wire.rs",
         include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),

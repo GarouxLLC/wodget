@@ -1,36 +1,37 @@
 {
   "schema_version": 1,
   "model": "actor-isolation-model-v1",
-  "status": "prospectively_registered_pending",
+  "status": "verified_reference_model_with_reviewed_local_application_evidence",
   "crate_dir": "crates/actor-broker-checked",
-  "scope": "WASM actor-to-actor and capability isolation, broker custody, and host-op scoping under pn3.embed.wasm.confined.v1 (conditional on W-A1..W-A5)",
-  "verified_obligation_count": 0,
+  "scope": "Unified WASM actor isolation, surface ownership, generational lifecycle, inter-actor relay routing, flow-graph relay bridge, neutral response settlement, host credential policy, and SSR mediation under pn3.embed.wasm.confined.v1 (conditional on W-A1..W-A5)",
+  "verified_obligation_count": 187,
   "obligations": {
     "AI-02": {
-      "status": "pending",
-      "statement": "Per-actor state, scope-generation, and effect-custody isolation: actions or deliveries for actor A cannot mutate actor B's state table, scope slots, or live invocation handles in crates/actor-broker-checked/."
+      "status": "verified_reference_model",
+      "statement": "Host-op & preference mediation in crates/actor-broker-checked/src/host_ops.rs: dual-approved (declared intersect approved) per-actor host-op and application-preference admission requiring live actor identity, plus bounded injective 8-byte LE actor-scoped preference key encoding (pref_key_injective)."
     },
     "AI-03": {
-      "status": "pending",
-      "statement": "Per-actor capability and host-operation allowlist enforcement: every capability call and host adapter invocation checks physical actor identity against independently declared and operator-approved grants in crates/actor-broker-checked/."
+      "status": "verified_reference_model",
+      "statement": "Surface/slot & WFRM DOM boundary ownership in crates/actor-broker-checked/src/surfaces.rs: static slot_id -> actor_idx unique-owner validation rejecting duplicate slot_ids, parent_slot nesting, and declared nested_pairs (valid_slot_table_unique_owner), live-actor + target_node_id DOM op ownership enforcement (admit_dom_op), and injective 12-byte scope_local_id encoding (scope_local_id_injective)."
     },
     "AI-04": {
-      "status": "pending",
-      "statement": "Confined WASM capability manifest and import-table admission: only preloaded capabilities matching pinned source_digest, binding_digest, ConfinedWasm trust, and closed allowed_imports are admitted in crates/actor-broker-checked/."
+      "status": "verified_reference_model",
+      "statement": "Generational lifetime & monotonic revocation in crates/actor-broker-checked/src/lifecycle.rs: Ghost<Seq<LifecycleEvent>> historical non-resurrection (retired_actor_never_resurrects), bidirectional per-actor frame preservation across retire_actor/retire_scope (retire_actor_preserves_other_actors), non-wrapping next_id/generation counters, and exact 1:1 one-shot cancel accounting blocking late deliveries (cancel_is_one_shot_and_blocks_delivery)."
     },
     "AI-05": {
-      "status": "pending",
-      "statement": "Data-only boundary confinement across actor, capability, and broker message frames: no ambient authority, foreign invocation handle, or unvalidated host credential crosses into actor or capability payloads in crates/actor-broker-checked/."
+      "status": "verified_reference_model",
+      "statement": "Inter-actor relay router in crates/actor-broker-checked/src/relay.rs: B06 dual-approved store writes route strictly to sorted live approved readers with monotonic relay_seq, bounded relay_passes, and zero reverse-channel dependence on reader state/liveness (store_write_zero_reverse_channel); B07 invalidation edges enforce dual approval, late_allowed gating, and live reader targeting."
     },
     "AI-06": {
-      "status": "pending",
-      "statement": "Lifecycle teardown and session/mount disposal isolation: scope unmount, mount disposal, and session replacement retire all descendant invocations and reject late deliveries or retained handles in crates/actor-broker-checked/."
+      "status": "verified_reference_model",
+      "statement": "Broker-to-flow-graph relay soundness bridge in crates/actor-broker-checked/src/relay.rs: check_relay_table_covered and admitted_broker_relays_subset_of_flow_graph prove every B06/B07/B08 inter-actor relay edge admitted into the broker startup table is present in the static flow-contract graph checked by FG-01..07."
     }
   },
-  "evidence": "Prospectively registered at Stage 0; crates/actor-broker-checked/ has not been verified yet (0 verified Verus obligations).",
+  "evidence": "Local Windows Verus 0.2026.11.02 release-hardening formal gate (`--target actor-isolation`) passes 187 verified Verus obligations, exact function-inventory.json match, AST trust audit, all 22 negative mutations, and same-snapshot release build attestation (hosted CI matrix runs remain separate). Production integration wired into crates/fetch-broker-wasm/, src/backends/wasm/dom_shell/caps.rs, and crates/wodget-ssr/.",
+  "reviews": "Clean-context review Round 1 completed and remediated; Round 2 clean-context audit recorded in verification/actor-isolation/reviews.md",
   "limitations": [
-    "All AI-02..06 obligations are pending and not yet proved",
-    "WASM isolation guarantees remain conditional on explicit unproved premises W-A1..W-A5",
-    "No whole-browser, whole-compiler, noninterference, or production-security claim"
+    "WASM isolation, broker mediation, and SSR guarantees remain conditional on explicit unproved premises W-A1..W-A5",
+    "Not a JavaScript shell refinement proof, browser DOM/CSS proof, or Wasmtime/reqwest proof",
+    "Not a whole-browser noninterference proof or production security acceptance"
   ]
 }

@@ -326,7 +326,10 @@ impl Broker {
             self.output.clear();
             return ERR_BAD_INPUT_LEN;
         }
-        unified::dispatch_validate_credentials(&self.input[..len], &mut self.output)
+        let rc = unified::dispatch_validate_credentials(&self.input[..len], &mut self.output);
+        // Zeroize raw credential payload bytes from broker linear memory before returning.
+        self.input[..len].fill(0);
+        rc
     }
 
     pub fn admit_host_op_bytes(&mut self, bytes: &[u8]) -> i32 {

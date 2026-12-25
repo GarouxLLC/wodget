@@ -201,10 +201,16 @@ fn ai03_dom_op_ownership_and_scope_local_id() {
         DomOpKind::DragDrop,
         DomOpKind::Popover,
     ] {
-        assert!(admit_dom_op(&slots, &nodes, 0, op, 0, 0));
-        assert!(!admit_dom_op(&slots, &nodes, 1, op, 0, 0));
-        assert!(!admit_dom_op(&slots, &nodes, 0, op, 1, 1));
-        assert!(!admit_dom_op(&slots, &nodes, 0, op, 0, 1));
+        assert!(admit_dom_op(&slots, &nodes, 0, true, op, 1, 0, 0));
+        // Reject dead actor
+        assert!(!admit_dom_op(&slots, &nodes, 0, false, op, 1, 0, 0));
+        // Reject mismatched target_node_id
+        assert!(!admit_dom_op(&slots, &nodes, 0, true, op, 999, 0, 0));
+        assert!(!admit_dom_op(&slots, &nodes, 0, true, op, 2, 0, 0));
+        // Reject foreign acting_actor / foreign node / foreign slot
+        assert!(!admit_dom_op(&slots, &nodes, 1, true, op, 1, 0, 0));
+        assert!(!admit_dom_op(&slots, &nodes, 0, true, op, 2, 1, 1));
+        assert!(!admit_dom_op(&slots, &nodes, 0, true, op, 1, 0, 1));
     }
 
     let id1 = encode_scope_local_id(1, 2, 3).unwrap();
