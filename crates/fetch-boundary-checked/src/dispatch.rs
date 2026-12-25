@@ -1,6 +1,8 @@
 //! Independent normalized request policy and checked dispatch admission.
 //! Converting URLs, headers and PN plans into these atoms remains F-A2/F-A3.
 //! Identity atoms denote complete strings, never truncated hashes or prefixes.
+//! FM-04 hardening lives here: channel-3 rejection, path delimiters, SSR
+//! `query_only` admission, trust admission and credential-header non-override.
 use crate::effect_plan::{check_grant, Grant, Policy};
 use vstd::prelude::*;
 
@@ -236,6 +238,66 @@ pub fn admit_dispatch_with_mode(policy: &Policy, call: Invocation, current: Curr
 {
     if query_only && call.grant.kind != 0 { return false; }
     admit_dispatch(policy, call, current, plan, request, lookup, work_limit)
+}
+
+/// Header field channel (untrusted broker request headers).
+pub const CHANNEL_HEADER: u8 = 2;
+
+/// FM-04 credential-header non-override: no untrusted header rule of `plan`
+/// names a host credential header. Host credentials are injected by the host
+/// strictly after an admitted `Issue` (channel 3); this predicate states that
+/// a plan cannot even declare a broker-supplied header with a credential name,
+/// so a broker field can never override or shadow a host credential.
+pub open spec fn credential_headers_disjoint(plan: &Plan, credential_header_names: &Vec<usize>) -> bool {
+    forall|i: int, j: int| 0 <= i < plan.fields@.len() && 0 <= j < credential_header_names@.len()
+        && (#[trigger] plan.fields@[i]).channel == CHANNEL_HEADER
+        ==> plan.fields@[i].name != #[trigger] credential_header_names@[j]
+}
+
+/// Executable check of `credential_headers_disjoint`; exact in both directions.
+/// `O(fields * names)` comparisons over the immutable plan and name table.
+pub fn check_credential_non_override(plan: &Plan, credential_header_names: &Vec<usize>) -> (ok: bool)
+    ensures ok == credential_headers_disjoint(plan, credential_header_names),
+{
+    let mut i = 0;
+    while i < plan.fields.len()
+        invariant i <= plan.fields.len(),
+            forall|a: int, b: int| 0 <= a < i && 0 <= b < credential_header_names@.len()
+                && (#[trigger] plan.fields@[a]).channel == CHANNEL_HEADER
+                ==> plan.fields@[a].name != #[trigger] credential_header_names@[b],
+        decreases plan.fields.len() - i,
+    {
+        let rule = &plan.fields[i];
+        let mut j = 0;
+        while j < credential_header_names.len()
+            invariant i < plan.fields.len(), j <= credential_header_names.len(),
+                *rule == plan.fields@[i as int],
+                forall|a: int, b: int| 0 <= a < i && 0 <= b < credential_header_names@.len()
+                    && (#[trigger] plan.fields@[a]).channel == CHANNEL_HEADER
+                    ==> plan.fields@[a].name != #[trigger] credential_header_names@[b],
+                forall|b: int| 0 <= b < j && rule.channel == CHANNEL_HEADER
+                    ==> rule.name != #[trigger] credential_header_names@[b],
+            decreases credential_header_names.len() - j,
+        {
+            if rule.channel == CHANNEL_HEADER && rule.name == credential_header_names[j] {
+                proof {
+                    assert(plan.fields@[i as int].channel == CHANNEL_HEADER
+                        && plan.fields@[i as int].name == credential_header_names@[j as int]);
+                }
+                return false;
+            }
+            j += 1;
+        }
+        proof {
+            assert forall|a: int, b: int| 0 <= a < i + 1 && 0 <= b < credential_header_names@.len()
+                && (#[trigger] plan.fields@[a]).channel == CHANNEL_HEADER
+                implies plan.fields@[a].name != #[trigger] credential_header_names@[b] by {
+                if a == i as int { assert(plan.fields@[a] == *rule); }
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Trust admission: only the three known trust levels are admitted, and a

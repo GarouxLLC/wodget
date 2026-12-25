@@ -1033,3 +1033,179 @@ fn fm05_verified_wire_codec_roundtrip_trailing_bytes_opt_query_and_unissuable_pl
     }
     assert_eq!(machine.step_count(), 3);
 }
+
+#[test]
+fn fm04_credential_header_non_override_is_exact() {
+    // plan() declares header (channel 2) name 2 and path (channel 0) name 1.
+    assert!(!dispatch::check_credential_non_override(
+        &plan(),
+        &vec![77, 2]
+    ));
+    assert!(dispatch::check_credential_non_override(
+        &plan(),
+        &vec![77, 78]
+    ));
+    // A credential name on a non-header channel is not a header override.
+    assert!(dispatch::check_credential_non_override(&plan(), &vec![1]));
+    assert!(dispatch::check_credential_non_override(
+        &plan(),
+        &Vec::new()
+    ));
+    let empty = Plan {
+        fields: Vec::new(),
+        ..plan()
+    };
+    assert!(dispatch::check_credential_non_override(&empty, &vec![1, 2]));
+    // A later header rule that shadows a credential name is still found.
+    let mut late = plan();
+    late.fields.push(FieldRule {
+        name: 77,
+        channel: 1,
+        max_bytes: 4,
+        fixed: None,
+    });
+    late.fields.push(FieldRule {
+        name: 78,
+        channel: 2,
+        max_bytes: 4,
+        fixed: None,
+    });
+    assert!(dispatch::check_credential_non_override(&late, &vec![77]));
+    assert!(!dispatch::check_credential_non_override(
+        &late,
+        &vec![5, 78]
+    ));
+}
+
+#[test]
+fn fm04_execute_with_mode_query_only_denies_non_query_dispatch() {
+    use fetch_boundary_checked::mediation::execute_with_mode;
+    for kind in 0..=2u8 {
+        let g = grant(kind);
+        let frames = vec![enter(1), call(g, 1, 0), issue(g, 1, 0, 1)];
+        let plans = vec![plan()];
+        let strict = execute_with_mode(&policy(g), &plans, 1, 1, &frames, 1_000_000, true);
+        let open = execute_with_mode(&policy(g), &plans, 1, 1, &frames, 1_000_000, false);
+        let legacy = execute(&policy(g), &plans, 1, 1, &frames, 1_000_000);
+        assert!(strict.complete && open.complete && legacy.complete);
+        assert_eq!(open.observations, legacy.observations);
+        assert_eq!(dispatches(&open), 1);
+        if kind == 0 {
+            assert_eq!(strict.observations, open.observations);
+        } else {
+            assert_eq!(dispatches(&strict), 0);
+            assert_eq!(strict.observations[2], Observation::Denied);
+        }
+        for o in &strict.observations {
+            if let Observation::Dispatch { call, .. } = o {
+                assert_eq!(call.grant.kind, 0);
+            }
+        }
+        // Batch mode agrees with the incremental machine in the same mode.
+        let mut m = Machine::new_with_mode(policy(g), vec![plan()], 1, 1, true);
+        let stepped: Vec<Observation> = frames.iter().map(|f| m.step(f, 1_000_000)).collect();
+        assert_eq!(stepped, strict.observations);
+    }
+}
+
+#[test]
+fn fm05_frame_codec_roundtrip_completeness_and_trailing_rejection() {
+    use fetch_boundary_checked::{wire_core, wire_frame};
+    let g = grant(1);
+    let transport = Handle::Transport {
+        grant: g,
+        instance: 1,
+        generation: 1,
+        invocation: 0,
+    };
+    let frames = vec![
+        enter(1),
+        call(g, 1, 0),
+        issue(g, 1, 0, 1),
+        frame(
+            actor(1),
+            Command::Call {
+                api: 3,
+                grant: g,
+                declared_slot: 4,
+                approved_slot: 5,
+                arguments: vec![
+                    Atom::Callable(transport),
+                    Atom::Callable(Handle::ActorApi {
+                        actor: 10,
+                        instance: 1,
+                        generation: 1,
+                    }),
+                    Atom::Callable(Handle::NativeFetch),
+                    Atom::Callable(Handle::BrowserGlobal),
+                    Atom::Callable(Handle::Evaluator),
+                    Atom::Data,
+                ],
+            },
+        ),
+        frame(
+            adapter(g, 1, 0),
+            Command::Return {
+                invocation: 0,
+                value: vec![Atom::Data],
+            },
+        ),
+        frame(
+            adapter(g, 1, 0),
+            Command::Deliver {
+                invocation: 0,
+                value: Vec::new(),
+            },
+        ),
+        frame(
+            actor(1),
+            Command::Capture {
+                sources: vec![0, 1, 7],
+            },
+        ),
+        frame(Owner::Host, Command::Cancel { invocation: 3 }),
+        frame(Owner::Host, Command::Dispose),
+        frame(Owner::Host, Command::ReplaceGeneration),
+        frame(actor(1), Command::Ambient),
+    ];
+    for f in &frames {
+        let mut buf = Vec::new();
+        wire_frame::write_frame(&mut buf, f).unwrap();
+        let decoded = wire_frame::decode_frame(&buf).unwrap();
+        let mut again = Vec::new();
+        wire_frame::write_frame(&mut again, &decoded).unwrap();
+        assert_eq!(again, buf, "decode(encode(f)) re-encodes identically");
+        let mut trailing = buf.clone();
+        trailing.push(0);
+        assert_eq!(
+            wire_frame::decode_frame(&trailing).err(),
+            Some(wire_core::ERR_TRAILING_BYTES)
+        );
+        for cut in 0..buf.len() {
+            assert!(wire_frame::decode_frame(&buf[..cut]).is_err());
+        }
+    }
+    // Unencodable values are refused without writing any byte.
+    if usize::BITS > 32 {
+        let too_big = (u32::MAX as usize) + 1;
+        let mut out = vec![9u8];
+        let bad = frame(
+            Owner::Actor {
+                actor: too_big,
+                instance: 1,
+                generation: 1,
+            },
+            Command::Enter,
+        );
+        assert!(wire_frame::write_frame(&mut out, &bad).is_err());
+        assert_eq!(out, vec![9u8]);
+        let bad_cmd = frame(
+            Owner::Host,
+            Command::Cancel {
+                invocation: too_big,
+            },
+        );
+        assert!(wire_frame::write_frame(&mut out, &bad_cmd).is_err());
+        assert_eq!(out, vec![9u8]);
+    }
+}

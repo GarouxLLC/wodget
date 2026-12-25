@@ -2067,3 +2067,54 @@ fn fm04_broker_query_only_mode_blocks_mutations_and_streams() {
         }
     }
 }
+
+fn trace_observations(broker: &Broker, expected: u32) -> Vec<Observation> {
+    let mut dec = wire::Decoder::new(broker.output());
+    assert!(dec.read_bool().unwrap());
+    assert_eq!(dec.read_u32().unwrap(), expected);
+    let out = (0..expected)
+        .map(|_| dec.read_observation().unwrap())
+        .collect();
+    dec.finish().unwrap();
+    out
+}
+
+#[test]
+fn fm04_broker_execute_trace_respects_query_only_mode() {
+    for kind in 0..=2u8 {
+        let g = grant(kind);
+        let init = wire::encode_init(1, 1, 1_000_000, &policy(g), &[post_plan()]);
+        let trace = wire::encode_execute_trace(
+            1_000_000,
+            &[
+                enter(1),
+                call(g, 1, 0),
+                issue_req(g, 1, 0, 1, post_request()),
+            ],
+        );
+
+        // Default (non-SSR) session: every kind dispatches through the batch trace.
+        let mut open = Broker::new();
+        assert_eq!(open.init_bytes(&init), 0);
+        assert_eq!(open.execute_trace_bytes(&trace), 3);
+        let open_obs = trace_observations(&open, 3);
+        assert!(matches!(open_obs[2], Observation::Dispatch { .. }));
+
+        // SSR query_only session: the batch trace must not bypass the mode.
+        let mut ssr = Broker::new();
+        assert_eq!(ssr.init_bytes_with_mode(&init, true), 0);
+        assert_eq!(ssr.execute_trace_bytes(&trace), 3);
+        let ssr_obs = trace_observations(&ssr, 3);
+        assert_eq!(ssr_obs[..2], open_obs[..2]);
+        if kind == 0 {
+            assert_eq!(ssr_obs, open_obs);
+        } else {
+            assert_eq!(ssr_obs[2], Observation::Denied);
+        }
+        for obs in &ssr_obs {
+            if let Observation::Dispatch { call, .. } = obs {
+                assert_eq!(call.grant.kind, 0);
+            }
+        }
+    }
+}

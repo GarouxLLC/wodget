@@ -211,13 +211,16 @@ impl Broker {
             Ok(i) => i,
             Err(code) => return code,
         };
-        let report = mediation::execute(
+        // The batch trace honours the session's SSR `query_only` mode exactly
+        // like incremental `Machine::step`: non-query dispatches are denied.
+        let report = mediation::execute_with_mode(
             session.machine.policy_ref(),
             session.machine.plans_ref(),
             session.instance,
             session.generation,
             &input.frames,
             input.limit,
+            session.machine.is_query_only(),
         );
         let Ok(count) = i32::try_from(report.observations.len()) else {
             self.output.clear();

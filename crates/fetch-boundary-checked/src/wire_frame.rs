@@ -122,6 +122,244 @@ pub open spec fn enc_command(c: Command) -> Seq<u8> {
 pub open spec fn enc_frame(f: Frame) -> Seq<u8> { enc_owner(f.caller) + enc_command(f.command) }
 
 // ---------------------------------------------------------------------------
+// Validity (encodability) predicates. Every valid value is accepted by the
+// writers and decoded back to itself (`frame_roundtrip`).
+
+pub open spec fn valid_owner(o: Owner) -> bool {
+    match o {
+        Owner::Host => true,
+        Owner::Actor { actor, instance, generation } =>
+            valid_usize(actor) && valid_usize(instance) && valid_usize(generation),
+        Owner::Adapter { grant, instance, generation, invocation } => valid_grant(grant)
+            && valid_usize(instance) && valid_usize(generation) && valid_usize(invocation),
+    }
+}
+
+pub open spec fn valid_handle(h: Handle) -> bool {
+    match h {
+        Handle::ActorApi { actor, instance, generation } =>
+            valid_usize(actor) && valid_usize(instance) && valid_usize(generation),
+        Handle::Transport { grant, instance, generation, invocation } => valid_grant(grant)
+            && valid_usize(instance) && valid_usize(generation) && valid_usize(invocation),
+        Handle::NativeFetch | Handle::BrowserGlobal | Handle::Evaluator => true,
+    }
+}
+
+pub open spec fn valid_atom(a: Atom) -> bool {
+    match a { Atom::Data => true, Atom::Callable(h) => valid_handle(h) }
+}
+
+pub open spec fn all_atoms_valid(v: Seq<Atom>) -> bool {
+    forall|i: int| 0 <= i < v.len() ==> valid_atom(#[trigger] v[i])
+}
+
+pub open spec fn valid_atoms(v: Seq<Atom>) -> bool { v.len() <= MAX_VEC_LEN && all_atoms_valid(v) }
+
+pub open spec fn all_usizes_valid(v: Seq<usize>) -> bool {
+    forall|i: int| 0 <= i < v.len() ==> valid_usize(#[trigger] v[i])
+}
+
+pub open spec fn valid_sources(v: Seq<usize>) -> bool { v.len() <= MAX_VEC_LEN && all_usizes_valid(v) }
+
+pub open spec fn valid_command(c: Command) -> bool {
+    match c {
+        Command::Enter | Command::Dispose | Command::ReplaceGeneration | Command::Ambient => true,
+        Command::Call { api, grant, declared_slot, approved_slot, arguments } => valid_usize(api)
+            && valid_grant(grant) && valid_usize(declared_slot) && valid_usize(approved_slot)
+            && valid_atoms(arguments@),
+        Command::Issue { handle, invocation, declared_slot, approved_slot, request } =>
+            valid_usize(handle) && valid_usize(invocation) && valid_usize(declared_slot)
+            && valid_usize(approved_slot) && valid_request(request_model(request)),
+        Command::Return { invocation, value } | Command::Deliver { invocation, value } =>
+            valid_usize(invocation) && valid_atoms(value@),
+        Command::Capture { sources } => valid_sources(sources@),
+        Command::Cancel { invocation } => valid_usize(invocation),
+    }
+}
+
+pub open spec fn valid_frame(f: Frame) -> bool { valid_owner(f.caller) && valid_command(f.command) }
+
+// ---------------------------------------------------------------------------
+// Spec models and spec parsers. Each executable reader is exactly its parser.
+
+pub enum CommandModel {
+    Enter,
+    Call { api: usize, grant: Grant, declared_slot: usize, approved_slot: usize, arguments: Seq<Atom> },
+    Issue { handle: usize, invocation: usize, declared_slot: usize, approved_slot: usize, request: RequestModel },
+    Return { invocation: usize, value: Seq<Atom> },
+    Deliver { invocation: usize, value: Seq<Atom> },
+    Capture { sources: Seq<usize> },
+    Cancel { invocation: usize },
+    Dispose,
+    ReplaceGeneration,
+    Ambient,
+}
+
+pub type FrameModel = (Owner, CommandModel);
+
+pub open spec fn command_model(c: Command) -> CommandModel {
+    match c {
+        Command::Enter => CommandModel::Enter,
+        Command::Call { api, grant, declared_slot, approved_slot, arguments } =>
+            CommandModel::Call { api, grant, declared_slot, approved_slot, arguments: arguments@ },
+        Command::Issue { handle, invocation, declared_slot, approved_slot, request } =>
+            CommandModel::Issue { handle, invocation, declared_slot, approved_slot,
+                request: request_model(request) },
+        Command::Return { invocation, value } => CommandModel::Return { invocation, value: value@ },
+        Command::Deliver { invocation, value } => CommandModel::Deliver { invocation, value: value@ },
+        Command::Capture { sources } => CommandModel::Capture { sources: sources@ },
+        Command::Cancel { invocation } => CommandModel::Cancel { invocation },
+        Command::Dispose => CommandModel::Dispose,
+        Command::ReplaceGeneration => CommandModel::ReplaceGeneration,
+        Command::Ambient => CommandModel::Ambient,
+    }
+}
+
+pub open spec fn frame_model(f: Frame) -> FrameModel { (f.caller, command_model(f.command)) }
+
+pub open spec fn parse_owner(s: Seq<u8>, p: int) -> Option<(Owner, int)> {
+    match parse_u8(s, p) { None => None, Some((tag, q)) =>
+        if tag == OWNER_HOST { Some((Owner::Host, q)) }
+        else if tag == OWNER_ACTOR {
+            match parse_usize(s, q) { None => None, Some((actor, q1)) =>
+            match parse_usize(s, q1) { None => None, Some((instance, q2)) =>
+            match parse_usize(s, q2) { None => None, Some((generation, e)) =>
+                Some((Owner::Actor { actor, instance, generation }, e)) }}}
+        } else if tag == OWNER_ADAPTER {
+            match parse_grant(s, q) { None => None, Some((grant, q1)) =>
+            match parse_usize(s, q1) { None => None, Some((instance, q2)) =>
+            match parse_usize(s, q2) { None => None, Some((generation, q3)) =>
+            match parse_usize(s, q3) { None => None, Some((invocation, e)) =>
+                Some((Owner::Adapter { grant, instance, generation, invocation }, e)) }}}}
+        } else { None }
+    }
+}
+
+pub open spec fn parse_handle(s: Seq<u8>, p: int) -> Option<(Handle, int)> {
+    match parse_u8(s, p) { None => None, Some((tag, q)) =>
+        if tag == HANDLE_ACTOR_API {
+            match parse_usize(s, q) { None => None, Some((actor, q1)) =>
+            match parse_usize(s, q1) { None => None, Some((instance, q2)) =>
+            match parse_usize(s, q2) { None => None, Some((generation, e)) =>
+                Some((Handle::ActorApi { actor, instance, generation }, e)) }}}
+        } else if tag == HANDLE_TRANSPORT {
+            match parse_grant(s, q) { None => None, Some((grant, q1)) =>
+            match parse_usize(s, q1) { None => None, Some((instance, q2)) =>
+            match parse_usize(s, q2) { None => None, Some((generation, q3)) =>
+            match parse_usize(s, q3) { None => None, Some((invocation, e)) =>
+                Some((Handle::Transport { grant, instance, generation, invocation }, e)) }}}}
+        } else if tag == HANDLE_NATIVE_FETCH { Some((Handle::NativeFetch, q)) }
+        else if tag == HANDLE_BROWSER_GLOBAL { Some((Handle::BrowserGlobal, q)) }
+        else if tag == HANDLE_EVALUATOR { Some((Handle::Evaluator, q)) }
+        else { None }
+    }
+}
+
+pub open spec fn parse_atom(s: Seq<u8>, p: int) -> Option<(Atom, int)> {
+    match parse_u8(s, p) { None => None, Some((tag, q)) =>
+        if tag == ATOM_DATA { Some((Atom::Data, q)) }
+        else if tag == ATOM_CALLABLE {
+            match parse_handle(s, q) { None => None, Some((h, e)) => Some((Atom::Callable(h), e)) }
+        } else { None }
+    }
+}
+
+pub open spec fn parse_atom_seq(s: Seq<u8>, p: int, n: nat) -> Option<(Seq<Atom>, int)>
+    decreases n,
+{
+    if n == 0 { Some((Seq::empty(), p)) } else {
+        match parse_atom_seq(s, p, (n - 1) as nat) {
+            Some((v, q)) => match parse_atom(s, q) {
+                Some((a, e)) => Some((v.push(a), e)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
+
+pub open spec fn parse_atoms(s: Seq<u8>, p: int) -> Option<(Seq<Atom>, int)> {
+    match parse_count(s, p, MAX_VEC_LEN) { None => None, Some((n, q)) => parse_atom_seq(s, q, n as nat) }
+}
+
+pub open spec fn parse_usize_seq(s: Seq<u8>, p: int, n: nat) -> Option<(Seq<usize>, int)>
+    decreases n,
+{
+    if n == 0 { Some((Seq::empty(), p)) } else {
+        match parse_usize_seq(s, p, (n - 1) as nat) {
+            Some((v, q)) => match parse_usize(s, q) {
+                Some((x, e)) => Some((v.push(x), e)),
+                None => None,
+            },
+            None => None,
+        }
+    }
+}
+
+pub open spec fn parse_sources(s: Seq<u8>, p: int) -> Option<(Seq<usize>, int)> {
+    match parse_count(s, p, MAX_VEC_LEN) { None => None, Some((n, q)) => parse_usize_seq(s, q, n as nat) }
+}
+
+pub open spec fn parse_call(s: Seq<u8>, q: int) -> Option<(CommandModel, int)> {
+    match parse_usize(s, q) { None => None, Some((api, q1)) =>
+    match parse_grant(s, q1) { None => None, Some((grant, q2)) =>
+    match parse_usize(s, q2) { None => None, Some((declared_slot, q3)) =>
+    match parse_usize(s, q3) { None => None, Some((approved_slot, q4)) =>
+    match parse_atoms(s, q4) { None => None, Some((arguments, e)) =>
+        Some((CommandModel::Call { api, grant, declared_slot, approved_slot, arguments }, e)) }}}}}
+}
+
+pub open spec fn parse_issue(s: Seq<u8>, q: int) -> Option<(CommandModel, int)> {
+    match parse_usize(s, q) { None => None, Some((handle, q1)) =>
+    match parse_usize(s, q1) { None => None, Some((invocation, q2)) =>
+    match parse_usize(s, q2) { None => None, Some((declared_slot, q3)) =>
+    match parse_usize(s, q3) { None => None, Some((approved_slot, q4)) =>
+    match parse_request(s, q4) { None => None, Some((request, e)) =>
+        Some((CommandModel::Issue { handle, invocation, declared_slot, approved_slot, request }, e)) }}}}}
+}
+
+pub open spec fn parse_transfer(s: Seq<u8>, q: int) -> Option<((usize, Seq<Atom>), int)> {
+    match parse_usize(s, q) { None => None, Some((invocation, q1)) =>
+    match parse_atoms(s, q1) { None => None, Some((value, e)) => Some(((invocation, value), e)) }}
+}
+
+pub open spec fn parse_command(s: Seq<u8>, p: int) -> Option<(CommandModel, int)> {
+    match parse_u8(s, p) { None => None, Some((tag, q)) =>
+        if tag == CMD_ENTER { Some((CommandModel::Enter, q)) }
+        else if tag == CMD_CALL { parse_call(s, q) }
+        else if tag == CMD_ISSUE { parse_issue(s, q) }
+        else if tag == CMD_RETURN {
+            match parse_transfer(s, q) { None => None, Some(((invocation, value), e)) =>
+                Some((CommandModel::Return { invocation, value }, e)) }
+        } else if tag == CMD_DELIVER {
+            match parse_transfer(s, q) { None => None, Some(((invocation, value), e)) =>
+                Some((CommandModel::Deliver { invocation, value }, e)) }
+        } else if tag == CMD_CAPTURE {
+            match parse_sources(s, q) { None => None, Some((sources, e)) =>
+                Some((CommandModel::Capture { sources }, e)) }
+        } else if tag == CMD_CANCEL {
+            match parse_usize(s, q) { None => None, Some((invocation, e)) =>
+                Some((CommandModel::Cancel { invocation }, e)) }
+        } else if tag == CMD_DISPOSE { Some((CommandModel::Dispose, q)) }
+        else if tag == CMD_REPLACE_GENERATION { Some((CommandModel::ReplaceGeneration, q)) }
+        else if tag == CMD_AMBIENT { Some((CommandModel::Ambient, q)) }
+        else { None }
+    }
+}
+
+pub open spec fn parse_frame(s: Seq<u8>, p: int) -> Option<(FrameModel, int)> {
+    match parse_owner(s, p) { None => None, Some((caller, q)) =>
+    match parse_command(s, q) { None => None, Some((command, e)) => Some(((caller, command), e)) }}
+}
+
+pub open spec fn parse_frame_exact(s: Seq<u8>) -> Option<FrameModel> {
+    match parse_frame(s, 0) {
+        Some((f, e)) => if e == s.len() { Some(f) } else { None },
+        None => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Small soundness helpers over the verified primitive readers.
 
 proof fn lemma_usize_decoded(s: Seq<u8>, p: int)
@@ -154,10 +392,337 @@ proof fn lemma_grant_three_usize(s: Seq<u8>, p: int, g: Grant, a: usize, b: usiz
 }
 
 // ---------------------------------------------------------------------------
+// Completeness: every valid value's canonical encoding parses back to it.
+
+proof fn lemma_three_usize_complete(s: Seq<u8>, p: int, a: usize, b: usize, c: usize)
+    requires valid_usize(a), valid_usize(b), valid_usize(c),
+        at(s, p, enc_usize(a) + (enc_usize(b) + enc_usize(c))),
+    ensures parse_usize(s, p) == Some((a, p + 4)), parse_usize(s, p + 4) == Some((b, p + 8)),
+        parse_usize(s, p + 8) == Some((c, p + 12)),
+        (enc_usize(a) + (enc_usize(b) + enc_usize(c))).len() == 12,
+{
+    lemma_split(s, p, enc_usize(a), enc_usize(b) + enc_usize(c));
+    lemma_usize_complete(s, p, a);
+    lemma_split(s, p + 4, enc_usize(b), enc_usize(c));
+    lemma_usize_complete(s, p + 4, b);
+    lemma_usize_complete(s, p + 8, c);
+}
+
+proof fn lemma_grant_three_usize_complete(s: Seq<u8>, p: int, g: Grant, a: usize, b: usize, c: usize)
+    requires valid_grant(g), valid_usize(a), valid_usize(b), valid_usize(c),
+        at(s, p, enc_grant(g) + (enc_usize(a) + (enc_usize(b) + enc_usize(c)))),
+    ensures parse_grant(s, p) == Some((g, p + 21)), parse_usize(s, p + 21) == Some((a, p + 25)),
+        parse_usize(s, p + 25) == Some((b, p + 29)), parse_usize(s, p + 29) == Some((c, p + 33)),
+        (enc_grant(g) + (enc_usize(a) + (enc_usize(b) + enc_usize(c)))).len() == 33,
+{
+    lemma_split(s, p, enc_grant(g), enc_usize(a) + (enc_usize(b) + enc_usize(c)));
+    lemma_grant_complete(s, p, g);
+    lemma_three_usize_complete(s, p + 21, a, b, c);
+}
+
+pub proof fn lemma_owner_complete(s: Seq<u8>, p: int, o: Owner)
+    requires valid_owner(o), at(s, p, enc_owner(o)),
+    ensures parse_owner(s, p) == Some((o, p + enc_owner(o).len())),
+{
+    match o {
+        Owner::Host => { lemma_at_byte(s, p, OWNER_HOST); },
+        Owner::Actor { actor, instance, generation } => {
+            let rest = enc_usize(actor) + (enc_usize(instance) + enc_usize(generation));
+            lemma_split(s, p, seq![OWNER_ACTOR], rest);
+            lemma_at_byte(s, p, OWNER_ACTOR);
+            lemma_three_usize_complete(s, p + 1, actor, instance, generation);
+        },
+        Owner::Adapter { grant, instance, generation, invocation } => {
+            let rest = enc_grant(grant) + (enc_usize(instance) + (enc_usize(generation) + enc_usize(invocation)));
+            lemma_split(s, p, seq![OWNER_ADAPTER], rest);
+            lemma_at_byte(s, p, OWNER_ADAPTER);
+            lemma_grant_three_usize_complete(s, p + 1, grant, instance, generation, invocation);
+        },
+    }
+}
+
+pub proof fn lemma_handle_complete(s: Seq<u8>, p: int, h: Handle)
+    requires valid_handle(h), at(s, p, enc_handle(h)),
+    ensures parse_handle(s, p) == Some((h, p + enc_handle(h).len())),
+{
+    match h {
+        Handle::ActorApi { actor, instance, generation } => {
+            let rest = enc_usize(actor) + (enc_usize(instance) + enc_usize(generation));
+            lemma_split(s, p, seq![HANDLE_ACTOR_API], rest);
+            lemma_at_byte(s, p, HANDLE_ACTOR_API);
+            lemma_three_usize_complete(s, p + 1, actor, instance, generation);
+        },
+        Handle::Transport { grant, instance, generation, invocation } => {
+            let rest = enc_grant(grant) + (enc_usize(instance) + (enc_usize(generation) + enc_usize(invocation)));
+            lemma_split(s, p, seq![HANDLE_TRANSPORT], rest);
+            lemma_at_byte(s, p, HANDLE_TRANSPORT);
+            lemma_grant_three_usize_complete(s, p + 1, grant, instance, generation, invocation);
+        },
+        Handle::NativeFetch => { lemma_at_byte(s, p, HANDLE_NATIVE_FETCH); },
+        Handle::BrowserGlobal => { lemma_at_byte(s, p, HANDLE_BROWSER_GLOBAL); },
+        Handle::Evaluator => { lemma_at_byte(s, p, HANDLE_EVALUATOR); },
+    }
+}
+
+pub proof fn lemma_atom_complete(s: Seq<u8>, p: int, a: Atom)
+    requires valid_atom(a), at(s, p, enc_atom(a)),
+    ensures parse_atom(s, p) == Some((a, p + enc_atom(a).len())),
+{
+    match a {
+        Atom::Data => { lemma_at_byte(s, p, ATOM_DATA); },
+        Atom::Callable(h) => {
+            lemma_split(s, p, seq![ATOM_CALLABLE], enc_handle(h));
+            lemma_at_byte(s, p, ATOM_CALLABLE);
+            lemma_handle_complete(s, p + 1, h);
+        },
+    }
+}
+
+proof fn lemma_atom_seq_none(s: Seq<u8>, p: int, k: nat, n: nat)
+    requires k <= n, parse_atom_seq(s, p, k) is None,
+    ensures parse_atom_seq(s, p, n) is None,
+    decreases n,
+{
+    if n > k { lemma_atom_seq_none(s, p, k, (n - 1) as nat); }
+}
+
+proof fn lemma_atom_seq_complete(s: Seq<u8>, p: int, v: Seq<Atom>)
+    requires all_atoms_valid(v), at(s, p, enc_atom_seq(v)),
+    ensures parse_atom_seq(s, p, v.len()) == Some((v, p + enc_atom_seq(v).len())),
+    decreases v.len(),
+{
+    if v.len() > 0 {
+        let init = v.drop_last();
+        lemma_split(s, p, enc_atom_seq(init), enc_atom(v.last()));
+        assert(all_atoms_valid(init)) by {
+            assert forall|i: int| 0 <= i < init.len() implies valid_atom(#[trigger] init[i]) by {
+                assert(init[i] == v[i]);
+            }
+        }
+        lemma_atom_seq_complete(s, p, init);
+        assert(valid_atom(v[v.len() - 1]));
+        lemma_atom_complete(s, p + enc_atom_seq(init).len(), v.last());
+        assert(init.push(v.last()) =~= v);
+    } else {
+        assert(v =~= Seq::<Atom>::empty());
+    }
+}
+
+pub proof fn lemma_atoms_complete(s: Seq<u8>, p: int, v: Seq<Atom>)
+    requires valid_atoms(v), at(s, p, enc_atoms(v)),
+    ensures parse_atoms(s, p) == Some((v, p + enc_atoms(v).len())),
+{
+    lemma_split(s, p, enc_usize(v.len() as usize), enc_atom_seq(v));
+    lemma_usize_complete(s, p, v.len() as usize);
+    lemma_atom_seq_complete(s, p + 4, v);
+}
+
+proof fn lemma_usize_seq_none(s: Seq<u8>, p: int, k: nat, n: nat)
+    requires k <= n, parse_usize_seq(s, p, k) is None,
+    ensures parse_usize_seq(s, p, n) is None,
+    decreases n,
+{
+    if n > k { lemma_usize_seq_none(s, p, k, (n - 1) as nat); }
+}
+
+proof fn lemma_usize_seq_complete(s: Seq<u8>, p: int, v: Seq<usize>)
+    requires all_usizes_valid(v), at(s, p, enc_usize_seq(v)),
+    ensures parse_usize_seq(s, p, v.len()) == Some((v, p + enc_usize_seq(v).len())),
+    decreases v.len(),
+{
+    if v.len() > 0 {
+        let init = v.drop_last();
+        lemma_split(s, p, enc_usize_seq(init), enc_usize(v.last()));
+        assert(all_usizes_valid(init)) by {
+            assert forall|i: int| 0 <= i < init.len() implies valid_usize(#[trigger] init[i]) by {
+                assert(init[i] == v[i]);
+            }
+        }
+        lemma_usize_seq_complete(s, p, init);
+        assert(valid_usize(v[v.len() - 1]));
+        lemma_usize_complete(s, p + enc_usize_seq(init).len(), v.last());
+        assert(init.push(v.last()) =~= v);
+    } else {
+        assert(v =~= Seq::<usize>::empty());
+    }
+}
+
+pub proof fn lemma_sources_complete(s: Seq<u8>, p: int, v: Seq<usize>)
+    requires valid_sources(v), at(s, p, enc_sources(v)),
+    ensures parse_sources(s, p) == Some((v, p + enc_sources(v).len())),
+{
+    lemma_split(s, p, enc_usize(v.len() as usize), enc_usize_seq(v));
+    lemma_usize_complete(s, p, v.len() as usize);
+    lemma_usize_seq_complete(s, p + 4, v);
+}
+
+proof fn lemma_call_complete(s: Seq<u8>, q: int, api: usize, grant: Grant, declared_slot: usize,
+    approved_slot: usize, arguments: Seq<Atom>)
+    requires valid_usize(api), valid_grant(grant), valid_usize(declared_slot), valid_usize(approved_slot),
+        valid_atoms(arguments),
+        at(s, q, enc_call_payload(api, grant, declared_slot, approved_slot, arguments)),
+    ensures parse_call(s, q) == Some((CommandModel::Call { api, grant, declared_slot, approved_slot, arguments },
+        q + enc_call_payload(api, grant, declared_slot, approved_slot, arguments).len())),
+{
+    let args = enc_atoms(arguments);
+    lemma_split(s, q, enc_usize(api), enc_grant(grant)
+        + (enc_usize(declared_slot) + (enc_usize(approved_slot) + args)));
+    lemma_usize_complete(s, q, api);
+    lemma_split(s, q + 4, enc_grant(grant), enc_usize(declared_slot) + (enc_usize(approved_slot) + args));
+    lemma_grant_complete(s, q + 4, grant);
+    lemma_split(s, q + 25, enc_usize(declared_slot), enc_usize(approved_slot) + args);
+    lemma_usize_complete(s, q + 25, declared_slot);
+    lemma_split(s, q + 29, enc_usize(approved_slot), args);
+    lemma_usize_complete(s, q + 29, approved_slot);
+    lemma_atoms_complete(s, q + 33, arguments);
+}
+
+proof fn lemma_issue_complete(s: Seq<u8>, q: int, handle: usize, invocation: usize, declared_slot: usize,
+    approved_slot: usize, request: RequestModel)
+    requires valid_usize(handle), valid_usize(invocation), valid_usize(declared_slot),
+        valid_usize(approved_slot), valid_request(request),
+        at(s, q, enc_issue_payload(handle, invocation, declared_slot, approved_slot, request)),
+    ensures parse_issue(s, q) == Some((CommandModel::Issue { handle, invocation, declared_slot, approved_slot, request },
+        q + enc_issue_payload(handle, invocation, declared_slot, approved_slot, request).len())),
+{
+    let req = enc_request(request);
+    lemma_split(s, q, enc_usize(handle), enc_usize(invocation)
+        + (enc_usize(declared_slot) + (enc_usize(approved_slot) + req)));
+    lemma_usize_complete(s, q, handle);
+    lemma_split(s, q + 4, enc_usize(invocation), enc_usize(declared_slot) + (enc_usize(approved_slot) + req));
+    lemma_usize_complete(s, q + 4, invocation);
+    lemma_split(s, q + 8, enc_usize(declared_slot), enc_usize(approved_slot) + req);
+    lemma_usize_complete(s, q + 8, declared_slot);
+    lemma_split(s, q + 12, enc_usize(approved_slot), req);
+    lemma_usize_complete(s, q + 12, approved_slot);
+    lemma_request_complete(s, q + 16, request);
+}
+
+proof fn lemma_transfer_complete(s: Seq<u8>, q: int, invocation: usize, value: Seq<Atom>)
+    requires valid_usize(invocation), valid_atoms(value), at(s, q, enc_transfer_payload(invocation, value)),
+    ensures parse_transfer(s, q) == Some(((invocation, value), q + enc_transfer_payload(invocation, value).len())),
+{
+    lemma_split(s, q, enc_usize(invocation), enc_atoms(value));
+    lemma_usize_complete(s, q, invocation);
+    lemma_atoms_complete(s, q + 4, value);
+}
+
+pub proof fn lemma_command_complete(s: Seq<u8>, p: int, c: Command)
+    requires valid_command(c), at(s, p, enc_command(c)),
+    ensures parse_command(s, p) == Some((command_model(c), p + enc_command(c).len())),
+{
+    if c is Call || c is Issue {
+        lemma_payload_command_complete(s, p, c);
+    } else if c is Return || c is Deliver {
+        lemma_transfer_command_complete(s, p, c);
+    } else {
+        lemma_scalar_command_complete(s, p, c);
+    }
+}
+
+proof fn lemma_payload_command_complete(s: Seq<u8>, p: int, c: Command)
+    requires c is Call || c is Issue, valid_command(c), at(s, p, enc_command(c)),
+    ensures parse_command(s, p) == Some((command_model(c), p + enc_command(c).len())),
+{
+    match c {
+        Command::Call { api, grant, declared_slot, approved_slot, arguments } => {
+            let payload = enc_call_payload(api, grant, declared_slot, approved_slot, arguments@);
+            lemma_split(s, p, seq![CMD_CALL], payload);
+            lemma_at_byte(s, p, CMD_CALL);
+            lemma_call_complete(s, p + 1, api, grant, declared_slot, approved_slot, arguments@);
+        },
+        Command::Issue { handle, invocation, declared_slot, approved_slot, request } => {
+            let payload = enc_issue_payload(handle, invocation, declared_slot, approved_slot, request_model(request));
+            lemma_split(s, p, seq![CMD_ISSUE], payload);
+            lemma_at_byte(s, p, CMD_ISSUE);
+            lemma_issue_complete(s, p + 1, handle, invocation, declared_slot, approved_slot, request_model(request));
+        },
+        _ => {},
+    }
+}
+
+proof fn lemma_transfer_command_complete(s: Seq<u8>, p: int, c: Command)
+    requires c is Return || c is Deliver, valid_command(c), at(s, p, enc_command(c)),
+    ensures parse_command(s, p) == Some((command_model(c), p + enc_command(c).len())),
+{
+    match c {
+        Command::Return { invocation, value } => {
+            lemma_split(s, p, seq![CMD_RETURN], enc_transfer_payload(invocation, value@));
+            lemma_at_byte(s, p, CMD_RETURN);
+            lemma_transfer_complete(s, p + 1, invocation, value@);
+        },
+        Command::Deliver { invocation, value } => {
+            lemma_split(s, p, seq![CMD_DELIVER], enc_transfer_payload(invocation, value@));
+            lemma_at_byte(s, p, CMD_DELIVER);
+            lemma_transfer_complete(s, p + 1, invocation, value@);
+        },
+        _ => {},
+    }
+}
+
+proof fn lemma_scalar_command_complete(s: Seq<u8>, p: int, c: Command)
+    requires !(c is Call || c is Issue || c is Return || c is Deliver), valid_command(c),
+        at(s, p, enc_command(c)),
+    ensures parse_command(s, p) == Some((command_model(c), p + enc_command(c).len())),
+{
+    match c {
+        Command::Enter => { lemma_at_byte(s, p, CMD_ENTER); },
+        Command::Capture { sources } => {
+            lemma_split(s, p, seq![CMD_CAPTURE], enc_sources(sources@));
+            lemma_at_byte(s, p, CMD_CAPTURE);
+            lemma_sources_complete(s, p + 1, sources@);
+        },
+        Command::Cancel { invocation } => {
+            lemma_split(s, p, seq![CMD_CANCEL], enc_usize(invocation));
+            lemma_at_byte(s, p, CMD_CANCEL);
+            lemma_usize_complete(s, p + 1, invocation);
+        },
+        Command::Dispose => { lemma_at_byte(s, p, CMD_DISPOSE); },
+        Command::ReplaceGeneration => { lemma_at_byte(s, p, CMD_REPLACE_GENERATION); },
+        Command::Ambient => { lemma_at_byte(s, p, CMD_AMBIENT); },
+        _ => {},
+    }
+}
+
+pub proof fn lemma_frame_complete(s: Seq<u8>, p: int, f: Frame)
+    requires valid_frame(f), at(s, p, enc_frame(f)),
+    ensures parse_frame(s, p) == Some((frame_model(f), p + enc_frame(f).len())),
+{
+    lemma_split(s, p, enc_owner(f.caller), enc_command(f.command));
+    lemma_owner_complete(s, p, f.caller);
+    lemma_command_complete(s, p + enc_owner(f.caller).len(), f.command);
+}
+
+/// FM-05 exact round-trip theorem for broker frames: the canonical encoding of
+/// every valid frame decodes to exactly that frame (as a model).
+pub proof fn frame_roundtrip(f: Frame)
+    requires valid_frame(f),
+    ensures parse_frame_exact(enc_frame(f)) == Some(frame_model(f)),
+{
+    let s = enc_frame(f);
+    assert(s.subrange(0, s.len() as int) =~= s);
+    lemma_frame_complete(s, 0, f);
+}
+
+/// FM-05 trailing-byte rejection theorem for broker frames.
+pub proof fn frame_trailing_rejected(f: Frame, extra: Seq<u8>)
+    requires valid_frame(f), extra.len() > 0,
+    ensures parse_frame_exact(enc_frame(f) + extra) is None,
+{
+    let s = enc_frame(f) + extra;
+    assert(s.subrange(0, enc_frame(f).len() as int) =~= enc_frame(f));
+    lemma_frame_complete(s, 0, f);
+}
+
+// ---------------------------------------------------------------------------
 // Owner / Handle / Atom readers.
 
 pub fn read_owner(bytes: &[u8], pos: usize) -> (r: Result<(Owner, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, pos as int, r->Ok_0.1 as int, enc_owner(r->Ok_0.0)),
+        match r {
+            Ok((v, e)) => parse_owner(bytes@, pos as int) == Some((v, e as int)),
+            Err(_) => parse_owner(bytes@, pos as int) is None,
+        },
 {
     let (tag, q) = match read_u8(bytes, pos) { Ok(x) => x, Err(c) => { return Err(c); } };
     proof { lemma_byte_at(bytes@, pos as int); }
@@ -189,6 +754,10 @@ pub fn read_owner(bytes: &[u8], pos: usize) -> (r: Result<(Owner, usize), i32>)
 
 pub fn read_handle(bytes: &[u8], pos: usize) -> (r: Result<(Handle, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, pos as int, r->Ok_0.1 as int, enc_handle(r->Ok_0.0)),
+        match r {
+            Ok((v, e)) => parse_handle(bytes@, pos as int) == Some((v, e as int)),
+            Err(_) => parse_handle(bytes@, pos as int) is None,
+        },
 {
     let (tag, q) = match read_u8(bytes, pos) { Ok(x) => x, Err(c) => { return Err(c); } };
     proof { lemma_byte_at(bytes@, pos as int); }
@@ -222,6 +791,10 @@ pub fn read_handle(bytes: &[u8], pos: usize) -> (r: Result<(Handle, usize), i32>
 
 pub fn read_atom(bytes: &[u8], pos: usize) -> (r: Result<(Atom, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, pos as int, r->Ok_0.1 as int, enc_atom(r->Ok_0.0)),
+        match r {
+            Ok((v, e)) => parse_atom(bytes@, pos as int) == Some((v, e as int)),
+            Err(_) => parse_atom(bytes@, pos as int) is None,
+        },
 {
     let (tag, q) = match read_u8(bytes, pos) { Ok(x) => x, Err(c) => { return Err(c); } };
     proof { lemma_byte_at(bytes@, pos as int); }
@@ -237,6 +810,10 @@ pub fn read_atom(bytes: &[u8], pos: usize) -> (r: Result<(Atom, usize), i32>)
 pub fn read_atoms(bytes: &[u8], pos: usize) -> (r: Result<(Vec<Atom>, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, pos as int, r->Ok_0.1 as int, enc_atoms(r->Ok_0.0@))
         && r->Ok_0.0@.len() <= MAX_VEC_LEN,
+        match r {
+            Ok((v, e)) => parse_atoms(bytes@, pos as int) == Some((v@, e as int)),
+            Err(_) => parse_atoms(bytes@, pos as int) is None,
+        },
 {
     let (count, start) = match read_count(bytes, pos, MAX_VEC_LEN) { Ok(x) => x, Err(c) => { return Err(c); } };
     proof {
@@ -249,9 +826,17 @@ pub fn read_atoms(bytes: &[u8], pos: usize) -> (r: Result<(Vec<Atom>, usize), i3
     while i < count
         invariant i <= count, count <= MAX_VEC_LEN, atoms@.len() == i, start == pos + 4,
             decoded(bytes@, start as int, cur as int, enc_atom_seq(atoms@)),
+            parse_count(bytes@, pos as int, MAX_VEC_LEN) == Some((count, start as int)),
+            parse_atom_seq(bytes@, start as int, i as nat) == Some((atoms@, cur as int)),
         decreases count - i,
     {
-        let (atom, next) = match read_atom(bytes, cur) { Ok(x) => x, Err(c) => { return Err(c); } };
+        let (atom, next) = match read_atom(bytes, cur) {
+            Ok(x) => x,
+            Err(c) => {
+                proof { lemma_atom_seq_none(bytes@, start as int, (i + 1) as nat, count as nat); }
+                return Err(c);
+            },
+        };
         let ghost before = atoms@;
         atoms.push(atom);
         proof {
@@ -267,6 +852,10 @@ pub fn read_atoms(bytes: &[u8], pos: usize) -> (r: Result<(Vec<Atom>, usize), i3
 
 fn read_sources(bytes: &[u8], pos: usize) -> (r: Result<(Vec<usize>, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, pos as int, r->Ok_0.1 as int, enc_sources(r->Ok_0.0@)),
+        match r {
+            Ok((v, e)) => parse_sources(bytes@, pos as int) == Some((v@, e as int)),
+            Err(_) => parse_sources(bytes@, pos as int) is None,
+        },
 {
     let (count, start) = match read_count(bytes, pos, MAX_VEC_LEN) { Ok(x) => x, Err(c) => { return Err(c); } };
     proof {
@@ -279,9 +868,17 @@ fn read_sources(bytes: &[u8], pos: usize) -> (r: Result<(Vec<usize>, usize), i32
     while i < count
         invariant i <= count, count <= MAX_VEC_LEN, sources@.len() == i, start == pos + 4,
             decoded(bytes@, start as int, cur as int, enc_usize_seq(sources@)),
+            parse_count(bytes@, pos as int, MAX_VEC_LEN) == Some((count, start as int)),
+            parse_usize_seq(bytes@, start as int, i as nat) == Some((sources@, cur as int)),
         decreases count - i,
     {
-        let (source, next) = match read_usize(bytes, cur) { Ok(x) => x, Err(c) => { return Err(c); } };
+        let (source, next) = match read_usize(bytes, cur) {
+            Ok(x) => x,
+            Err(c) => {
+                proof { lemma_usize_seq_none(bytes@, start as int, (i + 1) as nat, count as nat); }
+                return Err(c);
+            },
+        };
         let ghost before = sources@;
         sources.push(source);
         proof {
@@ -306,6 +903,10 @@ fn read_call(bytes: &[u8], q: usize) -> (r: Result<(Command, usize), i32>)
                 enc_call_payload(api, grant, declared_slot, approved_slot, arguments@)),
         _ => false,
     },
+        match r {
+            Ok((c, e)) => parse_call(bytes@, q as int) == Some((command_model(c), e as int)),
+            Err(_) => parse_call(bytes@, q as int) is None,
+        },
 {
     let (api, q1) = match read_usize(bytes, q) { Ok(x) => x, Err(c) => { return Err(c); } };
     let (grant, q2) = match read_grant(bytes, q1) { Ok(x) => x, Err(c) => { return Err(c); } };
@@ -335,6 +936,10 @@ fn read_issue(bytes: &[u8], q: usize) -> (r: Result<(Command, usize), i32>)
                 enc_issue_payload(handle, invocation, declared_slot, approved_slot, request_model(request))),
         _ => false,
     },
+        match r {
+            Ok((c, e)) => parse_issue(bytes@, q as int) == Some((command_model(c), e as int)),
+            Err(_) => parse_issue(bytes@, q as int) is None,
+        },
 {
     let (handle, q1) = match read_usize(bytes, q) { Ok(x) => x, Err(c) => { return Err(c); } };
     let (invocation, q2) = match read_usize(bytes, q1) { Ok(x) => x, Err(c) => { return Err(c); } };
@@ -361,6 +966,10 @@ fn read_issue(bytes: &[u8], q: usize) -> (r: Result<(Command, usize), i32>)
 fn read_transfer(bytes: &[u8], q: usize) -> (r: Result<(usize, Vec<Atom>, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, q as int, r->Ok_0.2 as int,
         enc_transfer_payload(r->Ok_0.0, r->Ok_0.1@)),
+        match r {
+            Ok((invocation, value, e)) => parse_transfer(bytes@, q as int) == Some(((invocation, value@), e as int)),
+            Err(_) => parse_transfer(bytes@, q as int) is None,
+        },
 {
     let (invocation, q1) = match read_usize(bytes, q) { Ok(x) => x, Err(c) => { return Err(c); } };
     let (value, e) = match read_atoms(bytes, q1) { Ok(x) => x, Err(c) => { return Err(c); } };
@@ -373,6 +982,10 @@ fn read_transfer(bytes: &[u8], q: usize) -> (r: Result<(usize, Vec<Atom>, usize)
 
 pub fn read_command(bytes: &[u8], pos: usize) -> (r: Result<(Command, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, pos as int, r->Ok_0.1 as int, enc_command(r->Ok_0.0)),
+        match r {
+            Ok((c, e)) => parse_command(bytes@, pos as int) == Some((command_model(c), e as int)),
+            Err(_) => parse_command(bytes@, pos as int) is None,
+        },
 {
     let (tag, q) = match read_u8(bytes, pos) { Ok(x) => x, Err(c) => { return Err(c); } };
     proof { lemma_byte_at(bytes@, pos as int); }
@@ -429,6 +1042,10 @@ pub fn read_command(bytes: &[u8], pos: usize) -> (r: Result<(Command, usize), i3
 
 pub fn read_frame(bytes: &[u8], pos: usize) -> (r: Result<(Frame, usize), i32>)
     ensures r is Ok ==> decoded(bytes@, pos as int, r->Ok_0.1 as int, enc_frame(r->Ok_0.0)),
+        match r {
+            Ok((f, e)) => parse_frame(bytes@, pos as int) == Some((frame_model(f), e as int)),
+            Err(_) => parse_frame(bytes@, pos as int) is None,
+        },
 {
     let (caller, q) = match read_owner(bytes, pos) { Ok(x) => x, Err(c) => { return Err(c); } };
     let (command, e) = match read_command(bytes, q) { Ok(x) => x, Err(c) => { return Err(c); } };
@@ -437,21 +1054,37 @@ pub fn read_frame(bytes: &[u8], pos: usize) -> (r: Result<(Frame, usize), i32>)
 }
 
 /// Exact frame decoder: any trailing byte rejects; every accepted input is the
-/// canonical encoding of the returned frame.
+/// canonical encoding of the returned frame, and (completeness) the canonical
+/// encoding of every valid frame is accepted and decodes back to that frame.
 pub fn decode_frame(bytes: &[u8]) -> (r: Result<Frame, i32>)
     ensures r is Ok ==> bytes@ == enc_frame(r->Ok_0),
+        match r {
+            Ok(f) => parse_frame_exact(bytes@) == Some(frame_model(f)),
+            Err(_) => parse_frame_exact(bytes@) is None,
+        },
+        forall|f: Frame| valid_frame(f) && #[trigger] enc_frame(f) == bytes@ ==>
+            r is Ok && frame_model(r->Ok_0) == frame_model(f),
 {
-    let (frame, end) = match read_frame(bytes, 0) { Ok(x) => x, Err(c) => { return Err(c); } };
-    match finish(end, bytes.len()) { Ok(()) => {}, Err(c) => { return Err(c); } }
-    proof { assert(bytes@.subrange(0, bytes@.len() as int) =~= bytes@); }
-    Ok(frame)
+    let r = match read_frame(bytes, 0) {
+        Ok((frame, end)) => match finish(end, bytes.len()) { Ok(()) => Ok(frame), Err(c) => Err(c) },
+        Err(c) => Err(c),
+    };
+    proof {
+        assert(bytes@.subrange(0, bytes@.len() as int) =~= bytes@);
+        assert forall|f: Frame| valid_frame(f) && #[trigger] enc_frame(f) == bytes@
+            implies r is Ok && frame_model(r->Ok_0) == frame_model(f) by {
+            lemma_frame_complete(bytes@, 0, f);
+        }
+    }
+    r
 }
 
 // ---------------------------------------------------------------------------
 // Frame writers (each rolls back on refusal).
 
 pub fn write_owner(out: &mut Vec<u8>, o: Owner) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@ + enc_owner(o),
+    ensures valid_owner(o) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_owner(o),
         r is Err ==> final(out)@ == old(out)@,
 {
     let start = out.len();
@@ -483,7 +1116,8 @@ pub fn write_owner(out: &mut Vec<u8>, o: Owner) -> (r: Result<(), i32>)
 }
 
 pub fn write_handle(out: &mut Vec<u8>, h: Handle) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@ + enc_handle(h),
+    ensures valid_handle(h) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_handle(h),
         r is Err ==> final(out)@ == old(out)@,
 {
     let start = out.len();
@@ -517,7 +1151,8 @@ pub fn write_handle(out: &mut Vec<u8>, h: Handle) -> (r: Result<(), i32>)
 }
 
 pub fn write_atom(out: &mut Vec<u8>, a: Atom) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@ + enc_atom(a),
+    ensures valid_atom(a) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_atom(a),
         r is Err ==> final(out)@ == old(out)@,
 {
     match a {
@@ -536,7 +1171,8 @@ pub fn write_atom(out: &mut Vec<u8>, a: Atom) -> (r: Result<(), i32>)
 }
 
 pub fn write_atoms(out: &mut Vec<u8>, atoms: &[Atom]) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@ + enc_atoms(atoms@),
+    ensures valid_atoms(atoms@) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_atoms(atoms@),
         r is Err ==> final(out)@ == old(out)@,
 {
     let start = out.len();
@@ -552,7 +1188,12 @@ pub fn write_atoms(out: &mut Vec<u8>, atoms: &[Atom]) -> (r: Result<(), i32>)
     {
         match write_atom(out, atoms[i]) {
             Ok(()) => {},
-            Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } return Err(c); },
+            Err(c) => {
+                proof { assert(valid_atoms(atoms@) ==> valid_atom(atoms@[i as int])); }
+                out.truncate(start);
+                proof { assert(final(out)@ =~= old(out)@); }
+                return Err(c);
+            },
         }
         proof {
             assert(atoms@.take(i + 1).drop_last() =~= atoms@.take(i as int));
@@ -568,7 +1209,8 @@ pub fn write_atoms(out: &mut Vec<u8>, atoms: &[Atom]) -> (r: Result<(), i32>)
 }
 
 fn write_sources(out: &mut Vec<u8>, sources: &[usize]) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@ + enc_sources(sources@),
+    ensures valid_sources(sources@) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_sources(sources@),
         r is Err ==> final(out)@ == old(out)@,
 {
     let start = out.len();
@@ -584,7 +1226,12 @@ fn write_sources(out: &mut Vec<u8>, sources: &[usize]) -> (r: Result<(), i32>)
     {
         match write_usize(out, sources[i]) {
             Ok(()) => {},
-            Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } return Err(c); },
+            Err(c) => {
+                proof { assert(valid_sources(sources@) ==> valid_usize(sources@[i as int])); }
+                out.truncate(start);
+                proof { assert(final(out)@ =~= old(out)@); }
+                return Err(c);
+            },
         }
         proof {
             assert(sources@.take(i + 1).drop_last() =~= sources@.take(i as int));
@@ -601,7 +1248,9 @@ fn write_sources(out: &mut Vec<u8>, sources: &[usize]) -> (r: Result<(), i32>)
 
 fn write_call(out: &mut Vec<u8>, api: usize, grant: Grant, declared_slot: usize, approved_slot: usize,
     arguments: &[Atom]) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@
+    ensures valid_usize(api) && valid_grant(grant) && valid_usize(declared_slot) && valid_usize(approved_slot)
+            && valid_atoms(arguments@) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@
             + enc_call_payload(api, grant, declared_slot, approved_slot, arguments@),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -625,7 +1274,9 @@ fn write_call(out: &mut Vec<u8>, api: usize, grant: Grant, declared_slot: usize,
 
 fn write_issue(out: &mut Vec<u8>, handle: usize, invocation: usize, declared_slot: usize,
     approved_slot: usize, request: &crate::dispatch::Request) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@
+    ensures valid_usize(handle) && valid_usize(invocation) && valid_usize(declared_slot)
+            && valid_usize(approved_slot) && valid_request(request_model(*request)) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@
             + enc_issue_payload(handle, invocation, declared_slot, approved_slot, request_model(*request)),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -650,16 +1301,25 @@ fn write_issue(out: &mut Vec<u8>, handle: usize, invocation: usize, declared_slo
 }
 
 pub fn write_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
+    ensures valid_command(*command) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
+        r is Err ==> final(out)@ == old(out)@,
+{
+    match command {
+        Command::Call { .. } | Command::Issue { .. } => write_payload_command(out, command),
+        Command::Return { .. } | Command::Deliver { .. } => write_transfer_command(out, command),
+        _ => write_scalar_command(out, command),
+    }
+}
+
+fn write_payload_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
+    requires (*command) is Call || (*command) is Issue,
+    ensures valid_command(*command) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
         r is Err ==> final(out)@ == old(out)@,
 {
     let start = out.len();
     match command {
-        Command::Enter => {
-            write_u8(out, CMD_ENTER);
-            proof { assert(final(out)@ =~= old(out)@ + enc_command(*command)); }
-            Ok(())
-        },
         Command::Call { api, grant, declared_slot, approved_slot, arguments } => {
             write_u8(out, CMD_CALL);
             match write_call(out, *api, *grant, *declared_slot, *approved_slot, arguments.as_slice()) {
@@ -674,23 +1334,63 @@ pub fn write_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32
                 Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } Err(c) },
             }
         },
+        _ => Err(ERR_INVALID_TAG),
+    }
+}
+
+fn write_transfer(out: &mut Vec<u8>, invocation: usize, value: &[Atom]) -> (r: Result<(), i32>)
+    ensures valid_usize(invocation) && valid_atoms(value@) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_transfer_payload(invocation, value@),
+        r is Err ==> final(out)@ == old(out)@,
+{
+    let start = out.len();
+    match write_usize(out, invocation) { Ok(()) => {}, Err(c) => { return Err(c); } }
+    match write_atoms(out, value) {
+        Ok(()) => {},
+        Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } return Err(c); },
+    }
+    proof { assert(final(out)@ =~= old(out)@ + enc_transfer_payload(invocation, value@)); }
+    Ok(())
+}
+
+fn write_transfer_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
+    requires (*command) is Return || (*command) is Deliver,
+    ensures valid_command(*command) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
+        r is Err ==> final(out)@ == old(out)@,
+{
+    let start = out.len();
+    match command {
         Command::Return { invocation, value } => {
-            if *invocation as u64 > 0xffff_ffffu64 { return Err(ERR_LIMIT_EXCEEDED); }
             write_u8(out, CMD_RETURN);
-            let _ = write_usize(out, *invocation);
-            match write_atoms(out, value.as_slice()) {
+            match write_transfer(out, *invocation, value.as_slice()) {
                 Ok(()) => { proof { assert(final(out)@ =~= old(out)@ + enc_command(*command)); } Ok(()) },
                 Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } Err(c) },
             }
         },
         Command::Deliver { invocation, value } => {
-            if *invocation as u64 > 0xffff_ffffu64 { return Err(ERR_LIMIT_EXCEEDED); }
             write_u8(out, CMD_DELIVER);
-            let _ = write_usize(out, *invocation);
-            match write_atoms(out, value.as_slice()) {
+            match write_transfer(out, *invocation, value.as_slice()) {
                 Ok(()) => { proof { assert(final(out)@ =~= old(out)@ + enc_command(*command)); } Ok(()) },
                 Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } Err(c) },
             }
+        },
+        _ => Err(ERR_INVALID_TAG),
+    }
+}
+
+fn write_scalar_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
+    requires !((*command) is Call || (*command) is Issue || (*command) is Return || (*command) is Deliver),
+    ensures valid_command(*command) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
+        r is Err ==> final(out)@ == old(out)@,
+{
+    let start = out.len();
+    match command {
+        Command::Enter => {
+            write_u8(out, CMD_ENTER);
+            proof { assert(final(out)@ =~= old(out)@ + enc_command(*command)); }
+            Ok(())
         },
         Command::Capture { sources } => {
             write_u8(out, CMD_CAPTURE);
@@ -721,11 +1421,13 @@ pub fn write_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32
             proof { assert(final(out)@ =~= old(out)@ + enc_command(*command)); }
             Ok(())
         },
+        _ => Err(ERR_INVALID_TAG),
     }
 }
 
 pub fn write_frame(out: &mut Vec<u8>, frame: &Frame) -> (r: Result<(), i32>)
-    ensures r is Ok ==> final(out)@ == old(out)@ + enc_frame(*frame),
+    ensures valid_frame(*frame) ==> r is Ok,
+        r is Ok ==> final(out)@ == old(out)@ + enc_frame(*frame),
         r is Err ==> final(out)@ == old(out)@,
 {
     let start = out.len();

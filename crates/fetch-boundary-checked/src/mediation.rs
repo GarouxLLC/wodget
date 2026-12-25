@@ -1,7 +1,7 @@
 //! Executable finite-trace reference machine. Context is the physical caller
 //! supplied by the host scheduler, not an actor-provided request member (F-A3).
-//! `execute` and `Machine` are the public execution entries; no caller supplies
-//! internal machine state.
+//! `execute`, `execute_with_mode` and `Machine` are the public execution
+//! entries; no caller supplies internal machine state.
 use crate::authority::{self, Atom, Handle, Owner};
 use crate::dispatch::{self, Invocation, Plan, Request};
 use crate::effect_plan::{self, Grant, Policy};
@@ -693,6 +693,7 @@ impl Machine {
 
 /// Arbitrary finite input trace, no caller preconditions. Budget failure stops
 /// with an explicit incomplete result; no later dispatch is silently executed.
+/// Equivalent to `execute_with_mode(..., false)`.
 pub fn execute(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: usize,
     frames: &Vec<Frame>, limit: usize) -> (report: Report)
     ensures trace_mediated(policy, plans, frames, report.observations@),
@@ -700,19 +701,35 @@ pub fn execute(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: 
         forall|i: int| #![trigger report.values@[i]] 0 <= i < report.values@.len() ==>
             authority::confined(policy, report.values@[i].owner, report.values@[i].atoms@),
 {
+    execute_with_mode(policy, plans, instance, generation, frames, limit, false)
+}
+
+/// `execute` plus the SSR `query_only` mode: with `query_only`, every
+/// `Observation::Dispatch` in the report carries a query (kind 0) grant.
+pub fn execute_with_mode(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: usize,
+    frames: &Vec<Frame>, work_limit: usize, query_only: bool) -> (report: Report)
+    ensures trace_mediated(policy, plans, frames, report.observations@),
+        report.complete ==> report.observations@.len() == frames@.len(),
+        forall|i: int| #![trigger report.values@[i]] 0 <= i < report.values@.len() ==>
+            authority::confined(policy, report.values@[i].owner, report.values@[i].atoms@),
+        query_only ==> forall|i: int| 0 <= i < report.observations@.len() ==>
+            query_dispatch(#[trigger] report.observations@[i]),
+{
     let mut state = State { instance, generation, alive:true, calls:Vec::new(),
         slots:Vec::new(), step_count:0, history:Ghost(Seq::empty()) };
     let mut observations: Vec<Observation> = Vec::new();
-    let mut work = limit;
+    let mut work = work_limit;
     while observations.len() < frames.len()
         invariant observations.len() <= frames.len(), state_safe(policy, &state),
             observations@ == state.history@,
             trace_mediated(policy, plans, frames, state.history@),
+            query_only ==> forall|i: int| 0 <= i < state.history@.len() ==>
+                query_dispatch(#[trigger] state.history@[i]),
         decreases frames.len() - observations.len(),
     {
         let index = observations.len();
         let ghost before = state.history@;
-        let result = step(policy, plans, &mut state, &frames[index], &mut work, false);
+        let result = step(policy, plans, &mut state, &frames[index], &mut work, query_only);
         observations.push(result);
         proof {
             assert(observations@ =~= state.history@);
@@ -723,6 +740,12 @@ pub fn execute(policy: &Policy, plans: &Vec<Plan>, instance: usize, generation: 
                     assert(mediated(policy, plans, &frames@[i], before[i], before.take(i)));
                 } else {
                     assert(state.history@.take(i) =~= before);
+                }
+            }
+            if query_only {
+                assert forall|i: int| 0 <= i < state.history@.len() implies
+                    query_dispatch(#[trigger] state.history@[i]) by {
+                    if i < before.len() { assert(state.history@[i] == before[i]); }
                 }
             }
         }

@@ -22,7 +22,9 @@
     "admit_dispatch",
     "admit_dispatch_with_mode",
     "check_trust_mode",
+    "check_credential_non_override",
     "execute",
+    "execute_with_mode",
     "finite_trace_mediation",
     "finite_trace_transfer",
     "chunk",
@@ -45,12 +47,15 @@
     "unissuable_local_plan",
     "unissuable_plan_unsatisfiable",
     "decode_frame",
+    "frame_roundtrip",
+    "frame_trailing_rejected",
     "step_wire"
   ],
   "limitations": [
     "Not a release acceptance report",
     "Compiler conversion/lowering and JavaScript/WASM shell refinement remain unproved",
-    "Only effect_plan::check_plan is production-executed in the compiler and Machine::step is compiled into fetch_broker_wasm.wasm; dispatch/authority/trace remain reference semantics conditional on F-A1..F-A6 or W-A1..W-A5",
+    "Production-executed verified code: effect_plan::check_plan in compiler admission; Machine::step, wire_core, wire_frame (decode_frame/step_wire) and the SSR query_only mode (Machine::new_with_mode, admit_dispatch_with_mode, execute_with_mode) in fetch_broker_wasm and the wodget-ssr in-process broker",
+    "StreamState, check_trust_mode and check_credential_non_override remain verified reference checks not yet wired into a production path (Stage 3/4); full dispatch/authority/trace mediation for the shipped JavaScript/WASM runtime remains conditional on F-A1..F-A6 or W-A1..W-A5",
     "Browser correspondence and remaining release gates are separate requirements"
   ],
   "negative_mutations": [
@@ -161,6 +166,24 @@
       "file": "wire_core.rs",
       "needle": "if end != len { return Err(ERR_TRAILING_BYTES); }",
       "replacement": "if false { return Err(ERR_TRAILING_BYTES); }"
+    },
+    {
+      "name": "credential-header-non-override",
+      "file": "dispatch.rs",
+      "needle": "if rule.channel == CHANNEL_HEADER && rule.name == credential_header_names[j] {",
+      "replacement": "if false {"
+    },
+    {
+      "name": "execute-query-only",
+      "file": "mediation.rs",
+      "needle": "let result = step(policy, plans, &mut state, &frames[index], &mut work, query_only);",
+      "replacement": "let result = step(policy, plans, &mut state, &frames[index], &mut work, false);"
+    },
+    {
+      "name": "frame-decode-completeness",
+      "file": "wire_frame.rs",
+      "needle": "if tag == HANDLE_EVALUATOR { return Ok((Handle::Evaluator, q)); }",
+      "replacement": "if false { return Ok((Handle::Evaluator, q)); }"
     }
   ]
 }
