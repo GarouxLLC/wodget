@@ -746,6 +746,8 @@ pub(crate) struct ReplayStoreUpdate {
     pub(crate) field: String,
     pub(crate) relay_seq: u32,
     pub(crate) value_json: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) relay_batch: Option<u32>,
 }
 
 /// Chronological replay step in an Option B per-actor replay envelope.
@@ -7562,6 +7564,7 @@ pub(crate) struct OptionBActorPool {
     pub(crate) per_actor_replay: Vec<PerActorReplayState>,
     pub(crate) relay_meta: Option<RelayRuntimeMeta>,
     pub(crate) relay_passes: usize,
+    pub(crate) next_relay_batch_id: u32,
     disposed: bool,
 }
 
@@ -7615,6 +7618,7 @@ impl OptionBActorPool {
             per_actor_replay: (0..n).map(|_| PerActorReplayState::default()).collect(),
             relay_meta: build_relay_runtime_meta(bundle),
             relay_passes: 0,
+            next_relay_batch_id: 0,
             disposed: false,
         };
 
@@ -7946,7 +7950,6 @@ impl OptionBActorPool {
         struct PendingRecipientUpdate {
             store_update: ReplayStoreUpdate,
             rev_key: String,
-            update_bytes: usize,
         }
 
         let mut recipient_batches: BTreeMap<usize, Vec<PendingRecipientUpdate>> = BTreeMap::new();
@@ -8015,26 +8018,35 @@ impl OptionBActorPool {
                     field: write.field.clone(),
                     relay_seq: routed.relay_seq,
                     value_json: write.value_json.clone(),
+                    relay_batch: None,
                 };
-                let update_bytes = serialized_store_update_bytes(&store_update)?;
                 recipient_batches
                     .entry(r)
                     .or_default()
                     .push(PendingRecipientUpdate {
                         store_update,
                         rev_key: rev_key.clone(),
-                        update_bytes,
                     });
             }
         }
 
-        for (r, batch) in recipient_batches {
+        for (r, mut batch) in recipient_batches {
             if r >= self.actors.len() || self.faulted[r] || batch.is_empty() {
                 continue;
             }
+            let batch_id = if batch.len() > 1 {
+                self.next_relay_batch_id = self.next_relay_batch_id.saturating_add(1);
+                Some(self.next_relay_batch_id)
+            } else {
+                None
+            };
             let mut batch_replay_bytes: usize = 0;
-            for item in &batch {
-                batch_replay_bytes = batch_replay_bytes.saturating_add(item.update_bytes);
+            let mut item_bytes: Vec<usize> = Vec::with_capacity(batch.len());
+            for item in &mut batch {
+                item.store_update.relay_batch = batch_id;
+                let update_bytes = serialized_store_update_bytes(&item.store_update)?;
+                batch_replay_bytes = batch_replay_bytes.saturating_add(update_bytes);
+                item_bytes.push(update_bytes);
             }
             if resource_admission
                 .replay_would_exceed_limit(*emitted_replay_bytes, batch_replay_bytes)
@@ -8077,8 +8089,8 @@ impl OptionBActorPool {
                 continue;
             }
             // Record chronologically inside `entries` so hydration replays query deliveries
-            // and inbound B06 store updates in exact causal order.
-            for item in batch {
+            // and inbound B06 store updates in exact causal order (and atomic batch grouping).
+            for (item, update_bytes) in batch.into_iter().zip(item_bytes) {
                 let relay_seq = item.store_update.relay_seq;
                 self.per_actor_replay[r]
                     .entries
@@ -8086,7 +8098,7 @@ impl OptionBActorPool {
                 self.per_actor_replay[r]
                     .store_revisions
                     .insert(item.rev_key, relay_seq);
-                *emitted_replay_bytes = emitted_replay_bytes.saturating_add(item.update_bytes);
+                *emitted_replay_bytes = emitted_replay_bytes.saturating_add(update_bytes);
                 report.replay_entries_emitted += 1;
             }
             sync_chunks.extend(frame.chunks);
