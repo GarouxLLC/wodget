@@ -729,24 +729,20 @@ fn coverage_ledger_validator_rejects_missing_extra_duplicate_and_invalid_refs() 
     )
     .expect("valid c1_tested :: symbol suffix must be accepted");
 
-    // 11. Pending obligations in verification/*/theorems.json fail closed when marked `proved`.
-    for pending_id in ["FL-01", "FS-01"] {
-        let mut pending = base.clone();
-        pending.boundaries[0].disposition = CoverageDisposition::Proved;
-        pending.boundaries[0].reference = pending_id.into();
-        let err = validate_coverage_ledger(
-            &serde_json::to_string(&pending).unwrap(),
+    // 11. Verified Stage 5 obligations (`FL-01..03`, `FS-01`) are now accepted when marked `proved`.
+    for verified_id in ["FL-01", "FS-01"] {
+        let mut ok_verified = base.clone();
+        ok_verified.boundaries[0].disposition = CoverageDisposition::Proved;
+        ok_verified.boundaries[0].reference = verified_id.into();
+        validate_coverage_ledger(
+            &serde_json::to_string(&ok_verified).unwrap(),
             &inventory_raw,
             Some(root),
         )
-        .unwrap_err();
-        assert!(
-            err.contains("non-verified status `pending`"),
-            "expected pending rejection for `{pending_id}`, got: {err}"
-        );
+        .unwrap_or_else(|e| panic!("verified obligation `{verified_id}` must be accepted: {e}"));
     }
 
-    // 12. Synthetic failed / conditional_unproved statuses in theorems.json fail closed.
+    // 12. Synthetic pending / failed / conditional_unproved statuses in theorems.json fail closed.
     let tmp_root =
         std::env::temp_dir().join(format!("wodget-ledger-statuses-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_root);
@@ -787,7 +783,8 @@ fn coverage_ledger_validator_rejects_missing_extra_duplicate_and_invalid_refs() 
             "AI-05": { "status": "verified_reference_model" },
             "AI-06": { "status": "verified_reference_model" },
             "FL-01": { "status": "failed" },
-            "FL-02": { "status": "conditional_unproved" }
+            "FL-02": { "status": "conditional_unproved" },
+            "FL-03": { "status": "pending" }
         }
     });
     std::fs::write(
@@ -795,7 +792,11 @@ fn coverage_ledger_validator_rejects_missing_extra_duplicate_and_invalid_refs() 
         mock_theorems.to_string(),
     )
     .unwrap();
-    for (id, expected_status) in [("FL-01", "failed"), ("FL-02", "conditional_unproved")] {
+    for (id, expected_status) in [
+        ("FL-01", "failed"),
+        ("FL-02", "conditional_unproved"),
+        ("FL-03", "pending"),
+    ] {
         let mut bad_status = base.clone();
         bad_status.boundaries[0].disposition = CoverageDisposition::Proved;
         bad_status.boundaries[0].reference = id.into();

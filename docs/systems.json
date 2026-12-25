@@ -4,7 +4,7 @@
     "contracts":  "docs/contracts.md",
     "release_ledger":  "docs/releases/README.md",
     "verification":  "verification/README.md",
-    "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06; prospective pending FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6 and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
+    "note":  "C1 contract registry for Wodget 0.1.0. Scoped Verus formal models (verified FG-01..07, FM-01..08, AI-02..06, FL-01..03, FS-01; conditional FM-JS under F-A1..F-A6, flow lowering under L-A1..L-A3, and WASM/isolation/flow under W-A1..W-A5) are tracked separately under verification/.",
     "obligations":  [
     {
       "id": "STAGE-5-FLOW-LOWER-AND-COVERAGE",
@@ -31,6 +31,7 @@
         "verification/flow-lower/gate.json",
         "verification/flow-lower/function-inventory.json",
         "verification/flow-lower/theorems.json",
+        "verification/flow-lower/reviews.md",
         "verification/flow-lower/trusted-assumptions.json",
         ".github/workflows/ci.yml",
         ".github/actions/setup/action.yml"

@@ -1075,9 +1075,9 @@ mod tests {
     fn repository_ledger_and_ci_coverage_pass() {
         let summary = run(&repo_root()).unwrap();
         assert_eq!(summary.families, 4);
-        assert_eq!(summary.active_gates, 3);
-        assert_eq!(summary.verified_verus_obligations, 591);
-        assert!(summary.crates_checked >= 9);
+        assert_eq!(summary.active_gates, 4);
+        assert_eq!(summary.verified_verus_obligations, 831);
+        assert!(summary.crates_checked >= 10);
     }
 
     #[test]
