@@ -957,10 +957,11 @@ and `W-A1..W-A5`):
     `check_credential_non_override` checks header-name disjointness against host
     credential headers, `StreamState` enforces overflow-safe chunk/byte budgets
     and requires `browser_eof == true` before `Sealed`, `query_only` SSR mode
-    enforces `call.grant.kind == 0` across both `Machine::step_with_mode` and
-    `execute_with_mode` (wired into `Broker::init_bytes_with_mode`,
-    `execute_trace_bytes`, and `wodget-ssr/src/engine.rs`), and
-    `check_trust_mode` rejects `TRUST_CONFINED_ADAPTER` under `wasm_mode`.
+    enforces `call.grant.kind == 0` across both `Machine::new_with_mode` +
+    `Machine::step` and `execute_with_mode` (wired into
+    `Broker::init_bytes_with_mode`, `execute_trace_bytes`, and
+    `wodget-ssr/src/engine.rs`), and `check_trust_mode` rejects
+    `TRUST_CONFINED_ADAPTER` under `wasm_mode`.
   - `FM-05`: Panic-free bounded binary wire codec (`wire_core.rs`,
     `wire_frame.rs`) compiled unmodified into `fetch-broker-wasm` with Verus
     round-trip and zero-trailing-bytes theorems for core types and `Frame`,

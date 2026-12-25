@@ -11,7 +11,10 @@ model**, with two independent review/fix rounds. Its effect-plan validator is
 used by ordinary compiler admission; `FM-JS` remains conditional on `F-A1..F-A6`.
 Stage 0 obligations **`FG-05..07`, `FM-04..08`, `AI-02..06`, `FL-01..03`, and
 `FS-01` are prospectively registered as `pending`** (0 verified Verus
-obligations for pending targets) and WASM/isolation/flow guarantees remain
+obligations for unbuilt Stage 3/5 crates; Stage 2 `FG-05..07` and `FM-04..05`
+have locally verified Verus proofs in `flow-kernel-checked` and
+`fetch-boundary-checked` awaiting clean-context review sign-off) and
+WASM/isolation/flow guarantees remain
 conditional on **`W-A1..W-A5`** (browser, WASM engine, thin app shell,
 host/CSP/server authorization, and unmodeled browser side channels). The scoped
 exception is in root `AGENTS.md`; other repository contracts remain C1.
