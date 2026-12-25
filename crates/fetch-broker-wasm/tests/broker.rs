@@ -2118,3 +2118,188 @@ fn fm04_broker_execute_trace_respects_query_only_mode() {
         }
     }
 }
+
+#[test]
+fn fm05_wire_try_encoders_reject_over_limit_vectors_and_bytes_with_rollback() {
+    let over_vec = wire::MAX_VEC_LEN + 1;
+    let over_bytes = wire::MAX_INPUT_BYTES + 1;
+    let sentinel = vec![0xA5u8];
+    let g = grant(0);
+
+    // 4,097 capture sources rejected with rollback.
+    let mut out = sentinel.clone();
+    let bad_capture = frame(
+        actor(1),
+        Command::Capture {
+            sources: vec![0; over_vec],
+        },
+    );
+    assert_eq!(
+        wire::try_encode_frame(&mut out, &bad_capture),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    // 4,097 atoms rejected in try_encode_atoms, try_encode_check_data, and Call/Return/Deliver frames.
+    assert_eq!(
+        wire::try_encode_atoms(&mut out, &vec![Atom::Data; over_vec]),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+    assert_eq!(
+        wire::try_encode_check_data(100, &vec![Atom::Data; over_vec]),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    let bad_call = frame(
+        actor(1),
+        Command::Call {
+            api: 0,
+            grant: g,
+            declared_slot: 0,
+            approved_slot: 0,
+            arguments: vec![Atom::Data; over_vec],
+        },
+    );
+    assert_eq!(
+        wire::try_encode_frame(&mut out, &bad_call),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    // 4,097 request fields rejected in try_encode_request, try_encode_admit_dispatch, and Issue frame.
+    let bad_req = Request {
+        origin: wire::ORIGIN_SAME,
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        fields: (0..over_vec)
+            .map(|_| Field {
+                name: 0,
+                channel: wire::CHANNEL_QUERY,
+                value: b"x".to_vec(),
+            })
+            .collect(),
+        has_body: false,
+        body: Vec::new(),
+    };
+    assert_eq!(
+        wire::try_encode_request(&mut out, &bad_req),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+    assert_eq!(
+        wire::try_encode_frame(&mut out, &issue_req(g, 1, 0, 1, bad_req)),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    // 4,097 plan rules rejected in try_encode_plan and try_encode_init.
+    let bad_plan = Plan {
+        origin: wire::ORIGIN_SAME,
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        request_bytes: 64,
+        fields: (0..over_vec)
+            .map(|_| FieldRule {
+                name: 0,
+                channel: wire::CHANNEL_QUERY,
+                max_bytes: 8,
+                fixed: None,
+            })
+            .collect(),
+    };
+    assert_eq!(
+        wire::try_encode_plan(&mut out, &bad_plan),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+    assert_eq!(
+        wire::try_encode_init(1, 1, 100, &policy(g), &[bad_plan]),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+
+    // > MAX_INPUT_BYTES rejected in field, field rule, request body, and Issue frame.
+    let big = vec![b'x'; over_bytes];
+    let big_field = Field {
+        name: 0,
+        channel: wire::CHANNEL_QUERY,
+        value: big.clone(),
+    };
+    assert_eq!(
+        wire::try_encode_field(&mut out, &big_field),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let big_rule = FieldRule {
+        name: 0,
+        channel: wire::CHANNEL_QUERY,
+        max_bytes: over_bytes,
+        fixed: Some(big.clone()),
+    };
+    assert_eq!(
+        wire::try_encode_field_rule(&mut out, &big_rule),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let big_body_req = Request {
+        origin: wire::ORIGIN_SAME,
+        method: wire::METHOD_POST,
+        credentials: wire::CREDENTIALS_OMIT,
+        fields: Vec::new(),
+        has_body: true,
+        body: big,
+    };
+    assert_eq!(
+        wire::try_encode_request(&mut out, &big_body_req),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    // Wrapper-level vector counts (policy, init plans, check_plan effects, execute_trace frames).
+    let bad_declared_policy = Policy {
+        declared: vec![g; over_vec],
+        approved: Vec::new(),
+    };
+    assert_eq!(
+        wire::try_encode_policy(&mut out, &bad_declared_policy),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let bad_approved_policy = Policy {
+        declared: Vec::new(),
+        approved: vec![g; over_vec],
+    };
+    assert_eq!(
+        wire::try_encode_policy(&mut out, &bad_approved_policy),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let many_plans: Vec<Plan> = (0..over_vec).map(|_| get_plan()).collect();
+    assert_eq!(
+        wire::try_encode_init(1, 1, 100, &policy(g), &many_plans),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(
+        wire::try_encode_check_plan(100, &vec![Effect::Pure; over_vec]),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    let many_frames: Vec<Frame> = (0..over_vec).map(|_| enter(1)).collect();
+    assert_eq!(
+        wire::try_encode_execute_trace(100, &many_frames),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+
+    // Exact MAX_VEC_LEN capture frame encodes and decodes cleanly.
+    let mut ok_buf = Vec::new();
+    let ok_capture = frame(
+        actor(1),
+        Command::Capture {
+            sources: vec![0; wire::MAX_VEC_LEN],
+        },
+    );
+    assert_eq!(wire::try_encode_frame(&mut ok_buf, &ok_capture), Ok(()));
+    assert!(wire::decode_frame(&ok_buf).is_ok());
+}

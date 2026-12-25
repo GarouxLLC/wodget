@@ -1209,3 +1209,254 @@ fn fm05_frame_codec_roundtrip_completeness_and_trailing_rejection() {
         assert_eq!(out, vec![9u8]);
     }
 }
+
+#[test]
+fn fm05_wire_encoders_enforce_decoder_limits_and_roll_back_cleanly() {
+    use fetch_boundary_checked::{wire_core, wire_frame};
+
+    let over_vec = wire_core::MAX_VEC_LEN + 1;
+    let over_bytes = wire_core::MAX_INPUT_BYTES + 1;
+    let sentinel = vec![0x5Au8];
+
+    // 4,097 capture sources rejected with rollback; 4,096 round-trips cleanly.
+    let mut out = sentinel.clone();
+    let bad_capture = frame(
+        actor(1),
+        Command::Capture {
+            sources: vec![0; over_vec],
+        },
+    );
+    assert_eq!(
+        wire_frame::write_frame(&mut out, &bad_capture),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let ok_capture = frame(
+        actor(1),
+        Command::Capture {
+            sources: vec![1; wire_core::MAX_VEC_LEN],
+        },
+    );
+    let mut ok_buf = Vec::new();
+    assert_eq!(wire_frame::write_frame(&mut ok_buf, &ok_capture), Ok(()));
+    assert!(wire_frame::decode_frame(&ok_buf).is_ok());
+
+    // 4,097 atoms rejected in write_atoms and in Call/Return/Deliver frames with rollback.
+    let mut out = sentinel.clone();
+    assert_eq!(
+        wire_frame::write_atoms(&mut out, &vec![Atom::Data; over_vec]),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let g = grant(0);
+    for cmd in [
+        Command::Call {
+            api: 0,
+            grant: g,
+            declared_slot: 0,
+            approved_slot: 0,
+            arguments: vec![Atom::Data; over_vec],
+        },
+        Command::Return {
+            invocation: 0,
+            value: vec![Atom::Data; over_vec],
+        },
+        Command::Deliver {
+            invocation: 0,
+            value: vec![Atom::Data; over_vec],
+        },
+    ] {
+        let mut out = sentinel.clone();
+        assert_eq!(
+            wire_frame::write_frame(&mut out, &frame(actor(1), cmd)),
+            Err(wire_core::ERR_LIMIT_EXCEEDED)
+        );
+        assert_eq!(out, sentinel);
+    }
+
+    let ok_atoms_frame = frame(
+        adapter(g, 1, 0),
+        Command::Return {
+            invocation: 0,
+            value: vec![Atom::Data; wire_core::MAX_VEC_LEN],
+        },
+    );
+    let mut ok_buf = Vec::new();
+    assert_eq!(
+        wire_frame::write_frame(&mut ok_buf, &ok_atoms_frame),
+        Ok(())
+    );
+    assert!(wire_frame::decode_frame(&ok_buf).is_ok());
+
+    // 4,097 request fields rejected in write_request and Command::Issue with rollback.
+    let make_field = || Field {
+        name: 1,
+        channel: 1,
+        value: b"v".to_vec(),
+    };
+    let bad_fields_req = Request {
+        origin: 1,
+        method: 0,
+        credentials: 0,
+        fields: (0..over_vec).map(|_| make_field()).collect(),
+        has_body: false,
+        body: Vec::new(),
+    };
+    let mut out = sentinel.clone();
+    assert_eq!(
+        wire_core::write_request(&mut out, &bad_fields_req),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let bad_issue = frame(
+        adapter(g, 1, 0),
+        Command::Issue {
+            handle: 1,
+            invocation: 0,
+            declared_slot: 0,
+            approved_slot: 0,
+            request: bad_fields_req,
+        },
+    );
+    assert_eq!(
+        wire_frame::write_frame(&mut out, &bad_issue),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let ok_fields_req = Request {
+        origin: 1,
+        method: 0,
+        credentials: 0,
+        fields: (0..wire_core::MAX_VEC_LEN).map(|_| make_field()).collect(),
+        has_body: false,
+        body: Vec::new(),
+    };
+    let mut ok_buf = Vec::new();
+    assert_eq!(
+        wire_core::write_request(&mut ok_buf, &ok_fields_req),
+        Ok(())
+    );
+    assert!(wire_core::decode_request(&ok_buf).is_ok());
+
+    // 4,097 plan rules rejected in write_plan with rollback; 4,096 round-trips cleanly.
+    let make_rule = || FieldRule {
+        name: 1,
+        channel: 1,
+        max_bytes: 8,
+        fixed: None,
+    };
+    let bad_plan = Plan {
+        origin: 1,
+        method: 0,
+        credentials: 0,
+        request_bytes: 64,
+        fields: (0..over_vec).map(|_| make_rule()).collect(),
+    };
+    let mut out = sentinel.clone();
+    assert_eq!(
+        wire_core::write_plan(&mut out, &bad_plan),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let ok_plan = Plan {
+        origin: 1,
+        method: 0,
+        credentials: 0,
+        request_bytes: 64,
+        fields: (0..wire_core::MAX_VEC_LEN).map(|_| make_rule()).collect(),
+    };
+    let mut ok_buf = Vec::new();
+    assert_eq!(wire_core::write_plan(&mut ok_buf, &ok_plan), Ok(()));
+    assert!(wire_core::decode_plan(&ok_buf).is_ok());
+
+    // > MAX_INPUT_BYTES rejected in write_bytes, write_field, write_rule, write_request, write_plan.
+    let big = vec![b'a'; over_bytes];
+    let mut out = sentinel.clone();
+    assert_eq!(
+        wire_core::write_bytes(&mut out, &big),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let big_field = Field {
+        name: 1,
+        channel: 1,
+        value: big.clone(),
+    };
+    assert_eq!(
+        wire_core::write_field(&mut out, &big_field),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let big_rule = FieldRule {
+        name: 1,
+        channel: 1,
+        max_bytes: over_bytes,
+        fixed: Some(big.clone()),
+    };
+    assert_eq!(
+        wire_core::write_rule(&mut out, &big_rule),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let big_body_req = Request {
+        origin: 1,
+        method: 1,
+        credentials: 0,
+        fields: Vec::new(),
+        has_body: true,
+        body: big.clone(),
+    };
+    assert_eq!(
+        wire_core::write_request(&mut out, &big_body_req),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let big_field_req = Request {
+        origin: 1,
+        method: 1,
+        credentials: 0,
+        fields: vec![big_field],
+        has_body: false,
+        body: Vec::new(),
+    };
+    assert_eq!(
+        wire_core::write_request(&mut out, &big_field_req),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    let big_fixed_plan = Plan {
+        origin: 1,
+        method: 0,
+        credentials: 0,
+        request_bytes: 64,
+        fields: vec![big_rule],
+    };
+    assert_eq!(
+        wire_core::write_plan(&mut out, &big_fixed_plan),
+        Err(wire_core::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(out, sentinel);
+
+    // Exact MAX_INPUT_BYTES value round-trips cleanly.
+    let exact_field = Field {
+        name: 1,
+        channel: 1,
+        value: vec![b'a'; wire_core::MAX_INPUT_BYTES],
+    };
+    let mut ok_buf = Vec::new();
+    assert_eq!(wire_core::write_field(&mut ok_buf, &exact_field), Ok(()));
+    assert_eq!(
+        wire_core::decode_field(&ok_buf).unwrap().value.len(),
+        wire_core::MAX_INPUT_BYTES
+    );
+}

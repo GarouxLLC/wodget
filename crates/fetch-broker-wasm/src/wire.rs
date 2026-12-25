@@ -354,6 +354,13 @@ fn push_u32(out: &mut Vec<u8>, value: usize) -> Result<(), i32> {
     wire_core::write_usize(out, value)
 }
 
+fn push_count(out: &mut Vec<u8>, value: usize, max: usize) -> Result<(), i32> {
+    if value > max {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
+    push_u32(out, value)
+}
+
 fn push_bool(out: &mut Vec<u8>, value: bool) {
     wire_core::write_bool(out, value);
 }
@@ -380,11 +387,11 @@ pub fn encode_grant(out: &mut Vec<u8>, g: Grant) {
 
 pub fn try_encode_policy(out: &mut Vec<u8>, policy: &Policy) -> Result<(), i32> {
     with_rollback(out, |out| {
-        push_u32(out, policy.declared.len())?;
+        push_count(out, policy.declared.len(), MAX_VEC_LEN)?;
         for &g in &policy.declared {
             try_encode_grant(out, g)?;
         }
-        push_u32(out, policy.approved.len())?;
+        push_count(out, policy.approved.len(), MAX_VEC_LEN)?;
         for &g in &policy.approved {
             try_encode_grant(out, g)?;
         }
@@ -521,7 +528,7 @@ pub fn try_encode_init(
     push_u32(&mut out, generation)?;
     push_u32(&mut out, work_limit)?;
     try_encode_policy(&mut out, policy)?;
-    push_u32(&mut out, plans.len())?;
+    push_count(&mut out, plans.len(), MAX_VEC_LEN)?;
     for plan in plans {
         try_encode_plan(&mut out, plan)?;
     }
@@ -542,7 +549,7 @@ pub fn encode_init(
 pub fn try_encode_check_plan(limit: usize, effects: &[Effect]) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
     push_u32(&mut out, limit)?;
-    push_u32(&mut out, effects.len())?;
+    push_count(&mut out, effects.len(), MAX_VEC_LEN)?;
     for &effect in effects {
         try_encode_effect(&mut out, effect)?;
     }
@@ -597,7 +604,7 @@ pub fn encode_admit_dispatch(
 pub fn try_encode_execute_trace(limit: usize, frames: &[Frame]) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
     push_u32(&mut out, limit)?;
-    push_u32(&mut out, frames.len())?;
+    push_count(&mut out, frames.len(), MAX_FRAMES)?;
     for frame in frames {
         try_encode_frame(&mut out, frame)?;
     }

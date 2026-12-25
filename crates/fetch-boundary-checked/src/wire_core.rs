@@ -320,11 +320,12 @@ pub fn write_usize(out: &mut Vec<u8>, value: usize) -> (r: Result<(), i32>)
 }
 
 pub fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> (r: Result<(), i32>)
-    ensures bytes@.len() <= 0xffff_ffff ==> r is Ok,
+    ensures r is Ok == valid_bytes(bytes@),
         r is Ok ==> final(out)@ == old(out)@ + enc_bytes(bytes@),
-        r is Err ==> final(out)@ == old(out)@,
+        r is Err ==> final(out)@ == old(out)@ && r == Err::<(), i32>(ERR_LIMIT_EXCEEDED),
 {
-    match write_usize(out, bytes.len()) { Ok(()) => {}, Err(code) => { return Err(code); } }
+    if bytes.len() > MAX_INPUT_BYTES { return Err(ERR_LIMIT_EXCEEDED); }
+    let _ = write_usize(out, bytes.len());
     let ghost head = out@;
     let mut i = 0;
     while i < bytes.len()
@@ -972,7 +973,7 @@ pub fn read_field(bytes: &[u8], pos: usize) -> (r: Result<(Field, usize), i32>)
 }
 
 pub fn write_field(out: &mut Vec<u8>, f: &Field) -> (r: Result<(), i32>)
-    ensures valid_field(field_model(*f)) ==> r is Ok,
+    ensures r is Ok == valid_field(field_model(*f)),
         r is Ok ==> final(out)@ == old(out)@ + enc_field(field_model(*f)),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1104,10 +1105,11 @@ fn read_fields(bytes: &[u8], pos: usize, count: usize) -> (r: Result<(Vec<Field>
 }
 
 fn write_fields(out: &mut Vec<u8>, fields: &Vec<Field>) -> (r: Result<(), i32>)
-    ensures all_fields_valid(fields_model(fields@)) ==> r is Ok,
+    ensures r is Ok == (fields@.len() <= MAX_VEC_LEN && all_fields_valid(fields_model(fields@))),
         r is Ok ==> final(out)@ == old(out)@ + enc_fields(fields_model(fields@)),
         r is Err ==> final(out)@ == old(out)@,
 {
+    if fields.len() > MAX_VEC_LEN { return Err(ERR_LIMIT_EXCEEDED); }
     let start = out.len();
     let mut i: usize = 0;
     proof {
@@ -1120,8 +1122,9 @@ fn write_fields(out: &mut Vec<u8>, fields: &Vec<Field>) -> (r: Result<(), i32>)
         }
     }
     while i < fields.len()
-        invariant i <= fields.len(), start == old(out)@.len(),
+        invariant i <= fields.len(), fields@.len() <= MAX_VEC_LEN, start == old(out)@.len(),
             out@ == old(out)@ + enc_fields(fields_model(fields@.take(i as int))),
+            forall|j: int| 0 <= j < i ==> valid_field(#[trigger] fields_model(fields@)[j]),
             all_fields_valid(fields_model(fields@)) ==> forall|j: int| 0 <= j < fields@.len() ==>
                 valid_field(#[trigger] field_model(fields@[j])),
         decreases fields.len() - i,
@@ -1137,6 +1140,7 @@ fn write_fields(out: &mut Vec<u8>, fields: &Vec<Field>) -> (r: Result<(), i32>)
             },
         }
         proof {
+            assert(fields_model(fields@)[i as int] == field_model(fields@[i as int]));
             let next = fields_model(fields@.take(i + 1));
             assert(next.drop_last() =~= fields_model(fields@.take(i as int)));
             assert(next.last() == field_model(fields@[i as int]));
@@ -1144,7 +1148,10 @@ fn write_fields(out: &mut Vec<u8>, fields: &Vec<Field>) -> (r: Result<(), i32>)
         }
         i += 1;
     }
-    proof { assert(fields@.take(fields@.len() as int) =~= fields@); }
+    proof {
+        assert(fields@.take(fields@.len() as int) =~= fields@);
+        assert(fields_model(fields@).len() == fields@.len());
+    }
     Ok(())
 }
 
@@ -1245,32 +1252,29 @@ pub fn read_request(bytes: &[u8], pos: usize) -> (r: Result<(Request, usize), i3
 }
 
 pub fn write_request(out: &mut Vec<u8>, request: &Request) -> (r: Result<(), i32>)
-    ensures valid_request(request_model(*request)) ==> r is Ok,
+    ensures r is Ok == valid_request(request_model(*request)),
         r is Ok ==> final(out)@ == old(out)@ + enc_request(request_model(*request)),
         r is Err ==> final(out)@ == old(out)@,
 {
+    proof { assert(fields_model(request.fields@).len() == request.fields@.len()); }
+    if request.origin as u64 > 0xffff_ffffu64 || request.fields.len() > MAX_VEC_LEN {
+        return Err(ERR_LIMIT_EXCEEDED);
+    }
     let start = out.len();
-    match write_usize(out, request.origin) { Ok(()) => {}, Err(c) => { return Err(c); } }
+    let _ = write_usize(out, request.origin);
     write_u8(out, request.method);
     write_u8(out, request.credentials);
-    let ghost head = out@;
-    match write_usize(out, request.fields.len()) {
-        Ok(()) => {},
-        Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } return Err(c); },
-    }
-    let ghost counted = out@;
+    let _ = write_usize(out, request.fields.len());
     match write_fields(out, &request.fields) {
         Ok(()) => {},
         Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } return Err(c); },
     }
     write_bool(out, request.has_body);
-    let ghost tagged = out@;
     match write_bytes(out, request.body.as_slice()) {
         Ok(()) => {},
         Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } return Err(c); },
     }
     proof {
-        assert(fields_model(request.fields@).len() == request.fields@.len());
         assert(final(out)@ =~= old(out)@ + enc_request(request_model(*request)));
     }
     Ok(())
@@ -1397,7 +1401,7 @@ pub fn read_rule(bytes: &[u8], pos: usize) -> (r: Result<(FieldRule, usize), i32
 }
 
 pub fn write_rule(out: &mut Vec<u8>, rule: &FieldRule) -> (r: Result<(), i32>)
-    ensures valid_rule(rule_model(*rule)) ==> r is Ok,
+    ensures r is Ok == valid_rule(rule_model(*rule)),
         r is Ok ==> final(out)@ == old(out)@ + enc_rule(rule_model(*rule)),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1539,10 +1543,11 @@ fn read_rules(bytes: &[u8], pos: usize, count: usize) -> (r: Result<(Vec<FieldRu
 }
 
 fn write_rules(out: &mut Vec<u8>, rules: &Vec<FieldRule>) -> (r: Result<(), i32>)
-    ensures all_rules_valid(rules_model(rules@)) ==> r is Ok,
+    ensures r is Ok == (rules@.len() <= MAX_VEC_LEN && all_rules_valid(rules_model(rules@))),
         r is Ok ==> final(out)@ == old(out)@ + enc_rules(rules_model(rules@)),
         r is Err ==> final(out)@ == old(out)@,
 {
+    if rules.len() > MAX_VEC_LEN { return Err(ERR_LIMIT_EXCEEDED); }
     let start = out.len();
     let mut i: usize = 0;
     proof {
@@ -1555,8 +1560,9 @@ fn write_rules(out: &mut Vec<u8>, rules: &Vec<FieldRule>) -> (r: Result<(), i32>
         }
     }
     while i < rules.len()
-        invariant i <= rules.len(), start == old(out)@.len(),
+        invariant i <= rules.len(), rules@.len() <= MAX_VEC_LEN, start == old(out)@.len(),
             out@ == old(out)@ + enc_rules(rules_model(rules@.take(i as int))),
+            forall|j: int| 0 <= j < i ==> valid_rule(#[trigger] rules_model(rules@)[j]),
             all_rules_valid(rules_model(rules@)) ==> forall|j: int| 0 <= j < rules@.len() ==>
                 valid_rule(#[trigger] rule_model(rules@[j])),
         decreases rules.len() - i,
@@ -1571,6 +1577,7 @@ fn write_rules(out: &mut Vec<u8>, rules: &Vec<FieldRule>) -> (r: Result<(), i32>
             },
         }
         proof {
+            assert(rules_model(rules@)[i as int] == rule_model(rules@[i as int]));
             let next = rules_model(rules@.take(i + 1));
             assert(next.drop_last() =~= rules_model(rules@.take(i as int)));
             assert(next.last() == rule_model(rules@[i as int]));
@@ -1578,7 +1585,10 @@ fn write_rules(out: &mut Vec<u8>, rules: &Vec<FieldRule>) -> (r: Result<(), i32>
         }
         i += 1;
     }
-    proof { assert(rules@.take(rules@.len() as int) =~= rules@); }
+    proof {
+        assert(rules@.take(rules@.len() as int) =~= rules@);
+        assert(rules_model(rules@).len() == rules@.len());
+    }
     Ok(())
 }
 
@@ -1669,12 +1679,13 @@ pub fn read_plan(bytes: &[u8], pos: usize) -> (r: Result<(Plan, usize), i32>)
 }
 
 pub fn write_plan(out: &mut Vec<u8>, plan: &Plan) -> (r: Result<(), i32>)
-    ensures valid_plan(plan_model(*plan)) ==> r is Ok,
+    ensures r is Ok == valid_plan(plan_model(*plan)),
         r is Ok ==> final(out)@ == old(out)@ + enc_plan(plan_model(*plan)),
         r is Err ==> final(out)@ == old(out)@,
 {
+    proof { assert(rules_model(plan.fields@).len() == plan.fields@.len()); }
     if plan.origin as u64 > 0xffff_ffffu64 || plan.request_bytes as u64 > 0xffff_ffffu64
-        || plan.fields.len() as u64 > 0xffff_ffffu64 {
+        || plan.fields.len() > MAX_VEC_LEN {
         return Err(ERR_LIMIT_EXCEEDED);
     }
     let start = out.len();
@@ -1688,7 +1699,6 @@ pub fn write_plan(out: &mut Vec<u8>, plan: &Plan) -> (r: Result<(), i32>)
         Err(c) => { out.truncate(start); proof { assert(final(out)@ =~= old(out)@); } return Err(c); },
     }
     proof {
-        assert(rules_model(plan.fields@).len() == plan.fields@.len());
         assert(final(out)@ =~= old(out)@ + enc_plan(plan_model(*plan)));
     }
     Ok(())

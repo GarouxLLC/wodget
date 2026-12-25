@@ -184,6 +184,18 @@
       "file": "wire_frame.rs",
       "needle": "if tag == HANDLE_EVALUATOR { return Ok((Handle::Evaluator, q)); }",
       "replacement": "if false { return Ok((Handle::Evaluator, q)); }"
+    },
+    {
+      "name": "wire-encode-sources-limit",
+      "file": "wire_frame.rs",
+      "needle": "if sources.len() > MAX_VEC_LEN { return Err(ERR_LIMIT_EXCEEDED); }",
+      "replacement": "if false { return Err(ERR_LIMIT_EXCEEDED); }"
+    },
+    {
+      "name": "wire-encode-bytes-limit",
+      "file": "wire_core.rs",
+      "needle": "if bytes.len() > MAX_INPUT_BYTES { return Err(ERR_LIMIT_EXCEEDED); }",
+      "replacement": "if false { return Err(ERR_LIMIT_EXCEEDED); }"
     }
   ]
 }

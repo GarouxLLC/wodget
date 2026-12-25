@@ -1083,7 +1083,7 @@ pub fn decode_frame(bytes: &[u8]) -> (r: Result<Frame, i32>)
 // Frame writers (each rolls back on refusal).
 
 pub fn write_owner(out: &mut Vec<u8>, o: Owner) -> (r: Result<(), i32>)
-    ensures valid_owner(o) ==> r is Ok,
+    ensures r is Ok == valid_owner(o),
         r is Ok ==> final(out)@ == old(out)@ + enc_owner(o),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1116,7 +1116,7 @@ pub fn write_owner(out: &mut Vec<u8>, o: Owner) -> (r: Result<(), i32>)
 }
 
 pub fn write_handle(out: &mut Vec<u8>, h: Handle) -> (r: Result<(), i32>)
-    ensures valid_handle(h) ==> r is Ok,
+    ensures r is Ok == valid_handle(h),
         r is Ok ==> final(out)@ == old(out)@ + enc_handle(h),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1151,7 +1151,7 @@ pub fn write_handle(out: &mut Vec<u8>, h: Handle) -> (r: Result<(), i32>)
 }
 
 pub fn write_atom(out: &mut Vec<u8>, a: Atom) -> (r: Result<(), i32>)
-    ensures valid_atom(a) ==> r is Ok,
+    ensures r is Ok == valid_atom(a),
         r is Ok ==> final(out)@ == old(out)@ + enc_atom(a),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1171,19 +1171,21 @@ pub fn write_atom(out: &mut Vec<u8>, a: Atom) -> (r: Result<(), i32>)
 }
 
 pub fn write_atoms(out: &mut Vec<u8>, atoms: &[Atom]) -> (r: Result<(), i32>)
-    ensures valid_atoms(atoms@) ==> r is Ok,
+    ensures r is Ok == valid_atoms(atoms@),
         r is Ok ==> final(out)@ == old(out)@ + enc_atoms(atoms@),
         r is Err ==> final(out)@ == old(out)@,
 {
+    if atoms.len() > MAX_VEC_LEN { return Err(ERR_LIMIT_EXCEEDED); }
     let start = out.len();
-    match write_usize(out, atoms.len()) { Ok(()) => {}, Err(c) => { return Err(c); } }
+    let _ = write_usize(out, atoms.len());
     let ghost head = out@;
     let mut i: usize = 0;
     proof { assert(atoms@.take(0) =~= Seq::<Atom>::empty()); }
     while i < atoms.len()
-        invariant i <= atoms.len(), start == old(out)@.len(),
+        invariant i <= atoms.len(), atoms@.len() <= MAX_VEC_LEN, start == old(out)@.len(),
             head == old(out)@ + enc_usize(atoms@.len() as usize),
             out@ == head + enc_atom_seq(atoms@.take(i as int)),
+            forall|j: int| 0 <= j < i ==> valid_atom(#[trigger] atoms@[j]),
         decreases atoms.len() - i,
     {
         match write_atom(out, atoms[i]) {
@@ -1209,19 +1211,21 @@ pub fn write_atoms(out: &mut Vec<u8>, atoms: &[Atom]) -> (r: Result<(), i32>)
 }
 
 fn write_sources(out: &mut Vec<u8>, sources: &[usize]) -> (r: Result<(), i32>)
-    ensures valid_sources(sources@) ==> r is Ok,
+    ensures r is Ok == valid_sources(sources@),
         r is Ok ==> final(out)@ == old(out)@ + enc_sources(sources@),
         r is Err ==> final(out)@ == old(out)@,
 {
+    if sources.len() > MAX_VEC_LEN { return Err(ERR_LIMIT_EXCEEDED); }
     let start = out.len();
-    match write_usize(out, sources.len()) { Ok(()) => {}, Err(c) => { return Err(c); } }
+    let _ = write_usize(out, sources.len());
     let ghost head = out@;
     let mut i: usize = 0;
     proof { assert(sources@.take(0) =~= Seq::<usize>::empty()); }
     while i < sources.len()
-        invariant i <= sources.len(), start == old(out)@.len(),
+        invariant i <= sources.len(), sources@.len() <= MAX_VEC_LEN, start == old(out)@.len(),
             head == old(out)@ + enc_usize(sources@.len() as usize),
             out@ == head + enc_usize_seq(sources@.take(i as int)),
+            forall|j: int| 0 <= j < i ==> valid_usize(#[trigger] sources@[j]),
         decreases sources.len() - i,
     {
         match write_usize(out, sources[i]) {
@@ -1248,8 +1252,8 @@ fn write_sources(out: &mut Vec<u8>, sources: &[usize]) -> (r: Result<(), i32>)
 
 fn write_call(out: &mut Vec<u8>, api: usize, grant: Grant, declared_slot: usize, approved_slot: usize,
     arguments: &[Atom]) -> (r: Result<(), i32>)
-    ensures valid_usize(api) && valid_grant(grant) && valid_usize(declared_slot) && valid_usize(approved_slot)
-            && valid_atoms(arguments@) ==> r is Ok,
+    ensures r is Ok == (valid_usize(api) && valid_grant(grant) && valid_usize(declared_slot)
+            && valid_usize(approved_slot) && valid_atoms(arguments@)),
         r is Ok ==> final(out)@ == old(out)@
             + enc_call_payload(api, grant, declared_slot, approved_slot, arguments@),
         r is Err ==> final(out)@ == old(out)@,
@@ -1274,8 +1278,8 @@ fn write_call(out: &mut Vec<u8>, api: usize, grant: Grant, declared_slot: usize,
 
 fn write_issue(out: &mut Vec<u8>, handle: usize, invocation: usize, declared_slot: usize,
     approved_slot: usize, request: &crate::dispatch::Request) -> (r: Result<(), i32>)
-    ensures valid_usize(handle) && valid_usize(invocation) && valid_usize(declared_slot)
-            && valid_usize(approved_slot) && valid_request(request_model(*request)) ==> r is Ok,
+    ensures r is Ok == (valid_usize(handle) && valid_usize(invocation) && valid_usize(declared_slot)
+            && valid_usize(approved_slot) && valid_request(request_model(*request))),
         r is Ok ==> final(out)@ == old(out)@
             + enc_issue_payload(handle, invocation, declared_slot, approved_slot, request_model(*request)),
         r is Err ==> final(out)@ == old(out)@,
@@ -1301,7 +1305,7 @@ fn write_issue(out: &mut Vec<u8>, handle: usize, invocation: usize, declared_slo
 }
 
 pub fn write_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
-    ensures valid_command(*command) ==> r is Ok,
+    ensures r is Ok == valid_command(*command),
         r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1314,7 +1318,7 @@ pub fn write_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32
 
 fn write_payload_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
     requires (*command) is Call || (*command) is Issue,
-    ensures valid_command(*command) ==> r is Ok,
+    ensures r is Ok == valid_command(*command),
         r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1339,7 +1343,7 @@ fn write_payload_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(),
 }
 
 fn write_transfer(out: &mut Vec<u8>, invocation: usize, value: &[Atom]) -> (r: Result<(), i32>)
-    ensures valid_usize(invocation) && valid_atoms(value@) ==> r is Ok,
+    ensures r is Ok == (valid_usize(invocation) && valid_atoms(value@)),
         r is Ok ==> final(out)@ == old(out)@ + enc_transfer_payload(invocation, value@),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1355,7 +1359,7 @@ fn write_transfer(out: &mut Vec<u8>, invocation: usize, value: &[Atom]) -> (r: R
 
 fn write_transfer_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
     requires (*command) is Return || (*command) is Deliver,
-    ensures valid_command(*command) ==> r is Ok,
+    ensures r is Ok == valid_command(*command),
         r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1381,7 +1385,7 @@ fn write_transfer_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<()
 
 fn write_scalar_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), i32>)
     requires !((*command) is Call || (*command) is Issue || (*command) is Return || (*command) is Deliver),
-    ensures valid_command(*command) ==> r is Ok,
+    ensures r is Ok == valid_command(*command),
         r is Ok ==> final(out)@ == old(out)@ + enc_command(*command),
         r is Err ==> final(out)@ == old(out)@,
 {
@@ -1426,7 +1430,7 @@ fn write_scalar_command(out: &mut Vec<u8>, command: &Command) -> (r: Result<(), 
 }
 
 pub fn write_frame(out: &mut Vec<u8>, frame: &Frame) -> (r: Result<(), i32>)
-    ensures valid_frame(*frame) ==> r is Ok,
+    ensures r is Ok == valid_frame(*frame),
         r is Ok ==> final(out)@ == old(out)@ + enc_frame(*frame),
         r is Err ==> final(out)@ == old(out)@,
 {
