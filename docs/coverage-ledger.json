@@ -1,0 +1,907 @@
+{
+  "schema_version": 1,
+  "boundaries": [
+    {
+      "id": "B01",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_assets.rs, tests/developer_guide.rs, tests/wasm_target.rs",
+      "rationale": "Package loading, checked assets, static envelope, and startup bootstrap are verified by C1 compiler and target suites."
+    },
+    {
+      "id": "B02",
+      "disposition": "eliminated_by_option_b",
+      "reference": "per_actor_wir_slice",
+      "rationale": "Option B loads only each actor's own sliced actor-{i}.wir without peer actor code, state, or capabilities; handoff admission is also C1 tested."
+    },
+    {
+      "id": "B03",
+      "disposition": "proved",
+      "reference": "FM-01, FM-02, FM-03, FM-04, FM-05",
+      "rationale": "Operation broker authority, grant/binding checks, historical lifetime, and bounded wire framing are verified in fetch-boundary-checked (conditional on W-A1..W-A5/F-A1..F-A6)."
+    },
+    {
+      "id": "B04",
+      "disposition": "proved",
+      "reference": "FM-04, FM-05, FM-06",
+      "rationale": "JSON/NDJSON/Wire transport channel bounds, path guards, streaming budgets, panic-free codec, and neutral response settlement are verified (conditional on W-A1..W-A5/F-A1..F-A6)."
+    },
+    {
+      "id": "B05",
+      "disposition": "proved",
+      "reference": "FM-02, FM-04, FM-07, FM-08",
+      "rationale": "Provider-neutral binding admission, trust-mode checks, host credential policy, and SSR pin/query-only mediation are verified (conditional on W-A1..W-A5/F-A1..F-A6)."
+    },
+    {
+      "id": "B06",
+      "disposition": "proved",
+      "reference": "AI-05, AI-06, FM-08",
+      "rationale": "Shared-store relays are mediated by the verified CheckedRelayRouter with dual approval, zero reverse channel, flow-graph coverage, and SSR replay gating."
+    },
+    {
+      "id": "B07",
+      "disposition": "proved",
+      "reference": "AI-05, AI-06",
+      "rationale": "Cross-actor query invalidations are mediated by verified dual-approved late_allowed-gated routing covered by the static flow graph."
+    },
+    {
+      "id": "B08",
+      "disposition": "proved",
+      "reference": "AI-02, AI-06",
+      "rationale": "Preferences enforce verified dual-approved application-preference admission, injective actor-scoped key encoding, and flow-graph relay coverage."
+    },
+    {
+      "id": "B09",
+      "disposition": "explicit_exclusion",
+      "reference": "F-A4, W-A4",
+      "rationale": "Host session continuity, redirect renewal, and arbitrary completion callbacks remain outside actor confinement under the host trust boundary."
+    },
+    {
+      "id": "B10",
+      "disposition": "c1_tested",
+      "reference": "tests/p9.rs, tests/flow_contract_coverage.rs",
+      "rationale": "Typed session info/end services and retirement cleanup effects are verified by C1 service and flow-contract coverage tests."
+    },
+    {
+      "id": "B11",
+      "disposition": "proved",
+      "reference": "AI-03",
+      "rationale": "Owned native DOM enforces verified unique-owner non-nested slot tables, live-actor DOM op admission, and injective scope_local_id encoding."
+    },
+    {
+      "id": "B12",
+      "disposition": "eliminated_by_option_b",
+      "reference": "non_nested_dom_slots",
+      "rationale": "Option B non-nested actor DOM slots eliminate cross-actor subtree discovery; closed ARIA/reference plans remain C1 tested."
+    },
+    {
+      "id": "B13",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_styles.rs, tests/typed_styles.rs",
+      "rationale": "Closed CSS admission and selector rules are C1 tested while cross-root geometry and occlusion remain excluded under W-A5."
+    },
+    {
+      "id": "B14",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_assets.rs, tests/uix_asset_rendering.rs",
+      "rationale": "Exact bundled assets, generation-checked image decoding, and cloned drag resources are verified by C1 asset suites."
+    },
+    {
+      "id": "B15",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_focus_flows.rs, tests/wasm_actor_isolation.rs",
+      "rationale": "Same-actor focus references, committed focus intents, and actor-root focus containment are verified by C1 tests."
+    },
+    {
+      "id": "B16",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_scroll.rs, tests/wasm_actor_isolation.rs",
+      "rationale": "Owned scroll roots, geometry checks, cancellation, and actor-root scroll containment are verified by C1 tests."
+    },
+    {
+      "id": "B17",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_modal_flows.rs, tests/dialogs.rs",
+      "rationale": "Modal stack coordination, popover dismissal, and visibility dependencies are verified by C1 modal/dialog suites."
+    },
+    {
+      "id": "B18",
+      "disposition": "c1_tested",
+      "reference": "tests/drag_engine.rs, tests/wasm_actor_isolation.rs",
+      "rationale": "Owned drag sessions, revision-checked drops, shadow previews, and actor-scoped drag surfaces are verified by C1 suites."
+    },
+    {
+      "id": "B19",
+      "disposition": "c1_tested",
+      "reference": "tests/composition.rs, tests/tile_map.rs",
+      "rationale": "Fixed canvas_points, force_graph, and policy-owned tile_map schemas with owned events are verified by C1 tests."
+    },
+    {
+      "id": "B20",
+      "disposition": "c1_tested",
+      "reference": "tests/p9.rs, tests/flow_contract_coverage.rs",
+      "rationale": "Scoped shortcut and visibility host views and their flow-contract edges are verified by C1 suites."
+    },
+    {
+      "id": "B21",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_editor.rs, crates/actor-wasm-runtime/tests/doc_runtime_tests.rs",
+      "rationale": "Owned editor revisions, IME/input handling, plain paste, and actor-keyed DocEngine isolation are verified by C1 suites."
+    },
+    {
+      "id": "B22",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_document_reader.rs, tests/document_interaction.rs",
+      "rationale": "Structured document reader rendering, checked links, and resource references are verified by C1 reader suites."
+    },
+    {
+      "id": "B23",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_document_wire.rs, tests/uix_document_retention.rs",
+      "rationale": "Bounded document codecs and actor-local retained roots are verified by C1 document wire and retention suites."
+    },
+    {
+      "id": "B24",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_activation.rs, tests/wasm_target.rs",
+      "rationale": "User-activated clipboard/print admission and shared-document print denial are verified by C1 activation and WASM tests."
+    },
+    {
+      "id": "B25",
+      "disposition": "c1_tested",
+      "reference": "tests/navigation.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Typed route navigation and checked external host admission are verified by C1 navigation and flow-contract tests."
+    },
+    {
+      "id": "B26",
+      "disposition": "c1_tested",
+      "reference": "tests/navigation.rs, tests/flow_contract_coverage.rs",
+      "rationale": "History ownership bookkeeping, fallback URL handling, and typed navigation guards are verified by C1 tests."
+    },
+    {
+      "id": "B27",
+      "disposition": "c1_tested",
+      "reference": "tests/timers.rs, tests/uix_countdown.rs",
+      "rationale": "Owned timers, countdown views, and degraded delivery handling are verified by C1 timer suites (timing side channels excluded under W-A5)."
+    },
+    {
+      "id": "B28",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Ambient browser geometry, viewport, and media-preference observation side channels remain outside the scoped formal model."
+    },
+    {
+      "id": "B29",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5, F-A5",
+      "rationale": "Host UUID entropy, high-resolution clocks, and deadline timing channels remain outside the scoped formal confinement model."
+    },
+    {
+      "id": "B30",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_recovery.rs",
+      "rationale": "Actor-local recovery notices and recovery teardown behavior are verified by C1 recovery tests."
+    },
+    {
+      "id": "B31",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_recovery.rs, tests/provider_admission.rs",
+      "rationale": "Startup rejection and session status surfaces are verified by C1 bootstrap and admission suites."
+    },
+    {
+      "id": "B32",
+      "disposition": "c1_tested",
+      "reference": "tests/provider_admission.rs, tests/wasm_actor_isolation.rs",
+      "rationale": "Pagehide/disposal retirement and host teardown cleanup are verified by C1 lifecycle and isolation suites."
+    },
+    {
+      "id": "B33",
+      "disposition": "proved",
+      "reference": "AI-04, FM-03",
+      "rationale": "Generational actor lifetime, historical non-resurrection, bidirectional cross-actor frame preservation, and one-shot cancel accounting are verified in actor-broker-checked."
+    },
+    {
+      "id": "B34",
+      "disposition": "eliminated_by_option_b",
+      "reference": "disjoint_wasm_linear_memory",
+      "rationale": "Option B executes every actor in a disjoint WASM linear memory so same-actor computations cannot access peer memory without an explicit broker relay."
+    }
+  ],
+  "flow_paths": [
+    {
+      "id": "S01",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Named native input to binding/state user_input seeding is lowered and covered by flow-contract C1 suites."
+    },
+    {
+      "id": "S02",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Named native element event payload to action arguments is lowered and covered by flow-contract C1 suites."
+    },
+    {
+      "id": "S03",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Named host view callback payload to action (editor, timer, visibility, shortcut, canvas) is covered by flow-contract C1 suites."
+    },
+    {
+      "id": "S04",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "User gesture occurrence/target choice itself (payload-ignoring clicks, drag target geometry) is explicitly excluded from tracked sources."
+    },
+    {
+      "id": "S05",
+      "disposition": "explicit_exclusion",
+      "reference": "G-A3",
+      "rationale": "Unnamed native or editor inputs have no contract endpoint selector and are explicitly excluded from source resolution."
+    },
+    {
+      "id": "S06",
+      "disposition": "proved",
+      "reference": "FM-01, FM-06",
+      "rationale": "Query/mutation result delivery is data-only and mediated by verified response settlement in fetch-boundary-checked and actor-broker-checked."
+    },
+    {
+      "id": "S07",
+      "disposition": "proved",
+      "reference": "FM-04",
+      "rationale": "Stream item delivery and bounded chunk/byte staging with browser EOF verification are verified in fetch-boundary-checked."
+    },
+    {
+      "id": "S08",
+      "disposition": "proved",
+      "reference": "FM-06",
+      "rationale": "Capability error/terminal outcome classification and mutation uncertainty settlement are verified in actor-broker-checked."
+    },
+    {
+      "id": "S09",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/flow_contract_coverage.rs",
+      "rationale": "Session identity, preference read, and history arrival operation ports are lowered and checked by C1 flow-contract suites."
+    },
+    {
+      "id": "S10",
+      "disposition": "eliminated_by_option_b",
+      "reference": "per_actor_wir_slice, physical_actor_id_stamping",
+      "rationale": "Undeclared shared stores are stripped from Option B per-actor WIR slices and broker reads are physically actor-stamped; declared ingress relays follow P24/AI-05."
+    },
+    {
+      "id": "S11",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/p9.rs",
+      "rationale": "Named host-view clock/visibility/timer callbacks are C1 tested; ambient internal browser observations remain excluded via H04/F13."
+    },
+    {
+      "id": "S12",
+      "disposition": "eliminated_by_option_b",
+      "reference": "disjoint_wasm_linear_memory",
+      "rationale": "Option B isolates each actor's DocEngine attachment counter in its own disjoint WASM linear memory, eliminating cross-actor editor counter coupling."
+    },
+    {
+      "id": "S13",
+      "disposition": "explicit_exclusion",
+      "reference": "F-A2, W-A4",
+      "rationale": "Provider internal identity/session/clock/transport endowments are outside the actor flow graph and rely on provider confinement/trust."
+    },
+    {
+      "id": "S14",
+      "disposition": "explicit_exclusion",
+      "reference": "F-A4, W-A4",
+      "rationale": "Loader, injected host configuration, credentials, and restored host state are trusted installation premises outside actor source endpoints."
+    },
+    {
+      "id": "S15",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_editor.rs",
+      "rationale": "Autofill, IME, and plain paste payloads delivered through named inputs follow S01/S03 C1 flow paths; pre-delivery OS behavior is outside scope."
+    },
+    {
+      "id": "S16",
+      "disposition": "proved",
+      "reference": "AI-04, FM-03",
+      "rationale": "Cancellation, actor retirement, and suppressed late delivery are verified by LifecycleMachine one-shot cancel and non-resurrection theorems."
+    },
+    {
+      "id": "K01",
+      "disposition": "proved",
+      "reference": "FM-01, FM-02, FM-03, FM-04",
+      "rationale": "Capability request dispatch enforces verified grant, identity, historical lifetime, and channel/path policy in fetch-boundary-checked."
+    },
+    {
+      "id": "K02",
+      "disposition": "proved",
+      "reference": "AI-05, AI-06",
+      "rationale": "Store-write capability fan-out to other actors is mediated by verified CheckedRelayRouter covered by the static flow graph."
+    },
+    {
+      "id": "K03",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/navigation.rs",
+      "rationale": "External navigation operations and reader/native external links map to host_effect:external_open and are verified by C1 suites."
+    },
+    {
+      "id": "K04",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/navigation.rs",
+      "rationale": "History push/replace and route links map to host_effect:route_publish and are verified by C1 flow-contract and navigation tests."
+    },
+    {
+      "id": "K05",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "history_watch invalid-location fallback replacement URL is lowered as control into route_publish and verified by C1 coverage tests."
+    },
+    {
+      "id": "K06",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/uix_activation.rs",
+      "rationale": "Clipboard write operations map to host_effect:clipboard_write and are verified by C1 flow-contract and activation suites."
+    },
+    {
+      "id": "K07",
+      "disposition": "proved",
+      "reference": "AI-02, AI-06",
+      "rationale": "Preference storage mediation, actor-scoped key injectivity, and application-preference flow-graph coverage are verified in actor-broker-checked."
+    },
+    {
+      "id": "K08",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Dynamic image, document image, and editor asset requests map to host_effect:asset_request and are C1 tested (a_lazy_image_is_requested_whenever_it_is_shown)."
+    },
+    {
+      "id": "K09",
+      "disposition": "c1_tested",
+      "reference": "tests/uix_assets.rs, tests/wasm_target.rs",
+      "rationale": "Standalone and static targets preload bundled fonts unconditionally (C1 tested); lazy CSS font loading on embed targets is excluded under F15/W-A5."
+    },
+    {
+      "id": "K10",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Rendered document extraction via print_page is excluded as a flow sink (and denied by shared_document/embed_static/compile-wasm-embed)."
+    },
+    {
+      "id": "K11",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "User-operated native copy, manual print, screenshot, and accessibility extraction of rendered DOM are explicitly outside the v1 flow model."
+    },
+    {
+      "id": "K12",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A4, F-A4",
+      "rationale": "Embedding host observation of rendered DOM or canvas relies on the trusted-host contract premise rather than actor-side confinement."
+    },
+    {
+      "id": "K13",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Browser/OS spellcheck, translation, and password-manager services observing field text are explicitly excluded from the model."
+    },
+    {
+      "id": "K14",
+      "disposition": "proved",
+      "reference": "FM-04, FM-07",
+      "rationale": "Request URL/header/body channel construction and host credential non-override/value-obliviousness are verified; downstream server logs/caches remain under W-A4/W-A5."
+    },
+    {
+      "id": "K15",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A4, F-A4",
+      "rationale": "Loader package/CSS/script/font installation is a deployment trust boundary outside actor-level flow endpoints."
+    },
+    {
+      "id": "K16",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/provider_sessions.rs",
+      "rationale": "Session-end and preference-read retirement cleanup paths are C1 tested; arbitrary external retirement triggers remain excluded under F11."
+    },
+    {
+      "id": "K17",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Diagnostic, recovery, and status UI presentation is not a flow-contract sink."
+    },
+    {
+      "id": "P01",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Local, state, and shared reads through expressions to assignments and derived values are lowered and verified by C1 flow-contract suites."
+    },
+    {
+      "id": "P02",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Record construction and field selection through bounded path precision are lowered and verified by C1 flow-contract suites."
+    },
+    {
+      "id": "P03",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "List construction, iteration, and map element-value propagation are lowered and verified by C1 flow-contract suites."
+    },
+    {
+      "id": "P04",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Filter, sort, distinct, and find predicates conservatively propagate as control dependencies and are verified by C1 coverage tests."
+    },
+    {
+      "id": "P05",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/flow_contract_coverage.rs",
+      "rationale": "Whole-value list length, option presence, and variant tag branching are lowered and verified by C1 flow-contract tests."
+    },
+    {
+      "id": "P06",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Unary/binary operators and builtins flatten operands (with field-preserving value_or) and are verified by C1 coverage tests."
+    },
+    {
+      "id": "P07",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Expression, action, and template branch conditions conservatively accumulate control dependencies across both arms in C1 suites."
+    },
+    {
+      "id": "P08",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Match scrutinee, loop collection, declared loop limit, and post-loop continuation control dependencies are verified by C1 suites."
+    },
+    {
+      "id": "P09",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/shared_pure_functions.rs, tests/fn_let_binding.rs",
+      "rationale": "Pure function, Let binding, prop, slot, generic, and behavior instantiation flow lowering are verified by C1 suites."
+    },
+    {
+      "id": "P10",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Row and outlet key dependencies conservatively feed keyed instance scopes and interactions in C1 coverage tests."
+    },
+    {
+      "id": "P11",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/flow_contract_coverage.rs",
+      "rationale": "Action argument-to-parameter propagation into action bodies and capability invocations is verified by C1 flow-contract suites."
+    },
+    {
+      "id": "P12",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/flow_contract_coverage.rs",
+      "rationale": "Await request settlement into result/error outcomes and subsequent statements is verified by C1 flow-contract suites."
+    },
+    {
+      "id": "P13",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Captured-field freshness across awaits and synchronous resource flushes is verified by C1 coverage tests."
+    },
+    {
+      "id": "P14",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs",
+      "rationale": "Control leading to await dispatch is lowered into Called occupancy in C1 tests; elapsed completion timing remains excluded under F13/W-A5."
+    },
+    {
+      "id": "P15",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/uix_outputs.rs",
+      "rationale": "Component emit payload/arguments to parent output handlers with final control context are verified by C1 suites."
+    },
+    {
+      "id": "P16",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Per-actor output count ceilings (64-per-run/256-undelivered) flow into continuation/status via the outputs place in C1 coverage tests."
+    },
+    {
+      "id": "P17",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/flow_contract_analysis.rs",
+      "rationale": "Resource arguments, when/watch guards, and parent dependencies conservatively control resource reissue in C1 suites."
+    },
+    {
+      "id": "P18",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs",
+      "rationale": "Resource result, error, and terminal ports distinguish data versus status and snapshot/family entries in C1 tests."
+    },
+    {
+      "id": "P19",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs",
+      "rationale": "Resource ready-handler execution and failure propagation into dependent resources are verified by C1 flow-contract suites."
+    },
+    {
+      "id": "P20",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Refresh, cancel, retry, append, invalidate, and keyed resource commands and synchronous ready-handler flushes are C1 tested."
+    },
+    {
+      "id": "P21",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Cursor validation, cache size, and shared actor cache budget conservatively control status/data in C1 coverage tests."
+    },
+    {
+      "id": "P22",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Stream cumulative item/byte limit failures propagate into status and retained data in C1 coverage tests."
+    },
+    {
+      "id": "P23",
+      "disposition": "proved",
+      "reference": "AI-05, AI-06",
+      "rationale": "Accepted mutation invalidation fan-out to peer actors' queries is mediated by verified dual-approved CheckedRelayRouter covered by flow_graph_relays."
+    },
+    {
+      "id": "P24",
+      "disposition": "proved",
+      "reference": "AI-05, AI-06",
+      "rationale": "Shared-store writes routing to approved reader actors with zero reverse channel are verified by CheckedRelayRouter and AI-06 coverage."
+    },
+    {
+      "id": "P25",
+      "disposition": "proved",
+      "reference": "AI-02, AI-06",
+      "rationale": "Preference write-to-read same-location relays enforce verified dual-approved application-preference admission and flow-graph coverage."
+    },
+    {
+      "id": "P26",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/navigation.rs",
+      "rationale": "Published route relays connecting route publishers to history_watch readers are verified by C1 flow-contract and navigation suites."
+    },
+    {
+      "id": "P27",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/navigation.rs",
+      "rationale": "Navigation guard inputs and guard callback coupling are conservatively joined and verified by C1 flow-contract and navigation tests."
+    },
+    {
+      "id": "P28",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/uix_editor.rs",
+      "rationale": "Editor input, commands, and initial documents propagating to editor events, state, export, and images are verified by C1 suites."
+    },
+    {
+      "id": "P29",
+      "disposition": "eliminated_by_option_b",
+      "reference": "disjoint_wasm_linear_memory",
+      "rationale": "Option B isolates each actor's DocEngine inside disjoint WASM linear memory, eliminating cross-actor editor mount attachment counters."
+    },
+    {
+      "id": "P30",
+      "disposition": "eliminated_by_option_b",
+      "reference": "disjoint_wasm_linear_memory",
+      "rationale": "Option B partitions retained document ledgers per isolated actor WASM instance; intra-actor ledger paths remain C1 tested."
+    },
+    {
+      "id": "P31",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Per-actor reference allocation budget continuation and keyed/component-owned reference reads are verified by C1 coverage tests."
+    },
+    {
+      "id": "P32",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Session-end and preference-read registration deletion effects on preference storage are verified by C1 coverage tests."
+    },
+    {
+      "id": "U01",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_native.rs",
+      "rationale": "Native bound value, checked, radio, and select option choices including legacy option text are verified by C1 suites."
+    },
+    {
+      "id": "U02",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/control_invalid_flow.rs",
+      "rationale": "Form values and constraints driving submit/invalid/change occurrences are coarsely modeled and verified by C1 suites."
+    },
+    {
+      "id": "U03",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/flow_contract_coverage.rs",
+      "rationale": "Subtree gating attributes (disabled, hidden, inert, readonly, multiple, open, popover) propagate as GATES control in C1 tests."
+    },
+    {
+      "id": "U04",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Event prevent/stop policy and element existence affecting ancestors, descendants, shortcuts, and popups are C1 tested (cross-actor nesting eliminated by Option B)."
+    },
+    {
+      "id": "U05",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Label for/wrapping/fallback activation, component ref aliases, and host children inside labels are verified by C1 coverage tests."
+    },
+    {
+      "id": "U06",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_modal_flows.rs",
+      "rationale": "Dialog, popover, and anchor layer modality and dismissal policies are coarsely modeled and verified by C1 suites."
+    },
+    {
+      "id": "U07",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Shortcut inputs, policies, reader-link activation, and host-view reports are verified by C1 coverage tests."
+    },
+    {
+      "id": "U08",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/drag_engine.rs",
+      "rationale": "Drag role values, keys, ordering, acceptance, and availability feeding delivered drag actions are verified by C1 suites."
+    },
+    {
+      "id": "U09",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/drag_engine.rs",
+      "rationale": "Drag capture listeners suppressing clicks, keys, shortcuts, and popups are lowered as event policies and verified by C1 suites."
+    },
+    {
+      "id": "U10",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Per-actor observer queue expressions, mounts, sizes, and counts propagating to observer handlers are verified by C1 coverage tests."
+    },
+    {
+      "id": "U11",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_references.rs",
+      "rationale": "Reference mount, key, gating, and component ref alias targets are verified by C1 suites (computed style/geometry remains excluded under U15/W-A5)."
+    },
+    {
+      "id": "U12",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_focus_flows.rs",
+      "rationale": "Program-directed focus, autofocus, and validation focus routing into focuswithin and keyboard/input handlers are verified by C1 suites."
+    },
+    {
+      "id": "U13",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5, G-A3",
+      "rationale": "Dynamic class/selector CSS display/visibility/pointer-events availability coupling is explicitly unmodeled in the current flow graph."
+    },
+    {
+      "id": "U14",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5, G-A3",
+      "rationale": "Conditional sibling membership driving CSS sibling-selector availability is explicitly unmodeled in the current flow graph."
+    },
+    {
+      "id": "U15",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Implicit CSS, text, and layout geometry/overlap/hit-testing/viewport channels are explicitly excluded from the formal model."
+    },
+    {
+      "id": "U16",
+      "disposition": "explicit_exclusion",
+      "reference": "L-A3, W-A2",
+      "rationale": "Dynamic text/expression/key/attribute evaluation render-fault suppression (F05) is explicitly unmodeled in flow lowering."
+    },
+    {
+      "id": "U17",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/uix_document_reader.rs",
+      "rationale": "Reader links to granted navigation operations and reader/editor images to asset requests are lowered and verified by C1 suites."
+    },
+    {
+      "id": "U18",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_asset_rendering.rs",
+      "rationale": "Image load/decode/error native callbacks and shown-image request effects are C1 tested; HTTP cache behavior remains excluded under W-A5."
+    },
+    {
+      "id": "U19",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Delivered pointerdown pointer capture routing to subsequent pointer events is modeled via the Pointer place and C1 tested."
+    },
+    {
+      "id": "U20",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Program-directed scroll, focus, and validation focus feeding visibility host-view reports are verified by C1 coverage tests."
+    },
+    {
+      "id": "F01",
+      "disposition": "explicit_exclusion",
+      "reference": "L-A3, G-A3",
+      "rationale": "Nonfinite/oversize typed state, argument, or output action-failure suppression (analysis limit 25) is explicitly excluded from lowering."
+    },
+    {
+      "id": "F02",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Keyed/component-owned reference budget continuation is C1 tested (P31); builtin range/work runtime exceptions remain excluded under F01/L-A3."
+    },
+    {
+      "id": "F03",
+      "disposition": "explicit_exclusion",
+      "reference": "G-A3, L-A3",
+      "rationale": "Field-specific outcome retyping or document-wire budget rejection switching success/failure arms is explicitly unmodeled."
+    },
+    {
+      "id": "F04",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/uix_document_retention.rs",
+      "rationale": "Document retention ledger refusal on arrivals, bound doc_text, and editor snapshots is C1 tested (cross-actor ledgers isolated by Option B)."
+    },
+    {
+      "id": "F05",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A2, L-A3",
+      "rationale": "Render-failure degradation (lastRenderSucceeded) dropping outputs or interactions is explicitly unmodeled in flow lowering."
+    },
+    {
+      "id": "F06",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_analysis.rs, tests/boundary_model.rs",
+      "rationale": "Await occupancy, freshness, and owner retirement are C1 tested (with actor retirement proved by AI-04); full action-queue bounds remain partial."
+    },
+    {
+      "id": "F07",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Modeled loop, keyed-resource, cursor, cache, stream, output, observer, and reference ceiling rejections are individually C1 tested."
+    },
+    {
+      "id": "F08",
+      "disposition": "proved",
+      "reference": "AI-04, FM-03",
+      "rationale": "Generational actor/invocation identity and monotonic retirement rejecting stale receipts and late deliveries are verified in actor-broker-checked and fetch-boundary-checked."
+    },
+    {
+      "id": "F09",
+      "disposition": "eliminated_by_option_b",
+      "reference": "disjoint_wasm_linear_memory",
+      "rationale": "Option B executes each actor in disjoint WASM linear memory, eliminating cross-actor contention on cache, observer, output, document, and reference ceilings."
+    },
+    {
+      "id": "F10",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Ambient browser storage quota/access failures caused by other origins or pages are explicitly outside the scoped model."
+    },
+    {
+      "id": "F11",
+      "disposition": "explicit_exclusion",
+      "reference": "F-A4, W-A4",
+      "rationale": "External auth-required session renewal and request-queue retirement coupling across actors remain outside the actor flow model."
+    },
+    {
+      "id": "F12",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs, tests/provider_sessions.rs",
+      "rationale": "Explicit session-end preference deletion (P32) and retirement teardown are C1 tested; later-sink suppression from page unload remains excluded."
+    },
+    {
+      "id": "F13",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Elapsed clock, timeout, staleness, scheduler, and user-timing side channels are explicitly excluded under W-A5."
+    },
+    {
+      "id": "F14",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A4, F-A6",
+      "rationale": "Non-Fetch navigation/image/font Referer leakage depends on host referrer policy (standalone no-referrer meta is also C1 tested in tests/compiler.rs)."
+    },
+    {
+      "id": "F15",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5, F-A6",
+      "rationale": "Lazy CSS font fetches in provider-neutral embed targets remain outside Fetch mediation and flow-contract coverage."
+    },
+    {
+      "id": "F16",
+      "disposition": "proved",
+      "reference": "FM-04, FM-05, FM-06",
+      "rationale": "Transport serialization limits, wire frame bounds, response budgets, and error/unknown settlement are verified in fetch-boundary-checked and actor-broker-checked."
+    },
+    {
+      "id": "F17",
+      "disposition": "proved",
+      "reference": "AI-04, FM-03",
+      "rationale": "Actor/operation disposal, one-shot cancel accounting, and late-receipt suppression are verified in actor-broker-checked and fetch-boundary-checked."
+    },
+    {
+      "id": "F18",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Unassessed arbitrary ambient browser or host-adapter state shared across operations remains outside the scoped model."
+    },
+    {
+      "id": "F19",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "Page-shared transient user-activation consumption between operations is explicitly unmodeled in the current flow graph."
+    },
+    {
+      "id": "H01",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A4, F-A4",
+      "rationale": "Server/provider internal state coupling across requests is outside the client actor model; servers retain authoritative authorization."
+    },
+    {
+      "id": "H02",
+      "disposition": "explicit_exclusion",
+      "reference": "F-A1, F-A4, W-A4",
+      "rationale": "Bundled/injected provider custody, independent approval, and host installation rely on trust premises outside flow checking."
+    },
+    {
+      "id": "H03",
+      "disposition": "explicit_exclusion",
+      "reference": "L-A1, W-A4",
+      "rationale": "Build-time module, file, and asset reads belong to the compiler/build trust boundary rather than actor runtime execution."
+    },
+    {
+      "id": "H04",
+      "disposition": "c1_tested",
+      "reference": "tests/flow_contract_coverage.rs",
+      "rationale": "Named visibility callbacks and program scroll/focus visibility reports (U20) are C1 tested; ambient CSS/media/viewport geometry remains excluded under W-A5."
+    },
+    {
+      "id": "H05",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5",
+      "rationale": "User/browser/OS observation, copying, printing, translation, or assistive extraction of rendered output is explicitly excluded."
+    },
+    {
+      "id": "H06",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A4, F-A4",
+      "rationale": "Trusted host DOM mutation, mount environment tampering, and app disposal remain outside actor confinement under the host trust premise."
+    },
+    {
+      "id": "H07",
+      "disposition": "c1_tested",
+      "reference": "tests/compiler.rs, tests/uix_styles.rs, tests/wasm_target.rs",
+      "rationale": "Closed syntax, adapter allowlists, and CSS admission reject arbitrary script, raw browser APIs, and arbitrary CSS URLs/imports in C1 suites."
+    },
+    {
+      "id": "H08",
+      "disposition": "proved",
+      "reference": "FM-01, FM-02, AI-02, AI-05",
+      "rationale": "Unauthorized actor capability use, store read/write, host-op access, and unapproved provider destinations are rejected by verified broker theorems."
+    },
+    {
+      "id": "H09",
+      "disposition": "explicit_exclusion",
+      "reference": "G-A2, G-A3",
+      "rationale": "Flow-contract checking is opt-in via explicit contract-checked CLI/API entry points; unchecked compile commands emit not_requested."
+    },
+    {
+      "id": "H10",
+      "disposition": "proved",
+      "reference": "FG-05",
+      "rationale": "Explicit Unknown and Lost graph places are gated fail-closed by verified decide()/decide_rules() in flow-kernel-checked (omitted lowering edges remain under G-A3)."
+    },
+    {
+      "id": "H11",
+      "disposition": "proved",
+      "reference": "FG-01, FG-02, FG-03, FG-04, FG-05, FG-06, FG-07",
+      "rationale": "Graph slice closure, reachability certificate, negative probe exclusion, witness replay, transfer algebra, interning injectivity, and work bounds are verified in flow-kernel-checked."
+    },
+    {
+      "id": "H12",
+      "disposition": "explicit_exclusion",
+      "reference": "W-A5, G-A3",
+      "rationale": "Future unimplemented file/media/map/chart/streaming adapters require explicit inventory classification before admission."
+    }
+  ]
+}
