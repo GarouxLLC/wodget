@@ -7,12 +7,14 @@ implementation plan, and the Stage 0 prospective obligation ledger below.
 **FG-01..07 are verified in the shared graph core**, with two independent
 reviews. RH-05 production compiler evidence is complete locally on both
 supported targets. **FM-01..05 are verified in the executable fetch reference
-model**, with two independent review/fix rounds. Its effect-plan validator,
-verified wire codec, and SSR `query_only` broker checks execute in production
-paths; `FM-JS` remains conditional on `F-A1..F-A6`. Remaining Stage 3/5
-obligations **`FM-06..08`, `AI-02..06`, `FL-01..03`, and `FS-01` are
-prospectively registered as `pending`** (0 verified Verus obligations for
-unbuilt Stage 3/5 crates) and WASM/isolation/flow guarantees remain
+model** (`crates/fetch-boundary-checked/`), and **FM-06..08 and AI-02..06 are
+verified in the unified actor-broker reference model**
+(`crates/actor-broker-checked/`), with independent clean-context reviews and
+production integration into `fetch-broker-wasm`, `dom_shell/caps.rs`, and
+`wodget-ssr`; `FM-JS` remains conditional on `F-A1..F-A6`. Remaining Stage 5
+obligations **`FL-01..03` and `FS-01` are prospectively registered as
+`pending`** (0 verified Verus obligations for unbuilt Stage 5 crate
+`crates/flow-lower-checked/`) and WASM/isolation/flow guarantees remain
 conditional on **`W-A1..W-A5`** (browser, WASM engine, thin app shell,
 host/CSP/server authorization, and unmodeled browser side channels). The scoped
 exception is in root `AGENTS.md`; other repository contracts remain C1.
@@ -103,6 +105,7 @@ Run a declarative per-family Verus gate (each with a fresh output directory):
 ```text
 cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target flow-kernel . VERUS NEW_OUTPUT
 cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-fetch . VERUS NEW_OUTPUT
+cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-isolation . VERUS NEW_OUTPUT
 ```
 
 Legacy aliases `formal . VERUS NEW_OUTPUT` (`flow-kernel`) and

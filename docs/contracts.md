@@ -3,10 +3,10 @@
 This document records the standalone C1 compiler and runtime boundaries for
 Wodget `0.1.0`. Outside the scoped Verus authorization in `AGENTS.md`
 (`FG-01..07` verified in `crates/flow-kernel-checked/`, `FM-01..05` verified in
-`crates/fetch-boundary-checked/`, `FM-06..08`, `AI-02..06`,
-`FL-01..03`, and `FS-01` prospectively registered `pending`, conditional `FM-JS`
-under unproved premises `F-A1..F-A6`, and WASM/isolation/flow guarantees
-conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
+`crates/fetch-boundary-checked/`, `FM-06..08` and `AI-02..06` verified in
+`crates/actor-broker-checked/`, `FL-01..03` and `FS-01` prospectively registered
+`pending`, conditional `FM-JS` under unproved premises `F-A1..F-A6`, and
+WASM/isolation/flow guarantees conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
 evidence only and carry no whole-browser, whole-compiler, or noninterference
 claim.
 
@@ -427,7 +427,7 @@ admission, including denying `print_page`):
   scoped fail-closed `verification/actor-fetch/runtime-sources.json` inventory
   covering root manifests/toolchain, pinned `vendor/ses-2.3.0.umd.min.js` +
   `vendor/SES-LICENSE`,
-  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/**`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-broker-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/**`,
   `src/runtime/**`, `src/providers/{mod,host,wire}.rs`,
   `src/providers/neutral/**`, `src/boundary/**`, `src/backends/wasm/**`, core
   `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
@@ -444,16 +444,18 @@ admission, including denying `print_page`):
   unconditional fetch-impossibility; `confined_adapter` in WASM or
   `confined_wasm` in SES classifies as `ineligible` (`incompatible_trust`). No
   whole-compiler, IR-lowering, JS-refinement, noninterference, or
-  production-security claim follows from this target; `FM-01..03` remain for the
-  reference machine; backends always retain server-side authorization.
+  production-security claim follows from this target; `FM-01..08` and
+  `AI-02..06` remain for the verified reference models under `W-A1..W-A5`;
+  backends always retain server-side authorization.
 
 - **Option A HTML streaming & in-place hydration (Option B-ready, C1 test evidence only):**
   All SSR HTML serialization, streaming swapper, hydration, and server host
   runtime boundaries below are **C1 test evidence only** (`LAB-050`) and carry
   **no** formal proof, IR-lowering, JS-refinement, noninterference, or
   production-security claim; scoped Verus verification remains strictly limited
-  to `FG-01..04` (`crates/flow-kernel-checked/`) and `FM-01..03`
-  (`crates/fetch-boundary-checked/`).
+  to `FG-01..07` (`crates/flow-kernel-checked/`), `FM-01..05`
+  (`crates/fetch-boundary-checked/`), and `FM-06..08` / `AI-02..06`
+  (`crates/actor-broker-checked/`, conditional on `W-A1..W-A5`).
   - *CLI `--enable-ssr` and emitted bundle artifacts (`src/main.rs`,
     `src/backends/wasm/{bundle,manifest,dom_shell}.rs`):* `--enable-ssr` applies
     exclusively to WASM compile commands (`compile-wasm`, `compile-wasm-embed`,
@@ -777,7 +779,7 @@ only; does not execute Verus proofs or upgrade any `pending` obligation):
   SES `FM-JS`, WASM, admission, and SSR confinement surface (`Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `vendor/ses-2.3.0.umd.min.js`,
   `vendor/SES-LICENSE`,
-  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/{Cargo.toml,Cargo.lock,src/**}`,
+  `crates/{flow-kernel-checked,fetch-boundary-checked,actor-broker-checked,actor-wasm-runtime,fetch-broker-wasm,gateway-capability-wasm,wodget-ssr}/{Cargo.toml,Cargo.lock,src/**}`,
   `src/runtime/**`, `src/providers/{mod,host,wire}.rs`, `src/providers/neutral/**`,
   `src/boundary/**`, `src/limits.rs`, `src/language/{check,authority}.rs`,
   `src/server.rs`, `src/main.rs`,

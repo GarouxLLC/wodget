@@ -3320,4 +3320,39 @@ fn unified_exports_reject_malformed_truncated_trailing_and_over_limit_wire_input
         broker.admit_capability_pin_bytes(&huge),
         wire::ERR_LIMIT_EXCEEDED
     );
+
+    // FM-07 defense-in-depth: validate_credentials_from_input zeroizes raw
+    // credential payload bytes in broker linear memory on accept, reject, and error.
+    let secret_payload = unified::encode_validate_credentials(&unified::ValidateCredentialsInput {
+        origin_matches_dest: true,
+        is_canonical_https_or_loopback: true,
+        plan_digest: hex64(b'c'),
+        declared: vec![DeclaredCredHeader {
+            name: b"authorization".to_vec(),
+            max_bytes: 64,
+        }],
+        existing_header_names: Vec::new(),
+        check_injection: true,
+        supplied: vec![SuppliedCredHeader {
+            name: b"authorization".to_vec(),
+            value: b"Bearer super-secret-token-xyz".to_vec(),
+        }],
+        base_request_bytes: 16,
+        max_request_bytes: 256,
+        unbounded_complete_neutral: false,
+    });
+    let len = secret_payload.len();
+    let ptr = broker.reserve_input(len).expect("reserve input");
+    unsafe {
+        std::ptr::copy_nonoverlapping(secret_payload.as_ptr(), ptr, len);
+    }
+    assert_eq!(broker.validate_credentials_from_input(len), 1);
+    assert!(
+        broker
+            .input_slice(len)
+            .expect("input slice")
+            .iter()
+            .all(|&b| b == 0),
+        "validate_credentials_from_input must zeroize input buffer"
+    );
 }

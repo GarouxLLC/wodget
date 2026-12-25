@@ -7,11 +7,12 @@ compilation, and the claim must retain every unproved boundary around that call.
 
 | Result | Ordinary production execution | Remaining boundary |
 | --- | --- | --- |
-| FG-01..04 graph results | `src/flow_contract/kernel.rs` and `verified_bridge.rs` call `flow-kernel-checked`; accepted slices, certificates and witnesses are retained and used for actual contract decisions. | Source-to-graph lowering, string/number conversion and endpoint selection are C1. A sound checker cannot find a dependency omitted from its input graph. (`FG-05..07` are prospectively registered `pending`.) |
+| FG-01..07 graph results | `src/flow_contract/kernel.rs`, `verified_bridge.rs`, and `evidence/replay.rs` call `flow-kernel-checked`; accepted slices, certificates, composed `decide()`/`decide_rules()`, transfer compaction, interning injectivity, and witnesses are retained and used for actual contract decisions. | Source-to-graph lowering and endpoint selection remain C1 (`FL-01..03`, `FS-01` pending). A sound checker cannot find a dependency omitted from its input graph. |
 | Checked fetch effect-plan admission | `src/providers/neutral/admission.rs::approve` unconditionally calls `fetch_effects::check`, which calls `fetch-boundary-checked::effect_plan::check_plan` before constructing `Approved`. | Requirements collection, independent policy conversion and effect classification are C1. The checker proves the supplied effects are allowed; it does not discover omitted effects. |
-| FM-01..03 authority, dispatch and finite traces | The ordinary Rust build compiles executable reference semantics (and `fetch_broker_wasm.wasm` compiles `Machine::step` unmodified). | Actual browser execution is related by the unproved `F-A1..F-A6` (SES) or `W-A1..W-A5` (WASM) premises. Linking this crate does not prove the emitted JavaScript/WASM shell refines these semantics. (`FM-04..08` are prospectively registered `pending`.) |
+| FM-01..05 authority, dispatch, streaming, and wire codec | The ordinary Rust build compiles executable reference semantics (`fetch_broker_wasm.wasm` and `wodget-ssr` compile `Machine::step`, `wire_core`/`wire_frame`, and `query_only` unmodified). | Actual browser/SSR execution is related by the unproved `F-A1..F-A6` (SES) or `W-A1..W-A5` (WASM) premises. Linking this crate does not prove the emitted JavaScript/WASM shell refines these semantics. |
+| FM-06..08 & AI-02..06 unified actor broker | `crates/actor-broker-checked/` (187 Verus obligations, 22 negative mutations) compiles unmodified into `crates/fetch-broker-wasm/` (7 additive C-ABI exports + `dom_shell/caps.rs` delegation) and `crates/wodget-ssr/` (`evaluate_neutral_response`, credential header validation, monotonic `EffectDisposition`, query-only classification, replay error classification, same-origin `forward_headers`, and capability pin checks). | WASM actor isolation, broker mediation, and SSR guarantees remain conditional on explicit unproved premises `W-A1..W-A5` (WASM engine, unproved single-actor VM, thin app shell, host/CSP/server authz, and unmodeled browser side channels). |
 | FM-JS | Conditional corollary for eligible provider-neutral SES embed executions with exclusively confined adapters, injected or bundled. | SES, lowering, runtime refinement, host behavior, platform correctness and attribution premises (`F-A1..F-A6`) remain explicit. Static, trusted-host and mixed execution are excluded. Not an all-network theorem. |
-| Stage 0 prospective families (`AI-02..06`, `FL-01..03`, `FS-01`) | Registered prospectively with status `pending`; no Verus proof or checked crate is claimed verified yet. | Remain C1 test evidence only until checked crates verify; future WASM/isolation/flow guarantees remain conditional on `W-A1..W-A5` (browser, WASM engine, thin app shell, host/CSP/server authorization, and unmodeled browser side channels). |
+| Stage 5 prospective family (`FL-01..03`, `FS-01`) | Registered prospectively with status `pending`; no Verus proof or checked crate is claimed verified yet. | Remain C1 test evidence only until `crates/flow-lower-checked/` verifies; future lowering/flow guarantees remain conditional on `L-A1..L-A3`, `W-A1..W-A5`, and `F-A1..F-A6`. |
 
 ## Build identity gate
 
@@ -47,6 +48,7 @@ Commands, each with a fresh output directory (declarative per-family `verificati
 cargo run --locked --manifest-path harnesses/release-hardening/Cargo.toml -- ledger-check
 cargo run --locked --offline --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target flow-kernel . VERUS OUTPUT
 cargo run --locked --offline --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-fetch . VERUS OUTPUT
+cargo run --locked --offline --manifest-path harnesses/release-hardening/Cargo.toml -- formal --target actor-isolation . VERUS OUTPUT
 ```
 
 Legacy aliases `formal . VERUS OUTPUT` and `fetch-formal . VERUS OUTPUT` remain supported.
@@ -67,8 +69,8 @@ Unknown source inventory yields `incomplete`; excluded execution modes yield
 
 The runtime inventory is compiled into the emitter and compared to reviewed source
 pins over the scoped fetch, WASM, SSR, and admission confinement surface (root
-manifests/toolchain, pinned SES runtime and license, the six checked/WASM/SSR
-confinement crates including `crates/wodget-ssr/`, `src/runtime/**`,
+manifests/toolchain, pinned SES runtime and license, the seven checked/WASM/SSR
+confinement crates including `crates/actor-broker-checked/` and `crates/wodget-ssr/`, `src/runtime/**`,
 `src/providers/{mod,host,wire}.rs`, `src/providers/neutral/**`, `src/boundary/**`,
 `src/backends/wasm/**`, core `src/backends/web/{mod,embed,javascript,bootstrap,dom,patch,host,host_adapters,services,html,navigation,navigation_runtime,static_execution}.rs`,
 `src/limits.rs`, `src/language/{check,authority}.rs`, `src/server.rs`, `src/main.rs`,

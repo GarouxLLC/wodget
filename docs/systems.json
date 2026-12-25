@@ -36,6 +36,7 @@
         "crates/wodget-ssr/src/async_stream.rs",
         "crates/wodget-ssr/tests/ssr_streaming_tests.rs",
         "verification/README.md",
+        "verification/production-applicability.md",
         "verification/actor-isolation/gate.json",
         "verification/actor-isolation/function-inventory.json",
         "verification/actor-isolation/theorems.json",
@@ -43,6 +44,7 @@
         "verification/actor-fetch/theorems.json",
         "verification/actor-fetch/runtime-sources.json",
         "harnesses/release-hardening/src/gate.rs",
+        "harnesses/release-hardening/src/inventory.rs",
         "harnesses/release-hardening/src/ledger.rs",
         ".github/workflows/ci.yml",
         ".github/actions/setup/action.yml"

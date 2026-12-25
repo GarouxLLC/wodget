@@ -63,5 +63,26 @@ findings (all remediated prior to Round 2):
 
 ## Round 2 (2026-12-25)
 
-Pending execution of independent clean-context Round 2 reviewers (`s3-rev2-ai`,
-`s3-rev2-fm`).
+Two independent clean-context reviewers audited `AI-02..06`, ledgers, CI, and
+gate compliance (`s3-rev2-ai`) and `FM-06..08` + production wiring
+(`s3-rev2-fm`). Both confirmed all Round 1 Verus proof, spec, negative-mutation,
+wire-parity, DOM shell, and `wodget-ssr` findings were closed with zero new
+code/proof defects, and reported two documentation/pinning items:
+
+1. **P1-1 (`harnesses/release-hardening/src/inventory.rs`)**:
+   `crates/actor-broker-checked/{Cargo.toml,Cargo.lock,src}` was not yet listed
+   in `SCOPED_SOURCE_DIRS` / `SCOPED_EXPLICIT_FILES`.
+   - *Remediation*: Added `crates/actor-broker-checked/{Cargo.toml,Cargo.lock,src}`
+     to `inventory.rs` and its unit test, and regenerated
+     `src/providers/neutral/fetch_profile/sources.rs` and
+     `verification/actor-fetch/runtime-sources.json` via `fetch-inventory`.
+2. **P2-1 (Stale `pending` prose)**: Updated remaining pre-Stage-3 `pending`
+   text in `verification/README.md`, `verification/actor-fetch/theorems.json`,
+   `verification/production-applicability.md`, and `docs/contracts.md`, and
+   added an explicit `validate_credentials_from_input` linear-memory
+   zeroization regression test in `crates/fetch-broker-wasm/tests/broker.rs`.
+
+## Round 3 Sign-Off Confirmation (2026-12-25)
+
+Pending final clean-context verification pass (`s3-rev3-signoff`) after
+re-pinning and prose reconciliation.
