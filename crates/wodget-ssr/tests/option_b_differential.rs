@@ -1634,10 +1634,12 @@ app "SSR Atomic Batch B06 Test" {
         assert_eq!(store_entries[0]["field"], "theme");
         assert_eq!(store_entries[0]["relay_seq"], 1);
         assert_eq!(store_entries[0]["value_json"], "\"dark\"");
+        assert_eq!(store_entries[0]["relay_batch"], 1);
         assert_eq!(store_entries[1]["store"], "shared");
         assert_eq!(store_entries[1]["field"], "count");
         assert_eq!(store_entries[1]["relay_seq"], 2);
         assert_eq!(store_entries[1]["value_json"], "1");
+        assert_eq!(store_entries[1]["relay_batch"], 1);
         assert_eq!(
             r1["store_revisions"],
             json!({ "shared.theme": 1, "shared.count": 2 })
@@ -2427,6 +2429,436 @@ fn real_chromium_option_b_per_actor_live_b06_b07_ssr_hydration_and_isolated_mism
     assert!(
         cdp.console_errors.is_empty(),
         "unexpected browser console errors: {:?}",
+        cdp.console_errors
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(server);
+    let _ = fs::remove_dir_all(&profile_dir);
+    let _ = fs::remove_dir_all(&runtime_dir);
+}
+
+#[test]
+#[ignore = "requires real Chromium and built actor_wasm_runtime.wasm + fetch_broker_wasm.wasm"]
+fn real_chromium_option_b_atomic_ssr_hydration_preserves_batch_and_zero_double_fetch() {
+    let chrome = find_chromium().expect("Chromium/Chrome/Edge executable not found");
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let runtime_dir = locate_wasm_runtime_dir(&repo_root);
+
+    const ATOMIC_HYDRATE_SOURCE: &str = r#"
+app "SSR Atomic Batch Hydration Test" {
+  layout workspace {
+    <main class="atomic-shell">
+      <section class="reader-pane"><actor-slot name="reader_slot" /></section>
+    </main>
+  }
+
+  record Empty {}
+  record BootPayload { theme: text; count: number; }
+  record SnapReq { theme: text; count: number; }
+  record SnapRes { label: text; }
+
+  data shared {
+    theme: text = "light";
+    count: number = 0;
+  }
+
+  capability set_theme writes shared.theme;
+  capability set_count writes shared.count;
+  capability load_boot query(Empty) -> BootPayload;
+  capability load_snap query(SnapReq) -> SnapRes;
+
+  headless actor writer {
+    uses load_boot, set_theme, set_count;
+    reads shared;
+    state last_theme: text = "light";
+    resource boot: BootPayload = load_boot(Empty {}) ready apply_boot;
+
+    action apply_boot(res: BootPayload) {
+      set last_theme = res.theme;
+    }
+
+    action publish_boot() {
+      invoke set_theme("dark");
+      invoke set_count(shared.count + 1);
+    }
+  }
+
+  actor reader {
+    uses load_snap;
+    reads shared;
+    resource snap: SnapRes = load_snap(SnapReq { theme: shared.theme, count: shared.count });
+    derive is_intermediate_dark_zero: bool = shared.theme == "dark" && shared.count == 0;
+
+    view in reader_slot {
+      <div class="reader-atomic">
+        <span class="r-theme">{shared.theme}</span>
+        <span class="r-count">{shared.count}</span>
+        {#if is_intermediate_dark_zero}<span class="reader-intermediate">INTERMEDIATE_DARK_ZERO</span>{/if}
+        <span class="r-snap">{#if has_value(snap.data)}{value_or(snap.data, SnapRes { label: "none" }).label}{:else}loading{/if}</span>
+      </div>
+    }
+  }
+}
+"#;
+    const ATOMIC_HYDRATE_POLICY: &str = r#"{
+  "schema_version": 3,
+  "data": { "shared": { "fields": { "theme": "text", "count": "number" } } },
+  "capabilities": {
+    "set_theme": { "store": "shared", "field": "theme" },
+    "set_count": { "store": "shared", "field": "count" }
+  },
+  "records": {
+    "Empty": {},
+    "BootPayload": { "theme": "text", "count": "number" },
+    "SnapReq": { "theme": "text", "count": "number" },
+    "SnapRes": { "label": "text" }
+  },
+  "providers": {
+    "boot_api": { "transport": "json", "path": "/api/boot" },
+    "snap_api": { "transport": "json", "path": "/api/snap" }
+  },
+  "operations": {
+    "load_boot": {
+      "kind": "query",
+      "input": { "record": "Empty" },
+      "output": { "record": "BootPayload" },
+      "binding": "boot_api"
+    },
+    "load_snap": {
+      "kind": "query",
+      "input": { "record": "SnapReq" },
+      "output": { "record": "SnapRes" },
+      "binding": "snap_api"
+    }
+  },
+  "actors": {
+    "writer": { "reads": ["shared"], "uses": ["load_boot", "set_theme", "set_count"] },
+    "reader": { "reads": ["shared"], "uses": ["load_snap"] }
+  }
+}"#;
+
+    let policy = WodgetPolicy::from_json(ATOMIC_HYDRATE_POLICY).expect("atomic hydrate policy");
+    let wasm_bundle = compile_wasm(
+        ATOMIC_HYDRATE_SOURCE,
+        &policy,
+        Profile::Legacy,
+        &WasmEmitOptions {
+            enable_ssr: true,
+            per_actor_isolation: true,
+            runtime_dir: Some(runtime_dir.clone()),
+            ..WasmEmitOptions::default()
+        },
+    )
+    .expect("compile atomic hydrate bundle");
+    let mut ssr_bundle = SsrBundle::from_wasm_bundle(&wasm_bundle).expect("atomic SsrBundle");
+
+    // Override `actor-0.wir` so `apply_boot` atomically invokes BOTH `set_theme` and `set_count`
+    // in one SSR B06 wave, and refresh `manifest_json` so browser SHA-256 verification matches.
+    let writer_program = Program {
+        operations: vec![OperationSpec {
+            name: "load_boot".to_owned(),
+            kind: OP_QUERY,
+            invalidates: vec![],
+            output_type: None,
+            item_type: None,
+        }],
+        data_stores: vec![DataStore {
+            name: "shared".to_owned(),
+            fields: vec![
+                (
+                    "theme".to_owned(),
+                    actor_wasm_runtime::value::Value::Text("light".to_owned()),
+                ),
+                (
+                    "count".to_owned(),
+                    actor_wasm_runtime::value::Value::Num(0.0),
+                ),
+            ],
+        }],
+        capabilities: vec![
+            (
+                "set_theme".to_owned(),
+                "shared".to_owned(),
+                "theme".to_owned(),
+            ),
+            (
+                "set_count".to_owned(),
+                "shared".to_owned(),
+                "count".to_owned(),
+            ),
+        ],
+        actors: vec![Actor {
+            name: "writer".to_owned(),
+            reads: vec!["shared".to_owned()],
+            uses: vec![
+                "load_boot".to_owned(),
+                "set_theme".to_owned(),
+                "set_count".to_owned(),
+            ],
+            state: vec![],
+            scope_fields: vec![],
+            derived: vec![],
+            resources: vec![Resource {
+                name: "boot".to_owned(),
+                operation: "load_boot".to_owned(),
+                op_kind: OP_QUERY,
+                query: None,
+                argument: Expr::Record(vec![]),
+                when: None,
+                watch: None,
+                ready: Some("apply_boot".to_owned()),
+                family: None,
+                cursor: None,
+                cache: None,
+                data_parents: vec![],
+            }],
+            resource_order: vec!["boot".to_owned()],
+            interactions: vec![],
+            actions: vec![Action {
+                name: "apply_boot".to_owned(),
+                scope: None,
+                concurrency: CONC_DROP,
+                lifetime: LIFE_ACTOR,
+                params: vec![],
+                body: vec![
+                    Stmt::Invoke {
+                        capability: "set_theme".to_owned(),
+                        store: "shared".to_owned(),
+                        field: "theme".to_owned(),
+                        argument: Expr::Field {
+                            base: Box::new(Expr::SrcResource {
+                                name: "boot".to_owned(),
+                                member: "data".to_owned(),
+                            }),
+                            name: "theme".to_owned(),
+                        },
+                    },
+                    Stmt::Invoke {
+                        capability: "set_count".to_owned(),
+                        store: "shared".to_owned(),
+                        field: "count".to_owned(),
+                        argument: Expr::Field {
+                            base: Box::new(Expr::SrcResource {
+                                name: "boot".to_owned(),
+                                member: "data".to_owned(),
+                            }),
+                            name: "count".to_owned(),
+                        },
+                    },
+                ],
+            }],
+            view: vec![],
+            headless: true,
+            surfaces: vec![],
+        }],
+        ..Program::default()
+    };
+    let actor0_wir = encode_program(&writer_program);
+    let actor0_sha = format!("{:x}", Sha256::digest(&actor0_wir));
+    ssr_bundle.manifest.artifacts.insert(
+        "actor-0.wir".to_owned(),
+        ArtifactDigest {
+            bytes: actor0_wir.len(),
+            sha256: actor0_sha,
+        },
+    );
+    ssr_bundle.manifest_json =
+        serde_json::to_string_pretty(&ssr_bundle.manifest).expect("reserialize manifest_json");
+    ssr_bundle.assets.insert(
+        "actor-0.wir".to_owned(),
+        ServedAsset {
+            bytes: actor0_wir,
+            mime: "application/octet-stream".to_owned(),
+        },
+    );
+
+    struct AtomicSsrTransport;
+    impl SsrTransport for AtomicSsrTransport {
+        fn execute_query(&self, req: &SsrQueryRequest) -> SsrQueryOutcome {
+            match req.path.as_str() {
+                "/api/boot" => SsrQueryOutcome::OkJson(r#"{"theme":"dark","count":1}"#.to_owned()),
+                "/api/snap" => {
+                    let parsed: Value = req
+                        .body
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({}));
+                    let theme = parsed["theme"].as_str().unwrap_or("?");
+                    let count = parsed["count"].as_i64().unwrap_or(-1);
+                    SsrQueryOutcome::OkJson(
+                        json!({ "label": format!("snap-{theme}-{count}") }).to_string(),
+                    )
+                }
+                other => SsrQueryOutcome::Error {
+                    code: "not_found".to_owned(),
+                    message: format!("unexpected path {other}"),
+                },
+            }
+        }
+    }
+
+    struct AtomicHttpApi {
+        boot_calls: Arc<AtomicUsize>,
+        snap_calls: Arc<AtomicUsize>,
+    }
+    impl HttpApiHandler for AtomicHttpApi {
+        fn handle(
+            &self,
+            method: &str,
+            path: &str,
+            _query: &str,
+            _body: &[u8],
+        ) -> Option<ApiResponse> {
+            match (method, path) {
+                ("POST" | "GET", "/api/boot") => {
+                    self.boot_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"theme":"dark","count":1}"#))
+                }
+                ("POST" | "GET", "/api/snap") => {
+                    self.snap_calls.fetch_add(1, Ordering::SeqCst);
+                    Some(ApiResponse::json_ok(r#"{"label":"browser-refetched"}"#))
+                }
+                _ => None,
+            }
+        }
+    }
+
+    let boot_calls = Arc::new(AtomicUsize::new(0));
+    let snap_calls = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback atomic SSR port");
+    let server = spawn_ssr_server(
+        Arc::new(ssr_bundle),
+        listener,
+        SsrHttpServerConfig::default()
+            .with_transport(Arc::new(AtomicSsrTransport))
+            .with_api_handler(Arc::new(AtomicHttpApi {
+                boot_calls: Arc::clone(&boot_calls),
+                snap_calls: Arc::clone(&snap_calls),
+            })),
+    )
+    .expect("spawn atomic SSR server");
+    let base_url = server.origin();
+
+    let profile_dir = env::temp_dir().join(format!(
+        "wodget-stage4-atomic-hydrate-cdp-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&profile_dir).unwrap();
+
+    let mut child = ProcessCommand::new(&chrome)
+        .args([
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--remote-debugging-port=0",
+            "--window-size=1280,860",
+            &format!("--user-data-dir={}", profile_dir.display()),
+            "about:blank",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn Chromium");
+
+    let active_port_file = profile_dir.join("DevToolsActivePort");
+    let ws_url = {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Ok(raw) = fs::read_to_string(&active_port_file)
+                && let Some(port_line) = raw.lines().next()
+                && let Ok(cdp_port) = port_line.trim().parse::<u16>()
+                && let Ok(targets) = cdp_list_targets(cdp_port)
+                && let Some(u) = targets
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|t| t["type"] == "page"))
+                    .and_then(|t| t["webSocketDebuggerUrl"].as_str())
+            {
+                break u.to_owned();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Chromium CDP endpoint"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    let mut cdp = CdpClient::connect(&ws_url).expect("connect CDP");
+    cdp.call("Page.enable", json!({})).expect("Page.enable");
+    cdp.call("Runtime.enable", json!({}))
+        .expect("Runtime.enable");
+    cdp.call("Page.navigate", json!({ "url": format!("{base_url}/") }))
+        .expect("navigate to atomic SSR page");
+
+    let hydrated = cdp
+        .eval_promise(
+            r#"(async () => {
+                const deadline = Date.now() + 8000;
+                while (Date.now() < deadline) {
+                    if (document.documentElement.dataset.ready === 'true') {
+                        return {
+                            ok: true,
+                            theme: document.querySelector('.r-theme')?.textContent,
+                            count: document.querySelector('.r-count')?.textContent,
+                            snap: document.querySelector('.r-snap')?.textContent,
+                            intermediateNodes: document.querySelectorAll('.reader-intermediate').length,
+                            stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                        };
+                    }
+                    await new Promise(r => setTimeout(r, 30));
+                }
+                return {
+                    ok: false,
+                    docReady: document.documentElement.dataset.ready || null,
+                    stats: window.__WODGET_WASM__ ? window.__WODGET_WASM__.getStats() : null,
+                };
+            })()"#,
+        )
+        .expect("evaluate atomic SSR hydration");
+
+    assert_eq!(
+        hydrated["ok"], true,
+        "atomic SSR page failed to hydrate: {hydrated}"
+    );
+    assert_eq!(hydrated["theme"], "dark");
+    assert_eq!(hydrated["count"], "1");
+    assert_eq!(hydrated["snap"], "snap-dark-1");
+    assert_eq!(hydrated["intermediateNodes"], 0);
+    assert_eq!(
+        hydrated["stats"]["hydrated"], true,
+        "atomic SSR batch must hydrate cleanly: {hydrated}"
+    );
+    assert_eq!(
+        hydrated["stats"]["hydrationFallback"], false,
+        "atomic SSR batch must NOT trigger HydrationMismatchError fallback: {hydrated}"
+    );
+    assert_eq!(
+        boot_calls.load(Ordering::SeqCst),
+        0,
+        "hydrated writer must NOT double-fetch /api/boot"
+    );
+    assert_eq!(
+        snap_calls.load(Ordering::SeqCst),
+        0,
+        "hydrated reader must NOT double-fetch /api/snap or fetch intermediate (dark, 0)"
+    );
+    assert!(
+        cdp.console_errors.is_empty(),
+        "unexpected browser console errors during atomic SSR hydration: {:?}",
         cdp.console_errors
     );
 
