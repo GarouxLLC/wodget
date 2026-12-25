@@ -305,25 +305,18 @@ fn run_with_args(
         return Err("--limit applies to compiler commands and limits".into());
     }
     // A contract is never accepted and then left unchecked.
-    let is_providers_compile = args.first().is_some_and(|c| c == "providers-compile");
     if flow_contract.is_some()
         && !args.first().is_some_and(|command| command == "check")
-        && (!is_wasm_command || is_providers_compile)
+        && !is_wasm_command
     {
         return Err(
-            "--flow-contract applies only to check, compile-wasm, and compile-wasm-embed; providers-compile does not accept --flow-contract".into(),
+            "--flow-contract applies only to check, compile-wasm, compile-wasm-embed, and --target=wasm providers-compile".into(),
         );
     }
     match args.as_slice() {
         [command, source, policy, package, approval, out]
             if command == "providers-compile" && target_wasm =>
         {
-            if flow_contract.is_some() {
-                return Err(
-                    "--flow-contract is not supported together with --target=wasm providers-compile"
-                        .into(),
-                );
-            }
             use wodget::providers::neutral::{admission, files};
             let error = |e| format!("provider metadata rejected: {e:?}");
             let policy = admission::read_language_policy(&files::read(std::path::Path::new(policy))?)?;
@@ -331,6 +324,10 @@ fn run_with_args(
             let approval = admission::parse_policy(&files::read(std::path::Path::new(approval))?).map_err(error)?;
             let neutral_plans = load_neutral_plans(&provider_plans)?;
             let linked = source_files::load(std::path::Path::new(source), project_root.as_deref())?;
+            let parsed_contract = load_flow_contract(flow_contract)?;
+            let contract_opts = parsed_contract
+                .as_ref()
+                .map(wodget::check::ContractOptions::new);
             let options = wodget::wasm::WasmEmitOptions {
                 value_profile,
                 base: application_base,
@@ -341,9 +338,16 @@ fn run_with_args(
                 minify_js,
                 ..wodget::wasm::WasmEmitOptions::default()
             };
-            let bundle = wodget::wasm::compile_wasm_neutral_linked(
-                &linked, &policy, profile, &inputs, &approval, &options,
-            )?;
+            let bundle = wodget::wasm::compile_wasm_neutral_linked_with_contract(
+                &linked,
+                &policy,
+                profile,
+                &inputs,
+                &approval,
+                contract_opts,
+                &options,
+            )
+            .map_err(report_contract_failure)?;
             bundle.write_to(&PathBuf::from(out))?;
             for warning in &bundle.warnings {
                 println!("warning: {warning}");
@@ -494,12 +498,6 @@ fn run_with_args(
             let bundle = if let (Some(pkg_path), Some(app_path)) =
                 (provider_package, provider_approval)
             {
-                if flow_contract.is_some() {
-                    return Err(
-                        "--flow-contract is not yet supported together with --provider-package/--provider-approval"
-                            .into(),
-                    );
-                }
                 use wodget::providers::neutral::{admission, files};
                 let error = |e| format!("provider metadata rejected: {e:?}");
                 let policy =
@@ -510,65 +508,40 @@ fn run_with_args(
                 let neutral_plans = load_neutral_plans(&provider_plans)?;
                 let linked =
                     source_files::load(std::path::Path::new(source), project_root.as_deref())?;
+                let parsed_contract = load_flow_contract(flow_contract)?;
+                let contract_opts = parsed_contract
+                    .as_ref()
+                    .map(wodget::check::ContractOptions::new);
                 let neutral_options = wodget::wasm::WasmEmitOptions {
                     neutral_plans,
                     ..options
                 };
-                wodget::wasm::compile_wasm_neutral_linked(
+                wodget::wasm::compile_wasm_neutral_linked_with_contract(
                     &linked,
                     &policy,
                     profile,
                     &inputs,
                     &approval,
+                    contract_opts,
                     &neutral_options,
-                )?
+                )
+                .map_err(report_contract_failure)?
             } else {
                 let policy = Policy::from_json(&fs::read_to_string(policy)?)?;
                 let linked =
                     source_files::load(std::path::Path::new(source), project_root.as_deref())?;
-                let parsed_contract = if let Some(path) = flow_contract {
-                    Some(
-                        wodget::flow_contract::Contract::from_boundary(Some(&fs::read_to_string(
-                            path,
-                        )?))
-                        .map_err(|error| error.to_string())?,
-                    )
-                } else {
-                    None
-                };
+                let parsed_contract = load_flow_contract(flow_contract)?;
                 let contract_opts = parsed_contract
                     .as_ref()
                     .map(wodget::check::ContractOptions::new);
-                match wodget::wasm::compile_wasm_linked(
+                wodget::wasm::compile_wasm_linked(
                     &linked,
                     &policy,
                     profile,
                     contract_opts,
                     &options,
-                ) {
-                    Ok(bundle) => bundle,
-                    Err(failure) => {
-                        let Some(report) = failure.report else {
-                            return Err(failure.diagnostic.into());
-                        };
-                        for diagnostic in &report.diagnostics {
-                            eprintln!("{diagnostic}");
-                            for related in &diagnostic.related {
-                                eprintln!(
-                                    "  {}:{}:{}: {}",
-                                    related.source.as_deref().unwrap_or("source"),
-                                    related.line,
-                                    related.column,
-                                    related.message
-                                );
-                            }
-                        }
-                        for rule in &report.rules {
-                            eprintln!("rule {}: {}", rule.id, rule.status.name());
-                        }
-                        return Err("flow contract check failed".into());
-                    }
-                }
+                )
+                .map_err(report_contract_failure)?
             };
             bundle.write_to(&PathBuf::from(out))?;
             for warning in &bundle.warnings {
@@ -610,6 +583,40 @@ fn run_with_args(
         _ => return Err("Usage: wodget [--root DIRECTORY] [--limit=NAME=VALUE] [--target-profile=web-legacy|web-uix-1] [--target=web|wasm] [--embed] [--enable-ssr] [--minify-js|--no-minify-js] [--runtime-dir=DIR] [--value-profile=bounded|complete] [--provider-package=FILE --provider-approval=FILE] [--provider-plan=FILE] [--flow-contract=FILE] [--application-base=/apps/name/] fmt [--check|--write] FILE... | check SOURCE POLICY | migrate-labels [--check|--write] FILE... | ir SOURCE POLICY | ast SOURCE | schema-policy SOURCE | providers-compile --experimental SOURCE POLICY PACKAGE APPROVAL BUILD MATERIAL_ROOT OUT | providers-check SOURCE POLICY PACKAGE APPROVAL OUT | providers-report REQUIREMENTS APPROVAL | compile SOURCE POLICY OUT | compile-wasm SOURCE POLICY OUT | compile-wasm-embed SOURCE POLICY OUT | compile-web-static SOURCE POLICY ADAPTER_OR_DASH OUT | serve OUT PORT | limits | registry-check | format-data OUT [ZONE...]".into()),
     }
     Ok(())
+}
+
+fn load_flow_contract(
+    path: Option<PathBuf>,
+) -> Result<Option<wodget::flow_contract::Contract>, Box<dyn std::error::Error>> {
+    match path {
+        Some(path) => Ok(Some(
+            wodget::flow_contract::Contract::from_boundary(Some(&fs::read_to_string(path)?))
+                .map_err(|error| error.to_string())?,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn report_contract_failure(failure: wodget::check::ContractFailure) -> Box<dyn std::error::Error> {
+    let Some(report) = failure.report else {
+        return failure.diagnostic.into();
+    };
+    for diagnostic in &report.diagnostics {
+        eprintln!("{diagnostic}");
+        for related in &diagnostic.related {
+            eprintln!(
+                "  {}:{}:{}: {}",
+                related.source.as_deref().unwrap_or("source"),
+                related.line,
+                related.column,
+                related.message
+            );
+        }
+    }
+    for rule in &report.rules {
+        eprintln!("rule {}: {}", rule.id, rule.status.name());
+    }
+    "flow contract check failed".into()
 }
 
 fn load_neutral_plans(
