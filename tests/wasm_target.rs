@@ -302,10 +302,19 @@ const DRAG_BOARD_POLICY: &str = r#"{
 #[test]
 fn wasm_cli_value_profile_is_explicit_and_versioned() {
     let out = unique_temp_dir("value-profile");
+    // examples/hello-world declares a store capability (`capability post writes board.message`),
+    // so it emits WIR v10 carrying the capability table plus the explicit value-profile byte.
+    let cap_v = wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION;
     for (flags, expected) in [
-        (vec![], Some(("bounded", 7))),
-        (vec!["--value-profile=bounded"], Some(("bounded", 7))),
-        (vec!["--value-profile=complete"], Some(("complete", 8))),
+        (vec![], Some(("bounded", cap_v, 0u8))),
+        (
+            vec!["--value-profile=bounded"],
+            Some(("bounded", cap_v, 0u8)),
+        ),
+        (
+            vec!["--value-profile=complete"],
+            Some(("complete", cap_v, 1u8)),
+        ),
         (vec!["--value-profile=other"], None),
         (
             vec!["--value-profile=complete", "--value-profile=bounded"],
@@ -328,16 +337,14 @@ fn wasm_cli_value_profile_is_explicit_and_versioned() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        if let Some((profile, version)) = expected {
+        if let Some((profile, version, profile_byte)) = expected {
             let manifest: Value =
                 serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
             let wir = fs::read(out.join("app.wir")).unwrap();
             assert_eq!(manifest["value_profile"], profile);
             assert_eq!(manifest["wir_version"], version);
             assert_eq!(u32::from_le_bytes(wir[4..8].try_into().unwrap()), version);
-            if version == 8 {
-                assert_eq!(wir[8], 1);
-            }
+            assert_eq!(wir[8], profile_byte);
         }
     }
     let wrong_target = std::process::Command::new(env!("CARGO_BIN_EXE_wodget"))
@@ -421,14 +428,18 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             "{name}: ses.js must not be emitted"
         );
 
-        // Valid WIR1 v4 binary IR.
+        // Valid WIR1 binary IR (v7 without store capabilities, v10 with store capability table).
         let wir = fs::read(out_dir.join("app.wir")).expect("app.wir");
         assert!(wir.len() > 32, "{name}: app.wir too small");
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
-        assert_eq!(
-            u32::from_le_bytes(wir[4..8].try_into().unwrap()),
-            WIR_VERSION,
-            "{name}: expected WIR v{WIR_VERSION}"
+        let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+        assert!(
+            matches!(
+                wir_ver,
+                WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+            ),
+            "{name}: expected WIR v{WIR_VERSION} or v{}, got v{wir_ver}",
+            wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
         );
 
         // Compiled CSS present.
@@ -442,7 +453,7 @@ fn compile_wasm_cli_compiles_real_apps_with_zero_app_js_and_zero_ses_js() {
             serde_json::from_str(&manifest_text).expect("valid WasmManifest");
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.target, "wasm-standalone");
-        assert_eq!(manifest.wir_version, WIR_VERSION);
+        assert_eq!(manifest.wir_version, wir_ver);
         assert!(!manifest.ses_required);
 
         // Clean ES module dom-shell.mjs without eval/Function/innerHTML/SES.
@@ -630,12 +641,17 @@ fn dom_shell_tree_shaking_runtime_profile_and_wir_v4_string_table() {
         ("plan-review", &pr_wir),
     ] {
         assert_eq!(&wir[..4], WIR_MAGIC, "{name}: bad WIR1 magic");
-        assert_eq!(
-            u32::from_le_bytes(wir[4..8].try_into().unwrap()),
-            WIR_VERSION,
-            "{name}: expected WIR1 v{WIR_VERSION}"
+        let wir_ver = u32::from_le_bytes(wir[4..8].try_into().unwrap());
+        assert!(
+            matches!(
+                wir_ver,
+                WIR_VERSION | wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
+            ),
+            "{name}: expected WIR1 v{WIR_VERSION} or v{}, got v{wir_ver}",
+            wodget::wasm::ir_encode::WIR_CAP_TABLE_VERSION
         );
-        let str_count = u32::from_le_bytes(wir[8..12].try_into().unwrap());
+        let str_offset = if wir_ver >= 8 { 9 } else { 8 };
+        let str_count = u32::from_le_bytes(wir[str_offset..str_offset + 4].try_into().unwrap());
         assert!(str_count > 0, "{name}: expected non-empty StringTable");
     }
     // WIR1 v3 baseline for crm was 380,758 B; v4 StringTable interning cuts it dramatically.
@@ -16859,7 +16875,10 @@ fn dom_shell_audit_remediation_guards_host_ops_budgets_origins_credentials_utf8_
         .find("await runHostOp(ef, hostOp, triggerEvent);")
         .expect("runHostOp dispatch");
     assert!(check_pos < denied_pos && denied_pos < dispatch_pos);
-    assert!(run_eff.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"));
+    assert!(
+        !run_eff.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "runEffect must fail closed when actor_host_ops is absent"
+    );
 
     // 2. P1 #5 & P1 #6: input_ptr budget errors propagate as 'budget' (not 'protocol'/'unavailable').
     assert!(shell.contains("const ERR_LIMIT_EXCEEDED = -6;"));
@@ -17057,8 +17076,8 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "hydration replay must use own-property lookup on config.host_ops"
     );
     assert!(
-        hydrate_body.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
-        "hydration replay must gate historyWatchers on actor_host_ops / explicit grants"
+        !hydrate_body.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "hydration replay must fail closed when actor_host_ops is absent"
     );
     assert!(
         hydrate_body.contains("actorAllowedHostOps(ef.actor).includes(ef.op)"),
@@ -17266,11 +17285,8 @@ fn dom_shell_round2_audit_remediation_guards_replay_js_cap_urls_headers_limits_a
         "syncRouteHref must use own-property host_ops checks on both href sync and click"
     );
     assert!(
-        route_href_fn
-            .matches("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)")
-            .count()
-            >= 2,
-        "syncRouteHref must gate on actor_host_ops / explicit grants on both href sync and click"
+        !route_href_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "syncRouteHref must fail closed when actor_host_ops is absent"
     );
     assert!(
         route_href_fn.contains("actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp)"),
@@ -17485,7 +17501,7 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
     );
 
     let sync_hv_start = shell
-        .find("function syncHostView(nodeId, op, lid, argJson)")
+        .find("function syncHostView(nodeId, op, lid, argJson, expectedActorIdx = null)")
         .expect("syncHostView");
     let sync_hv_end = shell[sync_hv_start..]
         .find("function encodeDomEvent(")
@@ -17498,17 +17514,17 @@ fn dom_shell_round3_audit_remediation_guards_utf8_userinfo_sticky_denials_origin
     assert!(
         sync_hv_fn.contains("if (actorIdx < 0) {")
             && sync_hv_fn.contains(
-                "activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson));"
+                "activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson, expectedActorIdx));"
             ),
         "syncHostView must defer detached nodes via activePendingDomSync until attached to actor root"
     );
     assert!(
-        sync_hv_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
-        "syncHostView must gate on actor_host_ops / explicit grants"
+        !sync_hv_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "syncHostView must fail closed when actor_host_ops is absent"
     );
     assert!(
-        sync_hv_fn.contains("actorAllowedHostOps(actorIdx).includes(op)"),
-        "syncHostView must check actorAllowedHostOps(actorIdx).includes(op)"
+        sync_hv_fn.contains("actorAllowedHostOps(authActorIdx).includes(op)"),
+        "syncHostView must check actorAllowedHostOps(authActorIdx).includes(op)"
     );
     assert!(
         sync_hv_fn.contains("Object.prototype.hasOwnProperty.call(config.host_ops, op)"),
@@ -17564,12 +17580,16 @@ fn dom_shell_round4_audit_remediation_guards_path_smuggling_external_link_base_a
         .find("let dragSession = null;")
         .expect("end of syncExternalLink");
     let ext_fn = &shell[ext_start..ext_start + ext_end];
+    assert!(
+        !ext_fn.contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)"),
+        "syncExternalLink must fail closed when actor_host_ops is absent"
+    );
     assert_eq!(
         ext_fn
-            .matches("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op)")
+            .matches("const opAllowed = actorOps.includes(op);")
             .count(),
         2,
-        "syncExternalLink must gate both click and sync paths on (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op)"
+        "syncExternalLink must gate both click and sync paths on actorOps.includes(op)"
     );
     assert_eq!(
         ext_fn

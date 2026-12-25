@@ -5695,13 +5695,33 @@ fn problem_reply(code: &str, retry: &str, message: &str) -> Value {
 // Actor-Scoped Document Engine & `actor_doc_call` Dispatcher
 // ============================================================================
 
+const MAX_DOC_HANDLE_ID: u64 = (1u64 << 53) - 1;
+
+fn parse_handle_id(val: &Value) -> Option<u64> {
+    let h = val.get_field("$doc_handle").and_then(Value::as_num)?;
+    if !h.is_finite() || h < 1.0 || h.fract() != 0.0 || h > crate::value::MAX_SAFE_INT_F64 {
+        return None;
+    }
+    Some(h as u64)
+}
+
+fn parse_actor_idx(req: &Value) -> Option<usize> {
+    let n = req.get_field("actor_idx").and_then(Value::as_num)?;
+    if !n.is_finite() || n < 0.0 || n.fract() != 0.0 || n > crate::value::MAX_SAFE_INT_F64 {
+        return None;
+    }
+    usize::try_from(n as u64).ok()
+}
+
 #[derive(Clone, Default)]
 pub struct DocEngine {
     next_handle: u64,
     next_attachment_gen: u64,
     docs: IndexedMap<u64, (usize, WireDoc)>,
+    doc_handles_by_actor: IndexedMap<usize, VecDeque<u64>>,
     texts: IndexedMap<u64, (usize, String, String)>, // handle -> (actor_idx, text, digest_hex)
-    editors: IndexedMap<String, MountedEditor>,
+    text_handles_by_actor: IndexedMap<usize, VecDeque<u64>>,
+    editors: IndexedMap<(usize, String), MountedEditor>,
 }
 
 impl DocEngine {
@@ -5710,93 +5730,116 @@ impl DocEngine {
             next_handle: 1,
             next_attachment_gen: 1,
             docs: IndexedMap::new(),
+            doc_handles_by_actor: IndexedMap::new(),
             texts: IndexedMap::new(),
+            text_handles_by_actor: IndexedMap::new(),
             editors: IndexedMap::new(),
         }
     }
 
     pub fn clear(&mut self) {
         self.docs.clear();
+        self.doc_handles_by_actor.clear();
         self.texts.clear();
+        self.text_handles_by_actor.clear();
         self.editors.clear();
     }
 
-    fn alloc_handle(&mut self) -> u64 {
+    fn alloc_handle(&mut self) -> Result<u64, DocError> {
         let id = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
-        id
+        if id == 0 || id >= MAX_DOC_HANDLE_ID {
+            return Err(DocError::LimitExceeded);
+        }
+        let next = self
+            .next_handle
+            .checked_add(1)
+            .ok_or(DocError::LimitExceeded)?;
+        self.next_handle = next;
+        Ok(id)
     }
 
-    pub fn store_doc(&mut self, actor_idx: usize, kind: &str, doc: WireDoc) -> Value {
-        if self.docs.len() >= DOC_MAX_RETAINED_HANDLES {
-            let oldest = self.docs.keys().next().copied();
-            if let Some(oldest) = oldest {
+    pub fn store_doc(
+        &mut self,
+        actor_idx: usize,
+        kind: &str,
+        doc: WireDoc,
+    ) -> Result<Value, DocError> {
+        let id = self.alloc_handle()?;
+        let queue = self.doc_handles_by_actor.get_or_insert_default(actor_idx);
+        while queue.len() >= DOC_MAX_RETAINED_HANDLES {
+            if let Some(oldest) = queue.pop_front() {
                 self.docs.remove(&oldest);
             }
         }
-        let id = self.alloc_handle();
+        queue.push_back(id);
         let digest = doc.digest_hex.clone();
         let node_count = doc.node_count;
         self.docs.insert(id, (actor_idx, doc));
-        Value::record(vec![
+        Ok(Value::record(vec![
             ("$doc_handle".to_owned(), Value::Num(id as f64)),
             ("$doc_kind".to_owned(), Value::Text(kind.to_owned())),
             ("digest".to_owned(), Value::Text(digest)),
             ("node_count".to_owned(), Value::Num(node_count as f64)),
-        ])
+        ]))
     }
 
-    pub fn store_text(&mut self, actor_idx: usize, text: String) -> Value {
-        if self.texts.len() >= DOC_MAX_RETAINED_HANDLES {
-            let oldest = self.texts.keys().next().copied();
-            if let Some(oldest) = oldest {
+    pub fn store_text(&mut self, actor_idx: usize, text: String) -> Result<Value, DocError> {
+        let id = self.alloc_handle()?;
+        let queue = self.text_handles_by_actor.get_or_insert_default(actor_idx);
+        while queue.len() >= DOC_MAX_RETAINED_HANDLES {
+            if let Some(oldest) = queue.pop_front() {
                 self.texts.remove(&oldest);
             }
         }
-        let id = self.alloc_handle();
+        queue.push_back(id);
         let digest = sha256_hex(text.as_bytes());
         let len = text.chars().count();
         self.texts.insert(id, (actor_idx, text, digest.clone()));
-        Value::record(vec![
+        Ok(Value::record(vec![
             ("$doc_handle".to_owned(), Value::Num(id as f64)),
             ("$doc_kind".to_owned(), Value::Text("doc_text".to_owned())),
             ("digest".to_owned(), Value::Text(digest)),
             ("length".to_owned(), Value::Num(len as f64)),
-        ])
+        ]))
     }
 
-    pub fn get_doc_by_handle(&self, handle: u64) -> Option<&WireDoc> {
-        self.docs.get(&handle).map(|(_, d)| d)
+    pub fn get_doc_by_handle(&self, actor_idx: usize, handle: u64) -> Option<&WireDoc> {
+        self.docs
+            .get(&handle)
+            .and_then(|(owner, d)| (*owner == actor_idx).then_some(d))
     }
 
-    pub fn get_text_by_handle(&self, handle: u64) -> Option<&str> {
-        self.texts.get(&handle).map(|(_, s, _)| s.as_str())
+    pub fn get_text_by_handle(&self, actor_idx: usize, handle: u64) -> Option<&str> {
+        self.texts
+            .get(&handle)
+            .and_then(|(owner, s, _)| (*owner == actor_idx).then_some(s.as_str()))
     }
 
     pub fn resolve_doc(
         &self,
+        actor_idx: usize,
         val: &Value,
         policy: &LinkPolicy,
         enforce_policy: bool,
     ) -> Result<WireDoc, DocError> {
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            let id = h as u64;
+        if val.get_field("$doc_handle").is_some() {
+            let id = parse_handle_id(val).ok_or(DocError::InvalidInput)?;
             return self
                 .docs
                 .get(&id)
-                .map(|(_, d)| d.clone())
+                .and_then(|(owner, d)| (*owner == actor_idx).then(|| d.clone()))
                 .ok_or(DocError::InvalidInput);
         }
         decode_wire_value(val, policy, enforce_policy)
     }
 
-    pub fn resolve_text(&self, val: &Value) -> Result<String, DocError> {
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            let id = h as u64;
+    pub fn resolve_text(&self, actor_idx: usize, val: &Value) -> Result<String, DocError> {
+        if val.get_field("$doc_handle").is_some() {
+            let id = parse_handle_id(val).ok_or(DocError::InvalidInput)?;
             return self
                 .texts
                 .get(&id)
-                .map(|(_, s, _)| s.clone())
+                .and_then(|(owner, s, _)| (*owner == actor_idx).then(|| s.clone()))
                 .ok_or(DocError::InvalidInput);
         }
         val.as_str()
@@ -5804,12 +5847,18 @@ impl DocEngine {
             .ok_or(DocError::InvalidInput)
     }
 
-    /// Builtin `document_outline(doc)` — works on `$doc_handle`, raw WireDocument,
-    /// and legacy synthetic handle records carrying an `"outline"` field.
-    pub fn eval_outline(&self, val: &Value) -> Value {
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            if let Some((_, doc)) = self.docs.get(&(h as u64)) {
-                return extract_outline(&doc.normalized);
+    /// Builtin `document_outline(doc)` — works on `$doc_handle` (owned by `actor_idx`),
+    /// raw WireDocument, and legacy synthetic handle records carrying an `"outline"` field.
+    pub fn eval_outline(&self, actor_idx: usize, val: &Value) -> Value {
+        if val.get_field("$doc_handle").is_some() {
+            if let Some(id) = parse_handle_id(val)
+                && let Some((owner, doc)) = self.docs.get(&id)
+            {
+                return if *owner == actor_idx {
+                    extract_outline(&doc.normalized)
+                } else {
+                    Value::list(Vec::new())
+                };
             }
             if let Some(o) = val.get_field("outline") {
                 return o.clone();
@@ -5826,16 +5875,29 @@ impl DocEngine {
             .unwrap_or_else(|| Value::list(Vec::new()))
     }
 
-    /// Builtin `document_range_valid(doc, revision, range)` — works on `$doc_handle`,
-    /// raw WireDocument, and legacy synthetic handle records.
-    pub fn eval_range_valid(&self, doc_val: &Value, revision: &str, range: &Value) -> bool {
-        if let Some(h) = doc_val.get_field("$doc_handle").and_then(Value::as_num) {
-            if let Some((_, doc)) = self.docs.get(&(h as u64)) {
-                return build_doc_index(&doc.normalized)
-                    .is_some_and(|idx| range_bounds(&idx, revision, range).is_some());
+    /// Builtin `document_range_valid(doc, revision, range)` — works on `$doc_handle`
+    /// (owned by `actor_idx`), raw WireDocument, and legacy synthetic handle records.
+    pub fn eval_range_valid(
+        &self,
+        actor_idx: usize,
+        doc_val: &Value,
+        revision: &str,
+        range: &Value,
+    ) -> bool {
+        if doc_val.get_field("$doc_handle").is_some() {
+            if let Some(id) = parse_handle_id(doc_val)
+                && let Some((owner, doc)) = self.docs.get(&id)
+            {
+                return *owner == actor_idx
+                    && build_doc_index(&doc.normalized)
+                        .is_some_and(|idx| range_bounds(&idx, revision, range).is_some());
             }
-            // Fall through to legacy synthetic handle record check.
-            return legacy_range_valid(doc_val, revision, range);
+            // Only allow legacy synthetic handle fallback when explicit `nodes` map is present;
+            // stale/foreign `$doc_handle` records fail closed.
+            if doc_val.get_field("nodes").is_some() {
+                return legacy_range_valid(doc_val, revision, range);
+            }
+            return false;
         }
         if doc_val.get_field("root").is_some()
             && doc_val
@@ -5878,10 +5940,12 @@ impl DocEngine {
     }
 
     fn op_document_parse(&mut self, req: &Value) -> Value {
-        let actor_idx = req
-            .get_field("actor_idx")
-            .and_then(Value::as_num)
-            .unwrap_or(0.0) as usize;
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![(
+                "reply".to_owned(),
+                problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+            )]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let references = req
             .get_field("references")
@@ -5894,9 +5958,9 @@ impl DocEngine {
         let source_val = req.get_field("source").unwrap_or(&Value::Null);
         let reply = (|| -> Result<Value, DocError> {
             let fmt = DocFormat::parse_str(fmt_str)?;
-            let source = self.resolve_text(source_val)?;
+            let source = self.resolve_text(actor_idx, source_val)?;
             let parsed = parse_markdown(&source, fmt, references, &policy)?;
-            let handle = self.store_doc(actor_idx, "document", parsed.doc);
+            let handle = self.store_doc(actor_idx, "document", parsed.doc)?;
             let warnings =
                 Value::list(parsed.warnings.iter().map(ParseWarning::to_value).collect());
             Ok(Value::variant(
@@ -5928,10 +5992,12 @@ impl DocEngine {
     }
 
     fn op_document_export(&mut self, req: &Value) -> Value {
-        let actor_idx = req
-            .get_field("actor_idx")
-            .and_then(Value::as_num)
-            .unwrap_or(0.0) as usize;
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![(
+                "reply".to_owned(),
+                problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+            )]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let references = req
             .get_field("references")
@@ -5944,9 +6010,9 @@ impl DocEngine {
         let doc_val = req.get_field("document").unwrap_or(&Value::Null);
         match (|| -> Result<(Value, String), DocError> {
             let fmt = DocFormat::parse_str(fmt_str)?;
-            let doc = self.resolve_doc(doc_val, &policy, false)?;
+            let doc = self.resolve_doc(actor_idx, doc_val, &policy, false)?;
             let exported = export_markdown(&doc, fmt, references, &policy)?;
-            let handle = self.store_text(actor_idx, exported.clone());
+            let handle = self.store_text(actor_idx, exported.clone())?;
             let reply = Value::variant("Ok", Value::record(vec![("text".to_owned(), handle)]));
             Ok((reply, exported))
         })() {
@@ -5974,10 +6040,23 @@ impl DocEngine {
     }
 
     fn op_doc_read(&self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("error".to_owned(), Value::Text("invalid_input".to_owned())),
+            ]);
+        };
         let val = req.get_field("value").unwrap_or(&Value::Null);
-        if let Some(h) = val.get_field("$doc_handle").and_then(Value::as_num) {
-            let id = h as u64;
-            if let Some((_, doc)) = self.docs.get(&id) {
+        if val.get_field("$doc_handle").is_some() {
+            let Some(id) = parse_handle_id(val) else {
+                return Value::record(vec![
+                    ("ok".to_owned(), Value::Bool(false)),
+                    ("error".to_owned(), Value::Text("stale_handle".to_owned())),
+                ]);
+            };
+            if let Some((owner, doc)) = self.docs.get(&id)
+                && *owner == actor_idx
+            {
                 let kind = val
                     .get_field("$doc_kind")
                     .and_then(Value::as_str)
@@ -5990,7 +6069,9 @@ impl DocEngine {
                     ("node_count".to_owned(), Value::Num(doc.node_count as f64)),
                 ]);
             }
-            if let Some((_, text, digest)) = self.texts.get(&id) {
+            if let Some((owner, text, digest)) = self.texts.get(&id)
+                && *owner == actor_idx
+            {
                 return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(true)),
                     ("kind".to_owned(), Value::Text("doc_text".to_owned())),
@@ -6024,10 +6105,19 @@ impl DocEngine {
     }
 
     fn op_reader_prepare(&self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                (
+                    "error".to_owned(),
+                    Value::Text("invalid_document".to_owned()),
+                ),
+            ]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let doc_val = req.get_field("document").unwrap_or(&Value::Null);
         let enforce_links = !policy.external_hosts.is_empty() || !policy.routes.is_empty();
-        let doc = match self.resolve_doc(doc_val, &policy, enforce_links) {
+        let doc = match self.resolve_doc(actor_idx, doc_val, &policy, enforce_links) {
             Ok(d) => d,
             Err(_) => {
                 return Value::record(vec![
@@ -6136,6 +6226,12 @@ impl DocEngine {
     }
 
     fn op_reader_range_text(&self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("valid".to_owned(), Value::Bool(false)),
+            ]);
+        };
         let policy = LinkPolicy::from_value(req.get_field("link_policy"));
         let doc_val = req.get_field("document").unwrap_or(&Value::Null);
         let rev = req
@@ -6144,7 +6240,7 @@ impl DocEngine {
             .unwrap_or("");
         let start = req.get_field("start").cloned().unwrap_or(Value::Null);
         let end = req.get_field("end").cloned().unwrap_or(Value::Null);
-        let Ok(doc) = self.resolve_doc(doc_val, &policy, false) else {
+        let Ok(doc) = self.resolve_doc(actor_idx, doc_val, &policy, false) else {
             return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("valid".to_owned(), Value::Bool(false)),
@@ -6197,15 +6293,19 @@ impl DocEngine {
     }
 
     fn op_editor_sync(&mut self, req: &Value) -> Value {
-        let actor_idx = req
-            .get_field("actor_idx")
-            .and_then(Value::as_num)
-            .unwrap_or(0.0) as usize;
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("error".to_owned(), Value::Text("invalid_input".to_owned())),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let editor_key = (actor_idx, editor_id.clone());
         let node_id = req
             .get_field("node_id")
             .and_then(Value::as_num)
@@ -6237,7 +6337,7 @@ impl DocEngine {
         if ack_seq.is_some() != ack_inc.is_some() {
             let events = self
                 .editors
-                .get(editor_id.as_str())
+                .get(&editor_key)
                 .map(|ed| vec![ed.rejected_envelope("schema")])
                 .unwrap_or_default();
             return Value::record(vec![
@@ -6251,7 +6351,7 @@ impl DocEngine {
             _ => None,
         };
         let doc_val = input.get_field("document").unwrap_or(&Value::Null);
-        let doc = match self.resolve_doc(doc_val, &policy, false) {
+        let doc = match self.resolve_doc(actor_idx, doc_val, &policy, false) {
             Ok(d) => d,
             Err(_) => {
                 return Value::record(vec![
@@ -6269,15 +6369,21 @@ impl DocEngine {
             bytes: doc.canonical.len(),
         };
 
-        if let Some(ed) = self.editors.get_mut(editor_id.as_str()) {
+        if let Some(ed) = self.editors.get_mut(&editor_key) {
+            let Some(next_inc) = ed.incarnation_counter.checked_add(1) else {
+                return Value::record(vec![
+                    ("ok".to_owned(), Value::Bool(false)),
+                    (
+                        "error".to_owned(),
+                        Value::Text("COUNTER_OVERFLOW".to_owned()),
+                    ),
+                    ("events".to_owned(), Value::list(Vec::new())),
+                ]);
+            };
             ed.node_id = node_id;
             ed.editable = editable;
             ed.link_policy = policy;
-            let fresh_inc = format!(
-                "editor:{}:{}",
-                ed.attachment_generation,
-                ed.incarnation_counter.saturating_add(1)
-            );
+            let fresh_inc = format!("editor:{}:{next_inc}", ed.attachment_generation);
             let upd = ed
                 .session
                 .update(&session_id, revision, reset_epoch, ack, fp, fresh_inc);
@@ -6285,7 +6391,7 @@ impl DocEngine {
             let mut action = "noop";
             match upd {
                 SessionUpdate::ResetExplicit | SessionUpdate::ResetSessionChanged => {
-                    ed.incarnation_counter = ed.incarnation_counter.saturating_add(1);
+                    ed.incarnation_counter = next_inc;
                     if let Ok(model) = EditorModel::from_wire_doc(&doc) {
                         let first = model.first_position();
                         ed.model = model;
@@ -6394,8 +6500,15 @@ impl DocEngine {
                 ("events".to_owned(), Value::list(Vec::new())),
             ]);
         };
+        let Some(next_attach_gen) = self.next_attachment_gen.checked_add(1) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("error".to_owned(), Value::Text("limit_exceeded".to_owned())),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let attach = self.next_attachment_gen.to_string();
-        self.next_attachment_gen = self.next_attachment_gen.saturating_add(1);
+        self.next_attachment_gen = next_attach_gen;
         let inc = format!("editor:{attach}:1");
         let Ok(session) = EditorSession::new(session_id, inc.clone(), revision, reset_epoch, fp)
         else {
@@ -6434,7 +6547,7 @@ impl DocEngine {
         let wire = ed.model.wire();
         let sel_val = ed.selected.to_value();
         let events = vec![ed.reset_envelope("initial"), ed.selection_envelope()];
-        self.editors.insert(editor_id, ed);
+        self.editors.insert(editor_key, ed);
         Value::record(vec![
             ("ok".to_owned(), Value::Bool(true)),
             ("action".to_owned(), Value::Text("present".to_owned())),
@@ -6446,8 +6559,8 @@ impl DocEngine {
         ])
     }
 
-    fn emit_changed_snapshot(&mut self, editor_id: &str) -> Result<Option<Value>, DocError> {
-        let Some(ed) = self.editors.get(editor_id) else {
+    fn emit_changed_snapshot(&mut self, key: &(usize, String)) -> Result<Option<Value>, DocError> {
+        let Some(ed) = self.editors.get(key) else {
             return Ok(None);
         };
         let snap = ed.model.snapshot()?;
@@ -6456,8 +6569,8 @@ impl DocEngine {
             bytes: snap.canonical.len(),
         };
         let actor_idx = ed.actor_idx;
-        let handle = self.store_doc(actor_idx, "document_value", snap);
-        let ed = self.editors.get_mut(editor_id).expect("editor exists");
+        let handle = self.store_doc(actor_idx, "document_value", snap)?;
+        let ed = self.editors.get_mut(key).expect("editor exists");
         let seq = ed.session.sequence;
         ed.session.document = fp;
         ed.session.published(seq, fp);
@@ -6481,11 +6594,19 @@ impl DocEngine {
     }
 
     fn op_editor_input(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("changed".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let editor_key = (actor_idx, editor_id);
         let Some(cmd) = req.get_field("command") else {
             return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
@@ -6505,7 +6626,7 @@ impl DocEngine {
             .and_then(|v| Selection::from_value(v).ok());
 
         let outcome = {
-            let Some(ed) = self.editors.get_mut(editor_id.as_str()) else {
+            let Some(ed) = self.editors.get_mut(&editor_key) else {
                 return Value::record(vec![
                     ("ok".to_owned(), Value::Bool(false)),
                     ("changed".to_owned(), Value::Bool(false)),
@@ -6519,7 +6640,7 @@ impl DocEngine {
             Ok((change, history_reset)) => {
                 let mut events = Vec::new();
                 if change.changed {
-                    if let Some(ed) = self.editors.get_mut(editor_id.as_str()) {
+                    if let Some(ed) = self.editors.get_mut(&editor_key) {
                         let placeholder_fp = Fingerprint {
                             digest: [0; 32],
                             bytes: 0,
@@ -6534,7 +6655,7 @@ impl DocEngine {
                         }
                         ed.dirty_snapshot = true;
                     }
-                    if history_reset && let Some(ed) = self.editors.get(editor_id.as_str()) {
+                    if history_reset && let Some(ed) = self.editors.get(&editor_key) {
                         events.push(ed.envelope(
                             "history_reset",
                             Value::record(vec![(
@@ -6543,11 +6664,11 @@ impl DocEngine {
                             )]),
                         ));
                     }
-                    if let Ok(Some(changed_ev)) = self.emit_changed_snapshot(&editor_id) {
+                    if let Ok(Some(changed_ev)) = self.emit_changed_snapshot(&editor_key) {
                         events.push(changed_ev);
                     }
                 }
-                let ed = self.editors.get(editor_id.as_str()).expect("editor exists");
+                let ed = self.editors.get(&editor_key).expect("editor exists");
                 events.push(ed.selection_envelope());
                 let text_patch = match &change.text_patch {
                     Some((id, text)) => Value::record(vec![
@@ -6573,7 +6694,7 @@ impl DocEngine {
             Err(err) => {
                 let events = self
                     .editors
-                    .get(editor_id.as_str())
+                    .get(&editor_key)
                     .map(|ed| vec![ed.rejected_envelope(err.rejection_reason())])
                     .unwrap_or_default();
                 Value::record(vec![
@@ -6586,11 +6707,19 @@ impl DocEngine {
     }
 
     fn op_editor_selection(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        let Some(ed) = self.editors.get_mut(editor_id) else {
+            .unwrap_or("")
+            .to_owned();
+        let editor_key = (actor_idx, editor_id);
+        let Some(ed) = self.editors.get_mut(&editor_key) else {
             return Value::record(vec![
                 ("ok".to_owned(), Value::Bool(false)),
                 ("events".to_owned(), Value::list(Vec::new())),
@@ -6617,17 +6746,27 @@ impl DocEngine {
     }
 
     fn op_editor_flush(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let dirty = self
-            .editors
-            .get(editor_id.as_str())
-            .is_some_and(|e| e.dirty_snapshot);
+        let editor_key = (actor_idx, editor_id);
+        let Some(ed) = self.editors.get(&editor_key) else {
+            return Value::record(vec![
+                ("ok".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
+        let dirty = ed.dirty_snapshot;
         let mut events = Vec::new();
-        if dirty && let Ok(Some(ev)) = self.emit_changed_snapshot(&editor_id) {
+        if dirty && let Ok(Some(ev)) = self.emit_changed_snapshot(&editor_key) {
             events.push(ev);
         }
         Value::record(vec![
@@ -6636,13 +6775,14 @@ impl DocEngine {
         ])
     }
 
-    fn find_editor_key(&self, target: &str) -> Option<String> {
-        if self.editors.contains_key(target) {
-            return Some(target.to_owned());
+    fn find_editor_key(&self, actor_idx: usize, target: &str) -> Option<(usize, String)> {
+        let direct = (actor_idx, target.to_owned());
+        if self.editors.contains_key(&direct) {
+            return Some(direct);
         }
         if let Ok(nid) = target.parse::<u32>() {
             for (k, ed) in self.editors.iter() {
-                if ed.node_id == nid {
+                if ed.actor_idx == actor_idx && ed.node_id == nid {
                     return Some(k.clone());
                 }
             }
@@ -6651,6 +6791,15 @@ impl DocEngine {
     }
 
     fn op_editor_state(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                (
+                    "reply".to_owned(),
+                    problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+                ),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let Some(arg) = req.get_field("arg") else {
             return Value::record(vec![
                 (
@@ -6668,7 +6817,7 @@ impl DocEngine {
             .get_field("session_id")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let Some(key) = self.find_editor_key(target) else {
+        let Some(key) = self.find_editor_key(actor_idx, target) else {
             return Value::record(vec![
                 (
                     "reply".to_owned(),
@@ -6680,7 +6829,7 @@ impl DocEngine {
         let mut events = Vec::new();
         if self
             .editors
-            .get(key.as_str())
+            .get(&key)
             .is_some_and(|e| e.session.session != session_id)
         {
             return Value::record(vec![
@@ -6691,15 +6840,12 @@ impl DocEngine {
                 ("events".to_owned(), Value::list(events)),
             ]);
         }
-        if self
-            .editors
-            .get(key.as_str())
-            .is_some_and(|e| e.dirty_snapshot)
+        if self.editors.get(&key).is_some_and(|e| e.dirty_snapshot)
             && let Ok(Some(ev)) = self.emit_changed_snapshot(&key)
         {
             events.push(ev);
         }
-        let ed = self.editors.get(key.as_str()).expect("editor exists");
+        let ed = self.editors.get(&key).expect("editor exists");
         let reply = Value::variant(
             "Ok",
             Value::record(vec![
@@ -6723,6 +6869,16 @@ impl DocEngine {
     }
 
     fn op_editor_command(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![
+                (
+                    "reply".to_owned(),
+                    problem_reply("invalid_input", "never", "Missing or invalid actor_idx."),
+                ),
+                ("changed".to_owned(), Value::Bool(false)),
+                ("events".to_owned(), Value::list(Vec::new())),
+            ]);
+        };
         let Some(arg) = req.get_field("arg") else {
             return Value::record(vec![
                 (
@@ -6760,7 +6916,7 @@ impl DocEngine {
             .to_owned();
         let cmd_val = cmd.get_field("value").cloned().unwrap_or(Value::Null);
 
-        let Some(key) = self.find_editor_key(target) else {
+        let Some(key) = self.find_editor_key(actor_idx, target) else {
             return Value::record(vec![
                 (
                     "reply".to_owned(),
@@ -6771,7 +6927,7 @@ impl DocEngine {
             ]);
         };
         if let Some(lp) = req.get_field("link_policy")
-            && let Some(ed) = self.editors.get_mut(key.as_str())
+            && let Some(ed) = self.editors.get_mut(&key)
         {
             ed.link_policy = LinkPolicy::from_value(Some(lp));
         }
@@ -6787,7 +6943,7 @@ impl DocEngine {
 
         // Validate ownership, dedup, and expected sequence.
         {
-            let ed = self.editors.get_mut(key.as_str()).expect("editor exists");
+            let ed = self.editors.get_mut(&key).expect("editor exists");
             if ed.session.session != session_id || ed.session.incarnation != incarnation {
                 return Value::record(vec![
                     (
@@ -6825,8 +6981,22 @@ impl DocEngine {
                 ]);
             }
             if ed.dedup.len() >= EDITOR_DEDUP_ENTRIES {
+                let Some(next_epoch) = ed.dedup_epoch.checked_add(1) else {
+                    return Value::record(vec![
+                        (
+                            "reply".to_owned(),
+                            problem_reply("COUNTER_OVERFLOW", "never", "COUNTER_OVERFLOW"),
+                        ),
+                        (
+                            "error".to_owned(),
+                            Value::Text("COUNTER_OVERFLOW".to_owned()),
+                        ),
+                        ("changed".to_owned(), Value::Bool(false)),
+                        ("events".to_owned(), Value::list(Vec::new())),
+                    ]);
+                };
                 ed.dedup.remove(0);
-                ed.dedup_epoch = ed.dedup_epoch.saturating_add(1);
+                ed.dedup_epoch = next_epoch;
             }
             if dedup_epoch != Some(ed.dedup_epoch) || expected_seq != Some(ed.session.sequence) {
                 let ev = ed.rejected_envelope("stale_command");
@@ -6846,7 +7016,7 @@ impl DocEngine {
         }
 
         let exec = {
-            let ed = self.editors.get_mut(key.as_str()).expect("editor exists");
+            let ed = self.editors.get_mut(&key).expect("editor exists");
             ed.execute_command(&cmd_tag, &cmd_val, None)
         };
 
@@ -6854,14 +7024,14 @@ impl DocEngine {
         match exec {
             Ok((change, history_reset)) => {
                 if change.changed {
-                    if let Some(ed) = self.editors.get_mut(key.as_str()) {
+                    if let Some(ed) = self.editors.get_mut(&key) {
                         let _ = ed.session.edited(Fingerprint {
                             digest: [0; 32],
                             bytes: 0,
                         });
                         ed.dirty_snapshot = true;
                     }
-                    if history_reset && let Some(ed) = self.editors.get(key.as_str()) {
+                    if history_reset && let Some(ed) = self.editors.get(&key) {
                         events.push(ed.envelope(
                             "history_reset",
                             Value::record(vec![(
@@ -6874,7 +7044,7 @@ impl DocEngine {
                         events.push(ev);
                     }
                 }
-                let ed = self.editors.get_mut(key.as_str()).expect("editor exists");
+                let ed = self.editors.get_mut(&key).expect("editor exists");
                 events.push(ed.selection_envelope());
                 let reply = Value::variant(
                     "Ok",
@@ -6917,7 +7087,7 @@ impl DocEngine {
                 ])
             }
             Err(err) => {
-                let ed = self.editors.get_mut(key.as_str()).expect("editor exists");
+                let ed = self.editors.get_mut(&key).expect("editor exists");
                 events.push(ed.rejected_envelope(err.rejection_reason()));
                 let code = if err == DocError::LimitExceeded {
                     "limit_exceeded"
@@ -6943,12 +7113,16 @@ impl DocEngine {
     }
 
     fn op_editor_dispose(&mut self, req: &Value) -> Value {
+        let Some(actor_idx) = parse_actor_idx(req) else {
+            return Value::record(vec![("ok".to_owned(), Value::Bool(false))]);
+        };
         let editor_id = req
             .get_field("editor_id")
             .and_then(Value::as_str)
-            .unwrap_or("");
-        self.editors.remove(editor_id);
-        Value::record(vec![("ok".to_owned(), Value::Bool(true))])
+            .unwrap_or("")
+            .to_owned();
+        let existed = self.editors.remove(&(actor_idx, editor_id)).is_some();
+        Value::record(vec![("ok".to_owned(), Value::Bool(existed))])
     }
 }
 
@@ -7004,5 +7178,127 @@ fn legacy_range_valid(doc: &Value, revision: &str, range: &Value) -> bool {
         start_off < end_off
     } else {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incarnation_and_dedup_epoch_overflow_fail_closed_with_counter_overflow() {
+        let mut engine = DocEngine::new();
+        let policy = LinkPolicy::default();
+        let doc = parse_markdown("Hello", DocFormat::Markdown, false, &policy)
+            .expect("parse")
+            .doc;
+        let handle = engine.store_doc(0, "document", doc).expect("store");
+        let sync_req = |reset_epoch: &str| {
+            Value::record(vec![
+                ("op".into(), Value::Text("editor_sync".into())),
+                ("actor_idx".into(), Value::Num(0.0)),
+                ("editor_id".into(), Value::Text("ed-ovf".into())),
+                ("node_id".into(), Value::Num(1001.0)),
+                (
+                    "input".into(),
+                    Value::record(vec![
+                        ("session_id".into(), Value::Text("s1".into())),
+                        ("revision".into(), Value::Text("1".into())),
+                        ("ack_sequence".into(), Value::Null),
+                        ("ack_incarnation".into(), Value::Null),
+                        ("document".into(), handle.clone()),
+                        ("editable".into(), Value::Bool(true)),
+                        ("reset_epoch".into(), Value::Text(reset_epoch.into())),
+                    ]),
+                ),
+            ])
+        };
+        let init = parse_json(
+            &engine
+                .handle_call_json(&sync_req("0").to_json_string())
+                .expect("init"),
+        )
+        .expect("json");
+        assert_eq!(init.get_field("ok"), Some(&Value::Bool(true)));
+        let inc = init
+            .get_field("incarnation")
+            .and_then(Value::as_str)
+            .expect("inc")
+            .to_owned();
+
+        // Force incarnation_counter to u64::MAX -> editor_sync must fail closed with COUNTER_OVERFLOW.
+        {
+            let ed = engine
+                .editors
+                .get_mut(&(0, "ed-ovf".to_owned()))
+                .expect("mounted");
+            ed.incarnation_counter = u64::MAX;
+        }
+        let ovf_sync = parse_json(
+            &engine
+                .handle_call_json(&sync_req("1").to_json_string())
+                .expect("ovf sync"),
+        )
+        .expect("json");
+        assert_eq!(ovf_sync.get_field("ok"), Some(&Value::Bool(false)));
+        assert_eq!(
+            ovf_sync.get_field("error"),
+            Some(&Value::Text("COUNTER_OVERFLOW".into()))
+        );
+
+        // Fill dedup buffer to EDITOR_DEDUP_ENTRIES and set dedup_epoch = u64::MAX ->
+        // editor_command must fail closed with COUNTER_OVERFLOW without mutating dedup.
+        {
+            let ed = engine
+                .editors
+                .get_mut(&(0, "ed-ovf".to_owned()))
+                .expect("mounted");
+            ed.incarnation_counter = 1;
+            ed.dedup.clear();
+            for i in 0..EDITOR_DEDUP_ENTRIES {
+                ed.dedup
+                    .push((format!("r-{i}"), "fp".to_owned(), Value::Null));
+            }
+            ed.dedup_epoch = u64::MAX;
+        }
+        let cmd_req = Value::record(vec![
+            ("op".into(), Value::Text("editor_command".into())),
+            ("actor_idx".into(), Value::Num(0.0)),
+            (
+                "arg".into(),
+                Value::record(vec![
+                    ("target".into(), Value::Text("ed-ovf".into())),
+                    ("session_id".into(), Value::Text("s1".into())),
+                    ("incarnation".into(), Value::Text(inc)),
+                    ("request_id".into(), Value::Text("r-new".into())),
+                    ("expected_sequence".into(), Value::Text("0".into())),
+                    ("dedup_epoch".into(), Value::Text(u64::MAX.to_string())),
+                    (
+                        "command".into(),
+                        Value::variant("toggle_strong", Value::Null),
+                    ),
+                ]),
+            ),
+        ]);
+        let ovf_cmd = parse_json(
+            &engine
+                .handle_call_json(&cmd_req.to_json_string())
+                .expect("ovf cmd"),
+        )
+        .expect("json");
+        assert_eq!(
+            ovf_cmd.get_field("error"),
+            Some(&Value::Text("COUNTER_OVERFLOW".into()))
+        );
+        assert_eq!(
+            engine
+                .editors
+                .get(&(0, "ed-ovf".to_owned()))
+                .expect("mounted")
+                .dedup
+                .len(),
+            EDITOR_DEDUP_ENTRIES,
+            "dedup ring must remain unmutated on COUNTER_OVERFLOW"
+        );
     }
 }

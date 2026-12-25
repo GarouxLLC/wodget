@@ -1,8 +1,9 @@
 //! Stateful session broker executing unmodified `fetch-boundary-checked` functions.
 
 use fetch_boundary_checked::{
-    authority, dispatch, effect_plan,
-    mediation::{self, Machine},
+    authority::{self, Owner},
+    dispatch, effect_plan,
+    mediation::{self, Command, Machine, Observation},
 };
 
 use crate::wire::{
@@ -12,6 +13,8 @@ use crate::wire::{
 struct Session {
     instance: usize,
     generation: usize,
+    current_generation: usize,
+    alive: bool,
     work_limit: usize,
     machine: Machine,
 }
@@ -65,6 +68,8 @@ impl Broker {
             return ERR_UNINITIALIZED;
         };
         session.machine.reset(session.instance, session.generation);
+        session.current_generation = session.generation;
+        session.alive = true;
         0
     }
 
@@ -83,6 +88,8 @@ impl Broker {
         self.session = Some(Session {
             instance: config.instance,
             generation: config.generation,
+            current_generation: config.generation,
+            alive: true,
             work_limit: config.work_limit,
             machine,
         });
@@ -110,15 +117,43 @@ impl Broker {
         let Some(session) = self.session.as_mut() else {
             return ERR_UNINITIALIZED;
         };
-        if session.machine.step_count() >= (u32::MAX as usize) {
+        if session.machine.step_count() >= (u32::MAX as usize)
+            || u32::try_from(session.instance).is_err()
+            || u32::try_from(session.current_generation).is_err()
+        {
             return ERR_LIMIT_EXCEEDED;
         }
         let frame = match wire::decode_frame(bytes) {
             Ok(f) => f,
             Err(code) => return code,
         };
+        // Pre-check generation u32 wire representability before mutating `session.machine`:
+        // on 64-bit hosts, a `ReplaceGeneration` at `current_generation == u32::MAX` would
+        // advance `machine` past `u32::MAX`, leaving subsequent `Dispatch` observations
+        // unencodable in the u32 wire ABI.
+        if matches!(frame.command, Command::ReplaceGeneration)
+            && matches!(frame.caller, Owner::Host)
+            && session.alive
+            && !session.machine.is_halted()
+            && session.work_limit > 0
+            && session.current_generation >= (u32::MAX as usize)
+        {
+            return ERR_LIMIT_EXCEEDED;
+        }
         let obs = session.machine.step(&frame, session.work_limit);
-        wire::encode_observation(&mut self.output, obs);
+        match obs {
+            Observation::Replaced => {
+                session.current_generation = session.current_generation.saturating_add(1);
+            }
+            Observation::Disposed => {
+                session.alive = false;
+            }
+            _ => {}
+        }
+        if let Err(code) = wire::try_encode_observation(&mut self.output, obs) {
+            self.output.clear();
+            return code;
+        }
         i32::from(wire::observation_tag(obs))
     }
 
@@ -177,8 +212,38 @@ impl Broker {
             &input.frames,
             input.limit,
         );
-        wire::encode_trace_report(&mut self.output, report.complete, &report.observations);
-        i32::try_from(report.observations.len()).unwrap_or(ERR_LIMIT_EXCEEDED)
+        let Ok(count) = i32::try_from(report.observations.len()) else {
+            self.output.clear();
+            return ERR_LIMIT_EXCEEDED;
+        };
+        if let Err(code) =
+            wire::try_encode_trace_report(&mut self.output, report.complete, &report.observations)
+        {
+            self.output.clear();
+            return code;
+        }
+        count
+    }
+
+    #[cfg(test)]
+    fn finalize_trace_output(
+        &mut self,
+        complete: bool,
+        observations: &[Observation],
+        reported_len: usize,
+    ) -> i32 {
+        self.output.clear();
+        if let Err(code) = wire::try_encode_trace_report(&mut self.output, complete, observations) {
+            self.output.clear();
+            return code;
+        }
+        match i32::try_from(reported_len) {
+            Ok(n) => n,
+            Err(_) => {
+                self.output.clear();
+                ERR_LIMIT_EXCEEDED
+            }
+        }
     }
 
     pub fn init_from_input(&mut self, len: usize) -> i32 {
@@ -227,5 +292,81 @@ impl Broker {
             Err(code) => return code,
         };
         self.execute_trace_bytes(&bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fetch_boundary_checked::{
+        effect_plan::{Grant, Policy},
+        mediation::Frame,
+    };
+
+    #[test]
+    fn step_bytes_prechecks_generation_overflow_without_mutating_machine() {
+        let g = Grant {
+            actor: 1,
+            capability: 1,
+            binding: 1,
+            export: 1,
+            plan: 0,
+            kind: 0,
+        };
+        let policy = Policy {
+            declared: vec![g],
+            approved: vec![g],
+        };
+        let mut broker = Broker::new();
+        let init = wire::encode_init(1, u32::MAX as usize, 100, &policy, &[]);
+        assert_eq!(broker.init_bytes(&init), 0);
+        assert_eq!(broker.frame_count(), 0);
+
+        let mut replace_buf = Vec::new();
+        wire::encode_frame(
+            &mut replace_buf,
+            &Frame {
+                caller: Owner::Host,
+                command: Command::ReplaceGeneration,
+            },
+        );
+        assert_eq!(broker.step_bytes(&replace_buf), ERR_LIMIT_EXCEEDED);
+        assert_eq!(
+            broker.frame_count(),
+            0,
+            "session.machine must not be stepped on wire overflow"
+        );
+        assert!(broker.output().is_empty());
+
+        // Subsequent valid step at generation == u32::MAX still succeeds cleanly.
+        let mut enter_buf = Vec::new();
+        wire::encode_frame(
+            &mut enter_buf,
+            &Frame {
+                caller: Owner::Actor {
+                    actor: 1,
+                    instance: 1,
+                    generation: u32::MAX as usize,
+                },
+                command: Command::Enter,
+            },
+        );
+        assert_eq!(broker.step_bytes(&enter_buf), i32::from(wire::OBS_VALUE));
+        assert_eq!(broker.frame_count(), 1);
+    }
+
+    #[test]
+    fn execute_trace_clears_output_when_i32_len_conversion_fails() {
+        let mut broker = Broker::new();
+        let rc = broker.finalize_trace_output(
+            true,
+            &[Observation::Value { slot: 0 }],
+            (i32::MAX as usize) + 1,
+        );
+        assert_eq!(rc, ERR_LIMIT_EXCEEDED);
+        assert!(
+            broker.output().is_empty(),
+            "output must be cleared when i32::try_from fails"
+        );
     }
 }

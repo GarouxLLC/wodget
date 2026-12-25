@@ -585,246 +585,377 @@ pub fn observation_tag(obs: Observation) -> u8 {
     }
 }
 
-fn push_u32(out: &mut Vec<u8>, value: usize) {
-    let v = u32::try_from(value).unwrap_or(u32::MAX);
+fn push_u32(out: &mut Vec<u8>, value: usize) -> Result<(), i32> {
+    let v = u32::try_from(value).map_err(|_| ERR_LIMIT_EXCEEDED)?;
     out.extend_from_slice(&v.to_le_bytes());
+    Ok(())
 }
 
 fn push_bool(out: &mut Vec<u8>, value: bool) {
     out.push(u8::from(value));
 }
 
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    push_u32(out, bytes.len());
+fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), i32> {
+    push_u32(out, bytes.len())?;
     out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn with_rollback(
+    out: &mut Vec<u8>,
+    f: impl FnOnce(&mut Vec<u8>) -> Result<(), i32>,
+) -> Result<(), i32> {
+    let start_len = out.len();
+    let res = f(out);
+    if res.is_err() {
+        out.truncate(start_len);
+    }
+    res
+}
+
+pub fn try_encode_grant(out: &mut Vec<u8>, g: Grant) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_u32(out, g.actor)?;
+        push_u32(out, g.capability)?;
+        push_u32(out, g.binding)?;
+        push_u32(out, g.export)?;
+        push_u32(out, g.plan)?;
+        out.push(g.kind);
+        Ok(())
+    })
 }
 
 pub fn encode_grant(out: &mut Vec<u8>, g: Grant) {
-    push_u32(out, g.actor);
-    push_u32(out, g.capability);
-    push_u32(out, g.binding);
-    push_u32(out, g.export);
-    push_u32(out, g.plan);
-    out.push(g.kind);
+    try_encode_grant(out, g).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_policy(out: &mut Vec<u8>, policy: &Policy) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_u32(out, policy.declared.len())?;
+        for &g in &policy.declared {
+            try_encode_grant(out, g)?;
+        }
+        push_u32(out, policy.approved.len())?;
+        for &g in &policy.approved {
+            try_encode_grant(out, g)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn encode_policy(out: &mut Vec<u8>, policy: &Policy) {
-    push_u32(out, policy.declared.len());
-    for &g in &policy.declared {
-        encode_grant(out, g);
-    }
-    push_u32(out, policy.approved.len());
-    for &g in &policy.approved {
-        encode_grant(out, g);
-    }
+    try_encode_policy(out, policy).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_effect(out: &mut Vec<u8>, effect: Effect) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        match effect {
+            Effect::Pure => out.push(EFFECT_PURE),
+            Effect::Invoke {
+                grant,
+                declared_slot,
+                approved_slot,
+            } => {
+                out.push(EFFECT_INVOKE);
+                try_encode_grant(out, grant)?;
+                push_u32(out, declared_slot)?;
+                push_u32(out, approved_slot)?;
+            }
+            Effect::Ambient => out.push(EFFECT_AMBIENT),
+            Effect::Unknown => out.push(EFFECT_UNKNOWN),
+        }
+        Ok(())
+    })
 }
 
 pub fn encode_effect(out: &mut Vec<u8>, effect: Effect) {
-    match effect {
-        Effect::Pure => out.push(EFFECT_PURE),
-        Effect::Invoke {
-            grant,
-            declared_slot,
-            approved_slot,
-        } => {
-            out.push(EFFECT_INVOKE);
-            encode_grant(out, grant);
-            push_u32(out, declared_slot);
-            push_u32(out, approved_slot);
+    try_encode_effect(out, effect).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_owner(out: &mut Vec<u8>, owner: Owner) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        match owner {
+            Owner::Host => out.push(OWNER_HOST),
+            Owner::Actor {
+                actor,
+                instance,
+                generation,
+            } => {
+                out.push(OWNER_ACTOR);
+                push_u32(out, actor)?;
+                push_u32(out, instance)?;
+                push_u32(out, generation)?;
+            }
+            Owner::Adapter {
+                grant,
+                instance,
+                generation,
+                invocation,
+            } => {
+                out.push(OWNER_ADAPTER);
+                try_encode_grant(out, grant)?;
+                push_u32(out, instance)?;
+                push_u32(out, generation)?;
+                push_u32(out, invocation)?;
+            }
         }
-        Effect::Ambient => out.push(EFFECT_AMBIENT),
-        Effect::Unknown => out.push(EFFECT_UNKNOWN),
-    }
+        Ok(())
+    })
 }
 
 pub fn encode_owner(out: &mut Vec<u8>, owner: Owner) {
-    match owner {
-        Owner::Host => out.push(OWNER_HOST),
-        Owner::Actor {
-            actor,
-            instance,
-            generation,
-        } => {
-            out.push(OWNER_ACTOR);
-            push_u32(out, actor);
-            push_u32(out, instance);
-            push_u32(out, generation);
+    try_encode_owner(out, owner).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_handle(out: &mut Vec<u8>, handle: Handle) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        match handle {
+            Handle::ActorApi {
+                actor,
+                instance,
+                generation,
+            } => {
+                out.push(HANDLE_ACTOR_API);
+                push_u32(out, actor)?;
+                push_u32(out, instance)?;
+                push_u32(out, generation)?;
+            }
+            Handle::Transport {
+                grant,
+                instance,
+                generation,
+                invocation,
+            } => {
+                out.push(HANDLE_TRANSPORT);
+                try_encode_grant(out, grant)?;
+                push_u32(out, instance)?;
+                push_u32(out, generation)?;
+                push_u32(out, invocation)?;
+            }
+            Handle::NativeFetch => out.push(HANDLE_NATIVE_FETCH),
+            Handle::BrowserGlobal => out.push(HANDLE_BROWSER_GLOBAL),
+            Handle::Evaluator => out.push(HANDLE_EVALUATOR),
         }
-        Owner::Adapter {
-            grant,
-            instance,
-            generation,
-            invocation,
-        } => {
-            out.push(OWNER_ADAPTER);
-            encode_grant(out, grant);
-            push_u32(out, instance);
-            push_u32(out, generation);
-            push_u32(out, invocation);
-        }
-    }
+        Ok(())
+    })
 }
 
 pub fn encode_handle(out: &mut Vec<u8>, handle: Handle) {
-    match handle {
-        Handle::ActorApi {
-            actor,
-            instance,
-            generation,
-        } => {
-            out.push(HANDLE_ACTOR_API);
-            push_u32(out, actor);
-            push_u32(out, instance);
-            push_u32(out, generation);
+    try_encode_handle(out, handle).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_atom(out: &mut Vec<u8>, atom: Atom) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        match atom {
+            Atom::Data => out.push(ATOM_DATA),
+            Atom::Callable(handle) => {
+                out.push(ATOM_CALLABLE);
+                try_encode_handle(out, handle)?;
+            }
         }
-        Handle::Transport {
-            grant,
-            instance,
-            generation,
-            invocation,
-        } => {
-            out.push(HANDLE_TRANSPORT);
-            encode_grant(out, grant);
-            push_u32(out, instance);
-            push_u32(out, generation);
-            push_u32(out, invocation);
-        }
-        Handle::NativeFetch => out.push(HANDLE_NATIVE_FETCH),
-        Handle::BrowserGlobal => out.push(HANDLE_BROWSER_GLOBAL),
-        Handle::Evaluator => out.push(HANDLE_EVALUATOR),
-    }
+        Ok(())
+    })
 }
 
 pub fn encode_atom(out: &mut Vec<u8>, atom: Atom) {
-    match atom {
-        Atom::Data => out.push(ATOM_DATA),
-        Atom::Callable(handle) => {
-            out.push(ATOM_CALLABLE);
-            encode_handle(out, handle);
+    try_encode_atom(out, atom).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_atoms(out: &mut Vec<u8>, atoms: &[Atom]) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_u32(out, atoms.len())?;
+        for &atom in atoms {
+            try_encode_atom(out, atom)?;
         }
-    }
+        Ok(())
+    })
 }
 
 pub fn encode_atoms(out: &mut Vec<u8>, atoms: &[Atom]) {
-    push_u32(out, atoms.len());
-    for &atom in atoms {
-        encode_atom(out, atom);
-    }
+    try_encode_atoms(out, atoms).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_field_rule(out: &mut Vec<u8>, rule: &FieldRule) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_u32(out, rule.name)?;
+        out.push(rule.channel);
+        push_u32(out, rule.max_bytes)?;
+        match &rule.fixed {
+            None => push_bool(out, false),
+            Some(bytes) => {
+                push_bool(out, true);
+                push_bytes(out, bytes)?;
+            }
+        }
+        Ok(())
+    })
 }
 
 pub fn encode_field_rule(out: &mut Vec<u8>, rule: &FieldRule) {
-    push_u32(out, rule.name);
-    out.push(rule.channel);
-    push_u32(out, rule.max_bytes);
-    match &rule.fixed {
-        None => push_bool(out, false),
-        Some(bytes) => {
-            push_bool(out, true);
-            push_bytes(out, bytes);
+    try_encode_field_rule(out, rule).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_plan(out: &mut Vec<u8>, plan: &Plan) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_u32(out, plan.origin)?;
+        out.push(plan.method);
+        out.push(plan.credentials);
+        push_u32(out, plan.request_bytes)?;
+        push_u32(out, plan.fields.len())?;
+        for rule in &plan.fields {
+            try_encode_field_rule(out, rule)?;
         }
-    }
+        Ok(())
+    })
 }
 
 pub fn encode_plan(out: &mut Vec<u8>, plan: &Plan) {
-    push_u32(out, plan.origin);
-    out.push(plan.method);
-    out.push(plan.credentials);
-    push_u32(out, plan.request_bytes);
-    push_u32(out, plan.fields.len());
-    for rule in &plan.fields {
-        encode_field_rule(out, rule);
-    }
+    try_encode_plan(out, plan).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_field(out: &mut Vec<u8>, field: &Field) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_u32(out, field.name)?;
+        out.push(field.channel);
+        push_bytes(out, &field.value)?;
+        Ok(())
+    })
 }
 
 pub fn encode_field(out: &mut Vec<u8>, field: &Field) {
-    push_u32(out, field.name);
-    out.push(field.channel);
-    push_bytes(out, &field.value);
+    try_encode_field(out, field).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_request(out: &mut Vec<u8>, request: &Request) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_u32(out, request.origin)?;
+        out.push(request.method);
+        out.push(request.credentials);
+        push_u32(out, request.fields.len())?;
+        for field in &request.fields {
+            try_encode_field(out, field)?;
+        }
+        push_bool(out, request.has_body);
+        push_bytes(out, &request.body)?;
+        Ok(())
+    })
 }
 
 pub fn encode_request(out: &mut Vec<u8>, request: &Request) {
-    push_u32(out, request.origin);
-    out.push(request.method);
-    out.push(request.credentials);
-    push_u32(out, request.fields.len());
-    for field in &request.fields {
-        encode_field(out, field);
-    }
-    push_bool(out, request.has_body);
-    push_bytes(out, &request.body);
+    try_encode_request(out, request).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_invocation(out: &mut Vec<u8>, call: Invocation) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        try_encode_grant(out, call.grant)?;
+        push_u32(out, call.instance)?;
+        push_u32(out, call.generation)?;
+        push_u32(out, call.invocation)?;
+        push_u32(out, call.created_step)?;
+        push_bool(out, call.live);
+        push_bool(out, call.issued);
+        Ok(())
+    })
 }
 
 pub fn encode_invocation(out: &mut Vec<u8>, call: Invocation) {
-    encode_grant(out, call.grant);
-    push_u32(out, call.instance);
-    push_u32(out, call.generation);
-    push_u32(out, call.invocation);
-    push_u32(out, call.created_step);
-    push_bool(out, call.live);
-    push_bool(out, call.issued);
+    try_encode_invocation(out, call).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_command(out: &mut Vec<u8>, cmd: &Command) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        match cmd {
+            Command::Enter => out.push(CMD_ENTER),
+            Command::Call {
+                api,
+                grant,
+                declared_slot,
+                approved_slot,
+                arguments,
+            } => {
+                out.push(CMD_CALL);
+                push_u32(out, *api)?;
+                try_encode_grant(out, *grant)?;
+                push_u32(out, *declared_slot)?;
+                push_u32(out, *approved_slot)?;
+                try_encode_atoms(out, arguments)?;
+            }
+            Command::Issue {
+                handle,
+                invocation,
+                declared_slot,
+                approved_slot,
+                request,
+            } => {
+                out.push(CMD_ISSUE);
+                push_u32(out, *handle)?;
+                push_u32(out, *invocation)?;
+                push_u32(out, *declared_slot)?;
+                push_u32(out, *approved_slot)?;
+                try_encode_request(out, request)?;
+            }
+            Command::Return { invocation, value } => {
+                out.push(CMD_RETURN);
+                push_u32(out, *invocation)?;
+                try_encode_atoms(out, value)?;
+            }
+            Command::Deliver { invocation, value } => {
+                out.push(CMD_DELIVER);
+                push_u32(out, *invocation)?;
+                try_encode_atoms(out, value)?;
+            }
+            Command::Capture { sources } => {
+                out.push(CMD_CAPTURE);
+                push_u32(out, sources.len())?;
+                for &s in sources {
+                    push_u32(out, s)?;
+                }
+            }
+            Command::Cancel { invocation } => {
+                out.push(CMD_CANCEL);
+                push_u32(out, *invocation)?;
+            }
+            Command::Dispose => out.push(CMD_DISPOSE),
+            Command::ReplaceGeneration => out.push(CMD_REPLACE_GENERATION),
+            Command::Ambient => out.push(CMD_AMBIENT),
+        }
+        Ok(())
+    })
 }
 
 pub fn encode_command(out: &mut Vec<u8>, cmd: &Command) {
-    match cmd {
-        Command::Enter => out.push(CMD_ENTER),
-        Command::Call {
-            api,
-            grant,
-            declared_slot,
-            approved_slot,
-            arguments,
-        } => {
-            out.push(CMD_CALL);
-            push_u32(out, *api);
-            encode_grant(out, *grant);
-            push_u32(out, *declared_slot);
-            push_u32(out, *approved_slot);
-            encode_atoms(out, arguments);
-        }
-        Command::Issue {
-            handle,
-            invocation,
-            declared_slot,
-            approved_slot,
-            request,
-        } => {
-            out.push(CMD_ISSUE);
-            push_u32(out, *handle);
-            push_u32(out, *invocation);
-            push_u32(out, *declared_slot);
-            push_u32(out, *approved_slot);
-            encode_request(out, request);
-        }
-        Command::Return { invocation, value } => {
-            out.push(CMD_RETURN);
-            push_u32(out, *invocation);
-            encode_atoms(out, value);
-        }
-        Command::Deliver { invocation, value } => {
-            out.push(CMD_DELIVER);
-            push_u32(out, *invocation);
-            encode_atoms(out, value);
-        }
-        Command::Capture { sources } => {
-            out.push(CMD_CAPTURE);
-            push_u32(out, sources.len());
-            for &s in sources {
-                push_u32(out, s);
-            }
-        }
-        Command::Cancel { invocation } => {
-            out.push(CMD_CANCEL);
-            push_u32(out, *invocation);
-        }
-        Command::Dispose => out.push(CMD_DISPOSE),
-        Command::ReplaceGeneration => out.push(CMD_REPLACE_GENERATION),
-        Command::Ambient => out.push(CMD_AMBIENT),
-    }
+    try_encode_command(out, cmd).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_frame(out: &mut Vec<u8>, frame: &Frame) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        try_encode_owner(out, frame.caller)?;
+        try_encode_command(out, &frame.command)?;
+        Ok(())
+    })
 }
 
 pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) {
-    encode_owner(out, frame.caller);
-    encode_command(out, &frame.command);
+    try_encode_frame(out, frame).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_init(
+    instance: usize,
+    generation: usize,
+    work_limit: usize,
+    policy: &Policy,
+    plans: &[Plan],
+) -> Result<Vec<u8>, i32> {
+    let mut out = Vec::new();
+    push_u32(&mut out, instance)?;
+    push_u32(&mut out, generation)?;
+    push_u32(&mut out, work_limit)?;
+    try_encode_policy(&mut out, policy)?;
+    push_u32(&mut out, plans.len())?;
+    for plan in plans {
+        try_encode_plan(&mut out, plan)?;
+    }
+    Ok(out)
 }
 
 pub fn encode_init(
@@ -834,33 +965,52 @@ pub fn encode_init(
     policy: &Policy,
     plans: &[Plan],
 ) -> Vec<u8> {
+    try_encode_init(instance, generation, work_limit, policy, plans)
+        .expect("fetch-broker wire u32 overflow")
+}
+
+pub fn try_encode_check_plan(limit: usize, effects: &[Effect]) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
-    push_u32(&mut out, instance);
-    push_u32(&mut out, generation);
-    push_u32(&mut out, work_limit);
-    encode_policy(&mut out, policy);
-    push_u32(&mut out, plans.len());
-    for plan in plans {
-        encode_plan(&mut out, plan);
+    push_u32(&mut out, limit)?;
+    push_u32(&mut out, effects.len())?;
+    for &effect in effects {
+        try_encode_effect(&mut out, effect)?;
     }
-    out
+    Ok(out)
 }
 
 pub fn encode_check_plan(limit: usize, effects: &[Effect]) -> Vec<u8> {
+    try_encode_check_plan(limit, effects).expect("fetch-broker wire u32 overflow")
+}
+
+pub fn try_encode_check_data(limit: usize, atoms: &[Atom]) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
-    push_u32(&mut out, limit);
-    push_u32(&mut out, effects.len());
-    for &effect in effects {
-        encode_effect(&mut out, effect);
-    }
-    out
+    push_u32(&mut out, limit)?;
+    try_encode_atoms(&mut out, atoms)?;
+    Ok(out)
 }
 
 pub fn encode_check_data(limit: usize, atoms: &[Atom]) -> Vec<u8> {
+    try_encode_check_data(limit, atoms).expect("fetch-broker wire u32 overflow")
+}
+
+pub fn try_encode_admit_dispatch(
+    call: Invocation,
+    current: Current,
+    lookup: Lookup,
+    work_limit: usize,
+    request: &Request,
+) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
-    push_u32(&mut out, limit);
-    encode_atoms(&mut out, atoms);
-    out
+    try_encode_invocation(&mut out, call)?;
+    push_u32(&mut out, current.instance)?;
+    push_u32(&mut out, current.generation)?;
+    push_bool(&mut out, current.alive);
+    push_u32(&mut out, lookup.declared_slot)?;
+    push_u32(&mut out, lookup.approved_slot)?;
+    push_u32(&mut out, work_limit)?;
+    try_encode_request(&mut out, request)?;
+    Ok(out)
 }
 
 pub fn encode_admit_dispatch(
@@ -870,63 +1020,77 @@ pub fn encode_admit_dispatch(
     work_limit: usize,
     request: &Request,
 ) -> Vec<u8> {
+    try_encode_admit_dispatch(call, current, lookup, work_limit, request)
+        .expect("fetch-broker wire u32 overflow")
+}
+
+pub fn try_encode_execute_trace(limit: usize, frames: &[Frame]) -> Result<Vec<u8>, i32> {
     let mut out = Vec::new();
-    encode_invocation(&mut out, call);
-    push_u32(&mut out, current.instance);
-    push_u32(&mut out, current.generation);
-    push_bool(&mut out, current.alive);
-    push_u32(&mut out, lookup.declared_slot);
-    push_u32(&mut out, lookup.approved_slot);
-    push_u32(&mut out, work_limit);
-    encode_request(&mut out, request);
-    out
+    push_u32(&mut out, limit)?;
+    push_u32(&mut out, frames.len())?;
+    for frame in frames {
+        try_encode_frame(&mut out, frame)?;
+    }
+    Ok(out)
 }
 
 pub fn encode_execute_trace(limit: usize, frames: &[Frame]) -> Vec<u8> {
-    let mut out = Vec::new();
-    push_u32(&mut out, limit);
-    push_u32(&mut out, frames.len());
-    for frame in frames {
-        encode_frame(&mut out, frame);
-    }
-    out
+    try_encode_execute_trace(limit, frames).expect("fetch-broker wire u32 overflow")
+}
+
+pub fn try_encode_observation(out: &mut Vec<u8>, obs: Observation) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        out.push(observation_tag(obs));
+        match obs {
+            Observation::Denied
+            | Observation::Incomplete
+            | Observation::Disposed
+            | Observation::Replaced => {}
+            Observation::Value { slot } => push_u32(out, slot)?,
+            Observation::Opened { call, slot } => {
+                try_encode_invocation(out, call)?;
+                push_u32(out, slot)?;
+            }
+            Observation::Dispatch {
+                call,
+                instance,
+                generation,
+                alive,
+            } => {
+                try_encode_invocation(out, call)?;
+                push_u32(out, instance)?;
+                push_u32(out, generation)?;
+                push_bool(out, alive);
+            }
+            Observation::Returned { invocation }
+            | Observation::Delivered { invocation }
+            | Observation::Cancelled { invocation } => push_u32(out, invocation)?,
+        }
+        Ok(())
+    })
 }
 
 pub fn encode_observation(out: &mut Vec<u8>, obs: Observation) {
-    out.push(observation_tag(obs));
-    match obs {
-        Observation::Denied
-        | Observation::Incomplete
-        | Observation::Disposed
-        | Observation::Replaced => {}
-        Observation::Value { slot } => push_u32(out, slot),
-        Observation::Opened { call, slot } => {
-            encode_invocation(out, call);
-            push_u32(out, slot);
+    try_encode_observation(out, obs).expect("fetch-broker wire u32 overflow");
+}
+
+pub fn try_encode_trace_report(
+    out: &mut Vec<u8>,
+    complete: bool,
+    observations: &[Observation],
+) -> Result<(), i32> {
+    with_rollback(out, |out| {
+        push_bool(out, complete);
+        push_u32(out, observations.len())?;
+        for &obs in observations {
+            try_encode_observation(out, obs)?;
         }
-        Observation::Dispatch {
-            call,
-            instance,
-            generation,
-            alive,
-        } => {
-            encode_invocation(out, call);
-            push_u32(out, instance);
-            push_u32(out, generation);
-            push_bool(out, alive);
-        }
-        Observation::Returned { invocation }
-        | Observation::Delivered { invocation }
-        | Observation::Cancelled { invocation } => push_u32(out, invocation),
-    }
+        Ok(())
+    })
 }
 
 pub fn encode_trace_report(out: &mut Vec<u8>, complete: bool, observations: &[Observation]) {
-    push_bool(out, complete);
-    push_u32(out, observations.len());
-    for &obs in observations {
-        encode_observation(out, obs);
-    }
+    try_encode_trace_report(out, complete, observations).expect("fetch-broker wire u32 overflow");
 }
 
 /// Returns the canonical uninhabited local-only broker [`Plan`] sentinel
@@ -1110,4 +1274,72 @@ pub fn push_header_fields(
         value: header_value.to_vec(),
     });
     *next_field_id += 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_u32_accepts_u32_max() {
+        let mut out = Vec::new();
+        assert_eq!(push_u32(&mut out, u32::MAX as usize), Ok(()));
+        assert_eq!(out, u32::MAX.to_le_bytes());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn push_u32_and_try_encoders_reject_overflow_without_saturating() {
+        let overflow = (u32::MAX as usize) + 1;
+
+        let mut out = vec![0xAA];
+        assert_eq!(push_u32(&mut out, overflow), Err(ERR_LIMIT_EXCEEDED));
+        assert_eq!(out, vec![0xAA], "failed push_u32 must not append bytes");
+
+        let g = Grant {
+            actor: overflow,
+            capability: 0,
+            binding: 0,
+            export: 0,
+            plan: 0,
+            kind: 0,
+        };
+        assert_eq!(try_encode_grant(&mut out, g), Err(ERR_LIMIT_EXCEEDED));
+        assert_eq!(
+            out,
+            vec![0xAA],
+            "failed try_encode_grant must roll back out"
+        );
+
+        let empty_policy = Policy {
+            declared: Vec::new(),
+            approved: Vec::new(),
+        };
+        assert_eq!(
+            try_encode_init(overflow, 0, 100, &empty_policy, &[]),
+            Err(ERR_LIMIT_EXCEEDED)
+        );
+        assert_eq!(
+            try_encode_check_plan(overflow, &[]),
+            Err(ERR_LIMIT_EXCEEDED)
+        );
+        assert_eq!(
+            try_encode_check_data(overflow, &[]),
+            Err(ERR_LIMIT_EXCEEDED)
+        );
+        assert_eq!(
+            try_encode_execute_trace(overflow, &[]),
+            Err(ERR_LIMIT_EXCEEDED)
+        );
+        assert_eq!(
+            try_encode_observation(&mut out, Observation::Value { slot: overflow }),
+            Err(ERR_LIMIT_EXCEEDED)
+        );
+        assert_eq!(out, vec![0xAA]);
+        assert_eq!(
+            try_encode_trace_report(&mut out, true, &[Observation::Value { slot: overflow }]),
+            Err(ERR_LIMIT_EXCEEDED)
+        );
+        assert_eq!(out, vec![0xAA]);
+    }
 }

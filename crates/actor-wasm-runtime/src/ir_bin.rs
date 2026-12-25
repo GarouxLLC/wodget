@@ -17,6 +17,7 @@ pub const WIR_VERSION_V6: u32 = 6;
 pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
 pub const WIR_CONV_VERSION: u32 = 9;
+pub const WIR_CAP_TABLE_VERSION: u32 = 10;
 pub const FRAME_MAGIC: u32 = 0x5746_524D; // "WFRM"
 pub const SSR_FRAME_MAGIC: u32 = 0x5753_524D; // "WSRM"
 
@@ -131,6 +132,7 @@ pub struct Program {
     pub style_params: Vec<StyleParam>,
     pub type_table: Vec<TypeSpec>,
     pub zone_tables: Vec<ZoneTable>,
+    pub capabilities: Vec<(String, String, String)>,
 }
 
 /// Checked runtime value schema encoded on `OperationSpec` in `WIR1` v5.
@@ -1402,12 +1404,12 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         return Err(ERR_BAD_MAGIC);
     }
     let version = d.read_u32()?;
-    if !(WIR_VERSION_V1..=WIR_CONV_VERSION).contains(&version) {
+    if !(WIR_VERSION_V1..=WIR_CAP_TABLE_VERSION).contains(&version) {
         return Err(ERR_BAD_MAGIC);
     }
     let value_profile = if version == WIR_VERSION_V6
         || version == WIR_PROFILE_VERSION
-        || version == WIR_CONV_VERSION
+        || version >= WIR_CONV_VERSION
     {
         match d.read_u8()? {
             0 => ValueProfile::Bounded,
@@ -1630,6 +1632,14 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         (Vec::new(), Vec::new())
     };
 
+    let capabilities = if version >= WIR_CAP_TABLE_VERSION {
+        d.read_vec(MAX_VEC_LEN, |d2| {
+            Ok((d2.read_str()?, d2.read_str()?, d2.read_str()?))
+        })?
+    } else {
+        Vec::new()
+    };
+
     validate_all_type_refs(&operations, &type_table)?;
 
     d.finish()?;
@@ -1643,6 +1653,7 @@ pub fn decode_program(bytes: &[u8]) -> Result<Program, i32> {
         style_params,
         type_table,
         zone_tables,
+        capabilities,
     })
 }
 
@@ -2802,6 +2813,7 @@ pub mod encode {
         include_v5_types: bool,
         include_v7_style_bounds: bool,
         include_v9_conv_tables: bool,
+        include_v10_capabilities: bool,
     ) {
         e.write_vec(&program.scalars, |e, (k, s)| {
             e.write_str(k);
@@ -2923,17 +2935,29 @@ pub mod encode {
                 });
             });
         }
+        if include_v10_capabilities {
+            e.write_vec(&program.capabilities, |e2, (name, store, field)| {
+                e2.write_str(name);
+                e2.write_str(store);
+                e2.write_str(field);
+            });
+        }
     }
 
     pub fn encode_program(program: &Program) -> Vec<u8> {
-        let needs_v9 = !program.type_table.is_empty() || !program.zone_tables.is_empty();
+        let needs_v10 = !program.capabilities.is_empty();
+        let needs_v9 =
+            needs_v10 || !program.type_table.is_empty() || !program.zone_tables.is_empty();
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, true, needs_v9);
+        write_program_body(&mut body, program, true, true, needs_v9, needs_v10);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
         out.buf.extend_from_slice(&WIR_MAGIC);
-        if needs_v9 {
+        if needs_v10 {
+            out.write_u32(WIR_CAP_TABLE_VERSION);
+            out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
+        } else if needs_v9 {
             out.write_u32(WIR_CONV_VERSION);
             out.write_u8(u8::from(program.value_profile == ValueProfile::Complete));
         } else if program.value_profile == ValueProfile::Complete {
@@ -2949,7 +2973,7 @@ pub mod encode {
 
     pub fn encode_program_v5(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, true, false, false);
+        write_program_body(&mut body, program, true, false, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2962,7 +2986,7 @@ pub mod encode {
 
     pub fn encode_program_v4(program: &Program) -> Vec<u8> {
         let mut body = Encoder::with_string_table();
-        write_program_body(&mut body, program, false, false, false);
+        write_program_body(&mut body, program, false, false, false, false);
         let table = body.string_table.take().map(|(t, _)| t).unwrap_or_default();
 
         let mut out = Encoder::new();
@@ -2977,7 +3001,7 @@ pub mod encode {
         let mut e = Encoder::new();
         e.buf.extend_from_slice(&WIR_MAGIC);
         e.write_u32(WIR_VERSION_V3);
-        write_program_body(&mut e, program, false, false, false);
+        write_program_body(&mut e, program, false, false, false, false);
         e.into_bytes()
     }
 

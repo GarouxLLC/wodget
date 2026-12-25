@@ -37,7 +37,7 @@ static, trusted and mixed modes and detects changed candidate source pins. The
 strict reader rejects unknown schemas/tags and inconsistent eligibility. Its
 `applicable_conditional` status is a candidate classification, not review acceptance.
 The production source inventory completeness test also checks newly added files.
-The source-pin generator emits candidates into a fresh directory for review.
+The source-pin generator (`harnesses/release-hardening fetch-inventory`) updates candidate pins in place (with an explicit review-before-adopting notice) or emits them into a fresh directory when `fetch-inventory ROOT OUTPUT` is supplied.
 
 This inventory and its scoped adversarial correspondence suite have been reviewed.
 It does not assert that a text search proves absence of indirect calls. The
@@ -91,7 +91,7 @@ Reentrant JS activity during inspection must map before the dispatch step; the
 actual broker's post-inspection live check is essential. Stream deliveries keep
 the invocation live but pass the same data-only boundary as terminal returns.
 
-The final audited gates verify 46 obligations on Windows/Linux, reject thirteen
+The final audited gates verify 56 obligations on Windows/Linux, reject thirteen
 negative controls each, and build the ordinary compiler plus sixteen paired graph
 cases from matching snapshots (327 source identities). Twelve native model tests
 on each target include 512 combinations in an independently computed dispatch truth
@@ -100,9 +100,10 @@ Forty fetch Chromium runs, including the four-mode trusted-provider scope contro
 and eight graph browser regression runs passed. The graph formal regression gate
 also passed on both targets. Both clean-context review/fix rounds are complete.
 See [reviews.md](reviews.md); fresh per-run validation reports are produced by
-`harnesses/release-hardening fetch-formal` in hosted CI.
+`harnesses/release-hardening formal --target actor-fetch` in hosted CI (the
+legacy `fetch-formal` alias remains supported).
 
-The `fetch-formal` gate now uses the same pinned trust audit and clean-source
+The `formal --target actor-fetch` gate uses the same pinned trust audit and clean-source
 ordinary compiler build as the graph gate, with a separate exact function
 inventory. Thirteen negative controls cover a false postcondition, a forbidden
 assumption, executable/proof configuration divergence, and ten actual checked

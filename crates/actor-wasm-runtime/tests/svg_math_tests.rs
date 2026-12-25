@@ -70,6 +70,7 @@ fn single_actor_program(actor: Actor, style_params: Vec<StyleParam>) -> Program 
         style_params,
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     }
 }
 
@@ -537,6 +538,7 @@ fn pillar_b2_actor_and_scope_id_scoping_and_url_ref_rewriting() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![],
     };
     let bytes = encode_program(&program);
     let mut rt = Runtime::new();
@@ -1677,6 +1679,7 @@ fn fix3_multi_actor_render_is_atomic_and_preserves_actor0_sync() {
     // be mutated/cleared so that once Actor 1 is fixed, Actor 0 still patches the browser DOM!
     let mut actor0 = empty_actor("left");
     actor0.reads = vec!["shared".into()];
+    actor0.uses = vec!["write_mode".into()];
     actor0.actions.push(Action {
         name: "set_mode".into(),
         scope: None,
@@ -1797,6 +1800,7 @@ fn fix3_multi_actor_render_is_atomic_and_preserves_actor0_sync() {
         style_params: vec![],
         type_table: vec![],
         zone_tables: vec![],
+        capabilities: vec![("write_mode".into(), "shared".into(), "mode".into())],
     };
 
     let bytes = encode_program(&program);

@@ -23,6 +23,7 @@ pub const WIR_MAGIC: &[u8; 4] = b"WIR1";
 pub const WIR_VERSION: u32 = 7;
 pub const WIR_PROFILE_VERSION: u32 = 8;
 pub const WIR_CONV_VERSION: u32 = 9;
+pub const WIR_CAP_TABLE_VERSION: u32 = 10;
 
 /// Maximum number of deduplicated entries in a `WIR1` v5 `StringTable`.
 pub const MAX_STRING_TABLE_LEN: usize = 131_072;
@@ -220,11 +221,19 @@ impl BinWriter {
         Ok(idx)
     }
 
-    fn finish(self, profile: super::ValueProfile, needs_v9: bool) -> Result<Vec<u8>, Diagnostic> {
+    fn finish(
+        self,
+        profile: super::ValueProfile,
+        needs_v9: bool,
+        needs_v10: bool,
+    ) -> Result<Vec<u8>, Diagnostic> {
         let table_bytes: usize = self.strings.iter().map(|s| 4 + s.len()).sum();
         let mut out = Vec::with_capacity(13 + table_bytes + self.buf.len());
         out.extend_from_slice(WIR_MAGIC);
-        if needs_v9 {
+        if needs_v10 {
+            out.extend_from_slice(&WIR_CAP_TABLE_VERSION.to_le_bytes());
+            out.push(u8::from(profile == super::ValueProfile::Complete));
+        } else if needs_v9 {
             out.extend_from_slice(&WIR_CONV_VERSION.to_le_bytes());
             out.push(u8::from(profile == super::ValueProfile::Complete));
         } else if profile == super::ValueProfile::Complete {
@@ -2196,7 +2205,8 @@ fn encode_wir_inner<'a>(
     }
 
     let include_zones = w.uses_zone_tables && tables.is_some_and(|t| !t.zones.is_empty());
-    let needs_v9 = !w.type_table.is_empty() || include_zones;
+    let needs_v10 = !program.capabilities.is_empty();
+    let needs_v9 = needs_v10 || !w.type_table.is_empty() || include_zones;
     if needs_v9 {
         // 7. type_table: Vec<TypeSpec> (WIR v9 deduplicated conversion schemas)
         let types = std::mem::take(&mut w.type_table);
@@ -2224,8 +2234,16 @@ fn encode_wir_inner<'a>(
             w.u32(0);
         }
     }
+    if needs_v10 {
+        // 9. capabilities: Vec<(name, store, field)> (WIR v10 capability-to-target bindings)
+        w.slice(&program.capabilities, |w, cap| {
+            w.str(&cap.name)?;
+            w.str(&cap.store)?;
+            w.str(&cap.field)
+        })?;
+    }
 
-    w.finish(profile, needs_v9)
+    w.finish(profile, needs_v9, needs_v10)
 }
 
 /// Encodes directly from typed `crate::ir::Program`, `crate::ast::Program`, and
@@ -2416,6 +2434,57 @@ app "HostEventScalars" {
         assert!(
             activation_out.contains_key("Rounding"),
             "built-in scalar referenced only in Node::Host event.activation must be collected"
+        );
+    }
+
+    #[test]
+    fn encode_wir_emits_v10_only_when_capabilities_present() {
+        let empty_ir = ir::Program {
+            runtime_limits: BTreeMap::new(),
+            provider_bindings: BTreeMap::new(),
+            functions: Vec::new(),
+            span: ast::Span::default(),
+            sources: BTreeMap::new(),
+            scalars: BTreeMap::new(),
+            schema_version: ir::SCHEMA_VERSION,
+            base_schema_version: ir::SCHEMA_VERSION,
+            components: Vec::new(),
+            actors: Vec::new(),
+        };
+        let empty_policy =
+            Policy::from_json(r#"{"schema_version":3,"data":{},"capabilities":{},"actors":{}}"#)
+                .expect("empty policy");
+
+        let plain_src = r#"
+app "Plain" {
+  layout workspace;
+  actor main {
+    view { <p>{"ok"}</p> }
+  }
+}
+"#;
+        let plain_ast = parser::parse(plain_src).expect("parse plain");
+        assert!(plain_ast.capabilities.is_empty());
+        let plain_wir = encode_wir(&empty_ir, &plain_ast, &empty_policy).expect("encode plain");
+        assert_eq!(
+            u32::from_le_bytes(plain_wir[4..8].try_into().unwrap()),
+            WIR_VERSION,
+            "program without capabilities must stay byte-identical WIR v7"
+        );
+
+        let mut cap_ast = plain_ast;
+        cap_ast.capabilities.push(ast::Capability {
+            span: ast::Span::default(),
+            name: "set_count".to_owned(),
+            store: "shared".to_owned(),
+            field: "count".to_owned(),
+        });
+        assert_eq!(cap_ast.capabilities.len(), 1);
+        let cap_wir = encode_wir(&empty_ir, &cap_ast, &empty_policy).expect("encode cap");
+        assert_eq!(
+            u32::from_le_bytes(cap_wir[4..8].try_into().unwrap()),
+            WIR_CAP_TABLE_VERSION,
+            "program with capabilities must emit WIR v10"
         );
     }
 }

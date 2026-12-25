@@ -53,9 +53,22 @@ pub(super) const MOUNT_DRAG: &str = r#"
     return clone;
   }
 
-  function clearDragVisuals() {
+  function resolveDragSurface(el) {
+    const sourceActor = nodeActorIdx(el);
+    if (sourceActor < 0) return null;
+    const actorRoot = actorRoots.get(sourceActor);
+    if (!actorRoot || !rootEl.contains(actorRoot) || !actorRoot.contains(el)) return null;
+    const declared = el.closest ? el.closest('[data-drag-surface]') : null;
+    const surfaceEl = (declared && actorRoot.contains(declared) && nodeActorIdx(declared) === sourceActor)
+      ? declared
+      : actorRoot;
+    return { sourceActor, actorRoot, surfaceEl };
+  }
+
+  function clearDragVisuals(sourceActor) {
+    if (!Number.isInteger(sourceActor) || sourceActor < 0) return;
     for (const n of nodes.values()) {
-      if (n.nodeType === 1) {
+      if (n.nodeType === 1 && nodeActorIdx(n) === sourceActor) {
         n.removeAttribute('data-dragging');
         n.removeAttribute('data-drag-over');
       }
@@ -76,10 +89,15 @@ pub(super) const MOUNT_DRAG: &str = r#"
   }
 
   function hitTestDragTarget(session, clientX, clientY) {
-    const surface = session.surfaceEl || rootEl;
-    const sourceCol = session.sourceEl.closest('[data-drag-target]');
+    const sourceActor = session.sourceActor;
+    if (!Number.isInteger(sourceActor) || sourceActor < 0) return null;
+    const surface = session.surfaceEl || actorRoots.get(sourceActor);
+    if (!surface) return null;
+    const rawSourceCol = session.sourceEl.closest('[data-drag-target]');
+    const sourceCol = (rawSourceCol && nodeActorIdx(rawSourceCol) === sourceActor) ? rawSourceCol : null;
     const isEligible = (el) => {
       if (!el || !el.hasAttribute || !el.hasAttribute('data-drag-target')) return false;
+      if (nodeActorIdx(el) !== sourceActor) return false;
       if (el === sourceCol) return false;
       if (el.getAttribute('data-drag-disabled') === 'true') return false;
       return true;
@@ -107,7 +125,9 @@ pub(super) const MOUNT_DRAG: &str = r#"
     if (s.abort) s.abort.abort();
     if (s.previewEl) s.previewEl.remove();
     if (s.overlayHost) s.overlayHost.remove();
-    clearDragVisuals();
+    if (s.sourceEl && s.sourceEl.removeAttribute) s.sourceEl.removeAttribute('data-dragging');
+    if (s.targetEl && s.targetEl.removeAttribute) s.targetEl.removeAttribute('data-drag-over');
+    clearDragVisuals(s.sourceActor);
   }
 
   function dispatchDragDrop(srcId, tgtId) {
@@ -165,12 +185,15 @@ pub(super) const MOUNT_DRAG: &str = r#"
     el.addEventListener('pointerdown', (e) => {
       if (e.button !== 0 || !e.isPrimary) return;
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
-      const surfaceEl = el.closest('[data-drag-surface]') || rootEl;
+      const resolved = resolveDragSurface(el);
+      if (!resolved) return;
+      const { sourceActor, surfaceEl } = resolved;
       if (surfaceEl.getAttribute('data-drag-disabled') === 'true') return;
       cancelDragSession();
       const abort = new AbortController();
       const session = {
         srcId: id,
+        sourceActor,
         sourceEl: el,
         surfaceEl,
         keyboard: false,
@@ -213,7 +236,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
         if (dragSession !== session || up.pointerId !== session.pointerId) return;
         if (!session.active) { cancelDragSession(); return; }
         const hit = hitTestDragTarget(session, up.clientX, up.clientY) || session.targetEl;
-        if (hit && hit._wid) dispatchDragDrop(session.srcId, hit._wid);
+        if (hit && hit._wid && nodeActorIdx(hit) === session.sourceActor) dispatchDragDrop(session.srcId, hit._wid);
         else cancelDragSession();
       }, sig);
       el.addEventListener('pointercancel', (ce) => {
@@ -227,16 +250,22 @@ pub(super) const MOUNT_DRAG: &str = r#"
     el.addEventListener('keydown', (e) => {
       if (!el.hasAttribute('data-drag-source') || el.disabled) return;
       if ((e.key === ' ' || e.code === 'Space') && !dragSession) {
-        const surfaceEl = el.closest('[data-drag-surface]') || rootEl;
+        const resolved = resolveDragSurface(el);
+        if (!resolved) return;
+        const { sourceActor, surfaceEl } = resolved;
         if (surfaceEl.getAttribute('data-drag-disabled') === 'true') return;
         e.preventDefault();
         stats.syncPreventCount += 1;
-        const sourceCol = el.closest('[data-drag-target]');
-        const allTargets = Array.from(surfaceEl.querySelectorAll('[data-drag-target]')).filter((n) => n._wid && n !== sourceCol);
+        const rawSourceCol = el.closest('[data-drag-target]');
+        const sourceCol = (rawSourceCol && nodeActorIdx(rawSourceCol) === sourceActor) ? rawSourceCol : null;
+        const allTargets = Array.from(surfaceEl.querySelectorAll('[data-drag-target]')).filter(
+          (n) => n._wid && n !== sourceCol && nodeActorIdx(n) === sourceActor && n.getAttribute('data-drag-disabled') !== 'true'
+        );
         if (!allTargets.length) return;
         const abort = new AbortController();
         const session = {
           srcId: id,
+          sourceActor,
           sourceEl: el,
           surfaceEl,
           keyboard: true,
@@ -264,7 +293,7 @@ pub(super) const MOUNT_DRAG: &str = r#"
           cancelDragSession();
         } else if (e.key === 'Enter' || e.key === ' ') {
           const tgt = dragSession.targetEl;
-          if (tgt && tgt._wid) dispatchDragDrop(dragSession.srcId, tgt._wid);
+          if (tgt && tgt._wid && nodeActorIdx(tgt) === dragSession.sourceActor) dispatchDragDrop(dragSession.srcId, tgt._wid);
           else cancelDragSession();
         } else if (dragSession.targets.length) {
           const delta = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? 1 : -1;

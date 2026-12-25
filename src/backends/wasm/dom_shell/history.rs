@@ -107,14 +107,11 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
       deliverJson(id, parseRouteUrl(watcher.cfg, loc.pathname, loc.search));
     }
   }
-  const onHistoryPopState = () => {
-    if (stats.disposed) {
-      window.removeEventListener('popstate', onHistoryPopState);
-      return;
-    }
+  const onPopState = () => {
+    if (stats.disposed) return;
     notifyHistoryWatchers();
   };
-  window.addEventListener('popstate', onHistoryPopState);
+  window.addEventListener('popstate', onPopState);
 
   async function allowNavigation() {
     for (const g of Array.from(navGuards)) {
@@ -134,8 +131,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
         if (!clickOp) return;
         e.preventDefault();
         stats.syncPreventCount += 1;
-        const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
-          || actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp);
+        const opAllowed = actorAllowedHostOps(nodeActorIdx(el)).includes(clickOp);
         const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, clickOp)
           ? config.host_ops[clickOp]
           : null;
@@ -158,8 +154,7 @@ pub(super) const MOUNT_HISTORY_HELPERS: &str = r#"
       if (activePendingDomSync) activePendingDomSync.set(el, syncRouteHref);
       return;
     }
-    const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)
-      || actorAllowedHostOps(actorIdx).includes(op);
+    const opAllowed = actorAllowedHostOps(actorIdx).includes(op);
     const hostOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
       ? config.host_ops[op]
       : null;

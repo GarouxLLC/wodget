@@ -72,7 +72,7 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
         e.preventDefault();
         stats.syncPreventCount += 1;
         const actorOps = actorAllowedHostOps(nodeActorIdx(el));
-        const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op);
+        const opAllowed = actorOps.includes(op);
         const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
           ? config.host_ops[op]
           : null;
@@ -115,7 +115,7 @@ pub(super) const MOUNT_CLIPBOARD_PRINT_HELPERS: &str = r#"
       return;
     }
     const actorOps = actorAllowedHostOps(actorIdx);
-    const opAllowed = (!Array.isArray(config.actor_host_ops) && !hasExplicitGrants) || actorOps.includes(op);
+    const opAllowed = actorOps.includes(op);
     const hOp = opAllowed && config.host_ops && Object.prototype.hasOwnProperty.call(config.host_ops, op)
       ? config.host_ops[op]
       : null;

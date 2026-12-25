@@ -1904,3 +1904,75 @@ fn optional_query_presence_tags_distinct_and_control_bytes_rejected() {
         i32::from(wire::OBS_DISPATCH)
     );
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn wire_try_encode_rejects_u32_overflow_instead_of_saturating() {
+    let overflow = (u32::MAX as usize) + 1;
+    let g = grant(0);
+    let mut bad_g = g;
+    bad_g.binding = overflow;
+
+    assert_eq!(
+        wire::try_encode_init(overflow, 1, 100, &policy(g), &[get_plan()]),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(
+        wire::try_encode_init(1, 1, 100, &policy(bad_g), &[get_plan()]),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+
+    let mut frame_buf = vec![0x55];
+    let bad_frame = Frame {
+        caller: Owner::Actor {
+            actor: overflow,
+            instance: 1,
+            generation: 1,
+        },
+        command: Command::Enter,
+    };
+    assert_eq!(
+        wire::try_encode_frame(&mut frame_buf, &bad_frame),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+    assert_eq!(
+        frame_buf,
+        vec![0x55],
+        "failed frame encoding must roll back partial bytes"
+    );
+
+    let bad_req = Request {
+        origin: overflow,
+        method: wire::METHOD_GET,
+        credentials: wire::CREDENTIALS_OMIT,
+        fields: Vec::new(),
+        has_body: false,
+        body: Vec::new(),
+    };
+    let inv = Invocation {
+        grant: g,
+        instance: 1,
+        generation: 1,
+        invocation: 1,
+        created_step: 1,
+        live: true,
+        issued: false,
+    };
+    assert_eq!(
+        wire::try_encode_admit_dispatch(
+            inv,
+            Current {
+                instance: 1,
+                generation: 1,
+                alive: true,
+            },
+            Lookup {
+                declared_slot: 0,
+                approved_slot: 0,
+            },
+            100,
+            &bad_req,
+        ),
+        Err(wire::ERR_LIMIT_EXCEEDED)
+    );
+}

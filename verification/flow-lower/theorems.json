@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "model": "flow-lower-model-v1",
+  "status": "prospectively_registered_pending",
+  "crate_dir": "crates/flow-lower-checked",
+  "scope": "Soundness of typed-IR to flow-graph lowering and source/sink site completeness for flow-contract analysis (conditional on W-A1..W-A5 and compiler frontend admission)",
+  "verified_obligation_count": 0,
+  "obligations": {
+    "FL-01": {
+      "status": "pending",
+      "statement": "Expression and control-flow lowering soundness: every data and control dependency in admitted typed IR expressions (Let, UserCall, branches, loops, projections) produces a covering edge sequence in the lowered flow graph (crates/flow-lower-checked/)."
+    },
+    "FL-02": {
+      "status": "pending",
+      "statement": "Actor state, derived value, action statement, and shared-store lowering soundness: every read/write and derived recomputation edge is preserved in the lowered flow graph without dropping control or field provenance (crates/flow-lower-checked/)."
+    },
+    "FL-03": {
+      "status": "pending",
+      "statement": "Source and sink endpoint lowering completeness: every admitted user-input/capability-return source and capability-argument/host-effect sink in typed IR maps to its corresponding queried node and seed in the lowered flow graph (crates/flow-lower-checked/)."
+    },
+    "FS-01": {
+      "status": "pending",
+      "statement": "End-to-end flow-exclusion composition theorem: combining sound lowering (FL-01..03) with verified graph-core exclusion (FG-01..07) guarantees no lowered source-to-sink derivation exists in the abstract typed-IR dependency semantics when flow-contract reports exclusion (crates/flow-lower-checked/)."
+    }
+  },
+  "evidence": "Prospectively registered at Stage 0; crates/flow-lower-checked/ has not been verified yet (0 verified Verus obligations).",
+  "limitations": [
+    "All FL-01..03 and FS-01 obligations are pending and not yet proved",
+    "Compiler frontend parsing/type-checking and runtime execution remain conditional on L-A1..L-A3 and W-A1..W-A5 / F-A1..F-A6",
+    "No whole-compiler, JavaScript-refinement, noninterference, or production-security claim"
+  ]
+}
