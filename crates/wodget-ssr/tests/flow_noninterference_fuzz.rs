@@ -32,6 +32,17 @@
 //!   direct, `Let`, `UserCall`, `If` control, `Match`, `B06` cross-actor
 //!   shared-store, `For`-loop `pc`, and `Fold` leaks, plus an anti-vacuity
 //!   oracle self-test confirming the paired runner detects unmitigated leaks.
+//!
+//! ## Runtime-driver scope (C1 test evidence only)
+//!
+//! This harness is deterministic **C1 test evidence**, not a whole-runtime or
+//! whole-browser noninterference proof. Its in-process Option B runtime driver
+//! substitutes deterministic synthetic query/mutation responses, routes `B07`
+//! invalidations with the default invalidation tag (`when_tag = 0`,
+//! `is_late = false`), and does not exercise cancellation or timer effects
+//! (`EffectIntent::Cancel` and `EffectIntent::Timer` are ignored in the
+//! worklist pump). Real host transports, browser scheduling, and side channels
+//! remain outside this fuzzer's coverage.
 
 #![forbid(unsafe_code)]
 

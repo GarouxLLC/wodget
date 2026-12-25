@@ -4,11 +4,13 @@ This document records the standalone C1 compiler and runtime boundaries for
 Wodget `0.1.0`. Outside the scoped Verus authorization in `AGENTS.md`
 (`FG-01..07` verified in `crates/flow-kernel-checked/`, `FM-01..05` verified in
 `crates/fetch-boundary-checked/`, `FM-06..08` and `AI-02..06` verified in
-`crates/actor-broker-checked/`, `FL-01..03` and `FS-01` prospectively registered
-`pending`, conditional `FM-JS` under unproved premises `F-A1..F-A6`, and
-WASM/isolation/flow guarantees conditional on unproved premises `W-A1..W-A5`), repository contracts are C1 test
-evidence only and carry no whole-browser, whole-compiler, or noninterference
-claim.
+`crates/actor-broker-checked/`, `FL-03` verified as `verified_shared_core` and
+`FL-01`, `FL-02`, `FS-01` verified as `verified_reference_model` in
+`crates/flow-lower-checked/` under unproved premises `L-A1..L-A3`, conditional
+`FM-JS` under unproved premises `F-A1..F-A6`, and WASM/isolation/flow
+guarantees conditional on unproved premises `W-A1..W-A5`), repository contracts
+are C1 test evidence only and carry no whole-browser, whole-compiler, or
+noninterference claim.
 
 ## Core compiler and policy boundary
 
@@ -1149,27 +1151,43 @@ default during rollout; all guarantees remain conditional on `W-A1..W-A5`):
 ## STAGE-5-FLOW-LOWER-AND-COVERAGE
 
 Stage 5 adds the scoped flow-lowering verification crate
-`crates/flow-lower-checked/` (`FL-01..03`, `FS-01`; obligation status tracked in
+`crates/flow-lower-checked/` (`FL-03` as `verified_shared_core`, and `FL-01`,
+`FL-02`, `FS-01` as `verified_reference_model`; obligation status tracked in
 `verification/flow-lower/theorems.json` and `verification/flow-lower/gate.json`,
-conditional on `L-A1..L-A3` and `W-A1..W-A5`/`F-A1..F-A6`), wires `FL-03`
-endpoint resolution into `src/flow_contract/analysis.rs`, enforces
-`--flow-contract` on `--target=wasm providers-compile` and uniform `AI-06` relay
-coverage across all Option B WASM emit paths, adds the machine-checked coverage
-ledger (`docs/coverage-ledger.json`), and adds the Layer 4 paired-execution
-differential noninterference fuzzer (C1 test evidence only; no whole-compiler,
-whole-browser, or noninterference claim follows):
+conditional on `L-A1..L-A3` and `W-A1..W-A5`/`F-A1..F-A6`), wires authoritative
+real-schema `FL-03` endpoint resolution into `src/flow_contract/analysis.rs`,
+enforces `--flow-contract` on `--target=wasm providers-compile` and uniform
+`AI-06` relay coverage across all Option B WASM emit paths, adds the
+machine-checked coverage ledger (`docs/coverage-ledger.json`), and adds the
+Layer 4 paired-execution differential noninterference fuzzer (C1 test evidence
+only; no whole-compiler, whole-browser, or noninterference claim follows):
 
-- **Flow-lowering checked model & compiler `FL-03` delegation (`crates/flow-lower-checked/`, `src/flow_contract/analysis.rs`, `verification/flow-lower/`):**
+- **Flow-lowering checked model & authoritative real-schema `FL-03` delegation (`crates/flow-lower-checked/`, `src/flow_contract/analysis.rs`, `verification/flow-lower/`):**
   - `crates/flow-lower-checked/` defines the Verus-checked abstract lowering
-    model (`model.rs`), expression/control lowering (`expr.rs`, `FL-01`),
-    actor/state/store lowering (`actor.rs`, `FL-02`), bounded type-path walker
-    and multi-actor `PlaceTable` endpoint resolution (`resolve.rs`, `FL-03`),
-    and composed exclusion bridge (`compose.rs`, `FS-01`).
-  - `src/flow_contract/analysis.rs` delegates `port_role`, `walk_type_path`, and
-    full un-prefiltered `PlaceTable` multi-actor endpoint scanning
-    (`resolve_source_endpoint`, `resolve_sink_endpoint`) directly to
-    `flow_lower_checked::resolve` while retaining exact compiler diagnostics and
-    `Unseen` handling.
+    model (`model.rs`), expression/control lowering (`expr.rs`, `FL-01`,
+    `verified_reference_model`), actor/state/store lowering (`actor.rs`,
+    `FL-02`, `verified_reference_model`), bounded type-path walker and
+    multi-actor `PlaceTable` endpoint resolution (`resolve.rs`, `FL-03`,
+    `verified_shared_core`), and composed exclusion bridge (`compose.rs`,
+    `FS-01`, `verified_reference_model`). `FL-01`, `FL-02`, and `FS-01` remain
+    `verified_reference_model` pending production lowering correspondence with
+    `src/flow_contract/lower.rs` and graph-model unification with
+    `crates/flow-kernel-checked/`.
+  - `src/flow_contract/analysis.rs` pre-indexes declarations and unions once in
+    `Resolver::new`, interns the real admitted schema graph (`Record`, `List`,
+    `Option`, `Union`, primitives, with cycle-safe named-type memoization and
+    bijective segment-name interning reserving `OPTION_SOME_VARIANT = 1` for
+    `"some"`) into `flow_lower_checked::resolve::TypeTable`, stores real
+    `root_ty` IDs on every `PortEntry` and `RequestEntry` of the full
+    un-prefiltered `PlaceTable`, passes real encoded segment paths through
+    `resolve_source_endpoint` / `resolve_sink_endpoint` (and `walk_type_path`
+    for unseen endpoints), and consumes the returned `Seed.path` /
+    `SinkProbe.path` directly while preserving exact compiler diagnostics.
+  - **Confinement-inventory scope decision:** `crates/flow-lower-checked/` and
+    `src/flow_contract/` are governed by `verification/flow-lower/gate.json`
+    (immutable source snapshot + `verification/flow-lower/function-inventory.json`)
+    rather than `actor-fetch`'s runtime fetch-confinement inventory
+    (`verification/actor-fetch/runtime-sources.json`).
 - **Provider-neutral WASM `--flow-contract` & uniform `AI-06` enforcement (`src/backends/wasm/{bundle,mod}.rs`, `src/main.rs`, `tests/wasm_neutral_flow_contract.rs`):**
   - `--target=wasm providers-compile` enforces `--flow-contract` via
     `compile_wasm_neutral_linked_with_contract`, failing closed on violation,
@@ -1195,7 +1213,13 @@ whole-browser, or noninterference claim follows):
     equivalence across SSR queries, initial + streamed `<template data-wodget-swap>`
     slot HTML, replay JSON, broker calls, relay frames, and public WFRM DOM
     patches alongside non-vacuity checks confirming secret execution diverges
-    under paired secret inputs (C1 test evidence only).
+    under paired secret inputs.
+  - **Runtime-driver scope:** The fuzzer's in-process Option B runtime driver
+    substitutes deterministic synthetic query/mutation responses, uses the
+    default `B07` invalidation tag (`when_tag = 0`, `is_late = false`), and
+    does not exercise cancellation or timer effects (`EffectIntent::Cancel` /
+    `EffectIntent::Timer`); it is **C1 test evidence only**, not a
+    whole-runtime or whole-browser proof.
 
 
 
