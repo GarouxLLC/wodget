@@ -41,6 +41,9 @@ pub const PN_FUNCTION_SCHEMA_VERSION: u32 = 57;
 /// Programs emitting Tier 1–3 type conversion calls.
 pub const CONVERSION_SCHEMA_VERSION: u32 = 58;
 pub const PN_CONVERSION_SCHEMA_VERSION: u32 = 59;
+/// Programs with static layout skeletons, named actor surfaces, or headless actors.
+pub const LAYOUT_SCHEMA_VERSION: u32 = 60;
+pub const PN_LAYOUT_SCHEMA_VERSION: u32 = 61;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Program {
@@ -50,6 +53,8 @@ pub struct Program {
     pub provider_bindings: BTreeMap<String, crate::providers::neutral::admission::Resolution>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<Function>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layout_nodes: Vec<ast::LayoutNode>,
     pub span: ast::Span,
     pub sources: BTreeMap<usize, super::source::SourceFile>,
     pub scalars: BTreeMap<String, crate::values::Scalar>,
@@ -92,6 +97,12 @@ pub struct Component {
     pub view: Vec<Node>,
 }
 #[derive(Clone, Debug, Serialize)]
+pub struct SurfaceView {
+    pub span: ast::Span,
+    pub slot: String,
+    pub view: Vec<Node>,
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct Actor {
     pub span: ast::Span,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -109,7 +120,21 @@ pub struct Actor {
     pub actions: Vec<Action>,
     pub resources: Vec<Resource>,
     pub view: Vec<Node>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<SurfaceView>,
     pub reactivity: crate::analysis::dependencies::Reactivity,
+}
+impl Actor {
+    pub fn all_views(&self) -> impl Iterator<Item = &[Node]> {
+        std::iter::once(self.view.as_slice())
+            .filter(|v| !v.is_empty())
+            .chain(self.surfaces.iter().map(|s| s.view.as_slice()))
+    }
+    pub fn has_any_view(&self) -> bool {
+        !self.view.is_empty() || !self.surfaces.is_empty()
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Interaction {

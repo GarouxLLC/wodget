@@ -2,8 +2,9 @@
 //! pre-hydration edit journal for Wodget HTML streaming.
 //!
 //! Zero inline scripts, zero `eval`/`Function`, zero `innerHTML`/`outerHTML`.
-//! Watches the streaming HTML document for closing `<meta data-wodget-swap-end="a{idx}">`
-//! sentinels (emitted right after `</template>`) so partial `<template>` nodes
+//! Watches the streaming HTML document for closing `<meta data-wodget-swap-end="<slot_id>">`
+//! sentinels (emitted right after `</template>` for both legacy `a{idx}` and
+//! named layout surface slots) so partial `<template>` nodes
 //! split across TCP chunks are never swapped early, scopes swaps per
 //! `data-wodget-prefix` / `data-wodget-dom-prefix` for multi-root isolation,
 //! and preserves genuine user edits + focus strictly by Rust-emitted
@@ -386,7 +387,7 @@ function ensurePreHydrateJournal() {
 const STREAM_SWAP_MJS_BODY: &str = r#"// Wodget HTML Streaming — CSP-Safe Swapper (ES Module).
 // ZERO inline scripts, ZERO eval/Function, ZERO innerHTML.
 
-const SLOT_ID_RE = /^[A-Za-z0-9_-]+$/;
+const SLOT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const preHydrateJournal = ensurePreHydrateJournal();
 
 function resolveTargetRoot(prefix, rootEl) {
@@ -450,6 +451,26 @@ function findTemplateForSentinel(meta, slotId, prefix) {
   return findMatchingTemplate(slotId, prefix);
 }
 
+function hasSlotAncestorWithin(el, root) {
+  let cur = el ? el.parentNode : null;
+  while (cur && cur !== root) {
+    if (cur.nodeType === 1 && cur.hasAttribute && cur.hasAttribute('data-wodget-slot')) {
+      return true;
+    }
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+function findTopLevelSlot(root, slotId) {
+  if (!root || typeof root.querySelectorAll !== 'function') return null;
+  for (const cand of root.querySelectorAll(`[data-wodget-slot="${slotId}"]`)) {
+    if (hasSlotAncestorWithin(cand, root)) continue;
+    return cand;
+  }
+  return null;
+}
+
 function applySwap(tpl, rootEl, sentinelMeta = null) {
   const slotId = tpl.getAttribute('data-wodget-swap');
   if (!slotId || !SLOT_ID_RE.test(slotId)) return false;
@@ -463,7 +484,7 @@ function applySwap(tpl, rootEl, sentinelMeta = null) {
     if (meta) meta.remove();
     return false;
   }
-  const slot = root.querySelector(`[data-wodget-slot="${slotId}"]`);
+  const slot = findTopLevelSlot(root, slotId);
   if (!slot) return false;
   preHydrateJournal.swapSlot(root, slot, tpl.content);
   tpl.remove();

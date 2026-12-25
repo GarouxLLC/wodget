@@ -315,7 +315,14 @@ pub(crate) fn lower(mut p: Program) -> Result<Program, Diagnostic> {
             }
             let b = p.behaviors.iter().find(|b| b.name == u.definition).unwrap();
             let guard = if u.view_owned {
-                Some(view_guard(&actor.view, &u.name, u.span)?)
+                if actor.headless {
+                    return Err(error(
+                        u.span,
+                        "headless actor cannot use view-owned behaviors",
+                    ));
+                }
+                let views: Vec<&[Node]> = actor.all_views().collect();
+                Some(view_guard(&views, &u.name, u.span)?)
             } else {
                 None
             };
@@ -341,6 +348,8 @@ pub(crate) fn lower(mut p: Program) -> Result<Program, Diagnostic> {
                 || !b.body.reads.is_empty()
                 || !b.body.uses.is_empty()
                 || !b.body.view.is_empty()
+                || !b.body.surfaces.is_empty()
+                || b.body.headless
                 || !b.body.interactions.is_empty()
             {
                 return Err(error(
@@ -587,6 +596,9 @@ pub(crate) fn lower(mut p: Program) -> Result<Program, Diagnostic> {
     }
     for actor in &mut p.actors {
         links(&mut actor.view, &p.operations, &mut actor.actions)?;
+        for surface in &mut actor.surfaces {
+            links(&mut surface.view, &p.operations, &mut actor.actions)?;
+        }
     }
     Ok(p)
 }
@@ -599,7 +611,7 @@ fn and(a: Expr, b: Expr) -> Expr {
         span,
     }
 }
-fn view_guard(nodes: &[Node], name: &str, span: Span) -> Result<Expr, Diagnostic> {
+fn view_guard(views: &[&[Node]], name: &str, span: Span) -> Result<Expr, Diagnostic> {
     fn visit(
         nodes: &[Node],
         name: &str,
@@ -660,18 +672,20 @@ fn view_guard(nodes: &[Node], name: &str, span: Span) -> Result<Expr, Diagnostic
         Ok(())
     }
     let mut found = vec![];
-    visit(
-        nodes,
-        name,
-        Expr {
-            type_arguments: vec![],
-            origins: vec![],
-            kind: ExprKind::Literal(Value::Bool(true)),
-            span,
-        },
-        false,
-        &mut found,
-    )?;
+    for nodes in views {
+        visit(
+            nodes,
+            name,
+            Expr {
+                type_arguments: vec![],
+                origins: vec![],
+                kind: ExprKind::Literal(Value::Bool(true)),
+                span,
+            },
+            false,
+            &mut found,
+        )?;
+    }
     if found.len() != 1 {
         return Err(error(
             span,

@@ -128,6 +128,9 @@ impl DomShellFeatures {
                 features.has_drag = true;
             }
             scan_nodes(&actor.view, &mut features);
+            for surface in &actor.surfaces {
+                scan_nodes(&surface.view, &mut features);
+            }
         }
 
         for cap in derived
@@ -280,9 +283,9 @@ pub fn emit_for_unminified(features: DomShellFeatures) -> String {
         out.push_str(services::TOP_LEVEL_EXTERNAL_URL);
         out.push_str(services::TOP_LEVEL_SERVICE_REPLIES);
     }
-    if features.has_wasm_caps || features.has_js_caps {
-        out.push_str(caps::TOP_LEVEL_SHA256);
-    }
+    // Always emit sha256Hex because manifest.runtime.actor_modules verification
+    // runs unconditionally in mount() regardless of capability adapter features.
+    out.push_str(caps::TOP_LEVEL_SHA256);
     if features.has_wasm_caps {
         out.push_str(caps::TOP_LEVEL_WASM_CAPS);
     }

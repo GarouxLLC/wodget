@@ -8,8 +8,8 @@ function clearRecovery(a){
  degradedActors.delete(a);a.degraded=false;a.suppressedInteraction=false;
  if(!degradedActors.size){recoveryResize?.disconnect();recoveryResize=null;}
  for(const notice of a.recoveryNotices||[])notice.el.remove();a.recoveryNotices=[];
- delete a.root.dataset.runtimeError;delete a.root.dataset.recoveryBinding;
- delete a.root.dataset.recoveryDiagnostic;
+ if(a.root){delete a.root.dataset.runtimeError;delete a.root.dataset.recoveryBinding;
+ delete a.root.dataset.recoveryDiagnostic;}
 }
 function recoveryNotice(a){
  const notice=hostNotice('Reload section',()=>reloadActor(a));updateRecoveryText(a,notice);return notice;
@@ -56,17 +56,21 @@ function positionRecovery(a,notice,target,retained){
  if(affine){const placed=notice.el.getBoundingClientRect(),ex=left-placed.left,ey=top-placed.top;recoveryStyle(notice.el,{left:(parseFloat(notice.el.style.left)+(dd*ex-cc*ey)/det)+'px',top:(parseFloat(notice.el.style.top)+(aa*ey-bb*ex)/det)+'px'});}
 }
 function syncRecovery(){for(const a of [...degradedActors]){
- if(!a.live){clearRecovery(a);continue;}
- const top=modalStack.at(-1),popup=popupStack.at(-1),surface=popup?.live&&a.root.contains(popup.el)&&(!top||top.el.contains(popup.el))?popup:top?.live&&a.root.contains(top.el)?top:null;
+ const roots=actorRoots(a);
+ if(!a.live||!roots.length){clearRecovery(a);continue;}
+ const top=modalStack.at(-1),popup=popupStack.at(-1),surface=popup?.live&&actorOwns(a,popup.el)&&(!top||top.el.contains(popup.el))?popup:top?.live&&actorOwns(a,top.el)?top:null;
  let notices=a.recoveryNotices;
- if(!notices.length){const notice=recoveryNotice(a);a.root.before(notice.el);notices.push(notice);}
- const primary=notices[0];positionRecovery(a,primary,a.root,!!a.accepted);
  // Avoid announcing behind another actor's active modal. Re-publish the same
  // bounded message when this actor becomes available, without moving focus.
- const blocked=!!top&&!a.root.contains(top.el);
- if(primary.blocked!==blocked){primary.blocked=blocked;primary.status.setAttribute('aria-live',blocked?'off':'polite');primary.status.textContent=blocked?'':('Unable to display this section ('+a.recoveryCode+').'+(a.suppressedInteraction?' Some controls in this section are unavailable':''));}
- if(surface){if(notices[1]?.target!==surface.el){notices[1]?.el.remove();const extra=recoveryNotice(a);extra.target=surface.el;surface.el.prepend(extra.el);notices[1]=extra;}positionRecovery(a,notices[1],surface.el,true);}
- else if(notices[1]){notices[1].el.remove();notices.length=1;}
+ const blocked=!!top&&!actorOwns(a,top.el);
+ for(let i=0;i<roots.length;i++){
+  if(!notices[i]||notices[i].target){const notice=recoveryNotice(a);roots[i].before(notice.el);notices.splice(i,0,notice);}
+  const primary=notices[i];positionRecovery(a,primary,roots[i],!!a.accepted);
+  if(primary.blocked!==blocked){primary.blocked=blocked;primary.status.setAttribute('aria-live',blocked||i>0?'off':'polite');primary.status.textContent=blocked?'':('Unable to display this section ('+a.recoveryCode+').'+(a.suppressedInteraction?' Some controls in this section are unavailable':''));}
+ }
+ const extraIndex=roots.length;
+ if(surface){if(notices[extraIndex]?.target!==surface.el){notices[extraIndex]?.el.remove();const extra=recoveryNotice(a);extra.target=surface.el;surface.el.prepend(extra.el);notices[extraIndex]=extra;}positionRecovery(a,notices[extraIndex],surface.el,true);}
+ else if(notices.length>extraIndex){for(let i=extraIndex;i<notices.length;i++)notices[i].el.remove();notices.length=extraIndex;}
 }}
 function rejectView(a,error){
  a.lastRenderSucceeded=false;
@@ -74,7 +78,8 @@ function rejectView(a,error){
  if(uix)a.message='Rejected: '+code;else setStatus(a,'Rejected: '+code);a.root.dataset.runtimeError=code;
  if(!uix){if(!a.errorElement){a.errorElement=document.createElement('p');a.errorElement.className='error';a.errorElement.setAttribute('role','alert');a.root.before(a.errorElement);}a.errorElement.textContent='Unable to display this update ('+code+').';return;}
  a.degraded=true;a.recoveryCode=code;a.recoveryNotices??=[];degradedActors.add(a);
- if(!recoveryResize){recoveryResize=new ResizeObserver(syncRecovery);recoveryResize.observe(root);for(const actor of actors.values())recoveryResize.observe(actor.root);}
+ if(!recoveryResize){recoveryResize=new ResizeObserver(syncRecovery);recoveryResize.observe(root);for(const actor of actors.values())for(const r of actorRoots(actor))recoveryResize.observe(r);}
+ else{for(const r of actorRoots(a))recoveryResize.observe(r);}
  const binding=Object.hasOwn(a.config.viewBindings,error?.binding)?error.binding:'view';a.root.dataset.recoveryBinding=binding;a.root.dataset.recoveryDiagnostic=JSON.stringify({code,binding,source:a.config.viewBindings[binding]});
  for(const notice of a.recoveryNotices)updateRecoveryText(a,notice);
  syncRecovery();
@@ -84,27 +89,44 @@ function reloadActor(a){
  a.reloading=true;
  try{
   if(reloadDirty(a)&&!window.confirm('This section has unsaved changes. Reload it and discard those changes?'))return;
-  const frame=a.frame,config=a.initialConfig;
-  clearRecovery(a);a.live=false;dirtyActors.delete(a);frame.actorOwner=null;a.lifetime.dispose();actors.delete(config.name);
+  const existing=a.frames||a.frame,config=a.initialConfig;
+  clearRecovery(a);a.live=false;dirtyActors.delete(a);
+  if(a.frames){for(const f of a.frames.values())f.actorOwner=null;}else if(a.frame){a.frame.actorOwner=null;}
+  a.lifetime.dispose();actors.delete(config.name);
   // The stable host frame retains document order; every actor-owned identity,
   // draft, resource, action and reference receives a fresh lifetime.
-  frame.replaceChildren();startActor(config,frame);activateHosts();syncDialogs();syncViewServices();syncRecovery();schedule();
+  if(a.frames){for(const f of a.frames.values())f.replaceChildren();}else if(a.frame){a.frame.replaceChildren();}
+  startActor(config,existing);activateHosts();syncDialogs();syncViewServices();syncRecovery();schedule();
  }finally{a.reloading=false;}
 }
 addEventListener('scroll',syncRecovery,{capture:true});addEventListener('resize',syncRecovery);
+function surfaceTarget(a,r){
+ if(a.config.surfaces?.length){
+  for(let i=0;i<a.config.surfaces.length;i++){
+   const path=interactionPath(a.trees?.[i],r);
+   if(path)return {path,descriptors:a.config.surfaces[i].descriptors,raw:raw=>raw[i]};
+  }
+  throw Error('missing owner');
+ }
+ return {path:interactionPath(a.tree,r),descriptors:a.config.descriptors,raw:raw=>raw};
+}
 function reloadDirty(a){
  const wanted=name=>program.providers[name]?.adapter==='navigation_guard';
- if(!a.config.uses.some(wanted))return false;
+ if(a.config.headless||!a.config.uses.some(wanted))return false;
  if([...navigationGuards].some(g=>g.actor===a&&g.reloadDirty()))return true;
  a.rendering=true;a.probing=true;a.nextInstances=new Map();
- try{return inspectHostInputs(a.config.template,a.instance.inspect(),a.config.descriptors,(v,t)=>typedLocal(a,v,t),wanted).some(value=>value.dirty);}
+ try{
+  const raw=a.instance.inspect();
+  if(a.config.surfaces?.length)return a.config.surfaces.some((s,i)=>inspectHostInputs(s.template,raw[i],s.descriptors,(v,t)=>typedLocal(a,v,t),wanted).some(value=>value.dirty));
+  return inspectHostInputs(a.config.template,raw,a.config.descriptors,(v,t)=>typedLocal(a,v,t),wanted).some(value=>value.dirty);
+ }
  catch{return true;}
  finally{a.rendering=false;a.probing=false;a.nextInstances=null;}
 }
 function currentViewInput(a,r){
  if(!a.live||!r.live||!r.lifetime.live||a.rendering)fail('VIEW_INSPECTION');
  a.rendering=true;a.probing=true;a.nextInstances=new Map();
- try{return inspectInteractionPath(interactionPath(a.tree,r),a.instance.inspect(),a.config.descriptors,(v,t)=>typedLocal(a,v,t),false,true)(r.n.slot);}
+ try{const t=surfaceTarget(a,r);return inspectInteractionPath(t.path,t.raw(a.instance.inspect()),t.descriptors,(v,t)=>typedLocal(a,v,t),false,true)(r.n.slot);}
  finally{a.rendering=false;a.probing=false;a.nextInstances=null;}
 }
 function admitInteraction(a,r,binding=null,payload=null,editing=false,passive=false,checkArgs=true){
@@ -113,7 +135,7 @@ function admitInteraction(a,r,binding=null,payload=null,editing=false,passive=fa
  let admitted=false;
  a.rendering=true;a.probing=true;a.nextInstances=new Map();
  try{
-  const path=interactionPath(a.tree,r),read=inspectInteractionPath(path,a.instance.inspect(),a.config.descriptors,(v,t)=>typedLocal(a,v,t),editing,passive);
+  const t=surfaceTarget(a,r),read=inspectInteractionPath(t.path,t.raw(a.instance.inspect()),t.descriptors,(v,t)=>typedLocal(a,v,t),editing,passive);
   if(r.n.kind==='host'&&localSnapshot(read(r.n.slot))!==localSnapshot(r.v[r.n.slot]))throw Error('changed host input');
   if(editing&&r.n.binding&&localSnapshot(read(r.n.binding.slot))!==localSnapshot(r.v[r.n.binding.slot]))throw Error('changed model');
   if(editing&&r.el.type==='radio'){const slot=r.n.dynamic.option,current=slot===undefined?r.n.attrs.option:read(slot);if(localSnapshot(current)!==localSnapshot(controlStates.get(r.el)?.option))throw Error('changed radio option');}

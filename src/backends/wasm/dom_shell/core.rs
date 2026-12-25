@@ -24,6 +24,46 @@ function decodeUtf8Strict(bytes, label = 'response') {
   }
 }
 const SVG_NS = 'http://www.w3.org/2000/svg';
+const SLOT_ID_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const ALLOWED_LAYOUT_TAGS = new Set([
+  'div', 'section', 'main', 'header', 'footer', 'nav', 'aside', 'article',
+  'span', 'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li',
+  'figure', 'figcaption',
+]);
+const MAX_LAYOUT_DEPTH = 32;
+const MAX_LAYOUT_NODES = 512;
+const MAX_LAYOUT_SLOTS = 64;
+
+function isReservedShellAttr(name, allowWodgetCid = false) {
+  const lower = String(name || '').toLowerCase();
+  if (
+    lower === 'data-wodget'
+    || lower === 'data-actor-root'
+    || lower === 'data-compartment'
+    || lower === 'data-ifc-actor'
+  ) {
+    return true;
+  }
+  if (lower.startsWith('data-wodget-')) {
+    return !(allowWodgetCid && name === 'data-wodget-cid');
+  }
+  return false;
+}
+
+function isAllowedLayoutAttr(name) {
+  if (typeof name !== 'string' || !name || name.length > 64) return false;
+  const lower = name.toLowerCase();
+  if (lower === 'class' || lower === 'id' || lower === 'role') return true;
+  if (lower.startsWith('aria-')) {
+    return /^aria-[a-z0-9-]+$/.test(lower);
+  }
+  if (lower.startsWith('data-')) {
+    if (isReservedShellAttr(lower, false)) return false;
+    return /^data-[a-z0-9_-]+$/.test(lower);
+  }
+  return false;
+}
 const ORIGIN_NONE = 0;
 const ORIGIN_SAME = 1;
 const ACTOR_ID = 1;
@@ -415,6 +455,21 @@ async function loadWasmModule(src, fetcher, artifactBytesHint = 0) {
   return { mod, bytesLen: bytes.length };
 }
 
+async function loadVerifiedWasmModule(src, fetcher, expectedSha256, artifactSha256 = null) {
+  const cacheMode = fetcher === snapshottedFetch ? 'default' : 'no-store';
+  const rawBytes = await loadBinaryResource(src, fetcher, cacheMode);
+  const snapshot = new Uint8Array(rawBytes.byteLength);
+  snapshot.set(rawBytes);
+  const actual = await sha256Hex(snapshot);
+  if (actual !== expectedSha256 || (artifactSha256 && actual !== artifactSha256)) {
+    const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: sha256 mismatch for ${src} (expected ${expectedSha256}, got ${actual})`);
+    err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
+    throw err;
+  }
+  const mod = await WebAssembly.compile(snapshot);
+  return { mod, bytesLen: snapshot.length };
+}
+
 async function loadConfig(src, fetcher, baseHref = undefined) {
   if (src && typeof src === 'object') return src;
   if (typeof src === 'string') {
@@ -514,13 +569,119 @@ export async function mount(rootEl, hostEnv = {}) {
       : validateAssetBase(applicationBase, allowedAssetOrigins));
   const valueProfile = config.value_profile ?? 'bounded';
   const runtimeRefs = config.runtime || {};
+  const lookupArtifactEntry = (ref) => {
+    if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return null;
+    if (Object.prototype.hasOwnProperty.call(config.artifacts, ref)) {
+      return config.artifacts[ref];
+    }
+    const cleaned = ref.replace(/^\.\//, '');
+    if (Object.prototype.hasOwnProperty.call(config.artifacts, cleaned)) {
+      return config.artifacts[cleaned];
+    }
+    return null;
+  };
+  let actorModuleRefs = null;
+  let primaryActorModRef = null;
+  let primaryActorArtifactSha256 = null;
+  if (runtimeRefs.actor_modules !== undefined && runtimeRefs.actor_modules !== null) {
+    if (!Array.isArray(runtimeRefs.actor_modules)) {
+      const err = new Error('INVALID_ACTOR_MODULES: manifest.runtime.actor_modules must be an array');
+      err.code = 'INVALID_ACTOR_MODULES';
+      throw err;
+    }
+    if (runtimeRefs.actor_modules.length > 0) {
+      const declaredActorCount = Number(config.actor_count);
+      if (!Number.isInteger(declaredActorCount) || declaredActorCount <= 0) {
+        const err = new Error('INVALID_ACTOR_MODULES: manifest.actor_count must be a positive integer');
+        err.code = 'INVALID_ACTOR_MODULES';
+        throw err;
+      }
+      const seenActorIdxs = new Set();
+      const distinctModules = new Set();
+      for (const modRef of runtimeRefs.actor_modules) {
+        if (!modRef || typeof modRef !== 'object' || Array.isArray(modRef)) {
+          const err = new Error('INVALID_ACTOR_MODULES: actor_module entry must be an object');
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        if (!Number.isInteger(modRef.actor_idx) || modRef.actor_idx < 0 || modRef.actor_idx >= declaredActorCount) {
+          const err = new Error(`INVALID_ACTOR_MODULES: actor_idx out of range (${String(modRef.actor_idx)})`);
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        if (seenActorIdxs.has(modRef.actor_idx)) {
+          const err = new Error(`INVALID_ACTOR_MODULES: duplicate actor_idx ${modRef.actor_idx}`);
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        seenActorIdxs.add(modRef.actor_idx);
+        if (typeof modRef.actor_name !== 'string' || !modRef.actor_name) {
+          const err = new Error(`INVALID_ACTOR_MODULES: missing actor_name for actor_idx ${modRef.actor_idx}`);
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        if (Array.isArray(config.actor_names) && config.actor_names[modRef.actor_idx] !== modRef.actor_name) {
+          const err = new Error(`INVALID_ACTOR_MODULES: actor_name mismatch for actor_idx ${modRef.actor_idx}`);
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        if (typeof modRef.wasm !== 'string' || !modRef.wasm) {
+          const err = new Error(`INVALID_ACTOR_MODULES: missing wasm path for actor_module ${modRef.actor_name}`);
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        if (typeof modRef.sha256 !== 'string' || !SHA256_HEX_RE.test(modRef.sha256)) {
+          const err = new Error(`INVALID_ACTOR_MODULES: invalid sha256 digest for actor_module ${modRef.actor_name}`);
+          err.code = 'INVALID_ACTOR_MODULES';
+          throw err;
+        }
+        const artEntry = lookupArtifactEntry(modRef.wasm);
+        let artSha = null;
+        if (artEntry && artEntry.sha256 !== undefined && artEntry.sha256 !== null) {
+          if (typeof artEntry.sha256 !== 'string' || !SHA256_HEX_RE.test(artEntry.sha256) || artEntry.sha256 !== modRef.sha256) {
+            const err = new Error(`ACTOR_MODULE_DIGEST_MISMATCH: actor_module ${modRef.actor_name} sha256 disagrees with manifest.artifacts`);
+            err.code = 'ACTOR_MODULE_DIGEST_MISMATCH';
+            throw err;
+          }
+          artSha = artEntry.sha256;
+        }
+        const modWasmUrl = resolveResourceUrl(modRef.wasm, assetBase, allowedAssetOrigins);
+        const modWirUrl = (modRef.needs_wir && (modRef.wir || runtimeRefs.wir))
+          ? resolveResourceUrl(modRef.wir || runtimeRefs.wir, assetBase, allowedAssetOrigins)
+          : '';
+        distinctModules.add(`${modWasmUrl}\0${modRef.sha256}\0${modWirUrl}`);
+        if (!primaryActorModRef) {
+          primaryActorModRef = modRef;
+          primaryActorArtifactSha256 = artSha;
+        }
+      }
+      if (distinctModules.size > 1) {
+        const err = new Error('MULTI_ACTOR_WASM_UNSUPPORTED: multiple distinct actor_modules require Stage 4 per-actor routing');
+        err.code = 'MULTI_ACTOR_WASM_UNSUPPORTED';
+        throw err;
+      }
+      if (!hostEnv.actorWasm) {
+        actorModuleRefs = runtimeRefs.actor_modules;
+      } else {
+        primaryActorModRef = null;
+        primaryActorArtifactSha256 = null;
+      }
+    }
+  }
   const hasWirRef = hostEnv.wir !== undefined
     ? hostEnv.wir != null
-    : runtimeRefs.wir != null;
+    : (primaryActorModRef
+      ? Boolean(primaryActorModRef.needs_wir && (primaryActorModRef.wir || runtimeRefs.wir))
+      : runtimeRefs.wir != null);
   const wirSrc = hasWirRef
-    ? resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins)
+    ? (primaryActorModRef && !hostEnv.wir && primaryActorModRef.wir
+      ? resolveResourceUrl(primaryActorModRef.wir, assetBase, allowedAssetOrigins)
+      : resolveResourceUrl(hostEnv.wir || runtimeRefs.wir || './app.wir', assetBase, allowedAssetOrigins))
     : null;
-  const actorSrc = resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase, allowedAssetOrigins);
+  const actorWasmRef = hostEnv.actorWasm || (primaryActorModRef && primaryActorModRef.wasm) || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm';
+  const actorSrc = (primaryActorModRef && !hostEnv.actorWasm && primaryActorModRef.wasm)
+    ? resolveResourceUrl(primaryActorModRef.wasm, assetBase, allowedAssetOrigins)
+    : resolveResourceUrl(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm', assetBase, allowedAssetOrigins);
   const brokerSrc = resolveResourceUrl(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm', assetBase, allowedAssetOrigins);
   const artifactBytesHint = (ref) => {
     if (typeof ref !== 'string' || !config.artifacts || typeof config.artifacts !== 'object') return 0;
@@ -535,7 +696,9 @@ export async function mount(rootEl, hostEnv = {}) {
 
   const [wirBytes, actorLoaded, brokerLoaded] = await Promise.all([
     wirSrc != null ? loadBinaryResource(wirSrc, baseFetch, wirCacheMode) : Promise.resolve(null),
-    loadWasmModule(actorSrc, baseFetch, artifactBytesHint(hostEnv.actorWasm || runtimeRefs.actor_wasm || './actor_wasm_runtime.wasm')),
+    primaryActorModRef
+      ? loadVerifiedWasmModule(actorSrc, baseFetch, primaryActorModRef.sha256, primaryActorArtifactSha256)
+      : loadWasmModule(actorSrc, baseFetch, artifactBytesHint(actorWasmRef)),
     loadWasmModule(brokerSrc, baseFetch, artifactBytesHint(hostEnv.brokerWasm || runtimeRefs.broker_wasm || './fetch_broker_wasm.wasm')),
   ]);
 
@@ -546,7 +709,7 @@ export async function mount(rootEl, hostEnv = {}) {
     }
     const wirHeader = new DataView(wirBytes.buffer, wirBytes.byteOffset, wirBytes.byteLength);
     const wirVersion = wirHeader.getUint32(4, true);
-    const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9;
+    const hasProfileByte = wirVersion === 6 || wirVersion === 8 || wirVersion === 9 || wirVersion >= 10;
     if (hasProfileByte && wirBytes.byteLength < 9) {
       throw new Error(`WIR v${wirVersion} profile header truncated`);
     }
@@ -619,6 +782,10 @@ export async function mount(rootEl, hostEnv = {}) {
 
   const nodes = new Map();
   const actorRoots = new Map();
+  const layoutSlots = new Map();
+  const hostSurfaceSlots = new Map();
+  const hostSurfaceElements = new Set();
+  const slotOwners = new Map();
   const listeners = new Map();
   const inFlightCtrl = new Map();
   const timers = new Map();
@@ -977,13 +1144,296 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
     }
   }
 
+  function isActiveActorRoot(r) {
+    if (!r) return false;
+    if (rootEl.contains(r)) return true;
+    return hostSurfaceElements.has(r) && (!rootEl.isConnected || r.isConnected);
+  }
+
+  function addActorRoot(actorIdx, el) {
+    let set = actorRoots.get(actorIdx);
+    if (!set) {
+      set = new Set();
+      actorRoots.set(actorIdx, set);
+    }
+    set.add(el);
+  }
+
+  function hasActorRoot(actorIdx, el = null) {
+    const set = actorRoots.get(actorIdx);
+    if (!set || set.size === 0) return false;
+    return el === null ? true : set.has(el);
+  }
+
+  function findContainingActorRoot(actorIdx, el) {
+    if (!el) return null;
+    const set = actorRoots.get(actorIdx);
+    if (!set) return null;
+    for (const r of set) {
+      if (isActiveActorRoot(r) && r.contains(el)) return r;
+    }
+    return null;
+  }
+
+  function isWithinActorRoots(actorIdx, el) {
+    return findContainingActorRoot(actorIdx, el) !== null;
+  }
+
+  function isWithinAnyMountedRoot(el) {
+    if (!el) return false;
+    if (rootEl.contains(el)) return true;
+    for (const r of hostSurfaceElements) {
+      if (isActiveActorRoot(r) && r.contains(el)) return true;
+    }
+    return false;
+  }
+
+  function hasSlotAncestorWithin(el, root) {
+    let cur = el ? el.parentNode : null;
+    while (cur && cur !== root) {
+      if (cur.nodeType === 1 && cur.hasAttribute && cur.hasAttribute('data-wodget-slot')) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function actorNameMatchesManifest(actorIdx, name) {
+    if (!Array.isArray(config.actor_names)) return true;
+    return Number.isInteger(actorIdx) && actorIdx >= 0 && actorIdx < config.actor_names.length && config.actor_names[actorIdx] === name;
+  }
+
+  function clearHostSurfaceElements(releaseMounted = false) {
+    for (const sEl of hostSurfaceElements) {
+      try {
+        sEl.replaceChildren();
+        delete sEl._actorIdx;
+        delete sEl._isActorRoot;
+        delete sEl._slotId;
+      } catch {}
+      if (releaseMounted) {
+        mountedRoots.delete(sEl);
+      }
+    }
+  }
+
+  function nestsWithAnyActorRoot(candidateEl) {
+    if (!candidateEl) return false;
+    for (const set of actorRoots.values()) {
+      for (const existingRoot of set) {
+        if (existingRoot === candidateEl || existingRoot.contains(candidateEl) || candidateEl.contains(existingRoot)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function buildLayoutSkeleton(layoutTree) {
+    layoutSlots.clear();
+    if (!Array.isArray(layoutTree)) {
+      throw new Error('LAYOUT_INVALID: layout_tree must be an array');
+    }
+    let nodeCount = 0;
+    const buildNodes = (list, depth) => {
+      if (depth > MAX_LAYOUT_DEPTH) {
+        throw new Error(`LAYOUT_INVALID: layout_tree exceeds maximum depth (${MAX_LAYOUT_DEPTH})`);
+      }
+      if (!Array.isArray(list)) {
+        throw new Error('LAYOUT_INVALID: layout_tree children must be an array');
+      }
+      const frag = document.createDocumentFragment();
+      for (const node of list) {
+        if (!node || typeof node !== 'object') {
+          throw new Error('LAYOUT_INVALID: layout_tree node must be an object');
+        }
+        nodeCount += 1;
+        if (nodeCount > MAX_LAYOUT_NODES) {
+          throw new Error(`LAYOUT_INVALID: layout_tree exceeds maximum node count (${MAX_LAYOUT_NODES})`);
+        }
+        if (node.kind === 'text') {
+          if (typeof node.text !== 'string') {
+            throw new Error('LAYOUT_INVALID: layout text node must have string text');
+          }
+          frag.appendChild(document.createTextNode(node.text));
+        } else if (node.kind === 'slot') {
+          const slotId = typeof node.slot_id === 'string' ? node.slot_id : '';
+          if (!SLOT_ID_RE.test(slotId)) {
+            throw new Error(`LAYOUT_INVALID: invalid layout slot_id "${slotId}"`);
+          }
+          if (layoutSlots.has(slotId)) {
+            throw new Error(`LAYOUT_INVALID: duplicate layout slot_id "${slotId}"`);
+          }
+          if (layoutSlots.size >= MAX_LAYOUT_SLOTS) {
+            throw new Error(`LAYOUT_INVALID: layout_tree exceeds maximum slot count (${MAX_LAYOUT_SLOTS})`);
+          }
+          const slotEl = document.createElement('div');
+          slotEl.setAttribute('data-wodget-slot', slotId);
+          layoutSlots.set(slotId, slotEl);
+          frag.appendChild(slotEl);
+        } else if (node.kind === 'element') {
+          const tag = typeof node.tag === 'string' ? node.tag.toLowerCase() : '';
+          if (!ALLOWED_LAYOUT_TAGS.has(tag)) {
+            throw new Error(`LAYOUT_INVALID: disallowed layout tag "${String(node.tag ?? '')}"`);
+          }
+          if (depth + 1 > MAX_LAYOUT_DEPTH) {
+            throw new Error(`LAYOUT_INVALID: layout_tree exceeds maximum depth (${MAX_LAYOUT_DEPTH})`);
+          }
+          const el = document.createElement(tag);
+          if (node.attrs !== undefined) {
+            if (!Array.isArray(node.attrs)) {
+              throw new Error(`LAYOUT_INVALID: layout attrs for <${tag}> must be an array`);
+            }
+            for (const pair of node.attrs) {
+              if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || typeof pair[1] !== 'string') {
+                throw new Error(`LAYOUT_INVALID: invalid layout attribute pair on <${tag}>`);
+              }
+              const k = pair[0].toLowerCase();
+              if (!isAllowedLayoutAttr(k)) {
+                throw new Error(`LAYOUT_INVALID: disallowed layout attribute "${pair[0]}" on <${tag}>`);
+              }
+              el.setAttribute(k, pair[1]);
+            }
+          }
+          if (node.children !== undefined) {
+            if (!Array.isArray(node.children)) {
+              throw new Error(`LAYOUT_INVALID: layout children for <${tag}> must be an array`);
+            }
+            if (node.children.length > 0) {
+              el.appendChild(buildNodes(node.children, depth + 1));
+            }
+          }
+          frag.appendChild(el);
+        } else {
+          throw new Error(`LAYOUT_INVALID: unknown layout node kind "${String(node.kind ?? '')}"`);
+        }
+      }
+      return frag;
+    };
+    return buildNodes(layoutTree, 0);
+  }
+
+  function initDeclaredSurfaces() {
+    slotOwners.clear();
+    hostSurfaceSlots.clear();
+    hostSurfaceElements.clear();
+    if (config.surfaces !== undefined && config.surfaces !== null && !Array.isArray(config.surfaces)) {
+      const err = new Error('SURFACE_INVALID: manifest.surfaces must be an array');
+      err.code = 'SURFACE_INVALID';
+      throw err;
+    }
+    const declaredSurfaces = Array.isArray(config.surfaces) ? config.surfaces : [];
+    const declaredActorCount = Number.isInteger(Number(config.actor_count)) && Number(config.actor_count) > 0
+      ? Number(config.actor_count)
+      : null;
+    for (const s of declaredSurfaces) {
+      if (!s || typeof s !== 'object' || Array.isArray(s)) {
+        const err = new Error('SURFACE_INVALID: manifest.surfaces entry must be an object');
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      if (typeof s.slot_id !== 'string' || !SLOT_ID_RE.test(s.slot_id)) {
+        const err = new Error(`SURFACE_INVALID: invalid declared surface slot_id "${String(s.slot_id ?? '')}"`);
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      if (!Number.isInteger(s.actor_idx) || s.actor_idx < 0 || (declaredActorCount !== null && s.actor_idx >= declaredActorCount)) {
+        const err = new Error(`SURFACE_INVALID: invalid actor_idx for declared surface "${s.slot_id}"`);
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      if (Array.isArray(config.actor_names) && s.actor_name !== undefined && !actorNameMatchesManifest(s.actor_idx, s.actor_name)) {
+        const err = new Error(`SURFACE_INVALID: actor_name mismatch for declared surface "${s.slot_id}"`);
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      if (slotOwners.has(s.slot_id)) {
+        const err = new Error(`SURFACE_CONFLICT: duplicate declared surface slot "${s.slot_id}"`);
+        err.code = 'SURFACE_CONFLICT';
+        throw err;
+      }
+      slotOwners.set(s.slot_id, s.actor_idx);
+    }
+    if (hostEnv.surfaces === undefined || hostEnv.surfaces === null) return;
+    if (typeof hostEnv.surfaces !== 'object' || Array.isArray(hostEnv.surfaces)) {
+      const err = new Error('SURFACE_MISSING: hostEnv.surfaces must be an object mapping slot IDs to DOM elements');
+      err.code = 'SURFACE_MISSING';
+      throw err;
+    }
+    const bound = [];
+    const seenEls = new Set();
+    for (const s of declaredSurfaces) {
+      const slotId = s.slot_id;
+      if (!Object.prototype.hasOwnProperty.call(hostEnv.surfaces, slotId)) {
+        const err = new Error(`SURFACE_MISSING: missing hostEnv.surfaces entry for slot "${slotId}"`);
+        err.code = 'SURFACE_MISSING';
+        throw err;
+      }
+      const el = hostEnv.surfaces[slotId];
+      const isDomEl = Boolean(el && typeof el === 'object' && el.nodeType === 1 && typeof el.contains === 'function' && typeof el.setAttribute === 'function');
+      if (!isDomEl) {
+        const err = new Error(`SURFACE_MISSING: hostEnv.surfaces["${slotId}"] is not a valid DOM Element`);
+        err.code = 'SURFACE_MISSING';
+        throw err;
+      }
+      if (
+        el === rootEl
+        || el.contains(rootEl)
+        || (typeof document !== 'undefined' && (el === document.documentElement || el === document.body))
+      ) {
+        const err = new Error(`SURFACE_CONFLICT: hostEnv.surfaces["${slotId}"] must not alias or contain rootEl, documentElement, or body`);
+        err.code = 'SURFACE_CONFLICT';
+        throw err;
+      }
+      if (mountedRoots.has(el) || el._isActorRoot || typeof el._actorIdx === 'number') {
+        const err = new Error(`SURFACE_CONFLICT: hostEnv.surfaces["${slotId}"] is already mounted as a root or actor root`);
+        err.code = 'SURFACE_CONFLICT';
+        throw err;
+      }
+      if (rootEl.isConnected && !el.isConnected) {
+        const err = new Error(`SURFACE_INVALID: hostEnv.surfaces["${slotId}"] is detached while rootEl is connected`);
+        err.code = 'SURFACE_INVALID';
+        throw err;
+      }
+      if (seenEls.has(el)) {
+        const err = new Error(`SURFACE_CONFLICT: duplicate DOM element supplied for slot "${slotId}"`);
+        err.code = 'SURFACE_CONFLICT';
+        throw err;
+      }
+      seenEls.add(el);
+      bound.push({ slotId, actorIdx: s.actor_idx, el });
+    }
+    for (let i = 0; i < bound.length; i++) {
+      for (let j = i + 1; j < bound.length; j++) {
+        const a = bound[i];
+        const b = bound[j];
+        if (a.el === b.el) {
+          const err = new Error(`SURFACE_CONFLICT: slots "${a.slotId}" and "${b.slotId}" share the same DOM element`);
+          err.code = 'SURFACE_CONFLICT';
+          throw err;
+        }
+        if (a.el.contains(b.el) || b.el.contains(a.el)) {
+          const err = new Error(`SURFACE_NESTED: surfaces "${a.slotId}" (actor ${a.actorIdx}) and "${b.slotId}" (actor ${b.actorIdx}) must not nest`);
+          err.code = 'SURFACE_NESTED';
+          throw err;
+        }
+      }
+    }
+    for (const item of bound) {
+      hostSurfaceSlots.set(item.slotId, item.el);
+      hostSurfaceElements.add(item.el);
+      mountedRoots.add(item.el);
+    }
+  }
+
   function canMutateActorNode(el, expectedActor = null) {
     if (!el) return false;
     const ownerActor = nodeActorIdx(el);
     if (ownerActor < 0) return false;
     if (expectedActor !== null && ownerActor !== expectedActor) return false;
-    const ownerRoot = actorRoots.get(ownerActor);
-    if (!ownerRoot || !rootEl.contains(ownerRoot) || !ownerRoot.contains(el)) return false;
+    const ownerRoot = findContainingActorRoot(ownerActor, el);
+    if (!ownerRoot) return false;
     if (typeof el._actorIdx === 'number' && el._actorIdx !== ownerActor) return false;
     if (el !== ownerRoot) {
       let cur = el.parentNode;
@@ -997,7 +1447,7 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
 
   function canMutatePatchNode(el, expectedActor = null) {
     if (!el || el._isActorRoot) return false;
-    if (rootEl.contains(el)) {
+    if (isWithinAnyMountedRoot(el)) {
       return canMutateActorNode(el, expectedActor);
     }
     if (el.isConnected) return false;
@@ -1013,15 +1463,18 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
 
   function findActorElementById(actorIdx, id) {
     if (typeof id !== 'string' || !id || !Number.isInteger(actorIdx) || actorIdx < 0) return null;
-    const actorRoot = actorRoots.get(actorIdx);
-    if (!actorRoot || !rootEl.contains(actorRoot)) return null;
+    const roots = actorRoots.get(actorIdx);
+    if (!roots || roots.size === 0) return null;
     const fast = typeof document !== 'undefined' && typeof document.getElementById === 'function'
       ? document.getElementById(id)
       : null;
-    if (fast && actorRoot.contains(fast) && nodeActorIdx(fast) === actorIdx) return fast;
-    if (typeof actorRoot.querySelectorAll === 'function') {
-      for (const cand of actorRoot.querySelectorAll('[id]')) {
-        if (cand.id === id && nodeActorIdx(cand) === actorIdx) return cand;
+    if (fast && isWithinActorRoots(actorIdx, fast) && nodeActorIdx(fast) === actorIdx) return fast;
+    for (const actorRoot of roots) {
+      if (!isActiveActorRoot(actorRoot)) continue;
+      if (typeof actorRoot.querySelectorAll === 'function') {
+        for (const cand of actorRoot.querySelectorAll('[id]')) {
+          if (cand.id === id && nodeActorIdx(cand) === actorIdx) return cand;
+        }
       }
     }
     return null;
@@ -1029,11 +1482,10 @@ pub(super) const MOUNT_DOM_HELPERS: &str = r#"
 
   function resolveActorTargetElement(actorIdx, t) {
     if (!Number.isInteger(actorIdx) || actorIdx < 0) return null;
-    const actorRoot = actorRoots.get(actorIdx);
-    if (!actorRoot || !rootEl.contains(actorRoot)) return null;
+    if (!hasActorRoot(actorIdx)) return null;
     if (typeof t === 'number') {
       const el = nodes.get(t);
-      return (el && actorRoot.contains(el) && nodeActorIdx(el) === actorIdx) ? el : null;
+      return (el && isWithinActorRoots(actorIdx, el) && nodeActorIdx(el) === actorIdx) ? el : null;
     }
     const id = typeof t === 'string' ? t : (t && typeof t.id === 'string' ? t.id : null);
     if (!id) return null;
@@ -1222,7 +1674,7 @@ pub(super) const MOUNT_HOST_VIEW_CLOSE: &str = r#"
       return;
     }
     if (!canMutateActorNode(el, expectedActorIdx)) {
-      if (!rootEl.contains(el) && !el.isConnected && activePendingDomSync && (expectedActorIdx === null || actorIdx === expectedActorIdx)) {
+      if (!isWithinAnyMountedRoot(el) && !el.isConnected && activePendingDomSync && (expectedActorIdx === null || actorIdx === expectedActorIdx)) {
         activePendingDomSync.set(el, () => syncHostView(nodeId, op, lid, argJson, expectedActorIdx));
         return;
       }
@@ -1361,11 +1813,11 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
       const op = r.u8v();
       if (op === 0) {
         const rid = r.u32(); const actorIdx = r.u32(); const name = r.str();
-        const existingRoot = actorRoots.get(actorIdx);
+        const existingNode = nodes.get(rid);
         if (expectedActorIdx !== null && actorIdx !== expectedActorIdx) {
           stats.blockedAttacks += 1;
           recordError('denied', 'cross-actor MountRoot denied');
-        } else if (!nodes.has(rid) && !existingRoot) {
+        } else if (!nodes.has(rid) && !hasActorRoot(actorIdx)) {
           const d = document.createElement('div');
           d._actorIdx = actorIdx;
           d._isActorRoot = true;
@@ -1374,8 +1826,8 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
           if (config.profile === 'web-uix-1') d.dataset.ifcActor = name;
           rootEl.appendChild(d);
           nodes.set(rid, d);
-          actorRoots.set(actorIdx, d);
-        } else if (!(existingRoot && nodes.get(rid) === existingRoot)) {
+          addActorRoot(actorIdx, d);
+        } else if (!(existingNode && hasActorRoot(actorIdx, existingNode))) {
           stats.blockedAttacks += 1;
           recordError('denied', 'cross-actor MountRoot denied');
         }
@@ -1422,6 +1874,9 @@ pub(super) const MOUNT_EVENT_AND_APPLY_PREFIX: &str = r#"
           if (!canMutatePatchNode(el, expectedActorIdx)) {
             stats.blockedAttacks += 1;
             recordError('denied', 'cross-actor SetAttr denied');
+          } else if (isReservedShellAttr(k, true)) {
+            stats.blockedAttacks += 1;
+            recordError('denied', `reserved attribute SetAttr denied: ${k}`);
           } else if (k === 'native:range') {
             el._rangePlan = parseRangePlan(v);
           } else if (k.startsWith('native:')) {
@@ -1608,12 +2063,11 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
         if (n) {
           const nActor = nodeActorIdx(n);
           const pActor = n.parentNode ? nodeActorIdx(n.parentNode) : -1;
-          const ownerRoot = nActor >= 0 ? actorRoots.get(nActor) : null;
           const crossActor = Boolean(
             n._isActorRoot
             || (expectedActorIdx !== null && nActor !== expectedActorIdx)
-            || (n.parentNode && (!rootEl.contains(n) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
-            || (nActor >= 0 && n.parentNode && (!ownerRoot || !ownerRoot.contains(n)))
+            || (n.parentNode && (!isWithinAnyMountedRoot(n) || (nActor >= 0 && pActor >= 0 && nActor !== pActor)))
+            || (nActor >= 0 && n.parentNode && !isWithinActorRoots(nActor, n))
           );
           if (crossActor) {
             stats.blockedAttacks += 1;
@@ -1638,7 +2092,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
               try { open ? (modal ? el.showModal() : el.show()) : el.close(); } catch {}
             }
           };
-          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
+          if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyDialog);
           else applyDialog();
         }
       } else if (op === 11) {
@@ -1668,7 +2122,7 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
               }
             } catch {}
           };
-          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
+          if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyPopover);
           else applyPopover();
         }
       } else if (op === 12) {
@@ -1682,11 +2136,61 @@ pub(super) const MOUNT_APPLY_BEFORE_BIND_OPS: &str = r#"          else el.remove
             }
             el.focus({ preventScroll: ps });
           };
-          if (!rootEl.contains(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
+          if (!isWithinAnyMountedRoot(el) && !el.isConnected && (expectedActorIdx === null || nodeActorIdx(el) === expectedActorIdx)) pendingActorOps.push(applyFocus);
           else applyFocus();
         }
       } else if (op === 13) {
         pendingHostViews.push([r.u32(), r.str(), r.u32(), r.str()]);
+      } else if (op === 16) {
+        const rid = r.u32(), actorIdx = r.u32(), slotId = r.str(), name = r.str();
+        const existingNode = nodes.get(rid);
+        if (
+          (expectedActorIdx !== null && actorIdx !== expectedActorIdx)
+          || !SLOT_ID_RE.test(slotId)
+          || slotOwners.get(slotId) !== actorIdx
+          || !actorNameMatchesManifest(actorIdx, name)
+        ) {
+          stats.blockedAttacks += 1;
+          recordError('denied', 'cross-actor MountSlotRoot denied');
+        } else if (existingNode) {
+          if (!(hasActorRoot(actorIdx, existingNode) && existingNode._slotId === slotId)) {
+            stats.blockedAttacks += 1;
+            recordError('denied', 'cross-actor MountSlotRoot denied');
+          }
+        } else {
+          let slotEl = hostSurfaceSlots.get(slotId) || layoutSlots.get(slotId) || null;
+          if (!slotEl) {
+            if (hostSurfaceSlots.size > 0) {
+              stats.blockedAttacks += 1;
+              recordError('denied', `SURFACE_MISSING: undeclared slot ${slotId}`);
+            } else {
+              slotEl = document.createElement('div');
+              slotEl.setAttribute('data-wodget-slot', slotId);
+              rootEl.appendChild(slotEl);
+              layoutSlots.set(slotId, slotEl);
+            }
+          }
+          if (slotEl) {
+            if (
+              slotEl._isActorRoot
+              || (typeof slotEl._actorIdx === 'number' && slotEl._actorIdx !== actorIdx)
+              || nestsWithAnyActorRoot(slotEl)
+            ) {
+              stats.blockedAttacks += 1;
+              recordError('denied', 'cross-actor MountSlotRoot denied');
+            } else {
+              slotEl._actorIdx = actorIdx;
+              slotEl._isActorRoot = true;
+              slotEl._slotId = slotId;
+              slotEl.dataset.actorRoot = name;
+              slotEl.dataset.compartment = name;
+              slotEl.setAttribute('data-wodget-slot', slotId);
+              if (config.profile === 'web-uix-1') slotEl.dataset.ifcActor = name;
+              nodes.set(rid, slotEl);
+              addActorRoot(actorIdx, slotEl);
+            }
+          }
+        }
 "#;
 
 pub(super) const MOUNT_APPLY_AFTER_BIND_OPS_AND_WIRE: &str = r#"      }
@@ -1984,27 +2488,37 @@ pub(super) const MOUNT_BOOT_HELPERS: &str = r#"
   }
 
   function setActorDomPrefix(preferredPrefix) {
+    const domPrefix = (typeof preferredPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(preferredPrefix))
+      ? preferredPrefix
+      : (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
+        ? hostEnv.domPrefix
+        : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? `wm-${crypto.randomUUID()}`
+          : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
+    const prefixBytes = enc.encode(domPrefix);
     if (typeof actorEx.actor_set_dom_prefix === 'function') {
-      const domPrefix = (typeof preferredPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(preferredPrefix))
-        ? preferredPrefix
-        : (typeof hostEnv.domPrefix === 'string' && /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/.test(hostEnv.domPrefix))
-          ? hostEnv.domPrefix
-          : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? `wm-${crypto.randomUUID()}`
-            : `wm-${(globalThis.__WODGET_WASM_MOUNT_SEQ__ = (Number(globalThis.__WODGET_WASM_MOUNT_SEQ__) || 0) + 1)}`);
-      if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', enc.encode(domPrefix)).rc < 0) {
+      if (callWasm(actorEx, 'actor', 'actor_set_dom_prefix', prefixBytes).rc < 0) {
         throw new Error('actor_set_dom_prefix failed');
       }
     }
   }
 
+  function mountLayoutSkeletonIfNeeded() {
+    if (!hostSurfaceSlots.size && Array.isArray(config.layout_tree) && config.layout_tree.length > 0) {
+      rootEl.replaceChildren(buildLayoutSkeleton(config.layout_tree));
+    }
+  }
+
   function mountCsrFresh() {
+    mountLayoutSkeletonIfNeeded();
     loadActorProgramIfNeeded();
     setActorDomPrefix(null);
     const mountRes = callWasm(actorEx, 'actor', 'actor_mount', null);
     if (mountRes.rc !== 0) throw new Error(`actor_mount rc=${mountRes.rc}`);
-    applyFrame(mountRes.out);
+    applyFrame(mountRes.out, null, false, (actorModuleRefs && actorModuleRefs.length === 1) ? primaryActorModRef.actor_idx : null);
   }
+
+  initDeclaredSurfaces();
 "#;
 
 pub(super) const MOUNT_READY_AND_UNMOUNT_OPEN: &str = r#"  stats.ready = true;
@@ -2026,8 +2540,13 @@ pub(super) const MOUNT_UNMOUNT_CLOSE_AND_AUTO_BOOT: &str = r#"    for (const c o
     for (const t of timers.values()) { try { clearTimeout(t); } catch {} }
     timers.clear();
     try { rootEl.replaceChildren(); } catch {}
+    clearHostSurfaceElements(true);
     nodes.clear();
     actorRoots.clear();
+    layoutSlots.clear();
+    hostSurfaceSlots.clear();
+    hostSurfaceElements.clear();
+    slotOwners.clear();
     listeners.clear();
     mountedRoots.delete(rootEl);
   }

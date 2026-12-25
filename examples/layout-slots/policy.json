@@ -1,0 +1,25 @@
+{
+  "schema_version": 3,
+  "data": {
+    "bulletin": {
+      "fields": {
+        "severity": "text",
+        "message": "text",
+        "revision": "number"
+      }
+    }
+  },
+  "capabilities": {
+    "post_bulletin": {"store": "bulletin", "field": "message"},
+    "set_severity": {"store": "bulletin", "field": "severity"},
+    "bump_revision": {"store": "bulletin", "field": "revision"}
+  },
+  "actors": {
+    "audit_digest": {"reads": ["bulletin"], "uses": []},
+    "triage": {
+      "reads": [],
+      "uses": ["post_bulletin", "set_severity", "bump_revision"]
+    },
+    "public_screen": {"reads": ["bulletin"], "uses": []}
+  }
+}

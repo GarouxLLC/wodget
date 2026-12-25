@@ -102,6 +102,14 @@ pub const EXAMPLES: &[Example] = &[
         contract: true,
         modules: &["ui/panel.wodget"],
     },
+    Example {
+        key: "layout-slots",
+        name: "Layout slots workspace",
+        summary: "A static layout shell with named actor slots, one multi-surface actor rendering into both the header and sidebar, an isolated public status screen, and a zero-DOM headless actor. Try posting internal_note from publish().",
+        dir: "examples/layout-slots",
+        contract: true,
+        modules: &[],
+    },
 ];
 
 /// An example's files, as text with LF line endings.

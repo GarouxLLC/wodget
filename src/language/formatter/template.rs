@@ -96,11 +96,13 @@ pub(super) fn format(source: &str, out: &mut Writer) -> Result<bool, Diagnostic>
             let (text, len) = tag(rest)?;
             let kind = if rest.starts_with("</") {
                 Kind::Close
-            } else if ["input", "br", "hr", "img"].iter().any(|name| {
-                rest[1..].strip_prefix(name).is_some_and(|tail| {
-                    tail.starts_with('>') || tail.starts_with(char::is_whitespace)
+            } else if text.ends_with("/>")
+                || ["input", "br", "hr", "img"].iter().any(|name| {
+                    rest[1..].strip_prefix(name).is_some_and(|tail| {
+                        tail.starts_with('>') || tail.starts_with(char::is_whitespace)
+                    })
                 })
-            }) {
+            {
                 Kind::Void
             } else {
                 Kind::Open
@@ -161,11 +163,16 @@ fn wrap_tag(text: &str, depth: usize) -> String {
     if !text.starts_with('<') || text.starts_with("</") || text.chars().count() + depth * 2 <= 100 {
         return text.into();
     }
+    let (body_end, close) = if let Some(stripped) = text.strip_suffix("/>") {
+        (stripped.trim_end().len(), "/>")
+    } else {
+        (text.len() - 1, ">")
+    };
     let mut chunks = Vec::new();
     let mut start = 0;
     let mut at = 0;
     // Split only between attributes, never inside a value or expression.
-    while at < text.len() - 1 {
+    while at < body_end {
         let c = text[at..].chars().next().unwrap();
         match c {
             '"' => at += text[at + 1..].find('"').unwrap() + 2,
@@ -178,7 +185,7 @@ fn wrap_tag(text: &str, depth: usize) -> String {
             _ => at += c.len_utf8(),
         }
     }
-    chunks.push(&text[start..text.len() - 1]);
+    chunks.push(&text[start..body_end]);
     let mut result = chunks[0].to_string();
     for attribute in &chunks[1..] {
         result.push('\n');
@@ -187,6 +194,6 @@ fn wrap_tag(text: &str, depth: usize) -> String {
     }
     result.push('\n');
     result.push_str(&"  ".repeat(depth));
-    result.push('>');
+    result.push_str(close);
     result
 }

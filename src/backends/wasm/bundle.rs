@@ -565,6 +565,7 @@ fn emit_bundle_scoped(
         css: "./app.css".to_owned(),
         dom_shell: "./dom-shell.mjs".to_owned(),
         stream_swap,
+        actor_modules: None,
     };
 
     let wir_version = wir_version_from_bytes(&app_wir);
@@ -713,6 +714,7 @@ app "WirV9Alignment" {
                 css: "./app.css".to_owned(),
                 dom_shell: "./dom-shell.mjs".to_owned(),
                 stream_swap: None,
+                actor_modules: None,
             },
             &ApplicationBase::default(),
             false,

@@ -86,6 +86,9 @@ fn guide_examples_and_notices_build_with_checked_links() {
         "examples/hello-world/index.html",
         "examples/hello-world/app.wodget.html",
         "examples/hello-world/app.wodget",
+        "examples/layout-slots/index.html",
+        "examples/layout-slots/app.wodget.html",
+        "examples/layout-slots/app.wodget",
         "notices.html",
         "licenses/LICENSE.txt",
         "assets/site.css",
@@ -179,6 +182,7 @@ fn search_llms_errors_why_and_playground_links_are_published() {
         "errors/CAP_DENIED.html",
         "component/tabs",
         "playground?example=benefits-intake",
+        "playground?example=layout-slots",
     ] {
         assert!(urls.contains(&url), "{url} is not in the search index");
     }

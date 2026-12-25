@@ -185,7 +185,7 @@ impl Runtime {
             self.load_error = Some(err);
             return ERR_RUNTIME;
         }
-        let mut vdom = VdomEngine::new(actor_count);
+        let mut vdom = VdomEngine::new_for_program(&vm.program);
         if !self.dom_prefix.is_empty() {
             vdom.set_dom_prefix(self.dom_prefix.clone());
         }
@@ -637,6 +637,8 @@ mod tests {
                 interactions: vec![],
                 actions: vec![],
                 view: vec![],
+                headless: false,
+                surfaces: vec![],
             }],
             ..Program::default()
         };

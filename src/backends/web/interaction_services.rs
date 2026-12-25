@@ -78,12 +78,12 @@ function scrollRequest(a,arg,signal,evidence){
   const meta=referenceMeta(a,arg.target),actual=meta.state.aliases.get(meta)||meta,m=meta.state.mounted.get(actual);
   if(!m)return focusOk('not_mounted');
   const target=m.facts.node,read=referencePresentationReader();
-  if(!target.live||!target.lifetime.live||!a.root.contains(target.el)||!read(target).visible)return focusOk('not_mounted');
+  if(!target.live||!target.lifetime.live||!actorOwns(a,target.el)||!read(target).visible)return focusOk('not_mounted');
   const modal=modalStack.findLast(r=>r.live&&r.el.isConnected&&r.el.open&&r.el.matches(':modal'));
   if(modal&&!modal.el.contains(target.el))return focusError('denied','The target is outside the active modal.');
   let scroller=target.referenceParent;
   for(let depth=0;scroller&&scroller.n.attrs?.['scroll-root']!=='true';depth++){if(depth>=__IFC_LIMIT_render_depth__)return focusError('limit_exceeded','The scroll ancestry is too deep.');scroller=scroller.referenceParent;}
-  if(!scroller||!scroller.live||!scroller.lifetime.live||!a.root.contains(scroller.el)||!read(scroller).visible)return focusError('invalid_input','The target has no mounted owning scroller.');
+  if(!scroller||!scroller.live||!scroller.lifetime.live||!actorOwns(a,scroller.el)||!read(scroller).visible)return focusError('invalid_input','The target has no mounted owning scroller.');
   const registered=[...a.references.mounted.entries()].some(([meta,entry])=>meta.kind==='scroll_container'&&entry.facts.node===scroller);
   if(!registered)return focusError('invalid_input','The owning scroller is not registered.');
   if(modal&&!modal.el.contains(scroller.el))return focusError('denied','The scroller is outside the active modal.');

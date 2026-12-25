@@ -783,6 +783,7 @@ fn check_target<'a>(
         "capability",
     )?;
     unique(program.actors.iter().map(|s| s.name.as_str()), "actor")?;
+    validate_layout_and_slots(program)?;
     unique(program.records.iter().map(|r| r.name.as_str()), "record")?;
     unique(
         program
@@ -1323,8 +1324,34 @@ fn check_target<'a>(
                 actions.push(crate::actions::compile(&mut resolver, action)?);
             }
             let view = nodes(&mut resolver, &actor.view, false)?;
-            let interactions = super::drag::compile(&mut resolver, &view)?;
-            (target.check_ids)(&actor.view)?;
+            let mut surfaces = Vec::with_capacity(actor.surfaces.len());
+            for surface in &actor.surfaces {
+                let surface_view = nodes(&mut resolver, &surface.view, false)
+                    .map_err(|error| error.with_fallback_span(surface.span))?;
+                crate::backends::web::admission::check_svg_structure(&surface_view)
+                    .map_err(|error| error.with_fallback_span(surface.span))?;
+                surfaces.push(crate::ir::SurfaceView {
+                    span: surface.span,
+                    slot: surface.slot.clone(),
+                    view: surface_view,
+                });
+            }
+            let mut all_ir_views: Vec<&[crate::ir::Node]> = Vec::new();
+            if !view.is_empty() {
+                all_ir_views.push(&view);
+            }
+            for surface in &surfaces {
+                all_ir_views.push(&surface.view);
+            }
+            let interactions = super::drag::compile(&mut resolver, &all_ir_views)?;
+            if actor.surfaces.is_empty() {
+                (target.check_ids)(&actor.view)?;
+            } else {
+                for surface in &actor.surfaces {
+                    (target.check_ids)(&surface.view)
+                        .map_err(|error| error.with_fallback_span(surface.span))?;
+                }
+            }
             crate::backends::web::admission::check_svg_structure(&view)?;
             resolution_work.retain(&resolver)?;
             warnings.extend(resolver.warnings);
@@ -1364,8 +1391,18 @@ fn check_target<'a>(
                 }
             }
             scopes(&view, &mut scope_fields);
-            let mut reactivity =
-                crate::analysis::dependencies::reactivity(&view, &resources, &actions)?;
+            for surface in &surfaces {
+                scopes(&surface.view, &mut scope_fields);
+            }
+            let mut reactivity = if surfaces.is_empty() {
+                crate::analysis::dependencies::reactivity(&view, &resources, &actions)?
+            } else {
+                let combined_ir_views: Vec<crate::ir::Node> = surfaces
+                    .iter()
+                    .flat_map(|s| s.view.iter().cloned())
+                    .collect();
+                crate::analysis::dependencies::reactivity(&combined_ir_views, &resources, &actions)?
+            };
             for i in &interactions {
                 crate::analysis::dependencies::reads(&i.accept, &mut reactivity.view);
             }
@@ -1385,6 +1422,8 @@ fn check_target<'a>(
                 reactivity,
                 resources,
                 view,
+                headless: actor.headless,
+                surfaces,
             });
             Ok(())
         })()
@@ -1393,7 +1432,7 @@ fn check_target<'a>(
     drop(actor_shared_envs);
     let event_policies = typed_actors
         .iter()
-        .any(|a| crate::language::events::has_policies(&a.view));
+        .any(|a| a.all_views().any(crate::language::events::has_policies));
     let defaults = program.components.iter().any(|c| !c.defaults.is_empty());
     let slots = program.native_profile && program.components.iter().any(|c| !c.slots.is_empty());
     let outputs = program
@@ -1420,7 +1459,9 @@ fn check_target<'a>(
         .collect();
     let mut activated = BTreeSet::new();
     for actor in &typed_actors {
-        super::activation::operations(&actor.view, &mut activated);
+        for view in actor.all_views() {
+            super::activation::operations(view, &mut activated);
+        }
     }
     if let Some(operation) = activated
         .iter()
@@ -1445,19 +1486,19 @@ fn check_target<'a>(
     let key_time_feature = program.native_profile
         && typed_actors
             .iter()
-            .any(|actor| super::events::has_keyboard(&actor.view));
+            .any(|actor| actor.all_views().any(super::events::has_keyboard));
     let text_key_feature = program.native_profile
         && typed_actors
             .iter()
-            .any(|actor| super::events::has_text_keyboard(&actor.view));
+            .any(|actor| actor.all_views().any(super::events::has_text_keyboard));
     let observer_feature = program.native_profile
         && typed_actors
             .iter()
-            .any(|actor| super::events::has_observers(&actor.view));
+            .any(|actor| actor.all_views().any(super::events::has_observers));
     let pointer_boundary_feature = program.native_profile
         && typed_actors
             .iter()
-            .any(|actor| super::events::has_pointer_boundaries(&actor.view));
+            .any(|actor| actor.all_views().any(super::events::has_pointer_boundaries));
     let countdown_feature = program.native_profile
         && configuration.operations.values().any(|op| {
             configuration
@@ -1553,9 +1594,11 @@ fn check_target<'a>(
         })
         .collect();
     for actor in &typed_actors {
-        super::anchors::validate_cycles(&actor.view)?;
-        host_reference_feature |=
-            host_references(&actor.view, &editor_operations, &reader_operations)?;
+        super::anchors::validate_cycles(actor.all_views())?;
+        for view in actor.all_views() {
+            host_reference_feature |=
+                host_references(view, &editor_operations, &reader_operations)?;
+        }
     }
     fn new_elements(nodes: &[crate::ir::Node]) -> bool {
         nodes.iter().any(|n| match n {
@@ -1577,7 +1620,7 @@ fn check_target<'a>(
     let motion_feature = crate::web::styles::animations::geometric(&program.styles);
     let anchor_feature = typed_actors
         .iter()
-        .any(|a| super::anchors::present(&a.view))
+        .any(|a| a.all_views().any(super::anchors::present))
         || program
             .actors
             .iter()
@@ -1586,16 +1629,16 @@ fn check_target<'a>(
             .any(|r| r.kind == crate::values::references::Kind::Reader);
     let refusal_feature = typed_actors
         .iter()
-        .any(|a| crate::web::control_invalid::present(&a.view));
+        .any(|a| a.all_views().any(crate::web::control_invalid::present));
     let interaction_feature = reader_v2
         || typed_actors
             .iter()
-            .any(|a| crate::web::control_invalid::present(&a.view))
+            .any(|a| a.all_views().any(crate::web::control_invalid::present))
         || program
             .styles
             .iter()
             .any(|s| s.parameter.is_some() || crate::web::styles::animations::new_rule(s))
-        || typed_actors.iter().any(|a| new_elements(&a.view));
+        || typed_actors.iter().any(|a| a.all_views().any(new_elements));
     let base_schema = if anchor_feature {
         crate::ir::ANCHOR_SCHEMA_VERSION
     } else if motion_feature || refusal_feature {
@@ -1617,9 +1660,11 @@ fn check_target<'a>(
             crate::web::native_selection::validate(program, &component.view)?;
         }
         for actor in &typed_actors {
-            crate::web::native::content(&actor.view, None, false)?;
-            crate::web::native_selection::validate(program, &actor.view)?;
-            crate::web::native::warnings(&actor.view, &mut warnings);
+            for view in actor.all_views() {
+                crate::web::native::content(view, None, false)?;
+                crate::web::native_selection::validate(program, view)?;
+                crate::web::native::warnings(view, &mut warnings);
+            }
         }
     }
     let mut dropped_components: BTreeSet<usize> = components
@@ -1659,6 +1704,7 @@ fn check_target<'a>(
         provider_bindings: BTreeMap::new(),
         runtime_limits: crate::limits::CompilerLimits::current().runtime_overrides(),
         functions: ir_functions,
+        layout_nodes: program.layout_nodes.clone(),
         span: program.span,
         sources: program.sources.clone(),
         scalars: program.scalars.clone(),
@@ -1731,6 +1777,18 @@ fn check_target<'a>(
             crate::ir::CONVERSION_SCHEMA_VERSION
         } else {
             crate::ir::PN_CONVERSION_SCHEMA_VERSION
+        };
+    }
+    if !ir.layout_nodes.is_empty()
+        || ir
+            .actors
+            .iter()
+            .any(|a| a.headless || !a.surfaces.is_empty())
+    {
+        ir.schema_version = if ir.provider_bindings.is_empty() {
+            crate::ir::LAYOUT_SCHEMA_VERSION
+        } else {
+            crate::ir::PN_LAYOUT_SCHEMA_VERSION
         };
     }
     (target.links)(program, configuration)?;
@@ -1852,7 +1910,7 @@ fn check_target<'a>(
                 && ir
                     .actors
                     .iter()
-                    .any(|a| super::anchors::editor_selection(&a.view)),
+                    .any(|a| a.all_views().any(super::anchors::editor_selection)),
         )
         .with_document_editor(editor_feature)
         .with_host_references(host_reference_feature)
@@ -2154,7 +2212,7 @@ fn ir_uses_let(ir: &crate::ir::Program) -> bool {
                         || r.watch.as_ref().is_some_and(expr_uses_let)
                 })
                 || a.actions.iter().any(|act| statements_use_let(&act.body))
-                || nodes_use_let(&a.view)
+                || a.all_views().any(nodes_use_let)
         })
 }
 
@@ -2357,7 +2415,7 @@ fn ir_any_expr(ir: &crate::ir::Program, pred: &impl Fn(&crate::ir::Expr) -> bool
                         || r.watch.as_ref().is_some_and(|e| visit_expr(e, pred))
                 })
                 || a.actions.iter().any(|act| visit_stmts(&act.body, pred))
-                || visit_nodes(&a.view, pred)
+                || a.all_views().any(|v| visit_nodes(v, pred))
         })
 }
 
@@ -4056,7 +4114,9 @@ fn plan_shared_functions_core(
         let mut queue = Vec::new();
         for actor in &program.actors {
             let mut roots = BTreeSet::new();
-            collect_comp_edges(&actor.view, &comp_index, &mut roots);
+            for view in actor.all_views() {
+                collect_comp_edges(view, &comp_index, &mut roots);
+            }
             for cid in roots {
                 if live_components.insert(cid) {
                     queue.push(cid);
@@ -4120,7 +4180,9 @@ fn plan_shared_functions_core(
         for a in &actor.actions {
             visit_ctx.statements(&a.body, &mut actor_state.fn_calls);
         }
-        visit_ctx.nodes(&actor.view, &comp_slots, &mut actor_state, None)?;
+        for view in actor.all_views() {
+            visit_ctx.nodes(view, &comp_slots, &mut actor_state, None)?;
+        }
         if !actor_state.slot_calls.is_empty() {
             let mut fmt = super::resolver::PropFmtCtx::with_work_limit(
                 program,
@@ -4755,7 +4817,9 @@ fn retain_reachable_shared_functions(
             for act in &a.actions {
                 ir_stmt_user_calls(&act.body, &mut used_refs);
             }
-            ir_node_user_calls(&a.view, &mut used_refs);
+            for view in a.all_views() {
+                ir_node_user_calls(view, &mut used_refs);
+            }
         }
         let live_names: BTreeSet<&str> = live_variants
             .iter()
@@ -4853,7 +4917,9 @@ fn verify_ir_references(ir: &crate::ir::Program) -> Result<(), Diagnostic> {
         ir_node_user_calls(&c.view, &mut referenced_calls);
     }
     for a in &ir.actors {
-        collect_ir_scope_definitions(&a.view, &mut referenced_scopes);
+        for view in a.all_views() {
+            collect_ir_scope_definitions(view, &mut referenced_scopes);
+        }
         for d in &a.derived {
             ir_expr_user_calls(&d.value, &mut referenced_calls);
         }
@@ -4872,7 +4938,9 @@ fn verify_ir_references(ir: &crate::ir::Program) -> Result<(), Diagnostic> {
         for act in &a.actions {
             ir_stmt_user_calls(&act.body, &mut referenced_calls);
         }
-        ir_node_user_calls(&a.view, &mut referenced_calls);
+        for view in a.all_views() {
+            ir_node_user_calls(view, &mut referenced_calls);
+        }
     }
     for f in &ir.functions {
         ir_expr_user_calls(&f.body, &mut referenced_calls);
@@ -4892,6 +4960,196 @@ fn verify_ir_references(ir: &crate::ir::Program) -> Result<(), Diagnostic> {
                 "IR_REFERENCE",
                 format!("serialized IR references missing shared function {fn_name}"),
             ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_layout_and_slots(program: &Program) -> Result<(), Diagnostic> {
+    fn collect_layout_slots<'a>(
+        nodes: &'a [LayoutNode],
+        declared: &mut BTreeMap<&'a str, Span>,
+    ) -> Result<(), Diagnostic> {
+        for node in nodes {
+            match node {
+                LayoutNode::Element { children, .. } => {
+                    collect_layout_slots(children, declared)?;
+                }
+                LayoutNode::Text { .. } => {}
+                LayoutNode::ActorSlot { name, span } => {
+                    if !super::parser::is_valid_slot_name(name) {
+                        return Err(Diagnostic::new(
+                            "PARSE",
+                            format!("invalid actor-slot name `{name}`"),
+                            span.line,
+                            span.column,
+                        )
+                        .at_span(*span));
+                    }
+                    if declared.insert(name.as_str(), *span).is_some() {
+                        return Err(Diagnostic::new(
+                            "DUPLICATE_SLOT",
+                            format!("duplicate actor-slot `{name}` in layout"),
+                            span.line,
+                            span.column,
+                        )
+                        .at_span(*span));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let mut declared_slots = BTreeMap::new();
+    collect_layout_slots(&program.layout_nodes, &mut declared_slots)?;
+
+    const MAX_ACTOR_SURFACES: usize = 64;
+    const MAX_TOTAL_SURFACES: usize = 1024;
+    let mut bound_slots: BTreeMap<&str, Span> = BTreeMap::new();
+    let mut seen_slots: BTreeSet<String> = BTreeSet::new();
+    let mut total_surfaces: usize = 0;
+    let mut total_roots: usize = 0;
+    for (actor_idx, actor) in program.actors.iter().enumerate() {
+        if actor.headless
+            && (!actor.view.is_empty()
+                || !actor.surfaces.is_empty()
+                || !actor.references.is_empty()
+                || !actor.interactions.is_empty())
+        {
+            return Err(Diagnostic::new(
+                "HEADLESS_ACTOR",
+                format!(
+                    "headless actor `{}` cannot declare views, references or interactions",
+                    actor.name
+                ),
+                actor.span.line,
+                actor.span.column,
+            )
+            .at_span(actor.span));
+        }
+        if !actor.view.is_empty() && !actor.surfaces.is_empty() {
+            return Err(Diagnostic::new(
+                "ACTOR_VIEW",
+                format!(
+                    "actor `{}` cannot mix bare view and named view in the same actor",
+                    actor.name
+                ),
+                actor.span.line,
+                actor.span.column,
+            )
+            .at_span(actor.span));
+        }
+        if actor.surfaces.len() > MAX_ACTOR_SURFACES {
+            return Err(Diagnostic::new(
+                "LAYOUT_LIMIT",
+                format!(
+                    "actor `{}` exceeds maximum of {MAX_ACTOR_SURFACES} surfaces",
+                    actor.name
+                ),
+                actor.span.line,
+                actor.span.column,
+            )
+            .at_span(actor.span));
+        }
+        total_surfaces = total_surfaces.saturating_add(actor.surfaces.len());
+        if !actor.headless {
+            if actor.surfaces.is_empty() {
+                total_roots = total_roots.saturating_add(1);
+                let synthetic = format!("a{actor_idx}");
+                if !seen_slots.insert(synthetic.clone()) {
+                    return Err(Diagnostic::new(
+                        "DUPLICATE_SLOT",
+                        format!(
+                            "actor `{}` bare view collides with reserved slot `{synthetic}`",
+                            actor.name
+                        ),
+                        actor.span.line,
+                        actor.span.column,
+                    )
+                    .at_span(actor.span));
+                }
+            } else {
+                total_roots = total_roots.saturating_add(actor.surfaces.len());
+            }
+        }
+        if total_surfaces >= MAX_TOTAL_SURFACES || total_roots >= MAX_TOTAL_SURFACES {
+            return Err(Diagnostic::new(
+                "LAYOUT_LIMIT",
+                format!(
+                    "program exceeds maximum of {} surfaces",
+                    MAX_TOTAL_SURFACES - 1
+                ),
+                actor.span.line,
+                actor.span.column,
+            )
+            .at_span(actor.span));
+        }
+        for surface in &actor.surfaces {
+            if !super::parser::is_valid_slot_name(&surface.slot) {
+                return Err(Diagnostic::new(
+                    "PARSE",
+                    format!("invalid actor slot name `{}`", surface.slot),
+                    surface.span.line,
+                    surface.span.column,
+                )
+                .at_span(surface.span));
+            }
+            if bound_slots
+                .insert(surface.slot.as_str(), surface.span)
+                .is_some()
+                || !seen_slots.insert(surface.slot.clone())
+            {
+                return Err(Diagnostic::new(
+                    "DUPLICATE_SLOT",
+                    format!(
+                        "duplicate actor surface binding for slot `{}`",
+                        surface.slot
+                    ),
+                    surface.span.line,
+                    surface.span.column,
+                )
+                .at_span(surface.span));
+            }
+        }
+    }
+
+    if !program.layout_nodes.is_empty() {
+        for (slot, span) in &bound_slots {
+            if !declared_slots.contains_key(slot) {
+                return Err(Diagnostic::new(
+                    "UNKNOWN_SLOT",
+                    format!("actor binds undeclared layout slot `{slot}`"),
+                    span.line,
+                    span.column,
+                )
+                .at_span(*span));
+            }
+        }
+        for (slot, span) in &declared_slots {
+            if !bound_slots.contains_key(slot) {
+                return Err(Diagnostic::new(
+                    "UNBOUND_SLOT",
+                    format!("layout slot `{slot}` is not bound by any actor"),
+                    span.line,
+                    span.column,
+                )
+                .at_span(*span));
+            }
+        }
+        for actor in &program.actors {
+            if !actor.headless && actor.surfaces.is_empty() {
+                return Err(Diagnostic::new(
+                    "UNBOUND_SLOT",
+                    format!(
+                        "actor `{}` must declare `view in <slot>` when static layout is declared",
+                        actor.name
+                    ),
+                    actor.span.line,
+                    actor.span.column,
+                )
+                .at_span(actor.span));
+            }
         }
     }
     Ok(())

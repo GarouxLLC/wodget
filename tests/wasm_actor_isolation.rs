@@ -71,18 +71,26 @@ fn focus_and_scroll_to_require_owning_actor_and_forbid_global_get_element_by_id(
         "function resolveAssetUrl(symbol)",
     );
     assert!(
-        helper_body.contains("const actorRoot = actorRoots.get(actorIdx);"),
-        "findActorElementById/resolveActorTargetElement must scope lookups to actorRoots"
+        helper_body.contains("const roots = actorRoots.get(actorIdx);"),
+        "findActorElementById must scope lookups to actorRoots Set"
     );
     assert!(
-        helper_body.contains("if (!actorRoot || !rootEl.contains(actorRoot)) return null;"),
-        "actor-scoped lookup must require a mounted actor root inside rootEl"
+        helper_body.contains("if (!roots || roots.size === 0) return null;"),
+        "actor-scoped lookup must fail closed when actor owns no roots"
     );
     assert!(
         helper_body.contains(
-            "if (fast && actorRoot.contains(fast) && nodeActorIdx(fast) === actorIdx) return fast;"
+            "if (fast && isWithinActorRoots(actorIdx, fast) && nodeActorIdx(fast) === actorIdx) return fast;"
         ),
-        "fast-path getElementById lookup must verify actorRoot containment and owning actorIdx"
+        "fast-path getElementById lookup must verify isWithinActorRoots containment and owning actorIdx"
+    );
+    assert!(
+        helper_body.contains("for (const actorRoot of roots)"),
+        "duplicate-id fallback must iterate only the owning actor's root containers"
+    );
+    assert!(
+        helper_body.contains("if (!isActiveActorRoot(actorRoot)) continue;"),
+        "duplicate-id fallback must require each root container to be active"
     );
     assert!(
         helper_body.contains("for (const cand of actorRoot.querySelectorAll('[id]'))"),
@@ -94,9 +102,9 @@ fn focus_and_scroll_to_require_owning_actor_and_forbid_global_get_element_by_id(
     );
     assert!(
         helper_body.contains(
-            "return (el && actorRoot.contains(el) && nodeActorIdx(el) === actorIdx) ? el : null;"
+            "return (el && isWithinActorRoots(actorIdx, el) && nodeActorIdx(el) === actorIdx) ? el : null;"
         ),
-        "numeric node-id target resolution must verify actorRoot containment and nodeActorIdx"
+        "numeric node-id target resolution must verify isWithinActorRoots containment and nodeActorIdx"
     );
 
     let run_host_op = slice_between(
@@ -368,9 +376,10 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
     );
     assert!(op_mount_root.contains("d._actorIdx = actorIdx;"));
     assert!(op_mount_root.contains("d._isActorRoot = true;"));
-    assert!(op_mount_root.contains("actorRoots.set(actorIdx, d);"));
+    assert!(op_mount_root.contains("addActorRoot(actorIdx, d);"));
     assert!(
-        op_mount_root.contains("} else if (!(existingRoot && nodes.get(rid) === existingRoot)) {")
+        op_mount_root
+            .contains("} else if (!(existingNode && hasActorRoot(actorIdx, existingNode))) {")
     );
     assert!(op_mount_root.contains("cross-actor MountRoot denied"));
 
@@ -402,7 +411,7 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
     );
     assert!(patch_guard.contains("if (!el || el._isActorRoot) return false;"));
     assert!(patch_guard.contains(
-        "if (rootEl.contains(el)) {\n      return canMutateActorNode(el, expectedActor);"
+        "if (isWithinAnyMountedRoot(el)) {\n      return canMutateActorNode(el, expectedActor);"
     ));
     assert!(patch_guard.contains("if (el.isConnected) return false;"));
 
@@ -472,8 +481,8 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
         "} else if (op === 10) {",
     );
     assert!(op_remove.contains("n._isActorRoot"));
-    assert!(op_remove.contains("!rootEl.contains(n)"));
-    assert!(op_remove.contains("!ownerRoot || !ownerRoot.contains(n)"));
+    assert!(op_remove.contains("!isWithinAnyMountedRoot(n)"));
+    assert!(op_remove.contains("!isWithinActorRoots(nActor, n)"));
     assert!(op_remove.contains("cross-actor RemoveNode denied"));
 
     // SyncDialog, SyncPopover, FocusNode gate on canMutateActorNode and defer detached mounts.
@@ -542,27 +551,23 @@ fn wfrm_patcher_enforces_per_actor_node_ownership() {
     assert!(
         op_bind_root.contains("if (expectedActorIdx !== null && actorIdx !== expectedActorIdx)")
     );
-    assert!(op_bind_root.contains("if (nodes.has(rid) || actorRoots.has(actorIdx))"));
+    assert!(op_bind_root.contains("if (nodes.has(rid) || hasActorRoot(actorIdx))"));
     assert!(op_bind_root.contains("el.parentNode !== rootEl"));
     assert!(op_bind_root.contains("el._actorIdx = actorIdx;"));
     assert!(op_bind_root.contains("el._isActorRoot = true;"));
-    assert!(op_bind_root.contains("actorRoots.set(actorIdx, el);"));
+    assert!(op_bind_root.contains("addActorRoot(actorIdx, el);"));
 
     let op_bind_node = slice_between(
         apply_frame,
         "} else if (op === 15) {",
-        "activePendingDomSync = prevPendingDomSync;",
+        "} else if (op === 17) {",
     );
     assert!(op_bind_node.contains("if (nodes.has(id))"));
     assert!(op_bind_node.contains("const parentActor = nodeActorIdx(parent);"));
     assert!(
         op_bind_node.contains("if (expectedActorIdx !== null && parentActor !== expectedActorIdx)")
     );
-    assert!(
-        op_bind_node.contains(
-            "if (!ownerRoot || !rootEl.contains(ownerRoot) || !ownerRoot.contains(parent))"
-        )
-    );
+    assert!(op_bind_node.contains("if (!isWithinActorRoots(parentActor, parent))"));
     assert!(op_bind_node.contains("child._isActorRoot || (typeof child._actorIdx === 'number' && child._actorIdx !== parentActor)"));
     assert!(op_bind_node.contains("cross-actor bind conflict on node"));
     assert!(op_bind_node.contains("tn._actorIdx = parentActor;"));
@@ -630,12 +635,13 @@ fn drag_adapter_scopes_surfaces_targets_and_visual_cleanup_to_source_actor() {
         "drag adapter must resolve drag surface strictly within source actor root"
     );
     assert!(
-        drag_block.contains("const actorRoot = actorRoots.get(sourceActor);"),
-        "resolveDragSurface must fall back to actorRoots.get(sourceActor)"
+        drag_block.contains("const actorRoot = findContainingActorRoot(sourceActor, el);"),
+        "resolveDragSurface must resolve containing actor root via findContainingActorRoot"
     );
     assert!(
-        drag_block.contains("const surface = session.surfaceEl || actorRoots.get(sourceActor);"),
-        "hitTestDragTarget must fall back to actorRoots.get(sourceActor)"
+        drag_block
+            .contains("Array.from(actorRoots.get(sourceActor) || []).filter(isActiveActorRoot)"),
+        "hitTestDragTarget and keyboard drag must scope to active roots owned by sourceActor"
     );
     assert!(
         drag_block.contains("if (nodeActorIdx(el) !== sourceActor) return false;"),
@@ -792,4 +798,77 @@ app "Actor Isolation Scoped Host Ops" {
             .dom_shell_mjs
             .contains("(!Array.isArray(config.actor_host_ops) && !hasExplicitGrants)")
     );
+}
+
+#[test]
+fn slot_root_ops_and_set_attr_enforce_stage1_actor_isolation_guards() {
+    let shell = dom_shell::emit_all_unminified();
+    let apply_frame = slice_between(
+        &shell,
+        "function applyFrame(bytes, triggerEvent = null, deferEffects = false, expectedActorIdx = null)",
+        "function buildCanonicalFetchRequest(",
+    );
+
+    // P0-1: SetAttr rejects reserved shell attributes while preserving controlled data-wodget-cid.
+    let op_set_attr = slice_between(
+        apply_frame,
+        "} else if (op === 4) {",
+        "} else if (op === 5) {",
+    );
+    assert!(
+        op_set_attr.contains("} else if (isReservedShellAttr(k, true)) {"),
+        "op 4 SetAttr must block reserved shell attributes"
+    );
+    assert!(
+        op_set_attr.contains("reserved attribute SetAttr denied"),
+        "op 4 SetAttr must record denial for reserved shell attributes"
+    );
+
+    // P0-2 & P1-2: op 16 MountSlotRoot fails closed unconditionally on slotOwners, actor_names, and nestsWithAnyActorRoot.
+    let op_mount_slot = slice_between(
+        apply_frame,
+        "} else if (op === 16) {",
+        "} else if (op === 14) {",
+    );
+    assert!(!op_mount_slot.contains("slotOwners.size > 0"));
+    assert!(op_mount_slot.contains("slotOwners.get(slotId) !== actorIdx"));
+    assert!(op_mount_slot.contains("!actorNameMatchesManifest(actorIdx, name)"));
+    assert!(op_mount_slot.contains("nestsWithAnyActorRoot(slotEl)"));
+
+    // P0-1, P0-2 & P1-2: op 17 BindSlotRoot fails closed unconditionally, rejects nested slot decoys,
+    // verifies actor_names, and checks nestsWithAnyActorRoot.
+    let op_bind_slot = slice_between(
+        apply_frame,
+        "} else if (op === 17) {",
+        "      }\n    }\n    } finally {",
+    );
+    assert!(!op_bind_slot.contains("slotOwners.size > 0"));
+    assert!(op_bind_slot.contains("if (slotOwners.get(slotId) !== actorIdx)"));
+    assert!(op_bind_slot.contains("if (!actorNameMatchesManifest(actorIdx, name))"));
+    assert!(op_bind_slot.contains("if (hasSlotAncestorWithin(cand, rootEl)) continue;"));
+    assert!(op_bind_slot.contains("if (nestsWithAnyActorRoot(cand)) continue;"));
+    assert!(op_bind_slot.contains("nestsWithAnyActorRoot(el)"));
+
+    // P1-3: All 4 hydration fallback/error paths clear hostSurfaceElements.
+    let hydrate_catch = slice_between(
+        &shell,
+        "if (!(err instanceof HydrationMismatchError)) throw err;",
+        "function mountCsrFallback(",
+    );
+    assert!(hydrate_catch.contains("clearHostSurfaceElements(false);"));
+
+    let stale_check = slice_between(
+        &shell,
+        "if (hostEnv.onStaleContext === 'csr_fallback') {",
+        "if (rootEl.dataset.wodgetSsr === 'true') {",
+    );
+    assert!(stale_check.contains("clearHostSurfaceElements(false);"));
+    assert!(stale_check.contains("clearHostSurfaceElements(true);"));
+
+    let cap_hydrate_fallback = slice_between(
+        &shell,
+        "if ((capFlags & 4) !== 0 && typeof actorEx.actor_hydrate === 'function') {",
+        "} else {\n    mountCsrFresh();",
+    );
+    assert!(cap_hydrate_fallback.contains("clearHostSurfaceElements(false);"));
 }

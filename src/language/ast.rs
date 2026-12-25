@@ -143,6 +143,8 @@ pub struct Program {
     pub unions: Vec<Union>,
     pub title: String,
     pub layout: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layout_nodes: Vec<LayoutNode>,
     pub styles: Vec<Style>,
     pub data: Vec<DataCompartment>,
     pub capabilities: Vec<Capability>,
@@ -455,6 +457,31 @@ pub struct Capability {
 pub struct State {
     pub field: Field,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum LayoutNode {
+    Element {
+        tag: String,
+        attributes: Vec<(String, String)>,
+        children: Vec<LayoutNode>,
+        span: Span,
+    },
+    Text {
+        value: String,
+        span: Span,
+    },
+    ActorSlot {
+        name: String,
+        span: Span,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SurfaceView {
+    pub span: Span,
+    pub slot: String,
+    pub view: Vec<Node>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Actor {
     pub span: Span,
@@ -471,6 +498,20 @@ pub struct Actor {
     pub actions: Vec<Action>,
     pub resources: Vec<Resource>,
     pub view: Vec<Node>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub headless: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub surfaces: Vec<SurfaceView>,
+}
+impl Actor {
+    pub fn all_views(&self) -> impl Iterator<Item = &[Node]> {
+        std::iter::once(self.view.as_slice())
+            .filter(|v| !v.is_empty())
+            .chain(self.surfaces.iter().map(|s| s.view.as_slice()))
+    }
+    pub fn has_any_view(&self) -> bool {
+        !self.view.is_empty() || !self.surfaces.is_empty()
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Behavior {
