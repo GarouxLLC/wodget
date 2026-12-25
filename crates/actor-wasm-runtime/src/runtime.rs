@@ -9,8 +9,9 @@ use crate::{
         ERR_BAD_INPUT_LEN, ERR_INVALID_TAG, ERR_JSON_PARSE, ERR_LIMIT_EXCEEDED, ERR_RUNTIME,
         ERR_UNINITIALIZED, MAX_INPUT_BYTES, PatchOp, SsrChunk, SsrContext, TelemetryStats,
         decode_deliver_error, decode_deliver_invalidation, decode_deliver_response_with_profile,
-        decode_deliver_store_update_with_profile, decode_deliver_tagged_response_with_profile,
-        decode_event_input_with_profile, decode_program, decode_ssr_context,
+        decode_deliver_store_update_batch_with_profile, decode_deliver_store_update_with_profile,
+        decode_deliver_tagged_response_with_profile, decode_event_input_with_profile,
+        decode_program, decode_ssr_context,
         encode::{encode_response_frame, encode_ssr_frame},
         slice_program_for_actor,
     },
@@ -585,6 +586,38 @@ impl Runtime {
                 &input.value_json,
             )
         })
+    }
+
+    pub fn deliver_store_update_batch_from_input(&mut self, len: usize) -> i32 {
+        self.output.clear();
+        if len > self.input.len() {
+            return ERR_BAD_INPUT_LEN;
+        }
+        let updates = match decode_deliver_store_update_batch_with_profile(
+            &self.input[..len],
+            self.value_profile(),
+        ) {
+            Ok(v) => v,
+            Err(code) => {
+                self.release_oversized_input();
+                return code;
+            }
+        };
+        self.release_oversized_input();
+        self.run_delivery_transactional(|vm| {
+            vm.deliver_store_update_batch(&updates)?;
+            Ok(())
+        })
+    }
+
+    pub fn deliver_store_update_batch(&mut self, input: &[u8]) -> (i32, Vec<u8>) {
+        self.output.clear();
+        let len = match self.set_input_bytes(input) {
+            Ok(len) => len,
+            Err(code) => return (code, Vec::new()),
+        };
+        let rc = self.deliver_store_update_batch_from_input(len);
+        (rc, self.output.clone())
     }
 
     pub fn deliver_invalidation_from_input(&mut self, len: usize) -> i32 {
